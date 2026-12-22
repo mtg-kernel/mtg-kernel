@@ -191,6 +191,9 @@ fn accept_by_name(
     id: u64,
     seats: [usize; 2],
 ) -> Fallible<AttemptOutcome> {
+    use mtg_kernel::cube_pod_runner_v1::{
+        is_watchdog_end, ATTEMPT_PROCESS_DEATH, ATTEMPT_WORKER_IO,
+    };
     let ByNameLine { envelope, attempt } = ByNameLine::<Reply>::read(line)?;
     let status = [
         ByNameReset::ConfirmedByNameV2,
@@ -200,8 +203,17 @@ fn accept_by_name(
     .into_iter()
     .find(|status| envelope == reset_envelope(launch, id, *status))
     .ok_or_else(|| format!("{envelope} is no reset evidence of attempt {id} of {launch}"))?;
-    if mtg_kernel::cube_pod_runner_v1::is_watchdog_end(&attempt.end) {
-        return Err("it claims the watchdog's own end".to_owned());
+    let supervisors_own = match &attempt.end {
+        GameEnd::SessionError { code, .. } => {
+            matches!(code.as_str(), ATTEMPT_PROCESS_DEATH | ATTEMPT_WORKER_IO)
+        }
+        end => is_watchdog_end(end),
+    };
+    if supervisors_own {
+        return Err(format!(
+            "it claims an end that only its supervisor reports: {:?}",
+            attempt.end
+        ));
     }
     let outcome = attempt.into_outcome(id)?;
     status.check(&outcome, seats)?;
@@ -2201,6 +2213,11 @@ for line in sys.stdin:
         const FORM: &str = "not in the form that this side writes";
         const END: &str = r#"{"kind":"natural","winner_seat":2,"reason":"fixture"}"#;
         const WATCHDOG: &str = r#"{"kind":"terminal","code":"watchdog","classification":"watchdog","reason":"watchdog_seconds"}"#;
+        const DEATH: &str =
+            r#"{"kind":"session_error","code":"attempt_worker_process_death","message":"fixture"}"#;
+        const WORKER_IO: &str =
+            r#"{"kind":"session_error","code":"attempt_worker_io","message":"fixture"}"#;
+        const SUPERVISORS_OWN: &str = "an end that only its supervisor reports";
         let changes = [
             // The envelope.
             (r#""schema":"cube-attempt/v2","#, "", EVIDENCE),
@@ -2228,6 +2245,8 @@ for line in sys.stdin:
             ("confirmed_by_name_v2", "confirmed", EVIDENCE),
             // Unconfirmed, yet with both flags.
             ("confirmed_by_name_v2", "unconfirmed", EVIDENCE),
+            // An opening bound, yet with by-name knowledge.
+            ("confirmed_by_name_v2", "opening_work_bound", EVIDENCE),
             // The attempt.
             (CONFIRMED, BOUND, "OpeningWorkBound does not fit"),
             (CONFIRMED, UNCONFIRMED, "Unconfirmed does not fit"),
@@ -2241,7 +2260,9 @@ for line in sys.stdin:
                 r#""first_player_seat":null"#,
                 "ConfirmedByNameV2 does not fit",
             ),
-            (END, WATCHDOG, "it claims the watchdog's own end"),
+            (END, WATCHDOG, SUPERVISORS_OWN),
+            (END, DEATH, SUPERVISORS_OWN),
+            (END, WORKER_IO, SUPERVISORS_OWN),
             (r#""id":1,"dec"#, r#""id":0,"dec"#, "reply id 0"),
             (r#""id":1,"dec"#, r#""id":0,"id":1,"dec"#, "duplicate field"),
             (r#""id":1,"dec"#, r#""rule":1,"id":1,"dec"#, "unknown field"),
@@ -2291,8 +2312,9 @@ for line in sys.stdin:
     }
 
     /// Neither loop answers a line of the other rule or a field it does not
-    /// know, and the by-name loop answers no other launch. A legacy supervisor
-    /// refuses the same of a reply.
+    /// know, and the by-name loop answers no other schema, profile or launch.
+    /// A legacy supervisor refuses a by-name reply, one with an unknown field
+    /// and one to another attempt.
     #[test]
     fn a_worker_serves_only_its_own_rule_and_launch() {
         use HandRule::{ByNameV2, Legacy};
@@ -2306,7 +2328,6 @@ for line in sys.stdin:
         };
         let unknown = |line: &str| change(line, r#"{"id""#, r#"{"rule":1,"id""#);
         let repeated = change(&by_name, r#""schema":"#, r#""schema":"cube","schema":"#);
-        let unset = change(&by_name, r#"true,"launch""#, r#"false,"launch""#);
 
         let pilot = Stub(fixture_outcome(), ByNameReset::ConfirmedByNameV2);
         let refuse = |rule, launch: &str, line: &str, reason: &str| {
@@ -2325,7 +2346,14 @@ for line in sys.stdin:
             &repeated,
             "not in the form that this side writes",
         );
-        refuse(ByNameV2, LAUNCH, &unset, "is no request to cube-pod-7-3");
+        for (from, to) in [
+            ("cube-attempt/v2", "cube-attempt/v1"),
+            ("cube-hand/v2", "cube-hand/v1"),
+            (r#"true,"launch""#, r#"false,"launch""#),
+        ] {
+            let other = change(&by_name, from, to);
+            refuse(ByNameV2, LAUNCH, &other, "is no request to cube-pod-7-3");
+        }
         refuse(
             ByNameV2,
             "cube-pod-7-2",
@@ -2333,10 +2361,15 @@ for line in sys.stdin:
             "is no request to cube-pod-7-2",
         );
 
-        for reply in [BY_NAME_REPLY.to_owned(), unknown(LEGACY_REPLY)] {
+        let other_id = change(LEGACY_REPLY, r#"{"id":0"#, r#"{"id":1"#);
+        for (reply, reason) in [
+            (BY_NAME_REPLY.to_owned(), "unknown field"),
+            (unknown(LEGACY_REPLY), "unknown field"),
+            (other_id, "unexpected attempt worker reply id 1"),
+        ] {
             let (_, played) = supervise(Legacy, 0, &spec, &CAPS, false, &reply);
             let error = played.expect_err(&reply);
-            assert!(error.to_string().contains("unknown field"), "{error}");
+            assert!(error.to_string().contains(reason), "{error}");
         }
     }
 
@@ -2352,6 +2385,8 @@ for line in sys.stdin:
             assert_eq!(uniform_worker(flag), Some((typed, rule)));
         }
         assert_eq!(uniform_worker("--by-name"), None);
+        let refused = run_worker("progress".into(), POLL, "--by-name");
+        assert_eq!(refused.unwrap_err(), "the flag names no uniform worker");
     }
 
     /// Two 40-card decks of Vintage Cube cards and one basic land each.
@@ -2399,6 +2434,41 @@ for line in sys.stdin:
             Ok(())
         })
         .unwrap();
+    }
+
+    /// [`run_worker`] in a real process, once for each flag: this test starts
+    /// its own binary again with the worker's arguments, which the test
+    /// harness takes for the names of more tests.
+    #[test]
+    fn run_worker_serves_the_rule_of_its_flag() {
+        const TEST: &str = "worker::tests::run_worker_serves_the_rule_of_its_flag";
+        let args: Vec<String> = std::env::args().collect();
+        if let [.., flag, progress, interval] = args.as_slice() {
+            if uniform_worker(flag).is_some() {
+                let interval = Duration::from_millis(interval.parse().unwrap());
+                run_worker(progress.into(), interval, flag).unwrap();
+                return;
+            }
+        }
+        let decks = cube_decks();
+        let spec = fixture_spec(&decks);
+        let caps = GameCaps {
+            max_decisions: 30,
+            ..GameCaps::default()
+        };
+        let limit = Duration::from_secs(60);
+        for flag in [FLAG, TYPED_FLAG, BY_NAME_FLAG, TYPED_BY_NAME_FLAG] {
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            // With one thread, the harness would put the test's name in front
+            // of the first reply.
+            command.args(["--exact", TEST, "--test-threads=2", "--"]);
+            let mut worker = AttemptWorker::launch(limit, command, flag).unwrap();
+            // The harness is the first to write to the worker's output.
+            let announced = |line: io::Result<String>| line.unwrap().starts_with("running");
+            while !announced(worker.replies.recv_timeout(limit).unwrap()) {}
+            let played = worker.play(&spec, &caps, limit, false).unwrap();
+            assert!(played.decisions > 0, "{flag}: {played:?}");
+        }
     }
 
     /// A scripted worker of either rule. Its first seat wins every game, whose

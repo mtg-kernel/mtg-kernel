@@ -416,7 +416,18 @@ fn issue1342_a_reset_status_fits_only_its_own_outcomes() {
     let bound = halt("fail_closed", "halted", reason);
     let other_code = halt("decision_cap", "halted", reason);
     let other_class = halt("fail_closed", "truncated", reason);
-    let other_reason = halt("fail_closed", "halted", "engine_halted:Other");
+    let other_reason = halt(
+        "fail_closed",
+        "halted",
+        "engine_halted:StepBoundExceeded:fixture",
+    );
+    let natural = |winner_seat| GameEnd::Natural {
+        winner_seat,
+        reason: "fixture".into(),
+    };
+    let won = natural(Some(6));
+    let drawn = natural(None);
+    let won_elsewhere = natural(Some(5));
     let error = GameEnd::SessionError {
         code: "fixture".into(),
         message: "fixture".into(),
@@ -437,9 +448,17 @@ fn issue1342_a_reset_status_fits_only_its_own_outcomes() {
         (0, Some(6), None, &error, vec![]),
         (0, None, None, &error, vec![Unconfirmed]),
         (0, None, None, &panic, vec![Unconfirmed]),
-        (1, None, None, &error, vec![]),
-        (0, None, Some(6), &error, vec![]),
+        (1, None, Some(2), &error, vec![]),
         (0, None, None, &GameEnd::DecisionCap, vec![]),
+        (0, None, None, &won, vec![]),
+        (1, Some(2), Some(6), &won, vec![Confirmed]),
+        (1, Some(2), Some(6), &drawn, vec![Confirmed]),
+        // No attempt ends like this, whatever its reset selected.
+        (1, Some(2), Some(6), &won_elsewhere, vec![]),
+        (1, Some(2), Some(5), &won, vec![]),
+        (1, Some(2), None, &won, vec![]),
+        (0, Some(2), Some(2), &bound, vec![]),
+        (0, None, Some(6), &error, vec![]),
     ];
     for (decisions, first_player_seat, last_acting_seat, end, expected) in rows {
         let outcome = AttemptOutcome {

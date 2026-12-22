@@ -564,6 +564,14 @@ impl ByNameReset {
         let (first, last) = (outcome.first_player_seat, outcome.last_acting_seat);
         let started = first == Some(seats[0]);
         let undecided = outcome.decisions == 0;
+        let winner = match outcome.end {
+            GameEnd::Natural { winner_seat, .. } => winner_seat,
+            _ => None,
+        };
+        // Whatever the reset selected, someone acted last exactly if there
+        // were decisions, and only the attempt's two seats can act or win.
+        let seated = |seat: Option<usize>| seat.is_none_or(|seat| seats.contains(&seat));
+        let played = last.is_none() == undecided && seated(last) && seated(winner);
         let bound = matches!(&outcome.end, GameEnd::Terminal { code, classification, reason }
             if code == "fail_closed" && classification == "halted"
                 && reason.starts_with("engine_halted:StepBoundExceeded:source:"));
@@ -574,14 +582,14 @@ impl ByNameReset {
         let fits = match self {
             Self::ConfirmedByNameV2 => started,
             Self::OpeningWorkBound => started && undecided && bound,
-            Self::Unconfirmed => undecided && first.is_none() && last.is_none() && failure,
+            Self::Unconfirmed => undecided && first.is_none() && failure,
         };
-        if fits {
+        if played && fits {
             return Ok(());
         }
         Err(format!(
             "the reset {self:?} does not fit {} decisions, first seat {first:?}, last seat {last:?} \
-             and the end {:?}",
+             and the end {:?} at seats {seats:?}",
             outcome.decisions, outcome.end
         ))
     }
