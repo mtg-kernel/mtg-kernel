@@ -4934,6 +4934,7 @@ fn discard_payloads_import_at_the_live_discard_point() {
 fn r3_refuses_only_the_opponents_library_search() {
     use crate::effect::library_choice_search_v2::plan_future_v3;
     let (mut own, mut own_exported, mut opponent) = (0u32, 0u32, 0u32);
+    let mut undercity = 0u32;
     let mut own_refusals: std::collections::BTreeMap<String, u32> = Default::default();
     for (decks, seed) in [
         (["CawGates", "Faeries"], 61u64),
@@ -4948,6 +4949,23 @@ fn r3_refuses_only_the_opponents_library_search() {
             let own_plan = matches!(plan_future_v3(st, v), Ok(Some(_)));
             let opponent_plan = matches!(plan_future_v3(st, v.opponent()), Ok(Some(_)));
             let x = export_at(s, v, ExportOptionsV1::default());
+            // Eternal builds bind an Undercity room to the ability that is
+            // resolving, and the export refuses that before it looks at the
+            // room's own library search (Secret Entrance).
+            let bound_room = cfg!(feature = "eternal-fixtures")
+                && crate::eternal_cards_v1::e3::dungeons::occurrences::undercity_requires_successor(
+                    st,
+                );
+            if bound_room && (own_plan || opponent_plan) {
+                own += u32::from(own_plan);
+                undercity += 1;
+                assert!(
+                    matches!(&x, Err(ExportErrorV1::Refused { code: RefusalCodeV1::R3, detail })
+                        if detail == "Bound Undercity rooms are unavailable in this infoset export"),
+                    "{decks:?}: a bound Undercity room refuses R3"
+                );
+                return;
+            }
             if own_plan {
                 own += 1;
                 match &x {
@@ -4976,6 +4994,11 @@ fn r3_refuses_only_the_opponents_library_search() {
         "library searches: {own} of V's own ({own_exported} exported, refusals {own_refusals:?}), {opponent} of the opponent's"
     );
     assert!(own > 0, "V's own library searches witnessed");
+    assert_eq!(
+        undercity > 0,
+        cfg!(feature = "eternal-fixtures"),
+        "only Eternal builds bind the room: {undercity}"
+    );
 }
 
 /// Amendment 43.9, cut 2 (R2): a live optional-cost reshape and the madness
