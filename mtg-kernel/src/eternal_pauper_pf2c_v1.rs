@@ -321,7 +321,7 @@ pub(crate) fn is_prototyped_permanent(state: &GameState, object: ObjectId) -> bo
 
 /// Whether battlefield permanent `object` has the mark, even if a copy effect
 /// covers it.
-fn has_prototype_mark(state: &GameState, object: ObjectId) -> bool {
+pub(crate) fn has_prototype_mark(state: &GameState, object: ObjectId) -> bool {
     let Some(pf2c) = read_state(state) else {
         return false;
     };

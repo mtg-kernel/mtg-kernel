@@ -3486,6 +3486,54 @@ fn cube_copies_prototype_values_return_from_beneath_an_aegis_copy() {
     }
 }
 
+/// Reanimate returns Phyrexian Metamorph as a copy of a prototyped Golem.
+/// While an Assimilation Aegis copy hides the prototype values, the Metamorph
+/// is a full Golem and stays one after the Aegis is gone. If the Aegis comes
+/// later, the Metamorph is and stays prototyped.
+#[test]
+fn cube_copies_metamorph_keeps_the_golem_values_it_copied() {
+    for actor in [P0, P1] {
+        for covered in [true, false] {
+            let mut state = main_phase_of(actor);
+            let golem = cast_prototyped_golem(&mut state, actor);
+            let opponent = actor.opponent();
+            let full = "Boulderbranch Golem";
+            let full = put(&mut state, opponent, full, Zone::Battlefield);
+            let aegis = aegis_exiling(&mut state, actor, full);
+            if covered {
+                equip_aegis(&mut state, actor, aegis, golem, full);
+                is_full_golem(&state, golem);
+            }
+            let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Graveyard);
+            let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::B], 0);
+            cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+            settle_choosing(&mut state, golem);
+            if !covered {
+                equip_aegis(&mut state, actor, aegis, golem, full);
+                is_full_golem(&state, golem);
+            }
+            let is_as_copied = |state: &GameState| {
+                if covered {
+                    is_full_golem(state, metamorph);
+                } else {
+                    is_prototyped_golem(state, metamorph);
+                }
+            };
+            live_and_reloaded(state, |state| {
+                next(state);
+                is_as_copied(state);
+                disenchant_by(state, actor, aegis);
+                live_and_reloaded(state.clone(), |state| {
+                    to_next_main(state, actor);
+                    is_prototyped_golem(state, golem);
+                    is_as_copied(state);
+                });
+            });
+        }
+    }
+}
+
 /// A prototyped Golem that was phased out for a turn is still prototyped, also
 /// if Saheeli's copy ended while it was away.
 #[test]

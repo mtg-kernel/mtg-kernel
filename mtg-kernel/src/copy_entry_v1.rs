@@ -4147,7 +4147,11 @@ pub(crate) fn validate_completed_copy(
                 else {
                     return false;
                 };
-                if prototyped != live_vals.prototyped {
+                // A copy effect may have hidden a prototyped permanent's
+                // values from the Metamorph, or may hide them only now.
+                if prototyped != live_vals.prototyped
+                    && !crate::eternal_pauper_pf2c_v1::has_prototype_mark(state, copy.copied.source)
+                {
                     return false;
                 }
                 let donor_was_absorbing =
