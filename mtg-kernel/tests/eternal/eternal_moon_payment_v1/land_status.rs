@@ -931,3 +931,76 @@ fn issue1540_an_old_save_that_counts_on_lands_without_mana_stops() {
         }
     }
 }
+
+/// A Forest that Life made a creature, with Viridian Longbow. Dress Down is
+/// newer than the attachment, so it takes Longbow's ability away. A game saved
+/// before #1540 can be in the middle of using it. At the target choice the
+/// loaded game stops with nothing paid. On the stack the ability no longer
+/// depends on its source (113.7a), so it resolves.
+#[test]
+fn issue1540_an_old_save_with_longbows_ability_on_the_stack_plays_on() {
+    for actor in [P0, P1] {
+        let shot = Action::ChooseTarget(Target::Player(actor.opponent()));
+        let mut state = game(actor);
+        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+        cast_life(&mut state, actor);
+        equip_longbow(&mut state, actor, forest);
+        cast_dress_down(&mut state, actor);
+        assert!(saga_slots(&mut state, forest).is_empty());
+
+        // Without Dress Down's record the Forest keeps the ability, as before.
+        let mut old = state;
+        let record = std::mem::take(dress_downs(&mut old));
+        assert_eq!(saga_slots(&mut old, forest), [0]);
+        act(&mut old, Action::ActivateAbility(forest, 0));
+        assert!(matches!(next(&mut old), Decision::ChooseTargets { .. }));
+        let mut choosing = old.clone();
+        *dress_downs(&mut choosing) = record.clone();
+        let mut loaded = reload_mana_game(&choosing);
+        assert_eq!(
+            engine::advance_until_decision(&mut loaded),
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                source: forest,
+            }
+        );
+        assert!(!loaded.objects.get(forest).tapped);
+        assert!(loaded.stack.is_empty());
+
+        act(&mut old, shot);
+        next(&mut old);
+        assert_eq!(old.stack.len(), 1);
+        *dress_downs(&mut old) = record;
+        let mut loaded = reload_mana_game(&old);
+        settled(&mut loaded);
+        assert!(loaded.objects.get(forest).tapped);
+        assert_eq!(loaded.players[actor.opponent().index()].life, 19);
+    }
+}
+
+/// Longbow attached after Dress Down came in is the newer effect, so the
+/// Forest keeps the ability (613.7). A save plays on at the target choice and
+/// with the ability on the stack.
+#[test]
+fn issue1540_longbow_attached_after_dress_down_still_works() {
+    for actor in [P0, P1] {
+        let shot = Action::ChooseTarget(Target::Player(actor.opponent()));
+        let mut state = game(actor);
+        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+        cast_life(&mut state, actor);
+        cast_dress_down(&mut state, actor);
+        equip_longbow(&mut state, actor, forest);
+        assert_eq!(saga_slots(&mut state, forest), [0]);
+        act(&mut state, Action::ActivateAbility(forest, 0));
+        assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+
+        let mut chosen = reload_mana_game(&state);
+        act(&mut chosen, shot);
+        next(&mut chosen);
+        assert_eq!(chosen.stack.len(), 1);
+        let mut resolved = reload_mana_game(&chosen);
+        settled(&mut resolved);
+        assert!(resolved.objects.get(forest).tapped);
+        assert_eq!(resolved.players[actor.opponent().index()].life, 19);
+    }
+}
