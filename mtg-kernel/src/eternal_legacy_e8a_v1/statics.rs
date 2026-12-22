@@ -91,7 +91,7 @@ pub(crate) fn land_type_sources<'a>(
 fn battlefield(state: &GameState) -> impl Iterator<Item = ObjectId> + '_ {
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
-        .flat_map(|player| state.players[player.index()].battlefield.iter().copied())
+        .flat_map(move |player| state.players[player.index()].battlefield.iter().copied())
 }
 
 /// Whether `object` is a face-up `name`, with or without its abilities.
@@ -271,7 +271,7 @@ pub(crate) fn lair_needing_color(state: &GameState) -> Option<ObjectId> {
     let id = crate::card_def::card_id_by_name(VALGAVOTHS_LAIR)?;
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
-        .flat_map(|player| state.players[player.index()].battlefield.iter().copied())
+        .flat_map(move |player| state.players[player.index()].battlefield.iter().copied())
         .find(|&object| {
             let live = state.objects.get(object);
             live.card_def == id
