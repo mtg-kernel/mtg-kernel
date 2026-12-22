@@ -22823,8 +22823,8 @@ fn native_validation_stage<T, E>(_stage: &'static str, result: Result<T, E>) -> 
     result
 }
 
-/// For hosted runs only, not for a pull request: the last lines in this file
-/// that stopped a game in this thread.
+// For hosted runs only, not for a pull request: the last lines in this file
+// that stopped a game in this thread.
 #[cfg(test)]
 thread_local! {
     static HALTS_1560: std::cell::RefCell<Vec<u32>> =

@@ -3732,6 +3732,102 @@ mod copied_permanent {
         panic!("\n{}", rows.join("\n"));
     }
 
+    /// For hosted runs only, not for a pull request: a spell from the Cube
+    /// asks for a choice while the engine hasn't read its last events. No
+    /// permanent is or was a copy. What triggers on them in a loaded game?
+    #[test]
+    fn rows1560_of_triggers_at_other_choices() {
+        let elves = "Llanowar Elves";
+        let mut rows = Vec::new();
+        for me in BOTH {
+            for (spell, color, donor) in [
+                ("Flash", ManaColor::U, "Thraben Inspector"),
+                ("Erode", ManaColor::W, "Skyclave Apparition"),
+                ("Brainstorm", ManaColor::U, "Orcish Bowmasters"),
+            ] {
+                let label = format!("{spell}, {donor}, {me:?}");
+                add_rows(&mut rows, &label, |rows| {
+                    let own = spell == "Flash";
+                    let mut hands = [vec![spell, elves], vec!["Lightning Bolt"]];
+                    hands[usize::from(!own)].push(donor);
+                    let (mut state, lists) = deal(me, &hands[0], &hands[1]);
+                    let holder = if own { me } else { me.opponent() };
+                    let donor = in_hand(&state, holder, donor);
+                    let elves = in_hand(&state, me, elves);
+                    put(&mut state, elves, Zone::Battlefield);
+                    if !own {
+                        // It exiles the Elves, or deals its damage to them.
+                        put(&mut state, donor, Zone::Battlefield);
+                        settle(&mut state, &[elves]);
+                        assert_ne!(state.objects.get(elves).zone, Zone::Battlefield);
+                    }
+                    let card = in_hand(&state, me, spell);
+                    float(&mut state, me, &[(color, 1), (ManaColor::C, 1)]);
+                    act(&mut state, Action::CastSpell(card)).unwrap();
+                    let decision = loop {
+                        let decision = advance_until_decision(&mut state);
+                        let priority = matches!(decision, Decision::CastSpellOrPass { .. });
+                        let unread = state.engine.event_log.iter().any(|event| {
+                            matches!(
+                                event,
+                                CommittedEvent::Draw { .. }
+                                    | CommittedEvent::ZoneChange {
+                                        from: Zone::Battlefield,
+                                        ..
+                                    }
+                                    | CommittedEvent::ZoneChange {
+                                        to: Zone::Battlefield,
+                                        ..
+                                    }
+                            )
+                        });
+                        if unread && !priority {
+                            break decision;
+                        }
+                        assert!(!priority || !state.stack.is_empty(), "no such choice");
+                        act(&mut state, reply(&decision, &[donor])).unwrap();
+                    };
+                    let template = import_template();
+                    let next = |state: GameState| {
+                        let mut game = FastActorSessionV1::import_infoset_with_surface_v1(
+                            &template, state, 0, None,
+                        );
+                        random::next_priority(&mut game)
+                    };
+                    let expected = next(state.clone());
+                    let decision: String = format!("{decision:?}").chars().take(60).collect();
+                    rows.push(format!("ROW {label}, {decision}: {expected:?}"));
+                    for (mode, export) in EXPORT_MODES {
+                        for viewer in BOTH {
+                            let input = token_input(&state, viewer, &lists);
+                            for history in [false, true] {
+                                let out = export(&input).map_err(|error| format!("{error:?}"));
+                                let out = out.and_then(|out| {
+                                    if history {
+                                        from_history(&state, out)
+                                    } else {
+                                        Ok(out)
+                                    }
+                                });
+                                let result = out.and_then(|out| next(out.state));
+                                let told = if result == expected {
+                                    "the same".to_string()
+                                } else {
+                                    format!("{result:?}")
+                                };
+                                let told: String = told.chars().take(400).collect();
+                                rows.push(format!(
+                                    "ROW {label}, {mode}, {viewer:?}, history {history}: {told}"
+                                ));
+                            }
+                        }
+                    }
+                });
+            }
+        }
+        panic!("\n{}", rows.join("\n"));
+    }
+
     /// For hosted runs only, not for a pull request: Curie deals combat damage
     /// and goes back to the hand, as a copy or never having been one.
     #[test]
@@ -5337,7 +5433,9 @@ mod copied_permanent {
 
         /// Plays to the next priority: ends a selection, keeps triggers in
         /// their order, or takes the first row. Returns what both players see.
-        fn next_priority(game: &mut FastActorSessionV1) -> Result<Vec<Vec<String>>, String> {
+        pub(super) fn next_priority(
+            game: &mut FastActorSessionV1,
+        ) -> Result<Vec<Vec<String>>, String> {
             for _ in 0..40 {
                 let FastActorResponseV1::Decision(decision) = game.current_response() else {
                     return Err("the game ends".into());
