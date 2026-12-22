@@ -461,18 +461,7 @@ pub(crate) fn project_for_export(
     viewer: PlayerId,
     visibility_v2: bool,
 ) -> ProjectionV1 {
-    let mut projection = project_versioned(state, journal, viewer, visibility_v2, true);
-    // A copy that is no token and ceased in a hand, a graveyard or exile
-    // (after Remand, for example) has no row in the payload: without its
-    // origin it would look like a card.
-    for (id, object) in state.objects.iter() {
-        if !object.v4.is_token && object.zone != Zone::Stack && ceased_copy_v1(state, id) {
-            let track = &mut projection.objects[id.0 as usize];
-            track.exists = false;
-            track.tracked = false;
-        }
-    }
-    projection
+    project_versioned(state, journal, viewer, visibility_v2, true)
 }
 
 /// Whether `id` is a spell copy, or the token one became, that no longer
