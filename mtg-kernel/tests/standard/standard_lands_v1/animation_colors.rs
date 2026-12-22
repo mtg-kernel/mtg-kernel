@@ -369,8 +369,8 @@ fn skrelv_allows_blue_vinestalk_to_block_until_it_turns_green_again() {
     }
 }
 
-/// An animated Reef with a second paid activation on the stack. Collector's
-/// Cage has just put Witness Protection on it in response.
+/// An animated Reef with more paid activations on the stack. Collector's Cage
+/// has just put Witness Protection on it in response.
 struct PendingReef {
     game: Replay,
     reef: ObjectId,
@@ -378,7 +378,12 @@ struct PendingReef {
     attached: u64,
 }
 
-fn reef_pending_under_witness(mut state: GameState, player: PlayerId) -> PendingReef {
+/// `waiting` of those activations are on the stack.
+fn reef_pending_under_witness(
+    mut state: GameState,
+    player: PlayerId,
+    waiting: usize,
+) -> PendingReef {
     let reef = put(&mut state, player, "Restless Reef", Zone::Battlefield);
     let one = put(&mut state, player, "Gingerbrute", Zone::Battlefield);
     let two = put(&mut state, player, "Gingerbrute", Zone::Battlefield);
@@ -408,8 +413,10 @@ fn reef_pending_under_witness(mut state: GameState, player: PlayerId) -> Pending
     game.animate(reef, REEF_MANA, &[]);
     game.colors(reef, &[U, B]);
     let first = game.live.objects.get(reef).v4.animation_timestamp.unwrap();
-    game.activate(reef, 0, REEF_MANA, None);
-    game.colors(reef, &[U, B]);
+    for _ in 0..waiting {
+        game.activate(reef, 0, REEF_MANA, None);
+        game.colors(reef, &[U, B]);
+    }
     let pending = game.live.stack.last().unwrap().v4.stack_item_id;
     game.activate(cage, 0, &[C], Some(two));
     assert!(game.live.objects.get(cage).tapped);
@@ -423,12 +430,12 @@ fn reef_pending_under_witness(mut state: GameState, player: PlayerId) -> Pending
     );
     game.act(Action::ChooseEffectBoolean(true));
     game.target(aura, reef);
-    assert_eq!(game.live.stack.len(), 2);
-    assert_eq!(game.live.stack[1].kind, StackItemKind::Spell);
-    assert_eq!(game.live.stack[1].source, aura);
+    assert_eq!(game.live.stack.len(), waiting + 1);
+    assert_eq!(game.live.stack[waiting].kind, StackItemKind::Spell);
+    assert_eq!(game.live.stack[waiting].source, aura);
     game.pass_both();
-    assert_eq!(game.live.stack.len(), 1);
-    assert_eq!(game.live.stack[0].v4.stack_item_id, pending);
+    assert_eq!(game.live.stack.len(), waiting);
+    assert_eq!(game.live.stack[waiting - 1].v4.stack_item_id, pending);
     assert!(game.live.objects.get(reef).attachments.contains(&aura));
     let attached = game.live.objects.get(aura).v4.layer_timestamp.unwrap();
     assert!(attached > first);
@@ -449,7 +456,7 @@ fn pending_reef_animation_sets_blue_black_after_hidden_witness_protection() {
             reef,
             aura,
             attached,
-        } = reef_pending_under_witness(ready_at(player, Step::Main1), player);
+        } = reef_pending_under_witness(ready_at(player, Step::Main1), player, 1);
         game.pass_both();
         assert!(game.live.stack.is_empty());
         assert!(game.live.objects.get(reef).attachments.contains(&aura));
@@ -477,7 +484,7 @@ fn issue1442_later_reef_activation_keeps_deathtouch_and_shark_over_witness_prote
             reef,
             aura,
             attached,
-        } = reef_pending_under_witness(state, player);
+        } = reef_pending_under_witness(state, player, 1);
         let generation = game.live.objects.get(reef).zone_change_count;
         let check = |game: &Replay, animated: bool| {
             for state in [&game.live, &game.restored] {
@@ -559,6 +566,66 @@ fn issue1442_later_reef_activation_keeps_deathtouch_and_shark_over_witness_prote
         assert_eq!(ended, None);
         check(&game, false);
         game.colors(reef, &[G, W]);
+    }
+}
+
+/// Tishana's Tidebinder counters another activation of the same Reef and
+/// takes its abilities. That is later than the animation, so the Shark has no
+/// deathtouch any more (CR 613.7) and Gurmag Angler survives it.
+#[test]
+fn issue1442_a_later_tidebinder_takes_deathtouch_from_a_reef_over_witness_protection() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let opponent = player.opponent();
+        let mut state = ready_at(player, Step::Main1);
+        let angler = put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
+        let tidebinder = put(&mut state, opponent, "Tishana's Tidebinder", Zone::Hand);
+        let PendingReef { mut game, reef, .. } = reef_pending_under_witness(state, player, 2);
+        let check = |game: &Replay, deathtouch: bool| {
+            for state in [&game.live, &game.restored] {
+                assert_eq!(
+                    engine::has_effective_keyword(state, reef, Keywords::DEATHTOUCH),
+                    deathtouch
+                );
+                assert_eq!(
+                    engine::effective_keywords(state, reef, Keywords::DEATHTOUCH)
+                        .has(Keywords::DEATHTOUCH),
+                    deathtouch
+                );
+                assert!(engine::effective_subtype_ids(state, reef)
+                    .contains(&Subtype::Shark.stable_id()));
+                assert_eq!(engine::effective_power(state, reef), 4);
+                assert_eq!(engine::effective_toughness(state, reef), 4);
+            }
+        };
+        game.pass_both();
+        assert_eq!(game.live.stack.len(), 1);
+        check(&game, true);
+
+        let waiting = Target::StackItem(game.live.stack[0].v4.stack_item_id);
+        game.act(Action::Pass);
+        game.float(opponent, &[C, C, U]);
+        game.act(Action::CastSpell(tidebinder));
+        assert_eq!(pool(&game.live, opponent), [0; 6]);
+        game.pass_both();
+        assert!(matches!(&game.decision,
+            Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&waiting)
+        ));
+        game.act(Action::ChooseTarget(waiting));
+        game.pass_both();
+        assert!(game.live.stack.is_empty());
+        check(&game, false);
+
+        game.pass_both(); // Beginning of combat.
+        game.pass_both(); // Declare attackers.
+        game.act(Action::DeclareAttackers(vec![reef]));
+        game.pass_both();
+        game.act(Action::DeclareBlockers(vec![(angler, reef)]));
+        game.pass_both();
+        for state in [&game.live, &game.restored] {
+            assert_eq!(state.objects.get(reef).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(angler).zone, Zone::Battlefield);
+            assert_eq!(state.objects.get(angler).damage, 4);
+        }
     }
 }
 

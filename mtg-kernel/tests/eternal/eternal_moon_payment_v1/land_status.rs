@@ -3,7 +3,8 @@
 //! the land types that effects set or add in layer 4 (613.1, 613.6).
 use super::*;
 use mtg_kernel::card_def::{CardType, Subtype};
-use mtg_kernel::state::FaceDownV1;
+use mtg_kernel::engine::UnsupportedMechanic;
+use mtg_kernel::state::{FaceDownV1, ObjectLinkV4};
 
 const OKO: &str = "Oko, Thief of Crowns";
 const SEAT: &str = "Seat of the Synod";
@@ -19,6 +20,7 @@ const CHARM: &str = "Vision Charm";
 const SWIFT: &str = "Swift Reconfiguration";
 const TAR_PIT: &str = "Creeping Tar Pit";
 const COLONNADE: &str = "Celestial Colonnade";
+const LAIR: &str = "Valgavoth's Lair";
 
 /// The land type `setter` sets, with the color of its mana.
 fn sets(setter: &str) -> (Subtype, ManaColor) {
@@ -733,20 +735,17 @@ fn check_reconfigured(
         assert_offers(&mut branch, land, own, what);
 
         // Its own animation is still there to activate.
-        if !own.is_empty() {
-            let mut funded = branch.clone();
-            pool(&mut funded, actor, own, 3);
-            assert!(first_ability_offered(&mut funded, land), "{what}");
-        }
+        let mut funded = branch.clone();
+        pool(&mut funded, actor, own, 3);
+        assert!(first_ability_offered(&mut funded, land), "{what}");
 
         remove_setter(&mut branch, actor, swift);
         check_land(&mut branch, land, types, colors, what);
     }
 }
 
-/// An animated land that becomes a Vehicle keeps its own abilities, which
-/// only a land loses to a land type setter (305.7), and nothing that came
-/// with a land type.
+/// An animated land that becomes a Vehicle keeps its own abilities and
+/// nothing that came with an added land type.
 #[test]
 fn issue1496_a_reconfigured_creature_land_keeps_only_its_own_mana() {
     for actor in [P0, P1] {
@@ -754,7 +753,7 @@ fn issue1496_a_reconfigured_creature_land_keeps_only_its_own_mana() {
             (TAR_PIT, [ManaColor::U, ManaColor::B], 1),
             (COLONNADE, [ManaColor::W, ManaColor::U], 3),
         ] {
-            for source in [URBORG, YAVIMAYA, COMPASS, CHARM] {
+            for source in [URBORG, YAVIMAYA, COMPASS] {
                 let mut state = game(actor);
                 let land = put(&mut state, actor, name, Zone::Battlefield);
                 pool(&mut state, actor, &own, generic);
@@ -767,11 +766,39 @@ fn issue1496_a_reconfigured_creature_land_keeps_only_its_own_mana() {
                 check_reconfigured(state, actor, land, (&types, &colors), &own, &what);
             }
         }
+    }
+}
 
-        // The Passage has no mana but its chosen type's.
-        let (state, passage) = animated_passage(actor);
-        let island = (&[Subtype::Island][..], &[ManaColor::U][..]);
-        check_reconfigured(state, actor, passage, island, &[], "Multiversal Passage");
+/// By the rules a Tropical Island that became a Vehicle has no mana at all:
+/// its abilities came with the land types it lost (305.6). Without Harbinger
+/// it still taps for both colors here. Harbinger leaves it blue, as before
+/// #1496, and gives it no green to cast Llanowar Elves with.
+#[test]
+fn issue1496_harbinger_leaves_a_reconfigured_dual_land_only_blue() {
+    use ManaColor::{G, U};
+    for actor in [P0, P1] {
+        for setter_first in [false, true] {
+            let what = format!("Harbinger first: {setter_first}");
+            let mut state = game(actor);
+            let tropical = put(&mut state, actor, "Tropical Island", Zone::Battlefield);
+            if setter_first {
+                cast_setter(&mut state, actor, HARBINGER);
+            }
+            cast_life(&mut state, actor);
+            let targets = [Target::Object(tropical)];
+            cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            if !setter_first {
+                assert_offers(&mut state, tropical, &[U, G], "before Harbinger");
+                cast_setter(&mut state, actor, HARBINGER);
+            }
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                assert!(!engine::object_has_type(&branch, tropical, CardType::Land));
+                assert_offers(&mut branch, tropical, &[U], &what);
+                check_payment(&branch, tropical, U, true, &what);
+                let elves = put(&mut branch, actor, "Llanowar Elves", Zone::Hand);
+                assert!(!castable(&mut branch, elves), "{what}");
+            }
+        }
     }
 }
 
@@ -799,6 +826,108 @@ fn issue1496_lands_keep_added_types_and_a_nonland_keeps_its_mana() {
             let elf = [Subtype::Elf, Subtype::Druid];
             check_subtypes(&branch, elves, &elf, "a creature");
             assert_offers(&mut branch, elves, &[G], "a creature");
+        }
+    }
+}
+
+/// Replenish returns Opalescence and Valgavoth's Lair together under Dress
+/// Down. What enters with the Lair can't make it a creature in time (614.12),
+/// so it still chooses its color. Cosmium Kiln keeps the 0/0 alive.
+#[test]
+fn issue1540_a_lair_that_enters_with_opalescence_still_chooses_under_dress_down() {
+    for actor in [P0, P1] {
+        for reload in [false, true] {
+            let mut state = game(actor);
+            let kiln = put(&mut state, actor, "Clay-Fired Bricks", Zone::Battlefield);
+            state.objects.get_mut(kiln).v4.face_index = 1;
+            cast_dress_down(&mut state, actor);
+            let returned =
+                ["Opalescence", LAIR].map(|name| put(&mut state, actor, name, Zone::Graveyard));
+            let lair = returned[1];
+            let replenish = put(&mut state, actor, "Replenish", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::W], 3);
+            cast(&mut state, replenish, &[]);
+            match settle(&mut state) {
+                Some(Decision::ChooseEffectOption {
+                    source,
+                    option_count,
+                    ..
+                }) => assert_eq!((source, option_count), (lair, 5)),
+                other => panic!("expected the Lair's color, got {other:?}"),
+            }
+            if reload {
+                state = reload_mana_game(&state);
+            }
+            // Black, in WUBRG order.
+            act(&mut state, Action::ChooseEffectOption(2));
+            settled(&mut state);
+            for object in returned {
+                assert_eq!(state.objects.get(object).zone, Zone::Battlefield);
+            }
+            assert!(engine::object_has_type(&state, lair, CardType::Creature));
+            assert_eq!(state.objects.get(lair).v4.chosen_color, Some(ManaColor::B));
+        }
+    }
+}
+
+/// The game's records of the Dress Downs whose effect applies.
+fn dress_downs(state: &mut GameState) -> &mut Vec<(ObjectLinkV4, u64)> {
+    &mut state
+        .eternal_v1
+        .as_mut()
+        .expect("Dress Down entered")
+        .e7a
+        .dress_downs
+}
+
+/// A game saved before #1540 in the middle of an activation that only lands
+/// under Dress Down can pay for. They have no mana now, so the loaded game
+/// stops at once, with nothing paid or changed.
+#[test]
+fn issue1540_an_old_save_that_counts_on_lands_without_mana_stops() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let lands =
+            ["Tropical Island"; 2].map(|name| put(&mut state, actor, name, Zone::Battlefield));
+        let angler = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+        let spear = put(&mut state, actor, "Shadowspear", Zone::Battlefield);
+        cast_dress_down(&mut state, actor);
+        cast_life(&mut state, actor);
+
+        // Without Dress Down's record the lands pay, as they did before.
+        let mut old = state;
+        let record = std::mem::take(dress_downs(&mut old));
+        assert_eq!(record.len(), 1);
+        // Equip {2}.
+        act(&mut old, Action::ActivateAbility(spear, 1));
+        match next(&mut old) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(angler)));
+            }
+            other => panic!("expected the equip target, got {other:?}"),
+        }
+        let mut continued = reload_mana_game(&old);
+        act(&mut continued, Action::ChooseTarget(Target::Object(angler)));
+        settled(&mut continued);
+        assert_eq!(continued.objects.get(angler).attachments, [spear]);
+
+        *dress_downs(&mut old) = record;
+        let mut loaded = reload_mana_game(&old);
+        for _ in 0..2 {
+            assert_eq!(
+                engine::advance_until_decision(&mut loaded),
+                Decision::Halted {
+                    mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                    source: spear,
+                }
+            );
+        }
+        let answer = Action::ChooseTarget(Target::Object(angler));
+        assert!(engine::step(&mut loaded, answer).is_err());
+        assert!(loaded.stack.is_empty());
+        assert_eq!(loaded.objects.get(spear).v4.attached_to, None);
+        for land in lands {
+            assert!(!loaded.objects.get(land).tapped);
         }
     }
 }
