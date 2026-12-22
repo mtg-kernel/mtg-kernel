@@ -1267,6 +1267,8 @@ mod phasing {
     }
 
     /// Ghost Vacuum that phased out and in still returns the card it exiled.
+    /// A card that left exile meanwhile is a new object and stays where it is,
+    /// also if it was exiled again (607.2a).
     #[test]
     fn issue1542_ghost_vacuum_returns_its_card_after_phasing() {
         for owner in SEATS {
@@ -1275,21 +1277,29 @@ mod phasing {
                 let mut state = main_of(owner);
                 let vacuum = put(&mut state, owner, VACUUM, Zone::Battlefield);
                 let angler = put(&mut state, other, "Gurmag Angler", Zone::Graveyard);
+                let elves = put(&mut state, other, "Llanowar Elves", Zone::Graveyard);
                 vacuum_exile(&mut state, vacuum, angler);
+                vacuum_exile(&mut state, vacuum, elves);
                 if turn == other {
                     next_main(&mut state, other);
                 }
                 phase_out(&mut state, other, vacuum);
                 for mut game in [state.clone(), restored(&state)] {
+                    to_graveyard(&mut game, elves);
+                    let again = ProposedEvent::zone_change(elves, Zone::Exile);
+                    event::propose_and_commit(&mut game, again);
                     if turn == owner {
                         next_main(&mut game, other);
                     }
                     phases_in(&mut game, owner, vacuum);
+                    let exiles = read_state(&game).map(|s1g| s1g.vacuum_exiles.len());
+                    assert_eq!(exiles, Some(1));
                     vacuum_return(&mut game, vacuum);
                     assert_eq!(zone(&game, vacuum), Zone::Graveyard);
                     // Without the fix the card stays in exile.
                     assert_eq!(zone(&game, angler), Zone::Battlefield);
                     assert_eq!(power_toughness(&game, angler), (1, 1));
+                    assert_eq!(zone(&game, elves), Zone::Exile);
                 }
             }
         }

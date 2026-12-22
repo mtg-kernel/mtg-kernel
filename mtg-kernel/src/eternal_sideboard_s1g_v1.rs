@@ -35,7 +35,9 @@ use crate::eternal_legacy_e9a_v1::TurnV1;
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
-use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::state::{
+    battlefield_incarnation_holds, AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone,
+};
 use crate::step_bound_v1::{BoundCrossedV1, ChargeV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
@@ -731,7 +733,8 @@ pub(crate) fn delayed_triggers(
 /// As each turn begins the stack is empty, so the records of incarnations
 /// that left their zones are dropped: Alpine Moon's names, Ghost Vacuum's
 /// exiles and Spirits, and Drop of Honey's triggered state once its trigger
-/// left the stack.
+/// left the stack. A phased-out Moon, Vacuum or Spirit hasn't left and keeps
+/// its record (702.26d).
 pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
     let Some(s1g) = read_state(state) else {
         return;
@@ -743,21 +746,21 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
         .alpine_names
         .iter()
         .copied()
-        .filter(|&(moon, _)| link_live_in(state, moon, Zone::Battlefield))
+        .filter(|&(moon, _)| battlefield_incarnation_holds(state, moon))
         .collect::<Vec<_>>();
     let vacuum_exiles = s1g
         .vacuum_exiles
         .iter()
         .copied()
         .filter(|&(vacuum, card)| {
-            link_live_in(state, vacuum, Zone::Battlefield) && link_live_in(state, card, Zone::Exile)
+            battlefield_incarnation_holds(state, vacuum) && link_live_in(state, card, Zone::Exile)
         })
         .collect::<Vec<_>>();
     let spirits = s1g
         .spirits
         .iter()
         .copied()
-        .filter(|&(entry, _)| link_live_in(state, entry, Zone::Battlefield))
+        .filter(|&(entry, _)| battlefield_incarnation_holds(state, entry))
         .collect::<Vec<_>>();
     let honey_triggered = s1g
         .honey_triggered
