@@ -563,28 +563,24 @@ pub(crate) fn token_doubler_count_before(
     let mut moved = std::collections::BTreeSet::new();
     let mut count = 0;
     for row in state.engine.event_history.range_v2(at..).iter() {
-        match *row {
-            CommittedEvent::ZoneChange {
-                object,
-                from,
-                controller_before,
-                ..
-            } => {
-                let left = moved.insert(object)
-                    && from == Zone::Battlefield
-                    && controller_before == controller
-                    && state.objects.try_get(object).is_some_and(|card| {
-                        CARD_DEFS
-                            .get(usize::from(card.card_def))
-                            .is_some_and(|def| def.name == ELSPETH)
-                    });
-                count += usize::from(left);
-            }
-            CommittedEvent::CreateToken { object, .. } => {
-                moved.insert(object);
-            }
-            _ => {}
-        }
+        let CommittedEvent::ZoneChange {
+            object,
+            from,
+            controller_before,
+            ..
+        } = *row
+        else {
+            continue;
+        };
+        let left = moved.insert(object)
+            && from == Zone::Battlefield
+            && controller_before == controller
+            && state.objects.try_get(object).is_some_and(|card| {
+                CARD_DEFS
+                    .get(usize::from(card.card_def))
+                    .is_some_and(|def| def.name == ELSPETH)
+            });
+        count += usize::from(left);
     }
     let stayed = battlefield_objects(state).into_iter().filter(|object| {
         !moved.contains(object)

@@ -22,15 +22,10 @@ fn opens_response_attempt(
     history: &[CommittedEvent],
     row: &CommittedEvent,
 ) -> Option<bool> {
-    let journal = match row {
-        CommittedEvent::SpellCast { .. }
-        | CommittedEvent::ZoneChange {
-            from: Zone::Stack, ..
-        } => return Some(false),
-        CommittedEvent::EternalOwnedDrawV1 { journal } => journal.as_ref(),
-        _ => return None,
+    let CommittedEvent::EternalOwnedDrawV1 { journal } = row else {
+        return None;
     };
-    let owner = match journal {
+    let owner = match journal.as_ref() {
         JournalV1::DrawAttemptV1 { item: owner, .. } => Some(*owner),
         JournalV1::GeneratedDrawV1 { .. } | JournalV1::DrawInputBatchV1 { .. } => None,
         // A native draw records each attempt's end. The next one follows
@@ -59,20 +54,40 @@ fn opens_response_attempt(
 }
 
 /// Where the draws of a spell cast at `cast` can begin: after the last
-/// response spell that was cast above it and has left the stack. Any other
-/// departure proves nothing.
+/// response that was cast or copied above it and has left the stack. A copy
+/// and a prepared spell leave it without a zone change. Any other departure
+/// proves nothing.
 fn after_cast_responses(history: &[CommittedEvent], cast: usize) -> usize {
     let mut responses: Vec<ObjectId> = Vec::new();
+    let mut cast_items: Vec<StackItemId> = Vec::new();
     let mut start = cast + 1;
     for (at, row) in history.iter().enumerate().skip(cast + 1) {
-        match row {
-            CommittedEvent::SpellCast { spell, .. } => responses.push(*spell),
+        let left = match row {
+            CommittedEvent::SpellCast { spell, .. } => {
+                responses.push(*spell);
+                // The receipt right before a cast names its stack identity.
+                if let CommittedEvent::PublishedCastIdentityV1 { receipt } = &history[at - 1] {
+                    cast_items.push(receipt.stack_item_id);
+                }
+                false
+            }
+            CommittedEvent::SpellCopyCreatedV1 { copy, .. } => {
+                responses.push(*copy);
+                false
+            }
             CommittedEvent::ZoneChange {
                 object,
                 from: Zone::Stack,
                 ..
-            } if responses.contains(object) => start = at + 1,
-            _ => {}
+            }
+            | CommittedEvent::SpellCopyCeasedV1 { copy: object, .. } => responses.contains(object),
+            CommittedEvent::PrepareCopyCeasedV1 { stack_item_id } => {
+                cast_items.contains(stack_item_id)
+            }
+            _ => false,
+        };
+        if left {
+            start = at + 1;
         }
     }
     start
@@ -381,14 +396,11 @@ pub(crate) fn visit_attempts(
         }
         if let Some(opens) = response_attempt(row) {
             responding = opens;
+            extra_results = 0;
             if opens {
                 one_draw = makes_one_draw(row);
                 mill = None;
                 milled = 0;
-            }
-            if opens || responded {
-                extra_results = 0;
-                responded = false;
             }
         }
         let attempt = match row {
@@ -437,6 +449,18 @@ pub(crate) fn visit_attempts(
                 } else {
                     None
                 }
+            }
+            // The other player's draw, dredge or Treasure is the result of
+            // the attempt that is open, too.
+            CommittedEvent::Draw { .. }
+            | CommittedEvent::CreateToken { .. }
+            | CommittedEvent::ZoneChange {
+                from: Zone::Graveyard,
+                to: Zone::Hand,
+                ..
+            } => {
+                responding = false;
+                continue;
             }
             _ => continue,
         };
