@@ -3411,6 +3411,63 @@ mod copied_permanent {
         panic!("\n{}", rows.join("\n"));
     }
 
+    /// For hosted runs only, not for a pull request: Curie deals combat damage
+    /// and goes back to the hand, as a copy or never having been one.
+    #[test]
+    fn rows1560_of_curie_after_combat() {
+        let mut rows = Vec::new();
+        for me in BOTH {
+            for copied in [false, true] {
+                add_rows(&mut rows, &format!("Curie, {me:?}, {copied}"), |rows| {
+                    let opponent = me.opponent();
+                    let [curie, enforcer] = By::Curie.cards();
+                    let (mut state, lists) = deal(me, &[curie, enforcer], &["Lightning Bolt"]);
+                    let [card, donor] = [curie, enforcer].map(|name| in_hand(&state, me, name));
+                    for id in [card, donor] {
+                        put(&mut state, id, Zone::Battlefield);
+                    }
+                    settle(&mut state, &[]);
+                    if copied {
+                        activate(&mut state, me, card, &BLUE, &[donor]);
+                        assert_eq!(shown(&state, card), enforcer);
+                    }
+                    pass_turns(&mut state, 2, &[]);
+                    while state.players[opponent.index()].life == 20 {
+                        let decision = advance_until_decision(&mut state);
+                        let action = match &decision {
+                            Decision::DeclareAttackers { .. } => {
+                                Action::DeclareAttackers(vec![card])
+                            }
+                            _ => reply(&decision, &[]),
+                        };
+                        act(&mut state, action).unwrap();
+                    }
+                    settle(&mut state, &[]);
+                    let mut left = state.clone();
+                    put(&mut left, card, Zone::Hand);
+                    settle(&mut left, &[]);
+                    for (when, state) in [("after combat", state), ("back in hand", left)] {
+                        for viewer in BOTH {
+                            let input = token_input(&state, viewer, &lists);
+                            let mut results = std::collections::BTreeSet::new();
+                            for (_, export) in EXPORT_MODES {
+                                results.insert(match export(&input) {
+                                    Ok(_) => "exports".to_string(),
+                                    Err(error) => random::refusal(&error, &input),
+                                });
+                            }
+                            rows.push(format!(
+                                "ROW Curie of {me:?}, copied {copied}, {when}, {viewer:?}: \
+                                 {results:?}"
+                            ));
+                        }
+                    }
+                });
+            }
+        }
+        panic!("\n{}", rows.join("\n"));
+    }
+
     /// For hosted runs only, not for a pull request: which cards keep a
     /// record that names them in a hand, so that the opponent's exports
     /// refuse? In some rows the card was a copy.
@@ -3585,7 +3642,7 @@ mod copied_permanent {
     mod random {
         use super::*;
         use crate::ids::OBJECT_ID_TAG_PREFIX_V1;
-        use crate::infoset_v1::export::{contract_pins, refusal_diagnostics_v1};
+        use crate::infoset_v1::export::{contract_pins, refusal_diagnostics_v1, seam_refs_v1};
         use crate::infoset_v1::harness::{
             ac3_check, local_menu, move_objects, native_action, outcome, seat, swap_objects, view,
         };
@@ -3778,6 +3835,16 @@ mod copied_permanent {
             let saved = tagged_value(input.state);
             let found = refusal_diagnostics_v1(input);
             let mut at = BTreeSet::new();
+            if text.contains("reveal rule only") {
+                let refs = seam_refs_v1(input.state, input.viewer);
+                let first = refs.first().cloned().unwrap_or_default();
+                let number = first.split("object ").nth(1);
+                let number = number.and_then(|rest| rest.split(' ').next());
+                let tag = format!("{OBJECT_ID_TAG_PREFIX_V1}{}", number.unwrap_or("?"));
+                places(&saved, &tag, "", &mut at);
+                let first: String = first.chars().filter(|c| !c.is_ascii_digit()).collect();
+                return format!("{text} {first} {at:?}");
+            }
             for row in found["untracked_live_refs"]
                 .as_array()
                 .into_iter()
@@ -3987,6 +4054,17 @@ mod copied_permanent {
                 .collect()
         }
 
+        /// The card names that players chose for Pithing Needle. Everyone
+        /// hears them, but neither the view nor the history holds them, and
+        /// the same choice can mean another name if the hands differ.
+        fn chosen_names(game: &FastActorSessionV1) -> Vec<u16> {
+            let eternal = game.game_state().eternal_v1.as_ref();
+            eternal.map_or(Vec::new(), |eternal| {
+                let rows = &eternal.lurrus.needle_names;
+                rows.iter().map(|(_, name)| *name).collect()
+            })
+        }
+
         /// What an export gives, in words.
         fn told(
             result: &Result<InfosetV1, ExportErrorV1>,
@@ -4143,16 +4221,29 @@ mod copied_permanent {
                             }
                         }
                     }
-                    if live_copies(state) > 0 && loaded < 3 && rng.next_u64().is_multiple_of(5) {
-                        loaded += 1;
+                    let load =
+                        live_copies(state) > 0 && loaded < 3 && rng.next_u64().is_multiple_of(5);
+                    loaded += usize::from(load);
+                    let waits = !old.is_empty()
+                        && crate::eternal_cube_c8b_v1::entry_choice_decision(state).is_some();
+                    if load || waits {
+                        let what = if waits {
+                            "loaded at a later copy's choice"
+                        } else {
+                            "loaded with a copy"
+                        };
                         for (mode, export) in [EXPORT_MODES[0], EXPORT_MODES[3]] {
-                            let Ok(out) = export_now(&game, viewer, lists, export) else {
-                                tally.add(format!("loaded with a copy, {mode}: not exported"));
-                                continue;
+                            let out = match export_now(&game, viewer, lists, export) {
+                                Ok(out) => out,
+                                refused => {
+                                    let words = told(&refused, &game, viewer, lists);
+                                    tally.add(format!("{what}, {mode}: {words}"));
+                                    continue;
+                                }
                             };
                             match ac3_check(&game, &out, seed ^ at as u64) {
                                 Ok(()) => {
-                                    tally.add(format!("loaded with a copy, {mode}: plays on"));
+                                    tally.add(format!("{what}, {mode}: plays on"));
                                 }
                                 Err(error) => {
                                     let first = serde_json::to_value(&rows[0]).unwrap();
@@ -4162,7 +4253,7 @@ mod copied_permanent {
                                         let object = state.objects.get(id);
                                         (CARD_DEFS[usize::from(object.card_def)].name, object.zone)
                                     });
-                                    tally.add(format!("loaded with a copy, {mode}: differs"));
+                                    tally.add(format!("{what}, {mode}: differs"));
                                     tally.note(format!(
                                         "seed {seed}, decision {at}, {viewer:?}, {mode}, loaded, \
                                          {} of {source:?}: {error}",
@@ -4238,6 +4329,10 @@ mod copied_permanent {
                     }
                     if views[0] != views[1] {
                         end = "the viewer sees a difference";
+                        break;
+                    }
+                    if chosen_names(&one) != chosen_names(&two) {
+                        end = "the viewer heard another chosen name";
                         break;
                     }
                     let copies = live_copies(one.game_state());
