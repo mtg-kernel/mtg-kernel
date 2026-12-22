@@ -1,6 +1,6 @@
 // Exact orders of events around an update of the Play page. A real browser
-// can't be stopped at a chosen moment, so the real sw.js runs here against
-// small stand-ins for the browser's storage, locks and list of versions.
+// can't be stopped at a chosen moment, so the real sw.js runs here against a
+// small stand-in for the browser's storage.
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
@@ -9,17 +9,17 @@ import { runInNewContext } from "node:vm";
 const source = await readFile(new URL("../../site/play/sw.js", import.meta.url), "utf8");
 const scope = "https://play.test/play/";
 const prefix = "mtgk-play-" + scope + "-";
-const newest = prefix + "newest";
 
 function browser() {
   const stored = new Map();
+  // The browser's list of versions stays empty unless a test fills it, so the
+  // other tests show what is safe even before an update appears there. `during`
+  // lets a test do something while an install downloads or writes its own list.
   const registration = { scope, installing: null, waiting: null };
-  const world = { stored, registration, time: 1e12, meanwhile: {} };
-
-  // Lets a test do something while a worker waits for this storage call.
-  const pause = async call => {
-    const event = world.meanwhile[call];
-    delete world.meanwhile[call];
+  const world = { stored, registration, during: {} };
+  const pause = async step => {
+    const event = world.during[step];
+    delete world.during[step];
     await event?.();
   };
   // Deleting a cache only removes its name, as in a browser. A download can go
@@ -30,36 +30,20 @@ function browser() {
       const files = stored.get(name);
       return {
         async addAll(requests) {
-          await pause("addAll");
+          await pause("download");
           for (const request of requests) files.set(request.url, "file");
         },
-        async put(url, response) { files.set(url, await response.text()); },
+        async put(url, response) {
+          await pause("list");
+          files.set(url, await response.text());
+        },
+        async match(url) { return files.has(url) ? new Response(files.get(url)) : undefined; },
+        async delete(url) { return files.delete(url); },
       };
     },
-    async match(url, { cacheName }) {
-      const text = stored.get(cacheName)?.get(url);
-      await pause("match");
-      return text === undefined ? undefined : new Response(text);
-    },
-    async keys() {
-      await pause("keys");
-      const names = [...stored.keys()];
-      await pause("names found");
-      return names;
-    },
+    async has(name) { return stored.has(name); },
+    async keys() { return [...stored.keys()]; },
     async delete(name) { return stored.delete(name); },
-  };
-  let requests = 0;
-  let last = Promise.resolve();
-  const locks = {
-    async request(name, options, work = options) {
-      if (options.ifAvailable && requests) return work(null);
-      requests++;
-      const turn = last;
-      const result = turn.then(() => work({ name }));
-      last = result.catch(() => {}).then(() => { requests--; });
-      return result;
-    },
   };
 
   world.worker = version => {
@@ -70,7 +54,7 @@ function browser() {
         clients: { claim: async () => {} },
         addEventListener: (type, handler) => { handlers[type] = handler; },
       },
-      caches, navigator: { locks }, Request, Response, URL, Date: { now: () => world.time },
+      caches, Request, Response, URL,
     });
     const send = async (type, details) => {
       const work = [];
@@ -83,102 +67,109 @@ function browser() {
       opens: () => send("fetch", { request: { mode: "navigate", method: "GET", url: scope + "?from=bookmark" } }),
     };
   };
-  // The worker before this one takes no turns and leaves no note.
-  world.oldInstall = async (version, download) => {
-    const cache = await caches.open(prefix + version);
-    await download;
-    await cache.addAll([{ url: scope }]);
+  // The worker before this one removes every other version when it takes over.
+  world.oldActivate = version => {
+    for (const name of [...stored.keys()]) if (name.startsWith(prefix) && name !== prefix + version) stored.delete(name);
   };
-  world.versions = () => [...stored.keys()].filter(name => name !== newest).map(name => name.replace(prefix, "")).sort();
+  world.versions = () => [...stored.keys()].map(name => name.replace(prefix, "")).sort();
   world.complete = version => stored.get(prefix + version)?.has(scope) ?? false;
   return world;
 }
 
-// Version "a" is in charge, and its own install is long over.
-async function running() {
+// Version "a" is in charge, and "b" is waiting to replace it.
+async function waiting() {
   const world = browser();
   const a = world.worker("a");
   await a.install();
-  world.time += 3600000;
-  return { world, a };
+  await a.activate();
+  const b = world.worker("b");
+  await b.install();
+  await a.opens();
+  assert(world.complete("a") && world.complete("b"), "the running game and the update both need their files");
+  return { world, a, b };
 }
 
-test("an install leaves its name and the time once its files are stored", async () => {
-  const { world } = await running();
-  world.meanwhile.addAll = () => assert.equal(JSON.parse(world.stored.get(newest).get(scope)).version, "a");
-  await world.worker("b").install();
-  assert.deepEqual(JSON.parse(world.stored.get(newest).get(scope)), { version: "b", time: world.time });
+test("the version that takes over removes only older files of the same page", async () => {
+  const world = browser();
+  for (const name of ["someone-elses-cache", prefix + "beta/-a", prefix + "left behind"]) world.stored.set(name, new Map());
+  await world.worker("a").install();
+  const b = world.worker("b");
+  await b.install();
+  await b.activate();
+  assert.deepEqual(world.versions(), ["b", "beta/-a", "someone-elses-cache"]);
   assert(world.complete("b"));
 });
 
-test("a version keeps a waiting update that left no note", async () => {
-  const { world, a } = await running();
-  await world.oldInstall("old");
-  world.registration.waiting = {};
-  await a.opens();
-  assert(world.complete("old"));
+test("a version that took over without an activate event cleans up on the first visit", async () => {
+  const { world, b } = await waiting();
+  await b.opens();
+  assert.deepEqual(world.versions(), ["b"]);
 });
 
-test("a version keeps an update that starts while the cleanup runs", async () => {
-  for (const moment of ["match", "keys", "names found"]) {
-    const { world, a } = await running();
-    let finishDownload, installed;
-    const download = new Promise(resolve => { finishDownload = resolve; });
-    world.meanwhile[moment] = () => {
-      world.registration.installing = {};
-      installed = world.oldInstall("old", download);
-    };
+test("a version keeps every file that is stored after its own install", async () => {
+  const { world, b } = await waiting();
+  const c = world.worker("c");
+  // "b" takes over while "c" downloads. The first try then fails.
+  world.during.download = async () => {
+    await b.activate();
+    await b.opens();
+    throw new Error("offline");
+  };
+  await assert.rejects(c.install(), /offline/);
+  assert.deepEqual(world.versions(), ["b", "c"], "only the older files go");
+  world.during.download = () => b.opens();
+  await c.install();
+  await b.opens();
+  assert(world.complete("b") && world.complete("c"));
+  await c.activate();
+  assert.deepEqual(world.versions(), ["c"]);
+});
+
+test("the site can go back to an earlier version", async () => {
+  const { world, a, b } = await waiting();
+  await b.activate();
+  assert.deepEqual(world.versions(), ["b"]);
+  world.during.download = () => b.opens();
+  await a.install();
+  await b.opens();
+  assert(world.complete("a") && world.complete("b"));
+  await a.activate();
+  assert.deepEqual(world.versions(), ["a"]);
+});
+
+test("a version that comes back keeps its files while the browser lists it", async () => {
+  for (const state of ["installing", "waiting"]) {
+    const { world, a, b } = await waiting();
+    // The running version is installed again, so its list names "b".
+    await a.install();
+    await b.install();
+    world.registration[state] = {};
     await a.opens();
-    finishDownload();
-    await installed;
-    assert(world.complete("old"), "started during " + moment);
+    assert(world.complete("a") && world.complete("b"), state);
+    world.registration[state] = null;
+    await b.activate();
+    assert.deepEqual(world.versions(), ["b"]);
   }
 });
 
-test("a finished update that the browser doesn't show yet is safe for a minute", async () => {
-  const { world, a } = await running();
-  await world.worker("b").install();
-  world.time += 59999;
+test("a failed return to the running version doesn't cost the waiting one its files", async () => {
+  const { world, a, b } = await waiting();
+  world.during.download = () => { throw new Error("offline"); };
+  await assert.rejects(world.worker("a").install(), /offline/);
   await a.opens();
-  assert(world.complete("b"));
-  // Without a waiting update, that install never ended. Its files go.
-  world.time += 1;
-  await a.opens();
-  assert.deepEqual(world.versions(), ["a"]);
-});
-
-test("a missing note doesn't stop the cleanup", async () => {
-  const { world, a } = await running();
-  await world.oldInstall("left behind");
-  world.stored.delete(newest);
-  await a.opens();
-  assert.deepEqual(world.versions(), ["a"]);
-});
-
-test("a cleanup leaves a download alone, and a download waits for a cleanup", async () => {
-  // The browser's list stays empty here, so that only the turns can help.
-  const { world, a } = await running();
-  const b = world.worker("b");
-  world.meanwhile.addAll = async () => {
-    await a.activate();
-    await a.opens();
-    throw new Error("offline");
-  };
-  await assert.rejects(b.install(), /offline/);
-  assert.deepEqual(world.versions(), ["a", "b"], "the failed try leaves its cache behind");
-
-  let secondTry;
-  world.meanwhile["names found"] = () => { secondTry = b.install(); };
-  await a.opens();
-  await secondTry;
-  assert(world.complete("b"));
-});
-
-test("the version that takes over removes only older files of the same page", async () => {
-  const { world } = await running();
-  const b = world.worker("b");
-  await b.install();
-  for (const name of ["someone-elses-cache", prefix + "beta/-a"]) world.stored.set(name, new Map());
+  assert(world.complete("a") && world.complete("b"));
   await b.activate();
-  assert.deepEqual(world.versions(), ["b", "beta/-a", "someone-elses-cache"]);
+  assert.deepEqual(world.versions(), ["b"]);
+});
+
+test("an install fails if an older version removed its files, and works the next time", async () => {
+  for (const step of ["download", "list"]) {
+    const { world } = await waiting();
+    const c = world.worker("c");
+    world.during[step] = () => world.oldActivate("b");
+    await assert.rejects(c.install(), /removed/, step);
+    assert.deepEqual(world.versions(), ["b"]);
+    await c.install();
+    assert(world.complete("b") && world.complete("c"));
+  }
 });

@@ -3,8 +3,8 @@
 const version = "PLAY_CACHE_VERSION";
 const prefix = "mtgk-play-" + self.registration.scope + "-";
 const key = prefix + version;
-// This small cache says which version was installed last, and when.
-const newest = prefix + "newest";
+// Not a real file. This entry in the version's own cache lists the older caches.
+const older = new URL("./older-caches", self.registration.scope).href;
 const files = [
   "./", "./index.html", "./manifest.webmanifest", "./eye.svg", "./icon-192.png", "./icon-512.png",
   "./play.css", "./basilisk.webp", "./app.js", "./board.js", "./ui.js",
@@ -13,34 +13,31 @@ const files = [
   "./cards.json", "./assets.json", "./play.wasm.gz", "./basilisk-4.bin",
 ].map(path => new URL(path, self.registration.scope).href);
 
-// A failed update can leave its cache behind. The lock keeps the version in
-// charge from deleting that cache while a second try is filling it.
 self.addEventListener("install", event => {
-  event.waitUntil(navigator.locks.request(prefix, async () => {
+  event.waitUntil((async () => {
     const cache = await caches.open(key);
     await cache.addAll(files.map(url => new Request(url, { cache: "reload" })));
-    await (await caches.open(newest)).put(self.registration.scope,
-      new Response(JSON.stringify({ version, time: Date.now() })));
-  }));
+    // Versions install one at a time, so every other Play cache is older. A copy
+    // of Play in a folder below this one can share the prefix, but its folder
+    // name puts a slash in the rest of the name.
+    const names = (await caches.keys()).filter(name => name.startsWith(prefix) &&
+      name !== key && !name.slice(prefix.length).includes("/"));
+    await cache.put(older, new Response(JSON.stringify(names)));
+    // An older version that took over meanwhile may have removed this cache. Then
+    // fail, so that the browser installs this version again later.
+    if (!await caches.has(key)) throw new Error("The new files were removed.");
+  })());
 });
 
-// Only the version in charge calls this. A newer version that is installing or
-// waiting has files here too, so leave everything until it takes over. The
-// registration can be a moment late to show a finished update, so one that was
-// stored in the last minute counts as waiting too. A copy of Play in a folder
-// below this one can share the prefix, but its folder name puts a slash in the
-// rest of the name.
+// Only the version in charge calls this. It removes what was there before it, so
+// a newer version's files are not on its list. The site can go back to a version
+// that is. So use the list once, and not while another version installs or waits.
 async function removeOldFiles() {
-  await navigator.locks.request(prefix, { ifAvailable: true }, async lock => {
-    if (!lock) return;
-    const last = await (await caches.match(self.registration.scope, { cacheName: newest }))?.json();
-    if (last && last.version !== version && Math.abs(Date.now() - last.time) < 60000) return;
-    const old = (await caches.keys()).filter(name => name.startsWith(prefix) &&
-      name !== key && name !== newest && !name.slice(prefix.length).includes("/"));
-    // Look last. An older worker takes no lock, so its install can start above.
-    if (self.registration.installing || self.registration.waiting) return;
-    await Promise.all(old.map(name => caches.delete(name)));
-  });
+  const cache = await caches.open(key);
+  const names = await (await cache.match(older))?.json();
+  if (!names || self.registration.installing || self.registration.waiting) return;
+  await Promise.all(names.map(name => caches.delete(name)));
+  await cache.delete(older);
 }
 
 self.addEventListener("activate", event => {
