@@ -20659,6 +20659,29 @@ pub(crate) fn granted_taps_beside_printed_v1(
     granted_tap_mana_choices(state, source)
 }
 
+/// The ability behind the mana action of `source` that names `made`: the color
+/// it is chosen by, and whether it is a granted tap. A replacement can change
+/// what an ability makes, so this asks the menu that activation asks (#1651).
+pub(crate) fn mana_action_ability_v1(
+    state: &GameState,
+    source: ObjectId,
+    made: ManaColor,
+) -> Option<(ManaColor, bool)> {
+    let player = state.objects.get(source).controller;
+    let mut raw = ManaColorSetV1::new();
+    available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw);
+    let ability = made;
+    #[cfg(feature = "eternal-fixtures")]
+    let ability = match replaced_mana_v1::menu(state, player, source, &raw) {
+        Some(menu) => menu.resolve(made, None, &[]).ok()?.0,
+        None => ability,
+    };
+    raw.contains(ability).then(|| {
+        let granted = payable_granted_mana_colors(state, source).contains(&ability);
+        (ability, granted)
+    })
+}
+
 fn has_sacrificeable_mana_cost_subtype(
     player: PlayerId,
     subtype: card_def::Subtype,

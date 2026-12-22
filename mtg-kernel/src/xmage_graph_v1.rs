@@ -1249,9 +1249,10 @@ fn granted_mana_key(id: ObjectId, color: ManaColor) -> JavaUuid {
 }
 
 /// Whether the graph can give a granted tap a node of its own. It still
-/// describes a face-down card by the card it hides (#1724), and decisions that
-/// need such a node had no graph before. So they get none while any card is
-/// face down, on the battlefield, on the stack or in exile.
+/// describes a face-down card by the card it hides (#1724). Before #1651 a
+/// decision that needs such a node had no graph, or one that pointed to the
+/// card's own ability. So that no new graph shows a hidden card, it gets none
+/// while any card is face down, on the battlefield, on the stack or in exile.
 fn names_granted_taps(state: &GameState) -> bool {
     !state
         .objects
@@ -2699,13 +2700,19 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
             if !engine::granted_taps_beside_printed_v1(state, *o).is_empty() =>
         {
             // The one color that is offered can be the granted tap's, so the
-            // card doesn't tell which it is.
-            match semantic {
-                S::ActivateManaAbility {
-                    mana_choice: Some(color),
-                    ..
-                } => tap_key(*o, *color),
-                _ => CandKey::Invalid,
+            // card doesn't tell which it is. A replacement can change the
+            // color, so the engine names the ability.
+            let S::ActivateManaAbility {
+                mana_choice: Some(made),
+                ..
+            } = semantic
+            else {
+                return CandKey::Invalid;
+            };
+            match engine::mana_action_ability_v1(state, *o, *made) {
+                Some((_, true)) => tap_key(*o, *made),
+                Some((ability, false)) => CandKey::Key(mana_key(*o, ability)),
+                None => CandKey::Invalid,
             }
         }
         (Some(Action::ActivateManaAbility(o)), _) => {
@@ -3640,9 +3647,10 @@ pub(crate) mod tests {
         }
     }
 
-    /// The graph names the card behind a face-down one (#1724). A decision
-    /// with a granted tap had no graph before #1651, and it gets none while a
-    /// card is face down. Without one it has a graph with a node for the tap.
+    /// The graph names the card behind a face-down one (#1724). Before #1651 a
+    /// decision with this {G} tap had no graph, or, with 254 colorless mana,
+    /// one that pointed to the Tomb's own ability. Now it has none while a card
+    /// is face down. Without one it has a graph with a node for the tap.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn issue1651_a_granted_tap_beside_a_face_down_card_gives_no_graph() {
