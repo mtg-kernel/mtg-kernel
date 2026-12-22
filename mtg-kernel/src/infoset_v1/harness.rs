@@ -249,6 +249,12 @@ fn ac3_view(s: &FastActorSessionV1, ids: Option<&BTreeMap<u64, u64>>) -> Option<
     }
     attachments(&mut obs, ids);
     rename(&mut obs, ids);
+    // Relations are listed in the order of the arena ids: compare as a set.
+    if let Some(serde_json::Value::Array(relations)) =
+        obs.pointer_mut("/projection/object_relations")
+    {
+        relations.sort_by_key(|relation| relation.to_string());
+    }
     let mut rows: Vec<String> = menu
         .iter()
         .map(|m| {

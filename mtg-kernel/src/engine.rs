@@ -1031,6 +1031,7 @@ pub(crate) fn apply_stack_size_cap(
     };
     let source = item.source;
     let mechanic = UnsupportedMechanic::StackSizeCapExceeded;
+    halt1560(line!());
     state.engine.halted = Some((mechanic, source));
     Decision::Halted { mechanic, source }
 }
@@ -22822,6 +22823,74 @@ fn native_validation_stage<T, E>(_stage: &'static str, result: Result<T, E>) -> 
     result
 }
 
+/// For hosted runs only, not for a pull request: the last lines in this file
+/// that stopped a game in this thread.
+#[cfg(test)]
+thread_local! {
+    static HALTS_1560: std::cell::RefCell<Vec<u32>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn halt1560(_line: u32) {
+    #[cfg(test)]
+    HALTS_1560.with(|halts| {
+        let mut halts = halts.borrow_mut();
+        if halts.len() == 3 {
+            halts.remove(0);
+        }
+        halts.push(_line);
+    });
+}
+
+#[cfg(test)]
+pub(crate) fn halts1560() -> Vec<u32> {
+    HALTS_1560.with(|halts| std::mem::take(&mut *halts.borrow_mut()))
+}
+
+/// For hosted runs only, not for a pull request: the checks that refuse a
+/// saved game.
+#[cfg(test)]
+pub(crate) fn refused1560(state: &GameState) -> Vec<String> {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry;
+    let object = |id: ObjectId| format!("{id:?}");
+    let checks: Vec<(&str, Result<(), String>)> = vec![
+        (
+            "receipts",
+            check_restored_world_v1(state).map_err(|(_, error)| error),
+        ),
+        (
+            "token abilities",
+            event::validate_copied_token_abilities_v1(state),
+        ),
+        (
+            "copy abilities",
+            crate::copy_entry_v1::validate_retained_abilities(state),
+        ),
+        ("entries", meddling_mage_entry::validate_retained(state)),
+        ("banner", crate::heraldic_banner_v1::validate_state(state)),
+        (
+            "kinship",
+            crate::banner_of_kinship_v1::entry::validate_state(state),
+        ),
+        ("placement", waiting_placement_v1::validate(state)),
+        ("group", validate_trigger_placement_group(state)),
+        ("power", validate_battlefield_pt(state).map_err(object)),
+        (
+            "exile",
+            event::validate_exile_if_dies_replacements(state).map_err(object),
+        ),
+        ("cast cost", mandatory_cast_cost_v1::validate_state(state)),
+        (
+            "tokens",
+            crate::doubling_season_v48::validate_token_journals(state),
+        ),
+    ];
+    checks
+        .into_iter()
+        .filter_map(|(name, result)| Some(format!("{name}: {}", result.err()?)))
+        .collect()
+}
+
 /// Drives the game to its next decision. With `RuntimeRulesV1::
 /// loss_ends_game` on, a loss ends the game before any decision is exposed:
 /// the loop below checks for game over only at its top, and a stage can run
@@ -23137,6 +23206,7 @@ fn advance_historical_preflight(
         }
     };
     if let Some((mechanic, source)) = halt {
+        halt1560(line!());
         state.engine.halted = Some((mechanic, source));
         return Decision::Halted { mechanic, source };
     }
@@ -23158,6 +23228,7 @@ fn advance_historical_preflight(
         }
     };
     if let Some((mechanic, source)) = halt {
+        halt1560(line!());
         state.engine.halted = Some((mechanic, source));
         return Decision::Halted { mechanic, source };
     }
@@ -23167,6 +23238,7 @@ fn advance_historical_preflight(
         Err(_) => {
             let mechanic = UnsupportedMechanic::InvalidEffectContinuation;
             let source = ObjectId(0);
+            halt1560(line!());
             state.engine.halted = Some((mechanic, source));
             return Decision::Halted { mechanic, source };
         }
@@ -23287,6 +23359,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         }
     };
     if let Some((mechanic, source)) = halt {
+        halt1560(line!());
         state.engine.halted = Some((mechanic, source));
         return Decision::Halted { mechanic, source };
     }
@@ -23317,9 +23390,11 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         #[cfg(feature = "standard-magezero-fixtures")]
         crate::standard_statics_v1::expire_attack_block_restrictions(state);
         if let Err(source) = event::validate_exile_if_dies_replacements(state) {
+            halt1560(line!());
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         }
         if let Err(source) = state.validate_attachment_relations() {
+            halt1560(line!());
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         }
         if let Some(d) = check_game_over(state) {
@@ -23334,6 +23409,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
                 Ok(Some(decision)) => return decision,
                 Ok(None) => continue,
                 Err(_) => {
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                     continue;
@@ -23355,6 +23431,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
                 if let Some(terminal) = crate::step_bound_v1::crossed_terminal_v1(state) {
                     return terminal;
                 }
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 continue;
@@ -23365,6 +23442,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             Ok(true) => continue,
             Ok(false) => {}
             Err(_) => {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 continue;
@@ -23374,6 +23452,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             Ok(true) => continue,
             Ok(false) => {}
             Err(_) => {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 return Decision::Halted {
@@ -23387,6 +23466,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
                 Ok(Some(decision)) => return decision,
                 Ok(None) => continue,
                 Err(_) => {
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                     continue;
@@ -23398,6 +23478,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             if let Some(decision) = crate::attack_target_v1::decision(state) {
                 return decision;
             }
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
             continue;
@@ -23407,6 +23488,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             Ok(Some(decision)) => return decision,
             Ok(None) => {}
             Err(_) => {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 continue;
@@ -23417,6 +23499,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
                 Ok(Some(decision)) => return decision,
                 Ok(None) => continue,
                 Err(_) => {
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                     continue;
@@ -23428,6 +23511,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             Ok(Some(d)) => return d,
             Ok(None) => {}
             Err(_) => {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 continue;
@@ -23435,6 +23519,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         }
         if let Some(pending) = state.engine.pending_land_play.as_ref() {
             if validate_pending_land_play(state, pending).is_err() {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     pending.source,
@@ -23486,6 +23571,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
                     return crossed.settle_decision(state);
                 }
                 if checked.is_err() {
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, source));
                     return Decision::Halted {
@@ -23496,6 +23582,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
             } else if crate::eternal_vintage_e7b_v1::dredge::validate_miracle_draw_step_wait(state)
                 .is_err()
             {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 return Decision::Halted {
@@ -23600,6 +23687,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
 
         if state.step == Step::DeclareAttackers && !state.engine.combat.attackers_declared {
             if let Some(source) = trigger::illegal_non_aura_attachment(state) {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, source));
                 return Decision::Halted {
@@ -23614,6 +23702,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         }
         if state.step == Step::DeclareBlockers && !state.engine.combat.blockers_declared {
             if let Some(source) = trigger::illegal_non_aura_attachment(state) {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, source));
                 return Decision::Halted {
@@ -23773,6 +23862,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
                             return Decision::ChooseMadnessCast { player, card };
                         }
                         Err(_) => {
+                            halt1560(line!());
                             state.engine.halted =
                                 Some((UnsupportedMechanic::InvalidEffectContinuation, source));
                             return Decision::Halted {
@@ -23803,6 +23893,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         }
 
         if let Some(source) = trigger::illegal_non_aura_attachment(state) {
+            halt1560(line!());
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return Decision::Halted {
                 mechanic: UnsupportedMechanic::InvalidEffectContinuation,
@@ -24312,6 +24403,7 @@ fn drain_pending_discard_or_decide(state: &mut GameState) -> Option<Decision> {
         }
         #[cfg(test)]
         step_bound_v1::late_writes_v1::note_if_crossed(state, "discard validation refusal");
+        halt1560(line!());
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         return Some(Decision::Halted {
             mechanic: UnsupportedMechanic::InvalidEffectContinuation,
@@ -24470,6 +24562,7 @@ fn apply_discard(state: &mut GameState, chosen: Vec<ObjectId>, pending_discard: 
         if stop_crossed_at_v1(state, source) {
             return;
         }
+        halt1560(line!());
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         return;
     }
@@ -24542,12 +24635,14 @@ fn apply_validated_discard(
                     })
             })
         {
+            halt1560(line!());
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return;
         }
     }
     if matches!(pending_discard.resume, DiscardResume::TimeStopCleanupV1) {
         if time_stop_v1::answer_discard(state, chosen).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         }
@@ -24555,6 +24650,7 @@ fn apply_validated_discard(
     }
     if ordinary_cleanup_v1::owns_discard(state, &pending_discard) {
         if ordinary_cleanup_v1::answer_discard(state, chosen).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         }
@@ -24615,6 +24711,7 @@ fn apply_validated_discard(
                 Some(input)
             }
             Err(_) => {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 return;
@@ -24650,6 +24747,7 @@ fn apply_validated_discard(
     }
     if let Some(input) = kaito_discard {
         if effect::kaito_cunning_v75::record_discard_finished(state, input).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
             return;
@@ -24677,6 +24775,7 @@ fn apply_validated_discard(
         DiscardResume::None => {
             collect_and_queue_triggers(state);
             if ordinary_cleanup_v1::after_unstaged_discard(state).is_err() {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
             }
@@ -24708,6 +24807,7 @@ fn apply_validated_discard(
                 owned_cast.expect("validated FinishCast owns its removed pending cast");
             let source = pending.spell;
             if finalize_owned_cast(state, pending, cast_method, chosen, payment).is_err() {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             }
@@ -24737,6 +24837,7 @@ fn apply_validated_discard(
                 .expect("validated activation discard retains its activation");
             let Some(ability) = resolved_pending_activated_ability(state, &p) else {
                 state.engine.pending_activation = None;
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, p.source));
                 return;
@@ -24746,6 +24847,7 @@ fn apply_validated_discard(
                 match crate::drake_hatcher_v1::custody::capture_payment(state, &p) {
                     Ok(owner) => owner,
                     Err(_) => {
+                        halt1560(line!());
                         state.engine.halted =
                             Some((UnsupportedMechanic::InvalidEffectContinuation, p.source));
                         return;
@@ -24754,6 +24856,7 @@ fn apply_validated_discard(
             frozen.ravenous_payment = match crate::ravenous_amulet_v1::capture_payment(state, &p) {
                 Ok(owner) => owner,
                 Err(_) => {
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, p.source));
                     return;
@@ -24785,6 +24888,7 @@ fn apply_validated_discard(
             };
             if !paid {
                 state.engine.pending_activation = None;
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, p.source));
                 return;
@@ -24874,6 +24978,7 @@ fn drain_pending_optional_cost_or_decide(state: &mut GameState) -> Option<Decisi
 fn drain_pending_spell_copy_or_decide(state: &mut GameState) -> Option<Decision> {
     let pending = state.engine.pending_spell_copy.clone()?;
     if validate_pending_spell_copy(state, &pending).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.resolving_source,
@@ -24987,6 +25092,7 @@ fn drain_pending_effect_or_decide(state: &mut GameState) -> Option<Decision> {
             .unwrap()
             .resolving_item
             .source;
+        halt1560(line!());
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         return None;
     }
@@ -25107,6 +25213,7 @@ fn resume_owned_pending_effect_in_scope(
         Ok(owners) => owners,
         Err(StopV1::Crossed(crossed)) => return Some(crossed.settle_decision(state)),
         Err(StopV1::Refused(_)) => {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return None;
@@ -25129,11 +25236,13 @@ fn resume_owned_pending_effect_in_scope(
         Some(public_item) if public_item == item => {}
         Some(public_item) => {
             state.stack.push(public_item);
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return None;
         }
         None => {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return None;
@@ -25199,6 +25308,7 @@ fn resume_owned_pending_effect_in_scope(
             #[cfg(test)]
             crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "resumed resolution tail");
             if *completed != item {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return None;
@@ -25210,6 +25320,7 @@ fn resume_owned_pending_effect_in_scope(
             )
             .is_err()
             {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return None;
@@ -25250,6 +25361,7 @@ fn resume_owned_pending_effect_in_scope(
                     state,
                     "spell departure invalid-continuation halt",
                 );
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return None;
@@ -25309,6 +25421,7 @@ fn resume_owned_pending_effect_in_scope(
             #[cfg(test)]
             eprintln!("native_continuation::resume::driver_rejected");
             if state.engine.halted.is_none() {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             }
@@ -25330,6 +25443,7 @@ fn drain_pending_optional_cost_sacrifice_or_decide(state: &mut GameState) -> Opt
         let candidates = sacrificeable_lands(pending.player, state, &pending.chosen);
         let remaining = pending.remaining - pending.chosen.len() as u8;
         if candidates.len() < usize::from(remaining) {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -26666,6 +26780,7 @@ fn decide_cast_x(
     staged_method: CastMethodV4,
 ) -> Option<Decision> {
     let Some(_) = pending_cast_selected_mana_cost(def, pending, state) else {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.spell,
@@ -26738,6 +26853,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
     if let Err(_error) = validated {
         #[cfg(test)]
         eprintln!("native pending cast {:?} rejected: {_error}", pending.spell);
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.spell,
@@ -26768,6 +26884,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                 })
             }
             _ => {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     pending.spell,
@@ -26786,6 +26903,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                 })
             }
             _ => {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     pending.spell,
@@ -26926,6 +27044,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                     return drain_pending_cast_or_decide(state);
                 }
                 Err(_) => {
+                    halt1560(line!());
                     state.engine.halted = Some((
                         UnsupportedMechanic::InvalidEffectContinuation,
                         pending.spell,
@@ -27423,6 +27542,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             ) {
                 Ok(candidates) => candidates,
                 Err(_) => {
+                    halt1560(line!());
                     state.engine.halted = Some((
                         UnsupportedMechanic::InvalidEffectContinuation,
                         pending.spell,
@@ -27441,6 +27561,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             ) {
                 Ok(sum) => sum,
                 Err(_) => {
+                    halt1560(line!());
                     state.engine.halted = Some((
                         UnsupportedMechanic::InvalidEffectContinuation,
                         pending.spell,
@@ -27459,6 +27580,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                 return drain_pending_cast_or_decide(state);
             }
             if remaining.is_empty() && selected_sum < u32::from(minimum_mana_value) {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     pending.spell,
@@ -27468,6 +27590,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             let max_targets = match u16::try_from(candidates.len()) {
                 Ok(count) => count,
                 Err(_) => {
+                    halt1560(line!());
                     state.engine.halted = Some((
                         UnsupportedMechanic::InvalidEffectContinuation,
                         pending.spell,
@@ -27502,6 +27625,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                     let candidates = match bargain_candidates(kind, pending.controller, state) {
                         Ok(candidates) => candidates,
                         Err(_) => {
+                            halt1560(line!());
                             state.engine.halted = Some((
                                 UnsupportedMechanic::InvalidEffectContinuation,
                                 pending.spell,
@@ -27511,6 +27635,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                     };
                     match candidates.as_slice() {
                         [] => {
+                            halt1560(line!());
                             state.engine.halted = Some((
                                 UnsupportedMechanic::InvalidEffectContinuation,
                                 pending.spell,
@@ -27671,6 +27796,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             "native finalized cast {:?} rejected: {error}",
             pending.spell
         );
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.spell,
@@ -27682,6 +27808,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
 fn drain_pending_activation_or_decide(state: &mut GameState) -> Option<Decision> {
     let pending = state.engine.pending_activation.clone()?;
     if validate_pending_activation(state, &pending).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -27699,6 +27826,7 @@ fn drain_pending_activation_or_decide(state: &mut GameState) -> Option<Decision>
             match crate::eternal_sideboard_s1d_v1::martyr::decision(state, &pending) {
                 Ok(decision) => decision,
                 Err(_) => {
+                    halt1560(line!());
                     state.engine.halted = Some((
                         UnsupportedMechanic::InvalidEffectContinuation,
                         pending.source,
@@ -27814,6 +27942,7 @@ fn drain_pending_activation_or_decide(state: &mut GameState) -> Option<Decision>
                 &pending.object_cost_chosen,
             );
             if candidates.is_empty() {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     pending.source,
@@ -27890,6 +28019,7 @@ fn drain_pending_activation_or_decide(state: &mut GameState) -> Option<Decision>
             let candidates = activation_graveyard_exile_candidates(&pending, state);
             let remaining = needed - pending.object_cost_chosen.len() as u8;
             if candidates.len() < usize::from(remaining) {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     pending.source,
@@ -27930,6 +28060,7 @@ fn drain_pending_activation_or_decide(state: &mut GameState) -> Option<Decision>
             &pending.object_cost_chosen,
         );
         if candidates.is_empty() {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -27968,6 +28099,7 @@ fn drain_pending_activation_or_decide(state: &mut GameState) -> Option<Decision>
             &pending.object_cost_chosen,
         );
         if candidates.is_empty() {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -28007,6 +28139,7 @@ fn drain_pending_activation_or_decide(state: &mut GameState) -> Option<Decision>
             state,
         );
         if candidates.is_empty() {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -28697,6 +28830,7 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
         }
         if validate_trigger_placement_group(state).is_err() {
             let source = state.engine.pending_triggers[0].source;
+            halt1560(line!());
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return Some(Decision::Halted {
                 mechanic: UnsupportedMechanic::InvalidEffectContinuation,
@@ -28715,6 +28849,7 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
         if let Err(_error) = validate_pending_trigger(state, &pending) {
             #[cfg(test)]
             eprintln!("Pending trigger validation rejected: {_error}");
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -28751,6 +28886,7 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
                 || crate::raid_entry_custody_v1::record_drop(state, &pending).is_err()
                 || crate::fiendish_panda_v1::custody::unavailable(state, &pending).is_err()
             {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     pending.source,
@@ -28797,6 +28933,7 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
             }
             #[cfg(test)]
             eprintln!("Trigger placement rejected: {error}");
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -32493,6 +32630,7 @@ fn execute_resolving_program_in_scope(
     {
         if let Some(owner) = native_row {
             if effect::execute_owned_native_row_v1(state, item, ctx, program, owner).is_err() {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             }
@@ -32597,6 +32735,7 @@ fn execute_resolving_program_in_scope(
             #[cfg(test)]
             crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "resolution push-back");
             state.stack.push(item.clone());
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             ResolutionProgress::Suspended
@@ -32606,6 +32745,7 @@ fn execute_resolving_program_in_scope(
             crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "resolution push-back");
             state.stack.push(item.clone());
             if state.engine.halted.is_none() {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             }
@@ -32685,6 +32825,7 @@ fn finish_atomic_resolution_v1(
             ResolutionProgress::Complete
         }
         Err(StopV1::Refused(_)) => {
+            halt1560(line!());
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             ResolutionProgress::Suspended
         }
@@ -32706,6 +32847,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             && time_stop_v1::definition(state.objects.get(item.source).card_def)
     }) {
         if time_stop_v1::begin(state, &item).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
         }
@@ -32718,6 +32860,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         .expect("resolve_top_of_stack called with an empty stack");
     let resolving_source = item.source;
     if item.kind != StackItemKind::Spell && !item.v4.battlemage_kickers_v1.is_empty() {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             resolving_source,
@@ -32728,6 +32871,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         match crate::fake_your_own_death_v50::death_custody::acquire_resolution(state, item) {
             Ok(owner) => owner,
             Err(_) => {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     resolving_source,
@@ -32741,6 +32885,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             Err(_error) => {
                 #[cfg(test)]
                 eprintln!("Hunter resolution acquisition rejected: {_error}");
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     resolving_source,
@@ -32751,6 +32896,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let conqueror_owner = match crate::bloodthirsty_conqueror_v49::custody::acquire(state, item) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -32762,6 +32908,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         match crate::snack_wide_life_v59::custody::acquire_for_resolution(state, item) {
             Ok(owner) => owner,
             Err(_) => {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     resolving_source,
@@ -32772,6 +32919,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let panda_owner = match crate::fiendish_panda_v1::custody::acquire(state, item) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -32782,6 +32930,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let inspiration_owner = match effect::acquire_inspiration_resolution_owner(state, item, true) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -32794,6 +32943,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         Err(_error) => {
             #[cfg(test)]
             eprintln!("Resolution target preflight rejected: {_error}");
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -32803,6 +32953,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     };
     let targets_legal = target_legalities.is_empty() || target_legalities.iter().any(|&l| l);
     if targets_legal && crate::goblin_negotiation_v1::preflight_resolution(state, item).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             resolving_source,
@@ -32816,6 +32967,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     ) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -32830,6 +32982,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     ) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -32840,6 +32993,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     if !targets_legal
         && effect::frenzied_goblin_resolution_v1::preflight_unstarted_removal(state, item).is_err()
     {
+        halt1560(line!());
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
         return ResolutionProgress::Suspended;
     }
@@ -32851,6 +33005,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         ) {
             Ok(owner) => owner,
             Err(_) => {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     resolving_source,
@@ -32867,6 +33022,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             Err(_error) => {
                 #[cfg(test)]
                 eprintln!("Crystal initial ownership rejected: {_error}");
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     resolving_source,
@@ -32878,6 +33034,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         None
     };
     if targets_legal && crate::sower_restriction_capture_v1::begin_resolution(state).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             resolving_source,
@@ -32894,6 +33051,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 current.source,
@@ -32905,6 +33063,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         || (targets_legal
             && effect::temporary_control_v1::authority::begin_resolution(state).is_err())
     {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             resolving_source,
@@ -32915,6 +33074,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -32926,6 +33086,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         match crate::extra_turn_v1::acquire(state, state.stack.last().expect("resolving item")) {
             Ok(owner) => owner,
             Err(_) => {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     resolving_source,
@@ -32939,6 +33100,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     ) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -32949,6 +33111,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let drakuseth_owner = match crate::drakuseth_damage_source_v76::acquire_owner(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -32963,6 +33126,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     ) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -32973,6 +33137,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let banishing_owner = match crate::banishing_light_v1::acquire(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -32983,6 +33148,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let zul_owner = match crate::zul_ashur_v1::acquire(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -33000,6 +33166,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         Err(_error) => {
             #[cfg(test)]
             eprintln!("Arahbo pre-pop removal rejected: {_error}");
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -33010,6 +33177,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let garruk_owner = match crate::garruks_uprising_v1::before_remove(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -33020,6 +33188,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let ajani_owner = match crate::ajani_full_v42::lifecycle::acquire(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -33030,6 +33199,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let krenko_owner = match crate::krenko_v1::acquire(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -33040,6 +33210,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let drake_owner = match crate::drake_hatcher_v1::custody::acquire(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -33050,6 +33221,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let midnight_owner = match crate::midnight_snack_v1::acquire(state, &current, targets_legal) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -33060,6 +33232,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let ravenous_owner = match crate::ravenous_amulet_v1::acquire(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -33068,6 +33241,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         }
     };
     if crate::fishing_pole_v39::lifecycle::preflight_resolution(state, &current).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             resolving_source,
@@ -33077,6 +33251,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let fishing_owner = match crate::fishing_pole_v39::lifecycle::acquire(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -33087,6 +33262,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let faebloom_owner = match crate::faebloom_trick_v43::acquire(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -33097,6 +33273,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let fake_owner = match crate::fake_your_own_death_v50::spell_custody::acquire(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -33112,6 +33289,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         )
         .is_err()
         {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 resolving_source,
@@ -33125,6 +33303,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             Err(_error) => {
                 #[cfg(test)]
                 eprintln!("Permanent entry pre-pop acquisition rejected: {_error}");
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     resolving_source,
@@ -33135,6 +33314,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let edict_owner = match effect::blasphemous_edict_v1::acquire(state, &current, true) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 current.source,
@@ -33149,6 +33329,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     } {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 current.source,
@@ -33159,6 +33340,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let alesha_owner = match effect::alesha_optional_v1::acquire_begin(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 current.source,
@@ -33169,6 +33351,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let artist_owner = match effect::perforating_artist_v1::acquire_begin(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 current.source,
@@ -33179,6 +33362,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let lathril_owner = match effect::acquire_lathril_begin_v1(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 current.source,
@@ -33189,6 +33373,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let niv_owner = match niv_mizzet_resolution_v1::acquire(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 current.source,
@@ -33199,6 +33384,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     let native_execution_owner = match effect::acquire_native_execution_owner_v1(state, &current) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 current.source,
@@ -33212,6 +33398,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         .expect("resolve_top_of_stack called with an empty stack");
     if crate::ajani_full_v42::lifecycle::record_removed(state, ajani_owner.as_ref(), false).is_err()
     {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             resolving_source,
@@ -33225,6 +33412,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     )
     .is_err()
     {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             resolving_source,
@@ -33235,6 +33423,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     if crate::fishing_pole_v39::lifecycle::removed_input(state, fishing_owner.as_ref(), false)
         .is_err()
     {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             resolving_source,
@@ -33273,6 +33462,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
                 // still owes the same ordinary spell departure as a resumed
                 // completion, including copied-spell and replacement handling.
                 if finish_resolved_stack_item(state, &item).is_err() {
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                     return ResolutionProgress::Suspended;
@@ -33285,6 +33475,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             }
             Ok(effect::ResumableProgress::Complete(_)) | Err(_) => {
                 state.stack.push(item.clone());
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 ResolutionProgress::Suspended
@@ -33294,6 +33485,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     if let Some(owner) = lathril_owner {
         if effect::begin_owned_lathril_v1(state, owner, &ctx).is_err() {
             state.stack.push(item.clone());
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33333,6 +33525,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             }
             Ok(effect::ResumableProgress::Complete(_)) | Err(_) => {
                 state.stack.push(item.clone());
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 ResolutionProgress::Suspended
@@ -33350,6 +33543,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             }
             Ok(effect::ResumableProgress::Complete(_)) | Err(_) => {
                 state.stack.push(item.clone());
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 ResolutionProgress::Suspended
@@ -33367,6 +33561,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             }
             Ok(effect::ResumableProgress::Complete(_)) | Err(_) => {
                 state.stack.push(item.clone());
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 ResolutionProgress::Suspended
@@ -33375,6 +33570,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     }
     if let Some(owner) = drake_owner {
         if crate::drake_hatcher_v1::custody::resolve(state, owner, &ctx).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33383,6 +33579,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     }
     if let Some(owner) = midnight_owner {
         if crate::midnight_snack_v1::resolve(state, owner, &ctx, targets_legal).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33409,6 +33606,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         )
         .is_err()
         {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33425,6 +33623,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         )
         .is_err()
         {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33452,6 +33651,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         )
         .is_err()
         {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33459,6 +33659,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         // The owned family resolver applies creation or the reflexive tap.
         // A spell still performs its final ordinary departure afterward.
         if finish_resolved_stack_item(state, &item).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33475,6 +33676,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         )
         .is_err()
         {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33485,6 +33687,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             finish_failed_stack_item(state, &item)
         };
         if departure.is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33493,6 +33696,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     }
     if let Some(owner) = fishing_owner {
         if crate::fishing_pole_v39::lifecycle::complete(state, owner, Some(&ctx)).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33501,6 +33705,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     }
     if let Some(owner) = ajani_owner {
         if crate::ajani_full_v42::lifecycle::complete(state, owner, Some(&ctx)).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33509,6 +33714,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     }
     if let Some(owner) = krenko_owner {
         if crate::krenko_v1::resolve(state, owner, &ctx).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33517,6 +33723,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     }
     if let Some(owner) = arahbo_owner {
         if crate::arahbo_v1::resolve_removed(state, owner, &ctx).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33538,6 +33745,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             .is_err()
         {
             state.stack.push(item.clone());
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33550,6 +33758,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     }
     if let Some(owner) = ashroot_owner {
         if crate::ashroot_dispatch_v2::resolve(state, &owner, targets_legal).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33574,6 +33783,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         )
         .is_err()
         {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33585,6 +33795,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         )
         .is_err()
         {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33592,6 +33803,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         if item.kind == StackItemKind::Spell && item.v4.cast_method == Some(CastMethodV4::Bestow) {
             if let Some(owner) = initialized_entry.as_ref() {
                 if crate::event::commit_garruk_initialized_entry(state, owner).is_err() {
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                     return ResolutionProgress::Suspended;
@@ -33618,6 +33830,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
                 return ResolutionProgress::Suspended;
             }
             state.stack.push(item.clone());
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33635,6 +33848,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
                 state,
                 "spell departure invalid-continuation halt",
             );
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33655,6 +33869,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         )
         .is_err()
         {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33679,6 +33894,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
                 if stop_crossed_resolution_v1(state, &item) {
                     return ResolutionProgress::Suspended;
                 }
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return ResolutionProgress::Suspended;
@@ -33692,6 +33908,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         if let Some(kind) = item.v4.optional_additional_cost_paid {
             let def = &card_def::CARD_DEFS[state.objects.get(item.source).card_def as usize];
             let Ok(receipts) = spell_optional_paid_refs(&item, def, kind) else {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return ResolutionProgress::Suspended;
@@ -33718,6 +33935,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             if stop_crossed_resolution_v1(state, &item) {
                 return ResolutionProgress::Suspended;
             }
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33730,12 +33948,14 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             Ok(Some((program, _))) => program,
             Ok(None) => effect,
             Err(_) => {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return ResolutionProgress::Suspended;
             }
         };
         if crate::lathril_receipts_v1::record_drain_begin(state, &item).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33772,6 +33992,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             } else {
                 *state = before;
                 state.stack.push(item.clone());
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 ResolutionProgress::Suspended
@@ -33790,6 +34011,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             } else {
                 *state = before;
                 state.stack.push(item.clone());
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 ResolutionProgress::Suspended
@@ -33829,6 +34051,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             {
                 // A receipt refused at a crossing settles it with this source.
                 if !stop_crossed_resolution_v1(state, &item) {
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 }
@@ -33889,6 +34112,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             if stop_crossed_resolution_v1(state, &item) {
                 return ResolutionProgress::Suspended;
             }
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -33902,6 +34126,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     } else if let Some(program) = program {
         if let Some(owner) = initialized_entry.as_ref() {
             if crate::event::commit_garruk_initialized_entry(state, owner).is_err() {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return ResolutionProgress::Suspended;
@@ -33931,6 +34156,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             })
             .is_err()
             {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return ResolutionProgress::Suspended;
@@ -34025,6 +34251,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
                 state,
                 "spell departure invalid-continuation halt",
             );
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
             return ResolutionProgress::Suspended;
@@ -34047,6 +34274,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
                         state,
                         "spell departure invalid-continuation halt",
                     );
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                     return ResolutionProgress::Suspended;
@@ -34054,6 +34282,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
                 return ResolutionProgress::Complete;
             }
             Ok(SpellDeparture::Cease { .. }) | Err(_) => {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return ResolutionProgress::Suspended;
@@ -34103,6 +34332,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
             keep_spell_on_stack_until_resolved(state, item);
         } else {
             if finish_resolved_stack_item(state, &item).is_err() {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, item.source));
                 return ResolutionProgress::Suspended;
@@ -34154,6 +34384,7 @@ fn advance_step_native_v1(state: &mut GameState) {
         return;
     };
     if result.is_err() {
+        halt1560(line!());
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
     }
 }
@@ -34161,6 +34392,7 @@ fn advance_step_native_v1(state: &mut GameState) {
 fn advance_step(state: &mut GameState) {
     if time_stop_v1::at_priority(state) {
         if time_stop_v1::leave_cleanup(state).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         }
@@ -34256,6 +34488,7 @@ fn advance_step(state: &mut GameState) {
                     return;
                 }
                 Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                     return;
@@ -34567,6 +34800,7 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             // first such Untap after the permission was granted), not
             // re-armed on a later one.
             if crate::effect::strongbox_permission_v1::untap(state).is_err() {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 return;
@@ -34600,12 +34834,14 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             }
             if let Err(source) = crate::full_text_v1::queue_upkeep_triggers(state, p, upkeep_index)
             {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, source));
                 return;
             }
             if state.initiative == Some(p) {
                 let Some(source) = state.engine.initiative_source else {
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                     return;
@@ -34618,6 +34854,7 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                 )
                 .is_err()
                 {
+                    halt1560(line!());
                     state.engine.halted = Some((
                         UnsupportedMechanic::InvalidEffectContinuation,
                         source.source,
@@ -34793,6 +35030,7 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                 }
                 let beginning_index = state.engine.event_history.len() - 1;
                 if event::record_copied_token_end_step_v1(state, beginning_index).is_err() {
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                     return;
@@ -34807,11 +35045,13 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             // shape as Initiative's Venture-at-upkeep above.
             if state.monarch == Some(p) {
                 let Some(source) = state.engine.monarch_source else {
+                    halt1560(line!());
                     state.engine.halted =
                         Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                     return;
                 };
                 if event::log_monarch_trigger(state, p, source).is_err() {
+                    halt1560(line!());
                     state.engine.halted = Some((
                         UnsupportedMechanic::InvalidEffectContinuation,
                         source.source,
@@ -34905,6 +35145,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
             return Ok(true);
         }
         if invalid {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
             return Err(());
@@ -34993,6 +35234,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
     let fake_cleanup = match crate::fake_your_own_death_v50::spell_custody::before_cleanup(state) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
             return Err(());
@@ -35011,6 +35253,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         return Ok(());
     }
     if crate::fake_your_own_death_v50::spell_custody::finish_cleanup(state, fake_cleanup).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         return Err(());
     }
@@ -35018,6 +35261,7 @@ fn expire_cleanup_effects_v1(state: &mut GameState) -> Result<(), ()> {
         return Ok(());
     }
     if let Err(source) = event::expire_exile_if_dies_replacements(state) {
+        halt1560(line!());
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         return Err(());
     }
@@ -36239,6 +36483,7 @@ pub(crate) fn halt_on_invalid_battlefield_pt(state: &mut GameState) -> bool {
         return true;
     }
     if let Err(source) = validate_battlefield_pt(state) {
+        halt1560(line!());
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         return true;
     }
@@ -37938,6 +38183,7 @@ pub(crate) fn commit_combat_damage_events_inner(
             legacy_normal_after,
         };
         if crate::linked_aura_operation_v1::run_drake_operation_v1(state, &operation).is_err() {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         }
@@ -37954,6 +38200,7 @@ pub(crate) fn commit_combat_damage_events_inner(
         })
         .collect();
     if crate::drake_hatcher_v1::custody::begin_combat(state, &events).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         return true;
     }
@@ -37961,6 +38208,7 @@ pub(crate) fn commit_combat_damage_events_inner(
         Ok(true) => return true,
         Ok(false) => {}
         Err(_) => {
+            halt1560(line!());
             state.engine.halted =
                 Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
             return true;
@@ -38001,6 +38249,7 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
                 return;
             }
             Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 return;
@@ -38055,6 +38304,7 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
                 return;
             }
             if bound.is_err() {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, source));
                 return;
@@ -38073,6 +38323,7 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
         }
     }
     if crate::drake_hatcher_v1::custody::finish_combat(state).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
         return;
     }
@@ -38101,6 +38352,7 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
             });
         if let Some(player) = transfer_player {
             let Some(source) = state.engine.initiative_source else {
+                halt1560(line!());
                 state.engine.halted =
                     Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
                 return;
@@ -38115,6 +38367,7 @@ pub(crate) fn finish_combat_damage_events_v38(state: &mut GameState, event_start
                 return;
             }
             if logged.is_err() {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     source.source,
@@ -40045,6 +40298,7 @@ fn finish_optional_trigger_targets(state: &mut GameState) -> Result<(), String> 
         state,
     ) {
         crate::step_bound_v1::crossed_native_v1(state)?;
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -41100,6 +41354,7 @@ fn record_copy_publication_v1(
     if faebloom.is_err()
         || crate::fake_your_own_death_v50::spell_custody::publish_copy_created(state, id).is_err()
     {
+        halt1560(line!());
         state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
     }
     step_bound_v1::crossed_v1(state)
@@ -41254,6 +41509,7 @@ pub(crate) fn gain_control_of_spell_v1(
             // The resolving Commandeer owns a crossing. Only a malformed
             // rebind is a refusal of the spell whose controller changed.
             if matches!(stop, StopV1::Refused(_)) {
+                halt1560(line!());
                 state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, spell));
             }
             return None;
@@ -42696,6 +42952,7 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
         Ok(true) => {}
         Ok(false) => {
             let source = attackers.first().copied().unwrap_or(ObjectId(0));
+            halt1560(line!());
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
         }
         // The tax payment crossed: the declaration stops there, settled at
@@ -42806,6 +43063,7 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
             if let Err(halted_source) =
                 crate::full_text_v1::record_attack_trigger(state, declaration)
             {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     halted_source,
@@ -43416,6 +43674,7 @@ fn begin_cast_ex(
                     scene.engine.event_history.step_budget_v1(),
                 ),
             );
+            halt1560(line!());
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return;
         }
@@ -44815,6 +45074,7 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
             return;
         }
         if let Err(source) = validate_battlefield_pt(&scene) {
+            halt1560(line!());
             state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
             return;
         }
@@ -44861,6 +45121,7 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
         Ok(true) => return,
         Ok(false) => {}
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.spell,
@@ -45123,6 +45384,7 @@ fn finalize_activation(state: &mut GameState) {
                 || crew_requirement(ability.cost).is_some() && !staged.crew_finished
         })
     {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             staged.source,
@@ -45132,6 +45394,7 @@ fn finalize_activation(state: &mut GameState) {
     let ajani_payment_owner = match crate::ajani_full_v42::lifecycle::acquire_payment(state) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 staged.source,
@@ -45142,6 +45405,7 @@ fn finalize_activation(state: &mut GameState) {
     let fixed_payment_owner = match crate::fixed_source_damage_v3::acquire_payment(state) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 state.engine.pending_activation.as_ref().unwrap().source,
@@ -45161,6 +45425,7 @@ fn finalize_activation(state: &mut GameState) {
     {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -45171,6 +45436,7 @@ fn finalize_activation(state: &mut GameState) {
     frozen.ravenous_payment = match crate::ravenous_amulet_v1::capture_payment(state, &pending) {
         Ok(owner) => owner,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -45182,6 +45448,7 @@ fn finalize_activation(state: &mut GameState) {
     frozen.chandra_payment = match effect::chandra_flameshaper_v1::record_input(state, &pending) {
         Ok(input) => input,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -45192,6 +45459,7 @@ fn finalize_activation(state: &mut GameState) {
     frozen.kaito_payment = match effect::kaito_cunning_v75::record_input(state, &pending) {
         Ok(input) => input,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -45202,6 +45470,7 @@ fn finalize_activation(state: &mut GameState) {
     frozen.vivien_payment = match effect::vivien_reid_v1::record_input(state, &pending) {
         Ok(input) => input,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -45212,6 +45481,7 @@ fn finalize_activation(state: &mut GameState) {
     frozen.liliana_payment = match effect::liliana_dreadhorde_v1::record_input(state, &pending) {
         Ok(input) => input,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -45248,6 +45518,7 @@ fn finalize_activation(state: &mut GameState) {
     {
         Ok(value) => value,
         Err(_) => {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -45396,6 +45667,7 @@ fn finalize_activation(state: &mut GameState) {
         }
         // Fail closed for a malformed/restored pending activation rather
         // than granting its effect without collecting the full cost.
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -45648,6 +45920,7 @@ fn push_paid_activation_in_scope(
                 .reveal_hand_card(observer, owner, pending.source)
                 .is_err()
             {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     pending.source,
@@ -45662,6 +45935,7 @@ fn push_paid_activation_in_scope(
     });
     let stack_item_id = if state.engine.spellbench_neutral_v1.choices {
         let Some(item) = state.engine.spellbench_neutral_v1.pending_activation.take() else {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -45689,6 +45963,7 @@ fn push_paid_activation_in_scope(
                 .iter()
                 .any(|live| live.v4.stack_item_id == item.v4.stack_item_id)
         {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -45755,6 +46030,7 @@ fn push_paid_activation_in_scope(
     )
     .is_err()
     {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -45772,6 +46048,7 @@ fn push_paid_activation_in_scope(
                 crossed.settle_at(state, pending.source);
             }
             crate::step_bound_v1::StopV1::Refused(_) => {
+                halt1560(line!());
                 state.engine.halted = Some((
                     UnsupportedMechanic::InvalidEffectContinuation,
                     pending.source,
@@ -45797,6 +46074,7 @@ fn push_paid_activation_in_scope(
         }
     }
     if effect::fiend_artisan_v1::record_paid(state, stack_item_id, frozen.fiend_input).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -45804,6 +46082,7 @@ fn push_paid_activation_in_scope(
         return;
     }
     if crate::lathril_receipts_v1::record_paid(state, frozen.lathril_input).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -45813,6 +46092,7 @@ fn push_paid_activation_in_scope(
     if effect::chandra_flameshaper_v1::record_paid(state, stack_item_id, frozen.chandra_payment)
         .is_err()
     {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -45820,6 +46100,7 @@ fn push_paid_activation_in_scope(
         return;
     }
     if effect::kaito_cunning_v75::record_paid(state, stack_item_id, frozen.kaito_payment).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -45827,6 +46108,7 @@ fn push_paid_activation_in_scope(
         return;
     }
     if effect::vivien_reid_v1::record_paid(state, stack_item_id, frozen.vivien_payment).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -45836,6 +46118,7 @@ fn push_paid_activation_in_scope(
     if effect::liliana_dreadhorde_v1::record_paid(state, stack_item_id, frozen.liliana_payment)
         .is_err()
     {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -45861,6 +46144,7 @@ fn push_paid_activation_in_scope(
     )
     .is_err()
     {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -45874,6 +46158,7 @@ fn push_paid_activation_in_scope(
     )
     .is_err()
     {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -45903,6 +46188,7 @@ fn push_paid_activation_in_scope(
             .is_err()
         || crate::zul_ashur_v1::publish(state, stack_item_id).is_err()
     {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -45935,6 +46221,7 @@ fn push_paid_activation_in_scope(
         )
         .is_err()
         {
+            halt1560(line!());
             state.engine.halted = Some((
                 UnsupportedMechanic::InvalidEffectContinuation,
                 pending.source,
@@ -45943,6 +46230,7 @@ fn push_paid_activation_in_scope(
         }
     }
     if log_final_targeting_events(state, stack_item_id).is_err() {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,
@@ -45956,6 +46244,7 @@ fn push_paid_activation_in_scope(
     }
     if crate::harvester_receipts_v1::record_published(state, frozen.payment_history_start).is_err()
     {
+        halt1560(line!());
         state.engine.halted = Some((
             UnsupportedMechanic::InvalidEffectContinuation,
             pending.source,

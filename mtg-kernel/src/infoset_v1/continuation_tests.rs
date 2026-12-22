@@ -5070,9 +5070,41 @@ mod copied_permanent {
             ("Mana Confluence", 4),
         ];
 
-        /// At each choice what a permanent copies: is the log the end of the
-        /// history, do its rows name every card, and does an export play on
-        /// that takes them from its own history?
+        /// The cards of which an ability left a record for copies.
+        fn used_abilities(state: &GameState) -> BTreeSet<&'static str> {
+            state
+                .engine
+                .event_history
+                .iter()
+                .filter_map(|event| match event {
+                    CommittedEvent::CopyProducerAbilityPublishedV1 { publication } => {
+                        Some(CARD_DEFS[usize::from(publication.source.card_def)].name)
+                    }
+                    _ => None,
+                })
+                .collect()
+        }
+
+        /// The kinds of the waiting events, and of the last ones in the
+        /// history.
+        fn tails(state: &GameState) -> String {
+            let kind = |event: &CommittedEvent| -> String {
+                let event = serde_json::to_value(event).unwrap();
+                let kind = event.as_object().and_then(|row| row.keys().next().cloned());
+                kind.unwrap_or_default()
+            };
+            let history = &state.engine.event_history;
+            let log = &state.engine.event_log;
+            let start = history.len().saturating_sub(log.len() + 3);
+            let waiting: Vec<String> = log.iter().map(kind).collect();
+            let last: Vec<String> = history.range_v2(start..).iter().map(kind).collect();
+            format!("waiting {waiting:?}, the history ends with {last:?}")
+        }
+
+        /// At each choice what a permanent copies: does the chooser's loaded
+        /// game show the same and play on, as the export is, and with its
+        /// waiting events from the end of its own history? If it stops, the
+        /// checks that refuse it and the last lines that stopped it.
         fn waiting(tally: &mut Tally, seed: u64) {
             use crate::infoset_v1::projection::off1560;
             off1560::set(0);
@@ -5094,41 +5126,180 @@ mod copied_permanent {
                     } else {
                         "later"
                     };
-                    tally.add(format!(
-                        "{when} {name}: {} waiting events",
-                        state.engine.event_log.len()
-                    ));
-                    let actor = seat(decision.acting_player);
-                    for viewer in BOTH {
-                        let who = if viewer == actor { "chooser" } else { "other" };
-                        for (mode, export) in &EXPORT_MODES[1..] {
-                            off1560::set(1 << 17);
-                            let out = export_now(&game, viewer, &lists, *export);
+                    tally.add(format!("{when} {name}"));
+                    let viewer = seat(decision.acting_player);
+                    let used = used_abilities(state);
+                    for (mode, export) in EXPORT_MODES {
+                        for (how, mask) in [("as it is", 0), ("history", 1 << 17)] {
+                            off1560::set(mask);
+                            let out = export_now(&game, viewer, &lists, export);
                             off1560::set(0);
+                            let out = match out {
+                                Ok(out) if mask == 0 => Ok(out),
+                                Ok(out) => from_history(state, out),
+                                refused => Err(told(&refused, &game, viewer, &lists)),
+                            };
+                            let place = format!("seed {seed}, decision {at}, {name}, {mode}");
                             let words = match out {
-                                refused @ Err(_) => told(&refused, &game, viewer, &lists),
-                                Ok(out) => match from_history(state, out) {
-                                    Err(words) => words,
-                                    Ok(_) if viewer != actor => "every event is named".into(),
-                                    Ok(out) => match ac3_check(&game, &out, seed ^ at as u64) {
+                                Err(words) => {
+                                    if words.contains("not the end of the history") {
+                                        let tails = tails(state);
+                                        tally.firsts.entry(tails).or_insert(place);
+                                    }
+                                    words
+                                }
+                                Ok(out) => {
+                                    crate::engine::halts1560();
+                                    match ac3_check(&game, &out, seed ^ at as u64) {
                                         Ok(()) => "plays on".into(),
                                         Err(error) => {
-                                            tally.note(format!(
-                                                "seed {seed}, decision {at}, {mode}: {error}"
+                                            let halts = crate::engine::halts1560();
+                                            let refused = crate::engine::refused1560(&out.state);
+                                            let kind =
+                                                error.split([':', '[']).next().unwrap_or_default();
+                                            let words = format!(
+                                                "{kind}, refused by {refused:?}, used {used:?}"
+                                            );
+                                            let error: String = error.chars().take(900).collect();
+                                            tally.firsts.entry(words.clone()).or_insert(format!(
+                                                "{place}, {when}, {how}, lines {halts:?}, {error}"
                                             ));
-                                            "differs".into()
+                                            words
                                         }
-                                    },
-                                },
+                                    }
+                                }
                             };
-                            tally.add(format!("{when} choice, {mode}, {who}: {words}"));
+                            tally.add(format!("{when} choice, {mode}, {how}: {words}"));
                         }
                     }
                 }
                 let rows = game
                     .diagnostic_current_action_semantics()
                     .unwrap_or_default();
-                unread(tally, game.game_state(), &rows);
+                let row = choose(&rows, &mut rng);
+                if let Err(error) = game.step(decision.episode_id, decision.step, row as u32) {
+                    tally.note(format!("seed {seed}: {error:?}"));
+                    return;
+                }
+            }
+        }
+
+        /// Cards whose abilities or spells leave a record for copies, and
+        /// cheap cards for them. Nothing here is a copy.
+        const USERS: &[(&str, usize)] = &[
+            ("Goblin Welder", 4),
+            ("Recurring Nightmare", 4),
+            ("Animate Dead", 4),
+            ("Oath of Druids", 2),
+            ("Show and Tell", 4),
+            ("Exhume", 2),
+            ("Reanimate", 2),
+            ("Entomb", 2),
+            ("Baleful Strix", 4),
+            ("Thraben Inspector", 2),
+            ("Llanowar Elves", 3),
+            ("Mulldrifter", 2),
+            ("Black Lotus", 3),
+            ("Mox Sapphire", 2),
+            ("Mox Jet", 2),
+            ("Mox Ruby", 2),
+            ("Sol Ring", 2),
+            ("Mana Crypt", 2),
+            ("City of Brass", 5),
+            ("Mana Confluence", 5),
+        ];
+
+        /// Both players pass until the top of the stack resolves. Then as
+        /// [`next_priority`].
+        fn resolve_top(game: &mut FastActorSessionV1) -> Result<Vec<Vec<String>>, String> {
+            let before = game.game_state().stack.len();
+            for _ in 0..4 {
+                let decision = match game.current_response() {
+                    FastActorResponseV1::Decision(decision) => decision,
+                    FastActorResponseV1::Terminal(end) => return Err(end.terminal_reason),
+                };
+                let rows = game
+                    .diagnostic_current_action_semantics()
+                    .unwrap_or_default();
+                let pass = rows
+                    .iter()
+                    .position(|row| matches!(row, Semantic::Pass { .. }));
+                let Some(pass) = pass.filter(|_| game.game_state().stack.len() >= before) else {
+                    break;
+                };
+                game.step(decision.episode_id, decision.step, pass as u32)
+                    .map_err(|error| format!("{error:?}"))?;
+            }
+            match game.current_response() {
+                FastActorResponseV1::Decision(_) => next_priority(game),
+                FastActorResponseV1::Terminal(end) => Err(end.terminal_reason),
+            }
+        }
+
+        /// No card here is a copy: does each export load, and does a spell on
+        /// the stack resolve in the loaded game like in the original?
+        fn used(tally: &mut Tally, seed: u64) {
+            crate::infoset_v1::projection::off1560::set(0);
+            let (mut game, lists) = begin(USERS, seed);
+            let mut rng = SplitMix64::seed(seed ^ 0x51ed);
+            tally.add("games");
+            for at in 0..DECISIONS {
+                let FastActorResponseV1::Decision(decision) = game.current_response() else {
+                    tally.add("games that ended");
+                    return;
+                };
+                let state = game.game_state();
+                let viewer = seat(decision.acting_player);
+                let rows = game
+                    .diagnostic_current_action_semantics()
+                    .unwrap_or_default();
+                let used = used_abilities(state);
+                let priority = rows.iter().any(|row| matches!(row, Semantic::Pass { .. }));
+                let spell = state
+                    .stack
+                    .last()
+                    .filter(|row| priority && row.kind == crate::state::StackItemKind::Spell)
+                    .map(|row| state.objects.get(row.source).card_def)
+                    .map(|def| CARD_DEFS[usize::from(def)].name);
+                let context = game.surface_context_v1();
+                if let (Some(context), true) = (context, spell.is_some() || !used.is_empty()) {
+                    let expected = spell.map(|_| resolve_top(&mut game.clone()));
+                    for (mode, export) in [EXPORT_MODES[0], EXPORT_MODES[3]] {
+                        let out = match export_now(&game, viewer, &lists, export) {
+                            Ok(out) => out,
+                            refused => {
+                                let words = told(&refused, &game, viewer, &lists);
+                                tally.add(format!("{mode}, used {used:?}: {words}"));
+                                continue;
+                            }
+                        };
+                        let mut loaded = FastActorSessionV1::import_infoset_with_surface_v1(
+                            &game,
+                            out.state.clone(),
+                            0,
+                            Some(context.clone()),
+                        );
+                        if let FastActorResponseV1::Terminal(end) = loaded.current_response() {
+                            let refused = crate::engine::refused1560(&out.state);
+                            let words = format!("{}, refused by {refused:?}", end.terminal_reason);
+                            let place = format!("seed {seed}, decision {at}, {viewer:?}, {mode}");
+                            tally.firsts.entry(words.clone()).or_insert(place);
+                            tally.add(format!("{mode}, used {used:?}: stops, {words}"));
+                            continue;
+                        }
+                        tally.add(format!("{mode}, used {used:?}: loads"));
+                        let Some((spell, expected)) = spell.zip(expected.as_ref()) else {
+                            continue;
+                        };
+                        let result = resolve_top(&mut loaded);
+                        let words = match (&result, expected) {
+                            (result, expected) if *result == *expected => "same".to_string(),
+                            (Err(error), Ok(_)) => format!("stops: {error}"),
+                            _ => "differs, or another choice".to_string(),
+                        };
+                        tally.add(format!("{mode}, {spell} on the stack: {words}"));
+                    }
+                }
                 let row = choose(&rows, &mut rng);
                 if let Err(error) = game.step(decision.episode_id, decision.step, row as u32) {
                     tally.note(format!("seed {seed}: {error:?}"));
@@ -5312,6 +5483,16 @@ mod copied_permanent {
         #[test]
         fn random1560_other_choices_part_2() {
             run(82, other_choices);
+        }
+
+        #[test]
+        fn random1560_used_part_0() {
+            run(90, used);
+        }
+
+        #[test]
+        fn random1560_used_part_1() {
+            run(91, used);
         }
 
         #[test]
