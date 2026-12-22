@@ -1543,7 +1543,7 @@ fn try_drive(
 /// mana value is its last known one if it already left the stack.
 /// The cascade spell's mana value. A cast trigger's source is the spell;
 /// after it left the stack, its last known (printed) mana value.
-fn cascade_bound(state: &GameState, source: ObjectId) -> u16 {
+pub(crate) fn cascade_bound(state: &GameState, source: ObjectId) -> u16 {
     match state.objects.try_get(source) {
         Some(live) if live.zone == Zone::Stack => crate::engine::object_mana_value(state, source),
         Some(live) => CARD_DEFS

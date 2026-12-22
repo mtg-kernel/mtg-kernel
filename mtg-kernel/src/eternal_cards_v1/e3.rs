@@ -879,6 +879,67 @@ pub(crate) fn validate_selection(
             return Err("eternal choice candidate left its zone".to_string());
         }
     }
+    // Every offered card can still be cast, as it has to be once it is
+    // chosen. An older save may offer one that nothing pays for any more.
+    // Beseech the Mirror's card is hidden from the opponent, whose own copy
+    // of the game can hold another card there.
+    let limit = dungeons::resolution_cast_limit(choice);
+    if !matches!(choice.kind, E3ChoiceKindV1::E5aV1(_))
+        && choice
+            .candidates
+            .iter()
+            .filter_map(|&candidate| dungeons::resolution_cast_card(choice, &[candidate]))
+            .any(|card| !castable_now(state, choice.player, card, limit))
+    {
+        return Err("eternal choice offers a card that can't be cast".to_string());
+    }
+    Ok(())
+}
+
+/// Whether `player` can cast `card` during this resolution.
+fn castable_now(
+    state: &GameState,
+    player: PlayerId,
+    card: EffectObjectBinding,
+    limit: Option<u16>,
+) -> bool {
+    use crate::engine::resolution_cast_v1 as cast;
+    if card.expected_zone == Zone::Graveyard {
+        cast::can_cast_from_graveyard_v1(state, player, card)
+    } else {
+        cast::can_cast_exiled_without_mana(state, player, card, limit)
+    }
+}
+
+/// Checks that a cast `op` offers with a yes or no can still be made. An
+/// older save may offer one that nothing pays for any more, and Amped Raptor
+/// takes the energy first.
+pub(crate) fn validate_offered_cast(
+    state: &GameState,
+    pending: &EffectContinuation,
+    op: &EffectOp,
+) -> Result<(), String> {
+    use crate::eternal_e9b_v1::{cascade_bound, E9bOpV1};
+    use crate::eternal_legacy_e5b_v1::E5bOpV1;
+    let EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(op)) = op else {
+        return Ok(());
+    };
+    let (card, limit) = match op {
+        EternalOpV1::E5bV1(E5bOpV1::RaptorCastV1 { card }) => (card, None),
+        EternalOpV1::E9bV1(E9bOpV1::CascadeCastV1 { card }) => {
+            let bound = cascade_bound(state, pending.ctx.source);
+            (card, Some(bound.saturating_sub(1)))
+        }
+        _ => return Ok(()),
+    };
+    let card = EffectObjectBinding {
+        object: card.object,
+        expected_zone: Zone::Exile,
+        expected_zone_change_count: card.zone_change_count,
+    };
+    if !castable_now(state, pending.ctx.controller, card, limit) {
+        return Err("the offered card can't be cast".to_string());
+    }
     Ok(())
 }
 
