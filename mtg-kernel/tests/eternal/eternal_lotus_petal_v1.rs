@@ -13,7 +13,7 @@ use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::rl::{legal_action_candidates_v1, ActionSemanticV1};
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
-use mtg_kernel::surface_v2::SurfaceDecision;
+use mtg_kernel::surface_v2::{SurfaceAction, SurfaceDecision};
 
 const PETAL: &str = "Lotus Petal";
 const FIVE_COLORS: [ManaColor; 5] = [
@@ -61,12 +61,16 @@ fn id(name: &str) -> u16 {
 
 impl Game {
     fn put(&mut self, name: &str, zone: Zone) -> ObjectId {
+        self.put_for(self.player, name, zone)
+    }
+
+    fn put_for(&mut self, player: PlayerId, name: &str, zone: Zone) -> ObjectId {
         let card_def = id(name);
         let object = self.state.objects.push(GameObject {
             card_def,
             name: CARD_DEFS[card_def as usize].object_name.into(),
-            owner: self.player,
-            controller: self.player,
+            owner: player,
+            controller: player,
             zone,
             tapped: false,
             summoning_sick: false,
@@ -78,10 +82,11 @@ impl Game {
             plotted_turn: None,
             zone_change_count: 0,
         });
-        let seat = &mut self.state.players[self.player.index()];
+        let seat = &mut self.state.players[player.index()];
         match zone {
             Zone::Hand => seat.hand.push(object),
             Zone::Battlefield => seat.battlefield.push(object),
+            Zone::Graveyard => seat.graveyard.push(object),
             _ => panic!("helper zone"),
         }
         object
@@ -329,12 +334,17 @@ fn issue1618_a_petal_tapped_for_improvise_makes_no_mana() {
 }
 
 /// Tezzeret's emblem makes a Petal a creature. If the Petal came in this
-/// turn it makes no mana until its controller's next turn. A Petal from an
-/// earlier turn works at once.
+/// turn it makes no mana until its controller's next turn, unless it has
+/// haste. A Petal from an earlier turn works at once.
 #[test]
 fn issue1618_a_petal_that_became_a_creature_waits_out_summoning_sickness() {
-    for new in [true, false] {
+    for (new, haste) in [(true, false), (true, true), (false, false)] {
         for mut game in games() {
+            if haste {
+                // Anger gives its owner's creatures haste from the graveyard.
+                game.put("Anger", Zone::Graveyard);
+                game.put("Mountain", Zone::Battlefield);
+            }
             let older = (!new).then(|| game.put(PETAL, Zone::Battlefield));
             game.add_mana(ManaColor::C, 3);
             let tezzeret = game.cast("Tezzeret, Cruel Captain");
@@ -354,7 +364,8 @@ fn issue1618_a_petal_that_became_a_creature_waits_out_summoning_sickness() {
             game.settle();
             assert!(game.is_creature(petal));
             assert!(!game.state.objects.get(petal).tapped);
-            if new {
+            assert_eq!(game.state.objects.get(petal).summoning_sick, new);
+            if new && !haste {
                 game.check_unusable(petal);
             } else {
                 game.check_usable(petal);
@@ -364,6 +375,111 @@ fn issue1618_a_petal_that_became_a_creature_waits_out_summoning_sickness() {
             assert!(game.is_creature(petal));
             game.check_usable(petal);
         }
+    }
+}
+
+/// The menu showed an untapped Petal. Urza then taps it, and an answer taken
+/// from that older menu is refused and changes nothing.
+#[test]
+fn issue1618_an_answer_from_before_the_petal_was_tapped_is_refused() {
+    for mut game in games() {
+        let urza = game.put("Urza, Lord High Artificer", Zone::Battlefield);
+        let petal = game.put(PETAL, Zone::Battlefield);
+        let decision = game.next();
+        let answers: Vec<Action> =
+            legal_action_candidates_v1(&SurfaceDecision::Decision(decision), &game.state)
+                .unwrap()
+                .into_iter()
+                .filter(|row| {
+                    matches!(
+                        &row.record.semantic,
+                        ActionSemanticV1::ActivateManaAbility { source, .. }
+                            if source.arena_id == petal.0
+                    )
+                })
+                .map(|row| match row.surface_action {
+                    SurfaceAction::Action(action) => action,
+                    other => panic!("unexpected answer: {other:?}"),
+                })
+                .collect();
+        assert_eq!(
+            answers,
+            FIVE_COLORS.map(|color| Action::ActivateManaAbilityChoice(petal, color))
+        );
+        let blue = ManaColor::U;
+        game.act(Action::ActivateManaAbilityWithCostTarget(urza, blue, petal));
+        game.next();
+        let before = game.state.diagnostic_state_hash();
+        for answer in answers {
+            let label = format!("{:?}, reload {}: {answer:?}", game.player, game.reload);
+            assert!(engine::step(&mut game.state, answer).is_err(), "{label}");
+            assert_eq!(game.state.diagnostic_state_hash(), before, "{label}");
+        }
+    }
+}
+
+/// Phyrexian Metamorph enters as a copy of the opponent's Petal and follows
+/// the Petal's cost.
+#[test]
+fn issue1618_a_copy_of_a_petal_makes_mana_only_while_untapped() {
+    for mut game in games() {
+        let urza = game.put("Urza, Lord High Artificer", Zone::Battlefield);
+        let theirs = game.put_for(game.player.opponent(), PETAL, Zone::Battlefield);
+        let metamorph = game.put("Phyrexian Metamorph", Zone::Hand);
+        game.add_mana(ManaColor::U, 1);
+        game.add_mana(ManaColor::C, 3);
+        game.act(Action::CastSpell(metamorph));
+        game.pass_until(|_, decision| matches!(decision, Decision::ChooseEffectTargets { .. }));
+        game.act(Action::ChooseEffectTarget(Target::Object(theirs)));
+        game.settle();
+        assert!(game.controls(metamorph));
+        assert_eq!(game.state.objects.get(metamorph).card_def, id(PETAL));
+        game.check_usable(metamorph);
+
+        let blue = ManaColor::U;
+        game.act(Action::ActivateManaAbilityWithCostTarget(
+            urza, blue, metamorph,
+        ));
+        game.check_unusable(metamorph);
+    }
+}
+
+/// Saheeli makes a tapped Petal a copy of Tinder Wall. While it is one, it has
+/// the Wall's cost, which has no {T}. After the turn it is a Petal again.
+#[test]
+fn issue1618_a_petal_that_became_a_tinder_wall_has_the_walls_cost() {
+    for mut game in games() {
+        let urza = game.put("Urza, Lord High Artificer", Zone::Battlefield);
+        let wall = game.put("Tinder Wall", Zone::Battlefield);
+        let petal = game.put(PETAL, Zone::Battlefield);
+        game.add_mana(ManaColor::U, 1);
+        game.add_mana(ManaColor::R, 1);
+        game.add_mana(ManaColor::C, 1);
+        let saheeli = game.cast("Saheeli, Sublime Artificer");
+        let blue = ManaColor::U;
+        game.act(Action::ActivateManaAbilityWithCostTarget(urza, blue, petal));
+        game.check_unusable(petal);
+
+        game.act(Action::ActivateAbility(saheeli, 0));
+        game.act(Action::ChooseTarget(Target::Object(petal)));
+        game.act(Action::ChooseTarget(Target::Object(wall)));
+        game.settle();
+        assert_eq!(game.state.objects.get(petal).card_def, id("Tinder Wall"));
+        assert!(game.state.objects.get(petal).tapped);
+        assert_eq!(game.offered(petal), [ManaColor::R]);
+        let mut copy = Game {
+            state: game.state.clone(),
+            ..game
+        };
+        let mut mana = copy.mana();
+        mana[ManaColor::R.pool_index()] += 2;
+        copy.act(Action::ActivateManaAbility(petal));
+        assert_eq!(copy.mana(), mana);
+        assert!(!copy.controls(petal));
+
+        game.next_turn();
+        assert_eq!(game.state.objects.get(petal).card_def, id(PETAL));
+        game.check_usable(petal);
     }
 }
 
