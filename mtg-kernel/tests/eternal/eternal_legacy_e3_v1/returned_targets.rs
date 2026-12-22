@@ -4,6 +4,7 @@
 use super::chandra_copy::{checkpoint, compare_replay, snapshot, with_chandra};
 use super::*;
 use mtg_kernel::state::{StackItem, StackTargetContractV4};
+use serde_json::{json, Map, Value};
 
 const SPELLS: [&str; 2] = ["Misdirection", "Commandeer"];
 
@@ -408,41 +409,158 @@ fn issue1399_commandeer_may_leave_two_slots_with_one_departed_target() {
     }
 }
 
-/// The returned Enforcer is the only legal answer for the Command's first slot.
-/// The player can leave both targets alone, and the Command misses it, or aim at
-/// the new object and go on to the second slot.
+/// The Enforcer has come back, or is gone while another artifact is in play. The
+/// player can leave that target alone and still change the second one, or leave
+/// both (115.7d). With the returned one they can also aim at the new object.
 #[test]
-fn issue1399_commandeer_may_leave_the_first_of_two_targets_that_has_returned() {
+fn issue1399_commandeer_may_leave_only_the_first_of_two_targets() {
     for caster in [P0, P1] {
         let actor = caster.opponent();
-        let mut game = first_main(caster);
-        let (command, enforcer) = command(&mut game, caster, Some(Target::Player(actor)));
-        blink(&mut game, enforcer);
-        give_priority(&mut game, actor);
-        let old = row(&game, command).v4.target_contracts.clone();
-        compare_replay(game.clone(), |state, reload| {
-            let prompt = menu(state, actor, "Commandeer", command);
-            assert_eq!(prompt, Some((vec![Target::Object(enforcer)], true)));
-            answer(state, None, reload);
-            priority(state);
-            checkpoint(state, reload);
-            assert_eq!(row(state, command).controller, actor);
-            assert_eq!(row(state, command).v4.target_contracts, old);
-            assert_eq!(recorded(state, command), [(enforcer, 0)]);
-            settled(state);
-            assert_eq!(state.objects.get(enforcer).zone, Zone::Battlefield);
-            assert_eq!(state.players[actor.index()].life, 18);
-        });
-        compare_replay(game, |state, reload| {
-            let targets = [Target::Object(enforcer), Target::Player(actor)];
-            commandeer(state, actor, command, targets, [true, false], reload);
-            let live = StackTargetContractV4::of_object(state, enforcer);
-            assert_eq!(row(state, command).v4.target_contracts, [live, old[1]]);
-            assert_eq!(recorded(state, command), [(enforcer, 0), (enforcer, 2)]);
-            settled(state);
-            assert_eq!(state.objects.get(enforcer).zone, Zone::Graveyard);
-            assert_eq!(state.players[actor.index()].life, 18);
-        });
+        for returned in [false, true] {
+            let mut game = first_main(caster);
+            let (command, enforcer) = command(&mut game, caster, Some(Target::Player(actor)));
+            let petal = put(&mut game, actor, "Lotus Petal", Zone::Battlefield);
+            let life = if returned {
+                blink(&mut game, enforcer);
+                20
+            } else {
+                exile_own(&mut game, enforcer);
+                // Swords to Plowshares gave its controller 4 life.
+                24
+            };
+            give_priority(&mut game, actor);
+            let old = row(&game, command).v4.target_contracts.clone();
+            for player in [actor, caster] {
+                compare_replay(game.clone(), |state, reload| {
+                    let (offered, can_finish) =
+                        menu(state, actor, "Commandeer", command).expect("the first slot");
+                    assert!(offered.contains(&Target::Object(petal)));
+                    assert_eq!(offered.contains(&Target::Object(enforcer)), returned);
+                    assert!(can_finish);
+                    answer(state, None, reload);
+                    let (offered, can_finish) = next_slot(state);
+                    assert!(offered.contains(&Target::Player(player)));
+                    assert!(!can_finish);
+                    answer(state, Some(Target::Player(player)), reload);
+                    priority(state);
+                    checkpoint(state, reload);
+                    assert_eq!(row(state, command).controller, actor);
+                    assert_eq!(
+                        row(state, command).v4.target_contracts,
+                        [old[0], StackTargetContractV4::Player(player)]
+                    );
+                    settled(state);
+                    for untouched in [enforcer, petal] {
+                        assert_eq!(state.objects.get(untouched).damage, 0);
+                        assert_ne!(state.objects.get(untouched).zone, Zone::Graveyard);
+                    }
+                    let mut expected = [20; 2];
+                    expected[actor.index()] = life;
+                    expected[player.index()] -= 2;
+                    assert_eq!(lives(state), expected);
+                });
+            }
+            if !returned {
+                continue;
+            }
+            compare_replay(game, |state, reload| {
+                let targets = [Target::Object(enforcer), Target::Player(actor)];
+                commandeer(state, actor, command, targets, [true, false], reload);
+                let live = StackTargetContractV4::of_object(state, enforcer);
+                assert_eq!(row(state, command).v4.target_contracts, [live, old[1]]);
+                assert_eq!(recorded(state, command), [(enforcer, 0), (enforcer, 2)]);
+                settled(state);
+                assert_eq!(state.objects.get(enforcer).zone, Zone::Graveyard);
+                assert_eq!(state.players[actor.index()].life, 18);
+            });
+        }
+    }
+}
+
+/// The part of a save that says what Commandeer is asking for.
+fn saved_slot(save: &mut Value) -> Option<&mut Map<String, Value>> {
+    match save {
+        Value::Array(values) => values.iter_mut().find_map(saved_slot),
+        Value::Object(map) => {
+            if map.keys().any(|key| key.starts_with("RetargetSlot")) {
+                return Some(map);
+            }
+            map.values_mut().find_map(saved_slot)
+        }
+        _ => None,
+    }
+}
+
+fn loads(save: &Value) -> bool {
+    let mut state: GameState = serde_json::from_slice(&serde_json::to_vec(save).unwrap()).unwrap();
+    !matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::Halted { .. }
+    )
+}
+
+/// Only a kept target that came back needs the new kind of saved choice. It
+/// loads only as a prompt that the player can really be at.
+#[test]
+fn issue1399_a_save_records_a_kept_target_only_after_it_came_back() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        let mut there = first_main(caster);
+        let (command, enforcer) = command(&mut there, caster, Some(Target::Player(actor)));
+        put(&mut there, actor, "Lotus Petal", Zone::Battlefield);
+        let mut returned = there.clone();
+        blink(&mut returned, enforcer);
+        let mut gone = there.clone();
+        exile_own(&mut gone, enforcer);
+
+        let spell = row(&there, command).v4.stack_item_id;
+        let enforcer = Target::Object(enforcer);
+        let plain = json!({"RetargetSlotV1": {
+            "spell": spell, "slot": 1, "chosen": [enforcer],
+        }});
+        let kept = json!({"RetargetSlotAfterKeptV1": {
+            "spell": spell, "slot": 1, "chosen": [enforcer], "kept": [0],
+        }});
+        let mut saves = Vec::new();
+        for (game, first, expected) in [
+            (&there, Some(enforcer), &plain),
+            (&gone, None, &plain),
+            (&returned, Some(enforcer), &plain),
+            (&returned, None, &kept),
+        ] {
+            let mut state = game.clone();
+            give_priority(&mut state, actor);
+            menu(&mut state, actor, "Commandeer", command).expect("the first slot");
+            answer(&mut state, first, false);
+            next_slot(&mut state);
+            let mut save = serde_json::to_value(&state).unwrap();
+            let slot = saved_slot(&mut save).expect("Commandeer's prompt").clone();
+            assert_eq!(&Value::Object(slot), expected);
+            assert!(loads(&save));
+            saves.push(save);
+        }
+
+        // The Enforcer never left, or is still gone: it isn't a kept target
+        // that came back.
+        for save in &saves[..2] {
+            let mut forged = save.clone();
+            *saved_slot(&mut forged).unwrap() = kept.as_object().unwrap().clone();
+            assert!(!loads(&forged));
+        }
+        for (field, value) in [
+            ("kept", json!([])),
+            ("kept", json!([1])),
+            ("kept", json!([0, 0])),
+            ("slot", json!(0)),
+            ("slot", json!(2)),
+            ("chosen", json!([])),
+            ("chosen", json!([Target::Player(caster)])),
+            ("spell", json!(0)),
+        ] {
+            let mut forged = saves[3].clone();
+            saved_slot(&mut forged).unwrap()["RetargetSlotAfterKeptV1"][field] = value.clone();
+            assert!(!loads(&forged), "{field}: {value}");
+        }
     }
 }
 
