@@ -13,7 +13,6 @@
 use super::run::{measure, Folder};
 use super::*;
 use crate::card_def::CARD_DEFS;
-use crate::rl::card_name;
 use serde::de::DeserializeOwned;
 
 const REAL_LIST: &[u8] = include_bytes!(concat!(
@@ -774,14 +773,14 @@ fn first_difference(place: &str, given: Option<&Value>, own: Option<&Value>) -> 
     }
 }
 
-/// Stop rows name a card by its ID, with the same function. The reader compares
+/// Stop rows name a card by its ID, from the same table. The reader compares
 /// those names with the card ID file, so with another name there the run would
 /// be for nothing.
 fn check_names(ids: &CardIds) -> Result<(), String> {
     for (row, id) in ids.rows.iter().filter_map(|row| Some((row, row.id?))) {
-        let own = (usize::from(id) < CARD_DEFS.len()).then(|| card_name(id));
+        let own = CARD_DEFS.get(usize::from(id)).map(|def| def.name);
         ensure(
-            own.as_ref() == Some(&row.name),
+            own == Some(row.name.as_str()),
             &format!(
                 "card_ids: the ID {id} of {:?} is {own:?} in this build",
                 row.name
