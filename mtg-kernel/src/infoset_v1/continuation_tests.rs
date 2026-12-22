@@ -1465,34 +1465,57 @@ mod departed {
     }
 
     /// The opponent aims Lightning Bolt at `me`'s Sage token, and the ward that
-    /// Hexing Squelcher gives the token waits above it. Exports play on to the
-    /// payment, also after the token left. If the Bolt was countered, the ward
-    /// asks for nothing.
+    /// Hexing Squelcher gives the token waits above it: the game, the
+    /// decklists, the original Sage, its token and the Bolt. The opponent has
+    /// priority, and `me` holds Swords to Plowshares.
+    fn warded_sage_token(me: PlayerId) -> (GameState, [Vec<u16>; 2], [ObjectId; 3]) {
+        let opponent = me.opponent();
+        let swords = "Swords to Plowshares";
+        let (mut state, lists) = game(
+            me,
+            &["Lightning Bolt", SAGE, "Hexing Squelcher", swords],
+            &["Lightning Bolt", "Counterspell", swords],
+        );
+        propose_and_commit(&mut state, ProposedEvent::draw(me));
+        float(&mut state, opponent, &[(ManaColor::R, 1)]);
+        let squelcher = hand_card(&state, me, card_id_by_name("Hexing Squelcher").unwrap());
+        let sage = hand_card(&state, me, card_id_by_name(SAGE).unwrap());
+        cast_sage_until_its_token_enters(&mut state, me, sage);
+        pass_until_stack_empty(&mut state);
+        let token = sage_token(&state);
+        put(&mut state, squelcher, Zone::Battlefield);
+        advance_until_decision(&mut state);
+        pass(&mut state, 1);
+        let red = [(ManaColor::R, 1)];
+        let aim = Target::Object(token);
+        let bolt = cast(&mut state, opponent, "Lightning Bolt", &red, aim);
+        // The opponent keeps a response, so that no pass is forced later.
+        float(&mut state, opponent, &[(ManaColor::W, 1)]);
+        let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+        assert_eq!(waiting, [bolt, token]);
+        (state, lists, [sage, token, bolt])
+    }
+
+    /// `me` answers with Swords to Plowshares and exiles the token. The Bolt
+    /// and the ward still wait, and `me` has priority.
+    fn exile_warded_token(state: &mut GameState, me: PlayerId, token: ObjectId) {
+        pass(state, 1);
+        let white = [(ManaColor::W, 1)];
+        let aim = Target::Object(token);
+        cast(state, me, "Swords to Plowshares", &white, aim);
+        pass(state, 2);
+        assert_eq!(state.objects.get(token).zone, Zone::Exile);
+        assert!(ceased_copy_v1(state, token));
+        assert_eq!(state.stack.len(), 2, "the Bolt and the ward");
+    }
+
+    /// Exports play on to the ward's payment, also after the token left. If the
+    /// Bolt was countered, the ward asks for nothing.
     #[test]
     fn issue1696_the_ward_of_a_sage_token_exports_and_resumes() {
         for me in [PlayerId::P0, PlayerId::P1] {
             let opponent = me.opponent();
-            let (mut state, lists) = game(
-                me,
-                &["Lightning Bolt", SAGE, "Hexing Squelcher"],
-                &["Lightning Bolt", "Counterspell", "Swords to Plowshares"],
-            );
-            float(&mut state, opponent, &[(ManaColor::R, 1)]);
-            let squelcher = hand_card(&state, me, card_id_by_name("Hexing Squelcher").unwrap());
-            let sage = hand_card(&state, me, card_id_by_name(SAGE).unwrap());
-            cast_sage_until_its_token_enters(&mut state, me, sage);
-            pass_until_stack_empty(&mut state);
-            let token = sage_token(&state);
-            put(&mut state, squelcher, Zone::Battlefield);
-            advance_until_decision(&mut state);
-            pass(&mut state, 1);
-            let red = [(ManaColor::R, 1)];
-            let aim = Target::Object(token);
-            let bolt = cast(&mut state, opponent, "Lightning Bolt", &red, aim);
-            // The opponent keeps a response, so that no pass is forced later.
-            float(&mut state, opponent, &[(ManaColor::W, 1)]);
-            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
-            assert_eq!(waiting, [bolt, token]);
+            let (state, lists, [_, token, bolt]) = warded_sage_token(me);
 
             let mut countered = state.clone();
             let blue = [(ManaColor::U, 2)];
@@ -1505,9 +1528,7 @@ mod departed {
             check(&countered, &lists, &label, Next::Settle);
 
             let mut left = state.clone();
-            put(&mut left, token, Zone::Exile);
-            sba_fixed_point(&mut left);
-            assert!(ceased_copy_v1(&left, token));
+            exile_warded_token(&mut left, me, token);
             for (at, state) in [("in play", &state), ("gone", &left)] {
                 for pay in [true, false] {
                     let label = format!("token {at}, {me:?}, pay {pay}");
@@ -1526,6 +1547,59 @@ mod departed {
                     assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard, "{label}");
                 }
             }
+        }
+    }
+
+    /// The token is exiled first, and then the opponent counters their own
+    /// Bolt. The ward resolves without a payment, because the Bolt's targeting
+    /// event still shows the token. Exports from before and after the Bolt
+    /// left keep that event. Once the original Sage is in a hand, an export
+    /// can't show where the token came from and is refused.
+    #[test]
+    fn issue1696_a_sage_wards_export_outlives_the_token_and_the_spell() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists, [sage, token, bolt]) = warded_sage_token(me);
+            exile_warded_token(&mut state, me, token);
+            pass(&mut state, 1);
+            let blue = [(ManaColor::U, 2)];
+            let aim = Target::Object(bolt);
+            cast(&mut state, opponent, "Counterspell", &blue, aim);
+            let label = format!("the token is gone and the Bolt is next, {me:?}");
+            check(&state, &lists, &label, Next::Settle);
+
+            pass(&mut state, 2);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [token], "the ward");
+            let label = format!("the token and the Bolt are gone, {me:?}");
+            check(&state, &lists, &label, Next::Settle);
+
+            let mut hidden = state.clone();
+            put(&mut hidden, sage, Zone::Hand);
+            // With no decision between them, the token's and the card's moves
+            // off the battlefield alone would refuse the export.
+            let marks = every_event_marks(&hidden, hidden.observation_journal.notes());
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("{mode}, {me:?}, {viewer:?}");
+                    let mut input = token_input(&hidden, viewer, &lists);
+                    input.marks = Some(&marks);
+                    let Err(ExportErrorV1::Refused { detail, .. }) = export(&input) else {
+                        panic!("{at}: the original Sage is in a hand");
+                    };
+                    // `me` knows that card, but its cast is no longer shown.
+                    let ward = "the export's stack continuation does not authenticate";
+                    assert!(viewer != me || detail.starts_with(ward), "{at}: {detail}");
+                }
+            }
+
+            let life = state.players[opponent.index()].life;
+            pass_until_stack_empty(&mut state);
+            assert_eq!(state.players[opponent.index()].life, life, "{me:?}");
+            let label = format!("the ward is gone too, {me:?}");
+            check(&state, &lists, &label, Next::Priority);
+            copies_are_gone(&state, &lists, &[], &label);
         }
     }
 

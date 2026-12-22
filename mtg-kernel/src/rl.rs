@@ -8220,7 +8220,7 @@ pub(crate) fn name_ward_source_as_triggered_v1<'a>(
 }
 
 /// Whether `effect` is a ward trigger, for any cost.
-fn is_ward_payment_v1(effect: &crate::effect::EffectOp) -> bool {
+pub(crate) fn is_ward_payment_v1(effect: &crate::effect::EffectOp) -> bool {
     use crate::effect::EffectOp;
 
     #[cfg(feature = "popular-202612-fixtures")]

@@ -491,9 +491,15 @@ pub(crate) fn ceased_copy_v1(state: &GameState, id: ObjectId) -> bool {
     !listed
 }
 
+/// Whether `row` is a waiting ward. Its source is the permanent it belongs to.
+pub(crate) fn waiting_ward_v1(row: &crate::state::StackItem) -> bool {
+    let effect = row.inline_effect.as_ref();
+    effect.is_some_and(crate::rl::is_ward_payment_v1)
+}
+
 /// The ceased copies, and tokens copies became, that a waiting spell or
-/// ability still targets or that an active replacement effect came from or
-/// still applies to.
+/// ability still targets, whose own ward still waits, or that an active
+/// replacement effect came from or still applies to.
 fn named_ceased_copies_v1(state: &GameState) -> BTreeSet<ObjectId> {
     use crate::event::ReplacementEffectKind as Kind;
     let named = |contract: &StackTargetContractV4| match contract {
@@ -508,6 +514,7 @@ fn named_ceased_copies_v1(state: &GameState) -> BTreeSet<ObjectId> {
             Target::Object(id) => Some(*id),
             _ => None,
         }));
+        out.extend(waiting_ward_v1(row).then_some(row.source));
     }
     for replacement in &state.engine.active_replacements {
         out.insert(replacement.source);

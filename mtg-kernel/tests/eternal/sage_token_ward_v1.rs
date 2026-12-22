@@ -7,7 +7,7 @@
 
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
 use mtg_kernel::effect::{EffectBooleanChoicePurpose, EffectOp};
-use mtg_kernel::engine::{self, Action, Decision};
+use mtg_kernel::engine::{self, Action, Decision, UnsupportedMechanic};
 use mtg_kernel::ids::{ObjectId, PlayerId, StackItemId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
@@ -662,12 +662,20 @@ fn after_counterspell(owner: PlayerId, ward: &Ward) -> Waiting {
 fn issue1696_the_ward_of_a_copied_sage_does_nothing_after_the_spell_left() {
     for owner in [P0, P1] {
         for ward in [SHELTERED_BY_GHOSTS, HEXING_SQUELCHER] {
-            let mut waiting = after_counterspell(owner, &ward);
-            assert_eq!(waiting.finish(Answer::Pays), 0, "{owner:?}'s Sage");
-            // As if the payment had been declined: nothing was paid.
-            waiting.assert_paid(Answer::Declines);
-            let token = waiting.sages.state.objects.get(waiting.host);
-            assert_eq!((token.zone, token.damage), (Zone::Battlefield, 0));
+            for exiled in [false, true] {
+                let mut waiting = after_counterspell(owner, &ward);
+                if exiled {
+                    waiting.sages.exile(waiting.host);
+                    waiting.assert_trigger_waits(1);
+                }
+                let at = format!("{owner:?}'s Sage, exiled: {exiled}");
+                assert_eq!(waiting.finish(Answer::Pays), 0, "{at}");
+                // As if the payment had been declined: nothing was paid.
+                waiting.assert_paid(Answer::Declines);
+                let token = waiting.sages.state.objects.get(waiting.host);
+                assert_eq!(token.zone != Zone::Battlefield, exiled, "{at}");
+                assert_eq!(token.damage, 0, "{at}");
+            }
         }
     }
 }
@@ -714,26 +722,33 @@ fn copied_from(record: &mut StackTargetContractV4) -> &mut Option<SpellCopyOrigi
     }
 }
 
-/// Passes until the game stops or refuses to go on. Nobody may be asked to
-/// pay, and the ward may not leave the stack.
+/// Passes until the ward on top of the stack resolves. The game must stop
+/// there, at that ward and for its invalid effect. Nobody may be asked to pay,
+/// and the ward stays on the stack.
 fn assert_refused(mut state: GameState, what: &str) {
-    let ward = state.stack.last().unwrap().v4.stack_item_id;
+    let ward = state.stack.last().unwrap();
+    let (ward, permanent) = (ward.v4.stack_item_id, ward.source);
     for _ in 0..6 {
-        match engine::advance_until_decision(&mut state) {
-            Decision::Halted { .. } => return,
-            Decision::CastSpellOrPass { .. }
-                if state.stack.iter().any(|item| item.v4.stack_item_id == ward) => {}
+        let decision = engine::advance_until_decision(&mut state);
+        let top = state.stack.last().map(|item| item.v4.stack_item_id);
+        assert_eq!(top, Some(ward), "{what}: the ward left, {decision:?}");
+        match decision {
+            Decision::Halted { mechanic, source } => {
+                let stopped = UnsupportedMechanic::InvalidEffectContinuation;
+                assert_eq!((mechanic, source), (stopped, permanent), "{what}");
+                return;
+            }
+            Decision::CastSpellOrPass { .. } => {}
             other => panic!("{what} was accepted: {other:?}"),
         }
-        if engine::step(&mut state, Action::Pass).is_err() {
-            return;
-        }
+        engine::step(&mut state, Action::Pass).unwrap_or_else(|error| panic!("{what}: {error}"));
     }
     panic!("{what}: the game never stopped");
 }
 
 /// A ward whose record doesn't belong to its permanent stops the game: while
-/// the Bolt waits, after it was countered, and after the token left.
+/// the Bolt waits, after it was countered, after the token left, and after
+/// both left.
 #[test]
 fn issue1696_a_ward_record_of_another_permanent_is_refused() {
     type Change = fn(&mut GameState, &Sages);
@@ -795,10 +810,14 @@ fn issue1696_a_ward_record_of_another_permanent_is_refused() {
             let mut token_left = bolt_waits.clone();
             token_left.sages.exile(token);
             token_left.assert_trigger_waits(2);
+            let mut both_left = token_left.clone();
+            counter(&mut both_left.sages.state, owner, both_left.spell);
+            both_left.assert_trigger_waits(1);
             for (at, waiting) in [
                 ("the Bolt waits", bolt_waits),
                 ("the Bolt is gone", after_counterspell(owner, &ward)),
                 ("the token is gone", token_left),
+                ("both are gone", both_left),
             ] {
                 for (what, change) in changes {
                     let mut state = waiting.sages.state.clone();
