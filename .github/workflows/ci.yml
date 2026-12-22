@@ -71,11 +71,13 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # CI builds keep opt-level 3 but skip LTO and use parallel codegen: each
-  # feature set is a full release build, and thin LTO with one codegen unit
-  # made those builds most of a multi-hour run. Neither setting changes
-  # program semantics (Rust never relaxes floating-point arithmetic).
-  CARGO_PROFILE_RELEASE_LTO: "false"
+  # Use "off" to cut build time. With "false", thin LTO across the crate's
+  # 16 units took 488 of 1,167 seconds of compiler time for the Linux workspace
+  # library tests. Keep "false" where "off" slowed Linux shards by 20 to 34%
+  # or saved no time, and match each build to its shards so Cargo reuses it.
+  # Neither setting changes what a program computes (Rust never relaxes
+  # floating-point arithmetic).
+  CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
@@ -296,7 +298,8 @@ jobs:
           MAC_SLOTS: ${{ vars.MTG_CI_MAC_SLOTS || '3' }}
           # Same tests and outcomes on Linux arm64 as hosted at b36c5aefe
           # (PR #876). Not here: groups that run Clippy with -D warnings
-          # (x86-only code is dead on arm64: eternal, trace, saved-input),
+          # (eternal-clippy, trace, saved-input have x86-only code),
+          # Eternal tests and examples (no arm64 parity check),
           # the workspace library tests (x86 state-hash and MXCSR pins; hosted
           # jobs of their own, never routed), cuda (four x86-only
           # tests compile out), the Limited-only shards (the shared case list
@@ -476,12 +479,12 @@ jobs:
   rust-test-groups:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: detect-changes
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.group == 'eternal' && 'false' || 'off' }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     # The limit includes any wait in the self-hosted job-started hook; a
-    # cold Windows build has taken about 45 minutes. The Eternal groups
-    # build the largest catalog and replay every playable deck: as one job
-    # they needed more than 120 minutes on hosted Windows at 27b28ba2
-    # (2026-11-11) and 136 to 180 minutes by 2026-11-15.
+    # cold Windows build has taken about 45 minutes. Keep the longer
+    # limit for both Eternal groups, which build the largest catalog.
     timeout-minutes: ${{ startsWith(matrix.group, 'eternal') && 180 || 120 }}
     defaults:
       run:
@@ -498,6 +501,7 @@ jobs:
           - workspace-targets
           - standard
           - eternal
+          - eternal-clippy
           - cuda
           - native-store
           - native-store-1
@@ -512,7 +516,7 @@ jobs:
         # complement dispatch runs exactly the Windows groups excluded here.
         # native-store-1 is a Windows-only part (see its step), so every Linux
         # set excludes it.
-        exclude: ${{ fromJSON((needs.detect-changes.outputs.scope == 'pr' || needs.detect-changes.outputs.scope == 'windows-pr') && '[{"os":"windows-2025","group":"standard"},{"os":"windows-2025","group":"eternal"},{"os":"windows-2025","group":"cuda"},{"os":"windows-2025","group":"trace"},{"os":"windows-2025","group":"saved-input"},{"os":"windows-2025","group":"limited-store"},{"os":"ubuntu-24.04","group":"native-store-1"}]' || needs.detect-changes.outputs.scope == 'windows-complement' && '[{"os":"windows-2025","group":"workspace-targets"},{"os":"windows-2025","group":"native-store"},{"os":"windows-2025","group":"native-store-1"}]' || '[{"os":"ubuntu-24.04","group":"native-store-1"}]') }}
+        exclude: ${{ fromJSON((needs.detect-changes.outputs.scope == 'pr' || needs.detect-changes.outputs.scope == 'windows-pr') && '[{"os":"windows-2025","group":"standard"},{"os":"windows-2025","group":"eternal"},{"os":"windows-2025","group":"eternal-clippy"},{"os":"windows-2025","group":"cuda"},{"os":"windows-2025","group":"trace"},{"os":"windows-2025","group":"saved-input"},{"os":"windows-2025","group":"limited-store"},{"os":"ubuntu-24.04","group":"native-store-1"}]' || needs.detect-changes.outputs.scope == 'windows-complement' && '[{"os":"windows-2025","group":"workspace-targets"},{"os":"windows-2025","group":"native-store"},{"os":"windows-2025","group":"native-store-1"}]' || '[{"os":"ubuntu-24.04","group":"native-store-1"}]') }}
     # Linux groups use GitHub's hosted runners, which are free for this
     # public repository: the WSL runners can't be pinned to cores, so they
     # pause for any host reservation. Windows groups default to GitHub's
@@ -775,12 +779,18 @@ jobs:
             a_resumed_chain_copy_departure_crossing_settles_as_the_bound_halt \
             lutri_copy_carries_its_creation_crossing
 
-      # This group builds the Eternal catalog library's test binary (the
-      # samples above, the checks and the library filters). The integration
-      # suites build the plain library instead, in eternal-integration-build,
-      # and run in the parts of rust-eternal-integration-parts. The two builds
-      # share only the dependency builds, so separate jobs repeat almost no
-      # compile and each gets a runner's whole memory.
+      # Clippy does not use the library test binary. Check the library
+      # first to limit peak memory on hosted runners.
+      - name: Lint the Eternal catalog
+        if: matrix.group == 'eternal-clippy'
+        run: |
+          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            export CARGO_BUILD_JOBS=2
+          fi
+          cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
+          cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
+
+      # Reuse the binary built for the native samples above.
       - name: Validate the eternal catalog
         if: matrix.group == 'eternal'
         run: |
@@ -834,6 +844,7 @@ jobs:
             engine::t17_r15_c2_tests::eternal::spirit_guide_exile_ \
             engine::t17_r15_c2_tests::eternal::pauper_ \
             engine::t17_r15_c2_tests::eternal::shuffle_ \
+            engine::t17_r15_c2_tests::eternal::sideboard_ \
             engine::t17_r15_c2_tests::eternal::suspend_exile_ \
             engine::t17_r15_c2_tests::eternal::spider_man_copied_chapter_ \
             engine::t17_event_adapter_tests::resolution::rancid_earth_ \
@@ -844,13 +855,6 @@ jobs:
             engine::t17_event_adapter_tests::resolution::room_entry_stops_ \
             engine::t17_r15_c1_tests::token_standstill_crossings_ \
             engine::t17_event_adapter_tests::selections::beseech_stops_
-          # One whole-crate check at a time. --all-targets checks the library
-          # and its test build side by side; the test build holds about 11 GB
-          # before code generation and the library nearly as much, on a 16 GB
-          # runner. Checking the library first leaves the second command only
-          # the test build and the small targets.
-          cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
-          cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
           # Reuse the Eternal library binary for Storm restore, replay,
           # controller changes, infoset export and identity renumbering.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures engine::tests::storm_ a_flusterstorm_copy_aimed_at_its_own_spell_restores_and_plays_on redirected_storm:: storm_copy_finalizations_export_and_restore
@@ -881,13 +885,33 @@ jobs:
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures native_flat_tensorizer_v2::tests::
 
+      # The whole module, as the workspace library parts run it with default
+      # features. Linux only, because it is long. The Windows job runs just the
+      # infoset tests named in its own two steps below and in the Storm step.
+      - name: Check infoset exports with the Eternal catalog
+        if: matrix.group == 'eternal' && runner.os == 'Linux'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures infoset_v1::
+
       - name: Check bound-copy references in Eternal infoset exports
-        if: matrix.group == 'eternal'
+        if: matrix.group == 'eternal' && runner.os == 'Windows'
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures --nocapture infoset_v1::fixtures::l8_bound_copies_
 
-      - name: Check live and archived optional-cost offers in infoset exports
+      # Shared library tests that once failed in this build, because they
+      # assumed a smaller card catalog (#1129, #1171).
+      - name: Check shared library tests with the Eternal catalog
         if: matrix.group == 'eternal'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            cauldron_grants_v1::tests::two_tracked_decks_fit_cauldron_action_indices \
+            engine::anytarget_planeswalker_tests::anytarget_recipient_scope_matches_catalog_precedence_and_existing_order \
+            limited_match_v1::tests::closed_list_v2_rejects_rules_only_reset_outside_foundations \
+            spellbench_scorer_v1::tests::ready_record_carries_exactly_the_values_the_bot_pins \
+            spellbench_scorer_v1::tests::ready_record_names_the_v4_identity_and_selection
+
+      - name: Check live and archived optional-cost offers in infoset exports
+        if: matrix.group == 'eternal' && runner.os == 'Windows'
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
             resolved_hand_offer_exports_only_referenced_handles \
@@ -957,7 +981,7 @@ jobs:
       - name: Check opt-in gameplay decision tracing
         if: matrix.group == 'trace'
         run: |
-          # One whole-crate check at a time, as in the Eternal group: this
+          # One whole-crate check at a time, as in eternal-clippy: this
           # group's runner was lost 38 minutes in on 2026-11-15.
           cargo clippy --release --locked -p mtg-kernel --lib --features gameplay-decision-trace-v1 -- -D warnings
           cargo clippy --release --locked -p mtg-kernel --all-targets --features gameplay-decision-trace-v1 -- -D warnings
@@ -996,15 +1020,15 @@ jobs:
         run: |
           cargo test --release --locked -p mtg-kernel --features native-training-store-v2-production --test native_cli_platform_stub_v2
 
-      - name: Validate FDN profiles under the native Store feature
+      # One Cargo call for the whole group. As two steps with the same
+      # features, hosted Windows compiled the whole library again for the
+      # second one: 12 minutes in October and 31 to 54 in December, for two
+      # tests that take 0.01 seconds. On 2026-12-22 that took the job past
+      # its two-hour limit.
+      - name: Validate FDN profiles and ordinary departures under the native Store feature
         if: matrix.group == 'limited-store'
         run: |
-          python python/tools/run_rust_lib_filters.py --features "limited-fdn-fixtures native-training-store-v2-production" pre_fdn_profile prior_fdn_batch fdn_profile_record_round_trips fdn_dual_full_batch dual_engine_full_inventory_preserves_printing_ids fdn_ravenous_partial_batch_remains_readable_but_is_not_live effect::temporary_control_v1:: authority_of_the_consuls_v1:: rules_meaning_authority_v1:: rules_meaning_employment_v1:: rules_meaning_cerberus_v1:: frenzied_goblin_v1:: wildwood_scourge_v1:: rules_meaning_wildwood_v1:: frenzied_public_v1:: rl_session::frenzied_v15:: rl_session::wildwood_v16:: event::authority_visibility_tests:: rl_session::authority_v17:: employment_public_v1:: rl_session::employment_v18:: cerberus_capture_v1:: cerberus_public_v1:: rl_session::cerberus_v19::
-
-      - name: Validate ordinary departures under the native Store feature
-        if: matrix.group == 'limited-store'
-        run: |
-          python python/tools/run_rust_lib_filters.py --features "limited-fdn-fixtures native-training-store-v2-production" ordinary_departure_retains_color_proof actual_grant_source_still_requires_successor
+          python python/tools/run_rust_lib_filters.py --features "limited-fdn-fixtures native-training-store-v2-production" pre_fdn_profile prior_fdn_batch fdn_profile_record_round_trips fdn_dual_full_batch dual_engine_full_inventory_preserves_printing_ids fdn_ravenous_partial_batch_remains_readable_but_is_not_live effect::temporary_control_v1:: authority_of_the_consuls_v1:: rules_meaning_authority_v1:: rules_meaning_employment_v1:: rules_meaning_cerberus_v1:: frenzied_goblin_v1:: wildwood_scourge_v1:: rules_meaning_wildwood_v1:: frenzied_public_v1:: rl_session::frenzied_v15:: rl_session::wildwood_v16:: event::authority_visibility_tests:: rl_session::authority_v17:: employment_public_v1:: rl_session::employment_v18:: cerberus_capture_v1:: cerberus_public_v1:: rl_session::cerberus_v19:: ordinary_departure_retains_color_proof actual_grant_source_still_requires_successor
 
       - name: Test host-safe experimental CUDA feature surface
         if: matrix.group == 'cuda'
@@ -1054,6 +1078,8 @@ jobs:
   limited-build:
     name: Build shared Limited tests (${{ matrix.os }}, ${{ matrix.part }})
     needs: detect-changes
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.part == 'default-list' && 'off' || 'false' }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && contains(fromJSON('["all", "rules-limited"]'), needs.detect-changes.outputs.checks)
     timeout-minutes: 90
     defaults:
@@ -1148,11 +1174,10 @@ jobs:
         with:
           python-version-file: .python-version
 
-      # The workspace library jobs build the same default-feature library
-      # test binary, so their cache (restored here, never saved) holds the
-      # dependencies; Cargo still rebuilds what changed.
+      # Only Windows builds the workspace library with the same LTO setting.
+      # The default-list part shares just the case names with the shards.
       - name: Restore the workspace library build
-        if: matrix.part == 'default-list'
+        if: matrix.part == 'default-list' && matrix.os == 'windows-2025'
         uses: ./.github/actions/cargo-build-cache
         with:
           scope: tests-workspace-lib
@@ -1219,6 +1244,8 @@ jobs:
   rust-limited-groups:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, limited-build]
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && contains(fromJSON('["all", "rules-limited"]'), needs.detect-changes.outputs.checks)
     # The limit includes any wait in the self-hosted job-started hook.
     timeout-minutes: 120
@@ -1785,12 +1812,13 @@ jobs:
   # 2026-11-24: 27 minutes of compiling, then 90 modules one process after
   # another, 65 to 98 minutes on a hosted Linux runner, 90 to 134 in all. One
   # job per system now builds the test binary once and the parts below run it
-  # side by side. The Standard suite on this catalog (4 minutes to compile on
-  # top of this build, seconds to run) is a part of its own there: in this
-  # job it would hold every part back, since they start when this job ends.
+  # side by side. The Standard suite and Cube examples each get a separate
+  # job so their builds do not delay the shards or each other.
   eternal-integration-build:
     name: Build shared Eternal integration tests (${{ matrix.os }})
     needs: detect-changes
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 120
     defaults:
@@ -1935,6 +1963,8 @@ jobs:
   rust-eternal-integration-parts:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, eternal-integration-build]
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 90
     defaults:
@@ -1954,14 +1984,14 @@ jobs:
           - eternal-integration-5
           - eternal-integration-6
           - eternal-integration-7
-          # Not a shard: the Standard suite on the Eternal catalog, which
-          # compiles its own test binary on top of the shared build.
+          # These build their own binaries and do not enter the shard inventory.
           - eternal-standard
+          - eternal-examples
     # Hosted runners only, on the system of the shared build: its freshness
     # records name hosted checkout paths and its binary is for that system.
     runs-on: ${{ matrix.os }}
     steps:
-      # A part compiles nothing when it reuses the shared build. If Cargo
+      # A shard compiles nothing when it reuses the shared build. If Cargo
       # finds that build stale the part compiles the suite itself, and then
       # needs the same swap space as the build job (compressed memory: see
       # the note at the first swap step of this workflow, job rust-quality).
@@ -2091,7 +2121,7 @@ jobs:
           fi
 
       - name: Run this part of the Eternal integration suite
-        if: matrix.group != 'eternal-standard'
+        if: startsWith(matrix.group, 'eternal-integration')
         run: |
           part=0
           if [ '${{ matrix.group }}' != eternal-integration ]; then
@@ -2102,22 +2132,24 @@ jobs:
 
       # Pauper, Legacy and Vintage catalog: the Standard catalog plus
       # data/eternal_v1. The Standard suite also runs on it, since every
-      # Standard card keeps its id and program in this build.
+      # Standard card keeps its id and program in this build. It takes the
+      # shared build's features, so only the suite itself compiles: with
+      # eternal-fixtures alone Cargo compiled the whole library again, 20 to
+      # 30 minutes. The test-only m5-driver-fixtures adds code for the Cube
+      # trainer only. The suite also runs without it, on the Standard catalog
+      # (group standard). The eternal-clippy group checks the library without it.
       - name: Run the Standard integration suite on the eternal catalog
         if: matrix.group == 'eternal-standard'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             export CARGO_BUILD_JOBS=2
           fi
-          python python/tools/run_rust_integration_tests.py standard_integration --features eternal-fixtures
+          python python/tools/run_rust_integration_tests.py standard_integration --features eternal-fixtures,m5-driver-fixtures
 
-      # The Cube training launcher example needs eternal-fixtures (its
-      # required-features in mtg-kernel/Cargo.toml). Its tests also take the
-      # test-only m5-driver-fixtures feature (M5 PR5 round 2: the short trained
-      # lineage K2's launcher tests run on); no M5 build ever enables it.
-      # No other job runs an example's tests (#1155).
-      - name: Run the Cube training launcher example tests
-        if: matrix.group == 'eternal-standard'
+      # Use the shared features for both examples. The launcher tests
+      # need the short trained lineage from m5-driver-fixtures.
+      - name: Run the Cube launcher and census example tests
+        if: matrix.group == 'eternal-examples'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             export CARGO_BUILD_JOBS=2
@@ -2126,7 +2158,7 @@ jobs:
           cargo test --release --locked -p mtg-kernel --features eternal-fixtures,m5-driver-fixtures --example cube_b_census_v1 issue1342_
 
       - name: Upload the names of the tests this part executed
-        if: matrix.group != 'eternal-standard'
+        if: startsWith(matrix.group, 'eternal-integration')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: eternal-integration-executed-${{ matrix.os }}-${{ matrix.group }}-${{ github.run_attempt }}
@@ -2144,7 +2176,7 @@ jobs:
   # Second check on the parts, across jobs: the union of the test names the
   # parts executed must equal the list the build job wrote from the unsplit
   # binary, with no test in two parts and a report from every part. Runs only
-  # when every part passed; the Rust gate below requires it.
+  # when every part passed. The Rust gate requires it.
   eternal-integration-inventory:
     name: Eternal integration inventory (${{ matrix.os }})
     needs: [detect-changes, eternal-integration-build, rust-eternal-integration-parts]
@@ -2190,6 +2222,8 @@ jobs:
   workspace-lib-build:
     name: Build shared workspace library tests (${{ matrix.os }})
     needs: detect-changes
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.os == 'windows-2025' && 'off' || 'false' }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 120
     defaults:
@@ -2333,6 +2367,8 @@ jobs:
   rust-workspace-lib-parts:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, workspace-lib-build]
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.os == 'windows-2025' && 'off' || 'false' }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 90
     defaults:
@@ -2890,6 +2926,10 @@ jobs:
   trainer-tests:
     name: Trainer library tests (ubuntu-24.04, shard ${{ matrix.shard }})
     needs: detect-changes
+    # As workspace-lib-build on Linux, whose build cache these shards restore:
+    # the cache key includes this setting.
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
     if: needs.detect-changes.outputs.checks == 'trainer' && needs.detect-changes.outputs.scope != 'draft'
     strategy:
       fail-fast: false

@@ -324,9 +324,11 @@ fn run_updates(command: &Command) -> Result<Value, String> {
         let directory = command.output_directory.join(format!("{update:04}"));
         fs::create_dir(&directory).map_err(err)?;
         let before = sha(&device_training::snapshot::encode(&legacy, &projection).map_err(err)?);
+        let opponents = verify_collection_opponent_sources_v1(&config.updates[update])?;
         let trajectories = collect_parallel(
             &policy,
             &config.updates[update],
+            &opponents,
             &config_sha256,
             &before,
             config.arm.mode(),

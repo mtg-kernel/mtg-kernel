@@ -410,7 +410,12 @@ pub(crate) fn execute(op: &S1bOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
             let opponent = ctx.controller.opponent();
             let start = state.engine.event_history.len();
-            event::propose_and_commit(state, ProposedEvent::life_loss(opponent, 2 * x));
+            // A crossing at the loss ends the spell before the scan and the gain.
+            if event::try_propose_and_commit(state, ProposedEvent::life_loss(opponent, 2 * x))
+                .is_err()
+            {
+                return;
+            }
             let lost: i32 = state.engine.event_history[start..]
                 .iter()
                 .filter_map(|event| match event {
