@@ -4475,6 +4475,28 @@ mod tests {
         state
     }
 
+    /// Cavern of Souls offers the creature types of the player's main deck,
+    /// also while the only creature card in it is a copy of Mind Stone.
+    #[test]
+    fn cavern_menu_matches_the_main_deck_while_its_metamorph_is_a_copy() {
+        use crate::card_def::Subtype;
+        use crate::eternal_cards_v1::e3::{cavern_type_options, cavern_types_for_cards};
+
+        let deck = ["Island", "Reanimate", "Phyrexian Metamorph", "Mind Stone"]
+            .map(|name| card_id_by_name(name).unwrap());
+        let menu = cavern_types_for_cards(deck.into_iter());
+        assert_eq!(menu.len(), 2);
+        assert!(menu.contains(&Subtype::Phyrexian) && menu.contains(&Subtype::Shapeshifter));
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let state = completed_copy_state(player, "Mind Stone");
+            let loaded: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            for state in [state, loaded] {
+                assert_eq!(cavern_type_options(&state, player), menu);
+            }
+        }
+    }
+
     #[test]
     fn reanimated_metamorph_prepared_receipt_stops_before_entry_receipt() {
         use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;

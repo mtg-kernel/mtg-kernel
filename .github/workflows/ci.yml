@@ -869,6 +869,7 @@ jobs:
             gloom_rain_stops_at_payment_before_sacrificing_or_adding_mana \
             tower_stops_at_the_real_sacrifice_or_return_before_adding_the_quoted_mana \
             copy_order_is_exported_ copy_order_renumbered_ resolved_sage_token_ \
+            cavern_menu_matches_ \
             conditional_tap_1325:: \
             cube_land_type_tap_and_paid_tap_bind_different_rows_on_both_seats \
             replaced_mana_tap_refuses_the_whole_frozen_and_cube_decision \
