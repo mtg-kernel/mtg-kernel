@@ -629,8 +629,7 @@ fn issue1619_a_stopped_payment_has_spent_no_floating_mana() {
                 },
                 treasures,
             );
-            // Each Treasure's tap, sacrifice, move and own mana, and the
-            // first one's {G}.
+            // Each Treasure's tap, sacrifice, move, own mana and {G}.
             for (treasure, at) in [
                 (first, 0),
                 (first, 1),
@@ -641,6 +640,7 @@ fn issue1619_a_stopped_payment_has_spent_no_floating_mana() {
                 (second, 1),
                 (second, 2),
                 (second, 3),
+                (second, 4),
             ] {
                 if at == 4 && cubs == 0 {
                     continue;
@@ -648,9 +648,18 @@ fn issue1619_a_stopped_payment_has_spent_no_floating_mana() {
                 let label = format!("{player:?}, {floating} green, {treasure:?}, receipt {at}");
                 // The colors are paid in order, one Treasure each.
                 let own = own_mana(&state, pay, usize::from(treasure == second));
+                // The {G} after this Treasure's own mana is its own.
+                let own_seen = std::cell::Cell::new(false);
                 let receipt = |event: &CommittedEvent| match (at, event) {
                     (3, CommittedEvent::ManaAdded { colors, .. }) => *colors == [own],
-                    (4, CommittedEvent::ManaAdded { colors, .. }) => *colors == [ManaColor::G],
+                    (4, CommittedEvent::Tap { .. }) => {
+                        own_seen.set(false);
+                        false
+                    }
+                    (4, CommittedEvent::ManaAdded { colors, .. }) => {
+                        own_seen.set(own_seen.get() || *colors == [own]);
+                        own_seen.get() && *colors == [ManaColor::G]
+                    }
                     _ => treasure_receipt(treasure, at)(event),
                 };
                 let ((fit, paid), (crossed, stopped)) = at_bound(&state, treasure, pay, receipt);
@@ -665,7 +674,7 @@ fn issue1619_a_stopped_payment_has_spent_no_floating_mana() {
                 let seat = &crossed.players[player.index()];
                 assert_eq!(seat.restricted_mana_pool.0.len(), 1, "{label}");
                 let mut left = [0; 6];
-                left[green] = floating + cubs * u8::from(treasure == second || at == 4);
+                left[green] = floating + cubs * (u8::from(treasure == second) + u8::from(at == 4));
                 if at >= 3 {
                     left[own.pool_index()] = 1;
                 }

@@ -7,7 +7,7 @@
 #![cfg(feature = "eternal-fixtures")]
 
 use mtg_kernel::card_def::{card_id_by_name, CardType, CARD_DEFS};
-use mtg_kernel::engine::{self, Action, Decision, ReplacedManaAbilityV1};
+use mtg_kernel::engine::{self, Action, Decision, ReplacedManaAbilityV1, UnsupportedMechanic};
 use mtg_kernel::eternal_lurrus_v1::add_companions;
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
@@ -1044,6 +1044,149 @@ fn issue1661_a_paid_tap_makes_room_for_the_cubs_green() {
                 assert_eq!(copy.mana(), expected, "{label}");
                 assert!(copy.state.objects.get(rock).tapped, "{label}");
                 copy.next();
+            }
+        }
+    }
+}
+
+/// `game` in the profile that lets players order cards entering a graveyard
+/// together. A creature Treasure with Spirit Link and Armadillo Cloak makes
+/// {W} beside `other`, and its player is asked which Aura goes to the bottom.
+/// Returns that question's position, `other` and the Auras.
+fn order_two_auras(mut game: Game, other: &str) -> (Game, ObjectId, [ObjectId; 2]) {
+    let ids = vec![id("Island"); 20];
+    game.state = GameState::new_from_libraries_with_graveyard_order_v1(
+        &ids,
+        &ids,
+        |id| CARD_DEFS[id as usize].object_name.into(),
+        0x1619,
+        game.player,
+    );
+    game.state.step = Step::Main1;
+    let treasure = game.put(TREASURE, Zone::Battlefield);
+    game.animate(treasure);
+    game.play_until_own(Step::Main2);
+    // The Treasure is the only creature that these can enchant.
+    game.set_mana(game.player, &[(ManaColor::W, 1)]);
+    let link = game.cast("Spirit Link");
+    let cloak = [ManaColor::G, ManaColor::W, ManaColor::C];
+    game.set_mana(game.player, &cloak.map(|color| (color, 1)));
+    let cloak = game.cast("Armadillo Cloak");
+    let other = game.put(other, Zone::Battlefield);
+    let enchanted = &game.state.objects.get(treasure).attachments;
+    assert_eq!(*enchanted, [link, cloak], "{}", game.label());
+    assert_eq!(game.mana(), [0; 6], "{}", game.label());
+
+    game.act(Action::ActivateManaAbilityChoice(treasure, ManaColor::W));
+    let auras = [link, cloak];
+    let asked = game.next();
+    assert!(
+        matches!(
+            &asked,
+            Decision::ChooseEffectTargets { player, legal_targets, .. }
+                if *player == game.player && *legal_targets == auras.map(Target::Object)
+        ),
+        "{}: {asked:?}",
+        game.label()
+    );
+    (game, other, auras)
+}
+
+/// A question about the order of cards in a graveyard keeps the game from
+/// before the tap. Loading it plays that tap again and compares the two games
+/// exactly. A game saved there before #1619 has no {G} from the Cub, so it
+/// stops, whether the question is asked again or answered at once: nothing is
+/// answered, added or moved. The same question without a Cub goes on, and so
+/// does one saved now.
+#[test]
+fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
+    let load = |save: &serde_json::Value| -> GameState {
+        serde_json::from_slice(&serde_json::to_vec(save).unwrap()).unwrap()
+    };
+    for game in games() {
+        let label = game.label();
+        let [cub, elves, birds] = [CUB, "Llanowar Elves", "Birds of Paradise"]
+            .map(|other| order_two_auras(game.copy(), other));
+        let other = cub.1;
+        assert_eq!([elves.1, birds.1], [other; 2], "{label}");
+
+        // Each of these is a real save and goes on with either order.
+        for ((asked, _, auras), green) in [(&cub, 1), (&elves, 0), (&birds, 0)] {
+            let made = pool(&[(ManaColor::W, 1), (ManaColor::G, green)]);
+            assert_eq!(asked.mana(), made, "{label}");
+            for bottom in 0..2 {
+                let mut later = asked.copy();
+                later.state = load(&serde_json::to_value(&asked.state).unwrap());
+                later.act(Action::ChooseEffectTarget(Target::Object(auras[bottom])));
+                later.settle();
+                assert_eq!(later.mana(), made, "{label}");
+                let graveyard = &later.state.players[later.player.index()].graveyard;
+                let order = [auras[bottom], auras[1 - bottom]];
+                assert!(graveyard.ends_with(&order), "{label}: {graveyard:?}");
+            }
+        }
+
+        // Before #1619 a Cub added nothing here, like the Elves. So the older
+        // save is the one with the Elves, with a Cub in their place both now
+        // and before the tap. The Birds show that the exchange stops nothing.
+        for ((with, ..), stops) in [(&cub, true), (&birds, false)] {
+            let mut save = serde_json::to_value(&elves.0.state).unwrap();
+            let from = serde_json::to_value(&with.state).unwrap();
+            for world in ["", "/engine/graveyard_order_v1/pending/original"] {
+                let object = format!("{world}/objects/items/{}", other.0);
+                *save.pointer_mut(&object).unwrap() = from.pointer(&object).unwrap().clone();
+            }
+            let mut older = load(&save);
+            let made = pool(&[(ManaColor::W, 1)]);
+            assert_eq!(older.players[game.player.index()].mana_pool, made);
+            // The whole game as it is saved, with the waiting operation, its
+            // answers, the events so far and the order of each graveyard.
+            let before = serde_json::to_value(&older).unwrap();
+            let pending = "/engine/graveyard_order_v1/pending";
+            assert!(before.pointer(&format!("{pending}/operation")).is_some());
+            let answers = before.pointer(&format!("{pending}/answers")).unwrap();
+            assert_eq!(answers.as_array().unwrap().len(), 0, "{label}");
+
+            // The question is asked again.
+            let decision = engine::advance_until_decision(&mut older);
+            if stops {
+                assert!(
+                    matches!(
+                        decision,
+                        Decision::Halted {
+                            mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                            ..
+                        }
+                    ),
+                    "{label}: {decision:?}"
+                );
+                assert!(older.engine.halted.take().is_some(), "{label}");
+            } else {
+                assert!(
+                    matches!(decision, Decision::ChooseEffectTargets { .. }),
+                    "{label}: {decision:?}"
+                );
+            }
+            assert!(serde_json::to_value(&older).unwrap() == before, "{label}");
+
+            // It is answered at once, in a copy that was only loaded.
+            for bottom in 0..2 {
+                let mut answered = with.copy();
+                answered.state = load(&save);
+                let answer = Action::ChooseEffectTarget(Target::Object(elves.2[bottom]));
+                let result = engine::step(&mut answered.state, answer);
+                if stops {
+                    assert!(result.is_err(), "{label}");
+                    let after = serde_json::to_value(&answered.state).unwrap();
+                    assert!(after == before, "{label}");
+                    continue;
+                }
+                result.unwrap_or_else(|error| panic!("{label}: {error}"));
+                answered.settle();
+                assert_eq!(answered.mana(), made, "{label}");
+                let graveyard = &answered.state.players[game.player.index()].graveyard;
+                let order = [elves.2[bottom], elves.2[1 - bottom]];
+                assert!(graveyard.ends_with(&order), "{label}: {graveyard:?}");
             }
         }
     }
