@@ -2806,12 +2806,12 @@ mod redirected_storm {
 /// cannot see it gets no export.
 #[cfg(feature = "eternal-fixtures")]
 mod phased_out_tidebinder {
-    use super::{copy_game, hand_card, token_input, EXPORT_MODES};
+    use super::continuation_tests::{check, Next};
+    use super::{copy_game, copy_game_starting, hand_card, token_input, EXPORT_MODES};
     use crate::card_def::card_id_by_name;
     use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
-    use crate::event::{propose_and_commit, ProposedEvent};
+    use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
     use crate::ids::{ObjectId, PlayerId};
-    use crate::infoset_v1::RefusalCodeV1;
     use crate::mana::ManaColor;
     use crate::state::{GameState, ObjectLinkV4, Target, Zone};
 
@@ -2967,85 +2967,182 @@ mod phased_out_tidebinder {
         }
     }
 
-    /// P0 pays 1 life for Fire Covenant on their own turn while the Tidebinder
-    /// binds a Bloodletter of Aclazotz, the Tidebinder phases out, and Snap
-    /// returns the Bloodletter to its owner's hand while Fire Covenant waits.
-    ///
-    /// Neither player can export the game while Fire Covenant waits, with or
-    /// without a Tidebinder (#1532). The life is paid just before the card is
-    /// cast. P1 has not seen the card by then, and in P0's export the payment
-    /// no longer names it. Those refusals are not new. Before Snap, what the
-    /// game keeps about the Tidebinder must not add another, whoever owns the
-    /// Bloodletter, and after Snap nothing is kept.
+    /// The decks of a game in which `owner` has the Bloodletter, and how many
+    /// cards each player draws. Nobody ever plays the Mountain they draw.
+    fn covenant_decks(owner: PlayerId) -> ([Vec<u16>; 2], [usize; 2]) {
+        let mut lists = [
+            vec![
+                id("Mountain"),
+                id("Fire Covenant"),
+                id("Talon Gates of Madara"),
+                id("Snap"),
+                id("Llanowar Elves"),
+            ],
+            vec![id("Mountain"), id("Tishana's Tidebinder")],
+        ];
+        lists[owner.index()].extend([id("Bloodletter of Aclazotz"), id("Viridian Longbow")]);
+        let drawn = lists.each_ref().map(Vec::len);
+        for list in &mut lists {
+            list.extend([id("Island"), id("Island"), id("Island"), id("Forest")]);
+        }
+        (lists, drawn)
+    }
+
+    /// The same decks, dealt so that the game looks the same to `viewer`: the
+    /// other player holds the Forest in place of the Mountain, and all cards
+    /// that `viewer` cannot see lie in another order.
+    fn other_hidden_cards(
+        lists: &[Vec<u16>; 2],
+        drawn: [usize; 2],
+        viewer: PlayerId,
+    ) -> [Vec<u16>; 2] {
+        let mut dealt = lists.clone();
+        let (mine, theirs) = (viewer.index(), viewer.opponent().index());
+        let last = dealt[theirs].len() - 1;
+        dealt[theirs].swap(0, last);
+        dealt[theirs][..drawn[theirs]].reverse();
+        dealt[mine][drawn[mine]..].reverse();
+        dealt
+    }
+
+    /// On `active`'s turn, P0 pays 1 life for Fire Covenant while the
+    /// Tidebinder binds `owner`'s Bloodletter of Aclazotz, and then the
+    /// Tidebinder phases out. Fire Covenant still waits. Returns the
+    /// Bloodletter too.
+    fn paid_while_bound(
+        dealt: &[Vec<u16>; 2],
+        drawn: [usize; 2],
+        owner: PlayerId,
+        active: PlayerId,
+    ) -> (GameState, ObjectId) {
+        let draws = [vec![P0; drawn[0]], vec![P1; drawn[1]]].concat();
+        let mut state = copy_game_starting(dealt, &draws, active);
+        let elves = enters(&mut state, P0, "Llanowar Elves");
+        let letter = enters(&mut state, owner, "Bloodletter of Aclazotz");
+        let bow = enters(&mut state, owner, "Viridian Longbow");
+        let host = ObjectLinkV4 {
+            object: letter,
+            zone_change_count: state.objects.get(letter).zone_change_count,
+        };
+        state.objects.get_mut(letter).attachments.push(bow);
+        state.objects.get_mut(bow).v4.attached_to = Some(host);
+
+        wait_for(&mut state, owner, 0);
+        act(&mut state, Action::ActivateAbility(letter, 0));
+        choose(&mut state, Target::Player(owner.opponent()));
+        let tidebinder = counter_with_tidebinder(&mut state, P1);
+
+        let covenant = hand_card(&state, P0, id("Fire Covenant"));
+        pool(&mut state, P0, &[ManaColor::B, ManaColor::R], 1);
+        act(&mut state, Action::CastSpell(covenant));
+        choose(&mut state, Target::Object(elves));
+        wait_for(&mut state, P0, 1);
+        assert_eq!(state.players[0].life, 19);
+
+        phase_out(&mut state, tidebinder);
+        assert_eq!(state.stack[0].source, covenant);
+        (state, letter)
+    }
+
+    /// The history holds one life payment: P0 paid 1 life, lost 1, and no
+    /// Bloodletter doubled it. It names the spell that waits.
+    fn assert_one_payment(state: &GameState, at: &str) {
+        let paid: Vec<_> = state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| matches!(event, CommittedEvent::CastLifeXPaidV1 { .. }))
+            .collect();
+        let [CommittedEvent::CastLifeXPaidV1 {
+            spell,
+            stack_item,
+            player: PlayerId::P0,
+            amount: 1,
+            loss: Some((_, 1)),
+            bloodletters,
+        }] = paid[..]
+        else {
+            panic!("{at}: {paid:?}");
+        };
+        assert!(bloodletters.is_empty(), "{at}");
+        let waiting = &state.stack[0];
+        assert_eq!(
+            (*spell, *stack_item),
+            (waiting.source, waiting.v4.stack_item_id),
+            "{at}"
+        );
+    }
+
+    /// The Tidebinder that bound a Bloodletter phases out, and Snap returns
+    /// the Bloodletter to its owner's hand, all while Fire Covenant waits.
+    /// Both players can export the game before and after Snap (#1532), and it
+    /// goes on from each export like the original. An export has the record
+    /// of the Tidebinder when the game has it, which is only before Snap, and
+    /// it shows nothing of the cards that its player has not seen.
     #[test]
     fn a_returned_bloodletter_adds_no_refusal_while_the_paid_spell_waits() {
         for owner in [P0, P1] {
-            let mut lists = [
-                vec![
-                    id("Fire Covenant"),
-                    id("Talon Gates of Madara"),
-                    id("Snap"),
-                    id("Wall of Roots"),
-                ],
-                vec![id("Tishana's Tidebinder")],
-            ];
-            lists[owner.index()].extend([id("Bloodletter of Aclazotz"), id("Viridian Longbow")]);
-            let mut draws = Vec::new();
-            for player in [P0, P1] {
-                draws.extend(vec![player; lists[player.index()].len()]);
-            }
-            for list in &mut lists {
-                list.extend([id("Island"); 4]);
-            }
-            let mut state = copy_game(&lists, &draws);
-            let wall = enters(&mut state, P0, "Wall of Roots");
-            let letter = enters(&mut state, owner, "Bloodletter of Aclazotz");
-            let bow = enters(&mut state, owner, "Viridian Longbow");
-            let host = ObjectLinkV4 {
-                object: letter,
-                zone_change_count: state.objects.get(letter).zone_change_count,
-            };
-            state.objects.get_mut(letter).attachments.push(bow);
-            state.objects.get_mut(bow).v4.attached_to = Some(host);
-
-            wait_for(&mut state, owner, 0);
-            act(&mut state, Action::ActivateAbility(letter, 0));
-            choose(&mut state, Target::Player(owner.opponent()));
-            let tidebinder = counter_with_tidebinder(&mut state, P1);
-
-            let covenant = hand_card(&state, P0, id("Fire Covenant"));
-            pool(&mut state, P0, &[ManaColor::B, ManaColor::R], 1);
-            act(&mut state, Action::CastSpell(covenant));
-            choose(&mut state, Target::Object(wall));
-            wait_for(&mut state, P0, 1);
-            assert_eq!(state.players[0].life, 19);
-
-            phase_out(&mut state, tidebinder);
-            assert_eq!(records(&state), 1);
-            let bound = state.clone();
-            snap(&mut state, letter);
-            assert_eq!(state.stack[0].source, covenant);
-            assert_eq!(records(&state), 0);
-
-            for (game, kept) in [(&bound, 1), (&state, 0)] {
-                for (viewer, refusal) in [
-                    (
-                        P0,
-                        "the export's stack continuation does not authenticate: \
-                         spell X disagrees with its additional life payment",
-                    ),
-                    (P1, "a CastLifeXPaidV1 event names a hidden object"),
-                ] {
-                    for (mode, export) in EXPORT_MODES {
-                        super::assert_export_refused(
-                            export(&token_input(game, viewer, &lists)),
-                            RefusalCodeV1::R2,
-                            refusal,
-                            &format!("{owner:?}'s Bloodletter, {kept} records, {viewer:?}, {mode}"),
-                        );
+            let (lists, drawn) = covenant_decks(owner);
+            let mut games = [
+                lists.clone(),
+                other_hidden_cards(&lists, drawn, P0),
+                other_hidden_cards(&lists, drawn, P1),
+            ]
+            .map(|dealt| paid_while_bound(&dealt, drawn, owner, P0));
+            for kept in [1, 0] {
+                if kept == 0 {
+                    for (state, letter) in &mut games {
+                        snap(state, *letter);
                     }
                 }
-                plays_on(game.clone());
+                let at = format!("{owner:?}'s Bloodletter, {kept} records");
+                let game = &games[0].0;
+                assert_eq!(records(game), kept, "{at}");
+                check(game, &lists, &at, Next::Settle);
+                for viewer in [P0, P1] {
+                    for (mode, export) in EXPORT_MODES {
+                        let at = format!("{at}, {viewer:?}, {mode}");
+                        let exported = |game: &GameState| {
+                            export(&token_input(game, viewer, &lists))
+                                .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                        };
+                        let out = exported(game);
+                        assert_eq!(records(&out.state), kept, "{at}");
+                        assert_one_payment(&out.state, &at);
+                        let same = exported(&games[1 + viewer.index()].0);
+                        assert!(out.bytes == same.bytes, "{at}: a hidden card shows");
+                    }
+                }
+            }
+        }
+    }
+
+    /// On their own turn, P1's Bloodletter would double what P0 loses. Only
+    /// the record of the Tidebinder explains why P0 lost 1 life. Every export
+    /// keeps it, and an exported game that lacks it is refused.
+    #[test]
+    fn an_export_keeps_the_record_that_explains_the_payment() {
+        let (lists, drawn) = covenant_decks(P1);
+        let (state, _) = paid_while_bound(&lists, drawn, P1, P1);
+        assert_eq!(records(&state), 1);
+        for viewer in [P0, P1] {
+            for (mode, export) in EXPORT_MODES {
+                let at = format!("{viewer:?}, {mode}");
+                let out = export(&token_input(&state, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                assert_eq!(records(&out.state), 1, "{at}");
+                assert_one_payment(&out.state, &at);
+                let mut without = out.state.clone();
+                without.restored_cast_receipts_v1.0 = true;
+                let eternal = without.eternal_v1.as_mut().unwrap();
+                eternal.e5a.ended_suppressions = Default::default();
+                let (_, error) =
+                    crate::engine::validate_restored_cast_receipts_v1(&mut without).unwrap_err();
+                assert!(
+                    error.contains("live active Bloodletter omitted from payment"),
+                    "{at}: {error}"
+                );
+                plays_on(out.state);
             }
         }
     }
