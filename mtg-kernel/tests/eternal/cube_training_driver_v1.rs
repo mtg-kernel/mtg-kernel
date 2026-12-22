@@ -16,11 +16,13 @@ use mtg_kernel::cube_seat_v1::{AttemptOutcome, AttemptSpec, GamePilot};
 use mtg_kernel::cube_training_driver_v1::fixtures::{
     assert_snapshot_parameter_digests, run_two_action_part3, two_action_dropped_mean,
 };
+#[cfg(feature = "m5-driver-fixtures")]
+use mtg_kernel::cube_training_driver_v1::PilotSchedule;
 use mtg_kernel::cube_training_driver_v1::{
     check_stop_ledger, load_checkpoint_read_only_v1, prune_checkpoint, tripwire_games_for_test,
     CensusBaselineFiles, CensusBaselinePin, LineageSegment, OpenIntent, PilotPin, PilotProvider,
-    PilotSchedule, PilotSelection, PilotSwitch, ResumeAuthorization, RunConfig, RunOutcome,
-    Segment, TrainingDriver, TrainingDriverError, TripwireMode,
+    PilotSelection, PilotSwitch, ResumeAuthorization, RunConfig, RunOutcome, Segment,
+    TrainingDriver, TrainingDriverError, TripwireMode,
 };
 use std::collections::BTreeMap;
 use std::fs;
