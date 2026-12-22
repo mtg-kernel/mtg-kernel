@@ -9054,8 +9054,9 @@ fn targeting_fits_play_v1(
 /// because it is such a copy itself. A spell or copy with no record of its own
 /// proves nothing.
 ///
-/// A trigger that stored a spell at its cast (Chandra, Hope's Beacon) copies
-/// the targets that the spell had then, even if they changed since (#1331).
+/// A trigger that stored a spell at its cast can copy the targets that the
+/// spell had then, even if they changed since: Replicate, Thousand-Year Storm,
+/// and Chandra, Hope's Beacon in a save from before #1331.
 fn inherits_ceased_prepare_target_v1(
     state: &GameState,
     mut origin: SpellCopyOriginV4,

@@ -59,116 +59,163 @@ pub(super) fn follow_original(state: &mut GameState, before: &StackItem) {
 }
 
 /// The ordinary snapshot validator still requires exact live spell equality.
-/// Commandeer changes the copied parent, never the player who cast it.
+/// Commandeer changes the copied parent, never the player who cast it, so
+/// only a trigger whose saved spell has another controller needs proof that
+/// the trigger's controller cast it. A trigger from an older build kept the
+/// caster as that controller, with the targets from the cast.
 pub(super) fn matches_cast(
     state: &GameState,
     trigger: &StackItem,
     spell: &StackItem,
 ) -> Result<bool, String> {
-    if !chandra_trigger(trigger)
+    if !chandra_trigger(trigger) {
+        return Ok(false);
+    }
+    let caster = trigger.controller;
+    if caster == spell.controller {
+        return Ok(true);
+    }
+    if !cfg!(feature = "eternal-fixtures")
         || !matches!(
             trigger.inline_effect,
             Some(EffectOp::CopySpellSnapshot { .. })
         )
-        || spell.v4.stack_item_id >= trigger.v4.stack_item_id
     {
         return Ok(false);
-    }
-    let caster = trigger.controller;
-    if !cfg!(feature = "eternal-fixtures") {
-        return Ok(caster == spell.controller);
     }
     let source = spell
         .v4
         .source_contract
         .ok_or("Chandra lost the original spell")?;
     if state.objects.get(spell.source).zone_change_count == source.zone_change_count {
-        // Substituting an unused id must not turn a live cast into a
-        // departed one and skip the shared snapshot comparison.
-        if state.stack.iter().any(|row| {
-            row.kind == StackItemKind::Spell
-                && row.source == spell.source
-                && row.v4.stack_item_id != spell.v4.stack_item_id
-        }) {
-            return Ok(false);
-        }
-        let Some(recorded) = crate::eternal_vintage_e7b_v1::spell_caster(state, spell) else {
-            return Ok(caster == spell.controller);
-        };
-        return Ok(recorded == caster
-            && authenticated_spell_cast_receipt(state, spell)?
-                .is_some_and(|(_, player)| player == caster));
+        return Ok(authenticated_spell_cast_receipt(state, spell)?
+            .is_some_and(|(_, player)| player == caster));
     }
 
-    // The live caster record goes away with the spell. Bind its last
-    // controller to the first move off the stack after this exact cast.
+    // The live caster record goes away with the spell. Its cast receipt, the
+    // cast marker right after it and its first move off the stack remain.
     let history = &state.engine.event_history;
-    let Some((at, receipt)) = history
+    let mut receipts = history
         .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
-        .find_map(|(at, event)| match event {
+        .filter_map(|(at, event)| match event {
             CommittedEvent::PublishedCastIdentityV1 { receipt }
-                if receipt.stack_item_id == spell.v4.stack_item_id
-                    || (receipt.spell == spell.source
-                        && receipt.stack_zone_change_count == source.zone_change_count) =>
+                if receipt.stack_item_id == spell.v4.stack_item_id =>
             {
                 Some((at, receipt))
             }
             _ => None,
-        })
-    else {
-        // A legacy snapshot without a receipt cannot prove a control change.
-        return Ok(caster == spell.controller);
-    };
-    let Some(departure) = parent_stack_departure_v1(state, spell.source, at + 1) else {
+        });
+    let (Some((at, receipt)), None) = (receipts.next(), receipts.next()) else {
         return Ok(false);
     };
-    Ok(receipt.stack_item_id == spell.v4.stack_item_id
-        && receipt.spell == spell.source
+    // An infoset export can no longer link the departed spell to its cast. It
+    // puts a placeholder in the receipt, and another in each of these events
+    // that it can't link.
+    let exported = is_infoset_cast_tombstone(state, receipt, spell.source, source.owner);
+    let names_spell = |object: ObjectId| {
+        object == spell.source || exported && is_placeholder_for(state, object, source.owner)
+    };
+    let cast_at = at + 1;
+    let cast_matches = (exported
+        || receipt.spell == spell.source
+            && receipt.stack_zone_change_count == source.zone_change_count)
+        && receipt.owner == source.owner
         && receipt.controller == caster
-        && receipt.stack_zone_change_count == source.zone_change_count
         && source
             .spell_cast_origin
             .is_some_and(|origin| origin.origin_zone == receipt.origin_zone)
-        && crate::cast_identity_v1::checked_printing(state, at, receipt, source.owner)
-            == Ok(Some(source.card_def))
+        && receipt.public_identity
+            == crate::cast_identity_v1::PublicIdentityV1::Known {
+                card_def: source.card_def,
+            }
+        && receipt.spell_cast_history_index == cast_at as u64
         && matches!(
-            history.get(departure),
-            Some(CommittedEvent::ZoneChange { controller_before, .. })
-                if *controller_before == spell.controller
-        )
-        && last_object_target_matches(state, spell, departure))
+            history.get(cast_at),
+            Some(CommittedEvent::SpellCast { spell: cast, controller })
+                if *controller == caster && names_spell(*cast)
+        );
+    let last_controller =
+        history
+            .of_kinds_v2(&[EventKindV1::ZoneChange])
+            .find_map(|(moved, event)| match event {
+                CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Stack,
+                    controller_before,
+                    ..
+                } if moved > cast_at
+                    && (*object == spell.source
+                        || *controller_before == spell.controller && names_spell(*object)) =>
+                {
+                    Some(*controller_before)
+                }
+                _ => None,
+            });
+    Ok(cast_matches
+        && last_controller == Some(spell.controller)
+        && last_object_targets_match(state, spell))
 }
 
-/// A single stack or battlefield target has independent incarnation
-/// evidence. In particular a departed counterspell cannot fall back to
-/// its first target after Misdirection changed it.
-fn last_object_target_matches(state: &GameState, spell: &StackItem, departure: usize) -> bool {
-    let [StackTargetContractV4::Object {
-        object,
-        zone: Zone::Stack | Zone::Battlefield,
-        zone_change_count,
-        ..
-    }] = spell.v4.target_contracts.as_slice()
-    else {
+/// Whether an infoset export put `object` in place of an object of `owner`.
+fn is_placeholder_for(state: &GameState, object: ObjectId, owner: PlayerId) -> bool {
+    is_infoset_template_v1(state, object) && state.objects.get(object).owner == owner
+}
+
+/// Each choice of a spell's targets records its stack and battlefield targets
+/// together, once per incarnation and in slot order
+/// (`log_final_targeting_events`). The last such group must be the saved
+/// targets, so a departed spell cannot fall back to targets that Commandeer
+/// or Misdirection changed. Players and graveyard cards have no record here.
+fn last_object_targets_match(state: &GameState, spell: &StackItem) -> bool {
+    let mut expected = Vec::new();
+    for contract in &spell.v4.target_contracts {
+        if let StackTargetContractV4::Object {
+            object,
+            zone: Zone::Stack | Zone::Battlefield,
+            zone_change_count,
+            owner,
+            ..
+        } = *contract
+        {
+            if !expected.contains(&(object, zone_change_count, owner)) {
+                expected.push((object, zone_change_count, owner));
+            }
+        }
+    }
+    if expected.is_empty() {
         return true;
-    };
-    state
+    }
+    let mut group: Vec<(usize, ObjectId, u32)> = Vec::new();
+    for (at, event) in state
         .engine
         .event_history
         .of_kinds_v2(&[EventKindV1::Targeted])
-        .filter_map(|(at, event)| match event {
-            CommittedEvent::Targeted {
-                target,
-                target_zone_change_count,
-                targeting_stack_item,
-                ..
-            } if *targeting_stack_item == spell.v4.stack_item_id => {
-                Some((at, target, target_zone_change_count))
-            }
-            _ => None,
-        })
-        .last()
-        .is_some_and(|(at, target, count)| {
-            at < departure && target == object && count == zone_change_count
-        })
+    {
+        let CommittedEvent::Targeted {
+            target,
+            target_zone_change_count,
+            targeting_stack_item,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        if *targeting_stack_item != spell.v4.stack_item_id {
+            continue;
+        }
+        if group.last().is_some_and(|(before, ..)| before + 1 != at) {
+            group.clear();
+        }
+        group.push((at, *target, *target_zone_change_count));
+    }
+    // An infoset export puts a placeholder at count 0 in the record of a
+    // target that has moved since.
+    group.len() == expected.len()
+        && group
+            .iter()
+            .zip(expected)
+            .all(|(&(_, target, count), (object, saved_count, owner))| {
+                (target, count) == (object, saved_count)
+                    || count == 0 && is_placeholder_for(state, target, owner)
+            })
 }
