@@ -2060,8 +2060,8 @@ mod life_payment {
     use crate::cast_identity_v1::PublicIdentityV1;
     use crate::state::Step;
 
-    const DELUGE: &str = "Toxic Deluge";
-    const DELUGE_MANA: [(ManaColor, u8); 2] = [(ManaColor::B, 1), (ManaColor::C, 2)];
+    pub(super) const DELUGE: &str = "Toxic Deluge";
+    pub(super) const DELUGE_MANA: [(ManaColor, u8); 2] = [(ManaColor::B, 1), (ManaColor::C, 2)];
     const THEIRS: [&str; 6] = [
         "Lightning Bolt",
         "Island",
@@ -2106,7 +2106,7 @@ mod life_payment {
 
     /// `me` casts `spell` for `mana` and `x` life, and has priority again.
     /// Fire Covenant deals all its damage to the only creature in play.
-    fn pay_life(
+    pub(super) fn pay_life(
         state: &mut GameState,
         me: PlayerId,
         spell: ObjectId,
@@ -2159,7 +2159,7 @@ mod life_payment {
 
     /// Version 1 has no rule for a life payment. It refuses a viewer who had
     /// not seen the card, and while the spell waits everybody else as well.
-    const V1_HIDDEN: &str = "a CastLifeXPaidV1 event names a hidden object";
+    pub(super) const V1_HIDDEN: &str = "a CastLifeXPaidV1 event names a hidden object";
     const V1_WAITING: &str = "the export's stack continuation does not authenticate: \
          spell X disagrees with its additional life payment";
 
@@ -2583,7 +2583,7 @@ mod life_payment {
 /// decklist, and it is that card again once it leaves.
 #[cfg(feature = "eternal-fixtures")]
 mod copied_permanent {
-    use super::life_payment::{decks, in_hand};
+    use super::life_payment::{decks, in_hand, pay_life, DELUGE, DELUGE_MANA, V1_HIDDEN};
     use super::*;
     use crate::card_def::CARD_DEFS;
     use crate::infoset_v1::export::{R1_SAME_NAME_HAND_REVEAL_DETAIL, R2_LOST_EQUAL_CARD_DETAIL};
@@ -2715,11 +2715,12 @@ mod copied_permanent {
         }
     }
 
-    /// `viewer` has lost sight of one of two equal cards. Each export in
-    /// [`modes`] refuses all of `games` in the same words.
+    /// `viewer` has lost sight of one of two equal cards. Each export after
+    /// version 1 refuses all of `games` in the same words.
     fn check_lost(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
         for game in games {
-            for &(mode, export) in modes(game, lists, label) {
+            let known = modes(game, lists, label).iter();
+            for &(mode, export) in known.filter(|(mode, _)| *mode != "v1") {
                 assert_export_refused(
                     export(&token_input(game, viewer, lists)),
                     RefusalCodeV1::R2,
@@ -3494,33 +3495,42 @@ mod copied_permanent {
     /// two is cast. The game replaces the first color count, or the first name
     /// chosen for Pithing Needle, if the same card enters again, and otherwise
     /// keeps it. An export would tell the opponent which of the two cards it
-    /// was, so it refuses every such game. The owner sees their own hand.
+    /// was. So it refuses every such game, whether Thespian's Stage has become
+    /// a copy or an unseen Toxic Deluge was paid with 1 life. The owner sees
+    /// their own hand. If neither card goes back, every export works.
     #[test]
     fn issue1560_no_export_tells_which_of_two_equal_cards_was_cast() {
         let [stage, furnace] = By::Stage.cards();
         let [explosives, needle] = ["Engineered Explosives", "Pithing Needle"];
         let [chain, petal] = ["Chain of Vapor", "Lotus Petal"];
         let counts = "/eternal_v1/s1b/explosives";
-        for (own, entries) in [
-            (By::Metamorph.cards()[0], counts),
-            (explosives, counts),
-            (needle, "/eternal_v1/lurrus/needle_names"),
+        let names = "/eternal_v1/lurrus/needle_names";
+        for (opening, own, entries) in [
+            (stage, By::Metamorph.cards()[0], counts),
+            (stage, explosives, counts),
+            (stage, needle, names),
+            (DELUGE, needle, names),
         ] {
             for me in BOTH {
-                let mine = [stage, own, own, chain, petal];
+                let mine = [opening, own, own, chain, petal];
                 let theirs = ["Lightning Bolt", furnace, explosives];
                 let lists = deal(me, &mine, &theirs).1;
-                let world = |first: usize, second: usize| {
+                let world = |first: usize, second: usize, goes_back: bool| {
                     let (mut state, _) = deal(me, &mine, &theirs);
                     let mut equal = state.players[me.index()].hand.clone();
                     equal.retain(|&id| shown(&state, id) == own);
-                    let [stage, chain] = [stage, chain].map(|name| in_hand(&state, me, name));
+                    let [opener, chain] = [opening, chain].map(|name| in_hand(&state, me, name));
                     let [furnace, donor] =
                         [furnace, explosives].map(|name| in_hand(&state, me.opponent(), name));
                     for card in [furnace, donor] {
                         put(&mut state, card, Zone::Battlefield);
                     }
-                    play_copy(&mut state, me, stage, furnace);
+                    if opening == stage {
+                        play_copy(&mut state, me, opener, furnace);
+                    } else {
+                        cast(&mut state, me, opener, &DELUGE_MANA, &[]);
+                        assert_eq!(state.players[me.index()].life, 19);
+                    }
                     let enter = |state: &mut GameState, card: ObjectId| {
                         if own == explosives {
                             cast_explosives(state, me, card, &[ManaColor::U]);
@@ -3531,10 +3541,12 @@ mod copied_permanent {
                         }
                     };
                     enter(&mut state, equal[first]);
-                    // Its controller could sacrifice the Stage for a copy of
-                    // the Chain, but doesn't.
-                    cast(&mut state, me, chain, &[(ManaColor::U, 1)], &[equal[first]]);
-                    assert_eq!(state.objects.get(equal[first]).zone, Zone::Hand);
+                    if goes_back {
+                        // Its controller could sacrifice the Stage for a copy
+                        // of the Chain, but doesn't.
+                        cast(&mut state, me, chain, &[(ManaColor::U, 1)], &[equal[first]]);
+                        assert_eq!(state.objects.get(equal[first]).zone, Zone::Hand);
+                    }
                     enter(&mut state, equal[second]);
                     cast_free(&mut state, me, petal);
                     // The opponent keeps a response, so that no pass is forced.
@@ -3544,13 +3556,92 @@ mod copied_permanent {
                     assert_eq!(rows, if first == second { 1 } else { 2 }, "{own}");
                     state
                 };
-                let games = [world(0, 0), world(0, 1), world(1, 0), world(1, 1)];
-                let label = format!("{own}, owner {me:?}");
+                let games = [[0, 0], [0, 1], [1, 0], [1, 1]]
+                    .map(|[first, second]| world(first, second, true));
+                let label = format!("{opening}, {own}, owner {me:?}");
                 check_lost(&games.each_ref(), &lists, me.opponent(), &label);
+                if opening == DELUGE {
+                    for state in &games {
+                        let result = export_v1_default(&token_input(state, me.opponent(), &lists));
+                        assert_export_refused(result, RefusalCodeV1::R2, V1_HIDDEN, &label);
+                    }
+                }
                 for state in &games[..2] {
                     check_exports(state, &lists, &label, Next::Turns(2), |mode, viewer| {
                         viewer == me && mode != "v1"
                     });
+                }
+                let both_stay = world(0, 1, false);
+                let label = format!("{label}, both stay");
+                check_exports(&both_stay, &lists, &label, Next::Turns(2), |mode, _| {
+                    mode != "v1"
+                });
+            }
+        }
+    }
+
+    /// One of two equal Needles goes back to the hand, one of the two is cast,
+    /// and then Toxic Deluge for 1 life. #1532 allows an export while the
+    /// Deluge waits, and later for an opponent who had not seen it before its
+    /// cast. That would tell which Needle was cast, so both games are refused
+    /// in the same words. An opponent who had seen the Deluge, in exile with
+    /// Reckless Impulse, keeps the older answers once it has resolved: an
+    /// export if the same Needle was cast again, and a refusal if it was the
+    /// other one (#1750).
+    #[test]
+    fn issue1532_a_lost_equal_card_refuses_only_new_exports() {
+        let [impulse, needle, chain] = ["Reckless Impulse", "Pithing Needle", "Chain of Vapor"];
+        for me in BOTH {
+            for seen in [false, true] {
+                // The Impulse exiles the sixth card.
+                let mut mine = [impulse, needle, needle, chain, DELUGE, "Swamp"];
+                if seen {
+                    mine.swap(4, 5);
+                }
+                let lists = deal(me, &mine, &["Lightning Bolt"]).1;
+                let mut games = [0, 1].map(|second| {
+                    let (mut state, _) = deal(me, &mine, &["Lightning Bolt"]);
+                    let mut equal = state.players[me.index()].hand.clone();
+                    equal.retain(|&id| shown(&state, id) == needle);
+                    let [impulse, chain] = [impulse, chain].map(|name| in_hand(&state, me, name));
+                    let spell = if seen {
+                        state.players[me.index()].library[0]
+                    } else {
+                        in_hand(&state, me, DELUGE)
+                    };
+                    let red = [(ManaColor::R, 1), (ManaColor::C, 1)];
+                    cast(&mut state, me, impulse, &red, &[]);
+                    cast(&mut state, me, equal[0], &[(ManaColor::C, 1)], &[]);
+                    cast(&mut state, me, chain, &[(ManaColor::U, 1)], &[equal[0]]);
+                    assert_eq!(state.objects.get(equal[0]).zone, Zone::Hand);
+                    cast(&mut state, me, equal[second], &[(ManaColor::C, 1)], &[]);
+                    pay_life(&mut state, me, spell, &DELUGE_MANA, 1);
+                    state
+                });
+                let label = format!("owner {me:?}, seen: {seen}");
+                let waiting = format!("{label}, waiting");
+                check_lost(&games.each_ref(), &lists, me.opponent(), &waiting);
+                for state in &mut games {
+                    pass_until_stack_empty(state);
+                }
+                if !seen {
+                    check_lost(&games.each_ref(), &lists, me.opponent(), &label);
+                    continue;
+                }
+                let [same, other] = &games;
+                check_exports(same, &lists, &label, Next::Priority, |_, viewer| {
+                    viewer != me
+                });
+                for (mode, export) in EXPORT_MODES {
+                    let (code, detail) = match mode {
+                        "reveal_v4" => (
+                            RefusalCodeV1::R1b,
+                            "a live reference may join a later Pithing Needle of its owner",
+                        ),
+                        _ => (RefusalCodeV1::R1, R1_SAME_NAME_HAND_REVEAL_DETAIL),
+                    };
+                    let result = export(&token_input(other, me.opponent(), &lists));
+                    assert_export_refused(result, code, detail, &format!("{label}, {mode}"));
                 }
             }
         }

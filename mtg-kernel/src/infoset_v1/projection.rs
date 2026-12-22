@@ -378,6 +378,11 @@ impl ProjectionV1 {
                 .any(|s| s.start_item <= item && s.end.is_none_or(|e| item < e.item))
         })
     }
+    /// Whether V tracked `id` right before and right after event `event`.
+    pub(crate) fn tracked_across(&self, id: ObjectId, event: usize) -> bool {
+        let item = self.event_items[event];
+        item > 0 && self.tracked_after(id, item - 1) && self.tracked_after(id, item)
+    }
 }
 
 /// An unidentified put-back still on top of its owner's library.
