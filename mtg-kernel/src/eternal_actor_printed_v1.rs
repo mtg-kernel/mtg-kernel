@@ -295,16 +295,21 @@ pub fn printing_v1(id: u16) -> Result<Value> {
 /// feature identity binds the card database. This carries equality semantics
 /// without treating a display label as a substitute for a printed program.
 pub(crate) fn name_equivalence(name: &str) -> Result<u32> {
-    let names = CARD_DEFS
-        .iter()
-        .flat_map(|def| {
-            std::iter::once(def.object_name)
-                .chain(def.transform_face.as_ref().map(|face| face.name))
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-    names
-        .into_iter()
-        .position(|candidate| candidate == name)
+    static NAMES: std::sync::LazyLock<Vec<&str>> = std::sync::LazyLock::new(|| {
+        let mut names: Vec<_> = CARD_DEFS
+            .iter()
+            .flat_map(|def| {
+                std::iter::once(def.object_name)
+                    .chain(def.transform_face.as_ref().map(|face| face.name))
+            })
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    });
+    NAMES
+        .binary_search(&name)
+        .ok()
         .and_then(|index| u32::try_from(index).ok())
         .ok_or_else(unsupported)
 }
@@ -668,6 +673,42 @@ fn eternal_trigger(t: crate::eternal_cards_v1::EternalTriggerV1) -> Result<Value
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn name_ranks_match_ordered_set_for_every_face_and_printing() {
+        let faces = CARD_DEFS.iter().flat_map(|def| {
+            std::iter::once(def.object_name)
+                .chain(def.transform_face.as_ref().map(|face| face.name))
+        });
+        // The original per-call ordered set and linear search, shared across lookups here.
+        let names = faces.clone().collect::<std::collections::BTreeSet<_>>();
+        let reference = |name: &str| {
+            names
+                .iter()
+                .position(|&candidate| candidate == name)
+                .and_then(|index| u32::try_from(index).ok())
+                .ok_or_else(unsupported)
+        };
+        assert!(names.len() < faces.clone().count());
+        for name in faces.chain(["", "\0", "missing\0name", "\u{10ffff}"]) {
+            assert_eq!(name_equivalence(name), reference(name), "{name:?}");
+        }
+        for (id, def) in CARD_DEFS.iter().enumerate() {
+            if finite_printing(def.name) {
+                let packet = printing_v1(u16::try_from(id).unwrap()).unwrap();
+                assert_eq!(
+                    packet["name_equivalence"],
+                    reference(def.object_name).unwrap()
+                );
+                if let Some(face) = &def.transform_face {
+                    assert_eq!(
+                        packet["transform_face"]["name_equivalence"],
+                        reference(face.name).unwrap()
+                    );
+                }
+            }
+        }
+    }
 
     #[test]
     fn subtype_filtered_sacrifice_costs_require_land_subtypes() {
