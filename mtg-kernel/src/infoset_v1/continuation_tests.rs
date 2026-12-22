@@ -548,7 +548,7 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 
 /// The next choice a checked position offers, and how to answer it. `Settle`
 /// passes until the stack is empty. Only Eternal builds have the cards for the
-/// last three.
+/// last five.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -559,6 +559,8 @@ pub(super) enum Next {
     Settle,
     KeepTargets,
     BoltToken,
+    UntapLand,
+    DeclineCost,
 }
 
 fn answer(session: &mut FastActorSessionV1, wanted: impl Fn(&Semantic) -> bool, at: &str) {
@@ -607,6 +609,40 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
             );
             let top = session.game_state().stack.last().unwrap();
             assert_eq!((top.source, &top.targets), (source, &targets), "{at}");
+        }
+        Next::UntapLand => {
+            answer(
+                session,
+                |a| matches!(a, Semantic::ChooseEffectTarget { .. }),
+                at,
+            );
+            let done = |a: &Semantic| matches!(a, Semantic::FinishEffectSelection { .. });
+            let menu = session.diagnostic_current_action_semantics().unwrap();
+            if menu.iter().any(done) {
+                answer(session, done, at);
+            }
+            let state = session.game_state();
+            assert!(state.stack.iter().all(|row| !row.is_copy), "{at}");
+            let mut cards = state.players.iter().flat_map(|p| &p.battlefield);
+            assert!(cards.all(|&id| !state.objects.get(id).tapped), "{at}");
+            play(session, Next::Settle, at);
+        }
+        Next::DeclineCost => {
+            answer(
+                session,
+                |a| {
+                    matches!(
+                        a,
+                        Semantic::ChooseOptionalCostUse {
+                            use_cost: false,
+                            ..
+                        }
+                    )
+                },
+                at,
+            );
+            let stack = &session.game_state().stack;
+            assert!(stack.len() == 1 && !stack[0].is_copy, "{at}");
         }
         Next::Retarget | Next::Target => {
             let copy = session
@@ -1263,5 +1299,119 @@ mod departed {
         pass_until_stack_empty(&mut state);
         check(&state, &lists, "nothing names the token", Next::Priority);
         copies_are_gone(&state, &lists, &[], "nothing names the token");
+    }
+
+    /// `me` has Chandra in play and casts `name`, and she copies it. Stops at
+    /// the choice the copy asks for while it resolves, and returns the
+    /// original spell. The other player holds a Lightning Bolt and its mana.
+    fn resolving_copy(
+        state: &mut GameState,
+        me: PlayerId,
+        name: &str,
+        mana: &[(ManaColor, u8)],
+        target: Option<Target>,
+    ) -> ObjectId {
+        let card = |state: &GameState, name| hand_card(state, me, card_id_by_name(name).unwrap());
+        float(state, me.opponent(), &[(ManaColor::R, 1)]);
+        float(state, me, &[(ManaColor::R, 2), (ManaColor::C, 4)]);
+        let chandra = card(state, "Chandra, Hope's Beacon");
+        act(state, Action::CastSpell(chandra)).unwrap();
+        pass_until_stack_empty(state);
+        float(state, me, mana);
+        let spell = card(state, name);
+        act(state, Action::CastSpell(spell)).unwrap();
+        if let Some(target) = target {
+            act(state, Action::ChooseTarget(target)).unwrap();
+        }
+        loop {
+            let decision = advance_until_decision(state);
+            let engine = &state.engine;
+            let effect = engine.pending_effect.as_ref();
+            if engine.pending_optional_cost.is_some()
+                || effect.is_some_and(|effect| effect.resolving_item.is_copy)
+            {
+                return spell;
+            }
+            let action = match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(0),
+                Decision::ChooseEffectTargets {
+                    can_finish: true, ..
+                } => Action::FinishEffectSelection,
+                other => panic!("{name}: {other:?}"),
+            };
+            act(state, action).unwrap();
+        }
+    }
+
+    /// The copy waits on the stack during its own choice, above `original`.
+    /// Every export keeps the link between the two.
+    fn check_resolving_copy(
+        state: &GameState,
+        lists: &[Vec<u16>; 2],
+        original: ObjectId,
+        label: &str,
+        next: Next,
+    ) {
+        assert_eq!(state.stack.len(), 2, "{label}");
+        assert_eq!(state.stack[0].source, original, "{label}");
+        assert!(state.stack[1].is_copy, "{label}");
+        assert!(!ceased_copy_v1(state, state.stack[1].source), "{label}");
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let at = format!("{label}, {mode}, {viewer:?}");
+                let out = export(&token_input(state, viewer, lists))
+                    .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                let [spell, copy] = out.state.stack.as_slice() else {
+                    panic!("{at}: {:?}", out.state.stack);
+                };
+                assert!(copy.is_copy, "{at}");
+                let origin = out.state.objects.get(copy.source).spell_copy_origin;
+                assert_eq!(origin.map(|o| o.parent), Some(spell.source), "{at}");
+            }
+        }
+        check(state, lists, label, next);
+    }
+
+    /// A copy of Snap has returned a token and asks which lands to untap. It
+    /// is back on the stack for that choice, so it hasn't ceased.
+    #[test]
+    fn issue1585_a_resolving_snap_copy_keeps_its_original() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = game(
+                me,
+                &["Chandra, Hope's Beacon", "Snap", "Island"],
+                &["Lightning Bolt", "Island", "Island"],
+            );
+            let land = hand_card(&state, me, card_id_by_name("Island").unwrap());
+            propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change_to_battlefield_tapped(land),
+            );
+            let token = create_token(&mut state, me.opponent());
+            let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
+            let aim = Some(Target::Object(token));
+            let snap = resolving_copy(&mut state, me, "Snap", &mana, aim);
+            assert_eq!(state.objects.get(token).zone, Zone::Hand);
+            let label = format!("{me:?}, a copy of Snap");
+            check_resolving_copy(&state, &lists, snap, &label, Next::UntapLand);
+        }
+    }
+
+    /// A copy of Highway Robbery waits at its optional cost, the other way a
+    /// spell stops halfway through its resolution.
+    #[test]
+    fn issue1585_a_resolving_robbery_copy_keeps_its_original() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = game(
+                me,
+                &["Chandra, Hope's Beacon", "Highway Robbery", "Mountain"],
+                &["Lightning Bolt", "Island", "Island"],
+            );
+            let mana = [(ManaColor::R, 1), (ManaColor::C, 1)];
+            let robbery = resolving_copy(&mut state, me, "Highway Robbery", &mana, None);
+            let label = format!("{me:?}, a copy of Highway Robbery");
+            check_resolving_copy(&state, &lists, robbery, &label, Next::DeclineCost);
+        }
     }
 }
