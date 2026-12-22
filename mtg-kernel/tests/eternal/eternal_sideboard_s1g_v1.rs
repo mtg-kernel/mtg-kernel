@@ -1265,4 +1265,69 @@ mod phasing {
             check_land(&game, named, true);
         }
     }
+
+    /// Ghost Vacuum that phased out and in still returns the card it exiled.
+    #[test]
+    fn issue1542_ghost_vacuum_returns_its_card_after_phasing() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for turn in SEATS {
+                let mut state = main_of(owner);
+                let vacuum = put(&mut state, owner, VACUUM, Zone::Battlefield);
+                let angler = put(&mut state, other, "Gurmag Angler", Zone::Graveyard);
+                vacuum_exile(&mut state, vacuum, angler);
+                if turn == other {
+                    next_main(&mut state, other);
+                }
+                phase_out(&mut state, other, vacuum);
+                for mut game in [state.clone(), restored(&state)] {
+                    if turn == owner {
+                        next_main(&mut game, other);
+                    }
+                    phases_in(&mut game, owner, vacuum);
+                    vacuum_return(&mut game, vacuum);
+                    assert_eq!(zone(&game, vacuum), Zone::Graveyard);
+                    // Without the fix the card stays in exile.
+                    assert_eq!(zone(&game, angler), Zone::Battlefield);
+                    assert_eq!(power_toughness(&game, angler), (1, 1));
+                }
+            }
+        }
+    }
+
+    /// A creature that Ghost Vacuum returned is still a 1/1 flying Spirit
+    /// after it phased out and in. Returned to its owner's hand, it is the
+    /// card again.
+    #[test]
+    fn issue1542_ghost_vacuums_spirit_stays_one_after_phasing() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for turn in SEATS {
+                let mut state = main_of(owner);
+                let vacuum = put(&mut state, owner, VACUUM, Zone::Battlefield);
+                let angler = put(&mut state, other, "Gurmag Angler", Zone::Graveyard);
+                vacuum_exile(&mut state, vacuum, angler);
+                vacuum_return(&mut state, vacuum);
+                if turn == other {
+                    next_main(&mut state, other);
+                }
+                phase_out(&mut state, other, angler);
+                for mut game in [state.clone(), restored(&state)] {
+                    if turn == owner {
+                        next_main(&mut game, other);
+                    }
+                    phases_in(&mut game, owner, angler);
+                    // Without the fix it is a 5/5 without flying.
+                    assert_eq!(power_toughness(&game, angler), (1, 1));
+                    assert!(keyword(&game, angler, Keywords::FLYING));
+                    assert!(has_subtype(&game, angler, Subtype::Spirit));
+
+                    bounce(&mut game, owner, angler);
+                    assert_eq!(power_toughness(&game, angler), (5, 5));
+                    next_main(&mut game, other);
+                    assert!(read_state(&game).is_none_or(|s1g| s1g.spirits.is_empty()));
+                }
+            }
+        }
+    }
 }
