@@ -4394,6 +4394,12 @@ pub(crate) fn paid_return_authorized(
 /// Prepare the whole roster before replacement effects inspect any member (CR 614.12).
 /// Returning false suspends the enclosing replay without committing the proposal.
 pub(crate) fn prepare_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]) -> bool {
+    ask_copy_batch(state, events) && pay_copy_batch(state, events)
+}
+
+/// The questions of `prepare_copy_batch`: what each entrant copies, and that permanent's own
+/// entry choice. A caller that decides the destinations itself does it after this.
+pub(crate) fn ask_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]) -> bool {
     use crate::state::Zone;
     if !cfg!(feature = "eternal-fixtures") || !events.iter().any(|event|
         matches!(event, ProposedEvent::ZoneChange(change) if change.to_zone == Zone::Battlefield)) {
@@ -4450,40 +4456,54 @@ pub(crate) fn prepare_copy_batch(state: &mut GameState, events: &mut [ProposedEv
             Ok(true) => {}
         }
     }
-    // CR 614.12: pay copy-entry discard costs only after every simultaneous
-    // entrant in the batch has finished its pre-entry choices.
-    for event in events.iter() {
+    true
+}
+
+/// The payments of `prepare_copy_batch`: the land that a copy of Mox Diamond discards. It is due
+/// after the copy choices of every simultaneous entrant, and only for a card that enters.
+/// Containment Priest exiles a copy that would be a creature. It never enters (CR 614.6, 614.12),
+/// so its owner keeps the land.
+pub(crate) fn pay_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]) -> bool {
+    use crate::{copy_entry_v1::EntryAnswer, state::Zone};
+    for event in events {
         let ProposedEvent::ZoneChange(change) = event else {
             continue;
         };
         if change.to_zone != Zone::Battlefield {
             continue;
         }
-        if let Some(mut copy) = metamorph_mage_copy(state, change.object) {
-            // Round 22: a crossing string arrives latched (the guard).
-            if copy.discarded_at.is_none()
-                && (crate::step_bound_v1::is_err_latched_v1(
-                    pay_copy_entry_cost(state, &mut copy),
-                    state,
-                ) || crate::state::AbilitySourceContractV4::capture(state, copy.copied.source)
-                    != copy.copied
-                    || crate::step_bound_v1::is_err_latched_v1(
-                        update_staged_metamorph_mage_copy(state, copy),
-                        state,
-                    ))
-            {
-                // A crossing in the copy's discard or its payment receipt
-                // (Mox Diamond) ends the batch at the latch, which the batch
-                // adapter returns: no invalid-continuation halt after it.
-                if crate::step_bound_v1::work_exceeded_v1(state) {
-                    return false;
-                }
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    scope.ctx.source,
-                ));
+        let Some(mut copy) = metamorph_mage_copy(state, change.object) else {
+            continue;
+        };
+        if copy.discarded_at.is_some()
+            || !matches!(copy.entry_answer, Some(EntryAnswer::Discard(Some(_))))
+        {
+            continue;
+        }
+        crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, change);
+        if change.to_zone != Zone::Battlefield {
+            continue;
+        }
+        let copied = copy.copied;
+        // Round 22: a crossing string arrives latched (the guard).
+        if crate::step_bound_v1::is_err_latched_v1(pay_copy_entry_cost(state, &mut copy), state)
+            || crate::state::AbilitySourceContractV4::capture(state, copied.source) != copied
+            || crate::step_bound_v1::is_err_latched_v1(
+                update_staged_metamorph_mage_copy(state, copy),
+                state,
+            )
+        {
+            // A crossing in the copy's discard or its payment receipt
+            // (Mox Diamond) ends the batch at the latch, which the batch
+            // adapter returns: no invalid-continuation halt after it.
+            if crate::step_bound_v1::work_exceeded_v1(state) {
                 return false;
             }
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                copied.source,
+            ));
+            return false;
         }
     }
     true
@@ -4729,7 +4749,6 @@ fn prepare_copy_entry(
         if matches!(checkpoint, GeneralChoiceV36::VialMetamorphV1 { .. }) {
             mage_entry::vial::record_hand_answer(state, &copy)?;
             hook_crossed(state)?;
-            pay_copy_entry_cost(state, &mut copy)?;
         }
         // Validate against the unmodified battlefield before any simultaneous move.
         if crate::state::AbilitySourceContractV4::capture(state, copy.copied.source) != copy.copied

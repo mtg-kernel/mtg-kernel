@@ -336,7 +336,14 @@ fn other_registered_copy_spells_stop_before_restoring_the_replay_scope() {
             menu.act(Action::ChooseTarget(Target::Object(menu.entrant)));
         }
         menu.reach_donor();
-        menu.boundary();
+        let (_, below, crossed) = menu.boundary();
+        if name == "Stronghold Gambit" {
+            // The entries that it recorded before the first move are not updated after the limit.
+            for state in [&below, &crossed] {
+                let recorded = &state.eternal_v1.as_ref().unwrap().s1o.gambit_entries;
+                assert!(matches!(recorded[..], [entry] if entry.object == menu.entrant));
+            }
+        }
     }
 }
 

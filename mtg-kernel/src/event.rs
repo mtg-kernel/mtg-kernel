@@ -5540,6 +5540,7 @@ fn commit_with_entry_batch_and_source_color(
             token_input_index,
             mode: NativeMaterializationV1::Commit(zone_plan),
             abilities_removed_before,
+            batch_decided: donated_entries.is_some(),
         },
     )
     else {
@@ -6633,6 +6634,8 @@ impl FinalZonePtPlanV1 {
                     token_input_index: None,
                     mode: NativeMaterializationV1::FinalScene(plan),
                     abilities_removed_before: None,
+                    // A batch was decided before this preview, a single event was not.
+                    batch_decided: events.len() > 1,
                 },
             ) else {
                 return Err(scene
@@ -6870,6 +6873,9 @@ struct NativeMaterializationInputV1<'a> {
     token_input_index: Option<u64>,
     mode: NativeMaterializationV1<'a>,
     abilities_removed_before: Option<bool>,
+    /// The batch decided its replacements before its first member moved
+    /// (`pre_apply_batch_zone_replacements_v1`).
+    batch_decided: bool,
 }
 fn materialize_event_v1(
     state: &mut GameState,
@@ -6884,6 +6890,7 @@ fn materialize_event_v1(
         token_input_index,
         mode,
         abilities_removed_before,
+        batch_decided,
     } = input;
     let mut alesha_power_departure = None;
     let mut niv_source_departure = None;
@@ -7083,12 +7090,21 @@ fn materialize_event_v1(
             crate::eternal_pauper_e6b_v1::adjust_zone_change(state, &mut z);
             #[cfg(feature = "eternal-fixtures")]
             crate::eternal_cube_c8a_v1::adjust_zone_change(state, &mut z);
-            // Dauthi Voidwalker exiles instead, with a void counter.
+            // A copy of Mox Diamond without its discard goes to the graveyard in the batch that
+            // it would have entered with. A permanent that enters in that batch doesn't replace
+            // this (CR 614.4).
             #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_e9b_v1::replace_zone_change(state, &mut z, !mode.is_scene());
-            // Rest in Peace, Leyline of the Void and Containment Priest.
-            #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut z);
+            if !(batch_decided
+                && z.to_zone == Zone::Graveyard
+                && crate::linked_aura_operation_v1::copy_declined_discard(state, z.object))
+            {
+                // Dauthi Voidwalker exiles instead, with a void counter.
+                crate::eternal_e9b_v1::replace_zone_change(state, &mut z, !mode.is_scene());
+                // Rest in Peace, Leyline of the Void and Containment Priest.
+                crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut z);
+            }
+            #[cfg(not(feature = "eternal-fixtures"))]
+            let _ = batch_decided;
             #[cfg(feature = "popular-202612-fixtures")]
             if let Some(source) = crate::popular_w07_v1::redirect_death(state, &mut z) {
                 if !mode.is_scene() {
@@ -8112,19 +8128,24 @@ pub(crate) fn try_propose_and_commit_sacrifice_batch(
 /// Simultaneous batch for a caller that fixes every destination before the first move
 /// (Stronghold Gambit). `decide` runs after the copy questions: a copy choice comes before the
 /// other replacement effects (CR 616.1c), which then see what the permanent would enter as
-/// (CR 614.12).
+/// (CR 614.12). Only a copy of Mox Diamond that still enters costs its owner the land.
 pub(crate) fn try_propose_and_commit_decided_batch(
     state: &mut GameState,
     mut events: Vec<ProposedEvent>,
     decide: impl FnOnce(&mut GameState, &mut [ProposedEvent]),
 ) -> ChargeV1 {
     crossed_v1(state)?;
-    let prepared = crate::linked_aura_operation_v1::prepare_copy_batch(state, &mut events);
+    let asked = crate::linked_aura_operation_v1::ask_copy_batch(state, &mut events);
     crossed_v1(state)?;
-    if !prepared {
+    if !asked {
         return Ok(());
     }
     decide(state, &mut events);
+    let paid = crate::linked_aura_operation_v1::pay_copy_batch(state, &mut events);
+    crossed_v1(state)?;
+    if !paid {
+        return Ok(());
+    }
     commit_prepared_batch_unaudited(state, events)?;
     finish_batch_audit(state)
 }
