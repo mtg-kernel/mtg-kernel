@@ -1425,6 +1425,84 @@ fn issue1519_a_dryad_arbor_keeps_a_set_type_as_a_vehicle_only_while_it_is_a_copy
     }
 }
 
+/// Saheeli made a Great Furnace a Dryad Arbor, and then Assimilation Aegis made it
+/// Llanowar Elves. Saheeli's copy ended first and Aegis was destroyed later. The
+/// game now takes the Furnace for a Dryad Arbor. That is an older fault and stays.
+/// By the rules it is a Great Furnace and taps for {R}. As a Vehicle under Blood
+/// Moon it does so only through the Moon's type, as before #1519. It taps by hand
+/// and pays for Lightning Bolt.
+#[test]
+fn issue1519_a_furnace_that_two_copies_left_as_an_arbor_keeps_its_red_mana() {
+    const AEGIS: &str = "Assimilation Aegis";
+    for actor in [P0, P1] {
+        let opponent = opponent_of(actor);
+        let mut state = game(actor);
+        let furnace = put(&mut state, actor, "Great Furnace", Zone::Battlefield);
+        let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
+        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let aegis = put(&mut state, actor, AEGIS, Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W, ManaColor::U], 1);
+        cast(&mut state, aegis, &[]);
+        match settle(&mut state) {
+            Some(Decision::ChooseTargets { legal_targets, .. }) => {
+                assert!(legal_targets.contains(&Target::Object(elves)));
+            }
+            other => panic!("expected Aegis's target, got {other:?}"),
+        }
+        act(&mut state, Action::ChooseTarget(Target::Object(elves)));
+        settled(&mut state);
+        assert_eq!(state.objects.get(elves).zone, Zone::Exile);
+
+        // Nissa's animation lasts, so Aegis stays attached through cleanup.
+        animate_with_nissa(&mut state, actor, furnace);
+        saheeli_copies(&mut state, actor, furnace, arbor);
+        settled(&mut state);
+        assert_eq!(state.objects.get(furnace).name, ARBOR);
+        pool(&mut state, actor, &[], 2);
+        act(&mut state, Action::ActivateAbility(aegis, 0));
+        act(&mut state, Action::ChooseTarget(Target::Object(furnace)));
+        settled(&mut state);
+        assert_eq!(state.objects.get(furnace).name, "Llanowar Elves");
+
+        for mut both in [state.clone(), reload_mana_game(&state)] {
+            to_next_own_main(&mut both, actor);
+            let host = both.objects.get(aegis).v4.attached_to;
+            assert_eq!(host.unwrap().object, furnace);
+            let targets = [Target::Object(aegis)];
+            let disenchant = put(&mut both, actor, "Disenchant", Zone::Hand);
+            pool(&mut both, actor, &[ManaColor::W], 1);
+            cast(&mut both, disenchant, &targets);
+            settled(&mut both);
+            assert_eq!(both.objects.get(aegis).zone, Zone::Graveyard);
+            // The older fault: this should be a Great Furnace again.
+            assert_eq!(both.objects.get(furnace).name, ARBOR);
+
+            for mut after in [both.clone(), reload_mana_game(&both)] {
+                let targets = [Target::Object(furnace)];
+                cast_from_pool(&mut after, actor, SWIFT, &[ManaColor::W], 0, &targets);
+                cast_setter(&mut after, actor, MOON);
+                // The real Arbor is a Mountain now and must not pay.
+                after.objects.get_mut(arbor).tapped = true;
+                for ready in [after.clone(), reload_mana_game(&after)] {
+                    check_set_vehicle(&ready, furnace, &[Subtype::Mountain], &[ManaColor::R]);
+
+                    let mut by_hand = ready.clone();
+                    act(&mut by_hand, Action::ActivateManaAbility(furnace));
+                    assert!(by_hand.objects.get(furnace).tapped);
+                    assert_eq!(mana(&by_hand, actor, ManaColor::R), 1);
+
+                    let mut paid = ready;
+                    let bolt = put(&mut paid, actor, "Lightning Bolt", Zone::Hand);
+                    cast(&mut paid, bolt, &[Target::Player(opponent)]);
+                    settled(&mut paid);
+                    assert!(paid.objects.get(furnace).tapped);
+                    assert_eq!(paid.players[opponent.index()].life, 17);
+                }
+            }
+        }
+    }
+}
+
 /// A Celestial Colonnade that became a Vehicle, beside a Dress Down that is Oko's
 /// Elk (#1603) and an Urborg or Yavimaya that Nissa or Badgermole Cub made a
 /// creature. The Vehicle has no added type and only its own mana.
