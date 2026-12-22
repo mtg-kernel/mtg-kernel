@@ -601,11 +601,13 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 if there && menu.iter().any(|a| matches!(a, Semantic::Pass { .. })) {
                     return;
                 }
-                // Nobody attacks, and nothing optional is targeted.
+                // Nobody attacks, nothing optional is targeted, and a creature
+                // enters as a copy of the first one offered.
                 answer(
                     session,
                     |a| match a {
                         Semantic::Pass { .. } | Semantic::FinishTargetSelection { .. } => true,
+                        Semantic::ChooseEffectOption { option_index, .. } => *option_index == 1,
                         Semantic::DeclareAttackers { attackers, .. } => attackers.is_empty(),
                         Semantic::ChooseAttackerInclusion { include, .. } => !include,
                         _ => false,
@@ -1912,6 +1914,26 @@ mod copied_permanent {
         reply_until(state, picks, |state| state.stack.is_empty());
     }
 
+    /// Casts `spell` and replies until a player has to choose what a creature
+    /// that has entered copies.
+    fn cast_to_copy_choice(
+        state: &mut GameState,
+        me: PlayerId,
+        spell: ObjectId,
+        mana: &[(ManaColor, u8)],
+        picks: &[ObjectId],
+    ) {
+        float(state, me, mana);
+        act(state, Action::CastSpell(spell)).unwrap();
+        loop {
+            let decision = advance_until_decision(state);
+            if matches!(decision, Decision::ChooseEffectOption { .. }) {
+                return;
+            }
+            act(state, reply(&decision, picks)).unwrap();
+        }
+    }
+
     /// Plays on to the main phase `turns` turns later.
     fn pass_turns(state: &mut GameState, turns: u32, picks: &[ObjectId]) {
         let goal = turns_begun(state) + turns;
@@ -2483,6 +2505,48 @@ mod copied_permanent {
         }
     }
 
+    /// After a first copy, Phantasmal Image or Superior Spider-Man enters, and
+    /// its controller has to choose what it copies. The engine finds this
+    /// choice, and what triggers on an entry, in the events it hasn't read
+    /// yet. Show and Tell puts the opponent's Inspector in at the same time.
+    #[test]
+    fn issue1560_a_later_copy_still_chooses_and_triggers_in_every_export() {
+        let [stage, furnace] = By::Stage.cards();
+        let [inspector, clue] = ["Thraben Inspector", "Clue Token"];
+        let [image, show, man] = ["Phantasmal Image", "Show and Tell", "Superior Spider-Man"];
+        let three: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::C, 2)];
+        let four: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
+        for me in BOTH {
+            for (own, spell, mana, from) in [
+                (image, image, &BLUE[..], Zone::Battlefield),
+                (image, show, three, Zone::Hand),
+                (man, man, four, Zone::Graveyard),
+            ] {
+                let theirs = ["Lightning Bolt", furnace, inspector];
+                let (mut state, lists) = deal(me, &[stage, own, show], &theirs);
+                let [first, copy, spell] =
+                    [stage, own, spell].map(|name| in_hand(&state, me, name));
+                let [furnace, donor] =
+                    [furnace, inspector].map(|name| in_hand(&state, me.opponent(), name));
+                put(&mut state, furnace, Zone::Battlefield);
+                play_copy(&mut state, me, first, furnace);
+                if from != Zone::Hand {
+                    put(&mut state, donor, from);
+                    settle(&mut state, &[]);
+                }
+                cast_to_copy_choice(&mut state, me, spell, mana, &[copy, donor]);
+                assert_eq!(state.objects.get(copy).zone, Zone::Battlefield);
+                let label = format!("{own} waits for its choice, Inspector from {from:?}");
+                check(&state, &lists, &label, Next::Turns(2));
+                settle(&mut state, &[]);
+                assert_eq!(shown(&state, copy), inspector, "{label}");
+                let mine = state.players[me.index()].battlefield.iter();
+                let clues = mine.filter(|&&id| shown(&state, id) == clue).count();
+                assert_eq!(clues, 1, "{label}");
+            }
+        }
+    }
+
     /// Two games that look the same to a viewer export the same bytes. The
     /// opponent does not learn which of two cards in hand became the copy, how
     /// often it had moved, or whether the one that went back to the hand is
@@ -2533,6 +2597,11 @@ mod copied_permanent {
                     seen.push(("back in hand", state.clone()));
                     pass_turns(&mut state, 2, &[]);
                     let copy = card(&state, second);
+                    if by == By::Image {
+                        let mut choice = state.clone();
+                        cast_to_copy_choice(&mut choice, me, copy, &BLUE, &[]);
+                        seen.push(("chooses again", choice));
+                    }
                     play_copy(&mut state, me, copy, donor);
                     cast_free(&mut state, me, mox);
                     seen.push(("copied again", state));
@@ -2783,7 +2852,7 @@ mod copied_permanent {
         use crate::infoset_v1::projection::off1560;
         use std::panic::catch_unwind;
 
-        const LINES: [&str; 17] = [
+        const LINES: [&str; 19] = [
             "own card in the count of observed cards",
             "own card in the pool for hidden cards",
             "tuples known by name",
@@ -2801,9 +2870,11 @@ mod copied_permanent {
             "refusal of several copies",
             "colors_spent is history",
             "explosives is history",
+            "unread entries name their permanent",
+            "unread entries of every permanent, not only the waiting one",
         ];
 
-        const TESTS: [(&str, fn()); 19] = [
+        const TESTS: [(&str, fn()); 20] = [
             (
                 "woodland",
                 issue1560_shifting_woodland_as_baleful_strix_exports_and_resumes,
@@ -2852,6 +2923,10 @@ mod copied_permanent {
                 issue1560_a_copy_of_engineered_explosives_exports_and_resumes,
             ),
             (
+                "later_copy",
+                issue1560_a_later_copy_still_chooses_and_triggers_in_every_export,
+            ),
+            (
                 "hidden_card",
                 issue1560_a_copy_shows_neither_player_a_hidden_card,
             ),
@@ -2876,10 +2951,10 @@ mod copied_permanent {
         /// Always fails, to print its rows.
         fn report(part: usize) {
             let mut rows = Vec::new();
-            for line in (part..19).step_by(4) {
+            for line in (part..21).step_by(4) {
                 let (name, mask): (&str, u32) = match line {
-                    17 => ("every line", (1 << 17) - 1),
-                    18 => ("nothing", 0),
+                    19 => ("every line", (1 << 19) - 1),
+                    20 => ("nothing", 0),
                     line => (LINES[line], 1 << line),
                 };
                 let mut failed = 0;
@@ -2897,7 +2972,7 @@ mod copied_permanent {
                     let text = text.replace('\n', " | ");
                     rows.push(format!("ROW without [{name}] {test} fails: {text}"));
                 }
-                rows.push(format!("ROW without [{name}] {failed} of 19 fail"));
+                rows.push(format!("ROW without [{name}] {failed} of 20 fail"));
             }
             panic!("\n{}", rows.join("\n"));
         }
@@ -3269,6 +3344,67 @@ mod copied_permanent {
                 let decision = asked(&decision);
                 rows.push(format!(
                     "ROW {name}, {copies} copies before, waits for {decision}: {results:?}"
+                ));
+            });
+        }
+        panic!("\n{}", rows.join("\n"));
+    }
+
+    /// For hosted runs only, not for a pull request: a permanent left, and a
+    /// player chooses before the spell has resolved. Does the trigger on that
+    /// departure reach the loaded game? No permanent is a copy here.
+    #[test]
+    fn rows1560_of_unread_departures() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let [apparition, chain] = ["Skyclave Apparition", "Chain of Vapor"];
+        let elves = "Llanowar Elves";
+        let mut rows = Vec::new();
+        for me in BOTH {
+            add_rows(&mut rows, &format!("{chain}, {me:?}"), |rows| {
+                let opponent = me.opponent();
+                let (mut state, lists) = deal(me, &[apparition], &[chain, elves]);
+                let card = in_hand(&state, me, apparition);
+                let forest = in_hand(&state, me, "Forest");
+                let elves = in_hand(&state, opponent, elves);
+                let chain = in_hand(&state, opponent, chain);
+                for id in [forest, elves] {
+                    put(&mut state, id, Zone::Battlefield);
+                }
+                settle(&mut state, &[]);
+                let mana = [(ManaColor::W, 2), (ManaColor::C, 1)];
+                cast(&mut state, me, card, &mana, &[elves]);
+                assert_eq!(state.objects.get(elves).zone, Zone::Exile);
+                reply_until(&mut state, &[], |state| state.priority_player == opponent);
+                float(&mut state, opponent, &[(ManaColor::U, 1)]);
+                act(&mut state, Action::CastSpell(chain)).unwrap();
+                let decision = loop {
+                    let decision = advance_until_decision(&mut state);
+                    match decision {
+                        Decision::CastSpellOrPass { .. } if state.stack.is_empty() => {
+                            break decision;
+                        }
+                        Decision::CastSpellOrPass { .. } | Decision::ChooseTargets { .. } => {
+                            act(&mut state, reply(&decision, &[card])).unwrap();
+                        }
+                        other => break other,
+                    }
+                };
+                let played = catch_unwind(AssertUnwindSafe(|| {
+                    check(&state, &lists, "unread", Next::Payment);
+                }));
+                let played = match &played {
+                    Ok(()) => "plays on",
+                    Err(message) => message
+                        .downcast_ref::<String>()
+                        .map_or("fails", |text| text.as_str()),
+                };
+                let played: String = played.chars().take(700).collect();
+                let decision: String = format!("{decision:?}").chars().take(90).collect();
+                rows.push(format!(
+                    "ROW {apparition} in {:?}, {} unread events, {decision}: {}",
+                    state.objects.get(card).zone,
+                    state.engine.event_log.len(),
+                    played.replace('\n', " | "),
                 ));
             });
         }
@@ -3715,6 +3851,37 @@ mod copied_permanent {
             rows.into_iter().map(|(id, ..)| id).collect()
         }
 
+        /// Counts the moves that the engine hasn't read yet while a player
+        /// makes a choice.
+        fn unread(tally: &mut Tally, state: &GameState, rows: &[Semantic]) {
+            tally.add("decisions played");
+            let mut moves = BTreeSet::new();
+            for event in &state.engine.event_log {
+                match event {
+                    CommittedEvent::ZoneChange { from, to, .. } => {
+                        moves.insert(format!("{from:?} to {to:?}"));
+                    }
+                    CommittedEvent::CreateToken { .. } => {
+                        moves.insert("a new token".into());
+                    }
+                    _ => {}
+                }
+            }
+            if moves.is_empty() {
+                return;
+            }
+            let row = serde_json::to_value(rows.first()).unwrap();
+            let source = row["source"]["arena_id"].as_u64().map(|id| {
+                let card = own_card_v1(state, ObjectId(id as u32));
+                CARD_DEFS[usize::from(card)].name
+            });
+            let earlier = !copied(state).is_empty();
+            tally.add(format!(
+                "unread at {} of {source:?}, earlier copy {earlier}: {moves:?}",
+                row["action_kind"]
+            ));
+        }
+
         /// Cards of `owner` in a hand or library that `viewer` can't follow.
         fn hidden(state: &GameState, viewer: PlayerId, owner: PlayerId) -> Vec<ObjectId> {
             let seen = project_v1(state, state.observation_journal.notes(), viewer);
@@ -3943,6 +4110,7 @@ mod copied_permanent {
                     .unwrap_or_default();
                 let row = choose(&rows, &mut rng);
                 let state = game.game_state();
+                unread(tally, state, &rows);
                 let actor = seat(decision.acting_player);
                 if actor == viewer && rows.len() >= 2 {
                     let old = copied(state);
@@ -4357,6 +4525,7 @@ mod copied_permanent {
                 let rows = game
                     .diagnostic_current_action_semantics()
                     .unwrap_or_default();
+                unread(tally, state, &rows);
                 let row = choose(&rows, &mut rng);
                 let chosen = serde_json::to_value(&rows[row]).unwrap();
                 let source = chosen["source"]["arena_id"].as_u64();

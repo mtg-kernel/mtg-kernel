@@ -2362,7 +2362,7 @@ fn export_versioned(
             timestamps.insert(t);
             None
         };
-        rewrite_state(&mut tagged, &mut resolve, &mut ts)?;
+        rewrite_state(state, &mut tagged, &mut resolve, &mut ts)?;
     }
     if let Some(at) = live_offer {
         tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] =
@@ -3047,7 +3047,7 @@ fn collect_refs(
         Ok(None)
     };
     let mut ts = |_t: u64| -> Option<u64> { None };
-    rewrite_state(&mut copy, &mut resolve, &mut ts)?;
+    rewrite_state(state, &mut copy, &mut resolve, &mut ts)?;
     // The arena's own references (attachments, links) are live.
     if let Some(items) = tagged["objects"]["items"].as_array() {
         let mut walker = WalkerV1 {
@@ -3116,10 +3116,35 @@ const COPY_RECORDS_V1: [(&str, &str); 4] = [
     ("/eternal_v1/s1b/explosives", "explosives"),
 ];
 
+/// The events in `event_log`, by their place, that made a permanent which is
+/// still on the battlefield. The engine hasn't read this log yet: Phantasmal
+/// Image's choice what to copy and "enters" abilities wait in it.
+fn unread_entries_v1(state: &GameState) -> BTreeSet<usize> {
+    use crate::event::CommittedEvent as E;
+    let mut last_move = BTreeMap::new();
+    for (at, event) in state.engine.event_log.iter().enumerate() {
+        if let E::ZoneChange { object, .. } | E::CreateToken { object, .. } = event {
+            last_move.insert(*object, at);
+        }
+    }
+    last_move
+        .into_iter()
+        .filter(|&(object, _)| state.objects.get(object).zone == Zone::Battlefield)
+        .filter(|&(object, _)| {
+            use crate::engine::Decision::ChooseEffectOption;
+            let waiting = crate::eternal_cube_c8b_v1::entry_choice_decision(state);
+            !off1560::off(18)
+                || matches!(waiting, Some(ChooseEffectOption { source, .. }) if source == object)
+        })
+        .map(|(_, at)| at)
+        .collect()
+}
+
 /// Fields rebuilt by the export instead of rewritten.
 const REBUILT_V1: &[&str] = &["objects", "library_knowledge", "hand_knowledge"];
 
 fn rewrite_state(
+    state: &GameState,
     tagged: &mut Value,
     resolve: &mut dyn FnMut(RefV1) -> Result<ResolvedV1, ExportErrorV1>,
     ts: &mut dyn FnMut(u64) -> Option<u64>,
@@ -3137,6 +3162,13 @@ fn rewrite_state(
         rows.filter(|_| copied && !off1560::off(line))
             .map(Value::take)
     });
+    // Both players see such a permanent, so the entry names it as it is now.
+    // A game without a copy keeps the placeholder there.
+    let entries = if copied && !off1560::off(17) {
+        unread_entries_v1(state)
+    } else {
+        BTreeSet::new()
+    };
     let map = tagged
         .as_object_mut()
         .ok_or_else(|| refuse(RefusalCodeV1::R2, "state shape"))?;
@@ -3199,9 +3231,17 @@ fn rewrite_state(
                     }
                 } else if ek == "event_log" {
                     if let Some(events) = ef.as_array_mut() {
-                        for event in events.iter_mut() {
+                        for (at, event) in events.iter_mut().enumerate() {
                             walker.slot = 0;
-                            walker.walk(event, ClassV1::Record(record), "event_log")?;
+                            walker.membership = entries.contains(&at);
+                            let class = if walker.membership {
+                                ClassV1::Live
+                            } else {
+                                ClassV1::Record(record)
+                            };
+                            let walked = walker.walk(event, class, "event_log");
+                            walker.membership = false;
+                            walked?;
                             record += 1;
                         }
                     }
