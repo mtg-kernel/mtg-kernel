@@ -491,6 +491,10 @@ mod last_resort {
     /// the limit of the last try. After a usual search with more steps there
     /// is no last try, and `limited_search` stops the usual one here too.
     const MAX_SYMBOL_STEPS: u32 = 16_384;
+    /// A usual search with more steps than this checks at each further step
+    /// whether the mana that is left can still be enough. Nearly all searches
+    /// are shorter, and there the check would cost more than it saves.
+    const CHECK_CAPACITY_AFTER: u32 = 1_024;
 
     thread_local! {
         static ATTEMPT: Cell<Option<Attempt>> = const { Cell::new(None) };
@@ -569,7 +573,11 @@ mod last_resort {
     /// amount although a lower one stays unpayable. So does a cost whose
     /// later choices are not checked against the payment.
     pub(crate) fn without_last_resort<T>(quote: impl FnOnce() -> T) -> T {
-        let _end = EndAttempt(ATTEMPT.replace(Some(Attempt::Usual)));
+        let outer = ATTEMPT.replace(Some(Attempt::Usual));
+        let _end = EndAttempt(outer);
+        if outer.is_none() && !LIMITED.get() {
+            USUAL_STEPS.set(0);
+        }
         quote()
     }
 
@@ -593,6 +601,12 @@ mod last_resort {
 
     fn usual_was_long() -> bool {
         USUAL_STEPS.get() > MAX_SYMBOL_STEPS
+    }
+
+    /// Whether this quote has searched for so long that each further step
+    /// checks the mana that is left.
+    pub(super) fn checks_capacity() -> bool {
+        ATTEMPT.get().is_some() && USUAL_STEPS.get() > CHECK_CAPACITY_AFTER
     }
 
     #[must_use]
@@ -692,6 +706,10 @@ mod last_resort {
     pub(super) fn missed() {}
 
     pub(super) fn trying() -> bool {
+        false
+    }
+
+    pub(super) fn checks_capacity() -> bool {
         false
     }
 
@@ -3063,7 +3081,10 @@ fn solve_pips_with_mana_policy_v72(
     if !last_resort::take_symbol_step() {
         return false;
     }
-    if let Some(generic) = generic_needed.filter(|_| idx == 0) {
+    if let Some(generic) = generic_needed.filter(|_| idx == 0 || last_resort::checks_capacity()) {
+        // Only what is still unpaid counts. A long search checks this at each
+        // step, because an earlier tap may have made less than it could.
+        let pips = &pips[idx..];
         // Reject an impossible total before permuting interchangeable pip
         // sources. Wide X probes otherwise enumerate every GGG assignment
         // before discovering that the remaining Forests cannot pay X.

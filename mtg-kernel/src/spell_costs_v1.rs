@@ -584,9 +584,15 @@ impl SelectedSpellManaCostsV1 {
         reserved: &[ObjectId],
     ) -> Option<SpellManaPaymentV1> {
         let Some(power) = self.teamwork else {
-            return self.search(|| {
-                self.mana_payment_plan(x, player, state, increase, reduction, reserved)
-            });
+            let quote = || self.mana_payment_plan(x, player, state, increase, reduction, reserved);
+            // With convoke or improvise this is only the offer. The player
+            // then chooses what to tap, and the final payment taps the lands
+            // in another order. A last try here could offer a cast that no
+            // choice can finish.
+            if self.convoke {
+                return mana::without_last_resort(quote);
+            }
+            return self.search(quote);
         };
         // Teamwork: some untapped creatures with total power `power` or more
         // that the mana payment can do without. Creatures without positive
