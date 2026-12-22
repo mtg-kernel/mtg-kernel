@@ -8,6 +8,16 @@ use crate::rl_session::{FastActorDecisionV1, FastActorResponseV1, FastActorSessi
 use crate::runtime_decks::runtime_deck_by_id;
 use crate::state::SplitMix64;
 
+#[cfg(any(
+    feature = "eternal-fixtures",
+    all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )
+))]
+#[path = "issue1595/mod.rs"]
+mod issue1595;
+
 /// Writes `value` to `W1_DUMP_DIR/<name>.json` when that variable is set
 /// (diagnostics for failing harness cases).
 pub(crate) fn dump(name: &str, value: &impl serde::Serialize) {
