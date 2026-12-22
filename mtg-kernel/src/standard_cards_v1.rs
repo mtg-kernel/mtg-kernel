@@ -6101,6 +6101,31 @@ pub(crate) fn aegis_copy_candidates(
         .collect()
 }
 
+/// The cards the choice offers: those Assimilation Aegis's own ability
+/// exiled. A permanent that is or was also an Agatha's Soul Cauldron marks the
+/// cards that ability exiled as well, but they belong to that ability
+/// (CR 607.2a). Only the Aegis's exile leaves a linked record.
+pub(crate) fn aegis_choice_candidates(
+    state: &GameState,
+    ctx: &ExecCtx,
+    host: crate::state::ObjectLinkV4,
+    timestamp: u64,
+) -> Vec<EffectObjectBinding> {
+    let mut candidates = aegis_copy_candidates(state, ctx, host, timestamp);
+    candidates.retain(|chosen| {
+        ctx.ability_source_contract.is_some_and(|source| {
+            state.engine.linked_exile_records.iter().any(|record| {
+                record.source.source == source.source
+                    && record.source.zone_change_count == source.zone_change_count
+                    && record.source.card_def == source.card_def
+                    && record.exiled == chosen.object
+                    && record.exiled_zone_change_count == chosen.expected_zone_change_count
+            })
+        })
+    });
+    candidates
+}
+
 pub(crate) fn apply_aegis_copy(
     state: &mut GameState,
     ctx: &ExecCtx,
@@ -6464,7 +6489,9 @@ fn exile_card_with_source(ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
 }
 
 /// The creature cards exiled with the Agatha's Soul Cauldron `player`
-/// controls, in object order.
+/// controls, in object order. A card with a linked record was exiled by
+/// another ability of that permanent, for example while it was an
+/// Assimilation Aegis (CR 607.2a).
 fn cauldron_exiled_creature_cards(state: &GameState, player: PlayerId) -> Vec<ObjectId> {
     let cauldrons = controlled_cauldrons(state, player);
     if cauldrons.is_empty() {
@@ -6481,6 +6508,9 @@ fn cauldron_exiled_creature_cards(state: &GameState, player: PlayerId) -> Vec<Ob
                     .v4
                     .exiled_by
                     .is_some_and(|link| cauldrons.contains(&link))
+                && !state.engine.linked_exile_records.iter().any(|record| {
+                    record.exiled == id && record.exiled_zone_change_count == live.zone_change_count
+                })
                 && (CARD_DEFS[live.card_def as usize].has_type(CardType::Creature)
                     || (cfg!(feature = "eternal-fixtures")
                         && crate::eternal_cube_c9c_v1::is_grist_card(

@@ -1916,21 +1916,32 @@ pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId)
 /// Agatha's Soul Cauldron marks the cards it exiles without a linked-exile
 /// record. Once that Cauldron leaves the battlefield (sacrificed to Goblin
 /// Engineer, swapped by Goblin Welder), the mark points at a past
-/// incarnation that nothing reads, so it is dropped.
+/// incarnation that nothing reads, so it is dropped. The same holds for a
+/// permanent that was a Cauldron only through a copy effect and is something
+/// else as it leaves.
 pub(crate) fn release_unlinked_exiles(state: &mut GameState, departing: ObjectId) {
     let Some(live) = state.objects.try_get(departing) else {
         return;
     };
-    if CARD_DEFS
-        .get(usize::from(live.card_def))
-        .is_none_or(|def| def.name != "Agatha's Soul Cauldron")
-    {
-        return;
-    }
     let link = ObjectLinkV4 {
         object: departing,
         zone_change_count: live.zone_change_count,
     };
+    let is_cauldron = |def: u16| {
+        CARD_DEFS
+            .get(usize::from(def))
+            .is_some_and(|def| def.name == "Agatha's Soul Cauldron")
+    };
+    if !is_cauldron(live.card_def)
+        && !crate::standard_cards_v1::had_card_def_matching(
+            state,
+            departing,
+            link.zone_change_count,
+            is_cauldron,
+        )
+    {
+        return;
+    }
     let marked = state
         .exile
         .iter()

@@ -3555,3 +3555,92 @@ fn cube_copies_curies_waiting_draw_counts_the_power_her_creature_left_with() {
         }
     }
 }
+
+/// `cauldron`, an Agatha's Soul Cauldron by itself or through a copy, exiles a
+/// Knight of Stromgald card from the opponent's graveyard, and its counter
+/// goes on `host`.
+fn cauldron_exiles_knight(
+    state: &mut GameState,
+    actor: PlayerId,
+    cauldron: ObjectId,
+    host: ObjectId,
+) -> ObjectId {
+    let knight = "Knight of Stromgald";
+    let knight = put(state, actor.opponent(), knight, Zone::Graveyard);
+    activate(state, cauldron, 0, &[Target::Object(knight)]);
+    settle_choosing(state, host);
+    assert_eq!(zone(state, knight), Zone::Exile);
+    assert_eq!(state.objects.get(host).counters.plus1_plus1, 1);
+    knight
+}
+
+/// How many abilities of `object` can be activated with three black mana.
+fn abilities_with_black_mana(state: &GameState, actor: PlayerId, object: ObjectId) -> usize {
+    let mut state = state.clone();
+    pool(&mut state, actor, &[ManaColor::B; 3], 0);
+    let offered = priority(&mut state).1;
+    offered.iter().filter(|entry| entry.0 == object).count()
+}
+
+/// Assimilation Aegis exiles Mogg Fanatic and is then Agatha's Soul Cauldron
+/// until end of turn, which exiles Knight of Stromgald. The Cauldron lends
+/// only the Knight's two abilities, and the Aegis later offers only the
+/// Fanatic (CR 607.2a). When the Aegis leaves, the Fanatic returns, and both
+/// seats can still be shown the game.
+#[test]
+fn cube_copies_aegis_as_cauldron_keeps_each_abilitys_exiled_cards_apart() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let opponent = actor.opponent();
+        let fanatic = put(&mut state, opponent, "Mogg Fanatic", Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, fanatic);
+        let model = "Agatha's Soul Cauldron";
+        let model = put(&mut state, actor, model, Zone::Battlefield);
+        saheeli_copies_keeping(&mut state, saheeli, aegis, model, aegis);
+        let knight = cauldron_exiles_knight(&mut state, actor, aegis, enforcer);
+        live_and_reloaded(state, |state| {
+            assert_eq!(abilities_with_black_mana(state, actor, enforcer), 2);
+            to_next_main(state, actor);
+            assert_eq!(state.objects.get(aegis).card_def, id("Assimilation Aegis"));
+            assert_eq!(abilities_with_black_mana(state, actor, enforcer), 0);
+            equip_aegis(state, actor, aegis, enforcer, fanatic);
+            disenchant_by(state, actor, aegis);
+            assert_eq!(state.objects.get(enforcer).card_def, id("Myr Enforcer"));
+            assert_eq!(zone(state, fanatic), Zone::Battlefield);
+            assert_eq!(zone(state, knight), Zone::Exile);
+            if let Err(refusal) = linked_exile_views(state) {
+                panic!("observation refused: {refusal}");
+            }
+        });
+    }
+}
+
+/// Agatha's Soul Cauldron exiles Knight of Stromgald and is then Assimilation
+/// Aegis until end of turn. That Aegis has exiled nothing, so the creature it
+/// is attached to stays itself. Afterwards the Cauldron lends the Knight's
+/// abilities again.
+#[test]
+fn cube_copies_cauldron_as_aegis_does_not_offer_the_cauldrons_card() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let cauldron = "Agatha's Soul Cauldron";
+        let cauldron = put(&mut state, actor, cauldron, Zone::Battlefield);
+        cauldron_exiles_knight(&mut state, actor, cauldron, enforcer);
+        assert_eq!(abilities_with_black_mana(&state, actor, enforcer), 2);
+        let model = put(&mut state, actor, "Assimilation Aegis", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, cauldron, model);
+        live_and_reloaded(state, |state| {
+            assert_eq!(abilities_with_black_mana(state, actor, enforcer), 0);
+            equip_aegis(state, actor, cauldron, enforcer, enforcer);
+            assert_eq!(state.objects.get(enforcer).card_def, id("Myr Enforcer"));
+            to_next_main(state, actor);
+            assert_eq!(
+                state.objects.get(cauldron).card_def,
+                id("Agatha's Soul Cauldron")
+            );
+            assert_eq!(abilities_with_black_mana(state, actor, enforcer), 2);
+        });
+    }
+}
