@@ -4204,15 +4204,17 @@ pub(crate) fn validate_completed_copy(
                 else {
                     return false;
                 };
+                let donor_was_absorbing =
+                    link_had_name(state, donor_link, crate::eternal_cube_c8c_v1::ABSORBING_MAN);
                 // A copy effect may have hidden a prototyped permanent's
-                // values from the Metamorph, or may hide them only now.
+                // values from the Metamorph, or may hide them only now. And
+                // Absorbing Man may have copied another Golem since.
                 if prototyped != live_vals.prototyped
+                    && !donor_was_absorbing
                     && !crate::eternal_pauper_pf2c_v1::has_prototype_mark(state, copy.copied.source)
                 {
                     return false;
                 }
-                let donor_was_absorbing =
-                    link_had_name(state, donor_link, crate::eternal_cube_c8c_v1::ABSORBING_MAN);
                 if donor_was_absorbing {
                     #[cfg(feature = "popular-202612-fixtures")]
                     if mods.creature_grant_v1 != live_vals.mods.creature_grant_v1 {

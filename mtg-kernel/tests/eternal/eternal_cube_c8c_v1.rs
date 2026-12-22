@@ -3944,6 +3944,36 @@ fn cube_copies_metamorph_copies_absorbing_mans_prototype_values() {
     }
 }
 
+/// Reanimate returns a Metamorph that copies Absorbing Man while he is a
+/// prototyped Golem or a full one. On his next turn he copies the other kind.
+/// The Metamorph stays what it copied, and the save is accepted.
+#[test]
+fn cube_copies_load_accepts_a_copied_absorbing_man_who_copied_another_golem() {
+    for actor in [P0, P1] {
+        for prototyped in [true, false] {
+            let (mut state, man) = man_as_golem(actor, prototyped);
+            let other = golem(&mut state, actor, !prototyped);
+            let opponent = actor.opponent();
+            pass_until(&mut state, |s| {
+                s.active_player == opponent && s.step == Step::Main1 && s.stack.is_empty()
+            });
+            let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Graveyard);
+            let reanimate = put(&mut state, opponent, "Reanimate", Zone::Hand);
+            pool(&mut state, opponent, &[ManaColor::B], 0);
+            cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+            settle_choosing(&mut state, man);
+            assert_eq!(precombat_main_choices(&mut state, actor, other), [man]);
+            live_and_reloaded(state, actor, |state| {
+                priority(state);
+                act(state, Action::Pass);
+                next(state);
+                is_golem(state, man, "Absorbing Man", (4, 4), !prototyped);
+                is_golem(state, metamorph, "Absorbing Man", (4, 4), prototyped);
+            });
+        }
+    }
+}
+
 /// Absorbing Man is a prototyped Golem. Then he becomes the opponent's full
 /// Golem through Assimilation Aegis, so he is a colorless 6/5 with mana value
 /// 7. Without the Aegis he is the prototyped one again.
