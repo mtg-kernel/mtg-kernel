@@ -3,18 +3,19 @@ name: Focused Rust tests
 # One build, then only the tests named in the input, on any branch of this
 # repository. For a fix in progress: see its new tests run without the whole
 # pull request set. A second job runs Clippy with the same card features. The
-# lint of a draft pull request covers no Standard or Eternal code.
+# usual draft pull request run lints no Standard or Eternal code.
 #
 #   gh workflow run focused-tests.yml -f branch=BRANCH \
 #     -f suite=eternal_integration -f tests='issue1479_ eternal_premodern_p1b_v1::'
 #
 # Starting a run needs write access. The branch needs no copy of this file,
-# only the memory-guard action, which main has had since 2026-11-16. Both jobs
-# test the commit the branch had when the run started, and so does a rerun of
-# its failed jobs.
+# only the memory-guard action, which main has had since 2026-11-16. The first
+# job looks up the branch's commit. Both other jobs test that commit, and so
+# does a rerun of either. The summary names it.
 #
 # A name runs every test whose path contains it. The run fails if a name
-# matches no test, or only ignored ones.
+# matches no test, or only ignored ones. An ignored test among others is
+# skipped, and the summary lists it as ignored.
 #
 # This is not a merge check. A pull request still needs its own ci.yml run,
 # and a pass here says nothing about the tests it did not name. This build is
@@ -96,12 +97,15 @@ jobs:
         id: find
         shell: bash
         env:
-          GH_TOKEN: ${{ github.token }}
           BRANCH: ${{ inputs.branch }}
         run: |
           sha=$GITHUB_SHA
           if [ -n "$BRANCH" ]; then
-            sha=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/heads/$BRANCH" --jq .object.sha) || true
+            # ls-remote also lists refs that only end in this name, so compare
+            # the whole ref.
+            export REF="refs/heads/$BRANCH"
+            sha=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$REF" |
+              awk '{ name = $0; sub(/^[^\t]*\t/, "", name) } name == ENVIRON["REF"] { print $1 }')
           fi
           [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::this repository has no such branch"; exit 1; }
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
@@ -157,6 +161,14 @@ jobs:
           key: cargo-registry-tests-ubuntu-24.04-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             cargo-registry-tests-ubuntu-24.04-
+
+      # Without a commit the checkout above would take the branch this run
+      # started from, and pass on the wrong code.
+      - name: Check the commit
+        env:
+          COMMIT: ${{ needs.commit.outputs.sha }}
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
 
       # Inputs reach the shell only through the environment and are checked
       # here: a typed test name may hold only what a Rust path can.
