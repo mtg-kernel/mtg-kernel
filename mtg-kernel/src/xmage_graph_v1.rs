@@ -3571,12 +3571,13 @@ pub(crate) mod tests {
     }
 
     /// The graphs of `state`, live and reloaded, and where each one points for
-    /// the {G} action of `source`. `implicit` is the action without a color.
+    /// the `color` action of `source`. `implicit` is the action without a color.
     #[cfg(feature = "eternal-fixtures")]
-    fn green_tap_graphs(
+    fn mana_row_graphs(
         state: &GameState,
         actor: PlayerId,
         source: ObjectId,
+        color: ManaColor,
         implicit: bool,
     ) -> [Option<(CandidateV1, XmageGraphV1)>; 2] {
         let saved = serde_json::to_vec(state).unwrap();
@@ -3589,9 +3590,9 @@ pub(crate) mod tests {
             let expected = if implicit {
                 Action::ActivateManaAbility(source)
             } else {
-                Action::ActivateManaAbilityChoice(source, ManaColor::G)
+                Action::ActivateManaAbilityChoice(source, color)
             };
-            let green = candidates
+            let row = candidates
                 .iter()
                 .position(|candidate| {
                     matches!(
@@ -3599,26 +3600,31 @@ pub(crate) mod tests {
                         (
                             PolicyActionV5::Surface(SurfaceAction::Action(action)),
                             ActionSemanticV1::ActivateManaAbility {
-                                mana_choice: Some(ManaColor::G),
+                                mana_choice: Some(made),
                                 ..
                             },
-                        ) if *action == expected
+                        ) if *action == expected && *made == color
                     )
                 })
-                .unwrap_or_else(|| panic!("{actor:?}: no {{G}}"));
+                .unwrap_or_else(|| panic!("{actor:?}: no {color:?}"));
             let surface = PolicySurfaceV5::new();
             let [quiet, named] = [false, true].map(|debug| {
                 encode_decision_v1(&state, &surface, actor, &decision, &candidates, debug)
             });
             assert_eq!(quiet.is_some(), named.is_some(), "{actor:?}");
-            named.map(|graph| (graph.candidates[green], graph))
+            named.map(|graph| (graph.candidates[row], graph))
         })
     }
 
-    /// Each graph from `green_tap_graphs` exists and points to a {G} tap.
+    /// Each graph from `mana_row_graphs` exists and points to an ability with
+    /// this leaf.
     #[cfg(feature = "eternal-fixtures")]
     #[track_caller]
-    fn check_green_tap_nodes(graphs: [Option<(CandidateV1, XmageGraphV1)>; 2], label: &str) {
+    fn check_row_ability(
+        graphs: [Option<(CandidateV1, XmageGraphV1)>; 2],
+        leaf: &str,
+        label: &str,
+    ) {
         for graph in graphs {
             let (candidate, graph) = graph.unwrap_or_else(|| panic!("{label}: no graph"));
             let CandidateV1::Node(node) = candidate else {
@@ -3628,7 +3634,7 @@ pub(crate) mod tests {
             let mut edges = graph.edge_parent.iter().zip(&graph.edge_child);
             assert!(
                 edges.any(|(&parent, &child)| parent == node as i32
-                    && names[child as usize] == "{T}: Add {G}."),
+                    && names[child as usize] == leaf),
                 "{label}"
             );
         }
@@ -3649,14 +3655,15 @@ pub(crate) mod tests {
                     let (mut state, tomb) = tomb_beside_a_manifested_card(actor, hidden);
                     let pool = &mut state.players[actor.index()].mana_pool;
                     pool[ManaColor::C.pool_index()] = colorless;
-                    green_tap_graphs(&state, actor, tomb, implicit)
+                    mana_row_graphs(&state, actor, tomb, ManaColor::G, implicit)
                 };
                 for hidden in ["Lotus Petal", "Sol Ring"] {
                     for graph in position(Some(hidden)) {
                         assert!(graph.is_none(), "{actor:?}, {hidden}, {colorless}");
                     }
                 }
-                check_green_tap_nodes(position(None), &format!("{actor:?}, {colorless}"));
+                let label = format!("{actor:?}, {colorless}");
+                check_row_ability(position(None), "{T}: Add {G}.", &label);
             }
 
             // Memory Jar exiles both hands face down.
@@ -3675,7 +3682,7 @@ pub(crate) mod tests {
             let card = state.objects.get(hidden);
             assert_eq!(card.zone, Zone::Exile, "{actor:?}");
             assert!(card.v4.face_down_v1.is_some(), "{actor:?}");
-            for graph in green_tap_graphs(&state, actor, tomb, false) {
+            for graph in mana_row_graphs(&state, actor, tomb, ManaColor::G, false) {
                 assert!(graph.is_none(), "{actor:?}, Memory Jar");
             }
         }
@@ -3695,12 +3702,54 @@ pub(crate) mod tests {
                 let scion = put(&mut state, actor, "Eldrazi Scion Token", Zone::Battlefield);
                 let passage = land_as_copy_of(&mut state, actor, "Multiversal Passage", scion);
                 let label = format!("{actor:?}, {hidden:?}");
-                let graphs = green_tap_graphs(&state, actor, passage, true);
+                let graphs = mana_row_graphs(&state, actor, passage, ManaColor::G, true);
                 if hidden.is_none() {
-                    check_green_tap_nodes(graphs, &label);
+                    check_row_ability(graphs, "{T}: Add {G}.", &label);
                 } else {
                     assert!(graphs.iter().all(Option::is_none), "{label}");
                 }
+            }
+        }
+    }
+
+    /// A replacement changes the mana that a row records, but not the ability
+    /// that it uses. With 255 green mana Azorius Chancery can't be tapped for
+    /// Yavimaya's {G}, and Damping Sphere turns its own {W}{U} into {C}. With
+    /// an empty pool and Contamination, its row is the granted tap, for {B}.
+    ///
+    /// The pool is set by hand. In play, 31 Elves on both battlefields give it:
+    /// seven Forests, then four Priests of Titania for 31 each, tapped twice
+    /// with the help of four Quirion Rangers. 7 + 8 * 31 = 255.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1651_a_replaced_tap_names_the_ability_it_uses() {
+        use crate::policy_observation_v6::tests::put;
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for (replacement, green, made, leaf) in [
+                (
+                    "Damping Sphere",
+                    255,
+                    ManaColor::C,
+                    "Azorius Chancery#mana:W",
+                ),
+                ("Contamination", 0, ManaColor::B, "{T}: Add {B}."),
+            ] {
+                let mut state = main_phase_beside_a_manifested_card(actor, None);
+                let land = put(&mut state, actor, "Azorius Chancery", Zone::Battlefield);
+                for name in ["Yavimaya, Cradle of Growth", replacement] {
+                    put(&mut state, actor.opponent(), name, Zone::Battlefield);
+                }
+                state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = green;
+                let label = format!("{actor:?}, {replacement}");
+                let graphs = mana_row_graphs(&state, actor, land, made, true);
+                check_row_ability(graphs, leaf, &label);
+
+                // The same row adds that one mana.
+                let mut pool = state.players[actor.index()].mana_pool;
+                pool[made.pool_index()] += 1;
+                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(land))
+                    .unwrap();
+                assert_eq!(state.players[actor.index()].mana_pool, pool, "{label}");
             }
         }
     }
