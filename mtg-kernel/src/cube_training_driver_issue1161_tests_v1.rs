@@ -7,7 +7,7 @@ use super::*;
 use crate::cube_draft_v1::{basic_land_ids, GameCaps, GameEnd};
 use crate::cube_pilot_adapter_v1::D9DecodingMode;
 use crate::cube_pod_runner_v1::watchdog_game_end;
-use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec};
+use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec, HandRule};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
 const MARKER: &str = "runner-active.json";
@@ -143,6 +143,10 @@ fn l3(root: &Path, updates: u64) -> RunConfig {
 struct Natural;
 
 impl GamePilot for Natural {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
         let key = spec.decks[0]
             .card_ids()
@@ -173,6 +177,10 @@ impl GamePilot for Natural {
 struct WatchdogOnce(AtomicBool);
 
 impl GamePilot for WatchdogOnce {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         if !self.0.swap(true, Ordering::SeqCst) {
             return AttemptOutcome {
@@ -763,6 +771,10 @@ fn stage_league_snapshot(root: &Path, update: u64) -> (PathBuf, Vec<u8>) {
 struct Sampled;
 
 impl GamePilot for Sampled {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         let mut counts = crate::cube_seat_v1::PilotSampleCounts::default();
         let card = spec.decks[0].card_ids()[0];
@@ -781,6 +793,10 @@ impl GamePilot for Sampled {
 struct HaltOnce(AtomicBool, GameEnd);
 
 impl GamePilot for HaltOnce {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         if !self.0.swap(true, Ordering::SeqCst) {
             return halted_outcome(&self.1);
@@ -793,6 +809,10 @@ impl GamePilot for HaltOnce {
 struct AlwaysHalt(GameEnd);
 
 impl GamePilot for AlwaysHalt {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, _spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
         halted_outcome(&self.0)
     }
@@ -2193,5 +2213,51 @@ fn a_device_root_with_a_slash_is_refused() {
     assert!(
         matches!(&error, TrainingDriverError::Invalid(message) if message.contains("verbatim")),
         "{spelled}: {error:?}"
+    );
+}
+
+// ---- #1342 ----
+
+/// By-name pods can't be stored: a run with v4 records is refused before it
+/// has a store, and a by-name pilot before its batch starts. By then the
+/// pause note is gone, as before any other failure of the batch.
+#[test]
+fn issue1342_closed_training_refuses_by_name_play() {
+    struct ByName;
+    impl GamePilot for ByName {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::ByNameV2
+        }
+
+        fn play(&self, _: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
+            panic!("a refused pilot was asked to play")
+        }
+
+        fn prepare_attempt(&self) -> Option<AttemptOutcome> {
+            panic!("a refused pilot was asked to get ready")
+        }
+    }
+    let refusal =
+        || TrainingDriverError::Pod(refuse_by_name_storage([HandRule::ByNameV2]).unwrap_err());
+    let scratch = Scratch::new("by-name");
+    let root = scratch.join("b1");
+    let mut v4 = l3(&root, 1);
+    v4.interfaces = PodRecordVersion::V4.interfaces_str().to_owned();
+    v4.pod_record_version = PodRecordVersion::V4;
+    assert_eq!(refused(&scratch.0, v4), refusal());
+
+    let mut driver = TrainingDriver::open(l3(&root, 1), rows(), 1234).unwrap();
+    let before = tree(&root);
+    fs::write(root.join("pause.json"), b"{}\n").unwrap();
+    let cube = pool();
+    assert_eq!(
+        driver.run_next_update(&cube, &Provider(Arc::new(ByName))),
+        Err(refusal())
+    );
+    assert_eq!(tree(&root), before);
+    // The same run goes on with a pilot of the old rule.
+    assert_eq!(
+        driver.run_next_update(&cube, &natural()),
+        Ok(RunOutcome::Published { update: 0 })
     );
 }

@@ -7,10 +7,10 @@ use mtg_kernel::card_def::{
     card_id_by_name, CardCapability, CardDef, CardType, Keywords, Subtype, CARD_DEFS,
 };
 use mtg_kernel::engine::{self, Action, CastMode, Decision};
-use mtg_kernel::event::{self, ProposedEvent};
+use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
-use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, StackItemKind, Step, Target, Zone};
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -967,6 +967,223 @@ fn skateboard_taps_a_permanent_on_entry_and_grants_haste() {
     settled(&mut state);
     assert_eq!(power_toughness(&state, elves), (2, 1));
     assert!(keyword(&state, elves, Keywords::HASTE));
+}
+
+/// `caster`'s first main phase with Skateboard in hand. Their opponent
+/// controls City of Brass and an Island. Returns Skateboard, the City and the
+/// Island.
+fn skateboard_game(caster: PlayerId) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let mut state = islands();
+    state.active_player = caster;
+    state.priority_player = caster;
+    let board = put(&mut state, caster, "Skateboard", Zone::Hand);
+    let city = put(
+        &mut state,
+        caster.opponent(),
+        "City of Brass",
+        Zone::Battlefield,
+    );
+    let island = put(&mut state, caster.opponent(), "Island", Zone::Battlefield);
+    (state, board, city, island)
+}
+
+/// Takes `action` in the game and in a JSON reload of it. Both must offer the
+/// same decisions and reach the same state.
+fn act_and_reload(state: &mut GameState, action: Action) -> Decision {
+    let before = next(state);
+    let mut reloaded: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    assert_eq!(next(&mut reloaded), before);
+    act(state, action.clone());
+    act(&mut reloaded, action);
+    let after = next(state);
+    assert_eq!(next(&mut reloaded), after);
+    assert_eq!(*state, reloaded);
+    after
+}
+
+/// The active player casts Skateboard, which enters. Its trigger may target
+/// any permanent, tapped or not. It targets `target` and waits on the stack.
+fn aim_skateboard(state: &mut GameState, board: ObjectId, target: ObjectId) {
+    let caster = state.active_player;
+    let target = Target::Object(target);
+    pool(state, caster, &[], 1);
+    assert!(castable(state, board));
+    act_and_reload(state, Action::CastSpell(board));
+    act_and_reload(state, Action::Pass);
+    let Decision::ChooseTargets { legal_targets, .. } = act_and_reload(state, Action::Pass) else {
+        panic!("Skateboard's trigger has a target");
+    };
+    let permanents: Vec<Target> = [P0, P1]
+        .into_iter()
+        .flat_map(|seat| state.players[seat.index()].battlefield.iter())
+        .map(|&object| Target::Object(object))
+        .collect();
+    assert_eq!(legal_targets.len(), permanents.len(), "{legal_targets:?}");
+    assert!(permanents
+        .iter()
+        .all(|object| legal_targets.contains(object)));
+    act_and_reload(state, Action::ChooseTarget(target));
+    let item = state.stack.last().expect("Skateboard's trigger");
+    assert_eq!((item.source, item.controller), (board, caster));
+    assert_eq!(item.kind, StackItemKind::TriggeredAbility);
+    assert_eq!(item.targets, [target]);
+    assert_eq!(state.stack.len(), 1);
+}
+
+/// The active player passes and their opponent taps the City for black mana,
+/// which puts its trigger on the stack.
+fn tap_city_for_mana(state: &mut GameState, city: ObjectId) {
+    let owner = state.objects.get(city).controller;
+    act_and_reload(state, Action::Pass);
+    assert_eq!(state.priority_player, owner);
+    act_and_reload(state, Action::ActivateManaAbilityChoice(city, ManaColor::B));
+    assert!(state.objects.get(city).tapped);
+}
+
+/// Both players pass until the stack is empty. Returns how many of the City's
+/// triggers were on the stack.
+fn resolve_city_triggers(state: &mut GameState, city: ObjectId) -> usize {
+    let owner = state.objects.get(city).controller;
+    let mut triggers = Vec::new();
+    for _ in 0..20 {
+        let decision = next(state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { .. }),
+            "{decision:?}"
+        );
+        for item in &state.stack {
+            if item.source == city && !triggers.contains(&item.v4.stack_item_id) {
+                assert_eq!(item.kind, StackItemKind::TriggeredAbility);
+                assert_eq!(item.controller, owner);
+                triggers.push(item.v4.stack_item_id);
+            }
+        }
+        if state.stack.is_empty() {
+            assert!(state.engine.pending_triggers.is_empty());
+            return triggers.len();
+        }
+        act_and_reload(state, Action::Pass);
+    }
+    panic!("the stack never emptied");
+}
+
+/// Checks the City's taps and all damage this game: one tap, then the City's
+/// 1 damage to its owner, who has `black` mana left.
+fn assert_city_tapped_once(state: &GameState, city: ObjectId, black: u8) {
+    let owner = state.objects.get(city).controller;
+    let damage = CommittedEvent::Damage {
+        source: city,
+        target: Target::Player(owner),
+        amount: 1,
+    };
+    assert_eq!(
+        city_events(state, city),
+        [CommittedEvent::Tap { object: city }, damage]
+    );
+    assert!(state.objects.get(city).tapped);
+    assert_eq!(state.players[owner.index()].life, 19);
+    assert_eq!(state.players[owner.opponent().index()].life, 20);
+    assert_eq!(mana(state, owner, ManaColor::B), black);
+}
+
+/// The City's taps and all damage this game, in order.
+fn city_events(state: &GameState, city: ObjectId) -> Vec<CommittedEvent> {
+    let history = &state.engine.event_history;
+    history
+        .iter()
+        .filter(|event| match event {
+            CommittedEvent::Tap { object } => *object == city,
+            CommittedEvent::Damage { .. } => true,
+            _ => false,
+        })
+        .cloned()
+        .collect()
+}
+
+#[test]
+fn issue1490_skateboard_does_not_tap_a_tapped_city_again() {
+    for caster in [P0, P1] {
+        let (mut state, board, city, _) = skateboard_game(caster);
+        tap_city_for_mana(&mut state, city);
+        assert_eq!(resolve_city_triggers(&mut state, city), 1);
+        assert_eq!(state.priority_player, caster);
+        aim_skateboard(&mut state, board, city);
+        assert_eq!(resolve_city_triggers(&mut state, city), 0);
+        assert_city_tapped_once(&state, city, 1);
+    }
+}
+
+#[test]
+fn issue1490_skateboard_finds_the_city_tapped_in_response() {
+    for caster in [P0, P1] {
+        let (mut state, board, city, _) = skateboard_game(caster);
+        aim_skateboard(&mut state, board, city);
+        assert!(!state.objects.get(city).tapped);
+        tap_city_for_mana(&mut state, city);
+        assert_eq!(state.stack.len(), 2);
+        assert_eq!(resolve_city_triggers(&mut state, city), 1);
+        assert_city_tapped_once(&state, city, 1);
+    }
+}
+
+#[test]
+fn issue1490_skateboard_taps_an_untapped_city_once() {
+    for caster in [P0, P1] {
+        let (mut state, board, city, island) = skateboard_game(caster);
+        aim_skateboard(&mut state, board, city);
+        assert_eq!(resolve_city_triggers(&mut state, city), 1);
+        assert_city_tapped_once(&state, city, 0);
+        assert!(!state.objects.get(island).tapped, "only the target");
+    }
+}
+
+#[test]
+fn issue1490_skateboard_leaves_a_city_that_left_and_returned_untapped() {
+    for caster in [P0, P1] {
+        let (mut state, board, city, island) = skateboard_game(caster);
+        aim_skateboard(&mut state, board, city);
+        act_and_reload(&mut state, Action::Pass);
+        let owner = caster.opponent();
+        assert_eq!(state.priority_player, owner);
+        let flicker = put(&mut state, owner, "Ghostly Flicker", Zone::Hand);
+        pool(&mut state, owner, &[ManaColor::U], 2);
+        cast(
+            &mut state,
+            flicker,
+            &[Target::Object(city), Target::Object(island)],
+        );
+        assert_eq!(resolve_city_triggers(&mut state, city), 0);
+        assert_eq!(zone(&state, city), Zone::Battlefield);
+        assert_eq!(state.objects.get(city).zone_change_count, 2);
+        assert!(!state.objects.get(city).tapped);
+        assert!(city_events(&state, city).is_empty());
+        assert_eq!(state.players[owner.index()].life, 20);
+    }
+}
+
+#[test]
+fn issue1490_skateboard_still_equips_after_targeting_a_tapped_city() {
+    for caster in [P0, P1] {
+        let (mut state, board, city, _) = skateboard_game(caster);
+        let elves = put(&mut state, caster, "Llanowar Elves", Zone::Battlefield);
+        state.objects.get_mut(elves).summoning_sick = true;
+        aim_skateboard(&mut state, board, city);
+        tap_city_for_mana(&mut state, city);
+        assert_eq!(resolve_city_triggers(&mut state, city), 1);
+        assert_eq!(zone(&state, board), Zone::Battlefield);
+        assert_eq!(power_toughness(&state, elves), (1, 1));
+        assert!(!keyword(&state, elves, Keywords::HASTE));
+
+        pool(&mut state, caster, &[], 1);
+        activate(&mut state, board, 0, &[Target::Object(elves)]);
+        assert_eq!(resolve_city_triggers(&mut state, city), 0);
+        let attached = state.objects.get(board).v4.attached_to;
+        assert!(attached.is_some_and(|link| link.object == elves));
+        assert_eq!(power_toughness(&state, elves), (2, 1));
+        assert!(keyword(&state, elves, Keywords::HASTE));
+        assert_city_tapped_once(&state, city, 1);
+    }
 }
 
 #[test]

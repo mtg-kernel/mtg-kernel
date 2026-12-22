@@ -1,0 +1,17 @@
+[package]
+name = "mtg-kernel-json"
+version = "0.1.0"
+edition.workspace = true
+license = "MIT"
+publish = false
+
+[features]
+float_roundtrip = ["serde_json/float_roundtrip"]
+
+[dependencies]
+serde = "1"
+serde_json = "1"
+
+[dev-dependencies]
+serde = { version = "1", features = ["derive"] }
+toml = "0.8"
