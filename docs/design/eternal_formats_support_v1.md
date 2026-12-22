@@ -2647,6 +2647,8 @@ Oracle text and rulings (Scryfall, read 2026-11-17) and rules 101.4, 113.7a, 302
   among the entrants chooses what it copies, in APNAP order. Only then are the destinations
   decided (616.1c, 614.12), so a Priest already on the battlefield exiles the Metamorph unless it
   would enter as an artifact that isn't a creature. With nothing to copy it enters as itself.
+  As Mox Diamond, it costs its owner a land only if it enters, so the discard comes after the
+  destinations.
 - Eowyn, Fearless Knight, {2}{R}{W}, Legendary Creature - Human Knight 3/4 (the snapshot and the
   registry spell the name without the accent): "Haste. When Eowyn enters, exile target creature an
   opponent controls with greater power. Legendary creatures you control gain protection from each
@@ -3098,6 +3100,13 @@ sweeper, Pestilence). Containment Priest's entry replacement is decided at the s
 only a Priest already on the battlefield exiles an entering nontoken creature, not one that enters
 in the same batch (Exhume, a copied Show and Tell, Parallax Wave). One that leaves in the batch
 still does (Goblin Welder).
+
+A Phyrexian Metamorph that isn't cast and becomes Mox Diamond discards its land after the copy
+choices of the whole batch, and only if it enters. One that Containment Priest exiles as a creature
+never enters (614.6, 614.12), so it costs no land. This is the same for a batch and for a single
+card (Exhume, Stronghold Gambit, Reanimate, Goblin Welder, Aether Vial). Without a discard the card
+goes to the graveyard in the batch. A Dauthi Voidwalker that enters in that batch doesn't exile it,
+only one that was already on the battlefield (614.4).
 
 Granted abilities follow the timestamps of the effects that remove abilities (613.7), with the
 check `continuous_characteristics_v1::granted_ability_survives`, which leaves out a land-type

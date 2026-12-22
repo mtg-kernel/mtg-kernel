@@ -7,6 +7,7 @@ use super::{
 };
 use mtg_kernel::card_def::{CardType, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, CastMode, Decision, UnsupportedMechanic};
+use mtg_kernel::eternal_e9b_v1::has_void_counter;
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{GameState, Target, Zone};
@@ -14,6 +15,7 @@ use mtg_kernel::state::{GameState, Target, Zone};
 const METAMORPH: &str = "Phyrexian Metamorph";
 /// Another creature with the mana value of Metamorph, so both enter.
 const BALOTH: &str = "Ravenous Baloth";
+const VOIDWALKER: &str = "Dauthi Voidwalker";
 
 /// Who casts the Gambit, and who has the Metamorph.
 const SEATS: [(PlayerId, PlayerId); 4] = [(P0, P0), (P0, P1), (P1, P0), (P1, P1)];
@@ -317,6 +319,158 @@ fn stronghold_gambit_both_metamorphs_as_mox_diamond() {
                 assert_eq!(zone(&state, land), land_zone);
             }
         }
+    }
+}
+
+/// Without a discard, the copy of Mox Diamond goes to the graveyard. The opponent's Dauthi
+/// Voidwalker exiles it with a void counter if it was there before, also beside Rest in Peace, as
+/// it does for every other card. A Metamorph that enters as a Voidwalker at the same time doesn't
+/// (CR 614.4).
+#[test]
+fn stronghold_gambit_voidwalker_exiles_a_mox_diamond_copy_only_if_it_was_there_before() {
+    for (caster, owner) in SEATS {
+        let other = owner.opponent();
+        for (there_before, rest_in_peace) in [(true, false), (true, true), (false, false)] {
+            let mut state = game(caster);
+            // It exiles only the cards of its controller's opponents.
+            let controller = if there_before { other } else { owner };
+            let voidwalker = put(&mut state, controller, VOIDWALKER, Zone::Battlefield);
+            let mox = put(&mut state, caster, "Mox Diamond", Zone::Battlefield);
+            if rest_in_peace {
+                put(&mut state, caster, "Rest in Peace", Zone::Battlefield);
+            }
+            let land = put(&mut state, owner, "Taiga", Zone::Hand);
+            let (declined, entering) = reveal(&mut state, caster, owner, METAMORPH);
+            for player in [caster, caster.opponent()] {
+                let (metamorph, donor) = if player == owner {
+                    (declined, mox)
+                } else {
+                    (entering, voidwalker)
+                };
+                asked(&mut state, player, metamorph, &[voidwalker, mox]);
+                answer(&mut state, copy(Some(donor)));
+                if player == owner {
+                    answer(&mut state, Action::ChooseEffectOption(0));
+                }
+            }
+            finish(&mut state);
+            let to = if there_before {
+                Zone::Exile
+            } else {
+                Zone::Graveyard
+            };
+            assert_eq!(outcome(&state, declined), (to, METAMORPH, owner));
+            assert_eq!(has_void_counter(&state, declined), there_before);
+            assert_eq!(
+                outcome(&state, entering),
+                (Zone::Battlefield, VOIDWALKER, other)
+            );
+            assert_eq!(zone(&state, land), Zone::Hand);
+        }
+    }
+}
+
+/// Painter's Servant makes every card black. So Dauthi Voidwalker and Sanctifier en-Vec both
+/// exile the copy of Mox Diamond without a discard, and its owner chooses how (CR 616.1). The land
+/// for the other Metamorph is already discarded then. A game saved at that question goes on. The
+/// caster controls both creatures. With the other player's Voidwalker, the Gambit itself would get
+/// the same question after the cards entered, and the game stops there (#1785).
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn stronghold_gambit_asks_how_a_mox_diamond_copy_is_exiled_after_the_other_one_paid() {
+    for caster in [P0, P1] {
+        for void in [false, true] {
+            let owner = caster.opponent();
+            let mut state = game(caster);
+            let voidwalker = put(&mut state, caster, VOIDWALKER, Zone::Battlefield);
+            let sanctifier = put(&mut state, caster, "Sanctifier en-Vec", Zone::Battlefield);
+            let mox = put(&mut state, caster, "Mox Diamond", Zone::Battlefield);
+            let painter = put(&mut state, caster, "Painter's Servant", Zone::Hand);
+            pool(&mut state, caster, &[], 2);
+            cast(&mut state, painter);
+            assert!(settle(&mut state).is_some());
+            // The order is W U B R G.
+            act(&mut state, Action::ChooseEffectOption(2));
+            settled(&mut state);
+            for player in [P0, P1] {
+                put(&mut state, player, "Taiga", Zone::Hand);
+            }
+            let (declined, paid) = reveal(&mut state, caster, owner, METAMORPH);
+            for (player, metamorph, discard) in [(caster, paid, 1), (owner, declined, 0)] {
+                let donors = [voidwalker, sanctifier, mox, painter];
+                asked(&mut state, player, metamorph, &donors);
+                answer(&mut state, copy(Some(mox)));
+                answer(&mut state, Action::ChooseEffectOption(discard));
+            }
+            let order = next(&mut state);
+            assert!(
+                matches!(order, Decision::ChooseEffectOption {
+                    player,
+                    source,
+                    option_count: 2,
+                    ..
+                } if (player, source) == (owner, voidwalker)),
+                "{order:?}"
+            );
+            assert_eq!(
+                [declined, paid].map(|card| zone(&state, card)),
+                [Zone::Hand; 2]
+            );
+            answer(&mut state, Action::ChooseEffectOption(u16::from(void)));
+            finish(&mut state);
+            assert_eq!(outcome(&state, declined), (Zone::Exile, METAMORPH, owner));
+            assert_eq!(has_void_counter(&state, declined), void);
+            assert_eq!(
+                outcome(&state, paid),
+                (Zone::Battlefield, "Mox Diamond", caster)
+            );
+        }
+    }
+}
+
+/// One Metamorph becomes Mox Diamond, the other one Meddling Mage. The land is discarded before
+/// the name is chosen, and a game saved in between goes on.
+#[test]
+fn stronghold_gambit_metamorphs_as_mox_diamond_and_meddling_mage() {
+    for (caster, owner) in SEATS {
+        let other = owner.opponent();
+        let mut state = game(caster);
+        let mage = cast_mage(&mut state, caster);
+        let mox = put(&mut state, caster, "Mox Diamond", Zone::Battlefield);
+        let land = put(&mut state, owner, "Taiga", Zone::Hand);
+        let (paid, named) = reveal(&mut state, caster, owner, METAMORPH);
+        for player in [caster, caster.opponent()] {
+            let (metamorph, donor) = if player == owner {
+                (paid, mox)
+            } else {
+                (named, mage)
+            };
+            asked(&mut state, player, metamorph, &[mage, mox]);
+            answer(&mut state, copy(Some(donor)));
+            if player == owner {
+                answer(&mut state, Action::ChooseEffectOption(1));
+            }
+        }
+        assert!(matches!(
+            next(&mut state),
+            Decision::ChooseMeddlingMageNameV1 { player, .. } if player == other
+        ));
+        assert_eq!(
+            [paid, named, land].map(|card| zone(&state, card)),
+            [Zone::Hand, Zone::Hand, Zone::Graveyard]
+        );
+        both(&mut state, |state| {
+            choose_mage_name(state, other, "Lightning Bolt")
+        });
+        finish(&mut state);
+        assert_eq!(
+            outcome(&state, paid),
+            (Zone::Battlefield, "Mox Diamond", owner)
+        );
+        assert_eq!(
+            outcome(&state, named),
+            (Zone::Battlefield, "Meddling Mage", other)
+        );
     }
 }
 

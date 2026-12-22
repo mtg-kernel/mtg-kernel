@@ -13,6 +13,8 @@ use mtg_kernel::state::{CastMethodV4, GameObject, GameState, ObjectStateV4, Step
 
 #[path = "eternal_sideboard_s1b_v1/entering_priest.rs"]
 mod entering_priest;
+#[path = "eternal_sideboard_s1b_v1/mox_copy.rs"]
+mod mox_copy;
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;

@@ -504,6 +504,9 @@ fn finish_gambit(
         set_gambit_entries(state, prepared.clone());
     })
     .defer_crossing_v1();
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     // Entrants that moved leave the record; an entry still waiting in hand
     // for an as-enters choice keeps it.
     set_gambit_entries(state, prepared);

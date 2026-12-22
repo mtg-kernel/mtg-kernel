@@ -259,6 +259,79 @@ fn mockingbird_reanimated_can_copy_only_a_zero_mana_creature() {
     assert!(!state.objects.get(bird).v4.is_token);
 }
 
+/// Exhume returns Mockingbird beside a Phyrexian Metamorph that becomes Mox Diamond and discards a
+/// land (#1636). Mockingbird asks what it copies after both cards entered. If Garruk looks at its
+/// power, it asks before that, when the land is already discarded. A game saved at either question
+/// goes on.
+#[test]
+fn mockingbird_asks_beside_a_metamorph_that_discarded_for_mox_diamond() {
+    for (caster, owner) in [(P0, P0), (P0, P1), (P1, P0), (P1, P1)] {
+        for (garruk, option) in [(false, 1), (true, 0), (true, 1)] {
+            let other = owner.opponent();
+            let mut state = plains();
+            state.active_player = caster;
+            state.priority_player = caster;
+            if garruk {
+                let walker = put(&mut state, caster, "Garruk, Curse Breaker", Zone::Hand);
+                pool(&mut state, caster, &[ManaColor::G; 2], 3);
+                act(&mut state, Action::CastSpell(walker));
+                settled(&mut state);
+            }
+            let mox = put(&mut state, other, "Mox Diamond", Zone::Battlefield);
+            token(&mut state, other, "Robot Token");
+            let metamorph = put(&mut state, owner, "Phyrexian Metamorph", Zone::Graveyard);
+            let bird = put(&mut state, other, "Mockingbird", Zone::Graveyard);
+            let land = put(&mut state, owner, "Forest", Zone::Hand);
+            let spell = put(&mut state, caster, "Exhume", Zone::Hand);
+            pool(&mut state, caster, &[ManaColor::B], 1);
+            act(&mut state, Action::CastSpell(spell));
+            assert!(settle(&mut state).is_some());
+            choose_target(&mut state, Target::Object(mox));
+            let discard = settle(&mut state);
+            assert!(
+                matches!(discard, Some(Decision::ChooseEffectOption { player, .. })
+                    if player == owner),
+                "{discard:?}"
+            );
+            act(&mut state, Action::ChooseEffectOption(1));
+
+            let case = format!("{caster:?} casts, Metamorph of {owner:?}, Garruk: {garruk}");
+            let copy = settle(&mut state);
+            assert!(
+                matches!(copy, Some(Decision::ChooseEffectOption {
+                    player,
+                    source,
+                    option_count: 2,
+                    ..
+                }) if (player, source) == (other, bird)),
+                "{case}: {copy:?}"
+            );
+            let from = if garruk {
+                Zone::Graveyard
+            } else {
+                Zone::Battlefield
+            };
+            assert_eq!(
+                [metamorph, bird, land].map(|card| zone(&state, card)),
+                [from, from, Zone::Graveyard],
+                "{case}"
+            );
+            let saved = serde_json::to_vec(&state).unwrap();
+            let mut loaded: GameState = serde_json::from_slice(&saved).unwrap();
+            for state in [&mut loaded, &mut state] {
+                act(state, Action::ChooseEffectOption(option));
+                settled(state);
+                act(state, Action::Pass);
+            }
+            assert_eq!(loaded.state_hash(), state.state_hash(), "{case}");
+            assert_eq!(zone(&state, metamorph), Zone::Battlefield, "{case}");
+            assert_eq!(engine::effective_name(&state, metamorph), "Mox Diamond");
+            assert_eq!(zone(&state, bird), Zone::Battlefield, "{case}");
+            assert_eq!(has_subtype(&state, bird, Subtype::Robot), option == 1);
+        }
+    }
+}
+
 #[test]
 fn salt_vampire_private_look_optional_exile_then_opponent_draws() {
     for exile in [true, false] {
