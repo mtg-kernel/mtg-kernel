@@ -2,11 +2,11 @@
 //!
 //! [`start`] is the only way to a [`Started`], and `run.rs` plays nothing
 //! else. Its order is fixed. Digests and formats come first, then what the
-//! permit may do (the lock on the whole range, then the card list), the deck
-//! rows, the policy, the card database with its names, the executable and the
-//! pool. Until then nothing exists on disk and no deck was made. After that
-//! come the run folder with `started.json`, the decks, the comparison with the
-//! given files and `start_checks.json`.
+//! permit may do (the rules file, the lock on the whole range, then the card
+//! list), the deck rows, the policy, the card database with its names, the
+//! executable and the pool. Until then nothing exists on disk and no deck was
+//! made. After that come the run folder with `started.json`, the decks, the
+//! comparison with the given files and `start_checks.json`.
 //!
 //! Section numbers are those of `tools/cube_v1/SURVEY_FORMATS.md`.
 
@@ -265,10 +265,10 @@ fn check_approvals(approvals: &[Approval], what: &str) -> Result<(), String> {
     )
 }
 
-/// Only the reader applies the rules. The permit binds them, so a run must not
-/// start with a file that the reader will refuse. Whether a draft is enough
-/// depends on the purpose, see [`allow`].
-fn check_rules(bytes: &[u8]) -> Result<Status, String> {
+/// Only the reader applies the rules to a result. The permit binds them, so a
+/// run must not start with a file that the reader will refuse. Whether they ask
+/// for this run, and whether a draft is enough, is up to [`allow`].
+fn check_rules(bytes: &[u8]) -> Result<Rules, String> {
     let rules: Rules = parse(bytes, "cube_survey_rules/v1", "rules")?;
     ensure(
         match rules.approval_sha256.as_deref() {
@@ -313,7 +313,7 @@ fn check_rules(bytes: &[u8]) -> Result<Status, String> {
             &format!("rules: {name} is not in {bounds:?}"),
         )?;
     }
-    Ok(rules.status)
+    Ok(rules)
 }
 
 /// `(name, group)` in list order.
@@ -511,7 +511,7 @@ struct PermitFiles {
     /// Where the run folder goes.
     out_dir: PathBuf,
     files: DealFiles,
-    rules: Status,
+    rules: Rules,
     pool: Value,
     decks: Vec<u8>,
 }
@@ -560,13 +560,34 @@ impl PermitFiles {
 fn allow(
     program: &Program<'_>,
     permit: &Permit,
-    rules: Status,
+    rules: &Rules,
     files: &DealFiles,
 ) -> Result<Vec<AdmittedSeed>, String> {
     let deal = &files.deal;
     ensure(
         permit.phase != Phase::Repeat || permit.workers == 1,
         "a repeat has exactly one worker",
+    )?;
+    // The reader refuses a run that the rules do not ask for, but only when it
+    // is over.
+    let (count, run) = match permit.phase {
+        Phase::Screen | Phase::Repeat => (rules.screen_count, "a screen or repeat"),
+        Phase::Final => (rules.final_count, "a final run"),
+    };
+    ensure(
+        deal.count == count,
+        &format!(
+            "the deal's count is {}, but the rules want {count} for {run}",
+            deal.count
+        ),
+    )?;
+    ensure(
+        permit.phase != Phase::Screen || rules.screen_workers.contains(&permit.workers),
+        &format!("the rules list no screen with {} workers", permit.workers),
+    )?;
+    ensure(
+        permit.phase != Phase::Repeat || rules.repeats > 0,
+        "the rules want no repeat",
     )?;
     if deal.purpose != Purpose::Rehearsal {
         ensure(
@@ -587,7 +608,7 @@ fn allow(
         )?;
         // The reader never accepts such a run, and its numbers would be spent.
         ensure(
-            rules == Status::Signed,
+            rules.status == Status::Signed,
             "a survey or confirmation needs signed rules, not a draft",
         )?;
         return program.lock.admit_reserved(deal.first, deal.count);
@@ -831,7 +852,7 @@ pub(super) fn start(program: &Program<'_>, path: &Path, sha256: &str) -> Result<
         decks,
     } = PermitFiles::read(path, sha256)?;
     let deal = &files.deal;
-    let seeds = allow(program, &permit, rules, &files)?;
+    let seeds = allow(program, &permit, &rules, &files)?;
     let lines = deck_lines(deal, &seeds, &decks)?;
     let policy = measured_policy(program.base);
     ensure(
@@ -1108,9 +1129,11 @@ mod tests {
     fn issue1342_survey_inputs_refuse_unknown_missing_and_repeated_keys() {
         let base = flat_v9_policy();
         let program = program(&base, &no_game);
-        let kit = Kit::sample(&base);
-        // Untouched, the sample passes every format. The first thing that this
-        // build cannot accept is its invented card database.
+        let mut kit = Kit::sample(&base);
+        kit.permit["approvals"] = json!([approval("a")]);
+        kit.deal["approvals"] = json!([approval("a")]);
+        // The sample passes every format. The first thing that this build cannot
+        // accept is its invented card database.
         let sample = kit.write(&unchanged);
         assert!(refusal(&program, &sample).starts_with("the card database "));
 
@@ -1118,8 +1141,10 @@ mod tests {
             ("permit.json", ""),
             ("permit.json", "/deal"),
             ("permit.json", "/policy"),
+            ("permit.json", "/approvals/0"),
             ("deal.json", ""),
             ("deal.json", "/gaps"),
+            ("deal.json", "/approvals/0"),
             ("pool.json", ""),
             ("pool.json", "/rows/0"),
             ("pool.json", "/basics/0"),
@@ -1165,6 +1190,17 @@ mod tests {
             let refusal = refusal(&program, &case);
             assert!(refusal.starts_with(says), "{file}: {refusal}");
         }
+        // The parser itself takes a class that is there twice.
+        let case = kit.write(&|name, bytes| {
+            if name == "rules.json" {
+                let [once, twice] = [r#""classes":{"#, r#""classes":{"panic":"void","#];
+                let text = std::str::from_utf8(bytes).unwrap();
+                assert!(text.contains(once));
+                *bytes = text.replace(once, twice).into_bytes();
+            }
+        });
+        let refused = refusal(&program, &case);
+        assert_eq!(refused, "rules is not in canonical form");
     }
 
     #[test]
@@ -1259,6 +1295,7 @@ mod tests {
             ),
             ("/name_phases", json!([]), "name_phases"),
             ("/name_phases", json!(["repeat"]), "name_phases"),
+            ("/name_phases", json!(["final", "screen"]), "name_phases"),
             ("/screen_workers", json!([2, 1]), "screen_workers"),
             ("/screen_workers", json!([1, 1]), "screen_workers"),
             ("/screen_workers", json!([]), "screen_workers"),
@@ -1339,22 +1376,43 @@ mod tests {
                 );
             }
         }
-        let case = kit.write(&*at("ids.json", "/cards/0", None));
-        assert!(refusal(&program, &case).starts_with("card_ids: "));
+        let signed = |sha256: String| {
+            all(vec![
+                at("rules.json", "/status", Some(json!("signed"))),
+                at("rules.json", "/approval_sha256", Some(json!(sha256))),
+            ])
+        };
+        // A null says that a build has no definition. A missing key says nothing.
+        let undefined = |id: Option<Value>| {
+            all(vec![
+                at("ids.json", "/cards/0/card_id", id),
+                at("ids.json", "/cards/0/has_definition", Some(json!(false))),
+            ])
+        };
+        for (edit, says) in [
+            (signed("0".repeat(64)), "the card database "),
+            (signed("g".repeat(64)), "rules: approval_sha256"),
+            (undefined(Some(Value::Null)), "the card database "),
+            (undefined(None), "card_ids: {"),
+            (at("ids.json", "/cards/0", None), "card_ids: 119 rows for "),
+            (at("ids.json", "/cards", None), "card_ids: there are no "),
+            (at("list.json", "/cards", None), "cube_list: there are no "),
+        ] {
+            let refusal = refusal(&program, &kit.write(&*edit));
+            assert!(refusal.starts_with(says), "{says}: {refusal}");
+        }
         // The outermost values that the rules may have. What stops the program
-        // then is the card database, as with the untouched sample.
-        for (place, new) in [
-            ("/screen_workers", json!([1, 64])),
-            ("/repeats", json!(0)),
-            ("/repeats", json!(64)),
-            ("/screen_count", json!(1)),
-            ("/final_count", json!(100_000)),
+        // then is the card database, as with the untouched sample, or that this
+        // deal has 8 games.
+        for (place, new, says) in [
+            ("/screen_workers", json!([1, 64]), "the card database "),
+            ("/repeats", json!(0), "the card database "),
+            ("/repeats", json!(64), "the card database "),
+            ("/screen_count", json!(1), "the deal's count is 8, "),
+            ("/final_count", json!(100_000), "the card database "),
         ] {
             let refusal = refusal(&program, &kit.write(&*at("rules.json", place, Some(new))));
-            assert!(
-                refusal.starts_with("the card database "),
-                "{place}: {refusal}"
-            );
+            assert!(refusal.starts_with(says), "{place}: {refusal}");
         }
 
         for (file, place) in [
@@ -1505,6 +1563,53 @@ mod tests {
         let rules = decode("rules.json", &kit.files["rules.json"]);
         assert_eq!(rules["status"], "draft");
         assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 1);
+    }
+
+    /// Every phase with the numbers of `screen_count`, `final_count` and
+    /// `repeats` that fit it, and with one of them wrong. The deal has 2 games.
+    fn starts_only_what_the_rules_want(program: &Program<'_>, kit: &mut Kit) {
+        let screens = "the deal's count is 2, but the rules want 3 for a screen or repeat";
+        let last = "the deal's count is 2, but the rules want 3 for a final run";
+        let mut rules = decode("rules.json", &kit.files["rules.json"]);
+        rules["screen_workers"] = json!([1, 4]);
+        for (phase, workers, [screen_count, final_count, repeats], says) in [
+            ("screen", 4, [2, 3, 0], None),
+            ("screen", 4, [3, 2, 1], Some(screens)),
+            (
+                "screen",
+                2,
+                [2, 3, 0],
+                Some("the rules list no screen with 2 workers"),
+            ),
+            ("repeat", 1, [2, 3, 1], None),
+            ("repeat", 1, [3, 2, 1], Some(screens)),
+            ("repeat", 1, [2, 3, 0], Some("the rules want no repeat")),
+            // Only the screens can say which worker count a final run must have.
+            ("final", 2, [3, 2, 0], None),
+            ("final", 2, [2, 3, 1], Some(last)),
+        ] {
+            rules["screen_count"] = json!(screen_count);
+            rules["final_count"] = json!(final_count);
+            rules["repeats"] = json!(repeats);
+            kit.files.insert("rules.json", canonical(&rules));
+            kit.permit["phase"] = json!(phase);
+            kit.permit["workers"] = json!(workers);
+            let case = kit.write(&unchanged);
+            match says {
+                Some(says) => assert_eq!(refusal(program, &case), says),
+                None => assert!(!accepted(program, &case).is_empty(), "{phase}"),
+            }
+        }
+    }
+
+    #[test]
+    fn issue1342_survey_inputs_refuse_a_run_that_the_rules_do_not_want() {
+        let base = flat_v9_policy();
+        let mut program = program(&base, &no_game);
+        let mut kit = Kit::made_up(&base, 1000, 2);
+        starts_only_what_the_rules_want(&program, &mut kit);
+        make_real(&mut program, &mut kit, "survey");
+        starts_only_what_the_rules_want(&program, &mut kit);
     }
 
     #[test]
