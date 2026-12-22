@@ -1248,6 +1248,17 @@ fn granted_mana_key(id: ObjectId, color: ManaColor) -> JavaUuid {
     ab_key(id, &format!("grantedmana:{}", color_symbol(color)))
 }
 
+/// Whether the graph can give a granted tap a node of its own. It still
+/// describes a face-down card by the card it hides (#1724), and decisions that
+/// need such a node had no graph before. So they get none while any card is
+/// face down, on the battlefield, on the stack or in exile.
+fn names_granted_taps(state: &GameState) -> bool {
+    !state
+        .objects
+        .iter()
+        .any(|(_, object)| object.v4.face_down_v1.is_some())
+}
+
 /// An ability while its template is built: its leaves as text.
 struct AbB {
     tag: String,
@@ -1874,12 +1885,14 @@ impl<'a> Enc<'a> {
         out.extend(t.tail.iter().map(instance));
         if o.zone == Zone::Battlefield {
             let granted = engine::granted_taps_beside_printed_v1(s, id);
-            out.extend(
-                granted_taps()
-                    .iter()
-                    .filter(|(color, _)| granted.contains(color))
-                    .map(|(_, ab)| instance(ab)),
-            );
+            if !granted.is_empty() && names_granted_taps(s) {
+                out.extend(
+                    granted_taps()
+                        .iter()
+                        .filter(|(color, _)| granted.contains(color))
+                        .map(|(_, ab)| instance(ab)),
+                );
+            }
         }
         out
     }
@@ -2628,10 +2641,12 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
         _ => None,
     };
     let tap_key = |id: ObjectId, color: ManaColor| {
-        if engine::granted_taps_beside_printed_v1(state, id).contains(&color) {
-            granted_mana_key(id, color)
+        if !engine::granted_taps_beside_printed_v1(state, id).contains(&color) {
+            CandKey::Key(mana_key(id, color))
+        } else if names_granted_taps(state) {
+            CandKey::Key(granted_mana_key(id, color))
         } else {
-            mana_key(id, color)
+            CandKey::Invalid
         }
     };
     match (&c.policy_action, &c.semantic) {
@@ -2675,7 +2690,7 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
             Some(Action::ActivateLandTypeManaV1(..) | Action::ActivateReplacedManaAbilityV1(..)),
             _,
         ) => CandKey::Invalid,
-        (Some(Action::ActivateManaAbilityChoice(o, color)), _) => CandKey::Key(tap_key(*o, *color)),
+        (Some(Action::ActivateManaAbilityChoice(o, color)), _) => tap_key(*o, *color),
         (Some(Action::ActivateManaAbilityWithCostTarget(o, color, _)), _)
         | (Some(Action::ActivateManaAbilityWithTwoCostTargetsV1(o, color, _)), _) => {
             CandKey::Key(mana_key(*o, *color))
@@ -2690,7 +2705,7 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
                     .chosen_color
                     .filter(|_| def.mana_ability_includes_chosen_color)
             });
-            CandKey::Key(tap_key(*o, color.unwrap_or(ManaColor::C)))
+            tap_key(*o, color.unwrap_or(ManaColor::C))
         }
         (
             Some(
