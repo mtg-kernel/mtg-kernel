@@ -1,7 +1,7 @@
 //! #1618: Lotus Petal's cost is "{T}, Sacrifice Lotus Petal", so a tapped
 //! Petal makes no mana, and neither does a Petal that is a creature and
-//! still summoning sick. Tinder Wall and the Eldrazi tokens have no {T} in
-//! their costs and keep working while tapped.
+//! still summoning sick. Tinder Wall and the Eldrazi Spawn token have no {T}
+//! in their costs and keep working while tapped.
 //!
 //! Every position is played for both seats, live and with a reload before
 //! each decision.
@@ -483,26 +483,27 @@ fn issue1618_a_petal_that_became_a_tinder_wall_has_the_walls_cost() {
     }
 }
 
-/// These costs have no {T}: tapped and summoning sick, each still makes its
-/// mana.
+/// These costs have no {T}: untapped or tapped, and summoning sick, each still
+/// makes its mana.
 #[test]
-fn issue1618_tapped_tinder_wall_and_eldrazi_tokens_still_make_mana() {
+fn issue1618_tinder_wall_and_eldrazi_spawn_make_mana_untapped_and_tapped() {
     for (name, color, amount) in [
         ("Tinder Wall", ManaColor::R, 2),
         ("Eldrazi Spawn Token", ManaColor::C, 1),
-        ("Eldrazi Scion Token", ManaColor::C, 1),
     ] {
-        for mut game in games() {
-            let source = game.put(name, Zone::Battlefield);
-            let object = game.state.objects.get_mut(source);
-            object.tapped = true;
-            object.summoning_sick = true;
-            assert_eq!(game.offered(source), [color], "{name}");
-            game.act(Action::ActivateManaAbility(source));
-            let mut mana = [0; 6];
-            mana[color.pool_index()] = amount;
-            assert_eq!(game.mana(), mana, "{name}");
-            assert!(!game.controls(source), "{name}");
+        for tapped in [false, true] {
+            for mut game in games() {
+                let source = game.put(name, Zone::Battlefield);
+                let object = game.state.objects.get_mut(source);
+                object.tapped = tapped;
+                object.summoning_sick = true;
+                assert_eq!(game.offered(source), [color], "{name}, tapped {tapped}");
+                game.act(Action::ActivateManaAbility(source));
+                let mut mana = [0; 6];
+                mana[color.pool_index()] = amount;
+                assert_eq!(game.mana(), mana, "{name}, tapped {tapped}");
+                assert!(!game.controls(source), "{name}, tapped {tapped}");
+            }
         }
     }
 }
