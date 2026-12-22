@@ -68046,6 +68046,10 @@ mod wide_cast_x_v59_tests;
 mod ordinary_cleanup_discard_tests;
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/face_down_land_cost_tests.rs"]
+mod face_down_land_cost_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/effective_keywords_parity_tests.rs"]
 mod effective_keywords_parity_tests;
 
