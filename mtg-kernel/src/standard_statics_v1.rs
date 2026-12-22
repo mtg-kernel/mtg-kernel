@@ -203,7 +203,7 @@ pub(crate) fn reads_counter_lki(card_def: u16) -> bool {
 
 /// Generic ward costs other permanents grant `id`, one entry per granting
 /// permanent: "Each other Human you control ... has ward {1}" (Coppercoat
-/// Vanguard).
+/// Vanguard). A later effect that removed the abilities of `id` takes it.
 pub(crate) fn granted_ward_generics(state: &GameState, id: ObjectId) -> Vec<u8> {
     let Some(object) = state.objects.try_get(id) else {
         return Vec::new();
@@ -221,6 +221,7 @@ pub(crate) fn granted_ward_generics(state: &GameState, id: ObjectId) -> Vec<u8> 
         .filter(|&source| {
             source != id
                 && battlefield_definition_name(state, source) == Some("Coppercoat Vanguard")
+                && crate::continuous_characteristics_v1::granted_ward_survives(state, id, source)
         })
         .map(|_| 1)
         .collect()
