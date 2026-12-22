@@ -124,18 +124,25 @@ fn a_token_copy_of_a_face_down_permanent_is_the_nameless_token() {
     let mut copies = Vec::new();
     for actor in [PlayerId::P0, PlayerId::P1] {
         for doubled in [false, true] {
-            for hidden in [
-                "Llanowar Elves",
-                "Forest",
-                "Counterspell",
-                "Heraldic Banner",
-                "Banner of Kinship",
+            for (hidden, from) in [
+                ("Llanowar Elves", Zone::Battlefield),
+                ("Forest", Zone::Battlefield),
+                ("Counterspell", Zone::Battlefield),
+                // A Banner on the battlefield needs the color or type chosen as it entered.
+                ("Heraldic Banner", Zone::Hand),
+                ("Banner of Kinship", Zone::Hand),
             ] {
                 let mut state = crate::policy_observation_v6::tests::ready_state();
                 if doubled {
                     put(&mut state, actor, "Doubling Season", Zone::Battlefield);
                 }
-                let original = put(&mut state, actor, hidden, Zone::Battlefield);
+                let original = put(&mut state, actor, hidden, from);
+                if from == Zone::Hand {
+                    let entry = ProposedEvent::zone_change(original, Zone::Battlefield);
+                    event::propose_and_commit(&mut state, entry);
+                    let choice = crate::engine::Action::ChooseEffectOption(0);
+                    crate::engine::issue_and_step_for_test(&mut state, choice).unwrap();
+                }
                 state.objects.get_mut(original).v4.face_down_v1 = Some(crate::state::FaceDownV1 {
                     disguised: false,
                     lookers: 1 << actor.index(),
