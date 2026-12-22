@@ -254,16 +254,18 @@ fn issue1775_cleansing_wildfire_asks_the_lands_controller_about_the_search() {
     }
 }
 
-/// `me` draws Terminus as the first card of their turn, and is asked about
-/// its miracle. Returns the game, Terminus and an untapped Plains.
+/// `me` draws `card` as the first card of their turn, and is asked about its
+/// miracle. Returns the game, the card and an untapped Plains. The second
+/// Mountain can pay generic mana.
 #[cfg(feature = "eternal-fixtures")]
-fn first_draw(me: PlayerId) -> (GameState, ObjectId, ObjectId) {
-    let mut state = game(me.opponent(), me, &["Terminus", HIDDEN]);
-    let terminus = state.players[me.index()].library[0];
+fn first_draw(me: PlayerId, card: &str) -> (GameState, ObjectId, ObjectId) {
+    let mut state = game(me.opponent(), me, &[card, HIDDEN]);
+    let drawn = state.players[me.index()].library[0];
     let plains = put(&mut state, me, "Plains", Zone::Battlefield);
+    put(&mut state, me, "Mountain", Zone::Battlefield);
     to_the_question(&mut state, None);
     assert_eq!((state.active_player, state.step), (me, Step::Draw));
-    (state, terminus, plains)
+    (state, drawn, plains)
 }
 
 #[cfg(feature = "eternal-fixtures")]
@@ -278,7 +280,7 @@ const KEEP: &str = "Keep Terminus hidden in your hand";
 #[test]
 fn issue1775_a_miracle_asks_whether_to_reveal_the_drawn_card() {
     for me in SEATS {
-        let (state, terminus, _) = first_draw(me);
+        let (state, terminus, _) = first_draw(me, "Terminus");
         everywhere(&state, me, |mut table, yes| {
             table.asks([KEEP, REVEAL]);
             assert!(!table.opponent_sees("Terminus"));
@@ -319,27 +321,32 @@ fn issue1775_a_spell_that_draws_a_miracle_card_asks_too() {
 #[cfg(feature = "eternal-fixtures")]
 #[test]
 fn issue1775_a_revealed_miracle_asks_for_its_cost() {
-    const PAY: &str = "Pay {W} to cast Terminus";
-    const DECLINE: &str = "Do not cast Terminus";
     for me in SEATS {
-        let (state, terminus, plains) = first_draw(me);
-        everywhere(&state, me, |mut table, yes| {
-            table.choose(|label| label == REVEAL);
-            table.pass_to_a_question();
-            table.asks([DECLINE, PAY]);
-            table.choose(|label| label == if yes { PAY } else { DECLINE });
-            // The game may still ask which card to cast, which can only be
-            // Terminus.
-            for _ in 0..2 {
-                if yes && table.zone(terminus) != Zone::Stack {
-                    assert_eq!(table.prompt().actions.len(), 1);
-                    table.choose(|label| label.contains("Terminus"));
+        for (name, cost) in [
+            ("Terminus", "{W}"),
+            ("Triumph of Saint Katherine", "{1}{W}"),
+        ] {
+            let pay = format!("Pay {cost} to cast {name}");
+            let decline = format!("Do not cast {name}");
+            let (state, card, plains) = first_draw(me, name);
+            everywhere(&state, me, |mut table, yes| {
+                table.choose(|label| label == format!("Reveal {name} for its miracle"));
+                table.pass_to_a_question();
+                table.asks([&decline, &pay]);
+                table.choose(|label| label == if yes { &pay } else { &decline });
+                // The game may still ask which card to cast, which can only
+                // be this one.
+                for _ in 0..2 {
+                    if yes && table.zone(card) != Zone::Stack {
+                        assert_eq!(table.prompt().actions.len(), 1);
+                        table.choose(|label| label.contains(name));
+                    }
                 }
-            }
-            let zone = if yes { Zone::Stack } else { Zone::Hand };
-            assert_eq!(table.zone(terminus), zone);
-            assert_eq!(table.state().objects.get(plains).tapped, yes);
-            table.goes_on();
-        });
+                let zone = if yes { Zone::Stack } else { Zone::Hand };
+                assert_eq!(table.zone(card), zone);
+                assert_eq!(table.state().objects.get(plains).tapped, yes);
+                table.goes_on();
+            });
+        }
     }
 }
