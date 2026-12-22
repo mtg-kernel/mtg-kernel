@@ -34493,8 +34493,12 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                 .extra_turn_v1
                 .as_ref()
                 .map_or(p.opponent(), |turn| turn.previous_player);
+            // Day and night are checked in the untap step (502.2), so not in one
+            // that is skipped.
             #[cfg(feature = "standard-magezero-fixtures")]
-            crate::standard_keywords_v1::advance_day_night(state, previous_active);
+            if !untap_step_skipped {
+                crate::standard_keywords_v1::advance_day_night(state, previous_active);
+            }
             // Each turn receipt may be the crossing: the step entry stops
             // there, with no later receipt, counter reset or object sweep.
             if crate::step_bound_v1::work_exceeded_v1(state) {
