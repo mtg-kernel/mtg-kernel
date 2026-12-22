@@ -3034,3 +3034,37 @@ fn cube_copies_curie_ability_from_a_saheeli_copy_does_not_end_at_cleanup() {
         });
     }
 }
+
+/// A Shifting Woodland is a copy through its own ability, then Saheeli's, then
+/// its own again. The older Woodland copy ends and the new one goes on top, so
+/// Saheeli's exception does not apply to it. Both end at cleanup.
+#[test]
+fn cube_copies_second_woodland_copy_goes_over_saheelis() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli, woodland) = woodland_as_strix(actor);
+        let second = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+        let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Graveyard);
+        activate(&mut state, coating, 0, &[Target::Object(second)]);
+        settled(&mut state);
+        saheeli_copies(&mut state, saheeli, woodland, second);
+        assert!(has_type(&state, woodland, CardType::Artifact));
+        assert_eq!(
+            saved_orders(&state),
+            [(woodland, vec!["Woodland".to_owned(), "Saheeli".to_owned()])]
+        );
+        woodland_becomes(&mut state, actor, woodland, elves);
+        assert_eq!(
+            saved_orders(&state),
+            [(woodland, vec!["Saheeli".to_owned(), "Woodland".to_owned()])]
+        );
+        live_and_reloaded(state, |state| {
+            next(state);
+            assert_eq!(state.objects.get(woodland).card_def, id("Llanowar Elves"));
+            assert!(has_type(state, woodland, CardType::Creature));
+            assert!(!has_type(state, woodland, CardType::Artifact));
+            pass_until(state, |s| s.active_player != actor);
+            is_only_a_woodland(state, woodland);
+        });
+    }
+}

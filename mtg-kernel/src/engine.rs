@@ -58925,6 +58925,57 @@ mod tests {
         });
     }
 
+    /// Thespian's Stage as a Shifting Woodland, and then through Woodland's
+    /// ability a Baleful Strix. The saved order follows the permanent to its
+    /// new number, and only the newer copy ends at cleanup.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn copy_order_renumbered_restore_ends_only_the_newer_copy() {
+        use crate::copy_order_v1::CopyKindV1;
+
+        let mut state = ready_game_with_libraries_in_main1(0);
+        let p = PlayerId::P0;
+        let stage = put_on_battlefield(&mut state, p, "Thespian's Stage");
+        let model = put_on_battlefield(&mut state, p, "Shifting Woodland");
+        let strix = put_in_graveyard(&mut state, p, "Baleful Strix");
+        put_in_graveyard(&mut state, p, "Lightning Bolt");
+        put_in_graveyard(&mut state, p, "Island");
+        let green = [ManaColor::G; 2];
+        for (colors, target) in [(&green[..0], model), (&green[..], strix)] {
+            fence_pool(&mut state, p, colors, 2);
+            advance_until_decision(&mut state);
+            issue_and_step_for_test(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+                .unwrap();
+            resolve_the_stack(&mut state);
+            assert_eq!(
+                state.objects.get(stage).card_def,
+                state.objects.get(target).card_def
+            );
+        }
+        for_each_renumbered_restore_v1(&state, |restored, objects| {
+            let stage = ObjectId(objects[stage.0 as usize]);
+            let model = ObjectId(objects[model.0 as usize]);
+            let rows = &restored.eternal_v1.as_ref().unwrap().copy_order.rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].host.object, stage);
+            assert_eq!(rows[0].copies, [CopyKindV1::Stage, CopyKindV1::Woodland]);
+            while restored.active_player == p {
+                let action = match advance_until_decision(restored) {
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+                    other => panic!("unexpected decision before the next turn: {other:?}"),
+                };
+                issue_and_step_for_test(restored, action).unwrap();
+            }
+            let land = restored.objects.get(model).card_def;
+            assert_eq!(restored.objects.get(stage).card_def, land);
+            let eternal = restored.eternal_v1.as_ref().unwrap();
+            assert!(eternal.copy_order.is_empty());
+            assert!(crate::eternal_legacy_e7a_v1::active_copy(restored, stage));
+        });
+    }
+
     /// Exchanges the arena objects `a` and `b` in every copy creation and
     /// departure record; returns how many records changed.
     fn exchange_copy_records(state: &mut GameState, a: ObjectId, b: ObjectId) -> usize {

@@ -1851,12 +1851,7 @@ pub(crate) fn become_copy(
 ) {
     let link = live_link(state, host);
     let own_def = state.objects.get(host).card_def;
-    let recorded = if kind == CopyKindV1::Woodland {
-        read_state(state).is_some_and(|e7a| e7a.copies.iter().any(|copy| copy.host == link))
-    } else {
-        crate::copy_order_v1::start(state, link, kind)
-    };
-    if !recorded {
+    if !crate::copy_order_v1::start(state, link, kind) {
         let live = state.objects.get_mut(host);
         let record = CopyRecordV1 {
             host: link,
@@ -3434,8 +3429,8 @@ fn suspend(
 
 /// Thespian's Stage keeps "{2}, {T}: This land becomes a copy of target
 /// land, except it has this ability" while it is a copy: the ability, if
-/// `object` is a Stage copy on the battlefield. Shifting Woodland's copy has
-/// no such exception, so while that is the newer one the ability is gone.
+/// `object` is a Stage copy on the battlefield. No other copy has that
+/// exception, so while a newer one covers Stage's the ability is gone.
 /// The permanent need not be a Stage card: a Woodland that was a copy of
 /// Stage keeps the ability in the same way once it has used it.
 pub(crate) fn retained_stage_ability(
@@ -3444,7 +3439,9 @@ pub(crate) fn retained_stage_ability(
 ) -> Option<crate::card_def::ActivatedAbilityDef> {
     let e7a = read_state(state)?;
     let record = &e7a.copies[copy_index(state, object)?];
-    if crate::eternal_cube_c5c_v1::is_woodland_copy(state, record.host) {
+    if crate::eternal_cube_c5c_v1::is_woodland_copy(state, record.host)
+        || crate::copy_order_v1::top(state, object).is_some()
+    {
         return None;
     }
     let own = CARD_DEFS.get(usize::from(record.card_def))?;

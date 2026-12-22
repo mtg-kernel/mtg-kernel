@@ -2059,3 +2059,44 @@ fn cube_copies_woodland_as_stage_keeps_the_land_and_the_ability() {
         stage_copy_lasts_live_and_reloaded(state, actor, woodland, "Shifting Woodland");
     }
 }
+
+/// Stage became a Shifting Woodland and then, through Woodland's ability, a
+/// Baleful Strix. Only the newer copy ends at cleanup: it is the Shifting
+/// Woodland again, with Stage's ability.
+#[test]
+fn cube_copies_stage_is_the_land_again_after_a_woodland_copy_ends() {
+    for actor in [P0, P1] {
+        let (mut state, stage, strix) = stage_as_woodland(actor);
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+        activate(&mut state, stage, 0, &[Target::Object(strix)]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(stage).card_def, id("Baleful Strix"));
+        let save = serde_json::to_value(&state).unwrap();
+        let rows = save["eternal_v1"]["copy_order"].as_array().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0]["host"]["object"], stage.0);
+        assert_eq!(rows[0]["copies"], serde_json::json!(["Stage", "Woodland"]));
+
+        let mut loaded = reload(&state);
+        for state in [&mut state, &mut loaded] {
+            pass_until(state, |state| state.active_player == actor.opponent());
+            assert_eq!(state.objects.get(stage).card_def, id("Shifting Woodland"));
+            next_own_main(state, actor);
+            assert_eq!(state.objects.get(stage).card_def, id("Shifting Woodland"));
+            assert_eq!(
+                offered_with_two_mana(state, stage),
+                [kept_ability_index(state, stage)],
+                "{actor:?}: Stage's own copy shows again"
+            );
+            let mine = put(state, actor, "Strip Mine", Zone::Battlefield);
+            activate(state, mine, 0, &[Target::Object(stage)]);
+            settled(state);
+            assert_eq!(zone(state, stage), Zone::Graveyard);
+            assert_eq!(state.objects.get(stage).card_def, id("Thespian's Stage"));
+        }
+        assert_eq!(
+            serde_json::to_vec(&state).unwrap(),
+            serde_json::to_vec(&loaded).unwrap()
+        );
+    }
+}

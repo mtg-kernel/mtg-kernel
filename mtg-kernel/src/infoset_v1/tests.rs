@@ -649,6 +649,80 @@ fn landfall_survives_export_when_either_deck_can_use_it() {
     }
 }
 
+/// Thespian's Stage is a Shifting Woodland and then, through Woodland's
+/// ability, a Baleful Strix. The order of the two copies is public, so both
+/// players' exports carry it with the permanent's exported number.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn copy_order_is_exported_to_both_viewers() {
+    use crate::card_def::card_id_by_name;
+    use crate::copy_order_v1::{check_rows, CopyKindV1};
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::event::{propose_and_commit, ProposedEvent};
+    use crate::mana::ManaColor;
+    use crate::state::{Target, Zone};
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    let names = [
+        "Thespian's Stage",
+        "Shifting Woodland",
+        "Baleful Strix",
+        "Lightning Bolt",
+        "Island",
+    ];
+    let mut own: Vec<u16> = names.iter().map(|name| id(name)).collect();
+    own.extend([id("Forest"); 4]);
+    let lists = [own, vec![id("Island"); 9]];
+    let p0 = PlayerId::P0;
+    let mut state = copy_game(&lists, &[p0; 5]);
+    let [stage, model, strix, bolt, island] = names.map(|name| hand_card(&state, p0, id(name)));
+    for land in [stage, model] {
+        propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(land, Zone::Battlefield),
+        );
+    }
+    for card in [strix, bolt, island] {
+        propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(card, Zone::Graveyard),
+        );
+    }
+    for (green, target) in [(0, model), (2, strix)] {
+        let pool = &mut state.players[0].mana_pool;
+        pool[ManaColor::G.pool_index()] = green;
+        pool[ManaColor::C.pool_index()] = 2;
+        advance_until_decision(&mut state);
+        issue_and_step_for_test(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
+        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        assert!(matches!(
+            pass_until_stack_empty(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(
+            state.objects.get(stage).card_def,
+            state.objects.get(target).card_def
+        );
+    }
+    for (mode, export) in EXPORT_MODES {
+        for viewer in [PlayerId::P0, PlayerId::P1] {
+            let at = format!("{mode}, viewer {viewer:?}");
+            let out = export(&token_input(&state, viewer, &lists))
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let rows = &out.state.eternal_v1.as_ref().unwrap().copy_order.rows;
+            assert_eq!(rows.len(), 1, "{at}");
+            let copies = [CopyKindV1::Stage, CopyKindV1::Woodland];
+            assert_eq!(rows[0].copies, copies, "{at}");
+            let link = rows[0].host;
+            let host = out.state.objects.get(link.object);
+            assert_eq!(host.zone, Zone::Battlefield, "{at}");
+            assert_eq!(host.card_def, id("Baleful Strix"), "{at}");
+            assert_eq!(host.zone_change_count, link.zone_change_count, "{at}");
+            assert_eq!(check_rows(&out.state), Ok(()), "{at}");
+        }
+    }
+}
+
 /// A cleanup discard binds the complete current hand. Its projected copy
 /// must name the exported hand, including anonymous opponent slots.
 #[cfg(any(

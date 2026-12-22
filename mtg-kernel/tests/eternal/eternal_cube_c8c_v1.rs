@@ -3561,3 +3561,49 @@ fn cube_copies_absorbing_man_as_stage_stays_the_land() {
         });
     }
 }
+
+/// Absorbing Man, as the opponent's Shifting Woodland, uses its ability. He is
+/// a plain Baleful Strix until cleanup, then his own copy shows again until
+/// his next turn.
+#[test]
+fn cube_copies_woodland_copy_covers_absorbing_man_until_cleanup() {
+    for actor in [P0, P1] {
+        let mut state = plains();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let model = put(
+            &mut state,
+            actor.opponent(),
+            "Shifting Woodland",
+            Zone::Battlefield,
+        );
+        let strix = put(&mut state, actor, "Baleful Strix", Zone::Graveyard);
+        for card in ["Lightning Bolt", "Island"] {
+            put(&mut state, actor, card, Zone::Graveyard);
+        }
+        pass_until(&mut state, |s| s.active_player == actor.opponent());
+        assert_eq!(precombat_main_choices(&mut state, actor, model), [man]);
+        assert_eq!(state.objects.get(man).card_def, id("Shifting Woodland"));
+        assert_eq!(power_toughness(&state, man), (4, 4));
+        woodland_becomes(&mut state, actor, man, strix);
+        for state in [reload(&state), state.clone()] {
+            assert!(saves_an_order(&state));
+            assert_eq!(engine::effective_name(&state, man), "Baleful Strix");
+            assert_eq!(power_toughness(&state, man), (1, 1));
+        }
+        let mut leaving = state.clone();
+        die(&mut leaving, man);
+        assert_eq!(leaving.objects.get(man).card_def, id("Absorbing Man"));
+        live_and_reloaded(state, actor, |state| {
+            assert!(!saves_an_order(state));
+            assert_eq!(state.objects.get(man).card_def, id("Shifting Woodland"));
+            assert_eq!(engine::effective_name(state, man), "Absorbing Man");
+            assert_eq!(power_toughness(state, man), (4, 4));
+            pass_until(state, |s| s.active_player == actor);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            die(state, man);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+        });
+    }
+}
