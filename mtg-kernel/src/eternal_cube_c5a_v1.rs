@@ -324,16 +324,18 @@ pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
 /// The triggers this collection sets off that no printed condition matches:
 /// Baloth Prime's (one for each land its controller sacrificed) and Ginger's
 /// (one for each Ginger whose controller is the monarch as an upkeep begins).
+/// `face_down` lists the sacrifices in `events` of a face-down permanent.
 pub(crate) fn delayed_triggers(
     state: &mut GameState,
     events: &[CommittedEvent],
+    face_down: &[usize],
 ) -> Vec<PendingTrigger> {
     let mut triggers = Vec::new();
     if !cfg!(feature = "eternal-fixtures") {
         return triggers;
     }
     ginger_triggers(state, events, &mut triggers);
-    baloth_triggers(state, events, &mut triggers);
+    baloth_triggers(state, events, face_down, &mut triggers);
     triggers
 }
 
@@ -361,9 +363,14 @@ fn ginger_triggers(state: &GameState, events: &[CommittedEvent], out: &mut Vec<P
 /// Baloth Prime: "Whenever you sacrifice a land, ..." One trigger per Baloth
 /// the sacrificing player controls for each land sacrificed. The land is a
 /// card (or token) that has just left the battlefield, so its printed types
-/// are read.
-fn baloth_triggers(state: &GameState, events: &[CommittedEvent], out: &mut Vec<PendingTrigger>) {
-    for event in events {
+/// are read. A face-down permanent wasn't a land, whatever the card is.
+fn baloth_triggers(
+    state: &GameState,
+    events: &[CommittedEvent],
+    face_down: &[usize],
+    out: &mut Vec<PendingTrigger>,
+) {
+    for (index, event) in events.iter().enumerate() {
         let CommittedEvent::Sacrificed {
             object,
             controller_before,
@@ -377,7 +384,7 @@ fn baloth_triggers(state: &GameState, events: &[CommittedEvent], out: &mut Vec<P
                 .get(usize::from(live.card_def))
                 .is_some_and(|def| def.has_type(CardType::Land))
         });
-        if !is_land {
+        if !is_land || face_down.contains(&index) {
             continue;
         }
         for baloth in
