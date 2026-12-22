@@ -3636,6 +3636,70 @@ mod row_hashes {
         }
     }
 
+    /// Passes until the game halts at the waiting ability.
+    fn check_halts(session: &mut FastActorSessionV1, at: &str) {
+        for _ in 0..16 {
+            assert!(!session.game_state().stack.is_empty(), "{at}: it resolved");
+            let menu = session.diagnostic_current_action_semantics().unwrap();
+            let pass = menu.iter().position(|a| matches!(a, Semantic::Pass { .. }));
+            if let Err(error) = resume_with(session, pass.unwrap() as u32) {
+                let halt = "play halts after the decision: engine_halted:InvalidEffectContinuation";
+                assert!(error.starts_with(halt), "{at}: {error}");
+                return;
+            }
+        }
+        panic!("{at}: neither halted nor resolved");
+    }
+
+    /// The payment or the tap of an Ornament that left doesn't agree with its
+    /// waiting ability. The original game halts there, and an export must not
+    /// repair that.
+    #[test]
+    fn issue1691_an_ornament_whose_payment_disagrees_still_halts() {
+        let template = import_template();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (shots, lists) = departed_shots(me, 0);
+            for changed in ["controller", "tap_at"] {
+                let mut state = shots[0].1.clone();
+                let mut payments = 0;
+                for event in state.engine.event_history.iter_mut() {
+                    let CommittedEvent::EternalOwnedDrawV1 { journal } = event else {
+                        continue;
+                    };
+                    let mut row = serde_json::to_value(&**journal).unwrap();
+                    let Some(paid) = row.get_mut("BonderPaidV1") else {
+                        continue;
+                    };
+                    if changed == "tap_at" {
+                        paid["tap_at"] = 0.into();
+                    } else {
+                        let other = serde_json::to_value(me.opponent()).unwrap();
+                        paid["source"]["controller"] = other;
+                    }
+                    **journal = serde_json::from_value(row).unwrap();
+                    payments += 1;
+                }
+                assert_eq!(payments, 1);
+                let at = format!("{me:?}, {changed}");
+                let mut original = FastActorSessionV1::import_infoset_with_surface_v1(
+                    &template,
+                    state.clone(),
+                    0,
+                    None,
+                );
+                check_halts(&mut original, &at);
+                for (mode, export) in EXPORT_MODES {
+                    for viewer in [PlayerId::P0, PlayerId::P1] {
+                        let at = format!("{at}, {mode}, {viewer:?}");
+                        let out = export(&token_input(&state, viewer, &lists)).unwrap();
+                        let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+                        check_halts(&mut payload.import().unwrap(), &at);
+                    }
+                }
+            }
+        }
+    }
+
     /// An export must not repair a game whose waiting row lost its hash.
     #[test]
     fn issue1691_a_row_that_does_not_fit_its_hash_is_refused() {
