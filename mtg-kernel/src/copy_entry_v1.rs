@@ -2909,14 +2909,22 @@ fn unrecorded_token_mods(state: &GameState) -> Vec<C8bCopyModsV1> {
         }
     }
     #[cfg(feature = "popular-202612-fixtures")]
+    let mut all = with_creature_grants(state, all);
+    for mods in &mut all {
+        mods.added_haste = haste;
+    }
+    all
+}
+
+/// The sets in `all`, and each of them with what the copy of a Mockingbird that
+/// is or was in the game adds.
+#[cfg(feature = "popular-202612-fixtures")]
+fn with_creature_grants(state: &GameState, mut all: Vec<C8bCopyModsV1>) -> Vec<C8bCopyModsV1> {
     for grant in creature_grants_in_game(state) {
         for mut mods in all.clone() {
             grant.apply(&mut mods);
             all.push(mods);
         }
-    }
-    for mods in &mut all {
-        mods.added_haste = haste;
     }
     all
 }
@@ -3527,12 +3535,17 @@ fn authenticated_mods_for_link(
         if is_uncopied {
             return Some(vec![C8bCopyModsV1::default()]);
         }
-        // It has no receipt of the haste it copied.
-        return Some(vec![C8bCopyModsV1 {
+        // It has no receipt of what it copied: it can have the haste, and also
+        // what Mockingbird's copy adds.
+        let copied = C8bCopyModsV1 {
             added_artifact: true,
             added_haste: crate::standard_cards_v1::has_had_reflection_token(state),
             ..Default::default()
-        }]);
+        };
+        #[cfg(feature = "popular-202612-fixtures")]
+        return Some(with_creature_grants(state, vec![copied]));
+        #[cfg(not(feature = "popular-202612-fixtures"))]
+        return Some(vec![copied]);
     }
 
     #[cfg(feature = "popular-202612-fixtures")]
