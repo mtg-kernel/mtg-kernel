@@ -2872,10 +2872,12 @@ mod phased_out_tidebinder {
     /// binds a Bloodletter of Aclazotz, the Tidebinder phases out, and Snap
     /// returns the Bloodletter to its owner's hand while Fire Covenant waits.
     ///
-    /// P0 can export the game before and after Snap, whoever owns the
-    /// Bloodletter. P1 cannot, with or without a Tidebinder: the record of the
-    /// payment comes before P1 sees the card that was cast. That refusal is not
-    /// new, and it must stay the only one.
+    /// Neither player can export the game while Fire Covenant waits, with or
+    /// without a Tidebinder (#1532). The life is paid just before the card is
+    /// cast. P1 has not seen the card by then, and in P0's export the payment
+    /// no longer names it. Those refusals are not new. Before Snap, what the
+    /// game keeps about the Tidebinder must not add another, whoever owns the
+    /// Bloodletter, and after Snap nothing is kept.
     #[test]
     fn a_returned_bloodletter_adds_no_refusal_while_the_paid_spell_waits() {
         for owner in [P0, P1] {
@@ -2927,19 +2929,24 @@ mod phased_out_tidebinder {
             assert_eq!(records(&state), 0);
 
             for (game, kept) in [(&bound, 1), (&state, 0)] {
-                for (mode, export) in EXPORT_MODES {
-                    let at = format!("{owner:?}'s Bloodletter, {kept} records, {mode}");
-                    let exported = export(&token_input(game, P0, &lists))
-                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
-                    assert_eq!(records(&exported.state), kept, "{at}");
-                    plays_on(exported.state);
-                    super::assert_export_refused(
-                        export(&token_input(game, P1, &lists)),
-                        RefusalCodeV1::R2,
-                        "a CastLifeXPaidV1 event names a hidden object",
-                        &at,
-                    );
+                for (viewer, refusal) in [
+                    (
+                        P0,
+                        "the export's stack continuation does not authenticate: \
+                         spell X disagrees with its additional life payment",
+                    ),
+                    (P1, "a CastLifeXPaidV1 event names a hidden object"),
+                ] {
+                    for (mode, export) in EXPORT_MODES {
+                        super::assert_export_refused(
+                            export(&token_input(game, viewer, &lists)),
+                            RefusalCodeV1::R2,
+                            refusal,
+                            &format!("{owner:?}'s Bloodletter, {kept} records, {viewer:?}, {mode}"),
+                        );
+                    }
                 }
+                plays_on(game.clone());
             }
         }
     }
