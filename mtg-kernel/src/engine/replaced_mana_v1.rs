@@ -223,7 +223,15 @@ fn sacrifices(
                 .map(Replacement::output);
             for &color in cost.colors {
                 let production = output.map_or((color, usize::from(cost.amount)), |c| (c, 1));
-                if tap.fits(&after, player, source, production, true, Some(victim)) {
+                if tap.fits_after(
+                    state,
+                    &after,
+                    player,
+                    source,
+                    production,
+                    true,
+                    Some(victim),
+                ) {
                     selectors.push(color);
                 }
                 // Under Contamination only the first Quarry selector is needed.
@@ -454,9 +462,111 @@ pub(crate) fn arena_exert_output(state: &GameState, source: ObjectId) -> (ManaCo
     }
 }
 
+/// The player's pool once an ability's own mana cost is paid. None if it
+/// cannot be paid.
+fn pool_after_cost(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    cost: &Cost,
+) -> Option<[usize; 6]> {
+    if *cost == Cost::zero() {
+        return Some(state.players[player.index()].mana_pool.map(usize::from));
+    }
+    let plan = mana::can_pay_excluding_source(cost, 0, player, state, source)?;
+    Some(pool_after_payment(state, player, &plan))
+}
+
+/// Badgermole Cub's {G} for a source that leaves as part of its own {T}
+/// cost (#1619). `before` still has the source on the battlefield. The Cubs
+/// are counted in `state`, where the rest of the cost may already be paid.
+fn departed_tap_bonus(
+    before: &GameState,
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+) -> usize {
+    if object_has_type(before, source, CardType::Creature) {
+        crate::eternal_cube_c9a_v1::badgermole_sacrifice_mana(state, player, source)
+    } else {
+        0
+    }
+}
+
+/// Whether the Cubs' {G} fits beside the mana in `made` when `source` is
+/// tapped and sacrificed for it. True if no Cub adds any: then the usual
+/// checks of `made` alone decide.
+pub(super) fn departed_tap_fits(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    mana_cost: &Cost,
+    made: [usize; 6],
+) -> bool {
+    let cap = usize::from(u8::MAX);
+    let seat = &state.players[player.index()];
+    // Each permanent adds at most one {G}. Don't look for Cubs with room.
+    if *mana_cost == Cost::zero()
+        && seat
+            .mana_pool
+            .iter()
+            .zip(made)
+            .all(|(&n, extra)| usize::from(n) + extra + seat.battlefield.len() <= cap)
+    {
+        return true;
+    }
+    let green = departed_tap_bonus(state, state, player, source);
+    if green == 0 {
+        return true;
+    }
+    pool_after_cost(state, player, source, mana_cost).is_some_and(|mut pool| {
+        pool[ManaColor::G.pool_index()] += green;
+        pool.into_iter()
+            .zip(made)
+            .all(|(n, extra)| n + extra <= cap)
+    })
+}
+
+/// A resolution payment sacrifices its Treasures in this order before it
+/// spends any other mana. Each adds one mana, which is spent at once, and
+/// the Cubs' {G}, which stays. The first Treasure whose mana has no room.
+pub(super) fn treasure_without_room(
+    state: &GameState,
+    player: PlayerId,
+    treasures: impl Iterator<Item = (ObjectId, ManaColor)>,
+) -> Option<ObjectId> {
+    let mut pool = state.players[player.index()].mana_pool.map(usize::from);
+    let green = ManaColor::G.pool_index();
+    for (id, color) in treasures {
+        pool[color.pool_index()] += 1;
+        pool[green] += departed_tap_bonus(state, state, player, id);
+        if pool.iter().any(|&n| n > usize::from(u8::MAX)) {
+            return Some(id);
+        }
+        pool[color.pool_index()] -= 1;
+    }
+    None
+}
+
 impl Tap {
     fn fits(
         self,
+        state: &GameState,
+        player: PlayerId,
+        source: ObjectId,
+        production: (ManaColor, usize),
+        printed: bool,
+        target: Option<ObjectId>,
+    ) -> bool {
+        self.fits_after(state, state, player, source, production, printed, target)
+    }
+
+    /// `fits` where `state` may already have paid the cost. `before` is the
+    /// game in which the source is still on the battlefield.
+    #[allow(clippy::too_many_arguments)]
+    fn fits_after(
+        self,
+        before: &GameState,
         state: &GameState,
         player: PlayerId,
         source: ObjectId,
@@ -472,23 +582,18 @@ impl Tap {
                 return fits;
             }
         }
-        let mut pool = if self.mana_cost == Cost::zero() {
-            state.players[player.index()].mana_pool.map(usize::from)
-        } else {
-            let Some(plan) =
-                mana::can_pay_excluding_source(&self.mana_cost, 0, player, state, source)
-            else {
-                return false;
-            };
-            pool_after_payment(state, player, &plan)
+        let Some(mut pool) = pool_after_cost(state, player, source, &self.mana_cost) else {
+            return false;
         };
         if self.restriction.is_none() {
             let (color, amount) = production;
             pool[color.pool_index()] += amount;
         }
         let cap = usize::from(u8::MAX);
-        // The observer runs only if the source survived its own cost.
+        // Most observers run only if the source survived its own cost.
+        // Badgermole Cub still sees a creature that was tapped for mana.
         if self.cost == ManaAbilityCostDef::TapAndSacrificeSelf || target == Some(source) {
+            pool[ManaColor::G.pool_index()] += departed_tap_bonus(before, state, player, source);
             return pool.into_iter().all(|n| n <= cap);
         }
         let permanents = state

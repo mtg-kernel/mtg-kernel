@@ -13106,14 +13106,17 @@ fn effect_mana_plan(
             tablet_double: false,
         });
     }
-    let plan = mana::can_pay_owned_from_sources(
-        &pips,
-        generic,
-        player,
-        state,
-        &sources,
-        nonartifact_cast,
-    )?;
+    let solve = |sources: &[mana::ManaSource]| {
+        mana::can_pay_owned_from_sources(&pips, generic, player, state, sources, nonartifact_cast)
+    };
+    let mut plan = solve(&sources)?;
+    // Each Treasure fits by itself, but Badgermole Cub's {G} from one can
+    // leave no room for the next. Find that before any is sacrificed, and
+    // try to pay without the one that doesn't fit (#1619).
+    while let Some(full) = treasure_without_room(player, state, &plan, &treasure_ids) {
+        sources.retain(|source| source.id != full);
+        plan = solve(&sources)?;
+    }
     let mut ordinary = plan.clone();
     ordinary.taps.clear();
     let mut treasures = Vec::new();
@@ -13128,6 +13131,30 @@ fn effect_mana_plan(
         ordinary,
         treasures,
     })
+}
+
+/// The first Treasure in `plan` whose mana, with Badgermole Cub's {G} from
+/// it and from those before it, has no room in the pool.
+fn treasure_without_room(
+    player: PlayerId,
+    state: &GameState,
+    plan: &mana::PaymentPlan,
+    treasures: &[ObjectId],
+) -> Option<ObjectId> {
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        let taps = plan.taps.iter().copied();
+        replaced_mana_v1::treasure_without_room(
+            state,
+            player,
+            taps.filter(|(id, _)| treasures.contains(id)),
+        )
+    }
+    #[cfg(not(feature = "eternal-fixtures"))]
+    {
+        let _ = (player, state, plan, treasures);
+        None
+    }
 }
 
 pub(crate) fn can_pay_effect_mana(
@@ -20254,10 +20281,9 @@ fn rich_mana_ability_is_payable(
                     state.players[player.index()].life,
                 )
         }
-        // Lotus Petal's cost also has {T}, which its definition leaves out.
         // Tinder Wall's and the Eldrazi tokens' costs have no tap symbol.
         ManaAbilityCostDef::SacrificeSelf => {
-            def.name != "Lotus Petal"
+            !is_lotus_petal_cost(def, rich.cost)
                 || !(object.tapped || creature_summoning_sick(state, source, def))
         }
         ManaAbilityCostDef::PutMinus0Minus1CounterOnSelf | ManaAbilityCostDef::None => true,
@@ -20852,6 +20878,17 @@ fn available_mana_ability_choices_unreplaced_into(
                     {
                         continue;
                     }
+                    if !sacrificed_creature_mana_fits(
+                        player,
+                        source,
+                        def,
+                        rich,
+                        &Cost::zero(),
+                        color,
+                        state,
+                    ) {
+                        continue;
+                    }
                 }
             } else {
                 let fits = match def.conditional_tap_yield {
@@ -20894,17 +20931,18 @@ fn available_mana_ability_choices_unreplaced_into(
             .copied()
             .flatten()
             .is_none_or(|condition| mana_ability_condition_holds(player, source, condition, state));
+        let mana_cost = crate::eternal_cube_c4a_v1::reduce_artifact_activation(
+            state,
+            source,
+            additional.mana_cost,
+        );
         if condition_holds
             && rich_mana_ability_is_payable(
                 player,
                 source,
                 primary_ability_count + index,
                 additional.ability,
-                Some(crate::eternal_cube_c4a_v1::reduce_artifact_activation(
-                    state,
-                    source,
-                    additional.mana_cost,
-                )),
+                Some(mana_cost),
                 state,
             )
         {
@@ -20927,7 +20965,17 @@ fn available_mana_ability_choices_unreplaced_into(
                     *out = ManaColorSetV1::new();
                     return;
                 }
-                out.push(color);
+                if sacrificed_creature_mana_fits(
+                    player,
+                    source,
+                    def,
+                    additional.ability,
+                    &mana_cost,
+                    color,
+                    state,
+                ) {
+                    out.push(color);
+                }
             }
         }
     }
@@ -21143,6 +21191,59 @@ fn tap_output_will_be_replaced(
     }
 }
 
+/// Lotus Petal's cost is "{T}, Sacrifice this artifact". Its definition
+/// leaves out the {T}, so the checks for a tap symbol add it by name.
+fn is_lotus_petal_cost(def: &card_def::CardDef, cost: ManaAbilityCostDef) -> bool {
+    cost == ManaAbilityCostDef::SacrificeSelf && def.name == "Lotus Petal"
+}
+
+/// Badgermole Cub also adds {G} for a creature that is tapped and sacrificed
+/// for its own mana. Whether that fits in the pool beside the mana that
+/// `ability` makes for `color`. Always true for any other cost, where the
+/// caller's own checks decide (#1619).
+fn sacrificed_creature_mana_fits(
+    player: PlayerId,
+    source: ObjectId,
+    def: &card_def::CardDef,
+    ability: ManaAbilityDef,
+    mana_cost: &Cost,
+    color: ManaColor,
+    state: &GameState,
+) -> bool {
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        if ability.cost != ManaAbilityCostDef::TapAndSacrificeSelf
+            && !is_lotus_petal_cost(def, ability.cost)
+        {
+            return true;
+        }
+        let mut made = [0; 6];
+        if let ManaAbilityAmountDef::FixedColorsV1(colors) = ability.amount {
+            for color in colors {
+                made[color.pool_index()] += 1;
+            }
+        } else {
+            let Ok(amount) =
+                rich_mana_ability_amount_for_source_v1(ability.amount, player, source, state)
+            else {
+                return true;
+            };
+            made[color.pool_index()] = usize::from(amount);
+        }
+        let total = made.iter().sum::<usize>();
+        // Mana that nothing makes triggers no Cub (106.12a). The menu for
+        // replaced mana checks its own output.
+        total == 0
+            || tap_output_will_be_replaced(state, source, ability.cost, total >= 2)
+            || replaced_mana_v1::departed_tap_fits(state, player, source, mana_cost, made)
+    }
+    #[cfg(not(feature = "eternal-fixtures"))]
+    {
+        let _ = (player, source, def, ability, mana_cost, color, state);
+        true
+    }
+}
+
 /// Whether a mana ability's cost has the tap symbol: the source is "tapped
 /// for mana" (106.12). Tapping two other permanents is not the symbol.
 #[cfg(feature = "eternal-fixtures")]
@@ -21156,6 +21257,12 @@ fn mana_ability_cost_taps_source(cost: ManaAbilityCostDef) -> bool {
             | ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1
             | ManaAbilityCostDef::TapSelfSacrificeControlledWithSubtypeV1(_)
     )
+}
+
+/// `mana_ability_cost_taps_source` for an ability of `def`.
+#[cfg(feature = "eternal-fixtures")]
+fn mana_ability_taps_source(def: &card_def::CardDef, cost: ManaAbilityCostDef) -> bool {
+    mana_ability_cost_taps_source(cost) || is_lotus_petal_cost(def, cost)
 }
 
 fn tap_output_fits(
@@ -21416,6 +21523,10 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     // A zero yield gives a replacement nothing to change and does not
     // trigger other permanents' mana abilities (CR 106.12a).
     let empty_tap;
+    // Whether this taps a creature for mana. Read before the source can be
+    // sacrificed for its own ability.
+    #[cfg(feature = "eternal-fixtures")]
+    let mut creature_tapped = false;
     if let Some(rich) = rich {
         let legal_cost_targets = unreplaced_mana_cost_targets(player, source, choice, state);
         match rich.cost {
@@ -21588,6 +21699,12 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
             if stop_crossed_at_v1(state, source) {
                 return Ok(());
             }
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        if amount > 0 || bundle.as_ref().is_some_and(|colors| !colors.is_empty()) {
+            creature_tapped = mana_ability_taps_source(definition, rich.cost)
+                && object_has_type(state, source, CardType::Creature);
         }
 
         match rich.cost {
@@ -21801,12 +21918,21 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     #[cfg(feature = "eternal-fixtures")]
     if !empty_tap
         && cost_targets.len() != 2
-        && rich.is_none_or(|r| mana_ability_cost_taps_source(r.cost))
+        && rich.is_none_or(|r| mana_ability_taps_source(definition, r.cost))
     {
         crate::eternal_e5a_v1::note_tapped_for_mana(state, player, source);
         // Each tap observer may itself be the crossing: no use record, trigger,
         // priority or activation write follows it (`step_bound_v1`).
-        if state.objects.get(source).tapped {
+        if creature_tapped
+            && state.objects.get(source).zone_change_count != source_zone_change_count
+        {
+            // The source was sacrificed for its own mana. Only Badgermole Cub
+            // still sees that a creature was tapped (#1619).
+            crate::eternal_cube_c9a_v1::after_creature_sacrificed_for_mana(state, player, source);
+            if stop_crossed_at_v1(state, source) {
+                return Ok(());
+            }
+        } else if state.objects.get(source).tapped {
             crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
             if stop_crossed_at_v1(state, source) {
                 return Ok(());
