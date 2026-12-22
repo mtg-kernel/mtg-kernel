@@ -1369,6 +1369,107 @@ fn retraced_highway_robbery_exports_after_relic_exiles_the_discarded_land() {
     }
 }
 
+/// #1552: the engine keeps loyalty in a map keyed by the planeswalker, and
+/// each entry names that planeswalker again. With one on the battlefield, or
+/// one on each side, both viewers export in every mode. In the original game
+/// and in each imported one, Oko then goes up to six and makes a Food.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn issue1552_games_with_planeswalkers_export_and_resume() {
+    use crate::card_def::{card_id_by_name, CARD_DEFS};
+    use crate::engine::{advance_until_decision, Decision};
+    use crate::event::{propose_and_commit, ProposedEvent};
+    use crate::planeswalker_v1::loyalty;
+    use crate::rl::ActionSemanticV1;
+    use crate::state::Zone;
+
+    const OKO: &str = "Oko, Thief of Crowns";
+    const WRENN: &str = "Wrenn and Six";
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    // Uses Oko's first ability, then lists every permanent of both
+    // players with its loyalty.
+    let go_up = |session: &mut FastActorSessionV1, player: PlayerId, at: &str| {
+        let oko = *session.game_state().players[player.index()]
+            .battlefield
+            .iter()
+            .find(|&&card| session.game_state().objects.get(card).card_def == id(OKO))
+            .unwrap_or_else(|| panic!("{at}: Oko is in play"));
+        let mut answer = |wanted: &dyn Fn(&ActionSemanticV1) -> bool| {
+            let menu = session.diagnostic_current_action_semantics().unwrap();
+            let index = menu
+                .iter()
+                .position(wanted)
+                .unwrap_or_else(|| panic!("{at}: {menu:?}"));
+            resume_with(session, index as u32).unwrap_or_else(|error| panic!("{at}: {error}"));
+            session.game_state().stack.is_empty()
+        };
+        let mut resolved = answer(&|action| {
+            matches!(action, ActionSemanticV1::ActivateAbility { source, ability_index: 0, .. }
+                if source.arena_id == oko.0)
+        });
+        while !resolved {
+            resolved = answer(&|action| matches!(action, ActionSemanticV1::Pass { .. }));
+        }
+        let state = session.game_state();
+        assert_eq!(loyalty(state, oko), Some(6), "{at}");
+        [PlayerId::P0, PlayerId::P1].map(|player| {
+            let mut seen: Vec<_> = state.players[player.index()]
+                .battlefield
+                .iter()
+                .map(|&card| {
+                    let def = usize::from(state.objects.get(card).card_def);
+                    (CARD_DEFS[def].name, loyalty(state, card))
+                })
+                .collect();
+            seen.sort_unstable();
+            seen
+        })
+    };
+    let template = import_template();
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let opponent = me.opponent();
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[me.index()] = vec![id(OKO), id("Island"), id("Island")];
+        lists[opponent.index()] = vec![id(WRENN), id("Island"), id("Island")];
+        let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+        for (player, name) in [(me, OKO), (opponent, WRENN)] {
+            let walker = hand_card(&state, player, id(name));
+            propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(walker, Zone::Battlefield),
+            );
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { player, .. } if player == me
+            ));
+            let at = format!("{me:?}, after {name}");
+            let mut original = FastActorSessionV1::import_infoset_with_surface_v1(
+                &template,
+                state.clone(),
+                0,
+                None,
+            );
+            let expected = go_up(&mut original, me, &at);
+            assert_eq!(expected[me.index()].len(), 2, "{at}: Oko and the Food");
+            let wrenn = (name == WRENN).then_some((WRENN, Some(3)));
+            assert!(expected[opponent.index()].iter().copied().eq(wrenn), "{at}");
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("{at}, {mode}, {viewer:?}");
+                    let exported = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let payload =
+                        PayloadV1::new(&exported, &template, viewer, 0).expect("a payload");
+                    let mut imported = PayloadV1::from_bytes(&payload.to_bytes())
+                        .and_then(|payload| payload.import())
+                        .unwrap_or_else(|error| panic!("{at}: {error}"));
+                    assert_eq!(go_up(&mut imported, me, &at), expected, "{at}");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "eternal-fixtures")]
 const REANIMATED_HAWK_OFFER: crate::engine::Decision =
     crate::engine::Decision::ChooseOptionalCost {

@@ -846,6 +846,8 @@ fn producer_copies_export_through_damage() {
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
         .unwrap();
+        // Pays for the Bolt before the pool is set for the next spell.
+        advance_until_decision(&mut state);
         if storm {
             pass_until_stack_empty(&mut state);
         }
@@ -1227,17 +1229,19 @@ mod departed {
         }
     }
 
-    /// The token dies while another Lightning Bolt still targets it. That
-    /// spell names the token, which names its original, until it leaves.
+    /// The token dies while Snap still targets it. That spell names the
+    /// token, which names its original, until it leaves. (A second Lightning
+    /// Bolt would be refused: its hand card could be either of two.)
     #[test]
     fn issue1128_a_dead_sage_token_that_a_waiting_spell_targets_exports_and_resumes() {
         let (mut state, lists, [sage, token]) = sage_game(
-            &["Lightning Bolt", SAGE, "Lightning Bolt", "Lotus Petal"],
+            &["Lightning Bolt", SAGE, "Snap", "Lotus Petal"],
             &["Lightning Bolt", "Lightning Bolt", "Island"],
         );
         let red = [(ManaColor::R, 1)];
         let aim = Target::Object(token);
-        cast(&mut state, PlayerId::P0, "Lightning Bolt", &red, aim);
+        let blue = [(ManaColor::U, 1), (ManaColor::C, 1)];
+        cast(&mut state, PlayerId::P0, "Snap", &blue, aim);
         pass(&mut state, 1);
         cast(&mut state, PlayerId::P1, "Lightning Bolt", &red, aim);
         float(&mut state, PlayerId::P1, &red);
