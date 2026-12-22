@@ -425,29 +425,33 @@ fn issue1619_an_animated_land_sacrificed_for_mana_adds_green() {
     }
 }
 
-/// Avalanche Riders' echo asks for {3}{R} at the next upkeep. Three Moxen make
-/// {W}{B}{R}, and the resolving ability sacrifices the creature Treasure for
-/// the rest. The Cub's {G} isn't part of the payment and stays in the pool.
+/// Avalanche Riders' echo, {3}{R}, waits on the stack: its controller has a
+/// Cub, a creature Treasure and three Moxen. Returns the Riders and the
+/// Treasure.
+fn await_riders_echo(game: &mut Game) -> (ObjectId, ObjectId) {
+    // The Riders come first: there is no land for them to destroy.
+    game.set_mana(game.player, &[(ManaColor::R, 1), (ManaColor::C, 3)]);
+    let riders = game.cast("Avalanche Riders");
+    game.put(CUB, Zone::Battlefield);
+    let treasure = game.put(TREASURE, Zone::Battlefield);
+    game.animate(treasure);
+    game.play_until_own(Step::Upkeep);
+    let label = game.label();
+    assert_eq!(game.state.stack.last().unwrap().source, riders, "{label}");
+    assert!(game.is_creature(treasure), "{label}");
+    (riders, treasure)
+}
+
+/// Three Moxen make {W}{B}{R}, and the resolving ability sacrifices the
+/// creature Treasure for the rest. The Cub's {G} isn't part of the payment and
+/// stays in the pool.
 #[test]
 fn issue1619_a_creature_treasure_that_pays_for_echo_leaves_the_cubs_green() {
     for mut game in games() {
-        let player = game.player;
-        // The Riders come first: there is no land for them to destroy.
-        game.set_mana(player, &[(ManaColor::R, 1), (ManaColor::C, 3)]);
-        let riders = game.cast("Avalanche Riders");
-        game.put(CUB, Zone::Battlefield);
-        let treasure = game.put(TREASURE, Zone::Battlefield);
-        game.animate(treasure);
-        game.play_until(|state, decision| {
-            state.active_player == player
-                && state.step == Step::Upkeep
-                && matches!(decision, Decision::CastSpellOrPass { player: asked, .. } if *asked == player)
-        });
+        let (riders, treasure) = await_riders_echo(&mut game);
         let label = game.label();
-        assert_eq!(game.state.stack.last().unwrap().source, riders, "{label}");
-        assert!(game.is_creature(treasure), "{label}");
         let moxen = ["Mox Pearl", "Mox Jet", "Mox Ruby"].map(id);
-        for permanent in game.state.players[player.index()].battlefield.clone() {
+        for permanent in game.state.players[game.player.index()].battlefield.clone() {
             if moxen.contains(&game.state.objects.get(permanent).card_def) {
                 game.act(Action::ActivateManaAbility(permanent));
             }
@@ -465,9 +469,36 @@ fn issue1619_a_creature_treasure_that_pays_for_echo_leaves_the_cubs_green() {
     }
 }
 
+/// The Treasure makes {R} and floating green pays {3}. With 254 green the
+/// Cub's {G} just fits before the three are spent. With 255 there is no room,
+/// and the echo is paid without it. Declined, it costs only the Riders.
+#[test]
+fn issue1619_the_last_green_that_fits_is_added() {
+    for mut game in games() {
+        let (riders, treasure) = await_riders_echo(&mut game);
+        game.tap_moxen();
+        for (floating, left) in [(100, 98), (253, 251), (254, 252), (255, 252)] {
+            for pay in [true, false] {
+                let mut copy = game.copy();
+                copy.set_mana(copy.player, &[(ManaColor::G, floating)]);
+                let label = format!("{floating} green, paid {pay}, {}", copy.label());
+                copy.play_until(|_, decision| {
+                    matches!(decision, Decision::ChooseEffectOption { .. })
+                });
+                copy.act(Action::ChooseEffectOption(u16::from(!pay)));
+                copy.settle();
+                assert_eq!(copy.on_battlefield(riders), pay, "{label}");
+                assert_eq!(copy.on_battlefield(treasure), !pay, "{label}");
+                let left = if pay { left } else { floating };
+                assert_eq!(copy.mana(), pool(&[(ManaColor::G, left)]), "{label}");
+            }
+        }
+    }
+}
+
 /// Lurrus joins the hand for {3}: a creature Treasure and two Islands pay.
 /// The payment always counted the Cub's {G} when it checked for room. Now the
-/// mana is really there afterwards.
+/// mana is really there afterwards. A hundred other permanents don't matter.
 #[test]
 fn issue1619_a_creature_treasure_that_pays_for_a_companion_leaves_the_cubs_green() {
     for mut game in games() {
@@ -486,6 +517,9 @@ fn issue1619_a_creature_treasure_that_pays_for_a_companion_leaves_the_cubs_green
                 && matches!(decision, Decision::CastSpellOrPass { player: asked, .. } if *asked == player)
         });
         assert_eq!(game.mana(), [0; 6]);
+        for _ in 0..100 {
+            game.put_for(player.opponent(), "Island", Zone::Battlefield);
+        }
         game.act(Action::ActivateAbility(lurrus, 0));
         let label = game.label();
         assert_eq!(game.state.objects.get(lurrus).zone, Zone::Hand, "{label}");
@@ -828,44 +862,35 @@ fn issue1619_a_full_pool_leaves_the_other_mana_actions_as_they_were() {
     }
 }
 
-/// Karmic Guide's echo, {3}{W}{W}, waits on the stack: its controller has a
-/// Cub and two creature Treasures, and the Moxen are tapped. Returns the
-/// Guide and the Treasures.
-fn await_guides_echo(game: &mut Game) -> (ObjectId, [ObjectId; 2]) {
-    let player = game.player;
+/// The player has a Cub and two creature Treasures and may act in their second
+/// main phase.
+fn two_creature_treasures(game: &mut Game) -> [ObjectId; 2] {
     game.put(CUB, Zone::Battlefield);
     let treasures = [0; 2].map(|_| game.put(TREASURE, Zone::Battlefield));
     game.animate(treasures[0]);
     // The emblem makes the other Treasure a creature in the next combat.
     game.play_until(|_, decision| matches!(decision, Decision::ChooseTargets { .. }));
-    assert_eq!(game.state.active_player, player);
+    assert_eq!(game.state.active_player, game.player);
     game.act(Action::ChooseTarget(Target::Object(treasures[1])));
     game.settle();
-    game.play_until(|state, decision| {
-        state.step == Step::Main2
-            && matches!(decision, Decision::CastSpellOrPass { player: asked, .. } if *asked == player)
-    });
-    game.set_mana(player, &[(ManaColor::W, 2), (ManaColor::C, 3)]);
-    let guide = game.cast("Karmic Guide");
-    game.play_until(|state, decision| {
-        state.active_player == player
-            && state.step == Step::Upkeep
-            && matches!(decision, Decision::CastSpellOrPass { player: asked, .. } if *asked == player)
-    });
-    assert_eq!(game.state.stack.last().unwrap().source, guide);
+    game.play_until_own(Step::Main2);
     assert!(treasures.iter().all(|&treasure| game.is_creature(treasure)));
-    game.tap_moxen();
-    (guide, treasures)
+    treasures
 }
 
-/// Two creature Treasures pay {W}{W} and floating green pays {3}. Each
-/// Treasure leaves the Cub's {G}. With 254 or 255 green that has room only
-/// if the three green mana are spent first.
+/// Two creature Treasures pay Karmic Guide's echo, {3}{W}{W}, with three
+/// floating green mana. Each Treasure leaves the Cub's {G} if both surely fit
+/// before the three are spent. If not, the echo is still paid, without them.
 #[test]
-fn issue1619_an_echo_payment_spends_floating_green_to_make_room() {
+fn issue1619_an_echo_payment_adds_green_only_if_it_surely_fits() {
     for mut game in games() {
-        let (guide, treasures) = await_guides_echo(&mut game);
-        for floating in [100, 253, 254, 255] {
+        let treasures = two_creature_treasures(&mut game);
+        game.set_mana(game.player, &[(ManaColor::W, 2), (ManaColor::C, 3)]);
+        let guide = game.cast("Karmic Guide");
+        game.play_until_own(Step::Upkeep);
+        assert_eq!(game.state.stack.last().unwrap().source, guide);
+        game.tap_moxen();
+        for (floating, left) in [(100, 99), (253, 252), (254, 251), (255, 252)] {
             let mut copy = game.copy();
             copy.set_mana(copy.player, &[(ManaColor::G, floating)]);
             let label = format!("{floating} green, {}", copy.label());
@@ -876,35 +901,41 @@ fn issue1619_an_echo_payment_spends_floating_green_to_make_room() {
             for treasure in treasures {
                 assert!(!copy.on_battlefield(treasure), "{label}");
             }
-            let left = pool(&[(ManaColor::G, floating - 1)]);
-            assert_eq!(copy.mana(), left, "{label}");
+            assert_eq!(copy.mana(), pool(&[(ManaColor::G, left)]), "{label}");
         }
     }
 }
 
-/// Zoraline asks for {W}{B} and 2 life as she enters. The stinging Wasp and
-/// the Treasure it copied pay, both creatures. The Wasp usually goes first.
-/// That brings the Cub back, which adds {G} for each of the two. With 254
-/// green only one {G} has room, so the Wasp goes last.
+/// Casts Zoraline, who asks for {W}{B} and 2 life as she enters, and stops
+/// with that ability on the stack. The Moxen are tapped.
+fn await_zoraline(game: &mut Game) {
+    let player = game.player;
+    game.tap_moxen();
+    let zoraline = game.put("Zoraline, Cosmos Caller", Zone::Hand);
+    game.set_mana(
+        player,
+        &[(ManaColor::W, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
+    );
+    game.act(Action::CastSpell(zoraline));
+    game.play_until(|state, _| {
+        state.players[player.index()]
+            .battlefield
+            .contains(&zoraline)
+    });
+}
+
+/// The stinging Wasp and the Treasure it copied pay for Zoraline, both
+/// creatures. The Wasp goes first. That brings the Cub back, which adds {G}
+/// for each of the two if both surely fit. With 254 or 255 green the same
+/// payment is made without them.
 #[test]
-fn issue1619_a_payment_that_restores_a_cub_keeps_room_for_its_green() {
+fn issue1619_a_payment_that_restores_a_cub_adds_green_only_if_it_surely_fits() {
     for mut game in games() {
         let treasures = wasp_copy_of(&mut game, TREASURE);
         game.play_until_own(Step::Main2);
-        game.tap_moxen();
+        await_zoraline(&mut game);
         let player = game.player;
-        let zoraline = game.put("Zoraline, Cosmos Caller", Zone::Hand);
-        game.set_mana(
-            player,
-            &[(ManaColor::W, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
-        );
-        game.act(Action::CastSpell(zoraline));
-        game.play_until(|state, _| {
-            state.players[player.index()]
-                .battlefield
-                .contains(&zoraline)
-        });
-        for (floating, left) in [(100, 102), (253, 255), (254, 255)] {
+        for (floating, left) in [(100, 102), (253, 255), (254, 254), (255, 255)] {
             let mut copy = game.copy();
             copy.set_mana(player, &[(ManaColor::G, floating)]);
             let label = format!("{floating} green, {}", copy.label());
@@ -919,6 +950,62 @@ fn issue1619_a_payment_that_restores_a_cub_keeps_room_for_its_green() {
             assert_eq!(copy.mana(), pool(&[(ManaColor::G, left)]), "{label}");
             // `next` fails the test if the game stopped.
             copy.next();
+        }
+    }
+}
+
+/// Memory Jar exiles the opponent's one card face down, an Island or a Cub.
+/// The player who pays for Zoraline can't tell which. The offer, the payment,
+/// the pool and the next decision are the same.
+#[test]
+fn issue1619_a_hidden_cub_changes_no_payment() {
+    for mut game in games() {
+        two_creature_treasures(&mut game);
+        let player = game.player;
+        let jar = game.put("Memory Jar", Zone::Battlefield);
+        let [island, cub] = ["Island", CUB].map(|name| {
+            let mut game = game.copy();
+            game.state.players[player.opponent().index()].hand.clear();
+            let hidden = game.put_for(player.opponent(), name, Zone::Hand);
+            game.act(Action::ActivateAbility(jar, 0));
+            game.settle();
+            let live = game.state.objects.get(hidden);
+            assert_eq!(live.zone, Zone::Exile);
+            assert!(live.v4.face_down_v1.is_some());
+            await_zoraline(&mut game);
+            [250, 251, 252, 253, 254, 255].map(|floating| {
+                let mut copy = game.copy();
+                copy.set_mana(player, &[(ManaColor::G, floating)]);
+                let offer = copy.play_until(|state, decision| {
+                    matches!(decision, Decision::ChooseEffectOption { .. })
+                        || matches!(decision, Decision::CastSpellOrPass { .. })
+                            && state.stack.is_empty()
+                            && state.engine.pending_triggers.is_empty()
+                });
+                let payable = matches!(
+                    offer,
+                    Decision::ChooseEffectOption { option_count, .. } if option_count > 1
+                );
+                if payable {
+                    copy.act(Action::ChooseEffectOption(1));
+                }
+                let after = copy.next();
+                (
+                    payable,
+                    copy.mana(),
+                    format!("{offer:?}"),
+                    format!("{after:?}"),
+                )
+            })
+        });
+        let label = game.label();
+        assert_eq!(island, cub, "{label}");
+        for (floating, result) in (250..=255).zip(&island) {
+            let payable = floating <= 253;
+            let left = if payable { floating + 2 } else { floating };
+            assert_eq!(result.0, payable, "{floating} green, {label}");
+            let left = pool(&[(ManaColor::G, left)]);
+            assert_eq!(result.1, left, "{floating} green, {label}");
         }
     }
 }
