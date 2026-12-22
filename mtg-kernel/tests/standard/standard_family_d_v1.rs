@@ -2429,21 +2429,24 @@ fn issue1621_printed_bargain_payments_need_no_stats() {
     }
 }
 
-/// P0's Monastery Swiftspear is a copy of the Enduring creature `name` and
-/// dies. The copied trigger, which returns it, still waits.
-fn swiftspear_dies_as(state: &mut GameState, name: &str) -> ObjectId {
-    let swiftspear = put(
-        state,
-        PlayerId::P0,
-        "Monastery Swiftspear",
-        Zone::Battlefield,
-    );
-    aegis_copies(state, swiftspear, name);
-    move_to(state, swiftspear, Zone::Graveyard);
+/// P0's `host` is a copy of the Enduring creature `name` and dies. The copied
+/// trigger, which returns it, still waits.
+fn dies_as(state: &mut GameState, host: &str, name: &str) -> ObjectId {
+    let creature = put(state, PlayerId::P0, host, Zone::Battlefield);
+    if host == "Soulstone Sanctuary" {
+        // It becomes a creature for good.
+        add_mana(state, PlayerId::P0, &[], 4);
+        next(state);
+        crate::issue_v1::step(state, Action::ActivateAbility(creature, 0)).unwrap();
+        settled(state);
+        assert_eq!(power_toughness(state, creature), (3, 3));
+    }
+    aegis_copies(state, creature, name);
+    move_to(state, creature, Zone::Graveyard);
     next(state);
     assert_eq!(state.stack.len(), 1);
-    assert_eq!(state.stack[0].source, swiftspear);
-    swiftspear
+    assert_eq!(state.stack[0].source, creature);
+    creature
 }
 
 fn move_to(state: &mut GameState, object: ObjectId, zone: Zone) {
@@ -2454,30 +2457,36 @@ fn move_to(state: &mut GameState, object: ObjectId, zone: Zone) {
     assert_eq!(state.objects.get(object).zone, zone);
 }
 
-/// The returned card is an enchantment and no creature. Its card shows
-/// neither once it has been sacrificed (#1664).
+/// The returned card is an enchantment and nothing else. Its card doesn't show
+/// that once it has been sacrificed (#1664).
 #[test]
-fn issue1664_a_creature_that_came_back_as_an_enchantment_pays_for_bargain() {
+fn issue1664_a_card_that_came_back_as_an_enchantment_pays_for_bargain() {
     use mtg_kernel::card_def::CardType;
-    for name in ["Enduring Innocence", "Enduring Curiosity"] {
+    for (host, name) in [
+        ("Monastery Swiftspear", "Enduring Innocence"),
+        ("Monastery Swiftspear", "Enduring Curiosity"),
+        ("Soulstone Sanctuary", "Enduring Innocence"),
+    ] {
         let mut state = ready();
-        let swiftspear = swiftspear_dies_as(&mut state, name);
+        let returned = dies_as(&mut state, host, name);
         settled(&mut state);
-        let live = state.objects.get(swiftspear);
+        let live = state.objects.get(returned);
         assert_eq!(live.zone, Zone::Battlefield);
-        assert_eq!(live.name, "Monastery Swiftspear");
+        assert_eq!(live.name, host);
         for (card_type, expected) in [
             (CardType::Enchantment, true),
             (CardType::Creature, false),
             (CardType::Artifact, false),
+            (CardType::Land, false),
         ] {
             assert_eq!(
-                engine::object_has_type(&state, swiftspear, card_type),
-                expected
+                engine::object_has_type(&state, returned, card_type),
+                expected,
+                "{host}, {card_type:?}"
             );
         }
-        let furnace = bargain_for_an_ouphe(&mut state, swiftspear);
-        assert_eq!(state.objects.get(swiftspear).zone, Zone::Graveyard);
+        let furnace = bargain_for_an_ouphe(&mut state, returned);
+        assert_eq!(state.objects.get(returned).zone, Zone::Graveyard);
         // It left as no creature, so its last stats aren't what proves it.
         check_changed_payments(&state, 0, false);
         ouphe_exiles(state, furnace);
@@ -2493,7 +2502,7 @@ fn issue1664_a_creature_that_came_back_as_itself_does_not_pay_for_bargain() {
     use mtg_kernel::card_def::CardType;
     for died_twice in [false, true] {
         let mut state = ready();
-        let swiftspear = swiftspear_dies_as(&mut state, "Enduring Innocence");
+        let swiftspear = dies_as(&mut state, "Monastery Swiftspear", "Enduring Innocence");
         if died_twice {
             settled(&mut state);
             move_to(&mut state, swiftspear, Zone::Graveyard);
