@@ -5385,7 +5385,8 @@ mod paradise_return_witness {
         }
     }
 
-    /// `player` animates their Undiscovered Paradise with Life and taps it.
+    /// `player` taps their Undiscovered Paradise for Life, which animates it. It
+    /// couldn't be tapped after that: it came under their control this turn.
     /// With `stolen` the opponent takes it with Dominate, X being 0. With
     /// `phased` it phases out. It is the opponent's end step, so `player`'s
     /// untap step comes next.
@@ -5404,8 +5405,11 @@ mod paradise_return_witness {
         };
         let paradise = hand_card(&state, player, id("Undiscovered Paradise"));
         act(&mut state, Action::PlayLand(paradise));
+        act(
+            &mut state,
+            Action::ActivateManaAbilityChoice(paradise, ManaColor::G),
+        );
         let life = hand_card(&state, player, id("Life // Death"));
-        state.players[player.index()].mana_pool[ManaColor::G.pool_index()] = 1;
         act(&mut state, Action::CastSpell(life));
         for _ in 0..8 {
             match advance_until_decision(&mut state) {
@@ -5419,10 +5423,7 @@ mod paradise_return_witness {
             }
         }
         assert_eq!(state.objects.get(life).zone, Zone::Graveyard);
-        act(
-            &mut state,
-            Action::ActivateManaAbilityChoice(paradise, ManaColor::R),
-        );
+        assert!(state.objects.get(paradise).tapped);
         if stolen {
             let dominate = hand_card(&state, other, id("Dominate"));
             act(&mut state, Action::Pass);
@@ -5524,23 +5525,54 @@ mod paradise_return_witness {
     }
 
     /// The first-life-gain ledger reads its own later record, so a turn that
-    /// began with a returning land counts its first life gain as usual.
+    /// began with a returning land counts its first life gain as usual. The
+    /// witness comes before that record: after it, the ledger would refuse. With
+    /// `taken` the opponent controls the land by then.
     #[test]
     fn the_first_life_gain_is_still_counted_after_a_paradise_returned() {
         for player in SEATS {
-            let (mut state, _, _) = tapped(player, true);
-            let gain = |game: &mut GameState| {
-                propose_and_commit(game, ProposedEvent::life_gain(player, 1));
-            };
-            gain(&mut state);
-            to_next_upkeep(&mut state, player);
-            for mut game in [state.clone(), restored(&state)] {
-                assert_eq!(positive_gain_consumed(&game), Ok([false; 2]));
-                gain(&mut game);
-                let consumed = SEATS.map(|seat| seat == player);
-                assert_eq!(positive_gain_consumed(&game), Ok(consumed));
-                assert_eq!(positive_gain_consumed(&restored(&game)), Ok(consumed));
-                assert!(permanent_left_battlefield_this_turn(&game, player));
+            for taken in [false, true] {
+                let what = format!("{player:?}, taken: {taken}");
+                let (mut state, _, paradise) = tapped(player, true);
+                let controller = if taken { player.opponent() } else { player };
+                if taken {
+                    let own = &mut state.players[player.index()].battlefield;
+                    own.retain(|&object| object != paradise);
+                    state.players[controller.index()].battlefield.push(paradise);
+                    state.objects.get_mut(paradise).controller = controller;
+                }
+                let gain = |game: &mut GameState| {
+                    propose_and_commit(game, ProposedEvent::life_gain(player, 1));
+                };
+                gain(&mut state);
+                // Saved before the untap step or not at all.
+                for mut state in [state.clone(), restored(&state)] {
+                    to_next_upkeep(&mut state, player);
+                    assert_eq!(state.objects.get(paradise).zone, Zone::Hand, "{what}");
+                    let expected = witness(&state);
+                    let history = state.engine.event_history.iter().enumerate();
+                    let began =
+                        history.filter_map(|(at, event)| (*event == expected).then_some(at));
+                    let ledger = state.life_gain_turn_v1.as_ref().unwrap().history_index;
+                    let began = began.collect::<Vec<_>>();
+                    assert_eq!(began.len(), 2, "{what}");
+                    assert_eq!(
+                        began[1], ledger,
+                        "{what}: the ledger's own is the later one"
+                    );
+                    // Saved after it or not at all.
+                    for mut game in [state.clone(), restored(&state)] {
+                        assert_eq!(positive_gain_consumed(&game), Ok([false; 2]), "{what}");
+                        gain(&mut game);
+                        let consumed = Ok(SEATS.map(|seat| seat == player));
+                        assert_eq!(positive_gain_consumed(&game), consumed, "{what}");
+                        assert_eq!(positive_gain_consumed(&restored(&game)), consumed, "{what}");
+                        for seat in SEATS {
+                            let left = permanent_left_battlefield_this_turn(&game, seat);
+                            assert_eq!(left, seat == controller, "{what}");
+                        }
+                    }
+                }
             }
         }
     }
