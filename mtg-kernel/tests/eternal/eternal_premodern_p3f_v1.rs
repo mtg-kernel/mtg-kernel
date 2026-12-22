@@ -580,6 +580,7 @@ fn phyrexian_processor_that_paid_nothing_makes_minions_that_die() {
 mod records_survive_phasing {
     use super::*;
     use mtg_kernel::card_def::Supertype;
+    use mtg_kernel::state::ObjectLinkV4;
     use mtg_kernel::{
         eternal_pauper_e8b_v1 as e8b, eternal_premodern_p2a_v1 as p2a,
         eternal_premodern_p2b_v1 as p2b, eternal_premodern_p2d_v1 as p2d,
@@ -982,6 +983,40 @@ mod records_survive_phasing {
         }
     }
 
+    /// The issue's example: its owner phases the Dreadnought out to save it
+    /// from a removal spell, which then has no legal target.
+    #[test]
+    fn contagions_counters_stay_when_phasing_out_dodges_a_removal_spell() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let (start, dreadnought) = dreadnought_with_counters(owner);
+            for turn in SEATS {
+                let mut state = start.clone();
+                if state.active_player != turn {
+                    to_main_of(&mut state, turn);
+                }
+                let swords = put(&mut state, other, "Swords to Plowshares", Zone::Hand);
+                priority_of(&mut state, other);
+                pool(&mut state, other, &[ManaColor::W], 0);
+                cast(&mut state, swords, &[Target::Object(dreadnought)]);
+                phase_out_with_charm(&mut state, owner, dreadnought);
+                pass_until(&mut state, |state| phased_out(state, dreadnought));
+                assert_eq!(zone(&state, swords), Zone::Stack);
+                live_and_reloaded(state, |game| {
+                    settled(game);
+                    assert_eq!(zone(game, swords), Zone::Graveyard);
+                    assert_eq!(life(game, owner), 20, "nothing was exiled");
+                    if turn == owner {
+                        to_main_of(game, other);
+                    }
+                    phases_in(game, owner, dreadnought);
+                    assert_eq!(minus_two_minus_one_counters(game, dreadnought), 2);
+                    assert_eq!(power_toughness(game, dreadnought), (8, 10));
+                });
+            }
+        }
+    }
+
     /// A Dreadnought that then goes to its owner's hand and is cast again has
     /// no counters.
     #[test]
@@ -1126,6 +1161,91 @@ mod records_survive_phasing {
                     assert_ne!(zone(game, stasis), Zone::Battlefield);
                     phases_in(game, owner, creature);
                 });
+            }
+        }
+    }
+
+    /// Under Dress Down the creature has no echo as its controller's upkeep
+    /// begins, so nothing triggers. That upkeep was the one it was owed in:
+    /// nobody is asked later either. The same goes for a creature that never
+    /// phased out.
+    #[test]
+    fn echo_does_not_trigger_while_dress_down_removes_it() {
+        for card in ECHO {
+            for owner in SEATS {
+                for phased in [true, false] {
+                    let other = owner.opponent();
+                    let (mut state, creature) = cast_with_echo(owner, card);
+                    if phased {
+                        phase_out(&mut state, other, creature);
+                    }
+                    // Dress Down is sacrificed at the beginning of an end step.
+                    // Cast after that beginning, it stays for the next turn.
+                    pass_until(&mut state, |state| {
+                        state.active_player == other
+                            && state.priority_player == other
+                            && state.step == Step::End
+                    });
+                    let dress = put(&mut state, other, "Dress Down", Zone::Hand);
+                    pool(&mut state, other, &[ManaColor::U], 1);
+                    cast(&mut state, dress, &[]);
+                    pass_until(&mut state, |state| zone(state, dress) == Zone::Battlefield);
+                    assert_eq!(state.step, Step::End);
+                    assert_eq!(phased_out(&state, creature), phased);
+                    live_and_reloaded(state, |game| {
+                        // Nobody may be asked for anything on the way.
+                        phases_in(game, owner, creature);
+                        assert_eq!(zone(game, dress), Zone::Battlefield, "{}", card.0);
+                        to_main_of(game, other);
+                        assert_eq!(zone(game, dress), Zone::Graveyard);
+                        phases_in(game, owner, creature);
+                    });
+                }
+            }
+        }
+    }
+
+    /// The echo trigger is waiting to resolve when its creature phases out. It
+    /// can't be sacrificed then, so nobody is asked to pay, and it is back a
+    /// turn later without owing echo. Both for a creature that was away
+    /// before, and for one that was not.
+    #[test]
+    fn echo_asks_for_no_payment_while_the_creature_is_phased_out() {
+        for card in ECHO {
+            for owner in SEATS {
+                for away_before in [true, false] {
+                    let other = owner.opponent();
+                    let (mut state, creature) = cast_with_echo(owner, card);
+                    if away_before {
+                        phase_out(&mut state, other, creature);
+                    }
+                    pass_until(&mut state, |state| {
+                        state.active_player == owner
+                            && state.step == Step::Upkeep
+                            && state
+                                .stack
+                                .last()
+                                .is_some_and(|item| item.source == creature)
+                    });
+                    assert!(!phased_out(&state, creature));
+                    phase_out_with_gates(&mut state, other, creature);
+                    assert!(
+                        state.stack.iter().any(|item| item.source == creature),
+                        "the echo trigger still waits"
+                    );
+                    live_and_reloaded(state, |game| {
+                        // Their lands could pay for it.
+                        settled(game);
+                        assert_eq!(game.step, Step::Upkeep);
+                        assert!(phased_out(game, creature), "{} {owner:?}", card.0);
+                        assert!(game.players[owner.index()]
+                            .battlefield
+                            .iter()
+                            .all(|&land| !game.objects.get(land).tapped));
+                        to_main_of(game, other);
+                        phases_in(game, owner, creature);
+                    });
+                }
             }
         }
     }
@@ -1370,6 +1490,59 @@ mod records_survive_phasing {
                     }
                     assert!(!is_legendary(game, elves));
                 }
+            });
+        }
+    }
+
+    /// `player` puts Legacy's Allure, with one treasure counter, on the
+    /// battlefield and sacrifices it to gain control of `target`.
+    fn activate_allure(state: &mut GameState, player: PlayerId, target: ObjectId) {
+        let allure = put(state, player, "Legacy's Allure", Zone::Battlefield);
+        let link = ObjectLinkV4 {
+            object: allure,
+            zone_change_count: 0,
+        };
+        state
+            .eternal_v1
+            .get_or_insert_with(Default::default)
+            .p1b
+            .treasure_counters
+            .push((link, 1));
+        priority_of(state, player);
+        act(state, Action::ActivateAbility(allure, 0));
+        choose_target(state, Target::Object(target));
+    }
+
+    /// Both players use Legacy's Allure on the Ring-bearer, one in response to
+    /// the other. Nothing but its controller changes in between, twice, and it
+    /// is back with its first controller. It is no Ring-bearer any more, phased
+    /// out before or not.
+    #[test]
+    fn a_ring_bearer_stolen_and_taken_back_at_once_stops_being_one() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let (state, elves) = elves_bear_the_ring(owner);
+            let there_and_back = |game: &mut GameState| {
+                activate_allure(game, owner, elves);
+                activate_allure(game, other, elves);
+                pass_until(game, |state| state.stack.len() == 1);
+                assert_eq!(game.objects.get(elves).controller, other);
+                for player in SEATS {
+                    assert_bearer(game, player, None);
+                }
+                settled(game);
+                assert_eq!(game.objects.get(elves).controller, owner);
+                for player in SEATS {
+                    // Without the fix the first controller's is back.
+                    assert_bearer(game, player, None);
+                }
+                assert!(!is_legendary(game, elves));
+            };
+            live_and_reloaded(state.clone(), there_and_back);
+            phased_out_in_each_turn(&state, owner, elves, |game| {
+                phases_in(game, owner, elves);
+                assert_bearer(game, owner, Some(elves));
+                there_and_back(game);
             });
         }
     }
