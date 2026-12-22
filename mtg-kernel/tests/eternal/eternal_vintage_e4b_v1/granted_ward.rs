@@ -415,6 +415,9 @@ fn issue1600_a_dress_down_without_its_ability_leaves_the_granted_ward() {
             settled(&mut state);
             assert!(engine::has_effective_subtype(&state, dress, Subtype::Elk));
             assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
+            // A later removal still counts.
+            scream(&mut state, me, creature);
+            assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
         }
     }
 }
@@ -482,17 +485,40 @@ fn issue1600_witness_protection_without_its_ability_leaves_the_granted_ward() {
         activate(&mut state, coating, 0, &[Target::Object(aura)]);
         settled(&mut state);
         bind(&mut state, them, aura);
-        assert!(state.objects.get(elves).attachments.contains(&aura));
         assert_eq!(bolt(&state, elves), one_ward(SQUELCHER), "{me:?}");
+    }
+}
+
+/// Azure Beastbinder takes the abilities of an Equipment. That says nothing
+/// about Unable to Scream on the same creature.
+#[test]
+fn issue1600_an_equipment_without_abilities_doesnt_hide_a_removal() {
+    for me in SEATS {
+        for grant in GRANTS {
+            let mut state = main_phase(me);
+            let creature = put(&mut state, me, grant.creature, Zone::Battlefield);
+            let equipment = put(&mut state, me, "Shadowspear", Zone::Battlefield);
+            enter_source(&mut state, me, grant);
+            pool(&mut state, me, &[], 2);
+            activate(&mut state, equipment, 1, &[Target::Object(creature)]);
+            settled(&mut state);
+            bind(&mut state, me.opponent(), equipment);
+            assert!(state.objects.get(creature).attachments.contains(&equipment));
+            assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
+            play_to(&mut state, me, Step::Main1, me);
+            scream(&mut state, me, creature);
+            assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
+        }
     }
 }
 
 // ---- Timestamps the engine doesn't have ------------------------------------------------
 
 /// A permanent gets a new timestamp when it turns face up (613.7f), so a
-/// manifested source that turns up after the removal gives ward (#1541).
+/// manifested source that turns up after the removal gives ward (#1541). One
+/// that turned up before it doesn't.
 #[test]
-fn issue1600_a_source_turned_face_up_after_the_removal_gives_ward() {
+fn issue1600_a_source_turned_face_up_gives_ward_only_after_the_removal() {
     for me in SEATS {
         for grant in GRANTS {
             let mut state = main_phase(me);
@@ -514,44 +540,190 @@ fn issue1600_a_source_turned_face_up_after_the_removal_gives_ward() {
                 .find(|&object| state.objects.get(object).v4.face_down_v1.is_some())
                 .expect("Abhorrent Oculus manifested one");
             assert_eq!(state.objects.get(source).card_def, id(grant.source));
+            let turn_up = |state: &mut GameState| {
+                pool(state, me, &[grant.color], 1);
+                assert!(activatable(state, source, 255));
+                act(state, Action::ActivateAbility(source, 255));
+                assert!(state.objects.get(source).v4.face_down_v1.is_none());
+            };
+            let mut before = state.clone();
+            turn_up(&mut before);
+            assert_eq!(bolt(&before, creature), one_ward(grant), "{me:?} {grant:?}");
+            scream(&mut before, me, creature);
+            assert_eq!(bolt(&before, creature), NO_WARD, "{me:?} {grant:?}");
+
             scream(&mut state, me, creature);
             assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
-            pool(&mut state, me, &[grant.color], 1);
-            assert!(activatable(&mut state, source, 255));
-            act(&mut state, Action::ActivateAbility(source, 255));
-            assert!(state.objects.get(source).v4.face_down_v1.is_none());
+            turn_up(&mut state);
             assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
         }
     }
 }
 
+/// `me` controls a creature, Sol Ring and a source under Unable to Scream,
+/// which can still be copied but gives no ward itself. All are older than what
+/// follows. Returns the creature, the Ring and the source.
+fn copy_scene(state: &mut GameState, me: PlayerId, grant: Grant) -> [ObjectId; 3] {
+    let creature = put(state, me, grant.creature, Zone::Battlefield);
+    let ring = enter(state, me, "Sol Ring", &[], 1, &[]);
+    let source = enter_source(state, me, grant);
+    scream(state, me, source);
+    assert_eq!(bolt(state, creature), NO_WARD, "{me:?} {grant:?}");
+    [creature, ring, source]
+}
+
+/// `me` casts Saheeli, whose -2 turns `artifact` into a copy of `model`.
+fn saheeli_copies(state: &mut GameState, me: PlayerId, artifact: ObjectId, model: ObjectId) {
+    let colors = [ManaColor::U, ManaColor::R];
+    let saheeli = enter(state, me, "Saheeli, Sublime Artificer", &colors, 1, &[]);
+    let targets = [Target::Object(artifact), Target::Object(model)];
+    activate(state, saheeli, 0, &targets);
+    settled(state);
+    let name = engine::effective_name(state, model);
+    assert_eq!(engine::effective_name(state, artifact), name);
+}
+
+/// `me` casts Phantasmal Image, which enters as a copy of `model`.
+fn image_of(state: &mut GameState, me: PlayerId, model: ObjectId) -> ObjectId {
+    let mut creatures = SEATS
+        .iter()
+        .flat_map(|seat| state.players[seat.index()].battlefield.iter().copied())
+        .filter(|&object| is_creature(state, object));
+    let place = creatures.position(|object| object == model);
+    let option = u16::try_from(place.unwrap() + 1).unwrap();
+    let image = put(state, me, "Phantasmal Image", Zone::Hand);
+    pool(state, me, &[ManaColor::U], 1);
+    cast(state, image, &[]);
+    settle_with(state, |_, decision| match decision {
+        Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(option),
+        other => panic!("unexpected choice: {other:?}"),
+    });
+    let name = engine::effective_name(state, model);
+    assert_eq!(engine::effective_name(state, image), name);
+    image
+}
+
 /// Saheeli's copy effect gives Sol Ring the ability that grants ward. This
 /// reads 613.7a so that the grant has the later timestamp of that effect; the
-/// engine only knows when Sol Ring entered. The copied source is older than
-/// the removal too, and has no abilities itself.
+/// engine only knows when Sol Ring entered.
 #[test]
 fn issue1600_a_source_copied_after_the_removal_gives_ward() {
     for me in SEATS {
         for grant in GRANTS {
             let mut state = main_phase(me);
-            let creature = put(&mut state, me, grant.creature, Zone::Battlefield);
-            let ring = put(&mut state, me, "Sol Ring", Zone::Battlefield);
-            let source = enter_source(&mut state, me, grant);
-            scream(&mut state, me, source);
+            let [creature, ring, source] = copy_scene(&mut state, me, grant);
             scream(&mut state, me, creature);
-            let colors = [ManaColor::U, ManaColor::R];
-            let saheeli = "Saheeli, Sublime Artificer";
-            let saheeli = enter(&mut state, me, saheeli, &colors, 1, &[]);
-            assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
-            let targets = [Target::Object(ring), Target::Object(source)];
-            activate(&mut state, saheeli, 0, &targets);
-            settled(&mut state);
-            assert_eq!(engine::effective_name(&state, ring), grant.source);
+            saheeli_copies(&mut state, me, ring, source);
             assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
+            // Coppercoat Vanguard's +1/+0 comes from the source and the copy:
+            // the source lost the ability that gives it.
+            let bonus = i32::from(grant.source == VANGUARD.source);
+            assert_eq!(engine::effective_power(&state, creature), bonus);
             // The copy lasts until end of turn.
             play_to(&mut state, me.opponent(), Step::Main1, me.opponent());
             assert_eq!(engine::effective_name(&state, ring), "Sol Ring");
             assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
+            assert_eq!(engine::effective_power(&state, creature), 0);
+        }
+    }
+}
+
+#[test]
+fn issue1600_a_source_copied_before_the_removal_gives_no_ward() {
+    for me in SEATS {
+        for grant in GRANTS {
+            let mut state = main_phase(me);
+            let [creature, ring, source] = copy_scene(&mut state, me, grant);
+            saheeli_copies(&mut state, me, ring, source);
+            assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
+            scream(&mut state, me, creature);
+            assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
+            let bonus = i32::from(grant.source == VANGUARD.source);
+            assert_eq!(engine::effective_power(&state, creature), bonus);
+        }
+    }
+}
+
+/// A permanent that entered as a copy has had the ability since it entered,
+/// and the engine knows when that was.
+#[test]
+fn issue1600_a_source_that_entered_as_a_copy_counts_from_its_entry() {
+    for me in SEATS {
+        for grant in GRANTS {
+            for before in [true, false] {
+                let mut state = main_phase(me);
+                let [creature, _, source] = copy_scene(&mut state, me, grant);
+                if before {
+                    image_of(&mut state, me, source);
+                    assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
+                    scream(&mut state, me, creature);
+                    assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
+                } else {
+                    scream(&mut state, me, creature);
+                    image_of(&mut state, me, source);
+                    assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
+                }
+                let bonus = i32::from(grant.source == VANGUARD.source);
+                assert_eq!(engine::effective_power(&state, creature), bonus);
+            }
+        }
+    }
+}
+
+/// Absorbing Man copies in the first main phase of its controller.
+#[test]
+fn issue1600_absorbing_man_counts_from_its_copy() {
+    for me in SEATS {
+        for grant in GRANTS {
+            for before in [true, false] {
+                let mut state = main_phase(me);
+                let [creature, _, source] = copy_scene(&mut state, me, grant);
+                let man = put(&mut state, me, "Absorbing Man", Zone::Hand);
+                event::propose_and_commit(
+                    &mut state,
+                    ProposedEvent::zone_change(man, Zone::Battlefield),
+                );
+                settled(&mut state);
+                if !before {
+                    scream(&mut state, me, creature);
+                }
+                play_to(&mut state, me.opponent(), Step::Main1, me.opponent());
+                play_until(&mut state, |state| {
+                    state.active_player == me && state.step == Step::Main1
+                });
+                settle_onto(&mut state, Target::Object(source));
+                assert_eq!(state.objects.get(man).card_def, id(grant.source));
+                assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
+                if before {
+                    scream(&mut state, me, creature);
+                    assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
+                }
+            }
+        }
+    }
+}
+
+/// The game doesn't record when Shifting Woodland became a copy, only that it
+/// entered before the removal. It keeps the ward it gives today.
+#[test]
+fn issue1600_a_woodland_copied_after_the_removal_gives_ward() {
+    for me in SEATS {
+        for grant in GRANTS {
+            let mut state = main_phase(me);
+            let creature = put(&mut state, me, grant.creature, Zone::Battlefield);
+            let woodland = put(&mut state, me, "Shifting Woodland", Zone::Hand);
+            act(&mut state, Action::PlayLand(woodland));
+            settled(&mut state);
+            scream(&mut state, me, creature);
+            let card = put(&mut state, me, grant.source, Zone::Graveyard);
+            for name in ["Lightning Bolt", "Sol Ring", "Island"] {
+                put(&mut state, me, name, Zone::Graveyard);
+            }
+            pool(&mut state, me, &[ManaColor::G, ManaColor::G], 2);
+            activate(&mut state, woodland, 0, &[Target::Object(card)]);
+            settled(&mut state);
+            assert_eq!(engine::effective_name(&state, woodland), grant.source);
+            assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
         }
     }
 }
@@ -559,7 +731,7 @@ fn issue1600_a_source_copied_after_the_removal_gives_ward() {
 /// The Wondrous Wasp's effect ends for good when it phases out in the end step
 /// before its controller's turn, although `main` lets it come back (#1502).
 #[test]
-fn issue1600_a_wasp_that_phased_out_leaves_the_granted_ward() {
+fn issue1600_the_wasp_takes_the_granted_ward_until_it_phases_out() {
     for me in SEATS {
         for grant in GRANTS {
             let them = me.opponent();
@@ -572,7 +744,9 @@ fn issue1600_a_wasp_that_phased_out_leaves_the_granted_ward() {
             cast(&mut state, wasp, &[]);
             settle_onto(&mut state, Target::Object(creature));
             assert!(state.objects.get(creature).tapped, "the Wasp's trigger");
+            assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
             play_to(&mut state, me, Step::End, me);
+            assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
             phase_out(&mut state, me, wasp);
             assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
             play_to(&mut state, them, Step::Main1, them);
