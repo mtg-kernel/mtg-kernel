@@ -1,8 +1,8 @@
-name: Temporary build time probe
+name: Temporary build units probe
 
-# Not for merge. Two questions about the builds that decide how long a pull
-# request waits: where the compiler spends its time, and how long a build takes
-# when it starts from the incremental state another machine left behind.
+# Not for merge. With 16 codegen units a build that starts from the incremental
+# state of another machine compiles nearly everything again. How long do a full
+# build and the builds of three real changes take with more, smaller units?
 on:
   pull_request:
 
@@ -10,35 +10,36 @@ permissions:
   contents: read
 
 concurrency:
-  group: build-time-probe-${{ github.ref }}
+  group: build-units-probe-${{ github.ref }}
   cancel-in-progress: true
 
 env:
   CARGO_TERM_COLOR: never
-  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_INCREMENTAL: "true"
+  RUSTC_BOOTSTRAP: "1"
+  RUSTFLAGS: -Ztime-passes
 
 jobs:
-  phases:
-    name: Phases (${{ matrix.build }}, ${{ matrix.os }}, ${{ matrix.threads }} front-end threads)
-    timeout-minutes: 90
+  state:
+    name: Full build (${{ matrix.build }}, ${{ matrix.os }}, ${{ matrix.units }} units)
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
         include:
-          - {os: windows-2025, build: library, threads: 1, lto: "off"}
-          - {os: windows-2025, build: library, threads: 4, lto: "off"}
-          - {os: ubuntu-24.04, build: library, threads: 1, lto: "off"}
-          - {os: ubuntu-24.04, build: library, threads: 4, lto: "off"}
-          - {os: ubuntu-24.04, build: eternal, threads: 1, lto: "false"}
+          - {os: windows-2025, build: library, units: 256}
+          - {os: windows-2025, build: library, units: 4096}
+          - {os: ubuntu-24.04, build: library, units: 256}
+          - {os: ubuntu-24.04, build: library, units: 4096}
+          - {os: ubuntu-24.04, build: eternal, units: 256}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
     env:
-      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.units }}
       PROBE_BUILD: ${{ matrix.build }}
-      RUSTC_BOOTSTRAP: "1"
-      RUSTFLAGS: -Ztime-passes -Zthreads=${{ matrix.threads }}
     steps: &set-up
       - name: Use Git Bash for bash steps on Windows
         if: runner.os == 'Windows'
@@ -47,6 +48,9 @@ jobs:
 
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          # Not the merge with main: the three changes must apply to it.
+          ref: ${{ github.event.pull_request.head.sha }}
 
       - name: Add swap space for the heavy builds
         uses: ./.github/actions/zram-swap
@@ -65,13 +69,11 @@ jobs:
         if: matrix.change != ''
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          name: state-${{ matrix.build }}-${{ matrix.os }}
+          name: state-${{ matrix.build }}-${{ matrix.units }}-${{ matrix.os }}
           path: ${{ runner.temp }}/state
 
-      - name: Unpack the state and apply the pull request's change
+      - name: Unpack the state
         if: matrix.change != ''
-        env:
-          CHANGE: ${{ matrix.change }}
         run: |
           begin=$SECONDS
           state="$RUNNER_TEMP/state"
@@ -80,18 +82,13 @@ jobs:
           zstd -dc "$state/state.tar.zst" | tar -xf - -C target
           rm "$state/state.tar.zst"
           echo "PROBE unpack $((SECONDS - begin)) s"
-          if [ "$CHANGE" != none ]; then
-            curl -fsSL "https://github.com/$GITHUB_REPOSITORY/pull/$CHANGE.diff" -o change.diff
-            git apply --stat change.diff | tail -n 1
-            git apply change.diff
-          fi
 
       - name: Build with a record of time and memory
         run: |
           bash tools/ci/build_time_probe.sh
 
       - name: Pack the state
-        if: env.CARGO_PROFILE_RELEASE_INCREMENTAL == 'true' && matrix.change == ''
+        if: matrix.change == ''
         run: |
           du -sm target/release/incremental target/release/deps target/release | sed 's/^/PROBE MiB /'
           begin=$SECONDS
@@ -100,37 +97,17 @@ jobs:
           ls -l state.tar.zst | sed 's/^/PROBE /'
 
       - name: Hand the state over
-        if: env.CARGO_PROFILE_RELEASE_INCREMENTAL == 'true' && matrix.change == ''
+        if: matrix.change == ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: state-${{ matrix.build }}-${{ matrix.os }}
+          name: state-${{ matrix.build }}-${{ matrix.units }}-${{ matrix.os }}
           path: state.tar.zst
           if-no-files-found: error
           retention-days: 1
           compression-level: 0
 
-  state:
-    name: Full build that leaves its state (${{ matrix.build }}, ${{ matrix.os }})
-    timeout-minutes: 120
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - {os: windows-2025, build: library, lto: "off"}
-          - {os: ubuntu-24.04, build: library, lto: "off"}
-          - {os: ubuntu-24.04, build: eternal, lto: "false"}
-    runs-on: ${{ matrix.os }}
-    defaults:
-      run:
-        shell: bash
-    env:
-      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.lto }}
-      CARGO_PROFILE_RELEASE_INCREMENTAL: "true"
-      PROBE_BUILD: ${{ matrix.build }}
-    steps: *set-up
-
   rebuild:
-    name: Build of a change from that state (${{ matrix.build }}, ${{ matrix.os }}, change ${{ matrix.change }})
+    name: Changes ${{ matrix.change }} (${{ matrix.build }}, ${{ matrix.os }}, ${{ matrix.units }} units)
     needs: state
     if: ${{ !cancelled() }}
     timeout-minutes: 90
@@ -139,15 +116,18 @@ jobs:
       matrix:
         os: [windows-2025, ubuntu-24.04]
         build: [library, eternal]
-        change: ["1717", "1720"]
+        units: [256, 4096]
+        change: ["1717", "1723 1720"]
         exclude:
           - {os: windows-2025, build: eternal}
+          - {build: eternal, units: 4096}
     runs-on: ${{ matrix.os }}
     defaults:
       run:
         shell: bash
     env:
-      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.build == 'library' && 'off' || 'false' }}
-      CARGO_PROFILE_RELEASE_INCREMENTAL: "true"
+      CARGO_PROFILE_RELEASE_LTO: "off"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.units }}
       PROBE_BUILD: ${{ matrix.build }}
+      PROBE_CHANGES: ${{ matrix.change }}
     steps: *set-up
