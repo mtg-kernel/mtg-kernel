@@ -238,9 +238,10 @@ class RoutingTests(unittest.TestCase):
         return evaluate(self.groups, **{"matrix.os": system, "matrix.group": group, **context})
 
     def test_every_expression_that_reads_a_setting_is_found(self):
-        self.assertEqual(sorted(self.expressions), ["detect-changes", "eternal-integration-build", "limited-build",
+        self.assertEqual(sorted(self.expressions), ["detect-changes", "eternal-integration-build", "eternal-lib-build", "limited-build",
                                                     "python-env-build", "python-tests",
-                                                    "rust-eternal-integration-parts", "rust-limited-groups",
+                                                    "rust-eternal-integration-parts", "rust-eternal-lib-parts",
+                                                    "rust-eternal-lib-rest", "rust-limited-groups",
                                                     "rust-test-groups", "rust-tests", "rust-workspace-lib-parts",
                                                     "workspace-lib-build"])
 
@@ -539,6 +540,9 @@ def shared_build_settings(block):
                 command.append(word)
                 continue
             args, command = command[:command.index("--")] if "--" in command else command, []
+            # The Eternal helper packages, runs and checks a prebuilt executable only.
+            if "python/tools/run_rust_eternal_lib.py" in args:
+                continue
             runner = any(re.search(r"run_rust_\w+\.py$", item) for item in args)
             after_cargo = args[args.index("cargo") + 1:] if "cargo" in args else []
             if not runner and not {"build", "test", "run", "check", "clippy", "bench", "rustc"} & set(after_cargo):
@@ -563,8 +567,8 @@ def matrix_groups(block):
 
 # A use of an artifact action, quoted or not.
 ARTIFACT_USE = re.compile(r"""uses:\s*["']?(actions/(?:upload|download)-artifact@[^\s"']+)""")
-# The Eternal groups in rust-test-groups. The integration suites and examples use the shared build.
-ETERNAL_GROUPS = {"eternal", "eternal-clippy"}
+# Only Clippy remains in rust-test-groups. The library and integration suites have separate builds.
+ETERNAL_GROUPS = {"eternal-clippy"}
 ETERNAL_PARTS = 8
 ETERNAL_JOBS = ("eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory")
 # The workspace library tests (the workspace-lib group of the matrix until 2026-11-24): each job and the job after it.
@@ -698,7 +702,7 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("eternal_registry_follows_the_pauper_and_standard_ids", integration.split())
 
     def test_popular_and_the_split_eternal_groups_are_required(self):
-        gate = job_block("rust-tests", "eternal-integration-build")
+        gate = job_block("rust-tests", "eternal-lib-build")
         report = WORKFLOW.read_text(encoding="utf-8").split("\n  post-merge-report:\n", 1)[1]
         for group, job, following in (("popular", "rust-test-groups", "limited-build"),
                                       ("popular-clippy", "rust-test-groups", "limited-build"),
@@ -771,6 +775,42 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("name: eternal-integration-build-${{ matrix.os }}-${{ github.run_attempt }}", build)
         self.assertIn("pattern: eternal-integration-build-${{ matrix.os }}-*", parts)
 
+    def test_eternal_library_uses_the_integration_systems_and_gates_the_merge(self):
+        jobs = ("eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest", "eternal-lib-inventory")
+        build, parts, rest, inventory = [job_block(job, following) for job, following in
+                                         zip(jobs, jobs[1:] + ("eternal-integration-build",))]
+        integration = job_block("eternal-integration-build", "rust-eternal-integration-parts")
+        for key in ("    if:", "        os:"):
+            expected = next(line for line in integration.splitlines() if line.startswith(key))
+            for block in (build, parts, rest, inventory):
+                self.assertIn(expected, block)
+        self.assertEqual(matrix_groups(parts), ["eternal"])
+        self.assertEqual(matrix_groups(rest), ["eternal-rest"])
+        self.assertIn("steps: &eternal-steps", parts)
+        self.assertIn("steps: *eternal-steps", rest)
+        self.assertNotIn("        exclude:", parts)
+        self.assertIn("Use the newest build of this commit\n        id: eternal_binary", parts)
+        self.assertIn("mv executed.txt extra.txt", parts)
+        self.assertLess(parts.index("mv executed.txt extra.txt"), parts.index("Check infoset exports"))
+        self.assertIn("Check infoset exports with the Eternal catalog\n"
+                      "        if: ${{ !cancelled() && steps.eternal_binary.outcome == 'success' && "
+                      "matrix.group == 'eternal-rest' && runner.os == 'Linux' }}", parts)
+        self.assertIn("            executed.txt\n            extra.txt\n            other.json", parts)
+        self.assertIn("The Eternal test archive is missing or expired. Re-run all jobs.", parts)
+        self.assertIn("needs: [detect-changes, eternal-lib-build]", parts)
+        self.assertIn("needs: [detect-changes, eternal-lib-build, limited-build]", rest)
+        self.assertIn("needs: [detect-changes, eternal-lib-build, rust-eternal-lib-parts, rust-eternal-lib-rest]", inventory)
+        self.assertEqual(build.count("cargo test --release --locked -p mtg-kernel --features eternal-fixtures --lib"), 1)
+        self.assertNotIn("cargo test ", parts)
+        self.assertIn("MTG_CI_ETERNAL_BINARY=", parts)
+        self.assertEqual(build.count("scope: tests-eternal\n"), 2)
+        gate = job_block("rust-tests", "eternal-lib-build")
+        report = WORKFLOW.read_text(encoding="utf-8").split("\n  post-merge-report:\n")[1]
+        for job in jobs:
+            for block in (gate, report):
+                self.assertIn(job, re.search(r"^    needs: \[(.+)\]$", block, re.MULTILINE)[1].split(", "))
+            self.assertIn(f'test "${{{{ needs.{job}.result }}}}" = success', gate)
+
     def test_shared_build_settings_read_every_spelling(self):
         # Quoted lists, repeated and short flags, continued lines and a second command on a line all count.
         for text in ('cargo test --release --features "a b" --lib',
@@ -798,7 +838,7 @@ class MatrixTests(unittest.TestCase):
         # A different setting makes Cargo rebuild the downloaded output. The job setting also
         # applies when a self-hosted runner builds its own copy, including on Linux arm64.
         def lto(block, system, group="", part=""):
-            self.assertNotIn("CARGO_PROFILE_RELEASE_LTO", block.split("\n    steps:\n", 1)[1])
+            self.assertNotIn("CARGO_PROFILE_RELEASE_LTO", block.split("\n    steps:", 1)[1])
             (value,) = re.findall(r"^      CARGO_PROFILE_RELEASE_LTO: (.+)$", block, re.MULTILINE)
             if value.startswith("${{"):
                 return evaluate(value[3:-2], **{"matrix.os": system, "matrix.group": group, "matrix.part": part})
@@ -808,6 +848,7 @@ class MatrixTests(unittest.TestCase):
         for system in ("ubuntu-24.04", "windows-2025"):
             for build, users, after in (
                     ("limited-build", "rust-limited-groups", "rust-tests"),
+                    ("eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest"),
                     ETERNAL_JOBS, LIBRARY_JOBS):
                 builder = job_block(build, users)
                 shards = job_block(users, after)
@@ -820,11 +861,12 @@ class MatrixTests(unittest.TestCase):
                             self.assertEqual(lto(shards, system, group), shared)
                     windows_lib = build == "workspace-lib-build" and system == "windows-2025"
                     self.assertEqual(shared, "off" if windows_lib else "false")
+            self.assertEqual(lto(job_block("rust-eternal-lib-rest", "eternal-lib-inventory"), system), "false")
             limited = job_block("limited-build", "rust-limited-groups")
             self.assertEqual(lto(limited, system, part="default-list"), "off")
             groups = job_block("rust-test-groups", "limited-build")
             for group in matrix_groups(groups):
-                self.assertEqual(lto(groups, system, group), "false" if group == "eternal" else "off")
+                self.assertEqual(lto(groups, system, group), "off")
         # The trainer shards restore the Linux workspace library's build cache, and its key includes the setting.
         trainer = job_block("trainer-tests", "python-tools-tests")
         self.assertIn("scope: tests-workspace-lib", trainer)
@@ -836,6 +878,7 @@ class MatrixTests(unittest.TestCase):
         # minutes instead of about 5.
         for build, users, after in (
                 ("eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory"),
+                ("eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest"),
                 ("limited-build", "rust-limited-groups", "rust-tests")):
             with self.subTest(build=build):
                 # The default-feature case list is compiled in a part of its own, which shares only the list.
@@ -978,7 +1021,7 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual([re.search(r"^    runs-on: (.+)$", block, re.MULTILINE).group(1) for block in blocks],
                          ["${{ matrix.os }}", "${{ matrix.os }}", "ubuntu-24.04"])
         # The Rust gate needs all three and requires each result; the post-merge report sees them.
-        gate = job_block("rust-tests", "eternal-integration-build")
+        gate = job_block("rust-tests", "eternal-lib-build")
         (needs,) = re.findall(r"^    needs: \[(.+)\]$", gate, re.MULTILINE)
         # Without always() a failed part would skip the gate, and a skipped check does not block a merge.
         self.assertTrue(re.search(r"^    if: (.+)$", gate, re.MULTILINE).group(1).startswith("always() && "))
@@ -1035,7 +1078,7 @@ class MatrixTests(unittest.TestCase):
                          ["${{ matrix.os }}", "${{ matrix.os }}", "ubuntu-24.04"])
         # The Rust gate needs all three and requires each result wherever they run; the post-merge report
         # sees them.
-        gate = job_block("rust-tests", "eternal-integration-build")
+        gate = job_block("rust-tests", "eternal-lib-build")
         (needs,) = re.findall(r"^    needs: \[(.+)\]$", gate, re.MULTILINE)
         gate_condition = re.search(r"^    if: (.+)$", gate, re.MULTILINE).group(1)
         self.assertTrue(gate_condition.startswith("always() && "))

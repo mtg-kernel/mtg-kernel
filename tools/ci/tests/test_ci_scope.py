@@ -47,7 +47,8 @@ class TableTests(unittest.TestCase):
 
     def test_the_whole_set_jobs_run_for_all_and_never_for_an_unrelated_scope(self):
         jobs = workflow()["jobs"]
-        for job in ("rust-test-groups", "rust-tests", "eternal-integration-build", "rust-eternal-integration-parts",
+        for job in ("rust-test-groups", "rust-tests", "eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest",
+                    "eternal-lib-inventory", "eternal-integration-build", "rust-eternal-integration-parts",
                     "eternal-integration-inventory", "workspace-lib-build", "rust-workspace-lib-parts",
                     "workspace-lib-inventory"):
             self.assertIn("needs.detect-changes.outputs.checks == 'all'", jobs[job]["if"])
@@ -235,6 +236,7 @@ SAME_CHANGE = [WEBSITE + ["tools/ci/hosted_fallback.py"], ["tools/ci/hosted_fall
                WEBSITE + [".github/workflows/ci.yml"], WEBSITE + [".github/workflows/s-transformer-v1.yml"],
                WEBSITE + ["data/eternal_v1/cards.json"]] + [WEBSITE + other for other in OTHERS] + OTHERS
 RUST_SET = {"rust-quality", "rust-test-groups", "limited-build", "rust-limited-groups", "rust-tests",
+            "eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest", "eternal-lib-inventory",
             "eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory",
             "workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory"}
 PYTHON_SET = {"python-env-build", "python-tests"}
@@ -786,6 +788,7 @@ class DispatchCompositionTests(unittest.TestCase):
 # website files runs. The base ran the whole Rust set in every row with a website file only because the website
 # path had no scope; the reductions are intended.
 R = frozenset({"rust-quality", "rust-test-groups", "limited-build", "rust-limited-groups", "rust-tests",
+               "eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest", "eternal-lib-inventory",
                "eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory",
                "workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory"})
 P = frozenset({"python-env-build", "python-tests"})
@@ -915,6 +918,8 @@ FROZEN_RELEVANCE = [
     ("python/tools/rust_case_seconds.json", True, True, "pr"),
     ("python/tools/rust_case_timeout_seconds.json", True, True, "pr"),
     ("python/tools/rust_limited_only_known_failures.json", True, True, "pr"),
+    ("python/tools/rust_eternal_only_known_failures.json", True, True, "pr"),
+    ("python/tools/run_rust_eternal_lib.py", True, True, "pr"),
     ("python/tools/rust_limited_shared_known_failures.json", True, True, "pr"),
     ("python/tools/run_rust_integration_tests.py", True, True, "pr"),
     ("python/tools/rust_integration_module_seconds.json", True, True, "pr"),
