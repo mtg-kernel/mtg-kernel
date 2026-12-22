@@ -115,7 +115,7 @@ jobs:
       mac_groups: ${{ steps.mac.outputs.groups }}
       python_relevant: ${{ steps.classify.outputs.python_relevant }}
       rust_relevant: ${{ steps.classify.outputs.rust_relevant }}
-      # full: every group on both systems. pr: the pull request set (Windows
+      # full: every group on its supported systems. pr: the pull request set (Windows
       # only for the workspace, native Store and Python suites).
       # windows-complement: only the Windows groups the pr set leaves out.
       # windows-pr and windows-full: only the Windows part of pr or full, set
@@ -298,7 +298,7 @@ jobs:
           MAC_SLOTS: ${{ vars.MTG_CI_MAC_SLOTS || '3' }}
           # Same tests and outcomes on Linux arm64 as hosted at b36c5aefe
           # (PR #876). Not here: groups that run Clippy with -D warnings
-          # (eternal-clippy, trace, saved-input have x86-only code),
+          # (eternal-clippy, popular-clippy, trace, saved-input have x86-only code),
           # Eternal tests and examples (no arm64 parity check),
           # the workspace library tests (x86 state-hash and MXCSR pins; hosted
           # jobs of their own, never routed), cuda (four x86-only
@@ -353,6 +353,10 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      # Rust-only pull requests skip the Python shards that also run this guard.
+      - name: Check fixture coverage in CI
+        run: python3 -m unittest tools.ci.tests.test_runner_routing.MatrixTests.test_fixture_features_are_in_ci
 
       # The Limited Clippy step needs more than the runner's 16 GB: its two
       # whole-crate checks run at about 8.8 and 6.5 GB at once, and main
@@ -502,6 +506,8 @@ jobs:
           - standard
           - eternal
           - eternal-clippy
+          - popular
+          - popular-clippy
           - cuda
           - native-store
           - native-store-1
@@ -512,11 +518,11 @@ jobs:
         # native Store group, whose production writer is Windows-only code.
         # The other Windows groups never failed without Linux failing too
         # (2026-10-10 to 10-14), so they run on main, tags and manual
-        # dispatches, which still cover every group on both systems. A Windows
-        # complement dispatch runs exactly the Windows groups excluded here.
+        # dispatches. A Windows complement runs the remaining Windows groups.
+        # Popular runs only on Linux, so every set excludes it on Windows.
         # native-store-1 is a Windows-only part (see its step), so every Linux
         # set excludes it.
-        exclude: ${{ fromJSON((needs.detect-changes.outputs.scope == 'pr' || needs.detect-changes.outputs.scope == 'windows-pr') && '[{"os":"windows-2025","group":"standard"},{"os":"windows-2025","group":"eternal"},{"os":"windows-2025","group":"eternal-clippy"},{"os":"windows-2025","group":"cuda"},{"os":"windows-2025","group":"trace"},{"os":"windows-2025","group":"saved-input"},{"os":"windows-2025","group":"limited-store"},{"os":"ubuntu-24.04","group":"native-store-1"}]' || needs.detect-changes.outputs.scope == 'windows-complement' && '[{"os":"windows-2025","group":"workspace-targets"},{"os":"windows-2025","group":"native-store"},{"os":"windows-2025","group":"native-store-1"}]' || '[{"os":"ubuntu-24.04","group":"native-store-1"}]') }}
+        exclude: ${{ fromJSON((needs.detect-changes.outputs.scope == 'pr' || needs.detect-changes.outputs.scope == 'windows-pr') && '[{"os":"windows-2025","group":"popular"},{"os":"windows-2025","group":"popular-clippy"},{"os":"windows-2025","group":"standard"},{"os":"windows-2025","group":"eternal"},{"os":"windows-2025","group":"eternal-clippy"},{"os":"windows-2025","group":"cuda"},{"os":"windows-2025","group":"trace"},{"os":"windows-2025","group":"saved-input"},{"os":"windows-2025","group":"limited-store"},{"os":"ubuntu-24.04","group":"native-store-1"}]' || needs.detect-changes.outputs.scope == 'windows-complement' && '[{"os":"windows-2025","group":"popular"},{"os":"windows-2025","group":"popular-clippy"},{"os":"windows-2025","group":"workspace-targets"},{"os":"windows-2025","group":"native-store"},{"os":"windows-2025","group":"native-store-1"}]' || '[{"os":"windows-2025","group":"popular"},{"os":"windows-2025","group":"popular-clippy"},{"os":"ubuntu-24.04","group":"native-store-1"}]') }}
     # Linux groups use GitHub's hosted runners, which are free for this
     # public repository: the WSL runners can't be pinned to cores, so they
     # pause for any host reservation. Windows groups default to GitHub's
@@ -790,6 +796,38 @@ jobs:
           cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
           cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
 
+      - name: Lint the Popular catalog
+        if: matrix.group == 'popular-clippy'
+        env:
+          # The plain library and the test crate cannot fit side by side.
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          cargo clippy --release --locked -p mtg-kernel --lib --features popular-202612-fixtures -- -D warnings
+          cargo clippy --release --locked -p mtg-kernel --all-targets --features popular-202612-fixtures,m5-driver-fixtures -- -D warnings
+
+      # Separate Cargo calls keep the two whole-crate builds sequential while
+      # allowing parallel codegen within each. These are correctness tests.
+      - name: Run Popular library and integration tests
+        if: matrix.group == 'popular'
+        env:
+          CARGO_BUILD_JOBS: "4"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "0"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "64"
+          RUST_MIN_STACK: "16777216"
+        run: |
+          # Filters from the difference of the two --list outputs with
+          # popular-202612-fixtures vs eternal-fixtures, both with m5-driver-fixtures.
+          python python/tools/run_rust_lib_filters.py --features popular-202612-fixtures,m5-driver-fixtures --lib \
+            popular_ tablet copy_entry_v1::creature::tests:: \
+            shuffle_blocked_gamble_stops_at_the_random_discard \
+            a_revelation_turned_to_another_player_names_a_ceased_prepared_recall_again \
+            a_spider_sense_turned_from_a_trigger_names_a_ceased_prepared_recall
+          python python/tools/run_rust_lib_filters.py --features popular-202612-fixtures,m5-driver-fixtures --test eternal_integration \
+            popular_ eternal_registry_follows_the_pauper_and_standard_ids \
+            herald_preserves_the_gap_and_wide_announcements_for_march \
+            deluge_spends_both_mine_units_and_keeps_the_unused_tablet_unit_restricted \
+            ranger_captain_bars_stomp_but_leaves_the_giant_through_breach
+
       # Reuse the binary built for the native samples above.
       - name: Validate the eternal catalog
         if: matrix.group == 'eternal'
@@ -826,10 +864,7 @@ jobs:
             engine::t17_event_adapter_tests::selections::chain_of_vapor_ \
             engine::t17_r15_c1_tests::disruptor_flute_ \
             engine::t17_draw_continuation_tests::shanna_payment_ \
-            engine::t17_r15_a2_tests::eternal::upkeep_initiative_ \
-            engine::t17_r15_a2_tests::eternal::galvanic_relay_exile_ \
-            engine::t17_r15_a2_tests::eternal::highway_robbery_discard_ \
-            engine::t17_r15_a2_tests::eternal::paradise_return_ \
+            engine::t17_r15_a2_tests::eternal:: \
             engine::t17_r17_w1_tests::land_checkpoint_ \
             engine::t17_r13_preview_tests::quoted_target_walk_ \
             engine::t17_r13_preview_tests::deprive_detached_ \
@@ -840,14 +875,7 @@ jobs:
             engine::t17_r15_c1_tests::commandeer_ \
             engine::t17_r15_c1_tests::knowledge_ \
             engine::t17_r15_c1_tests::portent_paid_ \
-            engine::t17_r15_c2_tests::eternal::nacatl_avenger_crossing_ \
-            engine::t17_r15_c2_tests::eternal::regeneration_tap_ \
-            engine::t17_r15_c2_tests::eternal::spirit_guide_exile_ \
-            engine::t17_r15_c2_tests::eternal::pauper_ \
-            engine::t17_r15_c2_tests::eternal::shuffle_ \
-            engine::t17_r15_c2_tests::eternal::sideboard_ \
-            engine::t17_r15_c2_tests::eternal::suspend_exile_ \
-            engine::t17_r15_c2_tests::eternal::spider_man_copied_chapter_ \
+            engine::t17_r15_c2_tests::eternal:: \
             engine::t17_event_adapter_tests::resolution::rancid_earth_ \
             engine::t17_event_adapter_tests::resolution::sagittars_volley_ \
             engine::t17_event_adapter_tests::resolution::haunting_echoes_ \

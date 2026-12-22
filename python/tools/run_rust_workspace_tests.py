@@ -20,7 +20,9 @@ TIMING_TEST = "snapshot::tests::snapshot_clone_cost_is_bounded"
 # every target with `bench = true`, and the library has that by default, so
 # with it the targets part compiled and ran the library's unit tests a second
 # time (2026-11-16: all 3,841 test names of the lib part ran again there).
-PARTS = {"lib": ["--lib"], "targets": ["--bins", "--examples"]}
+# The JSON facade has only integration tests, picked up by default_named_targets.
+# Explicit --lib would still run an empty harness in every library shard.
+PARTS = {"lib": ["--exclude", "mtg-kernel-json", "--lib"], "targets": ["--bins", "--examples"]}
 NAMED_KINDS = {"test": "--test", "bench": "--bench"}
 # From this script to its own Cargo runner process: the part of the library's
 # tests to run ([index, count]), a file for the names of the binary's tests

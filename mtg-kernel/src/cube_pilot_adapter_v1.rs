@@ -23,7 +23,7 @@ use crate::card_def::KERNEL_CARDDB_HASH;
 use crate::cube_draft_v1::{game_decision_counter, Deck, GameCaps, GameEnd};
 use crate::cube_read_plan_v1::{sha256_hex, to_canonical_compact_json};
 use crate::cube_seat_v1::{
-    AttemptOutcome, AttemptSpec, ByNamePilot, ByNameReset, GamePilot, PilotSampleCounts,
+    AttemptOutcome, AttemptSpec, ByNamePilot, ByNameReset, GamePilot, HandRule, PilotSampleCounts,
     UniformPilot,
 };
 use crate::cube_training_driver_v1::{PilotPin, PilotProvider, TrainingDriverError};
@@ -635,6 +635,10 @@ impl<C: ByNameFastSessionCollector> ByNamePilot for D9GamePilot<C> {
 }
 
 impl<C: FastSessionCollector> GamePilot for D9GamePilot<C> {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         self.run_attempt(spec, caps, false)
     }
