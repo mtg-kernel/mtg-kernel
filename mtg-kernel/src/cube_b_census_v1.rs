@@ -781,8 +781,10 @@ mod tests {
         // The public entry uses the real lock: its boundary and its known numbers.
         let parse = |last: u64| parse_dealt_schedule(&schedule(last), "made-up", &A2_CAPS);
         assert!(parse(CUBE_RESERVED_FROM_V1 - 1).is_ok());
-        for (known, _) in crate::cube_seed_guard_v1::CUBE_KNOWN_SEEDS_V1 {
-            assert!(parse(known).is_ok(), "{known}");
+        for (first, last) in crate::cube_seed_guard_v1::CUBE_KNOWN_SEEDS_V1 {
+            for known in first..=last {
+                assert!(parse(known).is_ok(), "{known}");
+            }
         }
         let error = parse(CUBE_RESERVED_FROM_V1).unwrap_err();
         let start = format!("iteration 1 episode 0: game number {CUBE_RESERVED_FROM_V1} refused: ");
