@@ -1952,3 +1952,110 @@ fn cube_copies_stage_loses_its_kept_ability_to_a_woodland_copy() {
         }
     }
 }
+
+/// `land` became a copy of Volcanic Island through Stage's ability this
+/// turn. That lasts, and the ability stays: `actor` uses it again on their
+/// next turn. In the graveyard the card is `own` again.
+fn stage_copy_lasts(state: &mut GameState, actor: PlayerId, land: ObjectId, own: &str) {
+    let shown = |state: &GameState| state.objects.get(land).card_def;
+    assert_eq!(shown(state), id("Volcanic Island"));
+    pass_until(state, |state| state.active_player == actor.opponent());
+    assert_eq!(shown(state), id("Volcanic Island"), "{actor:?}: next turn");
+    next_own_main(state, actor);
+    assert_eq!(shown(state), id("Volcanic Island"), "{actor:?}: own turn");
+    assert!(!state.objects.get(land).tapped);
+    let kept = kept_ability_index(state, land);
+    assert_eq!(offered_with_two_mana(state, land), [kept], "{actor:?}");
+
+    let karakas = put(state, actor.opponent(), "Karakas", Zone::Battlefield);
+    pool(state, actor, &[], 2);
+    activate(state, land, kept, &[Target::Object(karakas)]);
+    settled(state);
+    assert_eq!(shown(state), id("Karakas"));
+
+    let mine = put(state, actor, "Strip Mine", Zone::Battlefield);
+    activate(state, mine, 0, &[Target::Object(land)]);
+    settled(state);
+    assert_eq!(zone(state, land), Zone::Graveyard);
+    assert_eq!(shown(state), id(own), "{actor:?}: its own card again");
+}
+
+/// Runs `stage_copy_lasts` on the game and on the same game loaded from a
+/// save. Both must end in the same state.
+fn stage_copy_lasts_live_and_reloaded(
+    mut state: GameState,
+    actor: PlayerId,
+    land: ObjectId,
+    own: &str,
+) {
+    let mut loaded = reload(&state);
+    stage_copy_lasts(&mut state, actor, land, own);
+    stage_copy_lasts(&mut loaded, actor, land, own);
+    assert_eq!(
+        serde_json::to_vec(&state).unwrap(),
+        serde_json::to_vec(&loaded).unwrap()
+    );
+}
+
+/// Stage's ability is on the stack when Woodland's ability, used in
+/// response, makes it a Baleful Strix. Stage's copy comes later and has no
+/// end, so it must not end with the turn.
+#[test]
+fn cube_copies_stage_copy_over_a_woodland_copy_does_not_end_at_cleanup() {
+    for actor in [P0, P1] {
+        let (mut state, stage, strix) = stage_as_woodland(actor);
+        let island = put(
+            &mut state,
+            actor.opponent(),
+            "Volcanic Island",
+            Zone::Battlefield,
+        );
+        let kept = kept_ability_index(&state, stage);
+        pool(&mut state, actor, &[], 2);
+        activate(&mut state, stage, kept, &[Target::Object(island)]);
+        finish_activation(&mut state, &[]);
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+        activate(&mut state, stage, 0, &[Target::Object(strix)]);
+        finish_activation(&mut state, &[]);
+        assert_eq!(state.stack.len(), 2);
+        // Both players pass, and Woodland's ability resolves first.
+        act(&mut state, Action::Pass);
+        act(&mut state, Action::Pass);
+        priority(&mut state);
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.objects.get(stage).card_def, id("Baleful Strix"));
+        settled(&mut state);
+        stage_copy_lasts_live_and_reloaded(state, actor, stage, "Thespian's Stage");
+    }
+}
+
+/// Woodland copies a Stage card and uses the ability it gained. The land it
+/// becomes has no end and "has this ability", although the card is not a
+/// Stage.
+#[test]
+fn cube_copies_woodland_as_stage_keeps_the_land_and_the_ability() {
+    for actor in [P0, P1] {
+        let mut state = plains();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+        for card in ["Baleful Strix", "Lightning Bolt"] {
+            put(&mut state, actor, card, Zone::Graveyard);
+        }
+        let stage = put(&mut state, actor, "Thespian's Stage", Zone::Graveyard);
+        let island = put(
+            &mut state,
+            actor.opponent(),
+            "Volcanic Island",
+            Zone::Battlefield,
+        );
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+        activate(&mut state, woodland, 0, &[Target::Object(stage)]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(woodland).card_def, id("Thespian's Stage"));
+        pool(&mut state, actor, &[], 2);
+        activate(&mut state, woodland, 0, &[Target::Object(island)]);
+        settled(&mut state);
+        stage_copy_lasts_live_and_reloaded(state, actor, woodland, "Shifting Woodland");
+    }
+}

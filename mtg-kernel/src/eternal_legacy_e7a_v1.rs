@@ -1340,6 +1340,7 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let face = state.objects.get(land).v4.face_index;
             become_copy(state, stage, copied, face);
             let host = live_link(state, stage);
+            crate::eternal_cube_c5c_v1::retire_woodland_copy(state, host);
             let hosts = &mut e7a_state(state).stage_hosts;
             if !hosts.contains(&host) {
                 hosts.push(host);
@@ -3423,19 +3424,23 @@ fn suspend(
 /// land, except it has this ability" while it is a copy: the ability, if
 /// `object` is a Stage copy on the battlefield. Shifting Woodland's copy has
 /// no such exception, so while that is the newer one the ability is gone.
+/// The permanent need not be a Stage card: a Woodland that was a copy of
+/// Stage keeps the ability in the same way once it has used it.
 pub(crate) fn retained_stage_ability(
     state: &GameState,
     object: ObjectId,
 ) -> Option<crate::card_def::ActivatedAbilityDef> {
-    let record = &read_state(state)?.copies[copy_index(state, object)?];
+    let e7a = read_state(state)?;
+    let record = &e7a.copies[copy_index(state, object)?];
     if crate::eternal_cube_c5c_v1::is_woodland_copy(state, record.host) {
         return None;
     }
-    let def = CARD_DEFS.get(usize::from(record.card_def))?;
-    if def.name != THESPIANS_STAGE {
+    let own = CARD_DEFS.get(usize::from(record.card_def))?;
+    if own.name != THESPIANS_STAGE && !e7a.stage_hosts.contains(&record.host) {
         return None;
     }
-    def.activated_abilities.first().copied()
+    let stage = CARD_DEFS.get(usize::from(card_id_by_name(THESPIANS_STAGE)?))?;
+    stage.activated_abilities.first().copied()
 }
 
 /// The retained ability of a stack item activated by a Stage copy, whose

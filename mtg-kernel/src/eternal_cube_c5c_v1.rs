@@ -427,6 +427,16 @@ pub(crate) fn is_woodland_copy(state: &GameState, host: ObjectLinkV4) -> bool {
     read_state(state).is_some_and(|c5c| c5c.woodland_copies.contains(&host))
 }
 
+/// A newer copy with no end replaced the Woodland copy on `host`, so cleanup
+/// has nothing to end there.
+pub(crate) fn retire_woodland_copy(state: &mut GameState, host: ObjectLinkV4) {
+    if is_woodland_copy(state, host) {
+        c5c_state(state)
+            .woodland_copies
+            .retain(|&link| link != host);
+    }
+}
+
 /// The beginning of a cleanup step: Shifting Woodland copies end ("until end
 /// of turn"), and a Necromancy cast at instant speed this turn is sacrificed
 /// by a trigger ("at the beginning of the next cleanup step").
