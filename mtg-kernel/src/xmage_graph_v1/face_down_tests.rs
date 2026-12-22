@@ -106,7 +106,7 @@ impl Play {
     }
 
     /// To the first main phase of `player`'s own next turn.
-    fn to_main_phase(&mut self, player: PlayerId) {
+    fn reach_main_phase(&mut self, player: PlayerId) {
         assert_ne!(self.state.active_player, player);
         self.run(|state, decision| {
             state.active_player == player
@@ -284,7 +284,7 @@ fn manifested(blind: PlayerId, card: &str) -> Play {
     let mut play = Play::new(looker);
     play.put(looker, "Abhorrent Oculus", Zone::Battlefield);
     play.card = play.put_on_top(looker, card);
-    play.to_main_phase(blind);
+    play.reach_main_phase(blind);
     let live = play.state.objects.get(play.card);
     assert_eq!(live.zone, Zone::Battlefield);
     assert!(live.v4.face_down_v1.is_some());
@@ -387,7 +387,7 @@ fn issue1724_paying_for_ward_does_not_name_the_face_down_creature() {
         let looker = blind.opponent();
         let mut play = manifested(blind, card);
         let collar = play.put(blind, "Basilisk Collar", Zone::Battlefield);
-        play.to_main_phase(looker);
+        play.reach_main_phase(looker);
         let aura = play.put(looker, "Sheltered by Ghosts", Zone::Hand);
         play.mana(looker, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
         play.act(Action::CastSpell(aura));
@@ -475,7 +475,7 @@ fn issue1724_a_card_exiled_by_headliner_scarlett_looks_the_same_to_the_opponent(
         let mut play = Play::new(blind);
         play.put(looker, "Headliner Scarlett", Zone::Battlefield);
         play.card = play.put_on_top(looker, card);
-        play.to_main_phase(looker);
+        play.reach_main_phase(looker);
         assert_eq!(play.state.objects.get(play.card).zone, Zone::Exile);
         play.look_both("Headliner Scarlett's exile", (looker, true), false);
         play
@@ -498,7 +498,7 @@ fn issue1724_a_card_hidden_by_shelldock_isle_is_shown_only_with_the_isle() {
         assert_eq!(play.state.objects.get(play.card).zone, Zone::Exile);
         play.look_both("Shelldock Isle's exile", (looker, true), false);
 
-        play.to_main_phase(blind);
+        play.reach_main_phase(blind);
         play.mana(
             blind,
             &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
