@@ -384,28 +384,29 @@ pub(crate) fn convoke_plan(
     }
     let pips_paid = !cost.pips.is_empty() && pip_payers.len() == cost.pips.len();
     let generic_payers = usize::from(cost.generic).min(available.len());
-    for generic_paid in (0..=generic_payers).rev() {
-        let mut tapped = if pips_paid {
-            pip_payers.clone()
-        } else {
-            Vec::new()
-        };
-        tapped.extend_from_slice(&available[..generic_paid]);
-        if tapped.is_empty() {
-            return None;
-        }
-        let remaining = Cost {
-            pips: if pips_paid { &[] } else { cost.pips },
-            generic: cost.generic - generic_paid as u8,
-            x_count: cost.x_count,
-        };
-        if let Some(plan) =
-            crate::mana::can_pay_excluding_sources(&remaining, 0, player, state, &tapped)
-        {
-            return Some((tapped, plan));
-        }
-    }
-    None
+    crate::mana::or_last_resort(
+        || {
+            (0..=generic_payers).rev().find_map(|generic_paid| {
+                let mut tapped = if pips_paid {
+                    pip_payers.clone()
+                } else {
+                    Vec::new()
+                };
+                tapped.extend_from_slice(&available[..generic_paid]);
+                if tapped.is_empty() {
+                    return None;
+                }
+                let remaining = Cost {
+                    pips: if pips_paid { &[] } else { cost.pips },
+                    generic: cost.generic - generic_paid as u8,
+                    x_count: cost.x_count,
+                };
+                crate::mana::can_pay_excluding_sources(&remaining, 0, player, state, &tapped)
+                    .map(|plan| (tapped, plan))
+            })
+        },
+        Option::is_some,
+    )
 }
 
 /// Cards whose leave-the-battlefield triggers read their last-known power.

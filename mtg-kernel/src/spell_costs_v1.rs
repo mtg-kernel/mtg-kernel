@@ -218,6 +218,13 @@ pub(super) struct SelectedSpellManaCostsV1 {
     /// Emerge from artifact (Crabomination, wave C9a): reduces generic mana by
     /// the sacrificed artifact's mana value.
     pub(super) emerge_artifact: bool,
+    /// This quote makes no last try, for one of three reasons. The player
+    /// still has to choose an amount, such as X or how often to replicate:
+    /// only a menu that checks each amount by itself, and the payment of the
+    /// chosen one, get a last try. Or the X menu has too many values for that,
+    /// and it offers every value up to the highest one. Or an optional
+    /// additional cost has a choice like those in `has_unchecked_choice`.
+    usual_search_only: bool,
 }
 
 impl SelectedSpellManaCostsV1 {
@@ -554,6 +561,17 @@ impl SelectedSpellManaCostsV1 {
         Some(payment)
     }
 
+    /// What `quote` finds, with a last try unless something that is chosen
+    /// later could make its payment impossible.
+    pub(super) fn search<T>(&self, quote: impl Fn() -> Option<T>) -> Option<T> {
+        let mut components = self.component_groups.iter().flat_map(|group| group.iter());
+        if self.usual_search_only || components.any(super::has_unchecked_choice) {
+            mana::without_last_resort(quote)
+        } else {
+            mana::or_last_resort(quote, Option::is_some)
+        }
+    }
+
     /// Determine the payment without changing state. Freeze this result before
     /// any nonmana sacrifice can remove a cost reducer. Reserved objects are
     /// unavailable as mana sources or as Delve cards.
@@ -567,7 +585,15 @@ impl SelectedSpellManaCostsV1 {
         reserved: &[ObjectId],
     ) -> Option<SpellManaPaymentV1> {
         let Some(power) = self.teamwork else {
-            return self.mana_payment_plan(x, player, state, increase, reduction, reserved);
+            let quote = || self.mana_payment_plan(x, player, state, increase, reduction, reserved);
+            // With convoke or improvise this is only the offer. The player
+            // then chooses what to tap, and the final payment taps the lands
+            // in another order. A last try here could offer a cast that no
+            // choice can finish.
+            if self.convoke {
+                return mana::without_last_resort(quote);
+            }
+            return self.search(quote);
         };
         // Teamwork: some untapped creatures with total power `power` or more
         // that the mana payment can do without. Creatures without positive
@@ -582,7 +608,9 @@ impl SelectedSpellManaCostsV1 {
         let plan = |chosen: &[ObjectId]| {
             self.teamwork_payment(x, player, state, (increase, reduction), reserved, chosen)
         };
-        teamwork_search(&candidates, &mut Vec::new(), i64::from(power), &plan, state)
+        self.search(|| {
+            teamwork_search(&candidates, &mut Vec::new(), i64::from(power), &plan, state)
+        })
     }
 
     /// The teamwork payment that taps `chosen`: their total power must reach
@@ -603,8 +631,8 @@ impl SelectedSpellManaCostsV1 {
         let mut excluded = reserved.to_vec();
         excluded.extend(chosen.iter().copied());
         let (increase, reduction) = generic_modifiers;
-        let mut payment =
-            self.mana_payment_plan(x, player, state, increase, reduction, &excluded)?;
+        let mut payment = self
+            .search(|| self.mana_payment_plan(x, player, state, increase, reduction, &excluded))?;
         payment.convoke_tapped = chosen.to_vec();
         Some(payment)
     }
@@ -948,6 +976,7 @@ fn selected_spell_mana_costs_with_escape(
         emerge_artifact: cfg!(feature = "eternal-fixtures")
             && method == CastMethodV4::Alternative
             && crate::eternal_cube_c9a_v1::is_emerge_artifact(definition.name),
+        usual_search_only: false,
     };
     match method {
         CastMethodV4::Normal => {
@@ -1328,6 +1357,21 @@ fn selected_spell_mana_costs_for_source_grant_v1(
         state,
         grant == Some(super::sphinx_lore_cast_v1::CostGrant::Breach),
     )?;
+    let wide_x = state
+        .objects
+        .try_get(source)
+        .is_some_and(|object| super::supports_wide_cast_x_v59(object.card_def, definition));
+    // Collect Evidence only exiles cards from the graveyard, which pay no
+    // mana. The others sacrifice or shrink a permanent.
+    let unchecked_choice = definition.optional_additional_cost.is_some_and(|kind| {
+        !matches!(
+            kind,
+            card_def::OptionalAdditionalCostDef::CollectEvidence { .. }
+        )
+    });
+    let open_amount =
+        !mana::checks_one_amount() && super::cast_amount_is_open(definition, source, state);
+    selected.usual_search_only = open_amount || wide_x || unchecked_choice;
     if state.engine.pending_cast.as_ref().is_some_and(|pending| {
         pending.spell == source
             && pending.cast_mode == Some(super::CastMode::Alternative)
@@ -1716,6 +1760,8 @@ pub(super) fn selected_spell_quote_with_grant_wide_x_v59(
     grant: Option<super::sphinx_lore_cast_v1::CostGrant>,
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<SpellManaPaymentV1> {
+    // Both ways to pay a mandatory cost count as one quote.
+    let _limit = mana::share_limit();
     let bitter = crate::eternal_legacy_e8a_v1::independent_life_choice(
         definition,
         source,
@@ -1839,6 +1885,9 @@ fn selected_spell_quote_branch_grant_v1(
     if meter.crossed() {
         return None;
     }
+    // Trying each object that could pay another cost of the spell, such as
+    // each land that Deprive could return, also counts as one quote.
+    let _limit = mana::share_limit();
     // Every route, including resolution-time permissions and X menus, uses
     // this quote. Evaluate cast restrictions with the selected form and X.
     #[cfg(feature = "eternal-fixtures")]

@@ -3,6 +3,9 @@
 use super::*;
 use ManaColor::{G, R, U};
 
+#[path = "payable_costs.rs"]
+mod payable_costs;
+
 fn growth_mountain(actor: PlayerId) -> (GameState, ObjectId) {
     let mut state = game(actor);
     let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
@@ -744,8 +747,8 @@ fn phyrexian_spell_quotes_agree_on_whether_life_can_replace_a_growth_tap() {
                     mana::can_pay_combined_spell(&[&cost], 0, actor, game, false).unwrap(),
                     expected
                 );
-                // Neither noncast planner can redirect the generic payment.
-                let other = (life >= 2).then_some(expected);
+                // A resolution payment tries the same redirect last.
+                let other = Some(expected);
                 assert_eq!(mana::can_pay(&cost, 0, actor, game), other);
                 assert_eq!(
                     mana::can_pay_owned(cost.pips, cost.generic, actor, game),
@@ -1725,7 +1728,7 @@ fn taxed_probe_retries_academys_blue_grant_when_life_cannot_pay_the_pip() {
                     mana::can_pay_combined_spell(&[&printed, &tax], 0, actor, game, false).unwrap(),
                     expected
                 );
-                let other = (life >= 2).then_some(expected);
+                let other = Some(expected);
                 assert_eq!(mana::can_pay(&total, 0, actor, game), other);
                 assert_eq!(
                     mana::can_pay_owned(total.pips, total.generic, actor, game),
@@ -1807,7 +1810,7 @@ fn unaffordable_phyrexian_life_cannot_drop_the_mountain_before_academys_grant() 
                     mana::can_pay_combined_spell(&[&cost], 0, actor, game, false).unwrap(),
                     expected
                 );
-                let other = (life >= 2).then_some(expected);
+                let other = Some(expected);
                 assert_eq!(mana::can_pay(&cost, 0, actor, game), other);
                 assert_eq!(
                     mana::can_pay_owned(cost.pips, cost.generic, actor, game),
@@ -1856,7 +1859,7 @@ fn untaxed_probe_recovers_academys_blue_grant_at_one_life() {
                     mana::can_pay_combined_spell(&[cost], 0, actor, game, false).unwrap(),
                     expected
                 );
-                let other = (life >= 2).then_some(expected);
+                let other = Some(expected);
                 assert_eq!(mana::can_pay(cost, 0, actor, game), other);
                 assert_eq!(
                     mana::can_pay_owned(cost.pips, cost.generic, actor, game),

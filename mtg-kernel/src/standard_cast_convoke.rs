@@ -308,18 +308,21 @@ pub(super) fn payment(
             None
         }
     }
-    let mut fallback = None;
-    let mana = assign(
-        state,
-        p,
-        chosen,
-        (pips, generic),
-        creature_spell,
-        &excluded,
-        &mut fallback,
-    )
-    .or(fallback)?
-    .plan;
+    let mana = selected(state, p)?
+        .search(|| {
+            let mut fallback = None;
+            assign(
+                state,
+                p,
+                chosen,
+                (pips.clone(), generic),
+                creature_spell,
+                &excluded,
+                &mut fallback,
+            )
+            .or(fallback)
+        })?
+        .plan;
     Some(SpellManaPaymentV1 {
         mana,
         convoke_tapped: excluded,
@@ -327,6 +330,7 @@ pub(super) fn payment(
     })
 }
 fn can_complete(state: &GameState, p: &PendingCast, prefix: &[EffectObjectBinding]) -> bool {
+    let _limit = mana::share_limit();
     if let Some(power) = teamwork(state, p) {
         return teamwork_can_complete(state, p, prefix, power);
     }

@@ -266,6 +266,49 @@ fn springheart_payment_stops_at_the_first_treasure_before_any_token() {
     }
 }
 
+/// Echo {3}{R} with three black, a full green pool and one Mountain under
+/// Wild Growth: a crossing in the payment must not also sacrifice Riders.
+#[test]
+fn issue1411_echo_payment_crossing_keeps_avalanche_riders() {
+    use crate::eternal_premodern_p2d_v1::{execute, P2dOpV1};
+    let mut state = world();
+    let riders = put(&mut state, P0, "Avalanche Riders", Zone::Battlefield);
+    let mountain = put(&mut state, P0, "Mountain", Zone::Battlefield);
+    let growth = put(&mut state, P0, "Wild Growth", Zone::Battlefield);
+    state.objects.get_mut(growth).v4.attached_to = Some(link(&state, mountain));
+    state.objects.get_mut(mountain).attachments.push(growth);
+    state.players[0].mana_pool = [0, 0, 3, 0, 255, 0];
+    let ctx = springheart_held(&state, riders).ctx;
+    let run = |s: &mut GameState| {
+        crate::step_bound_v1::with_resolving_source_v1(s, riders, |s| {
+            execute(&P2dOpV1::EchoPayV1, &ctx, s)
+        })
+    };
+    let made = |color| CommittedEvent::ManaAdded {
+        player: P0,
+        colors: vec![color],
+    };
+    // Two black and one green leave first. The crossing receipt stands.
+    for (receipt, pool) in [
+        (
+            CommittedEvent::Tap { object: mountain },
+            [0, 0, 1, 0, 254, 0],
+        ),
+        (made(ManaColor::R), [0, 0, 1, 1, 254, 0]),
+        (made(ManaColor::G), [0, 0, 1, 0, 255, 0]),
+    ] {
+        let ((fit, paid), (crossed, stopped)) =
+            at_bound(&state, riders, run, |event| *event == receipt);
+        assert_eq!(paid, Ok(()));
+        assert_eq!(fit.objects.get(riders).zone, Zone::Battlefield);
+        assert_eq!(fit.players[0].mana_pool, [0, 0, 1, 0, 255, 0]);
+        assert!(stopped.is_err(), "{receipt:?}: {stopped:?}");
+        assert_eq!(crossed.objects.get(riders).zone, Zone::Battlefield);
+        assert!(crossed.objects.get(mountain).tapped);
+        assert_eq!(crossed.players[0].mana_pool, pool, "{receipt:?}");
+    }
+}
+
 // ---------------------------------------------------------------------------
 // 96b7c8b05: Payment::commit stops after the group whose moves crossed.
 // ---------------------------------------------------------------------------

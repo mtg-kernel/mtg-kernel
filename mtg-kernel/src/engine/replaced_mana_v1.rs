@@ -293,6 +293,19 @@ fn taxed_tap_payment(
     output: ManaColor,
     printed: bool,
 ) -> Result<Option<mana::PaymentPlan>, &'static str> {
+    mana::or_last_resort(
+        || find_taxed_tap_payment(state, player, source, output, printed),
+        Result::is_ok,
+    )
+}
+
+fn find_taxed_tap_payment(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    output: ManaColor,
+    printed: bool,
+) -> Result<Option<mana::PaymentPlan>, &'static str> {
     // Quote the same tap-only cost as an immediate creature mana ability.
     // This includes Gloom and Gadgeteer, and exempts Peacekeeper and Zirda.
     let Some(cost) = activation_total_mana_cost_with_x(
