@@ -548,7 +548,7 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 
 /// The next choice a checked position offers, and how to answer it. `Settle`
 /// passes until the stack is empty. `Through` also answers every other choice,
-/// after it uses the card of the given name. `NextTurn` passes until the other
+/// after it uses the card of the given name. `PassTurn` passes until the other
 /// player's first main phase. Only Eternal builds have the cards for the last
 /// six.
 #[derive(Clone, Copy, Debug)]
@@ -563,7 +563,7 @@ pub(super) enum Next {
     BoltToken,
     UntapLand,
     Through(Option<&'static str>),
-    NextTurn,
+    PassTurn,
 }
 
 fn answer(session: &mut FastActorSessionV1, wanted: impl Fn(&Semantic) -> bool, at: &str) {
@@ -692,7 +692,7 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
             }
             panic!("{at}: the stack never emptied");
         }
-        Next::NextTurn => {
+        Next::PassTurn => {
             let player = session.game_state().active_player;
             for _ in 0..64 {
                 let state = session.game_state();
@@ -2938,7 +2938,6 @@ mod row_hashes {
     fn portent_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
         let mine = [
             PORTENT, PORTENT, "Island", "Mountain", "Island", "Mountain", "Island", "Mountain",
-            "Island", "Mountain",
         ];
         let theirs = [
             BOLT, BOLT, "Island", "Island", "Mountain", "Island", "Mountain",
@@ -2949,19 +2948,37 @@ mod row_hashes {
         cast(&mut state, me, (PORTENT, which), &blue, aim);
         let waits = shot("waits", &state, me, Next::Through(None));
         settle(&mut state);
-        let mut scheduled = shot("before the upkeep", &state, me, Next::NextTurn);
-        scheduled.3 = Other::Refused;
+        let mut scheduled = shot("before the upkeep", &state, me, Next::PassTurn);
+        let mut mana = state.clone();
+        float(&mut mana, me, &blue);
+        let mut again = shot("again", &mana, me, Next::Through(Some(PORTENT)));
         step_until(&mut state, |state| !state.stack.is_empty());
         let mut trigger = shot("the trigger waits", &state, me, Next::Through(None));
-        trigger.3 = Other::Refused;
-        settle(&mut state);
-        step_until(&mut state, |state| {
-            state.active_player == me && state.step == Step::Main1 && state.stack.is_empty()
-        });
-        float(&mut state, me, &blue);
-        let mut again = shot("again", &state, me, Next::Through(Some(PORTENT)));
-        again.3 = Other::Refused;
-        (vec![waits, scheduled, trigger, again], lists)
+        for shot in [&mut scheduled, &mut again, &mut trigger] {
+            shot.3 = Other::Refused;
+        }
+        (vec![waits, scheduled, again, trigger], lists)
+    }
+
+    /// Once the caster drew a card that Portent showed them, their own view is
+    /// refused too: the history still names all three.
+    #[test]
+    fn issue1691_portent_is_refused_after_its_draw() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (shots, lists) = portent_shots(me, 0);
+            let mut state = shots.last().unwrap().1.clone();
+            settle(&mut state);
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    assert_export_refused(
+                        export(&token_input(&state, viewer, &lists)),
+                        RefusalCodeV1::R2,
+                        "a EternalOwnedDrawV1 event names a hidden object",
+                        &format!("{me:?}, {mode}, {viewer:?}"),
+                    );
+                }
+            }
+        }
     }
 
     fn denial_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
@@ -2977,7 +2994,7 @@ mod row_hashes {
         cast(&mut state, me, (DENIAL, which), &BLUE_AND_ONE, bolt);
         let waits = shot("waits", &state, me, Next::Through(None));
         settle(&mut state);
-        let scheduled = shot("before the upkeep", &state, me, Next::NextTurn);
+        let scheduled = shot("before the upkeep", &state, me, Next::PassTurn);
         step_until(&mut state, |state| !state.stack.is_empty());
         assert_eq!(state.stack.len(), 2);
         let triggers = shot("the triggers wait", &state, me, Next::Through(None));
@@ -3124,7 +3141,7 @@ mod row_hashes {
         }
         let waits = shot("changed", &state, me, Next::Through(None));
         settle(&mut state);
-        let mut done = shot("finished", &state, me, Next::NextTurn);
+        let mut done = shot("finished", &state, me, Next::PassTurn);
         if card == PORTENT {
             done.3 = Other::Refused;
         }
