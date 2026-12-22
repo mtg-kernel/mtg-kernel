@@ -12158,19 +12158,10 @@ fn completable_next_targets_for(
     targets_chosen: &[Target],
     state: &GameState,
 ) -> Vec<Target> {
-    completable_next_targets_for_controller(spec, targets_chosen, state.priority_player, state)
-}
-
-fn completable_next_targets_for_controller(
-    spec: TargetSpec,
-    targets_chosen: &[Target],
-    controller: PlayerId,
-    state: &GameState,
-) -> Vec<Target> {
     completable_next_targets_for_controller_and_source(
         spec,
         targets_chosen,
-        controller,
+        state.priority_player,
         None,
         state,
     )
@@ -29042,39 +29033,18 @@ pub(crate) fn validate_pending_trigger(
     {
         return Err("pending trigger target prefix or contracts are malformed".to_string());
     }
+    // The same source the choice offered these targets from, or `None` for a
+    // trigger that chooses without one (an Initiative trigger).
+    let targeting_source = pending_trigger_targeting_source(pending, state);
     let mut prefix = Vec::new();
     for &target in &pending.targets {
-        let legal = if crate::frenzied_goblin_v1::is_owned(
-            pending
-                .source_contract
-                .map_or(source.card_def, |c| c.card_def),
-        ) || pending
-            .source_contract
-            .is_some_and(|source| crate::gorehorn_damage_v1::owns_definition(source.card_def))
-            || crate::faebloom_trick_v43::capture_of(&pending.effect).is_some()
-            || matches!(
-                expected,
-                TargetSpec::UpToTwoCardsInSingleGraveyard
-                    | TargetSpec::CreatureCardInOwnGraveyardManaValueAtMostSourcePower
-                    | TargetSpec::AnotherNonBearCreatureCardInOwnGraveyardManaValueAtMost(_)
-                    | TargetSpec::UpToOneOtherCreature
-                    | TargetSpec::AnotherAttackingCreature
-                    | TargetSpec::UpToOneOtherControlledPermanent
-                    | TargetSpec::UpToTwoOtherControlledCreatures
-                    | crate::eternal_sideboard_s1o_v1::EOWYN_TARGET
-                    | crate::eternal_cube_c7c_v1::SCALELORD_TARGET
-                    | crate::eternal_cube_c8c_v1::SKYDIVER_TARGET
-            ) {
-            completable_next_targets_for_controller_and_source(
-                expected,
-                &prefix,
-                pending.controller,
-                pending_trigger_targeting_source(pending, state),
-                state,
-            )
-        } else {
-            completable_next_targets_for_controller(expected, &prefix, pending.controller, state)
-        };
+        let legal = completable_next_targets_for_controller_and_source(
+            expected,
+            &prefix,
+            pending.controller,
+            targeting_source,
+            state,
+        );
         if !legal.contains(&target) {
             return Err("pending trigger carries an illegal target prefix".to_string());
         }
