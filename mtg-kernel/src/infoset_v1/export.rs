@@ -3172,22 +3172,32 @@ fn copy_record_field_v1(state: &GameState) -> Option<&'static str> {
 /// owner's decklist. For some cards the game keeps an entry after they have
 /// left, such as the name chosen for Pithing Needle, but replaces it when the
 /// same card is played again. An export would then tell the viewer which of
-/// the two cards was played. No basic land has such an entry.
+/// the two cards was played. A basic land has no such entry, unless it has
+/// been a copy. Then all lands of its name count, because a refusal for just
+/// that one land would tell it apart from the others.
 fn lost_equal_card_v1(
     state: &GameState,
     projection: &ProjectionV1,
     decklists: [&[u16]; 2],
 ) -> bool {
     use crate::card_def::{Supertype, CARD_DEFS};
+    let saved = state.standard_v1.iter();
+    let copies = saved.flat_map(|saved| saved.saved_copy_printings_v1());
+    let were_copies: BTreeSet<&str> = copies
+        .map(|(host, ..)| card_name(own_card_v1(state, host)))
+        .collect();
     state.objects.iter().any(|(id, object)| {
         let spans = &projection.objects[id.0 as usize].spans;
         if !spans.iter().any(|s| s.end.is_some_and(|end| !end.split)) {
             return false;
         }
         let card = &CARD_DEFS[usize::from(own_card_v1(state, id))];
+        if card.supertypes.contains(&Supertype::Basic) && !were_copies.contains(card.name) {
+            return false;
+        }
         let deck = decklists[object.owner.index()];
         let equal = deck.iter().filter(|&&other| card_name(other) == card.name);
-        !card.supertypes.contains(&Supertype::Basic) && equal.count() > 1
+        equal.count() > 1
     })
 }
 
