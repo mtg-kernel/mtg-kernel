@@ -12134,33 +12134,51 @@ fn activation_target_prefix_can_complete(
     targets_chosen: &[Target],
     state: &GameState,
 ) -> bool {
+    activation_target_prefix_valid(source, ability, targets_chosen, state)
+        && payable_prefix_can_complete(source, ability, targets_chosen, state)
+}
+
+fn activation_target_prefix_valid(
+    source: ObjectId,
+    ability: &ActivatedAbilityDef,
+    targets_chosen: &[Target],
+    state: &GameState,
+) -> bool {
     #[cfg(feature = "popular-202612-fixtures")]
     if !crate::popular_w07_v1::activation_allowed(state, source, ability) {
         return false;
     }
-    let max = usize::from(target_count(ability.target_spec));
-    if targets_chosen.len() > max {
-        return false;
-    }
-    let mut validated_prefix = Vec::with_capacity(targets_chosen.len());
-    for &target in targets_chosen {
-        if !payable_activation_legal_targets_for(source, ability, &validated_prefix, state)
-            .contains(&target)
-        {
-            return false;
-        }
-        validated_prefix.push(target);
-    }
-    if targets_chosen.len() >= usize::from(target_min_count(ability.target_spec)) {
+    targets_chosen.len() <= usize::from(target_count(ability.target_spec))
+        && targets_chosen.iter().enumerate().all(|(i, target)| {
+            payable_activation_legal_targets_for(source, ability, &targets_chosen[..i], state)
+                .contains(target)
+        })
+}
+
+// Only extend a validated prefix with a member of its own payable roster.
+// Nothing here changes the state, so that lookup already proved the new slot.
+fn payable_prefix_can_complete(
+    source: ObjectId,
+    ability: &ActivatedAbilityDef,
+    targets_chosen: &[Target],
+    state: &GameState,
+) -> bool {
+    let min = usize::from(target_min_count(ability.target_spec));
+    if targets_chosen.len() >= min {
         return true;
     }
-    payable_activation_legal_targets_for(source, ability, targets_chosen, state)
-        .into_iter()
-        .any(|candidate| {
-            let mut next = targets_chosen.to_vec();
-            next.push(candidate);
-            activation_target_prefix_can_complete(source, ability, &next, state)
-        })
+    if targets_chosen.len() >= usize::from(target_count(ability.target_spec)) {
+        return false;
+    }
+    let candidates = payable_activation_legal_targets_for(source, ability, targets_chosen, state);
+    if targets_chosen.len() + 1 == min {
+        return !candidates.is_empty();
+    }
+    candidates.into_iter().any(|candidate| {
+        let mut next = targets_chosen.to_vec();
+        next.push(candidate);
+        payable_prefix_can_complete(source, ability, &next, state)
+    })
 }
 
 fn completable_next_activation_targets_for(
@@ -12206,14 +12224,22 @@ fn ordinary_next_activation_targets(
     targets_chosen: &[Target],
     state: &GameState,
 ) -> Vec<Target> {
-    payable_activation_legal_targets_for(source, ability, targets_chosen, state)
-        .into_iter()
-        .filter(|candidate| {
+    let mut candidates =
+        payable_activation_legal_targets_for(source, ability, targets_chosen, state);
+    if candidates.is_empty()
+        || targets_chosen.len() >= usize::from(target_count(ability.target_spec))
+        || !activation_target_prefix_valid(source, ability, targets_chosen, state)
+    {
+        return Vec::new();
+    }
+    if targets_chosen.len() + 1 < usize::from(target_min_count(ability.target_spec)) {
+        candidates.retain(|candidate| {
             let mut next = targets_chosen.to_vec();
             next.push(*candidate);
-            activation_target_prefix_can_complete(source, ability, &next, state)
-        })
-        .collect()
+            payable_prefix_can_complete(source, ability, &next, state)
+        });
+    }
+    candidates
 }
 
 /// Printed modal indices whose target requirements can be completed in the
@@ -46182,6 +46208,7 @@ fn finish_crew(state: &mut GameState) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    mod activation_target_tests;
     #[cfg(feature = "eternal-fixtures")]
     mod ceased_prepared_recall_tests;
     mod manual_payment_v1_tests;
