@@ -939,7 +939,7 @@ fn producer_copies_export_through_damage() {
 mod departed {
     use super::*;
     use crate::infoset_v1::projection::ceased_copy_v1;
-    use crate::state::StackItemKind;
+    use crate::state::{StackItemKind, Step};
     use crate::trigger::sba_fixed_point;
 
     const SAGE: &str = "Sage of the Skies";
@@ -1350,8 +1350,13 @@ mod departed {
                     panic!("{at}: {:?}", out.state.stack);
                 };
                 assert!(copy.is_copy, "{at}");
-                let origin = out.state.objects.get(copy.source).spell_copy_origin;
-                assert_eq!(origin.map(|o| o.parent), Some(spell.source), "{at}");
+                let object = out.state.objects.get(copy.source);
+                let origin = object.spell_copy_origin.unwrap();
+                assert_eq!(origin.parent, spell.source, "{at}");
+                let native = state.objects.get(state.stack[1].source);
+                assert_eq!(object.owner, native.owner, "{at}");
+                let parent_owner = native.spell_copy_origin.unwrap().parent_owner;
+                assert_eq!(origin.parent_owner, parent_owner, "{at}");
             }
         }
         check(state, lists, label, next);
@@ -1566,6 +1571,68 @@ mod departed {
             let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
             assert_eq!(waiting, [copy, freeze, freeze], "the copy is at the bottom");
             check(&state, &lists, "the spell was cast again", Next::Priority);
+        }
+    }
+
+    /// Ragavan exiles the opponent's Grapeshot, and `me` casts it. The Storm
+    /// copy belongs to `me`, and the card it was made of to the opponent.
+    #[test]
+    fn issue1585_a_storm_copy_of_an_opponents_card_exports_and_resumes() {
+        const RAGAVAN: &str = "Ragavan, Nimble Pilferer";
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(
+                me,
+                &[RAGAVAN, "Mountain", "Island"],
+                &["Lightning Bolt", "Island", "Island", "Grapeshot"],
+            );
+            let mana = [(ManaColor::R, 1), (ManaColor::C, 1)];
+            float(&mut state, me, &mana);
+            let ragavan = hand_card(&state, me, card_id_by_name(RAGAVAN).unwrap());
+            act(&mut state, Action::CastSpell(ragavan)).unwrap();
+            // Dash gives it haste.
+            act(
+                &mut state,
+                Action::ChooseCastMode(engine::CastMode::Alternative),
+            )
+            .unwrap();
+            pass_until_stack_empty(&mut state);
+            loop {
+                let decision = advance_until_decision(&mut state);
+                if state.step == Step::Main2 {
+                    break;
+                }
+                let action = match decision {
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![ragavan]),
+                    Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+                    other => panic!("{other:?}"),
+                };
+                act(&mut state, action).unwrap();
+            }
+            let [shot] = state.exile[..] else {
+                panic!("{:?}", state.exile);
+            };
+            assert_eq!(state.objects.get(shot).owner, opponent);
+            float(&mut state, me, &mana);
+            float(&mut state, opponent, &[(ManaColor::R, 1)]);
+            act(&mut state, Action::CastSpell(shot)).unwrap();
+            act(&mut state, Action::ChooseTarget(Target::Player(opponent))).unwrap();
+            pass(&mut state, 2);
+            check(&state, &lists, "Storm retarget", Next::KeepTargets);
+            let copy = keep_target(&mut state, shot);
+            let object = state.objects.get(copy);
+            let parent_owner = object.spell_copy_origin.unwrap().parent_owner;
+            assert_eq!((object.owner, parent_owner), (me, opponent));
+            check_resolving_copy(&state, &lists, shot, "the Storm copy waits", Next::Settle);
+            pass(&mut state, 2);
+            assert!(ceased_copy_v1(&state, copy));
+            check(&state, &lists, "the Storm copy is gone", Next::Settle);
+            copies_are_gone(&state, &lists, &[copy], "the Storm copy is gone");
+            pass_until_stack_empty(&mut state);
+            assert_eq!(state.players[opponent.index()].life, 16);
+            assert!(state.players[opponent.index()].graveyard.contains(&shot));
+            check(&state, &lists, "Grapeshot resolved", Next::Priority);
         }
     }
 
