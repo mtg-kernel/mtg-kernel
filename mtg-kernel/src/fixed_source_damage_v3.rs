@@ -67,12 +67,26 @@ pub(crate) struct RemovalOwnerV3 {
 }
 
 fn firebrand_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) && *ENABLED.get_or_init(|| {
+        CARD_DEFS
+            .iter()
+            .any(|d| d.name == "Crystal Barricade" && d.is_executable())
+    })
+}
+
+#[test]
+fn catalog_check_firebrand_enabled_matches_plain_walk() {
+    let expected = cfg!(all(
         feature = "limited-fdn-fixtures",
         not(feature = "standard-magezero-fixtures")
     )) && CARD_DEFS
         .iter()
-        .any(|d| d.name == "Crystal Barricade" && d.is_executable())
+        .any(|d| d.name == "Crystal Barricade" && d.is_executable());
+    assert_eq!(firebrand_enabled(), expected);
 }
 pub(crate) fn printed_root() -> EffectOp {
     EffectOp::DealDamage {

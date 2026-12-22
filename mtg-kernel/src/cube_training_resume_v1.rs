@@ -20,7 +20,14 @@ const RUNNER_MARKER: &str = "runner-active.json";
 
 /// The OS releases the lock on exit. The file itself stays at a stable path.
 pub(super) struct RunLock {
-    _file: File,
+    file: File,
+}
+
+impl Drop for RunLock {
+    fn drop(&mut self) {
+        // A child between fork and exec can keep the open file description alive.
+        let _ = self.file.unlock();
+    }
 }
 
 impl RunLock {
@@ -65,11 +72,29 @@ impl RunLock {
         match file.try_lock() {
             // #1161 finding 4 (round 2): every open syncs the run root's
             // parent chain under the lock, whether or not it created the root.
-            Ok(()) => sync_parent_chain(root).map(|()| Self { _file: file }),
+            Ok(()) => {
+                let guard = Self { file };
+                sync_parent_chain(root)?;
+                Ok(guard)
+            }
             Err(TryLockError::WouldBlock) => Err(TrainingDriverError::RunAlreadyActive),
             Err(TryLockError::Error(error)) => Err(error.into()),
         }
     }
+}
+
+#[test]
+fn dropped_run_lock_releases_even_with_a_duplicate_handle() {
+    let root = std::env::temp_dir().join(format!("cube-run-lock-{}", std::process::id()));
+    let config = RunConfig::shakedown(&root, "lock", super::Segment::BuilderOnly);
+    let lock = RunLock::acquire(&config).unwrap();
+    // Stand in for a child that inherited the handle between fork and exec.
+    let duplicate = lock.file.try_clone().unwrap();
+    drop(lock);
+    let next = RunLock::acquire(&config).unwrap();
+    drop(next);
+    drop(duplicate);
+    fs::remove_dir_all(root).unwrap();
 }
 
 fn receipt_path(root: &Path, seq: u64) -> PathBuf {

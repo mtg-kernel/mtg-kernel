@@ -11330,13 +11330,26 @@ fn codegen(cards: &[CardJson]) -> String {
     writeln!(out).unwrap();
 
     // ---- name -> id --------------------------------------------------
+    // Stable sorting keeps the first definition for each exact spelling.
+    let mut by_name: Vec<_> = cards
+        .iter()
+        .enumerate()
+        .map(|(id, card)| (card.name.as_str(), id))
+        .collect();
+    by_name.sort_by_key(|&(name, _)| (name.len(), name));
+    by_name.dedup_by_key(|entry| entry.0);
     writeln!(out, "pub fn card_id_by_name(name: &str) -> Option<u16> {{").unwrap();
-    writeln!(out, "    match name {{").unwrap();
-    for (i, c) in cards.iter().enumerate() {
-        writeln!(out, "        {:?} => Some({i}),", c.name).unwrap();
+    writeln!(out, "    static BY_NAME: &[(&str, u16)] = &[").unwrap();
+    for (name, id) in by_name {
+        writeln!(out, "        ({name:?}, {id}),").unwrap();
     }
-    writeln!(out, "        _ => None,").unwrap();
-    writeln!(out, "    }}").unwrap();
+    writeln!(out, "    ];").unwrap();
+    writeln!(
+        out,
+        "    BY_NAME.binary_search_by_key(&(name.len(), name), |&(key, _)| (key.len(), key))"
+    )
+    .unwrap();
+    writeln!(out, "        .ok().map(|index| BY_NAME[index].1)").unwrap();
     writeln!(out, "}}").unwrap();
     writeln!(out).unwrap();
 

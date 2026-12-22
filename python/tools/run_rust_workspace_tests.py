@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 from run_rust_integration_tests import (MAX_COMMAND, SUITES, command_length, listed_tests, run_recorded,
                                         run_suite, suite_modules)
@@ -20,7 +21,9 @@ TIMING_TEST = "snapshot::tests::snapshot_clone_cost_is_bounded"
 # every target with `bench = true`, and the library has that by default, so
 # with it the targets part compiled and ran the library's unit tests a second
 # time (2026-11-16: all 3,841 test names of the lib part ran again there).
-PARTS = {"lib": ["--lib"], "targets": ["--bins", "--examples"]}
+# The JSON facade has only integration tests, picked up by default_named_targets.
+# Explicit --lib would still run an empty harness in every library shard.
+PARTS = {"lib": ["--exclude", "mtg-kernel-json", "--lib"], "targets": ["--bins", "--examples"]}
 NAMED_KINDS = {"test": "--test", "bench": "--bench"}
 # From this script to its own Cargo runner process: the part of the library's
 # tests to run ([index, count]), a file for the names of the binary's tests
@@ -156,6 +159,7 @@ def run_library_part(executable: str, index: int, count: int, executed_path: str
     selected = selections[index]
     command = [executable, "--skip", TIMING_TEST, *plan[index]]
     print(f"Running workspace library part {index}/{count}: {len(selected)} tests", flush=True)
+    started = time.monotonic()
     returncode, reported = run_recorded(command)
     # A passing process must have reported each of its tests (more than once
     # is a replayed line) and no test of another part. An ignored test reports
@@ -184,6 +188,7 @@ def run_library_part(executable: str, index: int, count: int, executed_path: str
                 print(f"The timing gate's output does not show {TIMING_TEST} alone passing", flush=True)
             failed += int(bool(gate) or not ran)
     record = {"shard": [index, count], "attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT") or 0),
+              "workspace_lib_seconds": round(time.monotonic() - started, 2),
               "listed": sorted(listed), "executed": sorted(executed), "failed": failed}
     Path(executed_path).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
     print(f"Workspace library part {index}/{count}: executed {len(executed)} of {len(listed)} tests, "

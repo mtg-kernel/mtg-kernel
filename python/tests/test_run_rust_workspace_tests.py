@@ -48,7 +48,7 @@ class WorkspacePartsTests(unittest.TestCase):
         self.assertEqual(workspace.named_targets(metadata), ["--test", "plain", "--bench", "speed"])
 
     def test_only_the_lib_part_selects_the_library_unit_tests(self):
-        self.assertEqual(workspace.PARTS["lib"], ["--lib"])
+        self.assertEqual(workspace.PARTS["lib"], ["--exclude", "mtg-kernel-json", "--lib"])
         self.assertFalse(LIBRARY_TEST_FLAGS & set(workspace.PARTS["targets"]))
 
     def run_part(self, part):
@@ -74,7 +74,8 @@ class WorkspacePartsTests(unittest.TestCase):
 
     def test_the_lib_part_selects_only_the_library(self):
         command = self.run_part("lib")
-        self.assertEqual(command[command.index("--workspace") + 1:], ["--lib", "--no-fail-fast"])
+        self.assertEqual(command[command.index("--workspace") + 1:],
+                         ["--exclude", "mtg-kernel-json", "--lib", "--no-fail-fast"])
 
 
 
@@ -82,7 +83,7 @@ TIMING = workspace.TIMING_TEST
 # Module names that are substrings of each other, a name inside another name, and the timing gate.
 LIBRARY = sorted(["alpha::one", "alpha::two", "beta_alpha::one", "gamma::slow", "gamma::slow_more", "delta::one",
                   "delta::two", "epsilon::one", "zeta::x::one", "zeta::y::one", "snapshot::tests::fast", TIMING])
-TIMES = {"gamma::slow": 300, "zeta::x::one": 40, "alpha::two": 30}
+TIMES = {"gamma::slow": 300, "zeta::x::one": 40, "alpha::two": 30, "delta::one": 12}
 
 
 def libtest(tests, swap=None):
@@ -194,16 +195,21 @@ class LibraryPartTests(unittest.TestCase):
             return code, json.loads(path.read_text(encoding="utf-8")), gates
 
     def test_the_parts_together_execute_every_listed_test_once(self):
-        records = []
-        for index in range(4):
-            code, record, gates = self.run_part(index)
-            self.assertEqual(code, 0)
-            self.assertEqual(record["failed"], 0)
-            # Only part 0 runs the timing gate, after its tests.
-            self.assertEqual(gates, [len(LIBRARY)] if index == 0 else [])
-            self.assertEqual(TIMING in record["executed"], index == 0)
-            records.append(record)
-        self.assertEqual(inventory.check(LIBRARY, records, 4), [])
+        for count in (2, 4, 6):
+            records = []
+            for index in range(count):
+                code, record, gates = self.run_part(index, count)
+                self.assertEqual(code, 0)
+                self.assertEqual(record["failed"], 0)
+                self.assertGreaterEqual(record["workspace_lib_seconds"], 0)
+                # Only part 0 runs the timing gate, after its tests.
+                self.assertEqual(gates, [len(LIBRARY)] if index == 0 else [])
+                self.assertEqual(TIMING in record["executed"], index == 0)
+                records.append(record)
+            self.assertEqual(inventory.check(LIBRARY, records, count), [])
+            self.assertTrue(any("no report" in error for error in inventory.check(LIBRARY, records[:-1], count)))
+            records[0]["executed"].remove(TIMING)
+            self.assertTrue(any("ran in no part" in error for error in inventory.check(LIBRARY, records, count)))
 
     def test_a_part_runs_its_filters_without_ignored_bodies(self):
         # --include-ignored (or --ignored) would run ignored bodies while the selected names, and so the
@@ -438,7 +444,8 @@ class LibraryRunnerTests(unittest.TestCase):
         self.assertEqual(check[-1], "--no-run")
         self.assertEqual(listing, check[:-1])
         self.assertEqual(listing, part)
-        self.assertEqual(listing[listing.index("--workspace"):], ["--workspace", "--lib"])
+        self.assertEqual(listing[listing.index("--workspace"):],
+                         ["--workspace", "--exclude", "mtg-kernel-json", "--lib"])
         self.assertEqual(listing_env[workspace.LIST_ENV], str(Path("tests.json").resolve()))
         self.assertEqual(json.loads(part_env[workspace.SHARD_ENV]), [3, 4])
         self.assertEqual(part_env[workspace.EXECUTED_ENV], str(Path("executed.json").resolve()))

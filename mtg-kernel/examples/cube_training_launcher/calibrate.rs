@@ -39,8 +39,8 @@ use mtg_kernel::cube_deck_signal_v1::{
 use mtg_kernel::cube_draft_v1::GameEnd;
 use mtg_kernel::cube_pilot_adapter_v1::D9PilotConfig;
 use mtg_kernel::cube_pod_runner_v1::{
-    execute_ring_games, AttemptTiming, FinalizedRingGame, PilotInfo, PilotKind, PodPilotSample,
-    RingGame, PILOT_PATH_SCHEMA_V1,
+    execute_ring_games, refuse_by_name_storage, AttemptTiming, FinalizedRingGame, PilotInfo,
+    PilotKind, PodPilotSample, RingGame, PILOT_PATH_SCHEMA_V1,
 };
 use mtg_kernel::cube_read_plan_v1::{
     sha256_hex, to_canonical_compact_json, to_canonical_pretty_json,
@@ -902,6 +902,7 @@ pub(crate) fn apply(
     host: &str,
     pilot: &(dyn GamePilot + Sync),
 ) -> ResultBox<CalibrationExecution> {
+    refuse_by_name_storage([pilot.hand_rule()])?;
     let decks: Vec<_> = plan
         .ring
         .decks
