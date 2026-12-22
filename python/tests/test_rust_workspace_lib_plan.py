@@ -7,6 +7,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools"
 if str(TOOLS) not in sys.path:
@@ -226,16 +227,29 @@ class SecondsFromLogTests(unittest.TestCase):
         self.assertEqual(plan.seconds_from_log(log(lines)), {"a": 70, "b": 10, "c": 80, "d": 5})
         self.assertEqual(plan.seconds_from_log(log(lines), locked=frozenset("abc")), {"a": 60, "b": 10, "c": 10, "d": 5})
 
-    def test_one_late_line_among_many_is_forgiven(self):
-        # Ten tests run for 90 s, each on its own thread. The last one starts when `a`, of 5 s, is done, but
-        # the line of `a` reaches the log 7 s late.
+    def test_one_late_line_among_many_leaves_the_doubtful_times_out(self):
+        # Ten tests run for 90 s, each on its own thread. `c` starts when `a`, of 5 s, is done, but the line
+        # of `a` reaches the log 7 s late.
         names = [f"b{index}" for index in range(10)]
         lines = ([(0, 12, "test a ... ok")]
                  + [(1, 0, f"test {name} has been running for over 60 seconds") for name in names]
                  + [(1, 5, "test c has been running for over 60 seconds")]
                  + [(1, 30, f"test {name} ... ok") for name in names] + [(1, 35, "test c ... ok")])
-        self.assertEqual(plan.seconds_from_log(log(lines), threads=11),
-                         {"a": 12, **dict.fromkeys(names, 90), "c": 90})
+        times = {"a": 12, **dict.fromkeys(names, 90), "c": None}
+        self.assertEqual(plan.seconds_from_log(log(lines), threads=11), times)
+        # Who held the lock when is not known either.
+        self.assertEqual(plan.seconds_from_log(log(lines), threads=11, locked=frozenset({"b3"})), {**times, "b3": None})
+
+    def test_a_refresh_needs_a_known_time_for_every_test(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            runs = [Path(tmp) / "1.log", Path(tmp) / "2.log"]
+            for run in runs:
+                run.write_text("\n".join(log([(0, 3, "test a ... ok")])))
+            with patch.object(plan, "seconds_from_log", side_effect=[{"a": None}, {"a": 3.0}]):
+                self.assertEqual(plan.median_seconds(runs, "Linux"), {"a": 3})
+            with patch.object(plan, "seconds_from_log", side_effect=[{"a": None}]):
+                with self.assertRaisesRegex(ValueError, "add another run: \\['a'\\]"):
+                    plan.median_seconds(runs[:1], "Linux")
 
     def test_colour_codes_and_a_second_process_are_ignored(self):
         lines = log(self.LINES)

@@ -224,14 +224,15 @@ SLOW = re.compile(r"^test (\S+) has been running for over 60 seconds$")
 
 
 def seconds_from_log(lines: Iterable[str], threads: int = THREADS,
-                     locked: frozenset[str] = frozenset()) -> dict[str, float]:
+                     locked: frozenset[str] = frozenset()) -> dict[str, float | None]:
     """Seconds of each test that ran in the first libtest process of a timestamped job log.
 
     libtest starts tests in name order whenever one of its threads frees, so the k-th test (counting from
     zero) starts when the (k - threads)-th result line arrives, and the first `threads` start with the run.
-    The "running for over 60 seconds" lines check the thread count: each must come 60 s after its start. On a
-    busy machine a single result line can reach the log late; libtest's own 60 seconds are right then.
+    The "running for over 60 seconds" lines check the thread count: each must come 60 s after its start.
     The time a test waited for the test lock is not its work and is left out.
+    On a busy machine a single result line can reach the log late. The test that seems to start with it then
+    has no known time in this log (None), and neither has any test that takes the lock.
     """
     from datetime import datetime
 
@@ -265,15 +266,14 @@ def seconds_from_log(lines: Iterable[str], threads: int = THREADS,
     off = [name for name, moment in slow.items() if abs(moment - begin[name] - 60) > 2]
     if len(off) * 10 > len(slow):
         raise ValueError(f"The log does not fit {threads} test threads: {off[:5]}")
-    begin.update({name: slow[name] - 60 for name in off})
     seconds, unlocked = {}, started
     for moment, name, status in done:
         if status == "ignored":
             continue
-        start = begin[name]
-        if takes_lock(name, locked):
+        start, holds = begin[name], takes_lock(name, locked)
+        if holds:
             start, unlocked = max(start, unlocked), moment
-        seconds[name] = moment - start
+        seconds[name] = None if off and (holds or name in off) else moment - start
     return seconds
 
 
@@ -310,7 +310,10 @@ def median_seconds(runs: list[Path], system: str) -> dict[str, float]:
         if run.is_dir() and (not parts or sorted(parts) != [(i, len(parts)) for i in range(len(parts))]):
             raise ValueError(f"{run} needs one log per part of a single run and system, got {parts}")
         for name, seconds in times.items():
-            samples.setdefault(name, []).append(seconds)
+            samples.setdefault(name, []).extend([] if seconds is None else [seconds])
+    unknown = sorted(name for name, values in samples.items() if not values)
+    if unknown:
+        raise ValueError(f"No log gives a time for {len(unknown)} test(s), add another run: {unknown[:5]}")
     return {name: median(values) for name, values in samples.items()}
 
 
