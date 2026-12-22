@@ -7369,7 +7369,14 @@ fn cube_copies_load_accepts_a_copy_of_the_front_face_over_the_back() {
             event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(cecil, 1));
             let host = if copied_by_saheeli {
                 let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
-                saheeli_copies(&mut state, saheeli, stone, cecil);
+                // Not `saheeli_copies`: it compares the two observation modes, and they
+                // name a permanent that shows its back face differently.
+                let targets = [stone, cecil].map(Target::Object);
+                activate(&mut state, saheeli, 0, &targets);
+                settle_with(&mut state, |_, decision| match decision {
+                    Decision::ChooseLegendPermanent { .. } => Action::ChooseLegendPermanent(stone),
+                    other => panic!("unexpected choice: {other:?}"),
+                });
                 stone
             } else {
                 cecil
