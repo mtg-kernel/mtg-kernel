@@ -22,7 +22,8 @@ use serde_json::{json, Value};
 /// trigger of Chandra, Hope's Beacon now follows its spell: the copy gets the
 /// last targets that Misdirection or Commandeer gave the spell, even if the
 /// spell has left the stack, and the player who cast the spell keeps the copy
-/// (#1331). What a response draws no longer counts as Brainstorm's own draws,
+/// (#1331). When a response resolves above a printed draw spell such as
+/// Brainstorm, what it draws no longer counts as that spell's own draws,
 /// which could halt the game (#1177).
 ///
 /// 92 ends the effect of Tishana's Tidebinder for good when it phases out

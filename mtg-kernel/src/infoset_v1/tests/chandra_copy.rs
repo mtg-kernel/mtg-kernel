@@ -86,9 +86,29 @@ fn snapshot(trigger: &StackItem) -> &StackItem {
     spell
 }
 
+/// P0 destroys Chandra with Blue Elemental Blast.
+fn destroy_chandra(state: &mut GameState, chandra: ObjectId) -> ObjectId {
+    let blast = cast(
+        state,
+        P0,
+        "Blue Elemental Blast",
+        &[(ManaColor::U, 1)],
+        Some(Target::Object(chandra)),
+    );
+    pass_both(state);
+    assert!(matches!(
+        advance_until_decision(state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    assert_eq!(state.objects.get(chandra).zone, Zone::Graveyard);
+    assert_eq!(state.objects.get(blast).zone, Zone::Graveyard);
+    blast
+}
+
 /// P0 has priority with Chandra's trigger on top of the stack. P0 has
-/// destroyed Chandra in response.
-fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
+/// destroyed Chandra in response. If `blast_first`, that was right after the
+/// theft, and the Blue Elemental Blast has been exiled since.
+fn waiting(theft: Theft, countered: bool, blast_first: bool) -> (GameState, [Vec<u16>; 2]) {
     let mut lists = [
         [
             "Chandra, Hope's Beacon",
@@ -155,6 +175,14 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
         ));
         issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(last)).unwrap();
     }
+    if blast_first {
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player: P0, .. }
+        ));
+        let blast = destroy_chandra(&mut state, chandra);
+        propose_and_commit(&mut state, ProposedEvent::zone_change(blast, Zone::Exile));
+    }
     if countered {
         assert!(matches!(
             advance_until_decision(&mut state),
@@ -187,14 +215,9 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { player: P0, .. }
     ));
-    cast(
-        &mut state,
-        P0,
-        "Blue Elemental Blast",
-        &[(ManaColor::U, 1)],
-        Some(Target::Object(chandra)),
-    );
-    pass_both(&mut state);
+    if !blast_first {
+        destroy_chandra(&mut state, chandra);
+    }
     assert!(matches!(
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { player: P0, .. }
@@ -319,7 +342,7 @@ fn check_copy(restored: &GameState, theft: Theft, at: &str) {
 
 #[test]
 fn issue1331_exports_of_a_waiting_chandra_trigger_load_and_make_the_copy() {
-    for (theft, countered) in [
+    let cases = [
         (Theft::None, true),
         (Theft::KeepsTarget, false),
         (Theft::KeepsTarget, true),
@@ -327,8 +350,21 @@ fn issue1331_exports_of_a_waiting_chandra_trigger_load_and_make_the_copy() {
         (Theft::TargetsCaster, true),
         (Theft::TargetsDepartedElves, true),
         (Theft::TargetsDepartedToken, true),
-    ] {
-        let (state, lists) = waiting(theft, countered);
+    ];
+    check_exports(&cases, false);
+}
+
+/// Another spell of the same owner left the stack between the cast of the
+/// stolen Bolt and its departure, and has moved since. Its departure names a
+/// placeholder too. Only its controller shows that it isn't the Bolt's.
+#[test]
+fn issue1331_an_export_tells_the_stolen_spell_from_one_that_left_first() {
+    check_exports(&[(Theft::KeepsTarget, true)], true);
+}
+
+fn check_exports(cases: &[(Theft, bool)], blast_first: bool) {
+    for &(theft, countered) in cases {
+        let (state, lists) = waiting(theft, countered, blast_first);
         check_copy(&state, theft, "the original game");
         let live = FastActorSessionV1::from_v3_fixture_state(state.clone());
         for (mode, export) in EXPORT_MODES {
@@ -357,6 +393,39 @@ fn issue1331_exports_of_a_waiting_chandra_trigger_load_and_make_the_copy() {
                         )),
                         "{at}"
                     );
+                }
+                if blast_first {
+                    let history = &restored.engine.event_history;
+                    let cast_at = history
+                        .iter()
+                        .position(|event| {
+                            matches!(
+                                event,
+                                CommittedEvent::PublishedCastIdentityV1 { receipt }
+                                    if receipt.stack_item_id == spell.v4.stack_item_id
+                            )
+                        })
+                        .expect("the Bolt's cast is recorded");
+                    let (placeholders, controllers): (Vec<_>, Vec<_>) = history
+                        .iter()
+                        .skip(cast_at)
+                        .filter_map(|event| match event {
+                            CommittedEvent::ZoneChange {
+                                object,
+                                from: Zone::Stack,
+                                controller_before,
+                                ..
+                            } => {
+                                let zone = restored.objects.get(*object).zone;
+                                Some((zone == Zone::Command, *controller_before))
+                            }
+                            _ => None,
+                        })
+                        .unzip();
+                    // Commandeer, Blue Elemental Blast, the Bolt and
+                    // Counterspell left in this order.
+                    assert_eq!(controllers, [P1, P0, P1, P0], "{at}");
+                    assert!(placeholders[1], "{at}");
                 }
                 if theft.departed_creature().is_some() {
                     // The record of the last target names a placeholder.
