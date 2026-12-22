@@ -46,7 +46,7 @@ Other tools make these. They may have any JSON layout and extra keys, and only t
 | Card list, `cube_list/v1` | `schema`, and `cards`: `{name, group}` in list order. No name twice, and none of the five basic land names |
 | Gaps, `cube_coverage_gaps/v1` | `schema`, and the name arrays `partial`, `fdn_only` and `missing`. Every name is on the list |
 | Removals | A plain array of names. Each once, in list order, all on the list. It may be empty |
-| Card IDs, `cube_card_ids/v1` | `schema`, `kernel_carddb_hash` (16 lower-case hexadecimal digits), and `cards`: `{name, card_id, is_land, has_definition}` for every list name in list order, then Plains, Island, Swamp, Mountain, Forest. `card_id` is 0 to 65,535, or null exactly when `has_definition` is false. No two names share a `card_id` |
+| Card IDs, `cube_card_ids/v1` | `schema`, `kernel_carddb_hash` (16 lower-case hexadecimal digits), and `cards`: `{name, card_id, is_land, has_definition}` for every list name in list order, then Plains, Island, Swamp, Mountain, Forest. `card_id` is 0 to 65,535, or null exactly when `has_definition` is false. No two names share a `card_id` that is not null |
 
 The example `cube_card_ids_v1` makes the last file.
 
@@ -114,7 +114,7 @@ One run of the program.
 | `source_commit` | 40 lower-case hexadecimal digits, or null in a rehearsal |
 | `executable_sha256` | Digest of the program's executable file, or null in a rehearsal |
 | `policy` | `{feature_contract_digest, parameters_sha256}`: the text and the digest that the kernel reports for the scoring policy |
-| `approvals` | As in `deal.json` |
+| `approvals` | Rows by the same rules as in `deal.json`. They may differ from the deal's |
 | `out_dir` | The run folder, as a path by the rules of section 1 |
 
 A `screen` and a `final` play every game of the deal. A `repeat` plays only index 0. A confirmation is always `final`. Every run has a permit and a run folder of its own.
@@ -127,11 +127,11 @@ What a stopped game means. Only the reader applies it. The permit binds its dige
 |---|---|
 | `status` | `draft` or `signed` |
 | `approval_sha256` | Null in a draft, else the digest of the signed text |
-| `classes` | An object with one entry for every class in section 5.3 except `natural`. Each value is `stop` or `void`. `broken_check` is always `void` |
+| `classes` | An object with one entry for every class in section 5.3 except `natural`. Each value is `stop` or `void`. `panic` and `broken_check` are always `void` |
 | `name_fields` | One or more of `cards`, `last_applied`, `last_sourced`, in that order. These fields name the cards of a stopped game |
 | `name_phases` | One or both of `screen`, `final`, in that order. Names are collected from these runs. Screens agree with each other, so one is enough |
 | `screen_workers` | The worker counts to compare, each 1 to 64, ascending, no value twice, at least one |
-| `repeats` | The number of repeat runs. It may be 0 |
+| `repeats` | The number of repeat runs, 0 to 64 |
 | `screen_count`, `final_count` | The number of games in each kind of deal, each 1 to 100,000 |
 
 The repository ships one draft, `survey_rules_draft.json`. Its counts suit the rehearsal.
@@ -227,10 +227,12 @@ The stages are `configure`, `reset`, `menu`, `score`, `draw`, `step`, `terminal`
 
 ### 5.4 What the program checks itself
 
-- **After the reset:** the values in `opening` (section 7.4).
-- **At each decision:** its numbers fit section 7.1, and the menu's length is its width and at least 1. Scoring did not change the open decision. There is one score per action, the policy's own choice is less than the width, and `pairs` has an even length. Each stream moved by exactly the words that section 5.2 allows.
-- **At the first decision outside the opening, and at a natural end:** `pregame_decisions` and `first_turn` are set and right.
-- **After each step:** the counters. The session's current response is the reply it gave. An ending carries the same counters and fits the table in section 7.1.
+- **After the reset:** the values in `opening` (section 7.4), and both counters are zero. If the first response is an ending, it fits the table in section 7.1.
+- **At each decision:** its numbers fit section 7.1, and the menu's length is its width and at least 1. Scoring did not change the open decision. There is one score per action, the policy's own choice is less than the width, and `pairs` has an even length. Each stream moved by exactly the words that section 5.2 allows. `pregame_decisions` and `first_turn` fit all menus so far, this one included, by the rule in section 7.4.
+- **After each step, before the choice is confirmed:** the counters. The session's current response is the reply it gave. An ending carries the same counters and fits the table in section 7.1. `pregame_decisions` and `first_turn` fit the menus, where the submitted choice counts as the next ledger row. At a natural end both are set.
+- **After a step error:** the counters, `pregame_decisions` and `first_turn` did not change. The session has no ending, or a `halted` one.
+
+None of these checks comes after a confirmed `terminal` reply.
 
 ## 6. The run folder
 
@@ -297,8 +299,7 @@ The class of a game decides which ending it has:
 | `terminal_halted` | `halted` |
 | `terminal_before_menu` | any of the table |
 | `step_error` | null, or `halted` if the error also ended the session |
-| `panic` | null, or any of the table |
-| `broken_check` | null, or whatever the session showed |
+| `panic`, `broken_check` | null, or whatever the session showed |
 | the other four | null |
 
 **Menu:** the session's actions in its own order. Each is the kernel's action object, with the tag `action_kind`. **`shown`** is the same menu in the form that the acting player's encoder sees, or null if that form is identical.
@@ -333,7 +334,7 @@ One row per confirmed choice.
 | `choices` | For the described decision. All null if there is none |
 | `counters`, `ending`, `streams` | The same values as in the game row |
 
-**Which decision it describes.** For `terminal_limit` and `terminal_halted` it is the last confirmed decision, the one whose answer ended the game. Its values equal the last ledger row. For `terminal_before_menu`, `refused_configuration` and `refused_session` there is none. For every other class it is the open decision that was never confirmed. It has no ledger row. A `panic` or `broken_check` can also come while no decision is open, such as right after the reset or after a `terminal` reply. Then there is none.
+**Which decision it describes.** For `terminal_limit` and `terminal_halted` it is the last confirmed decision, the one whose answer ended the game. Its values equal the last ledger row. For `terminal_before_menu`, `refused_configuration` and `refused_session` there is none. For every other class it is the open decision that was never confirmed. It has no ledger row. A `panic` or `broken_check` can also come before the first decision is open, and a `panic` also after a confirmed `terminal` reply. Then there is none.
 
 ### 7.4 Game row
 
@@ -344,7 +345,7 @@ One row per confirmed choice.
 | `episode` | The episode ID |
 | `starting_player` | 0 or 1, as in the decks row |
 | `ending` | The session's ending, or null. Section 7.1 says which |
-| `opening` | Null if the reset gave no session, else the object below |
+| `opening` | Null if the reset gave no session, or if a panic came before the program had read it. Else the object below |
 | `streams` | `{uniform, policy}`. `policy` is an array of two streams, seat 0 and then seat 1 |
 | `ledger_rows`, `ledger_sha256` | The number of this game's ledger rows, and the digest of those rows joined by 0x0A |
 
@@ -407,17 +408,17 @@ The given digest is the one that was recorded for the permit. `VERDICT` must not
 - **Each run against its permit:** the digests in `started.json`, the measured executable if the permit names one, the measured policy, `kernel_carddb_hash` against the card ID file, the pool in `start_checks.json` and both of its digests, and `games` and `workers` in `timing.json`.
 - **Runs together:** no two with the same permit digest. One purpose: `rehearsal`, or `confirmation` in that mode and `survey` in the other two. `draft` rules fit only a `rehearsal`. One rules file, policy, source commit, measured executable, card list, gap file, removal file, card ID file, pool and pair of limits. All screens and repeats use one deal. The final run uses another deal, and the two ranges do not overlap. The counts equal the rules file's counts.
 - **Rows:** every played index once and in order, `seed`, `episode`, `starting_player` and `library_sha256` from the decks row, and `opening`.
-- **Decisions:** steps from 0 without a gap, counters, every word and stream end, every drawn choice, `source`, `reply`, and the opening by actor and by menu (section 7.4). All score and value bits are finite 32-bit values. `policy_choice` only has to be less than `width`.
-- **Draws:** let `n` be the number of ledger rows. The uniform stream has `n` draws, or `n + 1` if a choice was drawn and not confirmed. Each policy stream has one draw per ledger row of its seat, and one more for the acting seat if the open decision was scored. In a `refusal_other` that one word may or may not be used. In a `panic` or `broken_check` the open decision may or may not have used its words, and the uniform word may be used although `drawn` is null.
-- **Class:** `stage`, `ending`, `choices`, `counters` and the described decision fit the class. For the three `terminal` classes `error` equals the ending's reason. In a refusal by the policy all three choices are null. In a `step_error` only `confirmed` is null. The last ledger row's `reply` is `terminal` in a `natural`, `terminal_limit` or `terminal_halted` game, either of the two in a `panic` or `broken_check`, and `decision` in every other class. In all earlier rows it is `decision`.
-- **A failed check:** a `broken_check` records what the failed check saw. So only the types are checked in its `opening` and `ending`, in `decision`, `menu` and `shown` of its open decision, and in `end` and `draws` of its streams. `refs`, `cards` and `cards_complete` still have to fit its menus.
-- **Cards:** it rebuilds `refs`, `cards`, `cards_complete` and both last actions from the menus. `name` must equal the card ID file's name for every ID that file has. For other IDs, and for `live_name`, only the type can be checked.
+- **Decisions:** steps from 0 without a gap, counters, every word and stream end, every drawn choice, `source`, `reply`, and the opening by actor and by menu (section 7.4). All score and value bits are finite 32-bit values. `policy_choice` only has to be less than `width`. `shown` is null, or it has as many actions as `menu` and differs from it.
+- **Draws:** let `n` be the number of ledger rows. The uniform stream has `n` draws, or `n + 1` if a choice was drawn and not confirmed. Each policy stream has one draw per ledger row of its seat, and one more for the acting seat if the open decision was scored. In a `refusal_other` that one word may or may not be used.
+- **Class:** `stage`, `ending`, `choices`, `counters` and the described decision fit the class. For the three `terminal` classes `error` equals the ending's reason. In a refusal by the policy all three choices are null. In a `step_error` only `confirmed` is null. The last ledger row's `reply` is `terminal` in a `natural`, `terminal_limit` or `terminal_halted` game, either of the two in a `panic`, and `decision` in every other class. In all earlier rows it is `decision`.
+- **A panic or a failed check:** a `panic` or `broken_check` records what the program saw at that moment, and it always makes the run void. So only the types of these values are checked, and no other rule of this section applies to them: `opening` and `ending`; `decision`, `menu`, `shown`, `input_digest` and `choices.drawn` of its open decision; `end` and `draws` of its streams. `submitted` is null or equal to `drawn`, and `confirmed` is null. `refs`, `cards` and `cards_complete` still have to fit its menus.
+- **Cards:** it rebuilds `refs`, `cards` and both last actions from the menus. `cards_complete` must be false if `menu` is null, if `refs` is not whole, or if it has a null `name` or `live_name`. It may be false in any other case too. `name` must equal the card ID file's name for every ID that file has. For other IDs, and for `live_name`, only the type can be checked.
 - **Screens and repeats:** all screens have the same bytes in the four files that depend only on the inputs. Each repeat has the same `start_checks.json`, and its rows equal the rows of index 0 in the screens.
 
 ### 8.2 The result
 
 - **`refused`**: any check failed. Exit code 2.
-- **`void`**: the evidence is sound, but a game's class is `void` in the rules, or a stopped game has `cards_complete` false, an `unknown` last action, or a last action whose source has a null name. A class without a menu always has `cards_complete` false, so it always makes the run void. Exit code 3.
+- **`void`**: the evidence is sound, but a game's class is `void` in the rules, or a stopped game has `cards_complete` false, an `unknown` last action, or a last action whose source has a null `name` or a null `live_name`. A class without a menu always has `cards_complete` false, so it always makes the run void. Exit code 3.
 - **`clean`**: neither. Exit code 0.
 
 A run can have several reasons. List them all as far as the files can be read. A refusal is reported before a void.
@@ -440,7 +441,7 @@ A run can have several reasons. List them all as far as the files can be read. A
 
 An entry in `names` is an array of `{name, on_list, games}`, ascending by name. `games` is the seeds of the stopped games that name the card in that field, ascending. `on_list` says whether the name is on the card list. For the two last-action fields, both `name` and `live_name` of the source count.
 
-Codes for a refusal: `digest`, `format`, `file_set`, `exit`, `lock`, `mismatch` (runs that do not belong together), `count`, `row_order`, `game`, `ledger`, `stream`, `class`, `cards`, `last_action`, `screen_differs`, `repeat_differs`, `width`. Codes for a void: `void_class`, `cards_incomplete` (also for a null name in a last action), `last_unknown`.
+Codes for a refusal: `digest`, `format`, `file_set`, `exit`, `lock`, `mismatch` (runs that do not belong together), `count`, `row_order`, `game`, `ledger`, `stream`, `class`, `cards`, `last_action`, `screen_differs`, `repeat_differs`, `width`. Codes for a void: `void_class`, `cards_incomplete` (also for a null `name` or `live_name` in a last action), `last_unknown`.
 
 ## 9. The rebuild
 
