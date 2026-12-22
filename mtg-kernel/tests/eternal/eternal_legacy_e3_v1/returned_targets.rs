@@ -1,0 +1,598 @@
+//! Misdirection and Commandeer after a target has left play (#1399). A
+//! permanent that left and came back is a new object (CR 400.7), even though
+//! it keeps its object id here.
+use super::chandra_copy::{checkpoint, compare_replay, snapshot, with_chandra};
+use super::*;
+use mtg_kernel::state::{StackItem, StackTargetContractV4};
+
+const SPELLS: [&str; 2] = ["Misdirection", "Commandeer"];
+
+fn row(state: &GameState, source: ObjectId) -> &StackItem {
+    state
+        .stack
+        .iter()
+        .find(|row| row.source == source)
+        .expect("the spell is on the stack")
+}
+
+/// The object incarnations that the targeting events of `spell` name.
+fn recorded(state: &GameState, spell: ObjectId) -> Vec<(ObjectId, u32)> {
+    let id = row(state, spell).v4.stack_item_id;
+    state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| match event {
+            event::CommittedEvent::Targeted {
+                target,
+                target_zone_change_count,
+                targeting_stack_item,
+                ..
+            } if *targeting_stack_item == id => Some((*target, *target_zone_change_count)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn lives(state: &GameState) -> [i32; 2] {
+    state.players.each_ref().map(|player| player.life)
+}
+
+/// `caster` casts `name` at the other player's Llanowar Elves, the only
+/// creature, and keeps priority.
+fn aim_at_elves(state: &mut GameState, caster: PlayerId, name: &str) -> (ObjectId, ObjectId) {
+    let elves = put(
+        state,
+        caster.opponent(),
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    let spell = put(state, caster, name, Zone::Hand);
+    pool(state, caster, &[ManaColor::R, ManaColor::W], 0);
+    cast(state, spell, &[Target::Object(elves)]);
+    priority(state);
+    (spell, elves)
+}
+
+/// The other player passes to the creature's controller, whose Ephemerate
+/// exiles and returns it. The active player has priority again.
+fn blink(state: &mut GameState, creature: ObjectId) {
+    let player = state.objects.get(creature).controller;
+    let before = state.objects.get(creature).zone_change_count;
+    act(state, Action::Pass);
+    let ephemerate = put(state, player, "Ephemerate", Zone::Hand);
+    pool(state, player, &[ManaColor::W], 0);
+    cast(state, ephemerate, &[Target::Object(creature)]);
+    pass_until(state, |state| {
+        state.objects.get(creature).zone_change_count == before + 2
+    });
+    assert_eq!(state.objects.get(creature).zone, Zone::Battlefield);
+}
+
+/// Gives `actor`, one of the two players, priority from the active player.
+fn give_priority(state: &mut GameState, actor: PlayerId) {
+    if state.active_player != actor {
+        act(state, Action::Pass);
+    }
+}
+
+/// Resolves `actor`'s `name` on `original`. Returns its first target menu and
+/// whether `actor` may finish instead, or `None` if it asks for no target.
+fn menu(
+    state: &mut GameState,
+    actor: PlayerId,
+    name: &str,
+    original: ObjectId,
+) -> Option<(Vec<Target>, bool)> {
+    let spell = put(state, actor, name, Zone::Hand);
+    pool(
+        state,
+        actor,
+        &[ManaColor::U; 2],
+        if name == "Commandeer" { 5 } else { 3 },
+    );
+    cast(state, spell, &[Target::Object(original)]);
+    pass_until(state, |state| {
+        // `pass_until` calls this with the next decision already reached.
+        match engine::advance_until_decision(&mut state.clone()) {
+            Decision::ChooseEffectTargets { .. } => true,
+            _ => state.objects.get(spell).zone != Zone::Stack,
+        }
+    });
+    match next(state) {
+        Decision::ChooseEffectTargets {
+            player,
+            source,
+            legal_targets,
+            can_finish,
+            ..
+        } => {
+            assert_eq!((player, source), (actor, spell));
+            Some((legal_targets, can_finish))
+        }
+        _ => None,
+    }
+}
+
+/// Gives the last target prompt `answer`, or finishes it without one.
+fn answer(state: &mut GameState, answer: Option<Target>, reload: bool) {
+    checkpoint(state, reload);
+    act(
+        state,
+        answer.map_or(Action::FinishEffectSelection, Action::ChooseEffectTarget),
+    );
+}
+
+/// The returned Elves are a new target for both cards. Only Commandeer lets the
+/// player keep the old one, by finishing without a choice.
+#[test]
+fn issue1399_a_returned_creature_can_be_chosen_as_the_new_target() {
+    for caster in [P0, P1] {
+        let mut game = first_main(caster);
+        let (bolt, elves) = aim_at_elves(&mut game, caster, "Lightning Bolt");
+        blink(&mut game, elves);
+        for (name, choice) in [
+            ("Misdirection", Some(Target::Object(elves))),
+            ("Commandeer", Some(Target::Object(elves))),
+            ("Commandeer", None),
+        ] {
+            for actor in [caster, caster.opponent()] {
+                let mut game = game.clone();
+                give_priority(&mut game, actor);
+                let old = row(&game, bolt).v4.target_contracts.clone();
+                assert_eq!(recorded(&game, bolt), [(elves, 0)]);
+                compare_replay(game, |state, reload| {
+                    let (offered, can_finish) =
+                        menu(state, actor, name, bolt).expect("a target menu");
+                    assert!(offered.contains(&Target::Object(elves)));
+                    assert_eq!(can_finish, name == "Commandeer");
+                    answer(state, choice, reload);
+                    priority(state);
+                    checkpoint(state, reload);
+                    let live = StackTargetContractV4::of_object(state, elves);
+                    assert_ne!(old, [live]);
+                    let bolt_row = row(state, bolt);
+                    assert_eq!(bolt_row.targets, [Target::Object(elves)]);
+                    if choice.is_some() {
+                        assert_eq!(bolt_row.v4.target_contracts, [live]);
+                        assert_eq!(recorded(state, bolt), [(elves, 0), (elves, 2)]);
+                    } else {
+                        assert_eq!(bolt_row.v4.target_contracts, old);
+                        assert_eq!(recorded(state, bolt), [(elves, 0)]);
+                    }
+                    settled(state);
+                    assert_eq!(
+                        state.objects.get(elves).zone,
+                        if choice.is_some() {
+                            Zone::Graveyard
+                        } else {
+                            Zone::Battlefield
+                        }
+                    );
+                    assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+                    assert_eq!(lives(state), [20, 20]);
+                });
+            }
+        }
+        // Nothing changes the target: Bolt misses the returned creature.
+        compare_replay(game, |state, reload| {
+            checkpoint(state, reload);
+            settled(state);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(elves).zone, Zone::Battlefield);
+            assert_eq!(state.objects.get(elves).damage, 0);
+            assert_eq!(lives(state), [20, 20]);
+        });
+    }
+}
+
+/// Misdirection has to pick another target. Commandeer may keep the target,
+/// and then nothing is recorded. A new controller doesn't make the creature a
+/// new object.
+#[test]
+fn issue1399_an_unchanged_target_is_still_the_same_target() {
+    for caster in [P0, P1] {
+        let mut game = first_main(caster);
+        let (bolt, elves) = aim_at_elves(&mut game, caster, "Lightning Bolt");
+        let mut stolen = game.clone();
+        let dominate = put(&mut stolen, caster, "Dominate", Zone::Hand);
+        pool(&mut stolen, caster, &[ManaColor::U; 2], 2);
+        cast(&mut stolen, dominate, &[Target::Object(elves)]);
+        if let Decision::ChooseEffectOption { source, .. } = next(&mut stolen) {
+            assert_eq!(source, dominate);
+            act(&mut stolen, Action::ChooseEffectOption(0));
+        }
+        pass_until(&mut stolen, |state| {
+            state.objects.get(dominate).zone != Zone::Stack
+        });
+        assert_eq!(stolen.objects.get(elves).controller, caster);
+        assert_eq!(stolen.objects.get(elves).zone_change_count, 0);
+        for game in [game, stolen] {
+            for name in SPELLS {
+                for actor in [caster, caster.opponent()] {
+                    let mut game = game.clone();
+                    give_priority(&mut game, actor);
+                    let old = row(&game, bolt).v4.target_contracts.clone();
+                    compare_replay(game, |state, reload| {
+                        let (offered, can_finish) =
+                            menu(state, actor, name, bolt).expect("a target menu");
+                        assert!(!can_finish);
+                        for player in [P0, P1] {
+                            assert!(offered.contains(&Target::Player(player)));
+                        }
+                        let keeps = offered.contains(&Target::Object(elves));
+                        assert_eq!(keeps, name == "Commandeer");
+                        if !keeps {
+                            return;
+                        }
+                        answer(state, Some(Target::Object(elves)), reload);
+                        priority(state);
+                        assert_eq!(row(state, bolt).v4.target_contracts, old);
+                        assert_eq!(recorded(state, bolt), [(elves, 0)]);
+                        checkpoint(state, reload);
+                        settled(state);
+                        assert_eq!(state.objects.get(elves).zone, Zone::Graveyard);
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// Swords to Plowshares with one creature in play. Misdirection has nothing
+/// else to choose until that creature leaves and comes back.
+#[test]
+fn issue1399_misdirection_changes_the_only_target_once_it_has_returned() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        let mut game = first_main(caster);
+        let (swords, elves) = aim_at_elves(&mut game, caster, "Swords to Plowshares");
+        let mut returned = game.clone();
+        blink(&mut returned, elves);
+        for (mut game, count) in [(game, 0), (returned, 2)] {
+            give_priority(&mut game, actor);
+            let old = row(&game, swords).v4.target_contracts.clone();
+            compare_replay(game, |state, reload| {
+                let offered = menu(state, actor, "Misdirection", swords);
+                if count == 0 {
+                    assert_eq!(offered, None);
+                    assert_eq!(row(state, swords).v4.target_contracts, old);
+                    assert_eq!(recorded(state, swords), [(elves, 0)]);
+                } else {
+                    assert_eq!(offered, Some((vec![Target::Object(elves)], false)));
+                    answer(state, Some(Target::Object(elves)), reload);
+                    priority(state);
+                    assert_eq!(recorded(state, swords), [(elves, 0), (elves, 2)]);
+                }
+                checkpoint(state, reload);
+                settled(state);
+                assert_eq!(state.objects.get(elves).zone, Zone::Exile);
+                assert_eq!(state.players[actor.index()].life, 21);
+            });
+        }
+    }
+}
+
+/// `caster` casts Kolaghan's Command: destroy the other player's Myr Enforcer
+/// and deal 2 damage to `damaged`, or to that Enforcer too. `caster` keeps
+/// priority.
+fn command(
+    state: &mut GameState,
+    caster: PlayerId,
+    damaged: Option<Target>,
+) -> (ObjectId, ObjectId) {
+    let enforcer = put(state, caster.opponent(), "Myr Enforcer", Zone::Battlefield);
+    let command = put(state, caster, "Kolaghan's Command", Zone::Hand);
+    pool(state, caster, &[ManaColor::B, ManaColor::R], 1);
+    cast(state, command, &[]);
+    act(state, Action::ChooseSpellMode(5));
+    let enforcer_target = Target::Object(enforcer);
+    for target in [enforcer_target, damaged.unwrap_or(enforcer_target)] {
+        choose_target(state, target);
+    }
+    priority(state);
+    (command, enforcer)
+}
+
+/// The other player passes to the creature's controller, who exiles it with
+/// Swords to Plowshares. The active player has priority again.
+fn exile_own(state: &mut GameState, creature: ObjectId) {
+    let player = state.objects.get(creature).controller;
+    act(state, Action::Pass);
+    let swords = put(state, player, "Swords to Plowshares", Zone::Hand);
+    pool(state, player, &[ManaColor::W], 0);
+    cast(state, swords, &[Target::Object(creature)]);
+    pass_until(state, |state| {
+        state.objects.get(creature).zone == Zone::Exile
+    });
+}
+
+/// Commandeer answers both slots of the Command with `targets`. `may_finish`
+/// says for each slot whether the player may leave its target instead.
+fn commandeer(
+    state: &mut GameState,
+    actor: PlayerId,
+    command: ObjectId,
+    targets: [Target; 2],
+    may_finish: [bool; 2],
+    reload: bool,
+) {
+    let mut prompt = menu(state, actor, "Commandeer", command).expect("the first slot");
+    for slot in [0, 1] {
+        let (offered, can_finish) = prompt.clone();
+        let target = targets[slot];
+        assert!(offered.contains(&target), "{target:?} not in {offered:?}");
+        assert_eq!(can_finish, may_finish[slot], "slot {slot}");
+        answer(state, Some(target), reload);
+        if slot == 0 {
+            prompt = match next(state) {
+                Decision::ChooseEffectTargets {
+                    legal_targets,
+                    can_finish,
+                    ..
+                } => (legal_targets, can_finish),
+                other => panic!("expected the second slot, got {other:?}"),
+            };
+        }
+    }
+    priority(state);
+    checkpoint(state, reload);
+}
+
+#[test]
+fn issue1399_commandeer_changes_only_the_slot_of_the_returned_creature() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        let mut game = first_main(caster);
+        let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+        let (command, enforcer) = command(&mut game, caster, Some(Target::Object(elves)));
+        blink(&mut game, elves);
+        give_priority(&mut game, actor);
+        let old = row(&game, command).v4.target_contracts.clone();
+        compare_replay(game, |state, reload| {
+            let targets = [enforcer, elves].map(Target::Object);
+            commandeer(state, actor, command, targets, [false, true], reload);
+            let live = StackTargetContractV4::of_object(state, elves);
+            assert_ne!(old[1], live);
+            assert_eq!(row(state, command).v4.target_contracts, [old[0], live]);
+            assert_eq!(
+                recorded(state, command),
+                [(enforcer, 0), (elves, 0), (enforcer, 0), (elves, 2)]
+            );
+            settled(state);
+            for destroyed in [enforcer, elves] {
+                assert_eq!(state.objects.get(destroyed).zone, Zone::Graveyard);
+            }
+        });
+    }
+}
+
+/// Both slots name an artifact that has left play. The first can only stay, and
+/// that doesn't stop the player from leaving the second alone too.
+#[test]
+fn issue1399_commandeer_may_leave_two_slots_with_one_departed_target() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        let mut game = first_main(caster);
+        let (command, enforcer) = command(&mut game, caster, None);
+        exile_own(&mut game, enforcer);
+        give_priority(&mut game, actor);
+        let old = row(&game, command).v4.target_contracts.clone();
+        compare_replay(game, |state, reload| {
+            let prompt = menu(state, actor, "Commandeer", command);
+            assert_eq!(prompt, Some((vec![Target::Object(enforcer)], false)));
+            answer(state, Some(Target::Object(enforcer)), reload);
+            assert!(matches!(
+                next(state),
+                Decision::ChooseEffectTargets {
+                    legal_targets,
+                    can_finish: true,
+                    ..
+                } if !legal_targets.contains(&Target::Object(enforcer))
+            ));
+            answer(state, None, reload);
+            priority(state);
+            checkpoint(state, reload);
+            assert_eq!(row(state, command).v4.target_contracts, old);
+            assert_eq!(recorded(state, command), [(enforcer, 0)]);
+            settled(state);
+            assert_eq!(state.players[caster.index()].life, 20);
+            // Swords to Plowshares gave its controller 4 life.
+            assert_eq!(state.players[actor.index()].life, 24);
+        });
+    }
+}
+
+/// The returned Enforcer is the only legal answer for the Command's first slot.
+/// The player can leave both targets alone, and the Command misses it, or aim at
+/// the new object and go on to the second slot.
+#[test]
+fn issue1399_commandeer_may_leave_the_first_of_two_targets_that_has_returned() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        let mut game = first_main(caster);
+        let (command, enforcer) = command(&mut game, caster, Some(Target::Player(actor)));
+        blink(&mut game, enforcer);
+        give_priority(&mut game, actor);
+        let old = row(&game, command).v4.target_contracts.clone();
+        compare_replay(game.clone(), |state, reload| {
+            let prompt = menu(state, actor, "Commandeer", command);
+            assert_eq!(prompt, Some((vec![Target::Object(enforcer)], true)));
+            answer(state, None, reload);
+            priority(state);
+            checkpoint(state, reload);
+            assert_eq!(row(state, command).controller, actor);
+            assert_eq!(row(state, command).v4.target_contracts, old);
+            assert_eq!(recorded(state, command), [(enforcer, 0)]);
+            settled(state);
+            assert_eq!(state.objects.get(enforcer).zone, Zone::Battlefield);
+            assert_eq!(state.players[actor.index()].life, 18);
+        });
+        compare_replay(game, |state, reload| {
+            let targets = [Target::Object(enforcer), Target::Player(actor)];
+            commandeer(state, actor, command, targets, [true, false], reload);
+            let live = StackTargetContractV4::of_object(state, enforcer);
+            assert_eq!(row(state, command).v4.target_contracts, [live, old[1]]);
+            assert_eq!(recorded(state, command), [(enforcer, 0), (enforcer, 2)]);
+            settled(state);
+            assert_eq!(state.objects.get(enforcer).zone, Zone::Graveyard);
+            assert_eq!(state.players[actor.index()].life, 18);
+        });
+    }
+}
+
+/// Swords to Plowshares has lost its target, and the only other creature is the
+/// new controller's own. That player doesn't have to aim at it (115.7d).
+#[test]
+fn issue1399_commandeer_may_leave_a_target_that_has_died() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        let mut game = first_main(caster);
+        let (swords, elves) = aim_at_elves(&mut game, caster, "Swords to Plowshares");
+        let enforcer = put(&mut game, actor, "Myr Enforcer", Zone::Battlefield);
+        act(&mut game, Action::Pass);
+        let bolt = put(&mut game, actor, "Lightning Bolt", Zone::Hand);
+        pool(&mut game, actor, &[ManaColor::R], 0);
+        cast(&mut game, bolt, &[Target::Object(elves)]);
+        pass_until(&mut game, |state| {
+            state.objects.get(elves).zone == Zone::Graveyard
+        });
+        give_priority(&mut game, actor);
+        let old = row(&game, swords).v4.target_contracts.clone();
+        compare_replay(game, |state, reload| {
+            let prompt = menu(state, actor, "Commandeer", swords);
+            assert_eq!(prompt, Some((vec![Target::Object(enforcer)], true)));
+            answer(state, None, reload);
+            priority(state);
+            checkpoint(state, reload);
+            assert_eq!(row(state, swords).v4.target_contracts, old);
+            assert_eq!(recorded(state, swords), [(elves, 0)]);
+            settled(state);
+            assert_eq!(state.objects.get(enforcer).zone, Zone::Battlefield);
+            assert_eq!(lives(state), [20, 20]);
+        });
+    }
+}
+
+/// The artifact has left play and there is no other. It stays the target that
+/// it was when the Command was cast, and only the damage moves.
+#[test]
+fn issue1399_commandeer_keeps_a_departed_target_beside_a_changed_one() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        let mut game = first_main(caster);
+        let (command, enforcer) = command(&mut game, caster, Some(Target::Player(actor)));
+        exile_own(&mut game, enforcer);
+        give_priority(&mut game, actor);
+        let old = row(&game, command).v4.target_contracts.clone();
+        compare_replay(game, |state, reload| {
+            let targets = [Target::Object(enforcer), Target::Player(caster)];
+            commandeer(state, actor, command, targets, [false; 2], reload);
+            assert_eq!(
+                row(state, command).v4.target_contracts,
+                [old[0], StackTargetContractV4::Player(caster)]
+            );
+            assert_eq!(
+                recorded(state, command),
+                [(enforcer, 0), (enforcer, 0)],
+                "a kept slot is recorded again with the changed one"
+            );
+            settled(state);
+            assert_eq!(state.objects.get(enforcer).zone, Zone::Exile);
+            assert_eq!(state.players[caster.index()].life, 18);
+            // Swords to Plowshares gave its controller 4 life.
+            assert_eq!(state.players[actor.index()].life, 24);
+        });
+    }
+}
+
+#[test]
+fn issue1399_chandra_copies_a_spell_aimed_at_the_returned_creature() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        let (mut game, chandra) = with_chandra(caster);
+        let (bolt, elves) = aim_at_elves(&mut game, caster, "Lightning Bolt");
+        blink(&mut game, elves);
+        give_priority(&mut game, actor);
+        for name in SPELLS {
+            compare_replay(game.clone(), |state, reload| {
+                let (offered, _) = menu(state, actor, name, bolt).expect("a target menu");
+                assert!(offered.contains(&Target::Object(elves)));
+                answer(state, Some(Target::Object(elves)), reload);
+                priority(state);
+                checkpoint(state, reload);
+                let [bolt_row, trigger] = state.stack.as_slice() else {
+                    panic!("expected Bolt and Chandra's trigger");
+                };
+                assert_eq!(snapshot(trigger), bolt_row);
+                let live = StackTargetContractV4::of_object(state, elves);
+                assert_eq!(bolt_row.v4.target_contracts, [live]);
+                assert!(matches!(
+                    settle(state),
+                    Some(Decision::ChooseEffectTargets {
+                        player,
+                        source,
+                        can_finish: true,
+                        ..
+                    }) if (player, source) == (caster, chandra)
+                ));
+                checkpoint(state, reload);
+                act(state, Action::FinishEffectSelection);
+                // The copy resolves first and hits the returned creature.
+                pass_until(state, |state| state.stack.len() == 1);
+                assert_eq!(state.objects.get(elves).zone, Zone::Graveyard);
+                settled(state);
+                assert_eq!(lives(state), [20, 20]);
+            });
+        }
+    }
+}
+
+/// Storm's record of the cast follows a change of the incarnation alone. The
+/// copy inherits the returned Elves and hits them.
+#[test]
+fn issue1399_storm_copies_a_spell_aimed_at_the_returned_creature() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        let mut game = first_main(caster);
+        let elves = put(&mut game, actor, "Llanowar Elves", Zone::Battlefield);
+        let petal = put(&mut game, caster, "Lotus Petal", Zone::Hand);
+        cast(&mut game, petal, &[]);
+        settled(&mut game);
+        let shot = put(&mut game, caster, "Grapeshot", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::R], 1);
+        cast(&mut game, shot, &[Target::Object(elves)]);
+        priority(&mut game);
+        blink(&mut game, elves);
+        give_priority(&mut game, actor);
+        for name in SPELLS {
+            compare_replay(game.clone(), |state, reload| {
+                let (offered, _) = menu(state, actor, name, shot).expect("a target menu");
+                assert!(offered.contains(&Target::Object(elves)));
+                answer(state, Some(Target::Object(elves)), reload);
+                priority(state);
+                checkpoint(state, reload);
+                let live = StackTargetContractV4::of_object(state, elves);
+                assert_eq!(row(state, shot).v4.target_contracts, [live]);
+                assert!(matches!(
+                    settle(state),
+                    Some(Decision::ChooseEffectTargets {
+                        player,
+                        can_finish: true,
+                        ..
+                    }) if player == caster
+                ));
+                let mut copies = state.stack.iter().filter(|row| row.is_copy);
+                let copy = copies.next().expect("one copy for Lotus Petal");
+                assert!(copies.next().is_none());
+                assert_eq!(copy.v4.target_contracts, [live]);
+                answer(state, None, reload);
+                // The copy resolves first and hits the returned creature.
+                pass_until(state, |state| state.stack.len() == 1);
+                assert_eq!(state.objects.get(elves).zone, Zone::Graveyard);
+                settled(state);
+                assert_eq!(lives(state), [20, 20]);
+            });
+        }
+    }
+}

@@ -422,6 +422,8 @@ fn chrome_mox_without_an_imprint_adds_nothing() {
 
 #[path = "eternal_legacy_e3_v1/chandra_copy.rs"]
 mod chandra_copy;
+#[path = "eternal_legacy_e3_v1/returned_targets.rs"]
+mod returned_targets;
 
 #[test]
 fn misdirection_pitches_a_blue_card_and_redirects_a_single_target_spell() {
