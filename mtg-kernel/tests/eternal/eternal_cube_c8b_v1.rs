@@ -4933,6 +4933,183 @@ fn cube_copies_aegis_copy_hides_that_the_tyrants_token_is_an_artifact() {
     }
 }
 
+/// Saheeli makes `actor`'s Mind Stone, their Superior Spider-Man or the artifact token
+/// that Vaultborn Tyrant left a Thespian's Stage. Its ability then makes it a Volcanic
+/// Island for good. Metamorph returns as a copy of that land, in the same turn or in a
+/// later one, after Saheeli's copy has ended. Returns the land and the Metamorph.
+fn metamorph_of_a_covered_saheeli_copy(
+    actor: PlayerId,
+    beneath: &str,
+    later: bool,
+) -> (GameState, ObjectId, ObjectId) {
+    let (mut state, saheeli) = with_saheeli(actor);
+    let host = match beneath {
+        "Mind Stone" => put(&mut state, actor, beneath, Zone::Battlefield),
+        "Superior Spider-Man" => spider_man_as_strix(&mut state, actor),
+        "Vaultborn Tyrant" => copy_host(&mut state, actor, true).0,
+        other => panic!("unexpected permanent: {other}"),
+    };
+    let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+    coating_targets(&mut state, actor, stage);
+    saheeli_copies(&mut state, saheeli, host, stage);
+    becomes_volcanic_island(&mut state, actor, host);
+    if later {
+        to_next_main(&mut state, actor);
+        is_plain_volcanic_island(&state, host);
+    }
+    coating_targets(&mut state, actor, host);
+    let metamorph = metamorph_returns_as(&mut state, actor, host);
+    (state, host, metamorph)
+}
+
+/// The Metamorph has nothing of what lies beneath the Stage's copy, and the save loads.
+fn metamorph_copies_what_a_stage_copy_covers(beneath: &str, later: bool) {
+    for actor in [P0, P1] {
+        let (state, host, metamorph) = metamorph_of_a_covered_saheeli_copy(actor, beneath, later);
+        live_and_reloaded(state, |state| {
+            assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+            shows(state, actor, metamorph, "Volcanic Island");
+            assert!(!has_type(state, metamorph, CardType::Creature));
+            assert!(!has_subtype(state, metamorph, Subtype::Hero));
+            to_next_main(state, actor);
+            shows(state, actor, metamorph, "Volcanic Island");
+            is_plain_volcanic_island(state, host);
+        });
+    }
+}
+
+#[test]
+fn cube_copies_metamorph_copies_a_mind_stone_under_a_stage_copy() {
+    metamorph_copies_what_a_stage_copy_covers("Mind Stone", false);
+}
+
+#[test]
+fn cube_copies_metamorph_copies_spider_man_under_a_stage_copy() {
+    metamorph_copies_what_a_stage_copy_covers("Superior Spider-Man", false);
+}
+
+#[test]
+fn cube_copies_metamorph_copies_spider_man_under_a_stage_copy_next_turn() {
+    metamorph_copies_what_a_stage_copy_covers("Superior Spider-Man", true);
+}
+
+#[test]
+fn cube_copies_metamorph_copies_a_tyrants_token_under_a_stage_copy() {
+    metamorph_copies_what_a_stage_copy_covers("Vaultborn Tyrant", false);
+}
+
+#[test]
+fn cube_copies_metamorph_copies_a_tyrants_token_under_a_stage_copy_next_turn() {
+    metamorph_copies_what_a_stage_copy_covers("Vaultborn Tyrant", true);
+}
+
+/// The permanent beneath and whether Saheeli's copy has ended, for the two tests below.
+const COVERED_SAHEELI_COPIES: [(&str, bool); 2] =
+    [("Superior Spider-Man", false), ("Vaultborn Tyrant", true)];
+
+/// Applies `change` to the two receipts that `save` has of Metamorph's copy.
+fn change_metamorph_receipts(save: &mut Value, change: impl Fn(&mut Value)) {
+    let mut receipts = 0;
+    for event in save["engine"]["event_history"].as_array_mut().unwrap() {
+        let Some(entry) = event.get_mut("MeddlingMageEntryV1") else {
+            continue;
+        };
+        for row in ["NoncastCopyPrepared", "MetamorphCopied"] {
+            if let Some(row) = entry["journal"].get_mut(row) {
+                change(row);
+                receipts += 1;
+            }
+        }
+    }
+    assert_eq!(receipts, 2);
+}
+
+/// Whether `save` loads. If not, the game stops.
+fn loads(save: &Value) -> bool {
+    let mut loaded: GameState = serde_json::from_value(save.clone()).unwrap();
+    match engine::advance_until_decision(&mut loaded) {
+        Decision::CastSpellOrPass { .. } => true,
+        Decision::Halted { .. } => false,
+        other => panic!("unexpected decision: {other:?}"),
+    }
+}
+
+/// A save changed to say that Metamorph copied a Tropical Island is refused, because the
+/// permanent never was one. It loads if the save also says that it was.
+#[test]
+fn cube_copies_load_refuses_a_land_the_stage_copy_never_was() {
+    for (actor, (beneath, later)) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| COVERED_SAHEELI_COPIES.map(|case| (actor, case)))
+    {
+        let (mut state, host, metamorph) =
+            metamorph_of_a_covered_saheeli_copy(actor, beneath, later);
+        next(&mut state);
+        let volcanic = id("Volcanic Island");
+        let tropical = id("Tropical Island");
+        let shown = ObjectStateV4::from_card_def(tropical);
+        let live = state.objects.get_mut(metamorph);
+        live.card_def = tropical;
+        live.name = "Tropical Island".into();
+        live.v4.effective_subtype_ids = shown.effective_subtype_ids;
+        let row = |object: ObjectId, card: u16| {
+            let generation = state.objects.get(object).zone_change_count;
+            serde_json::json!([object.0, generation, card])
+        };
+        let mut save = serde_json::to_value(&state).unwrap();
+        change_metamorph_receipts(&mut save, |receipt| {
+            assert_eq!(receipt["copy"]["copied"]["card_def"], volcanic);
+            receipt["copy"]["copied"]["card_def"] = tropical.into();
+            if let Some(entrant) = receipt.get_mut("entrant") {
+                entrant["card_def"] = tropical.into();
+            }
+        });
+        let had = &mut save["standard_v1"]["copied_card_defs"];
+        let mut had = had.as_array_mut().unwrap().iter_mut();
+        *had.find(|had| **had == row(metamorph, volcanic)).unwrap() = row(metamorph, tropical);
+        assert!(!loads(&save), "{actor:?} {beneath}");
+
+        let had = &mut save["standard_v1"]["copied_card_defs"];
+        had.as_array_mut().unwrap().push(row(host, tropical));
+        assert!(loads(&save), "{actor:?} {beneath}");
+    }
+}
+
+/// A save changed to say that Metamorph has the exception beneath the Stage's copy is
+/// refused.
+#[test]
+fn cube_copies_load_refuses_an_exception_beneath_the_stage_copy() {
+    for (actor, (beneath, later)) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| COVERED_SAHEELI_COPIES.map(|case| (actor, case)))
+    {
+        let (mut state, _, metamorph) = metamorph_of_a_covered_saheeli_copy(actor, beneath, later);
+        next(&mut state);
+        let mut save = serde_json::to_value(&state).unwrap();
+        assert!(loads(&save), "{actor:?} {beneath}");
+        let exception = serde_json::json!({ "added_artifact": true });
+        change_metamorph_receipts(&mut save, |receipt| {
+            assert!(receipt["copy"].get("values").is_none());
+            receipt["copy"]["values"] = serde_json::json!({
+                "card_def": id("Volcanic Island"),
+                "face_index": 0,
+                "mods": exception,
+                "copied_end_step_sacrifices_v1": 0,
+                "copied_nightmare_v1": false,
+                "prototyped": false,
+            });
+        });
+        let link = serde_json::json!({
+            "object": metamorph.0,
+            "zone_change_count": state.objects.get(metamorph).zone_change_count,
+        });
+        let mods = &mut save["eternal_v1"]["c8b"]["copy_mods"];
+        let mods = mods.as_array_mut().unwrap();
+        mods.push(serde_json::json!([link, exception]));
+        assert!(!loads(&save), "{actor:?} {beneath}");
+    }
+}
+
 // ---- More orders, older saves and load checks -------------------------------------------
 
 /// The save of `state` as it was before the order was kept, loaded.
