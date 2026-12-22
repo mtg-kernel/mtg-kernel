@@ -363,6 +363,21 @@ pub struct FaceDownV1 {
     pub hidden_by_source: Option<AbilitySourceContractV4>,
 }
 
+/// Whether being face down gives `id` ward {2}: a disguised or cloaked card
+/// has it, a manifested one does not. A face-down morph card counts as
+/// disguised, as in the ward trigger. Removed abilities are the caller's
+/// check.
+pub(crate) fn face_down_has_ward(state: &GameState, id: ObjectId) -> bool {
+    state
+        .objects
+        .get(id)
+        .v4
+        .face_down_v1
+        .is_some_and(|face| face.disguised)
+        && !(cfg!(feature = "eternal-fixtures")
+            && crate::eternal_legacy_e7a_v1::manifested_incarnation(state, id))
+}
+
 impl Hash for ObjectStateV4 {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.is_token.hash(state);
