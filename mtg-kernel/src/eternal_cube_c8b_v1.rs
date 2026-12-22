@@ -54,6 +54,7 @@ pub(crate) mod targets;
 use crate::card_def::{
     card_id_by_name, mana_colors_mask, CardType, Subtype, Supertype, TargetSpec, CARD_DEFS,
 };
+use crate::copy_order_v1::CopyKindV1;
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, ExecCtx, PlayerRef,
 };
@@ -1069,9 +1070,15 @@ pub(crate) fn active_copy_mods(state: &GameState, object: ObjectId) -> Option<C8
         object,
         zone_change_count: live.zone_change_count,
     };
-    if !has_saheeli_copy_link(state, link)
-        && crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object)
-    {
+    // Only the newest copy's exceptions apply.
+    let covered = match crate::copy_order_v1::top(state, object) {
+        Some(top) => top != CopyKindV1::Saheeli,
+        None => {
+            !has_saheeli_copy_link(state, link)
+                && crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object)
+        }
+    };
+    if covered {
         return None;
     }
     current_copy_mods(state, link)
@@ -1184,6 +1191,24 @@ pub(crate) fn before_departure(state: &mut GameState, object: ObjectId, to_zone:
     records.push(lki);
 }
 
+/// Saheeli's copy on battlefield permanent `host` has ended. Its exceptions
+/// go, and what they and the copy had covered applies again.
+pub(crate) fn finish_saheeli_copy(
+    state: &mut GameState,
+    host: ObjectLinkV4,
+    prev_mods: Option<C8bCopyModsV1>,
+) {
+    let copy_mods = &mut c8b_state(state).copy_mods;
+    copy_mods.retain(|(existing, _)| *existing != host);
+    if let Some(prev) = prev_mods {
+        if !prev.is_empty() {
+            copy_mods.push((host, prev));
+        }
+    }
+    crate::copy_entry_v1::set_covered_by_saheeli(state, host.object, false);
+    crate::eternal_pauper_pf2c_v1::restore_saheeli_prototype(state, host.object);
+}
+
 /// Unwinds any temporary Saheeli copy immediately before `object` leaves the
 /// battlefield (above C8c Absorbing Man and permanent as-entry copies).
 pub(crate) fn end_temp_copy_before_departure(state: &mut GameState, object: ObjectId) {
@@ -1207,15 +1232,7 @@ pub(crate) fn end_temp_copy_before_departure(state: &mut GameState, object: Obje
         obj.v4.effective_color_mask = saved.color_mask;
         obj.v4.effective_subtype_ids = saved.subtype_ids;
         obj.v4.face_index = saved.face_index;
-        let copy_mods = &mut c8b_state(state).copy_mods;
-        copy_mods.retain(|(host, _)| *host != link);
-        if let Some(prev) = saved.prev_mods {
-            if !prev.is_empty() {
-                copy_mods.push((link, prev));
-            }
-        }
-        crate::copy_entry_v1::set_covered_by_saheeli(state, object, false);
-        crate::eternal_pauper_pf2c_v1::restore_saheeli_prototype(state, object);
+        finish_saheeli_copy(state, link, saved.prev_mods);
     }
 }
 
@@ -1294,6 +1311,12 @@ pub(crate) fn begin_cleanup(state: &mut GameState) {
     if !cfg!(feature = "eternal-fixtures") || read_state(state).is_none_or(C8bStateV1::is_empty) {
         return;
     }
+    let hosts: Vec<ObjectLinkV4> = read_state(state)
+        .map(|c8b| c8b.saheeli_copies.iter().map(|copy| copy.host).collect())
+        .unwrap_or_default();
+    for host in hosts {
+        crate::copy_order_v1::end(state, host, CopyKindV1::Saheeli);
+    }
     let copies = std::mem::take(&mut c8b_state(state).saheeli_copies);
     for saved in copies {
         // A phased-out host's copy still ends (702.26e): it phases in as
@@ -1308,15 +1331,7 @@ pub(crate) fn begin_cleanup(state: &mut GameState) {
         obj.v4.effective_subtype_ids = saved.subtype_ids;
         obj.v4.face_index = saved.face_index;
         show_copied_ward(obj);
-        let copy_mods = &mut c8b_state(state).copy_mods;
-        copy_mods.retain(|(host, _)| *host != saved.host);
-        if let Some(prev) = saved.prev_mods {
-            if !prev.is_empty() {
-                copy_mods.push((saved.host, prev));
-            }
-        }
-        crate::copy_entry_v1::set_covered_by_saheeli(state, saved.host.object, false);
-        crate::eternal_pauper_pf2c_v1::restore_saheeli_prototype(state, saved.host.object);
+        finish_saheeli_copy(state, saved.host, saved.prev_mods);
     }
     if read_state(state).is_some_and(|c8b| !c8b.death_lki.is_empty()) {
         let keep: Vec<bool> = read_state(state)
@@ -1611,10 +1626,8 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
     };
     let host_link = live_link(state, target_artifact);
     let model_link = live_link(state, copied_perm);
-    let already_saved = read_state(state)
-        .is_some_and(|c8b| c8b.saheeli_copies.iter().any(|copy| copy.host == host_link));
     let own_def = state.objects.get(target_artifact).card_def;
-    if !already_saved {
+    if !crate::copy_order_v1::start(state, host_link, CopyKindV1::Saheeli) {
         crate::eternal_pauper_pf2c_v1::save_saheeli_prototype(state, target_artifact);
         let prev_mods = current_copy_mods(state, host_link);
         let live = state.objects.get(target_artifact);

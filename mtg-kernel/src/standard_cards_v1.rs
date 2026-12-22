@@ -5903,6 +5903,27 @@ pub(crate) fn archived_copy_printing(
         .then_some(card_def);
     }
     let key = (host.object, host.zone_change_count);
+    let physical = match crate::copy_order_v1::lowest_printing(state, host) {
+        Some(printing) => printing,
+        None => unordered_copy_printing(state, host)?.unwrap_or(live_definition),
+    };
+    let first = state.standard_v1.as_ref().and_then(|s| {
+        s.copied_card_defs
+            .iter()
+            .find(|&&(id, generation, _)| (id, generation) == key)
+    });
+    first
+        .is_none_or(|&(_, _, definition)| definition == physical)
+        .then_some(physical)
+}
+
+/// What the one copy on `host` without a saved order was made over, `Some(None)`
+/// if there is no copy. `None` if several copies disagree.
+fn unordered_copy_printing(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+) -> Option<Option<u16>> {
+    let key = (host.object, host.zone_change_count);
     let aegis = state
         .standard_v1
         .as_ref()
@@ -5934,15 +5955,7 @@ pub(crate) fn archived_copy_printing(
     if permanent.next().is_some() || matches!((aegis, saved), (Some(a), Some(b)) if a != b) {
         return None;
     }
-    let physical = aegis.or(saved).unwrap_or(live_definition);
-    let first = state.standard_v1.as_ref().and_then(|s| {
-        s.copied_card_defs
-            .iter()
-            .find(|&&(id, generation, _)| (id, generation) == key)
-    });
-    first
-        .is_none_or(|&(_, _, definition)| definition == physical)
-        .then_some(physical)
+    Some(aegis.or(saved))
 }
 
 /// Definition of a copied permanent immediately before this departure.
@@ -6100,6 +6113,14 @@ pub(crate) fn apply_aegis_copy(
     }
     let source = ctx.ability_source_contract.expect("validated Aegis source");
     let copied = state.objects.get(chosen.object).card_def;
+    let kind = crate::copy_order_v1::CopyKindV1::Aegis {
+        aegis: crate::state::ObjectLinkV4 {
+            object: source.source,
+            zone_change_count: source.zone_change_count,
+        },
+        attachment_timestamp: timestamp,
+    };
+    crate::copy_order_v1::start(state, host, kind);
     let live = state.objects.get_mut(host.object);
     let record = AegisCopyV1 {
         aegis: (source.source, source.zone_change_count),
@@ -6201,12 +6222,141 @@ pub(crate) fn find_had_card_def<T>(
     })
 }
 
+/// The Assimilation Aegis copies on `host`, oldest first.
+pub(crate) fn aegis_copy_kinds(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+) -> Vec<crate::copy_order_v1::CopyKindV1> {
+    state
+        .standard_v1
+        .iter()
+        .flat_map(|standard| &standard.aegis_copies)
+        .filter(|copy| copy.host == (host.object, host.zone_change_count))
+        .map(|copy| crate::copy_order_v1::CopyKindV1::Aegis {
+            aegis: crate::state::ObjectLinkV4 {
+                object: copy.aegis.0,
+                zone_change_count: copy.aegis.1,
+            },
+            attachment_timestamp: copy.attachment_timestamp,
+        })
+        .collect()
+}
+
+/// The definition the oldest Assimilation Aegis copy on `host` saved.
+pub(crate) fn first_aegis_printing(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+) -> Option<u16> {
+    let index = aegis_copy_index(state, host, 0)?;
+    Some(state.standard_v1.as_ref()?.aegis_copies[index].card_def)
+}
+
+/// Where Assimilation Aegis copy number `rank` on `host` is in the list.
+fn aegis_copy_index(
+    state: &GameState,
+    host: crate::state::ObjectLinkV4,
+    rank: usize,
+) -> Option<usize> {
+    state
+        .standard_v1
+        .as_ref()?
+        .aegis_copies
+        .iter()
+        .enumerate()
+        .filter(|(_, copy)| copy.host == (host.object, host.zone_change_count))
+        .nth(rank)
+        .map(|(index, _)| index)
+}
+
+/// Removes that copy's record. Returns how the creature looked before it, and
+/// whether the creature was a Nightmare in addition.
+pub(crate) fn take_aegis_copy(
+    state: &mut GameState,
+    host: crate::state::ObjectLinkV4,
+    rank: usize,
+) -> Option<(crate::copy_order_v1::SavedLookV1, bool)> {
+    let index = aegis_copy_index(state, host, rank)?;
+    let record = state.standard_v1.as_mut()?.aegis_copies.remove(index);
+    let look = crate::copy_order_v1::SavedLookV1 {
+        card_def: record.card_def,
+        name: record.name,
+        face_index: record.face_index,
+        color_mask: record.color_mask,
+        subtype_ids: record.subtype_ids,
+        ward_generic: Some(record.ward_generic),
+    };
+    Some((look, record.copied_nightmare_v1))
+}
+
+/// That copy now saves `look`, with `ward` unless its own stays.
+pub(crate) fn give_aegis_copy(
+    state: &mut GameState,
+    host: crate::state::ObjectLinkV4,
+    rank: usize,
+    look: crate::copy_order_v1::SavedLookV1,
+    ward: Option<u16>,
+) {
+    let Some(index) = aegis_copy_index(state, host, rank) else {
+        return;
+    };
+    let Some(standard) = state.standard_v1.as_mut() else {
+        return;
+    };
+    let record = &mut standard.aegis_copies[index];
+    record.card_def = look.card_def;
+    record.name = look.name;
+    record.face_index = look.face_index;
+    record.color_mask = look.color_mask;
+    record.subtype_ids = look.subtype_ids;
+    if let Some(ward) = ward {
+        record.ward_generic = ward;
+    }
+}
+
+/// An Assimilation Aegis copy on battlefield permanent `host` ended. The Aegis
+/// copy that now has number `rank` saves whether the creature was a Nightmare.
+/// Without one, the creature is that again.
+pub(crate) fn pass_on_aegis_nightmare(
+    state: &mut GameState,
+    host: crate::state::ObjectLinkV4,
+    rank: usize,
+    nightmare: bool,
+    record_layer: bool,
+) {
+    if let Some(index) = aegis_copy_index(state, host, rank) {
+        if let Some(standard) = state.standard_v1.as_mut() {
+            standard.aegis_copies[index].copied_nightmare_v1 = nightmare;
+        }
+        return;
+    }
+    let live = state.objects.get_mut(host.object);
+    let prior = std::mem::replace(&mut live.v4.copied_nightmare_v1, nightmare);
+    if record_layer {
+        crate::effect::harvester_v1::record_layer(state, host.object, prior);
+    }
+}
+
 /// Ends the copy at `index`: a later copy of the same creature inherits the
 /// values it saved; otherwise the creature gets them back.
 fn end_aegis_copy(state: &mut GameState, index: usize) {
     end_aegis_copy_inner(state, index, true);
 }
 fn end_aegis_copy_inner(state: &mut GameState, index: usize, record_layer: bool) {
+    let Some(standard) = state.standard_v1.as_ref() else {
+        return;
+    };
+    let host = standard.aegis_copies[index].host;
+    let rank = standard.aegis_copies[..index]
+        .iter()
+        .filter(|copy| copy.host == host)
+        .count();
+    let host = crate::state::ObjectLinkV4 {
+        object: host.0,
+        zone_change_count: host.1,
+    };
+    if crate::copy_order_v1::end_aegis(state, host, rank, !record_layer) {
+        return;
+    }
     let Some(standard) = state.standard_v1.as_mut() else {
         return;
     };

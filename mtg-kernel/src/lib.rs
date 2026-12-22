@@ -333,6 +333,8 @@ pub mod authority_public_v1;
 #[allow(dead_code)]
 pub(crate) mod common_model_snapshot_v1;
 mod copy_entry_v1;
+/// The saved order of a permanent's copy effects.
+pub mod copy_order_v1;
 pub mod crystal_public_v1;
 mod divine_actions_v44;
 pub mod divine_observation_v44;

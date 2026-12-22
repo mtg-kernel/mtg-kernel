@@ -2749,3 +2749,254 @@ fn cube_copies_entering_copy_shows_the_ward_of_its_card() {
         }
     }
 }
+
+// ---- Two copy effects on one permanent -------------------------------------------------
+
+/// The saved copy orders: each permanent and the names of its copy effects,
+/// oldest first.
+fn saved_orders(state: &GameState) -> Vec<(ObjectId, Vec<String>)> {
+    let save = serde_json::to_value(state).unwrap();
+    let Some(rows) = save["eternal_v1"].get("copy_order") else {
+        return Vec::new();
+    };
+    let rows = rows.as_array().unwrap();
+    assert!(!rows.is_empty(), "an empty order is left out");
+    rows.iter()
+        .map(|row| {
+            let host = row["host"]["object"].as_u64().unwrap();
+            let copies = row["copies"].as_array().unwrap();
+            (
+                ObjectId(u32::try_from(host).unwrap()),
+                copies
+                    .iter()
+                    .map(|copy| copy.as_str().unwrap().to_owned())
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+/// Uses `woodland`'s delirium ability on graveyard card `card`.
+fn woodland_becomes(state: &mut GameState, actor: PlayerId, woodland: ObjectId, card: ObjectId) {
+    pool(state, actor, &[ManaColor::G, ManaColor::G], 2);
+    activate(state, woodland, 0, &[Target::Object(card)]);
+    settled(state);
+    assert_eq!(
+        state.objects.get(woodland).card_def,
+        state.objects.get(card).card_def
+    );
+}
+
+/// `actor`'s main phase with Saheeli in play. This turn their Shifting
+/// Woodland became the Baleful Strix in their graveyard, so it is an artifact
+/// that Saheeli's -2 can change. Returns Saheeli and the Woodland.
+fn woodland_as_strix(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    let mut state = main_phase_of(actor);
+    let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+    cast(&mut state, saheeli, &[]);
+    settled(&mut state);
+    let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+    let strix = put(&mut state, actor, "Baleful Strix", Zone::Graveyard);
+    put(&mut state, actor, "Lightning Bolt", Zone::Graveyard);
+    put(&mut state, actor, "Island", Zone::Graveyard);
+    woodland_becomes(&mut state, actor, woodland, strix);
+    assert!(saved_orders(&state).is_empty(), "one copy needs no order");
+    (state, saheeli, woodland)
+}
+
+/// `woodland_as_strix`, and then Saheeli made it a copy of `actor`'s Llanowar
+/// Elves.
+fn woodland_as_strix_as_elves(actor: PlayerId) -> (GameState, ObjectId) {
+    let (mut state, saheeli, woodland) = woodland_as_strix(actor);
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    saheeli_copies(&mut state, saheeli, woodland, elves);
+    (state, woodland)
+}
+
+/// Runs `check` on the game and on the same game loaded from a save. Both must
+/// end in the same state.
+fn live_and_reloaded(mut state: GameState, check: impl Fn(&mut GameState)) {
+    let mut loaded = reload(&state);
+    check(&mut state);
+    check(&mut loaded);
+    assert_eq!(
+        serde_json::to_vec(&state).unwrap(),
+        serde_json::to_vec(&loaded).unwrap()
+    );
+}
+
+/// `woodland` is only itself, on the battlefield and in the graveyard.
+fn is_only_a_woodland(state: &mut GameState, woodland: ObjectId) {
+    let own = id("Shifting Woodland");
+    assert_eq!(zone(state, woodland), Zone::Battlefield);
+    assert_eq!(state.objects.get(woodland).card_def, own);
+    assert_eq!(engine::effective_name(state, woodland), "Shifting Woodland");
+    assert!(has_type(state, woodland, CardType::Land));
+    assert!(!has_type(state, woodland, CardType::Artifact));
+    assert!(!has_type(state, woodland, CardType::Creature));
+    assert!(saved_orders(state).is_empty());
+    event::propose_and_commit(state, ProposedEvent::zone_change(woodland, Zone::Graveyard));
+    assert_eq!(zone(state, woodland), Zone::Graveyard);
+    assert_eq!(state.objects.get(woodland).card_def, own);
+}
+
+/// Woodland's copy and Saheeli's copy both last until end of turn. At cleanup
+/// both are gone.
+#[test]
+fn cube_copies_saheeli_over_woodland_both_end_at_cleanup() {
+    for actor in [P0, P1] {
+        let (state, woodland) = woodland_as_strix_as_elves(actor);
+        assert_eq!(
+            saved_orders(&state),
+            [(woodland, vec!["Woodland".to_owned(), "Saheeli".to_owned()])]
+        );
+        live_and_reloaded(state, |state| {
+            pass_until(state, |s| s.active_player != actor);
+            is_only_a_woodland(state, woodland);
+        });
+    }
+}
+
+/// The permanent leaves the battlefield while it has both copies.
+#[test]
+fn cube_copies_permanent_with_two_copies_leaves_as_its_own_card() {
+    for actor in [P0, P1] {
+        for place in [Zone::Graveyard, Zone::Hand, Zone::Exile] {
+            let (state, woodland) = woodland_as_strix_as_elves(actor);
+            live_and_reloaded(state, |state| {
+                event::propose_and_commit(state, ProposedEvent::zone_change(woodland, place));
+                assert_eq!(zone(state, woodland), place);
+                assert_eq!(
+                    state.objects.get(woodland).card_def,
+                    id("Shifting Woodland")
+                );
+                assert!(saved_orders(state).is_empty());
+                settled(state);
+                pass_until(state, |s| s.active_player != actor);
+                assert_eq!(
+                    state.objects.get(woodland).card_def,
+                    id("Shifting Woodland")
+                );
+            });
+        }
+    }
+}
+
+/// Both copies end while the permanent is phased out. It phases in as itself.
+#[test]
+fn cube_copies_end_together_while_phased_out() {
+    for actor in [P0, P1] {
+        let (mut state, woodland) = woodland_as_strix_as_elves(actor);
+        let gates = put(&mut state, actor, "Talon Gates of Madara", Zone::Hand);
+        next(&mut state);
+        act(&mut state, Action::PlayLand(gates));
+        settle_choosing(&mut state, woodland);
+        assert_eq!(zone(&state, woodland), Zone::Command);
+        assert_eq!(state.objects.get(woodland).card_def, id("Llanowar Elves"));
+        assert_eq!(
+            saved_orders(&state).len(),
+            1,
+            "phased out, it keeps its row"
+        );
+        live_and_reloaded(state, |state| {
+            pass_until(state, |s| s.active_player != actor);
+            assert_eq!(zone(state, woodland), Zone::Command);
+            assert_eq!(
+                state.objects.get(woodland).card_def,
+                id("Shifting Woodland")
+            );
+            assert!(saved_orders(state).is_empty());
+            pass_until(state, |s| s.active_player == actor && s.step == Step::Main1);
+            is_only_a_woodland(state, woodland);
+        });
+    }
+}
+
+/// A save from before the order was kept has both copies without a row. It
+/// loads and plays on as it did then: Woodland's copy ends first and Saheeli's
+/// brings back the Strix.
+#[test]
+fn cube_copies_old_save_without_the_order_plays_as_before() {
+    for actor in [P0, P1] {
+        let (state, woodland) = woodland_as_strix_as_elves(actor);
+        let mut save = serde_json::to_value(&state).unwrap();
+        let eternal = save["eternal_v1"].as_object_mut().unwrap();
+        assert!(eternal.remove("copy_order").is_some());
+        let mut old: GameState = serde_json::from_value(save).unwrap();
+        next(&mut old);
+        assert!(saved_orders(&old).is_empty(), "loading adds no row");
+        pass_until(&mut old, |s| s.active_player != actor);
+        assert_eq!(old.objects.get(woodland).card_def, id("Baleful Strix"));
+        assert!(saved_orders(&old).is_empty());
+    }
+}
+
+/// A row must fit its permanent and that permanent's copy records.
+#[test]
+fn cube_copies_load_refuses_a_row_that_does_not_fit() {
+    let (state, woodland) = woodland_as_strix_as_elves(P0);
+    let save = serde_json::to_value(&state).unwrap();
+    let load = |save: &Value| {
+        let mut loaded: GameState = serde_json::from_value(save.clone()).unwrap();
+        engine::advance_until_decision(&mut loaded)
+    };
+    assert!(matches!(load(&save), Decision::CastSpellOrPass { .. }));
+    for copies in [
+        serde_json::json!([]),
+        serde_json::json!(["Woodland"]),
+        serde_json::json!(["Woodland", "Woodland"]),
+        serde_json::json!(["Woodland", "Stage"]),
+        serde_json::json!(["Woodland", "AbsorbingMan"]),
+        serde_json::json!(["Woodland", "Saheeli", "AbsorbingMan"]),
+        serde_json::json!(["Curie", "Saheeli"]),
+    ] {
+        let mut changed = save.clone();
+        changed["eternal_v1"]["copy_order"][0]["copies"] = copies.clone();
+        let decision = load(&changed);
+        assert!(
+            matches!(decision, Decision::Halted { source, .. } if source == woodland),
+            "{copies}: {decision:?}"
+        );
+    }
+    let mut later = save.clone();
+    let host = &mut later["eternal_v1"]["copy_order"][0]["host"];
+    let count = host["zone_change_count"].as_u64().unwrap();
+    host["zone_change_count"] = (count + 1).into();
+    let mut twice = save.clone();
+    let rows = twice["eternal_v1"]["copy_order"].as_array_mut().unwrap();
+    rows.push(rows[0].clone());
+    for changed in [later, twice] {
+        let decision = load(&changed);
+        assert!(
+            matches!(decision, Decision::Halted { source, .. } if source == woodland),
+            "{decision:?}"
+        );
+    }
+}
+
+/// Without a permanent that has two copies, nothing is saved or hashed.
+#[test]
+fn cube_copies_order_is_absent_from_other_saves_and_hashes() {
+    use mtg_kernel::copy_order_v1::CopyOrderV1;
+
+    let empty = EternalStateV1::default();
+    let json = serde_json::to_value(&empty).unwrap();
+    assert!(json.get("copy_order").is_none());
+    assert_eq!(
+        serde_json::from_value::<EternalStateV1>(json).unwrap(),
+        empty
+    );
+    let mut hashed = std::collections::hash_map::DefaultHasher::new();
+    CopyOrderV1::default().hash(&mut hashed);
+    let nothing = std::collections::hash_map::DefaultHasher::new();
+    assert_eq!(hashed.finish(), nothing.finish());
+
+    // The order of the same two copies is part of the state.
+    let (state, _) = woodland_as_strix_as_elves(P0);
+    let mut save = serde_json::to_value(&state).unwrap();
+    let copies = &mut save["eternal_v1"]["copy_order"][0]["copies"];
+    copies.as_array_mut().unwrap().reverse();
+    let reversed: GameState = serde_json::from_value(save).unwrap();
+    assert_ne!(state.state_hash(), reversed.state_hash());
+}

@@ -7289,6 +7289,7 @@ fn materialize_event_v1(
                     crate::eternal_cube_c8b_v1::before_departure(state, z.object, z.to_zone);
                     crate::eternal_cube_c8c_v1::note_departure(state, z.object);
                     crate::eternal_cube_c9a_v1::before_departure(state, z.object, z.to_zone, true);
+                    crate::copy_order_v1::unwind_before_departure(state, z.object);
                 }
                 #[cfg(feature = "limited-fdn-fixtures")]
                 if from == Zone::Battlefield {
@@ -7347,6 +7348,7 @@ fn materialize_event_v1(
                     crate::eternal_cube_c8b_v1::before_departure(state, z.object, z.to_zone);
                     crate::eternal_cube_c8c_v1::note_departure(state, z.object);
                     crate::eternal_cube_c9a_v1::before_departure(state, z.object, z.to_zone, false);
+                    crate::copy_order_v1::unwind_before_departure(state, z.object);
                 }
                 #[cfg(feature = "limited-fdn-fixtures")]
                 if from == Zone::Battlefield {

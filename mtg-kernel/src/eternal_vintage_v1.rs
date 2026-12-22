@@ -1139,6 +1139,7 @@ pub(crate) fn anonymous_copy_is_token(state: &GameState, object: ObjectId) -> bo
                 .find(|copy| copy.host == host)
                 .map(|copy| copy.card_def)
         })
+        .or_else(|| crate::copy_order_v1::lowest_printing(state, host))
         .or_else(|| {
             eternal
                 .c8c

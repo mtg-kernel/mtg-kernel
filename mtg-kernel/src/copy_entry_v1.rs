@@ -1288,8 +1288,12 @@ pub(crate) fn capture_battlefield_copiable_values(
         object,
         zone_change_count: live.zone_change_count,
     };
-    let has_saheeli = read_state(state)
-        .is_some_and(|c8b| c8b.saheeli_copies.iter().any(|copy| copy.host == link));
+    let top = crate::copy_order_v1::top(state, object);
+    let has_saheeli = match top {
+        Some(top) => top == crate::copy_order_v1::CopyKindV1::Saheeli,
+        None => read_state(state)
+            .is_some_and(|c8b| c8b.saheeli_copies.iter().any(|copy| copy.host == link)),
+    };
     let mut mods = if !has_saheeli && crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object) {
         let mut absorbing = C8bCopyModsV1 {
             added_artifact: crate::eternal_cube_c8c_v1::absorbing_copy_adds_artifact(state, object),
@@ -1303,7 +1307,11 @@ pub(crate) fn capture_battlefield_copiable_values(
         absorbing.merge_subtypes(&[Subtype::Human, Subtype::Villain]);
         absorbing
     } else {
-        let mut current = current_copy_mods(state, link).unwrap_or_default();
+        let mut current = if has_saheeli || top.is_none() {
+            current_copy_mods(state, link).unwrap_or_default()
+        } else {
+            C8bCopyModsV1::default()
+        };
         if crate::eternal_vintage_v1::active_copy(state, object) {
             current.added_artifact = true;
         }

@@ -25,6 +25,7 @@
 #![cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 
 use crate::card_def::{CardDef, CardType, Keywords, TargetSpec, CARD_DEFS};
+use crate::copy_order_v1::CopyKindV1;
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, ExecCtx, ObjectRef, PlayerRef,
 };
@@ -448,7 +449,9 @@ pub(crate) fn begin_cleanup(state: &mut GameState) {
     for link in copies {
         // A phased-out Woodland's copy effect still ends (702.26e): it
         // phases in as its own card.
-        if crate::state::battlefield_incarnation_holds(state, link) {
+        if crate::state::battlefield_incarnation_holds(state, link)
+            && !crate::copy_order_v1::end(state, link, CopyKindV1::Woodland)
+        {
             crate::eternal_legacy_e7a_v1::end_copy_before_departure(state, link.object);
         }
     }
