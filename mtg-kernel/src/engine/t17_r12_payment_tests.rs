@@ -187,6 +187,124 @@ fn effect_mana_payment_stops_at_the_first_treasure_crossing() {
     }
 }
 
+/// A Badgermole Cub and `count` Treasures that are creatures, as Tezzeret,
+/// Cruel Captain's emblem makes them.
+fn cub_and_creature_treasures(
+    state: &mut GameState,
+    player: PlayerId,
+    count: usize,
+) -> Vec<ObjectId> {
+    put(state, player, "Badgermole Cub", Zone::Battlefield);
+    (0..count)
+        .map(|_| {
+            let treasure = put(state, player, "Treasure Token", Zone::Battlefield);
+            let robot = link(state, treasure);
+            let eternal = state.eternal_v1.get_or_insert_with(Default::default);
+            eternal.vintage.robots.push(robot);
+            treasure
+        })
+        .collect()
+}
+
+/// The first Treasure adds one mana and then the Cub's {G} (#1619). A crossing
+/// at its tap, sacrifice, move or own mana adds no {G}. After a crossing at
+/// the {G} itself nothing is spent, and the other Treasure stays.
+#[test]
+fn issue1619_a_crossing_before_the_cubs_green_adds_none() {
+    let green = ManaColor::G.pool_index();
+    for player in [P0, P1] {
+        for (at, total) in [(0, 0), (1, 0), (2, 0), (3, 1), (4, 2)] {
+            let mut state = world();
+            let treasures = cub_and_creature_treasures(&mut state, player, 2);
+            let pay =
+                |s: &mut GameState| pay_effect_mana(player, &[ManaColor::W, ManaColor::U], 0, s);
+            let (first, second) = treasure_order(
+                &state,
+                |s| {
+                    let _ = pay(s);
+                },
+                [treasures[0], treasures[1]],
+            );
+            let receipt = |event: &CommittedEvent| match (at, event) {
+                (3, CommittedEvent::ManaAdded { colors, .. }) => *colors != [ManaColor::G],
+                (4, CommittedEvent::ManaAdded { colors, .. }) => *colors == [ManaColor::G],
+                _ => treasure_receipt(first, at)(event),
+            };
+            let ((fit, paid), (crossed, stopped)) = at_bound(&state, first, pay, receipt);
+            assert_eq!(paid, Ok(true));
+            let mut left = [0; 6];
+            left[green] = 2;
+            assert_eq!(fit.players[player.index()].mana_pool, left);
+            assert!(stopped.is_err(), "receipt {at}: {stopped:?}");
+            assert_eq!(crossed.objects.get(second).zone, Zone::Battlefield);
+            assert!(!crossed.objects.get(second).tapped);
+            let pool = crossed.players[player.index()].mana_pool;
+            assert_eq!(pool.iter().sum::<u8>(), total, "receipt {at}");
+            assert_eq!(pool[green], u8::from(at == 4), "receipt {at}");
+        }
+    }
+}
+
+/// Two creature Treasures pay {W} and {U}, and floating green pays {1} last.
+/// With 254 green each Treasure fits by itself, but the second has no room
+/// after the first. That is found before either is sacrificed. A Treasure
+/// that isn't a creature can take its place.
+#[test]
+fn issue1619_treasures_are_checked_together_before_the_first_is_sacrificed() {
+    let colors = [ManaColor::W, ManaColor::U];
+    let green = ManaColor::G.pool_index();
+    let treasure_def = crate::card_def::card_id_by_name("Treasure Token").unwrap();
+    for player in [P0, P1] {
+        for (floating, plain, left) in [
+            (0, 0, None),
+            (253, 0, Some(254)),
+            (254, 0, None),
+            (254, 1, Some(254)),
+            (255, 1, None),
+            (255, 2, Some(254)),
+        ] {
+            let mut state = world();
+            cub_and_creature_treasures(&mut state, player, 2);
+            for _ in 0..plain {
+                put(&mut state, player, "Treasure Token", Zone::Battlefield);
+            }
+            state.players[player.index()].mana_pool[green] = floating;
+            let treasures = |scene: &GameState| {
+                scene.players[player.index()]
+                    .battlefield
+                    .iter()
+                    .filter(|&&id| scene.objects.get(id).card_def == treasure_def)
+                    .count()
+            };
+            let label = format!("{player:?}, {floating} green, {plain} plain");
+            assert_eq!(
+                can_pay_effect_mana(player, &colors, 1, &state),
+                left.is_some(),
+                "{label}"
+            );
+            let before = state.clone();
+            assert_eq!(
+                pay_effect_mana(player, &colors, 1, &mut state),
+                Ok(left.is_some()),
+                "{label}"
+            );
+            let Some(left) = left else {
+                assert_eq!(
+                    state.diagnostic_state_hash(),
+                    before.diagnostic_state_hash()
+                );
+                assert_eq!(treasures(&state), 2 + plain, "{label}");
+                continue;
+            };
+            assert_eq!(treasures(&state), plain, "{label}");
+            let mut pool = [0; 6];
+            pool[green] = left;
+            assert_eq!(state.players[player.index()].mana_pool, pool, "{label}");
+            assert_eq!(state.engine.halted, None, "{label}");
+        }
+    }
+}
+
 fn springheart_held(state: &GameState, source: ObjectId) -> EffectContinuation {
     let contract = AbilitySourceContractV4::capture(state, source);
     let mut ctx = ExecCtx::no_targets(source, P0);

@@ -8,14 +8,31 @@
 
 use mtg_kernel::card_def::{card_id_by_name, CardType, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision, ReplacedManaAbilityV1};
+use mtg_kernel::eternal_lurrus_v1::add_companions;
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
-use mtg_kernel::rl::{legal_action_candidates_v1, ActionSemanticV1};
+use mtg_kernel::rl::legal_action_candidates_v1;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
-use mtg_kernel::surface_v2::SurfaceDecision;
+use mtg_kernel::surface_v2::{SurfaceAction, SurfaceDecision};
 
 const CUB: &str = "Badgermole Cub";
 const TREASURE: &str = "Treasure Token";
+
+/// Artifacts that are tapped and sacrificed for mana of any color: name,
+/// generic mana to pay, and amount made.
+const SOURCES: [(&str, u8, u8); 4] = [
+    (TREASURE, 0, 1),
+    ("Lotus Petal", 0, 1),
+    ("Black Lotus", 0, 3),
+    ("Chromatic Star", 1, 1),
+];
+const FIVE_COLORS: [ManaColor; 5] = [
+    ManaColor::W,
+    ManaColor::U,
+    ManaColor::B,
+    ManaColor::R,
+    ManaColor::G,
+];
 
 struct Game {
     state: GameState,
@@ -212,34 +229,54 @@ impl Game {
         assert_eq!(self.mana(), [0; 6]);
     }
 
-    /// The colors the priority menu offers from `source`.
-    fn offered(&mut self, source: ObjectId) -> Vec<ManaColor> {
+    /// The mana actions the priority menu offers from `source`, in order.
+    fn taps(&mut self, source: ObjectId) -> Vec<Action> {
         let decision = self.next();
         legal_action_candidates_v1(&SurfaceDecision::Decision(decision), &self.state)
             .unwrap()
             .into_iter()
-            .filter_map(|row| match row.record.semantic {
-                ActionSemanticV1::ActivateManaAbility {
-                    source: card,
-                    mana_choice,
-                    ..
-                } if card.arena_id == source.0 => mana_choice,
+            .filter_map(|row| match row.surface_action {
+                SurfaceAction::Action(action)
+                    if matches!(
+                        &action,
+                        Action::ActivateManaAbility(id)
+                            | Action::ActivateManaAbilityChoice(id, _)
+                            | Action::ActivateManaAbilityWithCostTarget(id, ..)
+                            | Action::ActivateReplacedManaAbilityV1(id, ..)
+                            if *id == source
+                    ) =>
+                {
+                    Some(action)
+                }
                 _ => None,
             })
             .collect()
     }
+
+    /// An answer that the menu doesn't offer is refused and changes nothing.
+    #[track_caller]
+    fn refuse(&mut self, action: Action) {
+        self.next();
+        let before = self.state.diagnostic_state_hash();
+        assert!(
+            engine::step(&mut self.state, action.clone()).is_err(),
+            "{}: {action:?}",
+            self.label()
+        );
+        assert_eq!(
+            self.state.diagnostic_state_hash(),
+            before,
+            "{}: {action:?}",
+            self.label()
+        );
+    }
 }
 
-/// A Treasure, a Black Lotus and a Chromatic Star that are creatures. Only
-/// the player's own Cubs add mana, one {G} each.
+/// Each source is a creature here. Only the player's own Cubs add mana, one
+/// {G} each.
 #[test]
 fn issue1619_a_creature_sacrificed_for_mana_adds_green_for_each_cub() {
-    // The Star's ability costs {1} as well.
-    for (name, cost, amount) in [
-        (TREASURE, 0, 1),
-        ("Black Lotus", 0, 3),
-        ("Chromatic Star", 1, 1),
-    ] {
+    for (name, cost, amount) in SOURCES {
         for (cubs, opposing) in [(0, 1), (1, 0), (2, 1)] {
             for mut game in games() {
                 let source = game.put(name, Zone::Battlefield);
@@ -264,14 +301,10 @@ fn issue1619_a_creature_sacrificed_for_mana_adds_green_for_each_cub() {
     }
 }
 
-/// The same three aren't creatures here, so a Cub adds nothing.
+/// The same sources aren't creatures here, so a Cub adds nothing.
 #[test]
 fn issue1619_a_noncreature_sacrificed_for_mana_adds_no_green() {
-    for (name, cost, amount) in [
-        (TREASURE, 0, 1),
-        ("Black Lotus", 0, 3),
-        ("Chromatic Star", 1, 1),
-    ] {
+    for (name, cost, amount) in SOURCES {
         for mut game in games() {
             game.put(CUB, Zone::Battlefield);
             let source = game.put(name, Zone::Battlefield);
@@ -380,26 +413,212 @@ fn issue1619_a_creature_treasure_that_pays_for_mana_leak_leaves_the_cubs_green()
     }
 }
 
-/// A pool holds 255 of each color, and mana that doesn't fit stops the game.
-/// Every color the menu offers from a creature Treasure must be playable,
-/// however full the green pool is.
+/// Lurrus joins the hand for {3}: a creature Treasure and two Islands pay.
+/// The payment always counted the Cub's {G} when it checked for room. Now the
+/// mana is really there afterwards.
 #[test]
-fn issue1619_a_nearly_full_green_pool_never_stops_the_game() {
-    for green in [253, 254, 255] {
+fn issue1619_a_creature_treasure_that_pays_for_a_companion_leaves_the_cubs_green() {
+    for mut game in games() {
+        let player = game.player;
+        let mut companions = [None; 2];
+        companions[player.index()] = Some(id("Lurrus of the Dream-Den"));
+        add_companions(&mut game.state, companions);
+        let lurrus = *game.state.exile.last().unwrap();
+        game.put(CUB, Zone::Battlefield);
+        let treasure = game.put(TREASURE, Zone::Battlefield);
+        game.animate(treasure);
+        let islands = [0; 2].map(|_| game.put("Island", Zone::Battlefield));
+        // It works only as a sorcery: wait for the second main phase.
+        game.play_until(|state, decision| {
+            state.step == Step::Main2
+                && matches!(decision, Decision::CastSpellOrPass { player: asked, .. } if *asked == player)
+        });
+        assert_eq!(game.mana(), [0; 6]);
+        game.act(Action::ActivateAbility(lurrus, 0));
+        let label = game.label();
+        assert_eq!(game.state.objects.get(lurrus).zone, Zone::Hand, "{label}");
+        assert!(!game.on_battlefield(treasure), "{label}: it paid");
+        for island in islands {
+            assert!(game.state.objects.get(island).tapped, "{label}");
+        }
+        assert_eq!(game.mana(), pool(&[(ManaColor::G, 1)]), "{label}");
+    }
+}
+
+/// These costs have no {T} of their own, so nothing was tapped for mana
+/// (106.12). Tinder Wall and the tokens are only sacrificed. Urza taps
+/// another artifact, here a creature, and Birchlore Rangers two Elves.
+#[test]
+fn issue1619_costs_without_a_tap_symbol_add_no_green() {
+    for (name, color, amount) in [
+        ("Tinder Wall", ManaColor::R, 2),
+        ("Eldrazi Spawn Token", ManaColor::C, 1),
+        ("Eldrazi Scion Token", ManaColor::C, 1),
+    ] {
         for mut game in games() {
             game.put(CUB, Zone::Battlefield);
-            let treasure = game.put(TREASURE, Zone::Battlefield);
-            game.animate(treasure);
-            game.set_mana(game.player, &[(ManaColor::G, green)]);
-            let offered = game.offered(treasure);
-            // White and the Cub's green both fit.
-            assert!(offered.contains(&ManaColor::W) || green == 255);
-            for color in offered {
+            let source = game.put(name, Zone::Battlefield);
+            assert!(game.is_creature(source));
+            game.act(Action::ActivateManaAbility(source));
+            assert!(!game.on_battlefield(source));
+            assert_eq!(game.mana(), pool(&[(color, amount)]), "{name}");
+        }
+    }
+    let blue = ManaColor::U;
+    for mut game in games() {
+        game.put(CUB, Zone::Battlefield);
+        let urza = game.put("Urza, Lord High Artificer", Zone::Battlefield);
+        let treasure = game.put(TREASURE, Zone::Battlefield);
+        game.animate(treasure);
+        game.act(Action::ActivateManaAbilityWithCostTarget(
+            urza, blue, treasure,
+        ));
+        assert!(game.on_battlefield(treasure));
+        assert_eq!(game.mana(), pool(&[(blue, 1)]), "{}", game.label());
+    }
+    for mut game in games() {
+        game.put(CUB, Zone::Battlefield);
+        let rangers = game.put("Birchlore Rangers", Zone::Battlefield);
+        let elves = game.put("Llanowar Elves", Zone::Battlefield);
+        game.act(Action::ActivateManaAbilityWithTwoCostTargetsV1(
+            rangers,
+            blue,
+            [rangers, elves],
+        ));
+        assert_eq!(game.mana(), pool(&[(blue, 1)]), "{}", game.label());
+    }
+}
+
+/// The Wondrous Wasp takes one Cub's abilities away. Only the other adds {G}.
+#[test]
+fn issue1619_a_cub_without_abilities_adds_no_green() {
+    for mut game in games() {
+        let stung = game.put(CUB, Zone::Battlefield);
+        game.put(CUB, Zone::Battlefield);
+        let treasure = game.put(TREASURE, Zone::Battlefield);
+        let wasp = game.put("The Wondrous Wasp", Zone::Hand);
+        game.set_mana(game.player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        game.act(Action::CastSpell(wasp));
+        let decision = game.play_until(|_, decision| {
+            matches!(
+                decision,
+                Decision::ChooseTargets { .. } | Decision::ChooseEffectTargets { .. }
+            )
+        });
+        let target = Target::Object(stung);
+        game.act(match decision {
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(target),
+            _ => Action::ChooseEffectTarget(target),
+        });
+        game.settle();
+        game.animate(treasure);
+        game.act(Action::ActivateManaAbilityChoice(treasure, ManaColor::W));
+        assert_eq!(
+            game.mana(),
+            pool(&[(ManaColor::W, 1), (ManaColor::G, 1)]),
+            "{}",
+            game.label()
+        );
+    }
+}
+
+/// A pool holds 255 of each color, and mana that doesn't fit stops the game.
+/// So a color is offered only if it fits together with the Cub's {G}. Any
+/// other answer is refused before anything is paid. The Star's {1} is paid
+/// from the green pool first, which makes room.
+#[test]
+fn issue1619_the_cubs_green_needs_room_in_the_pool() {
+    for (name, cost, amount) in SOURCES {
+        for mut game in games() {
+            game.put(CUB, Zone::Battlefield);
+            let source = game.put(name, Zone::Battlefield);
+            game.animate(source);
+            for green in [250, 251, 252, 253, 254, 255] {
+                game.set_mana(game.player, &[(ManaColor::G, green)]);
+                // The most green there can be before the Cub adds its own.
+                let fits = |color: ManaColor| {
+                    let made = if color == ManaColor::G { amount } else { 0 };
+                    u16::from(green) - u16::from(cost) + u16::from(made) < 255
+                };
+                let label = format!("{name}, {green} green, {}", game.label());
+                let expected: Vec<Action> = FIVE_COLORS
+                    .into_iter()
+                    .filter(|&color| fits(color))
+                    .map(|color| Action::ActivateManaAbilityChoice(source, color))
+                    .collect();
+                assert_eq!(game.taps(source), expected, "{label}");
+                for color in FIVE_COLORS {
+                    let action = Action::ActivateManaAbilityChoice(source, color);
+                    if !fits(color) {
+                        game.refuse(action);
+                        continue;
+                    }
+                    let mut copy = game.copy();
+                    copy.act(action);
+                    let mut left = pool(&[(ManaColor::G, green - cost)]);
+                    left[color.pool_index()] += amount;
+                    left[ManaColor::G.pool_index()] += 1;
+                    assert_eq!(copy.mana(), left, "{label}, {color:?}");
+                    // `next` fails the test if the game stopped.
+                    copy.next();
+                }
+            }
+        }
+    }
+}
+
+/// The same limit for a land that is sacrificed to its own ability, also
+/// when Contamination or Damping Sphere changes the land's mana.
+#[test]
+fn issue1619_the_cubs_green_needs_room_beside_an_animated_lands_mana() {
+    let (white, black, green) = (ManaColor::W, ManaColor::B, ManaColor::G);
+    let colorless = ManaColor::C;
+    for (name, replacement, made, own_green) in [
+        ("Phyrexian Tower", None, (black, 2), 0),
+        ("Lazotep Quarry", None, (white, 1), 0),
+        ("Geothermal Crevice", None, (black, 1), 1),
+        ("Geothermal Crevice", Some("Contamination"), (black, 1), 0),
+        (
+            "Geothermal Crevice",
+            Some("Damping Sphere"),
+            (colorless, 1),
+            0,
+        ),
+    ] {
+        for mut game in games() {
+            let land = game.put(name, Zone::Battlefield);
+            game.set_mana(game.player, &[(green, 1), (colorless, 1)]);
+            game.cast(CUB);
+            assert!(game.is_creature(land));
+            if let Some(card) = replacement {
+                game.put_for(game.player.opponent(), card, Zone::Battlefield);
+            }
+            let action = match (name, replacement) {
+                ("Geothermal Crevice", Some("Contamination")) => {
+                    Action::ActivateReplacedManaAbilityV1(
+                        land,
+                        ReplacedManaAbilityV1::Printed(black),
+                        None,
+                    )
+                }
+                ("Geothermal Crevice", _) => Action::ActivateManaAbilityChoice(land, made.0),
+                _ => Action::ActivateManaAbilityWithCostTarget(land, made.0, land),
+            };
+            let label = format!("{name}, {replacement:?}, {}", game.label());
+            let full = 254 - own_green;
+            for before in [full, full + 1] {
+                game.set_mana(game.player, &[(green, before)]);
+                let offered = game.taps(land).contains(&action);
+                assert_eq!(offered, before == full, "{label}, {before} green");
+                if !offered {
+                    game.refuse(action.clone());
+                    continue;
+                }
                 let mut copy = game.copy();
-                copy.act(Action::ActivateManaAbilityChoice(treasure, color));
-                // `next` fails the test if the game stopped.
+                copy.act(action.clone());
+                assert!(!copy.on_battlefield(land), "{label}");
+                assert_eq!(copy.mana(), pool(&[made, (green, 255)]), "{label}");
                 copy.next();
-                assert!(!copy.on_battlefield(treasure), "{green}, {color:?}");
             }
         }
     }
