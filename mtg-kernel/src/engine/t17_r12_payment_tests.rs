@@ -811,23 +811,26 @@ fn issue1619_a_source_is_counted_again_only_near_a_full_pool() {
 #[test]
 fn issue1661_restricted_mana_stays_if_it_makes_no_room() {
     let green = ManaColor::G.pool_index();
-    for (floating, color, green_left, units_left) in [
-        (100, ManaColor::G, 101, 0),
-        (255, ManaColor::W, 255, 0),
-        (255, ManaColor::G, 255, 1),
-    ] {
-        let (mut state, _) = mixed_payment(P0, floating);
-        let star = put(&mut state, P0, "Chromatic Star", Zone::Battlefield);
-        put(&mut state, P0, "Island", Zone::Library);
-        let label = format!("{floating} green, makes {color:?}");
-        issue_and_step_for_test(&mut state, Action::ActivateManaAbilityChoice(star, color))
-            .unwrap_or_else(|error| panic!("{label}: {error}"));
-        let mut left = [0; 6];
-        left[color.pool_index()] = 1;
-        left[green] = green_left;
-        let seat = &state.players[0];
-        assert_eq!(seat.mana_pool, left, "{label}");
-        assert_eq!(seat.restricted_mana_pool.0.len(), units_left, "{label}");
+    for name in ["Chromatic Star", "Heap Gate"] {
+        for (floating, color, green_left, units_left) in [
+            (100, ManaColor::G, 101, 0),
+            (255, ManaColor::W, 255, 0),
+            (255, ManaColor::G, 255, 1),
+        ] {
+            let (mut state, _) = mixed_payment(P0, floating);
+            let source = put(&mut state, P0, name, Zone::Battlefield);
+            put(&mut state, P0, "Island", Zone::Library);
+            let label = format!("{name}, {floating} green, makes {color:?}");
+            let action = Action::ActivateManaAbilityChoice(source, color);
+            issue_and_step_for_test(&mut state, action)
+                .unwrap_or_else(|error| panic!("{label}: {error}"));
+            let mut left = [0; 6];
+            left[color.pool_index()] = 1;
+            left[green] = green_left;
+            let seat = &state.players[0];
+            assert_eq!(seat.mana_pool, left, "{label}");
+            assert_eq!(seat.restricted_mana_pool.0.len(), units_left, "{label}");
+        }
     }
 }
 

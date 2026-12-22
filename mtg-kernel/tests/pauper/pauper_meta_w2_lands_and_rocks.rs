@@ -701,40 +701,40 @@ fn barrels_of_blasting_jelly_deals_five_to_a_creature() {
 /// colorless mana that usually pays would leave no room, and the game would
 /// stop (#1661).
 #[test]
-fn issue1661_barrels_own_cost_makes_room_for_its_mana() {
+fn issue1661_an_abilitys_own_cost_makes_room_for_its_mana() {
     let (red, colorless) = (ManaColor::R.pool_index(), ManaColor::C.pool_index());
-    for (floating, color, left) in [
-        (100, ManaColor::R, [101, 0]),
-        (254, ManaColor::R, [255, 0]),
-        (255, ManaColor::R, [255, 1]),
-        (255, ManaColor::U, [255, 0]),
+    // The lands can also tap for {C}.
+    for (name, colors) in [
+        ("Barrels of Blasting Jelly", 5),
+        ("Heap Gate", 6),
+        ("Conduit Pylons", 6),
     ] {
-        let mut state = ready_main1(&["Forest"; 8], &["Forest"; 8]);
-        let barrels = put_object(
-            &mut state,
-            PlayerId::P0,
-            "Barrels of Blasting Jelly",
-            Zone::Battlefield,
-        );
-        state.players[0].mana_pool[red] = floating;
-        state.players[0].mana_pool[colorless] = 1;
-        let label = format!("{floating} red, makes {color:?}");
-        assert_eq!(mana_colors(&state, barrels).len(), 5, "{label}");
-        crate::issue_v1::step(
-            &mut state,
-            Action::ActivateManaAbilityChoice(barrels, color),
-        )
-        .unwrap();
-        let mut pool = [0; 6];
-        [pool[red], pool[colorless]] = left;
-        if color != ManaColor::R {
-            pool[color.pool_index()] = 1;
+        for (floating, color, left) in [
+            (100, ManaColor::R, [101, 0]),
+            (254, ManaColor::R, [255, 0]),
+            (255, ManaColor::R, [255, 1]),
+            (255, ManaColor::U, [255, 0]),
+        ] {
+            let mut state = ready_main1(&["Forest"; 8], &["Forest"; 8]);
+            let source = put_object(&mut state, PlayerId::P0, name, Zone::Battlefield);
+            state.players[0].mana_pool[red] = floating;
+            state.players[0].mana_pool[colorless] = 1;
+            let label = format!("{name}, {floating} red, makes {color:?}");
+            assert_eq!(mana_colors(&state, source).len(), colors, "{label}");
+            let action = Action::ActivateManaAbilityChoice(source, color);
+            crate::issue_v1::step(&mut state, action)
+                .unwrap_or_else(|error| panic!("{label}: {error:?}"));
+            let mut pool = [0; 6];
+            [pool[red], pool[colorless]] = left;
+            if color != ManaColor::R {
+                pool[color.pool_index()] = 1;
+            }
+            assert_eq!(state.players[0].mana_pool, pool, "{label}");
+            let decision = engine::advance_until_decision(&mut state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "{label}: {decision:?}"
+            );
         }
-        assert_eq!(state.players[0].mana_pool, pool, "{label}");
-        let decision = engine::advance_until_decision(&mut state);
-        assert!(
-            matches!(decision, Decision::CastSpellOrPass { .. }),
-            "{label}: {decision:?}"
-        );
     }
 }
