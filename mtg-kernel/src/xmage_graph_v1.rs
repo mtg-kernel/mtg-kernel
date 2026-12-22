@@ -3228,20 +3228,28 @@ mod tests {
             let colorless = ManaColor::C.pool_index();
             state.players[actor.index()].mana_pool[colorless] = 2;
             engine::issue_and_step_for_test(&mut state, Action::CastSpell(wail)).unwrap();
-            let named = |state: &GameState, id: ObjectId| {
-                CARD_DEFS[usize::from(state.objects.get(id).card_def)].name == SCION
-            };
-            let scion = loop {
-                let battlefield = &state.players[actor.index()].battlefield;
-                if let Some(&scion) = battlefield.iter().find(|&&id| named(&state, id)) {
-                    break scion;
-                }
+            // Resolving the spell makes the token and asks for priority again,
+            // so look for the token only at that decision.
+            loop {
                 let action = match engine::advance_until_decision(&mut state) {
                     Decision::ChooseSpellMode { .. } => Action::ChooseSpellMode(2),
-                    Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => Action::Pass,
+                    Decision::CastSpellOrPass { player, .. } if state.stack.is_empty() => {
+                        assert_eq!(player, actor);
+                        break;
+                    }
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
                     other => panic!("{actor:?}: {other:?}"),
                 };
                 engine::issue_and_step_for_test(&mut state, action).unwrap();
+            }
+            let battlefield = &state.players[actor.index()].battlefield;
+            let scions: Vec<ObjectId> = battlefield
+                .iter()
+                .copied()
+                .filter(|&id| CARD_DEFS[usize::from(state.objects.get(id).card_def)].name == SCION)
+                .collect();
+            let [scion] = scions[..] else {
+                panic!("{actor:?}: {scions:?}");
             };
 
             for (made, token) in (1..).zip([scion, spawn]) {
