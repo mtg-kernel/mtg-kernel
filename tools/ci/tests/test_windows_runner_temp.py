@@ -68,6 +68,8 @@ RUNNER_TEMP_STEP = "Point Windows TEMP and TMP at runner.temp"
 HOSTED_TEMP_STEP = "Point hosted Windows TEMP and TMP at a local fixed NTFS folder"
 HOSTED_TEMP_JOBS = {
     ("ci.yml", "rust-test-groups"),
+    ("ci.yml", "rust-eternal-lib-parts"),
+    ("ci.yml", "rust-eternal-lib-rest"),
     ("ci.yml", "rust-limited-groups"),
     ("ci.yml", "rust-workspace-lib-parts"),
     ("ci.yml", "rust-workspace-lib-parts-linux"),  # Same steps, Windows condition always false.
@@ -145,6 +147,9 @@ class WindowsRunnerTempTests(unittest.TestCase):
         expected = {
             ("ci.yml", "rust-test-groups"),
             ("ci.yml", "limited-build"),
+            ("ci.yml", "eternal-lib-build"),
+            ("ci.yml", "rust-eternal-lib-parts"),
+            ("ci.yml", "rust-eternal-lib-rest"),
             ("ci.yml", "rust-limited-groups"),
             ("ci.yml", "eternal-integration-build"),
             ("ci.yml", "rust-eternal-integration-parts"),

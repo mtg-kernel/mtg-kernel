@@ -1198,9 +1198,8 @@ pub(super) struct SupervisedUniformPilot {
 
 impl SupervisedUniformPilot {
     /// `rule` is the hand rule every attempt must play. No command line
-    /// selects [`HandRule::ByNameV2`], and no caller passes it yet: a pod
-    /// record does not say which rule it was played under, so a signed
-    /// decision and a marked output format come first.
+    /// selects [`HandRule::ByNameV2`], and no caller passes it yet: by-name
+    /// pods can't be stored (#1342).
     pub(super) fn new(limit: Duration, typed: bool, rule: HandRule) -> Self {
         Self {
             limit,
@@ -1247,6 +1246,10 @@ impl SupervisedUniformPilot {
 }
 
 impl GamePilot for SupervisedUniformPilot {
+    fn hand_rule(&self) -> HandRule {
+        self.rule
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         self.play_inner(spec, caps, false)
     }
@@ -1278,7 +1281,7 @@ pub(super) mod tests {
     use mtg_kernel::cube_draft_v1::{basic_land_ids, CubePool, Deck};
     use mtg_kernel::cube_pod_runner_v1::{
         is_watchdog_end, run_read_plan, BuilderRef, DeckSource, GameRole, PilotInfo, PodCaps,
-        PodRunnerError, PodSeeds, PodUse, ReadDeckSpec, ReadGameSpec, ReadPlan,
+        PodSeeds, PodUse, ReadDeckSpec, ReadGameSpec, ReadPlan, ATTEMPT_WORKER_IO,
     };
 
     /// The stall test's watchdog period. PR4 part B: 4 s (it was 1 s), with
@@ -2083,6 +2086,10 @@ for line in sys.stdin:
     struct Stub(AttemptOutcome, ByNameReset);
 
     impl GamePilot for Stub {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, _: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
             self.0.clone()
         }
@@ -2384,6 +2391,10 @@ for line in sys.stdin:
     fn issue1342_contradicted_by_name_play_gets_no_reply() {
         struct Contradicted;
         impl GamePilot for Contradicted {
+            fn hand_rule(&self) -> HandRule {
+                HandRule::Legacy
+            }
+
             fn play(&self, _: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
                 fixture_outcome()
             }
@@ -2625,60 +2636,45 @@ for line in sys.stdin:
 
     /// Evidence that was once valid proves nothing later: neither that of an
     /// earlier attempt of the same worker, nor that of an older launch at the
-    /// same ID. The worker is killed, the plan returns the refusal as its I/O
-    /// error, and no attempt is retried.
+    /// same ID. The worker is killed, and the attempt ends as the worker error
+    /// that stops a pod.
     #[test]
-    fn repeated_reset_evidence_stops_the_plan() {
+    fn repeated_reset_evidence_is_refused() {
         let pilot = SupervisedUniformPilot {
             typed: false,
             rule: HandRule::ByNameV2,
             limit: Duration::from_secs(60),
             worker_command: Some(repeating_peer),
         };
-        let plan = |games: u32| ReadPlan {
-            pod_use: PodUse::Test,
-            namespace: "test".to_owned(),
-            run: "repeated-evidence".to_owned(),
-            pod_index: 0,
-            seeds: PodSeeds::for_read(1, 2, None, "test", "test"),
-            pins: Default::default(),
-            pilot: PilotInfo::uniform(),
-            caps: PodCaps {
-                watchdog_seconds: 60,
-                ..PodCaps::read_a2()
-            },
-            chairs: Vec::new(),
-            decks: (0..2)
-                .map(|chair| ReadDeckSpec {
-                    source: DeckSource::Build,
-                    chair: Some(chair),
-                    build: Some(0),
-                    builder: BuilderRef::uniform(),
-                    build_seed: Some(0),
-                    cards: vec![0; 40],
-                    build_rows: None,
-                    dealt: None,
-                })
-                .collect(),
-            games: (0..games)
-                .map(|index| ReadGameSpec {
-                    group: index,
-                    role: GameRole::Cross,
-                    pairing: None,
-                    decks: [0, 1],
-                    chairs: [Some(0), Some(1)],
-                    seats: [0, 1],
-                    game_seed: u64::from(index),
-                    episode: u64::from(index),
-                })
-                .collect(),
-            paired_builds: Vec::new(),
+        let deck = canonical_deck(&[0; 40]);
+        // Each call has its own thread, so its own worker.
+        let play = |attempts: usize| -> Vec<GameEnd> {
+            std::thread::scope(|scope| {
+                let played = scope.spawn(|| {
+                    (0..attempts)
+                        .map(|_| pilot.play(&spec_for(&deck), &GameCaps::default()).end)
+                        .collect()
+                });
+                played.join().unwrap()
+            })
         };
-        let refused = |games: u32, launches: u64, attempt: u64| {
-            let result = run_read_plan(&plan(games), &pilot, 1);
-            let Err(PodRunnerError::Io(message)) = &result else {
-                panic!("{result:?}");
+        let won = |end: &GameEnd| {
+            assert!(
+                matches!(
+                    end,
+                    GameEnd::Natural {
+                        winner_seat: Some(0),
+                        ..
+                    }
+                ),
+                "{end:?}"
+            );
+        };
+        let refused = |end: &GameEnd, launches: u64, attempt: u64| {
+            let GameEnd::SessionError { code, message } = end else {
+                panic!("{end:?}");
             };
+            assert_eq!(code, ATTEMPT_WORKER_IO, "{message}");
             let reason = format!("is no reset evidence of attempt {attempt} of cube-pod-");
             assert!(message.contains(&reason), "{message}");
             assert!(message.contains("it was killed"), "{message}");
@@ -2690,13 +2686,14 @@ for line in sys.stdin:
         };
         // The second attempt of one worker repeats the first one's reset.
         let _ = std::fs::remove_file(first_reset());
-        refused(2, 1, 1);
+        let ends = play(2);
+        won(&ends[0]);
+        refused(&ends[1], 1, 1);
 
         // A launch completes its only game, then another repeats its reset.
         std::fs::remove_file(first_reset()).unwrap();
-        let record = run_read_plan(&plan(1), &pilot, 1).unwrap();
-        assert_eq!(record.games[0].scores, Some([1, -1]));
-        refused(1, 3, 0);
+        won(&play(1)[0]);
+        refused(&play(1)[0], 3, 0);
         std::fs::remove_file(first_reset()).unwrap();
     }
 
@@ -2712,6 +2709,7 @@ for line in sys.stdin:
                 limit: Duration::from_secs(60),
                 worker_command: Some(honest_peer),
             };
+            assert_eq!(pilot.hand_rule(), rule);
             let outcome = pilot.play(&spec_for(&deck), &GameCaps::default());
             let GameEnd::Natural { reason, .. } = &outcome.end else {
                 panic!("{outcome:?}");

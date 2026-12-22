@@ -9,7 +9,7 @@ use crate::cube_pod_runner_v1::{
     PodGameRecord, A2_GAME_CAPS, ATTEMPT_PROCESS_DEATH, ATTEMPT_WORKER_IO, CLIENT_NAMESPACE,
     TRAINING_MAX_REPLAYS,
 };
-use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec, GamePilot};
+use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec, GamePilot, HandRule};
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::sync::Mutex;
@@ -156,6 +156,10 @@ impl<'a> RoundPilot<'a> {
 }
 
 impl GamePilot for RoundPilot<'_> {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::ByNameV2
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         let (outcome, reset) = drive_client_swiss_attempt_v2(spec, caps);
         self.observe(
