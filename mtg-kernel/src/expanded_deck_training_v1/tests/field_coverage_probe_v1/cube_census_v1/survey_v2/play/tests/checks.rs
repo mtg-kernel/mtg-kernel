@@ -262,6 +262,68 @@ fn issue1342_survey_play_checks_of_the_numbers() {
     assert_eq!(seen.rows.len(), 2);
 }
 
+/// Section 7.1: the deal's two limits. The session keeps them itself, so only
+/// a session with other limits than the deal can break these checks.
+#[test]
+fn issue1342_survey_play_checks_of_the_limits() {
+    let limited = game(
+        0,
+        json!({"max_physical_decisions": 4, "max_policy_steps": 9}),
+    );
+    let FastActorResponseV1::Decision(first) = session(&limited).current_response() else {
+        panic!("no open decision");
+    };
+    let fits = "menu length: None";
+    let physical = "physical decision 4 is below the limit 4: false, not true";
+    let steps = "the 10 steps to the end of this group are within the limit 9: false, not true";
+    let mut record = Record::new(&limited);
+    // The counters, and which part of how many is open.
+    for (after, [part, parts], error) in [
+        ([3, 3], [0, 1], fits),
+        ([4, 4], [0, 1], physical),
+        ([8, 3], [0, 1], fits),
+        ([9, 3], [0, 1], steps),
+        ([6, 3], [0, 3], fits),
+        ([6, 3], [0, 4], steps),
+        ([8, 3], [2, 3], fits),
+        ([8, 3], [1, 3], steps),
+    ] {
+        record.after = after;
+        record.part = if part == 0 { [0, 0] } else { [part, parts] };
+        let decision = FastActorDecisionV1 {
+            step: after[0],
+            environment_revision: after[0],
+            physical_decision_id: after[1],
+            substep_index: part,
+            substep_count: parts,
+            ..first
+        };
+        let seen = record.check_decision(&decision).unwrap_err().error;
+        assert!(seen.starts_with(error), "{after:?} {part}: {seen}");
+    }
+
+    // The same in a game, whose fourth decision is one too many.
+    for (key, error) in [
+        (
+            "max_physical_decisions",
+            "physical decision 3 is below the limit 3: false, not true",
+        ),
+        (
+            "max_policy_steps",
+            "the 4 steps to the end of this group are within the limit 3: false, not true",
+        ),
+    ] {
+        let limited = game(0, json!({key: 3}));
+        let seen = watch(&flat_v9_policy(), &limited, None, |stage, time, live| {
+            if (stage, time) == ("menu", 1) {
+                *live.session = session(&game(0, json!({})));
+            }
+        });
+        assert_eq!(seen.broken(error)["decision"]["step"], 3);
+        assert_eq!(seen.rows.len(), 3);
+    }
+}
+
 /// A typed refusal has no result to check. The decision and the words are
 /// checked all the same, and a failed check keeps the text of the refusal.
 #[test]
@@ -499,6 +561,24 @@ fn issue1342_survey_play_checks_of_an_ending() {
     ] {
         let response = FastActorResponseV1::Terminal(made_up(&real, &ending, [9, 9]));
         assert_eq!(record.check_halted(&response).is_ok(), due, "{ending}");
+    }
+
+    // A choice inside a group can halt the game, but it meets no limit. The
+    // opening goes on here, so its last two values are null.
+    record.opening = record.required.clone();
+    for key in OPENING_ENDS {
+        record.opening[key] = Value::Null;
+    }
+    let cut = "a limit ends the game inside a group: true, not false";
+    for (ending, after, due) in [
+        (limit("policy_step_cap_reached:90"), [10, 10], None),
+        (limit("policy_step_cap_reached:90"), [10, 9], Some(cut)),
+        (halt("fail_closed:made up"), [10, 9], None),
+    ] {
+        let reply = FastActorResponseV1::Terminal(made_up(&real, &ending, after));
+        let stop = record.check_reply(0, &reply, after).err();
+        let error = stop.map(|stop| stop.error);
+        assert_eq!(error.as_deref(), due, "{ending} at {after:?}");
     }
 }
 
