@@ -3476,3 +3476,207 @@ fn tersa_threshold_rechecks_on_resolution_and_permission_expires_at_cleanup() {
         }
     }
 }
+
+// ---- Token copies beside an optional cost (#1646) ----------------------------------
+
+/// P0's Reflection of Kiki-Jiki copies P0's `original`. Returns the token.
+fn copied_by_the_reflection(state: &mut GameState, original: ObjectId) -> ObjectId {
+    let fable = put(
+        state,
+        PlayerId::P0,
+        "Fable of the Mirror-Breaker",
+        Zone::Battlefield,
+    );
+    mtg_kernel::event::propose_and_commit(
+        state,
+        mtg_kernel::event::ProposedEvent::transform_in_place(fable, 1),
+    );
+    settled(state);
+    let before = state.players[0].battlefield.clone();
+    add_mana(state, PlayerId::P0, &[], 1);
+    next(state);
+    crate::issue_v1::step(state, Action::ActivateAbility(fable, 0)).unwrap();
+    choose_once(state, original);
+    let made = state.players[0]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|id| !before.contains(id))
+        .collect::<Vec<_>>();
+    let [copy] = made[..] else {
+        panic!("one token: {made:?}");
+    };
+    let token = state.objects.get(copy);
+    assert!(token.v4.is_token);
+    assert_eq!(token.card_def, state.objects.get(original).card_def);
+    assert!(!CARD_DEFS[usize::from(token.card_def)].is_token);
+    copy
+}
+
+/// P0 casts `spell` with its optional cost paid by `paid`, or without it.
+/// Every permanent of `offered` must be a choice for the payment.
+fn cast_with_optional_cost(
+    state: &mut GameState,
+    spell: ObjectId,
+    target: Option<ObjectId>,
+    paid: Option<ObjectId>,
+    offered: &[ObjectId],
+) {
+    // Without the fix the game stops here.
+    assert!(castable(state, spell));
+    crate::issue_v1::step(state, Action::CastSpell(spell)).unwrap();
+    for _ in 0..5 {
+        let action = match next(state) {
+            Decision::ChooseEffectOption { .. } => {
+                Action::ChooseEffectOption(u16::from(paid.is_some()))
+            }
+            Decision::ChooseCostTargets { candidates, .. } => {
+                for permanent in offered {
+                    assert!(candidates.contains(permanent), "{candidates:?}");
+                }
+                Action::ChooseCostTarget(paid.unwrap())
+            }
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(target.unwrap())),
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        crate::issue_v1::step(state, action).unwrap();
+    }
+    assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+    if let Some(paid) = paid {
+        assert_ne!(state.objects.get(paid).zone, Zone::Battlefield);
+    }
+}
+
+/// P1 casts Burst Lightning at P0 and passes. Returns it and P0's Make
+/// Disappear, with the mana for it.
+fn burn_to_counter(state: &mut GameState) -> (ObjectId, ObjectId) {
+    let counter = put(state, PlayerId::P0, "Make Disappear", Zone::Hand);
+    let burst = put(state, PlayerId::P1, "Burst Lightning", Zone::Hand);
+    add_mana(state, PlayerId::P1, &[ManaColor::R], 0);
+    state.priority_player = PlayerId::P1;
+    cast(state, burst, &[Target::Player(PlayerId::P0)]);
+    next(state);
+    crate::issue_v1::step(state, Action::Pass).unwrap();
+    add_mana(state, PlayerId::P0, &[ManaColor::U], 1);
+    (burst, counter)
+}
+
+/// Make Disappear beside a token copy of Llanowar Elves: without casualty,
+/// and with the original or the copy as the payment.
+#[test]
+fn issue1646_make_disappear_beside_a_token_copy() {
+    for paying in ["nothing", "the original", "the copy"] {
+        let mut state = ready();
+        let elves = put(
+            &mut state,
+            PlayerId::P0,
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let copy = copied_by_the_reflection(&mut state, elves);
+        let paid = match paying {
+            "nothing" => None,
+            "the original" => Some(elves),
+            _ => Some(copy),
+        };
+        let (burst, counter) = burn_to_counter(&mut state);
+        cast_with_optional_cost(&mut state, counter, Some(burst), paid, &[elves, copy]);
+        if paid.is_some() {
+            check_changed_payments(&state, 1, false);
+            casualty_copies(state, burst);
+        } else {
+            assert_eq!(state.stack.len(), 2, "no casualty trigger");
+            assert_eq!(state.objects.get(copy).zone, Zone::Battlefield);
+            for state in live_and_reloaded(state) {
+                assert!(!halts(state));
+            }
+        }
+    }
+}
+
+/// Troublemaker Ouphe beside a token copy of Llanowar Elves, without bargain
+/// and with the copy as the payment, which it is as a token.
+#[test]
+fn issue1646_troublemaker_ouphe_beside_a_token_copy() {
+    for with_copy in [false, true] {
+        let mut state = ready();
+        let elves = put(
+            &mut state,
+            PlayerId::P0,
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let copy = copied_by_the_reflection(&mut state, elves);
+        let relic = put(&mut state, PlayerId::P0, "Great Furnace", Zone::Battlefield);
+        let theirs = put(&mut state, PlayerId::P1, "Great Furnace", Zone::Battlefield);
+        let ouphe = put(&mut state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
+        add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 1);
+        let paid = with_copy.then_some(copy);
+        cast_with_optional_cost(&mut state, ouphe, None, paid, &[copy, relic]);
+        if with_copy {
+            assert_eq!(state.stack[0].v4.paid_cost_refs.len(), 1);
+            ouphe_exiles(state, theirs);
+        } else {
+            assert!(state.stack[0].v4.paid_cost_refs.is_empty());
+            for mut state in live_and_reloaded(state) {
+                settled(&mut state);
+                assert_eq!(state.objects.get(ouphe).zone, Zone::Battlefield);
+                assert_eq!(state.objects.get(copy).zone, Zone::Battlefield);
+            }
+        }
+    }
+}
+
+/// The Reflection copies an animated Mishra's Foundry. The token is only a
+/// land, so nothing but being a token makes it a payment for bargain. After the
+/// sacrifice its card shows none of that. A save that says a nontoken land was
+/// sacrificed is still refused, except in the eternal catalog, where any
+/// permanent may have been an artifact.
+#[test]
+fn issue1646_a_token_that_is_only_a_land_pays_for_bargain() {
+    let mut state = ready();
+    let foundry = animated_foundry(&mut state);
+    let copy = copied_by_the_reflection(&mut state, foundry);
+    for card_type in [
+        mtg_kernel::card_def::CardType::Creature,
+        mtg_kernel::card_def::CardType::Artifact,
+    ] {
+        assert!(!engine::object_has_type(&state, copy, card_type));
+    }
+    let furnace = bargain_for_an_ouphe(&mut state, copy);
+    if !cfg!(feature = "eternal-fixtures") {
+        let [_, mut nontoken] = live_and_reloaded(state.clone());
+        nontoken.objects.get_mut(copy).v4.is_token = false;
+        assert!(halts(nontoken));
+    }
+    ouphe_exiles(state, furnace);
+}
+
+/// A token card that isn't marked as a token, and copies nothing, is no legal
+/// permanent. It is still refused.
+#[test]
+fn issue1646_an_unmarked_token_is_still_refused() {
+    let mut state = ready();
+    let goblin = put(
+        &mut state,
+        PlayerId::P0,
+        "Fable Goblin Shaman Token",
+        Zone::Battlefield,
+    );
+    let ouphe = put(&mut state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
+    add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 1);
+    assert!(castable(&mut state.clone(), ouphe), "as it should be");
+    state.objects.get_mut(goblin).v4.is_token = false;
+    let offered = matches!(
+        engine::advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&ouphe)
+    );
+    let stopped = !offered
+        || crate::issue_v1::step(&mut state, Action::CastSpell(ouphe)).is_err()
+        || matches!(
+            engine::advance_until_decision(&mut state),
+            Decision::Halted { .. }
+        );
+    assert!(stopped);
+}
