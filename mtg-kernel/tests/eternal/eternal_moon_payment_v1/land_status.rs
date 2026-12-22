@@ -6,6 +6,9 @@ use mtg_kernel::card_def::{CardType, Subtype};
 use mtg_kernel::engine::UnsupportedMechanic;
 use mtg_kernel::state::{FaceDownV1, ObjectLinkV4};
 
+#[path = "old_saves.rs"]
+mod old_saves;
+
 const OKO: &str = "Oko, Thief of Crowns";
 const SEAT: &str = "Seat of the Synod";
 const ARBOR: &str = "Dryad Arbor";
