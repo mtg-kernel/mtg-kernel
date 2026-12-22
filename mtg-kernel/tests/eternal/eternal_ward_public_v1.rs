@@ -1137,6 +1137,51 @@ mod positions {
         (observation, answers, human)
     }
 
+    /// `payer` has the same decision in both `states`, which differ in where
+    /// the creature is. Every record of the answers names it as `shown`. With
+    /// `label`, a human gets a text for each answer, and it contains `label`.
+    fn check_same_answers(
+        states: &[GameState; 2],
+        payer: PlayerId,
+        shown: &Value,
+        label: Option<&str>,
+        at: &str,
+    ) {
+        let [put_back, kept] = states.each_ref().map(|state| {
+            let reloaded: GameState =
+                serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+            let records = payment_records(state, payer);
+            assert_eq!(payment_records(&reloaded, payer), records, "{at}");
+            let session = session_view(state, payer);
+            assert_eq!(session_view(&reloaded, payer), session, "{at}");
+            (records, session)
+        });
+        assert_eq!(put_back, kept, "{at}");
+        let (records, (_, answers, human)) = put_back;
+        // Two answers or more, from each of the three functions.
+        assert!(records.len() >= 6, "{at}: {records:?}");
+        for record in &records {
+            assert_eq!(&record["semantic"]["source"], shown, "{at}");
+        }
+        assert!(answers.len() >= 2, "{at}: {answers:?}");
+        for answer in &answers {
+            assert_eq!(&answer["semantic"]["action"]["source"], shown, "{at}");
+        }
+        if let Some(label) = label {
+            let labels: Vec<String> = human
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                .actions
+                .into_iter()
+                .map(|action| action.label)
+                .collect();
+            assert_eq!(labels.len(), answers.len(), "{at}: {labels:?}");
+            assert!(
+                labels.iter().all(|text| text.contains(label)),
+                "{at}: {labels:?}"
+            );
+        }
+    }
+
     /// The payer can't learn from their own answers where the creature is.
     /// Each answer names it as it was when the ward triggered.
     fn check_answers_hide_the_creature(mut ward: SquelcherWard, name: &str) {
@@ -1147,43 +1192,98 @@ mod positions {
             ward.triggers[0].inline_effect,
             Some(EffectOp::CounterUnlessPaysLife { .. })
         );
+        let creature = format!("{name} [");
+        let label = human_can_answer.then_some(creature.as_str());
         for public_shroud in [true, false] {
             let at = format!("{name}, {:?}, public shroud {public_shroud}", ward.payer);
             ward.state.public_shroud_v1 = public_shroud;
-            let [put_back, kept] = [true, false].map(|creature_put_back| {
-                let state = ward.after_brainstorm(creature_put_back);
-                let reloaded: GameState =
-                    serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-                let records = payment_records(&state, ward.payer);
-                assert_eq!(payment_records(&reloaded, ward.payer), records, "{at}");
-                let session = session_view(&state, ward.payer);
-                assert_eq!(session_view(&reloaded, ward.payer), session, "{at}");
-                (records, session)
+            let states = [true, false].map(|put_back| ward.after_brainstorm(put_back));
+            check_same_answers(&states, ward.payer, &shown, label, &at);
+        }
+    }
+
+    /// The Unagi of Kyoshi Island has a ward of its own, paid with waterbend,
+    /// below the one from Hexing Squelcher. After the life payment, its two
+    /// options and the taps that pay for it hide the creature as well.
+    /// `popular_` in the name selects this test in the CI job that has the
+    /// card.
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn issue1604_popular_a_second_ward_payment_hides_where_the_creature_went() {
+        for payer in [P0, P1] {
+            let owner = payer.opponent();
+            let mut state = game();
+            state.active_player = payer;
+            state.priority_player = payer;
+            let squelcher = put(&mut state, owner, "Hexing Squelcher", Zone::Battlefield);
+            let unagi = put(
+                &mut state,
+                owner,
+                "The Unagi of Kyoshi Island",
+                Zone::Battlefield,
+            );
+            // One creature to tap for waterbend.
+            put(&mut state, payer, "Llanowar Elves", Zone::Battlefield);
+            let mut ward = SquelcherWard {
+                state,
+                payer,
+                elves: unagi,
+                bolt: unagi,
+                squelcher,
+                triggers: Vec::new(),
+            };
+            let red = [ManaColor::R];
+            ward.bolt = ward.cast("Lightning Bolt", &red, 0, Some(unagi));
+            let Decision::OrderTriggers { pending, .. } = next(&mut ward.state) else {
+                panic!("two ward triggers to order");
+            };
+            assert_eq!(pending.len(), 2);
+            let is_life = |effect: &EffectOp| {
+                matches!(effect, EffectOp::CounterUnlessPaysLifeWithChoice { .. })
+            };
+            let mut order = vec![0, 1];
+            order.sort_by_key(|&index: &usize| is_life(&pending[index].effect));
+            act_and_reload(&mut ward.state, Action::OrderTriggers(order));
+            let waiting: Vec<bool> = ward.state.stack[1..]
+                .iter()
+                .map(|item| item.inline_effect.as_ref().is_some_and(is_life))
+                .collect();
+            assert_eq!(waiting, [false, true], "the life ward is on top");
+
+            // Squelcher has its own ward.
+            let answer = ward.cast("Lightning Bolt", &red, 0, Some(squelcher));
+            let asked = play_until(&mut ward.state, true, |state| {
+                state.stack.iter().all(|item| item.source != answer)
             });
-            assert_eq!(put_back, kept, "{at}");
-            let (records, (_, answers, human)) = put_back;
-            // Two answers or more, from each of the three functions.
-            assert!(records.len() >= 6, "{at}: {records:?}");
-            for record in &records {
-                assert_eq!(record["semantic"]["source"], shown, "{at}");
-            }
-            assert!(answers.len() >= 2, "{at}: {answers:?}");
-            for answer in &answers {
-                assert_eq!(answer["semantic"]["action"]["source"], shown, "{at}");
-            }
-            if human_can_answer {
-                let labels: Vec<String> = human
-                    .unwrap_or_else(|error| panic!("{at}: {error:?}"))
-                    .actions
-                    .into_iter()
-                    .map(|action| action.label)
-                    .collect();
-                assert_eq!(labels.len(), answers.len(), "{at}: {labels:?}");
-                let creature = format!("{name} [");
-                assert!(
-                    labels.iter().all(|label| label.contains(&creature)),
-                    "{at}: {labels:?}"
-                );
+            assert_eq!(asked, 1);
+            assert_eq!(ward.state.objects.get(squelcher).zone, Zone::Graveyard);
+            assert_eq!(ward.state.stack.len(), 3, "the Bolt and both wards");
+            pool(&mut ward.state, payer, &[], 4);
+
+            let shown = card_stable(&ward.state, unagi);
+            for public_shroud in [true, false] {
+                let at = |step| format!("{step}, {payer:?}, public shroud {public_shroud}");
+                ward.state.public_shroud_v1 = public_shroud;
+                let mut states = [true, false].map(|put_back| ward.after_brainstorm(put_back));
+                // The human view has no text for the waterbend options, so the
+                // labels are only compared here.
+                check_same_answers(&states, payer, &shown, None, &at("life"));
+                for state in &mut states {
+                    act(state, Action::ChooseEffectBoolean(true));
+                    run_until(state, |_, decision| {
+                        matches!(decision, Decision::ChooseEffectOption { .. })
+                    });
+                }
+                check_same_answers(&states, payer, &shown, None, &at("waterbend"));
+                for state in &mut states {
+                    act(state, Action::ChooseEffectOption(1));
+                    let decision = next(state);
+                    assert!(
+                        matches!(decision, Decision::ChooseEffectTargets { .. }),
+                        "{decision:?}"
+                    );
+                }
+                check_same_answers(&states, payer, &shown, None, &at("taps"));
             }
         }
     }

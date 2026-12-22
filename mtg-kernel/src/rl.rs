@@ -8196,25 +8196,12 @@ pub(crate) fn name_ward_source_as_triggered_v1<'a>(
     state: &GameState,
     rows: impl Iterator<Item = &'a mut ActionSemanticV1>,
 ) -> Result<()> {
-    use crate::effect::EffectOp;
-
     let Some(ward) = state
         .engine
         .pending_effect
         .as_ref()
         .map(|pending| &pending.resolving_item)
-        .filter(|item| {
-            matches!(
-                item.inline_effect,
-                Some(
-                    EffectOp::CounterUnlessPaysGeneric { .. }
-                        | EffectOp::CounterUnlessPaysLife { .. }
-                        | EffectOp::CounterUnlessPaysLifeWithChoice { .. }
-                        | EffectOp::CounterUnlessDiscardsCard { .. }
-                        | EffectOp::CounterUnlessCollectsEvidence { .. }
-                )
-            )
-        })
+        .filter(|item| item.inline_effect.as_ref().is_some_and(is_ward_payment_v1))
     else {
         return Ok(());
     };
@@ -8230,6 +8217,24 @@ pub(crate) fn name_ward_source_as_triggered_v1<'a>(
         *source = captured.clone();
     }
     Ok(())
+}
+
+/// Whether `effect` is a ward trigger, for any cost.
+fn is_ward_payment_v1(effect: &crate::effect::EffectOp) -> bool {
+    use crate::effect::EffectOp;
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_w08_v1::is_waterbend_ward(effect) {
+        return true;
+    }
+    matches!(
+        effect,
+        EffectOp::CounterUnlessPaysGeneric { .. }
+            | EffectOp::CounterUnlessPaysLife { .. }
+            | EffectOp::CounterUnlessPaysLifeWithChoice { .. }
+            | EffectOp::CounterUnlessDiscardsCard { .. }
+            | EffectOp::CounterUnlessCollectsEvidence { .. }
+    )
 }
 
 fn legal_action_records_v5(
