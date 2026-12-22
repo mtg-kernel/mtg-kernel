@@ -385,17 +385,10 @@ fn issue1399_commandeer_may_leave_two_slots_with_one_departed_target() {
         give_priority(&mut game, actor);
         let old = row(&game, command).v4.target_contracts.clone();
         compare_replay(game, |state, reload| {
-            let prompt = menu(state, actor, "Commandeer", command);
-            assert_eq!(prompt, Some((vec![Target::Object(enforcer)], false)));
-            answer(state, Some(Target::Object(enforcer)), reload);
-            assert!(matches!(
-                next(state),
-                Decision::ChooseEffectTargets {
-                    legal_targets,
-                    can_finish: true,
-                    ..
-                } if !legal_targets.contains(&Target::Object(enforcer))
-            ));
+            let (offered, can_finish) =
+                menu(state, actor, "Commandeer", command).expect("the second slot");
+            assert!(!offered.contains(&Target::Object(enforcer)));
+            assert!(can_finish);
             answer(state, None, reload);
             priority(state);
             checkpoint(state, reload);
@@ -598,7 +591,8 @@ fn issue1399_commandeer_may_leave_a_target_that_has_died() {
 }
 
 /// The artifact has left play and there is no other. It stays the target that
-/// it was when the Command was cast, and only the damage moves.
+/// it was when the Command was cast, without a question, and only the damage
+/// moves.
 #[test]
 fn issue1399_commandeer_keeps_a_departed_target_beside_a_changed_one() {
     for caster in [P0, P1] {
@@ -609,8 +603,14 @@ fn issue1399_commandeer_keeps_a_departed_target_beside_a_changed_one() {
         give_priority(&mut game, actor);
         let old = row(&game, command).v4.target_contracts.clone();
         compare_replay(game, |state, reload| {
-            let targets = [Target::Object(enforcer), Target::Player(caster)];
-            commandeer(state, actor, command, targets, [false; 2], reload);
+            let (offered, can_finish) =
+                menu(state, actor, "Commandeer", command).expect("the second slot");
+            assert!(offered.contains(&Target::Player(caster)));
+            assert!(!offered.contains(&Target::Object(enforcer)));
+            assert!(!can_finish);
+            answer(state, Some(Target::Player(caster)), reload);
+            priority(state);
+            checkpoint(state, reload);
             assert_eq!(
                 row(state, command).v4.target_contracts,
                 [old[0], StackTargetContractV4::Player(caster)]
@@ -661,6 +661,47 @@ fn issue1399_commandeer_may_leave_a_target_that_another_slot_now_names() {
             assert_eq!(state.objects.get(other).zone, Zone::Graveyard);
             assert_eq!(state.objects.get(enforcer).zone, Zone::Battlefield);
             assert_eq!(state.objects.get(enforcer).damage, 0);
+            assert_eq!(lives(state), [20, 20]);
+        });
+    }
+}
+
+/// A token that has died is in no zone, so it can't be shown as a choice. With
+/// no other creature in play, Swords to Plowshares keeps it and nobody is asked
+/// (#1353).
+#[test]
+fn issue1353_commandeer_keeps_a_token_that_is_gone_without_asking() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        let mut game = first_main(caster);
+        let token = put(&mut game, actor, "Squirrel Token", Zone::Battlefield);
+        let swords = put(&mut game, caster, "Swords to Plowshares", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::W], 0);
+        cast(&mut game, swords, &[Target::Object(token)]);
+        act(&mut game, Action::Pass);
+        let bolt = put(&mut game, actor, "Lightning Bolt", Zone::Hand);
+        pool(&mut game, actor, &[ManaColor::R], 0);
+        cast(&mut game, bolt, &[Target::Object(token)]);
+        pass_until(&mut game, |state| {
+            !state.players[actor.index()].battlefield.contains(&token)
+        });
+        give_priority(&mut game, actor);
+        let old = row(&game, swords).v4.target_contracts.clone();
+        compare_replay(game, |state, reload| {
+            let prompt = menu(state, actor, "Commandeer", swords);
+            // Without the fix there is a prompt, and showing it fails.
+            for player in [P0, P1].into_iter().filter(|_| prompt.is_some()) {
+                let surface = mtg_kernel::surface_v2::HarnessSurfaceV2::new();
+                let shown = mtg_kernel::rl::observe_v2(state, &surface, player, 0);
+                assert!(shown.is_ok(), "{player:?} at {prompt:?}: {:?}", shown.err());
+            }
+            assert_eq!(prompt, None);
+            checkpoint(state, reload);
+            assert_eq!(row(state, swords).controller, actor);
+            assert_eq!(row(state, swords).v4.target_contracts, old);
+            assert_eq!(recorded(state, swords), [(token, 0)]);
+            settled(state);
+            assert_eq!(state.objects.get(swords).zone, Zone::Graveyard);
             assert_eq!(lives(state), [20, 20]);
         });
     }
