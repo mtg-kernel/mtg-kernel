@@ -5193,3 +5193,202 @@ fn cube_copies_load_refuses_more_rows_that_do_not_fit() {
         (timestamp + 1).into();
     halts(&other);
 }
+
+// ---- The ward of a face-down creature under Assimilation Aegis -------------------------
+
+/// `actor` turns `object` face up, with mana for any cost in these tests.
+fn turn_up(state: &mut GameState, actor: PlayerId, object: ObjectId) {
+    assert!(state.objects.get(object).v4.face_down_v1.is_some());
+    pool(state, actor, &[ManaColor::U, ManaColor::B, ManaColor::G], 6);
+    assert!(activatable(state, object, 255));
+    act(state, Action::ActivateAbility(object, 255));
+    settle_first(state);
+    assert!(state.objects.get(object).v4.face_down_v1.is_none());
+}
+
+/// Face down, `object` keeps the ward number 0. Face up, both players see the
+/// ward of the card it shows: 4 for Kappa Cannoneer, 0 for the others here.
+fn ward_fits(state: &GameState, object: ObjectId) {
+    let live = state.objects.get(object);
+    if live.v4.face_down_v1.is_some() {
+        assert_eq!(live.v4.ward_generic, 0);
+    } else {
+        let kappa = live.card_def == id("Kappa Cannoneer");
+        assert_eq!(shown_ward(state, object), if kappa { 4 } else { 0 });
+    }
+}
+
+/// A manifested Kappa Cannoneer is equipped with an Aegis that exiled Myr
+/// Enforcer, and it is turned face up. Once the Aegis is gone, it is a Kappa
+/// Cannoneer with ward 4.
+#[test]
+fn cube_copies_kappa_turned_up_under_an_aegis_shows_its_ward_afterwards() {
+    for actor in [P0, P1] {
+        for turned_up in [true, false] {
+            let (mut state, kappa) = manifested_kappa(actor);
+            to_main_of(&mut state, actor);
+            let opponent = actor.opponent();
+            let enforcer = put(&mut state, opponent, "Myr Enforcer", Zone::Battlefield);
+            let aegis = aegis_exiling(&mut state, actor, enforcer);
+            equip_aegis(&mut state, actor, aegis, kappa, enforcer);
+            ward_fits(&state, kappa);
+            if turned_up {
+                turn_up(&mut state, actor, kappa);
+                assert_eq!(state.objects.get(kappa).card_def, id("Myr Enforcer"));
+                ward_fits(&state, kappa);
+            }
+            live_and_reloaded(state, |state| {
+                disenchant_by(state, actor, aegis);
+                assert_eq!(state.objects.get(kappa).card_def, id("Kappa Cannoneer"));
+                ward_fits(state, kappa);
+                if !turned_up {
+                    turn_up(state, actor, kappa);
+                }
+                assert_eq!(shown_ward(state, kappa), 4, "{actor:?} {turned_up}");
+            });
+        }
+    }
+}
+
+/// The Aegis exiled the opponent's Kappa Cannoneer. The manifested creature it
+/// equips has no ward number while it is face down, and ward 4 once it is face
+/// up.
+#[test]
+fn cube_copies_aegis_gives_a_face_down_creature_no_ward_number() {
+    for actor in [P0, P1] {
+        let (mut state, hidden) = manifested_kappa(actor);
+        to_main_of(&mut state, actor);
+        let opponent = actor.opponent();
+        let exiled = put(&mut state, opponent, "Kappa Cannoneer", Zone::Battlefield);
+        let aegis = put(&mut state, actor, "Assimilation Aegis", Zone::Hand);
+        // Four more for the ward.
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::W], 5);
+        cast(&mut state, aegis, &[]);
+        settle_with(&mut state, |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(exiled)));
+                Action::ChooseTarget(Target::Object(exiled))
+            }
+            Decision::ChooseEffectBoolean { .. } => Action::ChooseEffectBoolean(true),
+            other => panic!("unexpected choice: {other:?}"),
+        });
+        assert_eq!(zone(&state, exiled), Zone::Exile);
+        equip_aegis(&mut state, actor, aegis, hidden, exiled);
+        ward_fits(&state, hidden);
+        live_and_reloaded(state.clone(), |state| {
+            disenchant_by(state, actor, aegis);
+            assert!(state.objects.get(hidden).v4.face_down_v1.is_some());
+            ward_fits(state, hidden);
+        });
+        live_and_reloaded(state, |state| {
+            turn_up(state, actor, hidden);
+            assert_eq!(shown_ward(state, hidden), 4);
+            disenchant_by(state, actor, aegis);
+            assert_eq!(shown_ward(state, hidden), 4);
+        });
+    }
+}
+
+/// Disguise gives a face-down Flourishing Bloom-Kin ward 2, also under an Aegis
+/// that exiled another one. Turned face up, it has no ward, and none comes back
+/// when the Aegis leaves.
+#[test]
+fn cube_copies_disguised_creature_has_no_ward_after_it_is_turned_up_and_the_aegis_leaves() {
+    let ward_two = |state: &GameState, bloom: ObjectId| {
+        assert_eq!(state.objects.get(bloom).v4.ward_generic, 2);
+        assert_eq!(shown_ward(state, bloom), 2);
+    };
+    for actor in [P0, P1] {
+        for turned_up in [true, false] {
+            let mut state = main_phase_of(actor);
+            let opponent = actor.opponent();
+            let name = "Flourishing Bloom-Kin";
+            // Face up, it is 0/0 without a Forest.
+            for player in [P0, P1] {
+                put(&mut state, player, "Forest", Zone::Battlefield);
+            }
+            let exiled = put(&mut state, opponent, name, Zone::Battlefield);
+            let bloom = put(&mut state, actor, name, Zone::Hand);
+            pool(&mut state, actor, &[], 3);
+            cast(&mut state, bloom, &[]);
+            settle_with(&mut state, |_, decision| match decision {
+                Decision::ChooseCastMode { options, .. } => {
+                    assert!(options.contains(&engine::CastMode::Alternative));
+                    Action::ChooseCastMode(engine::CastMode::Alternative)
+                }
+                other => panic!("unexpected choice: {other:?}"),
+            });
+            assert!(state.objects.get(bloom).v4.face_down_v1.is_some());
+            ward_two(&state, bloom);
+            let aegis = aegis_exiling(&mut state, actor, exiled);
+            equip_aegis(&mut state, actor, aegis, bloom, exiled);
+            ward_two(&state, bloom);
+            if turned_up {
+                turn_up(&mut state, actor, bloom);
+                assert_eq!(shown_ward(&state, bloom), 0);
+            }
+            live_and_reloaded(state, |state| {
+                disenchant_by(state, actor, aegis);
+                if turned_up {
+                    assert_eq!(shown_ward(state, bloom), 0, "{actor:?}");
+                } else {
+                    ward_two(state, bloom);
+                }
+            });
+        }
+    }
+}
+
+/// A manifested Kappa Cannoneer, an artifact through Mycosynth Lattice, is Myr
+/// Enforcer through the Aegis and Gurmag Angler through Saheeli, in either
+/// order. It is turned face up before the first copy ends or between the two.
+/// Whichever ends first, it is a Kappa Cannoneer with ward 4 after both.
+#[test]
+fn cube_copies_kappa_turned_up_under_two_copies_shows_its_ward_afterwards() {
+    for case in 0..16_u32 {
+        let actor = if case % 2 == 0 { P0 } else { P1 };
+        let aegis_beneath = case / 2 % 2 == 0;
+        let aegis_ends_first = case / 4 % 2 == 0;
+        let up_before = case / 8 == 0;
+        let (mut state, kappa) = manifested_kappa(actor);
+        to_main_of(&mut state, actor);
+        let opponent = actor.opponent();
+        let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+        cast(&mut state, saheeli, &[]);
+        settled(&mut state);
+        put(&mut state, actor, "Mycosynth Lattice", Zone::Battlefield);
+        let angler = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+        let enforcer = put(&mut state, opponent, "Myr Enforcer", Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, enforcer);
+        if aegis_beneath {
+            equip_aegis(&mut state, actor, aegis, kappa, enforcer);
+            saheeli_copies(&mut state, saheeli, kappa, angler);
+        } else {
+            saheeli_copies(&mut state, saheeli, kappa, angler);
+            equip_aegis(&mut state, actor, aegis, kappa, enforcer);
+        }
+        ward_fits(&state, kappa);
+        if up_before {
+            turn_up(&mut state, actor, kappa);
+            ward_fits(&state, kappa);
+        }
+        live_and_reloaded(state, |state| {
+            for aegis_ends in [aegis_ends_first, !aegis_ends_first] {
+                if aegis_ends {
+                    disenchant_by(state, actor, aegis);
+                } else {
+                    to_next_main(state, actor);
+                }
+                ward_fits(state, kappa);
+                if state.objects.get(kappa).v4.face_down_v1.is_some() {
+                    turn_up(state, actor, kappa);
+                    ward_fits(state, kappa);
+                }
+            }
+            assert!(saved_orders(state).is_empty());
+            assert_eq!(state.objects.get(kappa).card_def, id("Kappa Cannoneer"));
+            assert_eq!(shown_ward(state, kappa), 4, "case {case}");
+        });
+    }
+}

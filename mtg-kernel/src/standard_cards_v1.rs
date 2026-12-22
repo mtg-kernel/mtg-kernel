@@ -6185,7 +6185,7 @@ pub(crate) fn apply_aegis_copy(
     live.v4.face_index = 0;
     live.v4.effective_color_mask = base.effective_color_mask;
     live.v4.effective_subtype_ids = base.effective_subtype_ids;
-    live.v4.ward_generic = base.ward_generic;
+    crate::eternal_cube_c8b_v1::show_copied_ward(live);
     live.v4.copied_nightmare_v1 = false;
     let standard = state.standard_v1.get_or_insert_with(Default::default);
     standard.aegis_copies.push(record);
@@ -6431,7 +6431,12 @@ fn end_aegis_copy_inner(state: &mut GameState, index: usize, record_layer: bool)
     live.v4.effective_color_mask = record.color_mask;
     live.v4.effective_subtype_ids = record.subtype_ids;
     let prior_nightmare = live.v4.copied_nightmare_v1;
-    live.v4.ward_generic = record.ward_generic;
+    if live.v4.face_down_v1.is_some() {
+        live.v4.ward_generic = record.ward_generic;
+    } else {
+        // The record may be from before the creature was turned face up.
+        crate::eternal_cube_c8b_v1::show_copied_ward(live);
+    }
     live.v4.copied_nightmare_v1 = record.copied_nightmare_v1;
     if record_layer {
         crate::effect::harvester_v1::record_layer(state, record.host.0, prior_nightmare);

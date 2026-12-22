@@ -512,16 +512,19 @@ fn take_record(
     })
 }
 
-/// The generic ward that goes with `look` on `host`. `None` if the permanent
-/// is face down and keeps its own.
-fn saved_ward(state: &GameState, host: ObjectLinkV4, look: &SavedLookV1) -> Option<u16> {
-    look.ward_generic.or_else(|| {
-        state
-            .objects
-            .try_get(host.object)
-            .is_some_and(|live| live.v4.face_down_v1.is_none())
-            .then(|| ObjectStateV4::from_card_def(look.card_def).ward_generic)
-    })
+/// The generic ward that goes with `look` on `object`: its card's, unless the
+/// permanent is face down. Then it is the saved one, or `None` to keep its own.
+/// (What a copy saved while it was face down is wrong once it is face up.)
+fn saved_ward(state: &GameState, object: ObjectId, look: &SavedLookV1) -> Option<u16> {
+    let face_up = state
+        .objects
+        .try_get(object)
+        .is_some_and(|live| live.v4.face_down_v1.is_none());
+    if face_up {
+        Some(ObjectStateV4::from_card_def(look.card_def).ward_generic)
+    } else {
+        look.ward_generic
+    }
 }
 
 /// `kind`'s copy on `host` now saves `look`. `rank` is its number among the
@@ -533,7 +536,7 @@ fn give_record(
     rank: usize,
     look: SavedLookV1,
 ) {
-    let ward = saved_ward(state, host, &look);
+    let ward = saved_ward(state, host.object, &look);
     if kind.is_aegis() {
         crate::standard_cards_v1::give_aegis_copy(state, host, rank, look, ward);
         return;
@@ -580,15 +583,15 @@ fn give_record(
 
 /// Battlefield permanent `object`, perhaps phased out, looks like `look` again.
 fn show(state: &mut GameState, object: ObjectId, look: SavedLookV1) {
+    let ward = saved_ward(state, object, &look);
     let live = state.objects.get_mut(object);
     live.card_def = look.card_def;
     live.name = look.name;
     live.v4.face_index = look.face_index;
     live.v4.effective_color_mask = look.color_mask;
     live.v4.effective_subtype_ids = look.subtype_ids;
-    match look.ward_generic {
-        Some(ward) => live.v4.ward_generic = ward,
-        None => crate::eternal_cube_c8b_v1::show_copied_ward(live),
+    if let Some(ward) = ward {
+        live.v4.ward_generic = ward;
     }
 }
 
