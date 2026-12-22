@@ -19426,6 +19426,11 @@ fn usual_search_offers_cast(
 ) -> bool {
     let meter = crate::step_bound_v1::PreviewMeterV1::detached();
     let method = pending.source_contract.cast_method;
+    let from_hand = method == CastMethodV4::Normal
+        && pending
+            .source_contract
+            .spell_cast_origin
+            .is_some_and(|origin| matches!(origin.route, SpellCastRouteV4::Hand));
     let has_forms = has_spell_form_choice(def);
     let chooses_way_to_pay = method == CastMethodV4::Normal && def.alt_cost.is_some();
     let paid_from_hand = pending.hand_free_cast_v1 == Some(HandFreeCastV1::PayManaCost);
@@ -19453,9 +19458,21 @@ fn usual_search_offers_cast(
     earlier.engine.pending_cast = Some(asked.clone());
 
     mana::without_last_resort(|| {
-        // A spell with several forms is offered if one of them can be paid,
-        // and below, the chosen one has to be.
-        if !has_forms {
+        if from_hand {
+            // At priority the card was still in its owner's hand, and either
+            // a paid or a free cast was enough. So the same check runs again
+            // in a copy of the game where the cast is undone.
+            let mut in_hand = state.clone();
+            in_hand.engine.pending_cast = None;
+            meter.run(&mut in_hand, |game| {
+                materialize_aborted_cast_v1(game, pending, method);
+            });
+            if !is_castable_now(pending.controller, pending.spell, method, &in_hand) {
+                return false;
+            }
+        } else if !has_forms {
+            // A spell with several forms is offered if one of them can be
+            // paid, and below, the chosen one has to be.
             let Some(minimum) = minimum_payable_cast_x(def, &asked, &earlier) else {
                 return false;
             };

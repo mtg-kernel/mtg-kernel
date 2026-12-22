@@ -597,6 +597,80 @@ mod full_pool_tests {
         }
     }
 
+    /// Two Spheres cost two more. The free cast taps the Swamp first, and its
+    /// 255 green leave no room for any Island. The paid cast taps an Island
+    /// for blue first, so then the Swamp is left out and the Islands pay. The
+    /// spell was offered for that, although it could still be free.
+    #[test]
+    fn issue1413_a_spell_that_could_be_free_was_offered_for_its_mana_cost() {
+        for player in [PlayerId::P0, PlayerId::P1] {
+            for name in ["Gigadrowse", "Lose Focus"] {
+                let mut live = ready_state_for(player);
+                let opponent = player.opponent();
+                let bolt = put(&mut live, player, "Lightning Bolt", Zone::Hand);
+                live.players[player.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+                for action in [
+                    Action::CastSpell(bolt),
+                    Action::ChooseTarget(Target::Player(opponent)),
+                ] {
+                    issue_and_step_for_test(&mut live, action).unwrap();
+                }
+                let next = advance_until_decision(&mut live);
+                assert!(matches!(next, Decision::CastSpellOrPass { .. }), "{next:?}");
+                let [sphere, _] = [(); 2].map(|()| {
+                    put(
+                        &mut live,
+                        opponent,
+                        "Sphere of Resistance",
+                        Zone::Battlefield,
+                    )
+                });
+                put(&mut live, player, "Omniscience", Zone::Battlefield);
+                for (land, growths) in [
+                    ("Swamp", 255),
+                    ("Island", 1),
+                    ("Island", 1),
+                    ("Island", 1),
+                    ("Island", 1),
+                ] {
+                    let land = put(&mut live, player, land, Zone::Battlefield);
+                    for _ in 0..growths {
+                        enchant(&mut live, land, "Wild Growth", G);
+                    }
+                }
+                let spell = put(&mut live, player, name, Zone::Hand);
+                let target = if name == "Gigadrowse" { sphere } else { bolt };
+                for action in [
+                    Action::CastSpell(spell),
+                    Action::ChooseTarget(Target::Object(target)),
+                    // Pay the mana cost.
+                    Action::ChooseEffectOption(0),
+                ] {
+                    issue_and_step_for_test(&mut live, action).unwrap();
+                }
+                for state in [&live, &reloaded(&live)] {
+                    let pending = state.engine.pending_cast.as_ref().unwrap();
+                    let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
+                    let paid = Some(HandFreeCastV1::PayManaCost);
+                    assert_eq!(pending.hand_free_cast_v1, paid);
+                    let usual = |choice| {
+                        let mut asked = state.clone();
+                        let pending = asked.engine.pending_cast.as_mut().unwrap();
+                        pending.hand_free_cast_v1 = choice;
+                        let pending = pending.clone();
+                        let method = CastMethodV4::Normal;
+                        crate::mana::without_last_resort(|| {
+                            pending_cast_quote_v1(def, &pending, method, false, 0, &asked).is_some()
+                        })
+                    };
+                    assert!(usual(paid));
+                    assert!(!usual(Some(HandFreeCastV1::Undecided)));
+                    assert!(usual_search_offers_cast(def, pending, state));
+                }
+            }
+        }
+    }
+
     /// Kozilek's Command offers a creature although the X that it needs can't
     /// be paid. So a menu for it doesn't ask if that X is payable.
     #[test]

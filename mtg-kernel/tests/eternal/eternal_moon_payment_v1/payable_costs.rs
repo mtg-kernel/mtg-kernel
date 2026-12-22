@@ -1326,7 +1326,7 @@ fn issue1413_convoke_and_improvise_are_offered_only_if_they_can_finish() {
                     cast(game, spell, &[]);
                     // With 254 Sprawls there is room for one blue, but two
                     // would stay if the Enforcer paid. So the player is not
-                    // asked, and the spell is cast for its printed cost.
+                    // asked, and mana alone pays for the spell.
                     if sprawls == 253 {
                         assert!(matches!(
                             next(game),
