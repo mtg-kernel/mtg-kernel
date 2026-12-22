@@ -570,8 +570,9 @@ mod last_resort {
 
     /// Runs `quote` with the usual search only. A menu that offers every
     /// amount up to the highest one uses this: a last try can pay a high
-    /// amount although a lower one stays unpayable. So does a cost whose
-    /// later choices are not checked against the payment.
+    /// amount although a lower one stays unpayable. So does a cast whose
+    /// amount is still open, and a cost whose later choices are not checked
+    /// against the payment.
     pub(crate) fn without_last_resort<T>(quote: impl FnOnce() -> T) -> T {
         let outer = ATTEMPT.replace(Some(Attempt::Usual));
         let _end = EndAttempt(outer);
@@ -597,6 +598,11 @@ mod last_resort {
         USUAL_STEPS.set(0);
         let paid = payable();
         (paid || !usual_was_long()).then_some(paid)
+    }
+
+    /// Whether this is such a search: a menu checks one of its amounts.
+    pub(crate) fn checks_one_amount() -> bool {
+        LIMITED.get()
     }
 
     fn usual_was_long() -> bool {
@@ -696,6 +702,10 @@ mod last_resort {
         Some(payable())
     }
 
+    pub(crate) fn checks_one_amount() -> bool {
+        false
+    }
+
     #[must_use]
     pub(crate) struct SharedLimit;
 
@@ -720,7 +730,9 @@ mod last_resort {
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
 pub(crate) use last_resort::count_work;
-pub(crate) use last_resort::{limited_search, or_last_resort, share_limit, without_last_resort};
+pub(crate) use last_resort::{
+    checks_one_amount, limited_search, or_last_resort, share_limit, without_last_resort,
+};
 
 /// Whether tapping everything could give `player` more mana than one color
 /// of the pool can hold. If it can't, there is always room for tap triggers,

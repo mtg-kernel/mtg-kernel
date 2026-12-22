@@ -253,6 +253,14 @@ mod full_pool_tests {
         serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
     }
 
+    /// `state` with `amount` already chosen for its pending cast.
+    fn choosing(state: &GameState, amount: u16) -> GameState {
+        let mut chosen = state.clone();
+        let pending = chosen.engine.pending_cast.as_mut().unwrap();
+        pending.set_selected_x_v59(amount);
+        chosen
+    }
+
     /// `player` chooses how often to replicate a Stream of Thought, with some
     /// mana of one color floating. Each of the `lands` has some copies of an
     /// Aura, and Academy makes a blue for each of the `artifacts`.
@@ -328,10 +336,13 @@ mod full_pool_tests {
                 // A count that is not on the menu is refused, however it
                 // got into the pending cast.
                 for count in 0..=3 {
-                    let mut chosen = pending.clone();
-                    chosen.set_selected_x_v59(count);
+                    let chosen = choosing(&state, count);
                     assert_eq!(
-                        validate_pending_cast(&state, &chosen).is_ok(),
+                        validate_pending_cast(
+                            &chosen,
+                            chosen.engine.pending_cast.as_ref().unwrap()
+                        )
+                        .is_ok(),
                         counts.contains(&count),
                         "{count} with {green} green"
                     );
@@ -408,22 +419,6 @@ mod full_pool_tests {
                 // Down to the highest, and then each of the other counts.
                 assert_eq!(checks, 256 - u32::from(highest) + 255);
                 assert!(usual >= 16_384, "{usual}");
-                // If only a last try had offered the cast, the menu would
-                // leave eight out. The other counts can all be paid.
-                let method =
-                    finalized_cast_method(pending, pending.source_contract.cast_method, def);
-                assert!(usual_search_offers_cast(def, pending, state));
-                let rescued = payable_x_with_gaps(
-                    0,
-                    255,
-                    None,
-                    || false,
-                    |x| pending_cast_quote_v1(def, pending, method, false, x, state).is_some(),
-                );
-                assert_eq!(
-                    rescued.unwrap().values().collect::<Vec<_>>(),
-                    (0..=highest).filter(|&x| x != 8).collect::<Vec<_>>()
-                );
                 if highest > 8 {
                     // Eight stops at the limit, without a last try. If it is
                     // above the highest, the way down searches it to the end.
@@ -432,15 +427,17 @@ mod full_pool_tests {
                 }
                 // A quote for eight alone searches to the end, as it always
                 // did. After such a long search it makes no last try either.
+                let chosen = choosing(state, 8);
+                let pending = chosen.engine.pending_cast.as_ref().unwrap();
+                let method =
+                    finalized_cast_method(pending, pending.source_contract.cast_method, def);
                 let (paid, [usual, payer_sets, symbol_steps]) = crate::mana::count_work(|| {
-                    pending_cast_quote_v1(def, pending, method, false, 8, state).is_some()
+                    pending_cast_quote_v1(def, pending, method, false, 8, &chosen).is_some()
                 });
                 assert!(!paid);
                 assert!(usual > 16_384, "{usual}");
                 assert_eq!((payer_sets, symbol_steps), (0, 0));
-                let mut chosen = pending.clone();
-                chosen.set_selected_x_v59(8);
-                assert!(validate_pending_cast(state, &chosen).is_err());
+                assert!(validate_pending_cast(&chosen, pending).is_err());
                 // The counts around it, and the highest one, can be paid.
                 for count in [7, 9, 17].into_iter().filter(|&count| count <= highest) {
                     let mut paid = state.clone();
@@ -457,9 +454,11 @@ mod full_pool_tests {
     }
 
     /// With 253 green, only the second and third Island leave room for all the
-    /// green, and only a last try finds them. With 252 the first two do.
+    /// green, and only a last try finds them. It pays for Oracle. Twilight has
+    /// an X, so the usual search has to pay for it without X. With 252 green
+    /// the first two Islands do.
     #[test]
-    fn issue1413_a_menu_knows_if_only_a_last_try_offered_its_cast() {
+    fn issue1413_a_spell_with_an_amount_is_offered_without_a_last_try() {
         for player in [PlayerId::P0, PlayerId::P1] {
             for (green, usual) in [(252, true), (253, false)] {
                 let mut live = ready_state_for(player);
@@ -470,23 +469,21 @@ mod full_pool_tests {
                     }
                 }
                 let opponent = player.opponent();
-                let arbor = put(&mut live, opponent, "Dryad Arbor", Zone::Battlefield);
+                put(&mut live, opponent, "Dryad Arbor", Zone::Battlefield);
                 let twilight = put(&mut live, player, "Blue Sun's Twilight", Zone::Hand);
+                let oracle = put(&mut live, player, "Thassa's Oracle", Zone::Hand);
                 live.players[player.index()].mana_pool[G.pool_index()] = green;
-                for action in [
-                    Action::CastSpell(twilight),
-                    Action::ChooseTarget(Target::Object(arbor)),
-                ] {
-                    issue_and_step_for_test(&mut live, action).unwrap();
-                }
-                for state in [&live, &reloaded(&live)] {
-                    let pending = state.engine.pending_cast.as_ref().unwrap();
-                    let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
-                    let method = CastMethodV4::Normal;
-                    assert!(pending_cast_quote_v1(def, pending, method, false, 0, state).is_some());
+                for mut state in [live.clone(), reloaded(&live)] {
+                    let Decision::CastSpellOrPass {
+                        castable_spells, ..
+                    } = advance_until_decision(&mut state)
+                    else {
+                        panic!("no priority")
+                    };
+                    let offered = |spell| castable_spells.contains(&spell);
                     assert_eq!(
-                        usual_search_offers_cast(def, pending, state),
-                        usual,
+                        (offered(twilight), offered(oracle)),
+                        (usual, true),
                         "{green} green"
                     );
                 }
@@ -494,209 +491,97 @@ mod full_pool_tests {
         }
     }
 
-    /// The first two Mountains add 254. An Adventurer that pays for X leaves
-    /// one green if X is one and none if X is two, and Cub adds one more. So
-    /// one target alone needs a last try, although two don't. An opponent's
-    /// Standard Bearer has to be a target, so then the first pick already asks
-    /// for two.
+    /// Two Spheres cost two more, and Gigadrowse can also be free. With 255
+    /// Wild Growths on the Swamp, the usual search pays three Islands for the
+    /// spell. For the free cast it taps the Swamp first, which leaves no room
+    /// for an Island. Only a last try would find two Islands, so the player
+    /// isn't asked. With 252 there is room for both, and the player chooses.
     #[test]
-    fn issue1413_shatterskull_asks_for_each_target_it_was_given() {
+    fn issue1413_omniscience_offers_what_the_usual_search_can_pay() {
         for player in [PlayerId::P0, PlayerId::P1] {
-            for bearer in [false, true] {
-                let mut live = ready_state_for(player);
-                let mountain = |live: &mut GameState, growths: usize| {
-                    let land = put(live, player, "Mountain", Zone::Battlefield);
-                    for _ in 0..growths {
-                        enchant(live, land, "Wild Growth", G);
-                    }
-                };
-                mountain(&mut live, 127);
-                mountain(&mut live, 127);
-                let adventurers = [(); 2].map(|()| {
-                    put(
-                        &mut live,
-                        player,
-                        "Undermountain Adventurer",
-                        Zone::Battlefield,
-                    )
-                });
-                mountain(&mut live, 120);
-                put(&mut live, player, "Badgermole Cub", Zone::Battlefield);
-                let second = if bearer {
-                    let opponent = player.opponent();
-                    put(&mut live, opponent, "Standard Bearer", Zone::Battlefield)
-                } else {
-                    adventurers[1]
-                };
-                let smashing = put(&mut live, player, "Shatterskull Smashing", Zone::Hand);
-                for action in [
-                    Action::CastSpell(smashing),
-                    Action::ChooseTarget(Target::Object(adventurers[0])),
-                    Action::ChooseTarget(Target::Object(second)),
-                    Action::FinishEffectSelection,
-                ] {
-                    issue_and_step_for_test(&mut live, action).unwrap();
-                }
-                for state in [&live, &reloaded(&live)] {
-                    let pending = state.engine.pending_cast.as_ref().unwrap();
-                    let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
-                    let usual = |targets: usize, x| {
-                        let mut asked = pending.clone();
-                        asked.targets_chosen.truncate(targets);
-                        let method = CastMethodV4::Normal;
-                        crate::mana::without_last_resort(|| {
-                            pending_cast_quote_v1(def, &asked, method, false, x, state).is_some()
-                        })
-                    };
-                    assert_eq!(minimum_payable_cast_x(def, pending, state), Some(2));
-                    assert_eq!([usual(0, 0), usual(1, 1), usual(2, 2)], [true, false, true]);
-                    assert_eq!(usual_search_offers_cast(def, pending, state), bearer);
-                }
-            }
-        }
-    }
-
-    /// The Adventurer pays the generic mana and leaves one green, and Cub adds
-    /// one more. With 254 green from the first Island, that is too much. The
-    /// kicker for one uses up the Adventurer's mana, but Skydiver is offered
-    /// before the kicker is chosen.
-    #[test]
-    fn issue1413_a_kicked_spell_was_first_offered_without_its_kicker() {
-        for player in [PlayerId::P0, PlayerId::P1] {
-            for (growths, usual) in [(253, true), (254, false)] {
-                let mut live = ready_state_for(player);
-                let grown = put(&mut live, player, "Island", Zone::Battlefield);
-                for _ in 0..growths {
-                    enchant(&mut live, grown, "Wild Growth", G);
-                }
-                for name in ["Undermountain Adventurer", "Badgermole Cub"] {
-                    put(&mut live, player, name, Zone::Battlefield);
-                }
-                let other = put(&mut live, player, "Island", Zone::Battlefield);
-                for _ in 0..10 {
-                    enchant(&mut live, other, "Wild Growth", G);
-                }
-                let skydiver = put(&mut live, player, "Thieving Skydiver", Zone::Hand);
-                for action in [Action::CastSpell(skydiver), Action::ChooseKicker(true)] {
-                    issue_and_step_for_test(&mut live, action).unwrap();
-                }
-                for state in [&live, &reloaded(&live)] {
-                    let pending = state.engine.pending_cast.as_ref().unwrap();
-                    let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
-                    let kicked = crate::mana::without_last_resort(|| {
-                        validate_kicker_branch(state, def, pending, true)
-                    });
-                    assert_eq!(kicked, Ok(()));
-                    assert_eq!(
-                        usual_search_offers_cast(def, pending, state),
-                        usual,
-                        "{growths} green"
-                    );
-                }
-            }
-        }
-    }
-
-    /// Two Spheres cost two more. The free cast taps the Swamp first, and its
-    /// 255 green leave no room for any Island. The paid cast taps an Island
-    /// for blue first, so then the Swamp is left out and the Islands pay. The
-    /// spell was offered for that, although it could still be free.
-    #[test]
-    fn issue1413_a_spell_that_could_be_free_was_offered_for_its_mana_cost() {
-        for player in [PlayerId::P0, PlayerId::P1] {
-            for name in ["Gigadrowse", "Lose Focus"] {
-                let mut live = ready_state_for(player);
+            // For each choice, if there is one, how often the player can
+            // replicate.
+            for (growths, choices) in [
+                (255, &[(None, 1)][..]),
+                (252, &[(Some(0), 1), (Some(1), 2)][..]),
+            ] {
+                let mut start = ready_state_for(player);
                 let opponent = player.opponent();
-                let bolt = put(&mut live, player, "Lightning Bolt", Zone::Hand);
-                live.players[player.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-                for action in [
-                    Action::CastSpell(bolt),
-                    Action::ChooseTarget(Target::Player(opponent)),
-                ] {
-                    issue_and_step_for_test(&mut live, action).unwrap();
-                }
-                let next = advance_until_decision(&mut live);
-                assert!(matches!(next, Decision::CastSpellOrPass { .. }), "{next:?}");
                 let [sphere, _] = [(); 2].map(|()| {
                     put(
-                        &mut live,
+                        &mut start,
                         opponent,
                         "Sphere of Resistance",
                         Zone::Battlefield,
                     )
                 });
-                put(&mut live, player, "Omniscience", Zone::Battlefield);
-                for (land, growths) in [
-                    ("Swamp", 255),
+                put(&mut start, player, "Omniscience", Zone::Battlefield);
+                for (name, count) in [
+                    ("Swamp", growths),
                     ("Island", 1),
                     ("Island", 1),
                     ("Island", 1),
                     ("Island", 1),
                 ] {
-                    let land = put(&mut live, player, land, Zone::Battlefield);
-                    for _ in 0..growths {
-                        enchant(&mut live, land, "Wild Growth", G);
+                    let land = put(&mut start, player, name, Zone::Battlefield);
+                    for _ in 0..count {
+                        enchant(&mut start, land, "Wild Growth", G);
                     }
                 }
-                let spell = put(&mut live, player, name, Zone::Hand);
-                let target = if name == "Gigadrowse" { sphere } else { bolt };
+                let spell = put(&mut start, player, "Gigadrowse", Zone::Hand);
                 for action in [
                     Action::CastSpell(spell),
-                    Action::ChooseTarget(Target::Object(target)),
-                    // Pay the mana cost.
-                    Action::ChooseEffectOption(0),
+                    Action::ChooseTarget(Target::Object(sphere)),
                 ] {
-                    issue_and_step_for_test(&mut live, action).unwrap();
+                    issue_and_step_for_test(&mut start, action).unwrap();
                 }
-                for state in [&live, &reloaded(&live)] {
-                    let pending = state.engine.pending_cast.as_ref().unwrap();
-                    let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
-                    let paid = Some(HandFreeCastV1::PayManaCost);
-                    assert_eq!(pending.hand_free_cast_v1, paid);
-                    let usual = |choice| {
-                        let mut asked = state.clone();
-                        let pending = asked.engine.pending_cast.as_mut().unwrap();
-                        pending.hand_free_cast_v1 = choice;
-                        let pending = pending.clone();
-                        let method = CastMethodV4::Normal;
-                        crate::mana::without_last_resort(|| {
-                            pending_cast_quote_v1(def, &pending, method, false, 0, &asked).is_some()
-                        })
+                for &(choice, highest) in choices {
+                    let mut live = start.clone();
+                    if let Some(option) = choice {
+                        let action = Action::ChooseEffectOption(option);
+                        issue_and_step_for_test(&mut live, action).unwrap();
+                    }
+                    let decision = Decision::ChooseEffectOption {
+                        player,
+                        source: spell,
+                        option_count: highest + 1,
                     };
-                    assert!(usual(paid));
-                    assert!(!usual(Some(HandFreeCastV1::Undecided)));
-                    assert!(usual_search_offers_cast(def, pending, state));
+                    assert_eq!(advance_until_decision(&mut live), decision);
+                    let mut loaded = reloaded(&live);
+                    assert_eq!(advance_until_decision(&mut loaded), decision);
+                    for state in [&live, &loaded] {
+                        let pending = state.engine.pending_cast.as_ref().unwrap();
+                        let made = if choice == Some(1) {
+                            HandFreeCastV1::WithoutManaCost
+                        } else {
+                            HandFreeCastV1::PayManaCost
+                        };
+                        assert_eq!(pending.hand_free_cast_v1, Some(made));
+                        assert_eq!(pending.selected_x_v59(), None);
+                        // The usual search alone offers the same counts.
+                        let def =
+                            &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
+                        let method = CastMethodV4::Normal;
+                        let usual = payable_cast_x_runs(0, 255, false, None, |x| {
+                            crate::mana::without_last_resort(|| {
+                                pending_cast_quote_v1(def, pending, method, false, x, state)
+                                    .is_some()
+                            })
+                        });
+                        let counts = (0..=highest).collect::<Vec<u16>>();
+                        assert_eq!(usual.unwrap().values().collect::<Vec<_>>(), counts);
+                        assert_eq!(shown(state, player, spell, highest + 1), counts);
+                        for count in counts {
+                            let mut paid = state.clone();
+                            let action = Action::ChooseEffectOption(count);
+                            issue_and_step_for_test(&mut paid, action).unwrap();
+                            let next = advance_until_decision(&mut paid);
+                            assert!(!matches!(next, Decision::Halted { .. }), "{next:?}");
+                            assert!(paid.engine.pending_cast.is_none());
+                            assert!(paid.stack.iter().any(|item| item.source == spell));
+                        }
+                    }
                 }
-            }
-        }
-    }
-
-    /// Kozilek's Command offers a creature although the X that it needs can't
-    /// be paid. So a menu for it doesn't ask if that X is payable.
-    #[test]
-    fn issue1413_kozileks_command_is_offered_for_x_zero_whatever_it_targets() {
-        for player in [PlayerId::P0, PlayerId::P1] {
-            let mut live = ready_state_for(player);
-            let opponent = player.opponent();
-            let enforcer = put(&mut live, opponent, "Myr Enforcer", Zone::Battlefield);
-            let command = put(&mut live, player, "Kozilek's Command", Zone::Hand);
-            live.players[player.index()].mana_pool[ManaColor::C.pool_index()] = 2;
-            for action in [
-                Action::CastSpell(command),
-                // Make Spawn tokens and exile a creature.
-                Action::ChooseSpellMode(1),
-                Action::ChooseTarget(Target::Player(player)),
-                Action::ChooseTarget(Target::Object(enforcer)),
-            ] {
-                issue_and_step_for_test(&mut live, action).unwrap();
-            }
-            for state in [&live, &reloaded(&live)] {
-                let pending = state.engine.pending_cast.as_ref().unwrap();
-                let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
-                let method = CastMethodV4::Normal;
-                assert_eq!(minimum_payable_cast_x(def, pending, state), Some(7));
-                assert!(pending_cast_quote_v1(def, pending, method, false, 7, state).is_none());
-                assert!(usual_search_offers_cast(def, pending, state));
             }
         }
     }
@@ -765,13 +650,7 @@ mod full_pool_tests {
                     let mut picked = state.clone();
                     issue_and_step_for_test(&mut picked, Action::ChooseEffectOption(count))
                         .unwrap();
-                    let mut saved = state.clone();
-                    saved
-                        .engine
-                        .pending_cast
-                        .as_mut()
-                        .unwrap()
-                        .set_selected_x_v59(count);
+                    let saved = choosing(state, count);
                     for mut paid in [picked, reloaded(&saved)] {
                         let pending = paid.engine.pending_cast.clone().unwrap();
                         assert_eq!(pending.selected_x_v59(), Some(count));

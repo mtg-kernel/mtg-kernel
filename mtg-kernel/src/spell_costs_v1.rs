@@ -218,11 +218,12 @@ pub(super) struct SelectedSpellManaCostsV1 {
     /// Emerge from artifact (Crabomination, wave C9a): reduces generic mana by
     /// the sacrificed artifact's mana value.
     pub(super) emerge_artifact: bool,
-    /// No quote for this spell makes a last try, for one of two reasons. The
-    /// X menu has too many values to check each of them, and it offers every
-    /// value up to the highest one: a last try can pay an X although a higher
-    /// or lower one stays unpayable. Or an optional additional cost has a
-    /// choice like those in `has_unchecked_choice`.
+    /// This quote makes no last try, for one of three reasons. The player
+    /// still has to choose an amount, such as X or how often to replicate:
+    /// only a menu that checks each amount by itself, and the payment of the
+    /// chosen one, get a last try. Or the X menu has too many values for that,
+    /// and it offers every value up to the highest one. Or an optional
+    /// additional cost has a choice like those in `has_unchecked_choice`.
     usual_search_only: bool,
 }
 
@@ -1368,7 +1369,9 @@ fn selected_spell_mana_costs_for_source_grant_v1(
             card_def::OptionalAdditionalCostDef::CollectEvidence { .. }
         )
     });
-    selected.usual_search_only = wide_x || unchecked_choice;
+    let open_amount =
+        !mana::checks_one_amount() && super::cast_amount_is_open(definition, source, state);
+    selected.usual_search_only = open_amount || wide_x || unchecked_choice;
     if state.engine.pending_cast.as_ref().is_some_and(|pending| {
         pending.spell == source
             && pending.cast_mode == Some(super::CastMode::Alternative)

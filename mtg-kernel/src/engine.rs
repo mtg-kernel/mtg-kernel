@@ -12365,8 +12365,7 @@ fn payable_activation_mana_x_v1(
     };
     let maximum = u16::from(u8::MAX);
     if mana::pool_may_fill(pending.controller, state) {
-        let offered = || mana::without_last_resort(|| payable(0));
-        return payable_x_with_gaps(0, maximum, None, offered, payable);
+        return payable_x_with_gaps(0, maximum, None, payable);
     }
     payable_cast_x_runs(0, maximum, false, None, payable)
 }
@@ -19032,6 +19031,20 @@ impl CastXCost {
     }
 }
 
+/// Whether the player still has to choose an amount for this cast, such as X
+/// or how often to replicate. Before the cast starts, that depends on the card.
+fn cast_amount_is_open(def: &card_def::CardDef, source: ObjectId, state: &GameState) -> bool {
+    match state
+        .engine
+        .pending_cast
+        .as_ref()
+        .filter(|pending| pending.spell == source)
+    {
+        Some(pending) => pending.selected_x_v59().is_none(),
+        None => CastXCost::of(def, true).seed(def, false).is_none(),
+    }
+}
+
 /// Whether `def` has an X kicker cost ("Kicker {X}. X can't be 0." --
 /// Thieving Skydiver, Vintage Cube wave C8c).
 fn kicker_has_x(def: &card_def::CardDef) -> bool {
@@ -19248,15 +19261,10 @@ fn minimum_payable_cast_x(
         method,
         pending.source_contract.breach_escape(),
     ) {
-        return mana::or_last_resort(
-            || {
-                (0..=u16::from(limit)).find(|&x| {
-                    let kicked = pending.kicked == Some(true);
-                    pending_cast_quote_v1(def, pending, method, kicked, x, state).is_some()
-                })
-            },
-            Option::is_some,
-        );
+        return (0..=u16::from(limit)).find(|&x| {
+            pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state)
+                .is_some()
+        });
     }
     Some(u16::from(crate::standard_cards_v1::minimum_x(
         def,
@@ -19409,149 +19417,22 @@ fn payable_cast_x(
     // highest one and offers every value below it.
     if !wide && mana::pool_may_fill(pending.controller, state) {
         let breakpoint = breakpoint.filter(|&x| x <= maximum);
-        let offered = || usual_search_offers_cast(def, pending, state);
-        return payable_x_with_gaps(minimum, maximum, breakpoint, offered, payable);
+        return payable_x_with_gaps(minimum, maximum, breakpoint, payable);
     }
     payable_cast_x_runs(minimum, maximum, wide, breakpoint, payable)
-}
-
-/// Whether the usual search alone, without a last try, would have led to this
-/// menu. The cast goes back to its start, and the functions that decided on
-/// each step are asked again: the offer, the kicker, the form, every target
-/// and the way to pay. Permanents and cards for other costs are chosen later.
-fn usual_search_offers_cast(
-    def: &card_def::CardDef,
-    pending: &PendingCast,
-    state: &GameState,
-) -> bool {
-    let meter = crate::step_bound_v1::PreviewMeterV1::detached();
-    let method = pending.source_contract.cast_method;
-    let from_hand = method == CastMethodV4::Normal
-        && pending
-            .source_contract
-            .spell_cast_origin
-            .is_some_and(|origin| matches!(origin.route, SpellCastRouteV4::Hand));
-    let has_forms = has_spell_form_choice(def);
-    let chooses_way_to_pay = method == CastMethodV4::Normal && def.alt_cost.is_some();
-    let paid_from_hand = pending.hand_free_cast_v1 == Some(HandFreeCastV1::PayManaCost);
-
-    let mut asked = pending.clone();
-    asked.targets_chosen.clear();
-    asked.target_contracts.clear();
-    asked.target_selection_finished = false;
-    asked.sacrifice_chosen.clear();
-    asked.optional_additional_cost_chosen.clear();
-    if def.kicker_cost.is_some() {
-        asked.kicked = None;
-    }
-    if has_forms {
-        asked.mode_chosen = None;
-    }
-    if chooses_way_to_pay {
-        asked.cast_mode = None;
-    }
-    if paid_from_hand {
-        asked.hand_free_cast_v1 = Some(HandFreeCastV1::Undecided);
-    }
-    // Some quotes read the cast from the game, so it follows each step.
-    let mut earlier = state.clone();
-    earlier.engine.pending_cast = Some(asked.clone());
-
-    mana::without_last_resort(|| {
-        if from_hand {
-            // At priority the card was still in its owner's hand, and either
-            // a paid or a free cast was enough. So the same check runs again
-            // in a copy of the game where the cast is undone.
-            let mut in_hand = state.clone();
-            in_hand.engine.pending_cast = None;
-            meter.run(&mut in_hand, |game| {
-                materialize_aborted_cast_v1(game, pending, method);
-            });
-            if !is_castable_now(pending.controller, pending.spell, method, &in_hand) {
-                return false;
-            }
-        } else if !has_forms {
-            // A spell with several forms is offered if one of them can be
-            // paid, and below, the chosen one has to be.
-            let Some(minimum) = minimum_payable_cast_x(def, &asked, &earlier) else {
-                return false;
-            };
-            let payable = |method, kicked| {
-                pending_cast_offer_metered_v1(
-                    def, &asked, method, kicked, minimum, &earlier, &meter,
-                )
-                .is_some()
-            };
-            let offered = payable(method, false)
-                || (chooses_way_to_pay && payable(CastMethodV4::Alternative, false))
-                || (def.kicked_target_spec.is_some() && payable(method, true));
-            if !offered {
-                return false;
-            }
-        }
-        if def.kicker_cost.is_some() {
-            let kicked = pending.kicked == Some(true);
-            if validate_kicker_branch(&earlier, def, &asked, kicked).is_err() {
-                return false;
-            }
-            asked.kicked = pending.kicked;
-            earlier.engine.pending_cast = Some(asked.clone());
-        }
-        let Some(form) = pending.mode_chosen else {
-            return false;
-        };
-        if has_forms {
-            if !payable_pending_spell_modes(def, &asked, &earlier, &meter).contains(&form) {
-                return false;
-            }
-            asked.mode_chosen = Some(form);
-            earlier.engine.pending_cast = Some(asked.clone());
-        }
-        let kicked = pending.kicked == Some(true);
-        let Some(spec) = selected_spell_target_spec(def, form, kicked) else {
-            return false;
-        };
-        for target in &pending.targets_chosen {
-            if !cast_target_choices(def, &asked, spec, &earlier)
-                .0
-                .contains(target)
-            {
-                return false;
-            }
-            asked.targets_chosen.push(*target);
-            earlier.engine.pending_cast = Some(asked.clone());
-        }
-        if pending.target_selection_finished && !cast_target_choices(def, &asked, spec, &earlier).1
-        {
-            return false;
-        }
-        if chooses_way_to_pay {
-            let modes = payable_cast_modes(def, &asked, &earlier, &meter);
-            if !pending.cast_mode.is_some_and(|mode| modes.contains(&mode)) {
-                return false;
-            }
-            asked.cast_mode = pending.cast_mode;
-        }
-        asked.hand_free_cast_v1 = pending.hand_free_cast_v1;
-        let method = finalized_cast_method(&asked, method, def);
-        !paid_from_hand || free_cast_projection_quote(def, &asked, method, kicked, state, &meter)
-    })
 }
 
 /// The payable values, when some values below them may not be payable. The
 /// highest one that the usual search pays, on each side of a `breakpoint`, is
 /// found as `payable_cast_x_runs` finds it. Every other value is checked by
 /// itself. If that takes too long to tell, it is offered if it is below the
-/// highest one, as in any other menu. But if only a last try could make the
-/// offer that led to this menu, so that `offered` is false, it is left out.
+/// highest one, as in any other menu.
 fn payable_x_with_gaps(
     minimum: u16,
     maximum: u16,
     breakpoint: Option<u16>,
-    offered: impl FnOnce() -> bool,
     payable: impl Fn(u16) -> bool,
 ) -> Option<PayableCastX> {
-    let offered = std::cell::LazyCell::new(offered);
     let usual = payable_cast_x_runs(minimum, maximum, false, breakpoint, |x| {
         mana::without_last_resort(|| payable(x))
     });
@@ -19560,7 +19441,7 @@ fn payable_x_with_gaps(
         let x_wide = u32::from(x);
         runs.iter().any(|run| run.end - 1 == x_wide)
             || mana::limited_search(|| payable(x))
-                .unwrap_or_else(|| runs.iter().any(|run| run.contains(&x_wide)) && *offered)
+                .unwrap_or_else(|| runs.iter().any(|run| run.contains(&x_wide)))
     })
 }
 
