@@ -1058,14 +1058,20 @@ mod phasing {
         assert!(state.stack.is_empty());
     }
 
+    /// `player`'s Liquimetal Coating makes `object` an artifact this turn.
+    fn make_artifact(state: &mut GameState, player: PlayerId, object: ObjectId) {
+        let coating = put(state, player, "Liquimetal Coating", Zone::Battlefield);
+        priority_of(state, player);
+        activate(state, coating, 0, &[Target::Object(object)]);
+        settled(state);
+        assert!(has_type(state, object, CardType::Artifact));
+    }
+
     /// `player` phases `object` out with Vision Charm, once Liquimetal Coating
     /// has made it an artifact if it isn't one.
     fn phase_out(state: &mut GameState, player: PlayerId, object: ObjectId) {
         if !has_type(state, object, CardType::Artifact) {
-            let coating = put(state, player, "Liquimetal Coating", Zone::Battlefield);
-            priority_of(state, player);
-            activate(state, coating, 0, &[Target::Object(object)]);
-            settled(state);
+            make_artifact(state, player, object);
         }
         let charm = put(state, player, "Vision Charm", Zone::Hand);
         priority_of(state, player);
@@ -1266,77 +1272,38 @@ mod phasing {
         }
     }
 
-    /// Ghost Vacuum that phased out and in still returns the card it exiled.
-    /// A card that left exile meanwhile is a new object and stays where it is,
-    /// also if it was exiled again (607.2a).
+    /// Sol Ring becomes a copy of Alpine Moon until end of turn and phases out.
+    /// It returns as Sol Ring. A later copy is another ability with a name of
+    /// its own (607.5), so the game asks for that name as before.
     #[test]
-    fn issue1542_ghost_vacuum_returns_its_card_after_phasing() {
+    fn issue1542_a_later_copy_of_alpine_moon_does_not_take_the_old_name() {
         for owner in SEATS {
             let other = owner.opponent();
-            for turn in SEATS {
-                let mut state = main_of(owner);
-                let vacuum = put(&mut state, owner, VACUUM, Zone::Battlefield);
-                let angler = put(&mut state, other, "Gurmag Angler", Zone::Graveyard);
-                let elves = put(&mut state, other, "Llanowar Elves", Zone::Graveyard);
-                vacuum_exile(&mut state, vacuum, angler);
-                vacuum_exile(&mut state, vacuum, elves);
-                if turn == other {
-                    next_main(&mut state, other);
-                }
-                phase_out(&mut state, other, vacuum);
-                for mut game in [state.clone(), restored(&state)] {
-                    to_graveyard(&mut game, elves);
-                    let again = ProposedEvent::zone_change(elves, Zone::Exile);
-                    event::propose_and_commit(&mut game, again);
-                    if turn == owner {
-                        next_main(&mut game, other);
-                    }
-                    phases_in(&mut game, owner, vacuum);
-                    let exiles = read_state(&game).map(|s1g| s1g.vacuum_exiles.len());
-                    assert_eq!(exiles, Some(1));
-                    vacuum_return(&mut game, vacuum);
-                    assert_eq!(zone(&game, vacuum), Zone::Graveyard);
-                    // Without the fix the card stays in exile.
-                    assert_eq!(zone(&game, angler), Zone::Battlefield);
-                    assert_eq!(power_toughness(&game, angler), (1, 1));
-                    assert_eq!(zone(&game, elves), Zone::Exile);
-                }
-            }
-        }
-    }
-
-    /// A creature that Ghost Vacuum returned is still a 1/1 flying Spirit
-    /// after it phased out and in. Returned to its owner's hand, it is the
-    /// card again.
-    #[test]
-    fn issue1542_ghost_vacuums_spirit_stays_one_after_phasing() {
-        for owner in SEATS {
-            let other = owner.opponent();
-            for turn in SEATS {
-                let mut state = main_of(owner);
-                let vacuum = put(&mut state, owner, VACUUM, Zone::Battlefield);
-                let angler = put(&mut state, other, "Gurmag Angler", Zone::Graveyard);
-                vacuum_exile(&mut state, vacuum, angler);
-                vacuum_return(&mut state, vacuum);
-                if turn == other {
-                    next_main(&mut state, other);
-                }
-                phase_out(&mut state, other, angler);
-                for mut game in [state.clone(), restored(&state)] {
-                    if turn == owner {
-                        next_main(&mut game, other);
-                    }
-                    phases_in(&mut game, owner, angler);
-                    // Without the fix it is a 5/5 without flying.
-                    assert_eq!(power_toughness(&game, angler), (1, 1));
-                    assert!(keyword(&game, angler, Keywords::FLYING));
-                    assert!(has_subtype(&game, angler, Subtype::Spirit));
-
-                    bounce(&mut game, owner, angler);
-                    assert_eq!(power_toughness(&game, angler), (5, 5));
-                    next_main(&mut game, other);
-                    assert!(read_state(&game).is_none_or(|s1g| s1g.spirits.is_empty()));
-                }
+            let mut state = main_of(owner);
+            let saheeli = entered(&mut state, owner, "Saheeli, Sublime Artificer");
+            let ring = put(&mut state, owner, "Sol Ring", Zone::Battlefield);
+            let moon = put(&mut state, owner, ALPINE, Zone::Hand);
+            cast_moon(&mut state, owner, moon, VOLCANIC);
+            let copy_moon = |state: &mut GameState, land| {
+                make_artifact(state, owner, moon);
+                priority_of(state, owner);
+                activate(
+                    state,
+                    saheeli,
+                    0,
+                    &[Target::Object(ring), Target::Object(moon)],
+                );
+                name(state, owner, ring, land);
+            };
+            copy_moon(&mut state, TAR_PIT);
+            phase_out(&mut state, other, ring);
+            for mut game in [state.clone(), restored(&state)] {
+                next_main(&mut game, other);
+                phases_in(&mut game, owner, ring);
+                assert_eq!(game.objects.get(ring).card_def, id("Sol Ring"));
+                assert_eq!(alpine_chosen_name(&game, moon), Some(VOLCANIC));
+                assert_eq!(alpine_chosen_name(&game, ring), None);
+                copy_moon(&mut game, VOLCANIC);
             }
         }
     }

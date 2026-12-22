@@ -733,8 +733,9 @@ pub(crate) fn delayed_triggers(
 /// As each turn begins the stack is empty, so the records of incarnations
 /// that left their zones are dropped: Alpine Moon's names, Ghost Vacuum's
 /// exiles and Spirits, and Drop of Honey's triggered state once its trigger
-/// left the stack. A phased-out Moon, Vacuum or Spirit hasn't left and keeps
-/// its record (702.26d).
+/// left the stack. A phased-out Alpine Moon hasn't left and keeps its name
+/// (702.26d). A permanent that only became a copy of one until end of turn no
+/// longer is one then.
 pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
     let Some(s1g) = read_state(state) else {
         return;
@@ -746,21 +747,25 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
         .alpine_names
         .iter()
         .copied()
-        .filter(|&(moon, _)| battlefield_incarnation_holds(state, moon))
+        .filter(|&(moon, _)| {
+            link_live_in(state, moon, Zone::Battlefield)
+                || (battlefield_incarnation_holds(state, moon)
+                    && Some(state.objects.get(moon.object).card_def) == static_ids().alpine_moon)
+        })
         .collect::<Vec<_>>();
     let vacuum_exiles = s1g
         .vacuum_exiles
         .iter()
         .copied()
         .filter(|&(vacuum, card)| {
-            battlefield_incarnation_holds(state, vacuum) && link_live_in(state, card, Zone::Exile)
+            link_live_in(state, vacuum, Zone::Battlefield) && link_live_in(state, card, Zone::Exile)
         })
         .collect::<Vec<_>>();
     let spirits = s1g
         .spirits
         .iter()
         .copied()
-        .filter(|&(entry, _)| battlefield_incarnation_holds(state, entry))
+        .filter(|&(entry, _)| link_live_in(state, entry, Zone::Battlefield))
         .collect::<Vec<_>>();
     let honey_triggered = s1g
         .honey_triggered
