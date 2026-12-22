@@ -262,7 +262,7 @@ fn issue1342_survey_play_checks_of_the_numbers() {
     assert_eq!(seen.rows.len(), 2);
 }
 
-/// A refused score has no result to check. The decision and the words are
+/// A typed refusal has no result to check. The decision and the words are
 /// checked all the same, and a failed check keeps the text of the refusal.
 #[test]
 fn issue1342_survey_play_checks_after_a_refusal() {
@@ -338,6 +338,15 @@ fn issue1342_survey_play_checks_after_a_refusal() {
         assert_eq!(stop["streams"], streams(0, uniform, policy));
         assert!(stop["choices"]["drawn"].is_null());
     }
+
+    // A result that is not finite is checked like any other.
+    let seen = spoiled(&flat_v9_policy(), ("check", 3), |live| {
+        let scored = live.record.scored.as_mut().unwrap();
+        scored.value_bits = f32::NAN.to_bits();
+        scored.pairs.push(0);
+    });
+    let both = "length of pairs modulo 2: 1, not 0; after refusal_other: a score is not finite";
+    assert_eq!(seen.broken(both)["error"], both);
 }
 
 /// A reply that is not the session's own, and an ending that is not the

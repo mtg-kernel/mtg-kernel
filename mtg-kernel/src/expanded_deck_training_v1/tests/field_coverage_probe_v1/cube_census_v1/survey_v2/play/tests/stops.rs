@@ -49,7 +49,7 @@ fn issue1342_survey_play_refused_before_a_session() {
     }
 }
 
-/// A refused score takes no word, so all three choices are null.
+/// A refused score takes no uniform word, so all three choices are null.
 #[test]
 fn issue1342_survey_play_refused_scores() {
     let base = flat_v9_policy();
@@ -70,14 +70,37 @@ fn issue1342_survey_play_refused_scores() {
     policy.stopped("refusal_other", "score");
     assert_eq!(policy.game["streams"], streams(0, 0, [0, 0]));
 
-    for (seen, confirmed) in [(encoder, 1), (policy, 0)] {
+    // The program refuses a result that is not finite. The policy has scored
+    // the position by then and has used its word.
+    let spoil: [fn(&mut Scored); 2] = [
+        |scored| scored.logit_bits[1] = f32::INFINITY.to_bits(),
+        |scored| scored.value_bits = f32::NAN.to_bits(),
+    ];
+    let [score, value] = spoil.map(|spoil| {
+        let seen = dealt(&base, |stage, time, live| {
+            if (stage, time) == ("check", 7) {
+                spoil(live.record.scored.as_mut().unwrap());
+            }
+        });
+        let stop = seen.stopped("refusal_other", "score");
+        assert_eq!(stop["error"], "a score is not finite");
+        assert_eq!(stop["streams"], streams(0, 1, [1, 1]));
+        seen
+    });
+
+    for (seen, confirmed, scored) in [
+        (encoder, 1, false),
+        (policy, 0, false),
+        (score, 1, true),
+        (value, 1, true),
+    ] {
         assert_eq!(seen.rows.len(), confirmed);
         let stop = seen.stop.unwrap();
         assert_eq!(stop["decision"]["step"], confirmed);
         let none = json!({"drawn": null, "submitted": null, "confirmed": null});
         assert_eq!(stop["choices"], none);
         assert!(stop["menu"].is_array());
-        assert!(stop["input_digest"].is_null());
+        assert_eq!(stop["input_digest"].is_string(), scored);
         assert!(stop["ending"].is_null());
     }
 }

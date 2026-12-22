@@ -134,13 +134,9 @@ fn decide(
             value_bits: scores.value.to_bits(),
             pairs,
         });
-        let mut numbers = scores.logits.iter().chain([&scores.value]);
-        if !numbers.all(|number| number.is_finite()) {
-            return Err(Stop::new("refusal_other", "score", "a score is not finite"));
-        }
         Ok(())
     });
-    let refusal = match scored {
+    let mut refusal = match scored {
         Err(stop) if stop.class == "panic" => return Err(stop.into()),
         scored => scored.err(),
     };
@@ -148,6 +144,11 @@ fn decide(
     let mut due = stages.live.record.due;
     let policy_word = due.policy[seat].next_u64();
     let checked = stages.run("check", |live| {
+        // By section 5.3 this is a refusal and not a failed check.
+        let scored = live.record.scored.as_ref();
+        if scored.is_some_and(|scored| !scored.is_finite()) {
+            refusal = Some(Stop::new("refusal_other", "score", "a score is not finite"));
+        }
         let current = live.session.current_response();
         let open = FastActorResponseV1::Decision(decision);
         check("decision after scoring", current, open)?;
@@ -374,6 +375,13 @@ struct Scored {
     logit_bits: Vec<u32>,
     value_bits: u32,
     pairs: Vec<i64>,
+}
+
+impl Scored {
+    fn is_finite(&self) -> bool {
+        let mut bits = self.logit_bits.iter().chain([&self.value_bits]);
+        bits.all(|&bits| f32::from_bits(bits).is_finite())
+    }
 }
 
 /// What the game leaves, and what the checks need. It holds copies only, so a

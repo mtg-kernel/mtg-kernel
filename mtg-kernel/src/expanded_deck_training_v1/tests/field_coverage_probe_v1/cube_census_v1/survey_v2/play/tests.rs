@@ -757,6 +757,33 @@ fn issue1342_survey_play_whole_games() {
     }
 }
 
+/// The sample deal of section 11. Its cards do not exist, so only what the
+/// program works out before a game is compared.
+#[test]
+fn issue1342_survey_play_sample_deal() {
+    let file = |name: &str| {
+        let folder = "tools/cube_v1/tests/fixtures/survey_deal_v1";
+        repo_file(&format!("{folder}/{name}"))
+    };
+    let vectors: Value = serde_json::from_slice(&file("vectors.json")).unwrap();
+    let games = vectors["games"].as_array().unwrap();
+    let decks = file("decks.jsonl");
+    let decks: Vec<&[u8]> = decks.split(|&byte| byte == b'\n').collect();
+    assert_eq!([decks.len(), games.len()], [8, 8]);
+    for (row, due) in decks.iter().zip(games) {
+        let mut row: Value = serde_json::from_slice(row).unwrap();
+        let episode: ExpandedEpisodeV1 = serde_json::from_value(row["episode"].take()).unwrap();
+        let start = Streams::start(episode.seed);
+        let start = start.row(&start);
+        assert_eq!(start["uniform"]["start"], due["uniform_start"]);
+        for seat in [0, 1] {
+            assert_eq!(start["policy"][seat]["start"], due["policy_starts"][seat]);
+        }
+        let opening = required_opening(&episode);
+        assert_eq!(opening["library_sha256"], due["library_sha256"]);
+    }
+}
+
 /// A menu with one action is scored, drawn and submitted like any other.
 #[test]
 fn issue1342_survey_play_one_action_menus() {
