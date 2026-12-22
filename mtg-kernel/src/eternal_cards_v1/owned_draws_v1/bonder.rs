@@ -7,7 +7,8 @@ use super::{
 use crate::card_def::{CostComponent, TargetSpec, CARD_DEFS};
 use crate::effect::{EffectContinuation, EffectFrame, EffectOp};
 use crate::event::{self, CommittedEvent};
-use crate::ids::{PlayerId, StackItemId};
+use crate::event_history_v1::EventKindV1;
+use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::Cost;
 use crate::state::{AbilitySourceContractV4, GameState, StackItem, StackItemKind, Zone};
 use serde::{Deserialize, Serialize};
@@ -138,6 +139,28 @@ pub(super) fn rebuild_hashes(
         }
     }
     Ok(())
+}
+
+/// The history rows that the waiting `row` is checked against, its payment and
+/// its tap, and the Ornament that both name. `None` if they don't agree, and
+/// for every other row.
+pub(crate) fn payment_rows(state: &GameState, row: &StackItem) -> Option<([usize; 2], ObjectId)> {
+    let source = recipe(row)?;
+    let history = &state.engine.event_history;
+    let (at, paid) = history
+        .of_kinds_v2(&[EventKindV1::EternalOwnedDrawV1])
+        .find_map(|(at, event)| {
+            let CommittedEvent::EternalOwnedDrawV1 { journal } = event else {
+                return None;
+            };
+            let JournalV1::BonderPaidV1(paid) = **journal else {
+                return None;
+            };
+            (paid.item == row.v4.stack_item_id).then_some((at, paid))
+        })?;
+    let tapped = matches!(history.get(paid.tap_at),
+        Some(CommittedEvent::Tap { object }) if *object == source.source);
+    (paid.source == source && tapped).then_some(([at, paid.tap_at], source.source))
 }
 
 /// Called only after the actual activation has paid and published its stack row.

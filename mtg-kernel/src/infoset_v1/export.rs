@@ -918,15 +918,30 @@ fn live_storm_markers_v1(
     Ok(markers)
 }
 
-/// The effects of triggers on the stack, resolving, or waiting to go there.
-fn waiting_effects_v1(state: &GameState) -> impl Iterator<Item = &crate::effect::EffectOp> + '_ {
-    let engine = &state.engine;
-    let stack = state
+/// The rows on the stack and the one that resolves.
+fn waiting_rows_v1(state: &GameState) -> impl Iterator<Item = &crate::state::StackItem> + '_ {
+    let resolving = state.engine.pending_effect.iter();
+    state
         .stack
         .iter()
-        .chain(engine.pending_effect.iter().map(|p| &p.resolving_item))
-        .filter_map(|row| row.inline_effect.as_ref());
-    stack.chain(engine.pending_triggers.iter().map(|t| &t.effect))
+        .chain(resolving.map(|p| &p.resolving_item))
+}
+
+/// The effects of triggers on the stack, resolving, or waiting to go there.
+fn waiting_effects_v1(state: &GameState) -> impl Iterator<Item = &crate::effect::EffectOp> + '_ {
+    waiting_rows_v1(state)
+        .filter_map(|row| row.inline_effect.as_ref())
+        .chain(state.engine.pending_triggers.iter().map(|t| &t.effect))
+}
+
+/// The waiting ability of a Bonder's Ornament is checked against its payment
+/// and its tap, and both name the Ornament. It may have left since. The waiting
+/// ability already shows everything these links show.
+fn live_ornament_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
+    use crate::eternal_cards_v1::owned_draws_v1::bonder::payment_rows;
+    waiting_rows_v1(state)
+        .filter_map(|row| payment_rows(state, row))
+        .flat_map(|(rows, ornament)| rows.map(|at| (at, ornament)))
 }
 
 /// A waiting trigger of the monarch or the initiative names both its source and
@@ -2554,6 +2569,7 @@ fn export_versioned(
     };
     let mut waiting_markers = live_storm_markers_v1(state, &projection)?;
     waiting_markers.extend(live_designation_markers_v1(state));
+    waiting_markers.extend(live_ornament_markers_v1(state));
     waiting_markers.extend(trigger_sources);
     let life_payments = if visibility_v2 {
         live_life_payments_v1(state, &projection)
