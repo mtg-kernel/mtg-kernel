@@ -71,11 +71,6 @@ fn play(
         episode_session_v1(episode, &decks)
             .map_err(|error| Stop::new("refused_session", "reset", error))
     })?);
-    caught("reset", || {
-        record.opening = opening(session);
-        record.read_opening(session);
-        Ok(())
-    })?;
 
     let live = Live {
         draws,
@@ -83,6 +78,11 @@ fn play(
         record,
     };
     let mut stages = Stages { live, probe };
+    stages.run("reset", |live| {
+        live.record.opening = opening(live.session);
+        live.record.read_opening(live.session);
+        Ok(())
+    })?;
     let mut response = stages.run("menu", |live| Ok(live.session.current_response()))?;
     stages.run("check", |live| {
         check("counters after the reset", counts(live.session), [0, 0])?;
@@ -502,10 +502,8 @@ impl<'a> Record<'a> {
         after: [u64; 2],
     ) -> Result<(), Stop> {
         self.pregame[seat] += u64::from(!self.over);
-        let mut over = self.over;
-        for key in ["pregame_decisions", "first_turn"] {
-            over |= !self.opening[key].is_null();
-        }
+        // If only one of the two values is null, this fails either way.
+        let mut over = self.over || !self.opening["pregame_decisions"].is_null();
         if let FastActorResponseV1::Terminal(ending) = reply {
             self.check_ending(ending, after)?;
             over |= ending.terminal_classification == TerminalClassificationV1::Natural;

@@ -49,6 +49,26 @@ fn issue1342_survey_play_finds_references_by_their_keys() {
     assert_eq!(found.collect::<Vec<_>>(), due);
 }
 
+/// Section 7.4: a menu belongs to the opening only if all of its actions do.
+#[test]
+fn issue1342_survey_play_knows_the_opening_by_its_menu() {
+    let [mulligan, bottom] = ["choose_london_mulligan", "choose_london_bottom"];
+    for (kinds, inside) in [
+        ([mulligan, mulligan], true),
+        ([bottom, bottom], true),
+        ([mulligan, "pass"], false),
+        (["pass", bottom], false),
+        (["pass", "pass"], false),
+    ] {
+        let menu = kinds.iter().map(|kind| json!({"action_kind": kind}));
+        let open = Open {
+            menu: menu.collect(),
+            ..Open::default()
+        };
+        assert_eq!(open.in_opening(), inside, "{kinds:?}");
+    }
+}
+
 /// The reference to a face-down card has the ID of a stand-in. Only the live
 /// object tells which card it is.
 #[test]

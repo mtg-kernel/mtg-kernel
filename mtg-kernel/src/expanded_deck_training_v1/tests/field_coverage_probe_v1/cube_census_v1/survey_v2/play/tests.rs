@@ -298,8 +298,9 @@ impl Seen {
 /// Plays `game` and checks what the text says of every game. `meddle` runs at
 /// the start of every stage and is told how often that stage has begun, from 1.
 ///
-/// `position` takes the place of the dealt cards right after the reset. It has
-/// no opening, so the program is told that each seat has kept its first hand.
+/// `position` takes the place of the dealt cards once the program has read the
+/// opening. It has none itself, so the program is told that each seat has kept
+/// its first hand.
 fn watch(
     base: &FrozenPlayPolicyV1,
     game: &Game,
@@ -317,7 +318,7 @@ fn watch(
             Ok(())
         },
         &mut |stage, live| {
-            if let Some(state) = position.take() {
+            if let Some(state) = position.take_if(|_| stage != "reset") {
                 let placed = live
                     .session
                     .rebuilt_with_state_v1(state, &Default::default());
@@ -835,7 +836,7 @@ fn issue1342_survey_play_order_of_the_steps() {
     let one = [
         "menu", "check", "score", "check", "draw", "check", "step", "check",
     ];
-    let mut due = vec![("menu", 0), ("check", 0)];
+    let mut due = vec![("reset", 0), ("menu", 0), ("check", 0)];
     due.extend(one.map(|stage| (stage, 0)));
     due.extend(one.map(|stage| (stage, 1)));
     due.push(("terminal", 2));

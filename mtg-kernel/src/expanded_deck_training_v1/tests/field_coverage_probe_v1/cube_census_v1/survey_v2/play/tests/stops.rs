@@ -183,25 +183,30 @@ fn issue1342_survey_play_panics() {
     assert_eq!(stop["streams"], streams(0, 2, [1, 1]));
 }
 
-/// No test episode or test policy panics this early, so these rows are made
-/// with the two functions that every other row goes through. The third panic
-/// comes after the reset and before the program has read the opening.
+/// A panic before the program has read the opening.
 #[test]
 fn issue1342_survey_play_panics_without_an_opening() {
+    let base = flat_v9_policy();
     let game = game(0, json!({}));
-    let (draws, session) = (Draws::new(&flat_v9_policy(), 0), session(&game));
-    for (stage, draws, session) in [
-        ("configure", None, None),
-        ("reset", Some(&draws), None),
-        ("reset", Some(&draws), Some(&session)),
-    ] {
+    let draws = Draws::new(&base, 0);
+    // No test episode or test policy panics before there is a session, so these
+    // rows are made with the two functions that every other row goes through.
+    let early = |stage, draws| {
         let stop = caught::<()>(stage, || panic!("made up")).err();
-        let played = Record::new(&game).finish(draws, session, stop);
+        let played = Record::new(&game).finish(draws, None, stop);
         check_game(&game, true, &[], &played.game, played.stop.as_ref());
-        assert_eq!(played.game["streams"], streams(0, 0, [0, 0]));
-        assert!(played.game["opening"].is_null());
-        assert!(played.game["ending"].is_null());
-        let stop = played.stop.unwrap();
+        (stage, played.game, played.stop)
+    };
+    let late = dealt(&base, panic_at(("reset", 1)));
+    for (stage, game, stop) in [
+        early("configure", None),
+        early("reset", Some(&draws)),
+        ("reset", late.game, late.stop),
+    ] {
+        assert_eq!(game["streams"], streams(0, 0, [0, 0]));
+        assert!(game["opening"].is_null());
+        assert!(game["ending"].is_null());
+        let stop = stop.unwrap();
         assert_eq!(stop["class"], "panic");
         assert_eq!(stop["stage"], stage);
         assert_eq!(stop["error"], "made up");

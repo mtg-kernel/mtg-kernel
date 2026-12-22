@@ -26,6 +26,11 @@ fn take_word(live: &mut Live<'_, '_>, seat: usize) {
     live.draws.policy.reset_sampling_v1(states);
 }
 
+/// The opening's last two values in the game row.
+fn opening_ends(seen: &Seen) -> Value {
+    json!(OPENING_ENDS.map(|key| &seen.game["opening"][key]))
+}
+
 /// After the reset, before any decision is open.
 #[test]
 fn issue1342_survey_play_checks_after_the_reset() {
@@ -69,13 +74,22 @@ fn issue1342_survey_play_checks_after_the_reset() {
         assert_eq!(seen.game["opening"][key], wrong);
     }
 
-    // Here the second player keeps the first hand without being asked, and the
-    // program reads that itself.
+    // The program reads these values itself. In the first game the second
+    // player is not asked for a mulligan, and in the second one a turn has
+    // begun already.
     let modes = json!(["learned", "keep_seven"]);
     let game = game(0, json!({"mulligan_modes": modes}));
     let seen = watch(&base, &game, None, |_, _, _| {});
     assert!(seen.broken("opening: ")["decision"].is_null());
     assert_eq!(seen.game["opening"]["mulligan_modes"], modes);
+    let seen = spoiled(&base, ("reset", 1), |live| {
+        *live.session = live.session.census_edited_clone_v1(|state| {
+            let history = state.flat_v9_history_v1.as_mut().unwrap();
+            history.current_active = Some(PlayerId(0));
+        });
+    });
+    assert!(seen.broken("opening: ")["decision"].is_null());
+    assert_eq!(opening_ends(&seen), json!([null, "p0"]));
 }
 
 /// The first decision of the dealt game, up to its counters.
@@ -523,13 +537,9 @@ fn issue1342_survey_play_checks_after_a_step_error() {
 fn issue1342_survey_play_checks_of_the_opening() {
     let base = flat_v9_policy();
     let four = game(0, json!({"max_physical_decisions": 4}));
-    let values = |seen: &Seen| {
-        let opening = &seen.game["opening"];
-        json!(OPENING_ENDS.map(|key| &opening[key]))
-    };
     let right = watch(&base, &four, None, |_, _, _| {});
     right.stopped("terminal_limit", "terminal");
-    assert_eq!(values(&right), json!([[1, 1], "p0"]));
+    assert_eq!(opening_ends(&right), json!([[1, 1], "p0"]));
 
     let early = [
         json!([[1, 1], "p0"]),
@@ -539,8 +549,8 @@ fn issue1342_survey_play_checks_of_the_opening() {
     let late = [
         json!([null, "p0"]),
         json!([[1, 1], null]),
-        json!([[2, 1], "p0"]),
         json!([[1, 2], "p0"]),
+        json!([[2, 0], "p0"]),
         json!([[1, 1], "p1"]),
         json!([null, null]),
     ];
@@ -566,7 +576,7 @@ fn issue1342_survey_play_checks_of_the_opening() {
             assert_eq!(stop["decision"]["step"], step, "{wrong}");
             let submitted = time % 4 == 1;
             assert_eq!(stop["choices"]["submitted"].is_u64(), submitted, "{wrong}");
-            assert_eq!(values(&seen), *wrong);
+            assert_eq!(opening_ends(&seen), *wrong);
         }
     }
 
@@ -615,9 +625,7 @@ fn issue1342_survey_play_checks_of_a_lost_opening() {
         let stop = seen.broken("opening: ");
         assert_eq!(stop["decision"]["step"], step);
         assert_eq!(seen.rows.len(), step);
-        for key in OPENING_ENDS {
-            assert!(seen.game["opening"][key].is_null());
-        }
+        assert_eq!(opening_ends(&seen), json!([null, null]));
         let ending = if second_has_lost {
             won("p0")
         } else {
@@ -625,6 +633,17 @@ fn issue1342_survey_play_checks_of_a_lost_opening() {
         };
         assert_eq!(stop["ending"], ending);
     }
+
+    // The session loses the first turn while a decision after the opening is
+    // open. The program reads both values again for every decision.
+    let seen = spoiled(&base, ("menu", 4), |live| {
+        let lost = |state: &mut GameState| state.flat_v9_history_v1 = None;
+        *live.session = live.session.census_edited_clone_v1(lost);
+    });
+    let stop = seen.broken("opening: ");
+    assert_eq!(stop["decision"]["step"], 2);
+    assert!(stop["choices"]["drawn"].is_null());
+    assert_eq!(opening_ends(&seen), json!([[1, 1], null]));
 }
 
 /// Games that end in their opening, and with its last choice. `watch` has
