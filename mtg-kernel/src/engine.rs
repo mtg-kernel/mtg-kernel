@@ -30524,6 +30524,7 @@ fn validated_stack_item_target_metadata_with_denial(
                 item.v4.granted_by,
                 item.v4.cauldron_grant,
                 item.v4.full_text_activation_v1,
+                item.inline_effect.as_ref(),
             )?;
             let ability = &ability;
             if item.inline_effect.as_ref() != Some(&(ability.effect)()) {
@@ -31071,6 +31072,7 @@ pub(crate) fn stack_target_legalities(
                     item.v4.granted_by,
                     item.v4.cauldron_grant,
                     item.v4.full_text_activation_v1,
+                    item.inline_effect.as_ref(),
                 )?;
                 let source_departed = state.objects.try_get(item.source).is_none_or(|live| {
                     live.zone_change_count != source_contract.zone_change_count
@@ -37186,6 +37188,9 @@ pub(crate) fn resolved_activated_ability(
 /// Equipment needs to still exist or still be attached now -- a response
 /// that destroys the Equipment (Ancient Grudge, Smash to Smithereens) or
 /// the host creature (Snuff Out) must not stop the ability from resolving.
+/// Thespian's Stage's kept ability and the one Avatar of Burgeoning Echoes
+/// gives a planeswalker can share an index; `effect`, the item's own, tells
+/// which of the two it is.
 fn resolved_stack_activated_ability(
     state: &GameState,
     host_contract: AbilitySourceContractV4,
@@ -37193,6 +37198,7 @@ fn resolved_stack_activated_ability(
     granted_by: Option<AbilitySourceContractV4>,
     cauldron: crate::cauldron_grants_v1::CauldronGrantRecordV1,
     full_text: crate::full_text_v1::FullTextActivationRecordV1,
+    effect: Option<&EffectOp>,
 ) -> Result<card_def::ActivatedAbilityDef, String> {
     if let Some(ability) =
         full_text.resolve(state, host_contract, ability_index, granted_by, cauldron)?
@@ -37226,17 +37232,22 @@ fn resolved_stack_activated_ability(
         return Ok(*ability);
     }
     #[cfg(feature = "eternal-fixtures")]
-    if granted_by.is_none() {
-        if ability_index == crate::eternal_vintage_v1::SAGA_CONSTRUCT_INDEX {
-            return crate::eternal_vintage_v1::saga_construct_on_stack(state, host_contract)
-                .ok_or_else(|| "activated source never gained Saga's Construct ability".into());
-        }
+    if granted_by.is_none() && ability_index == crate::eternal_vintage_v1::SAGA_CONSTRUCT_INDEX {
+        return crate::eternal_vintage_v1::saga_construct_on_stack(state, host_contract)
+            .ok_or_else(|| "activated source never gained Saga's Construct ability".into());
+    }
+    if cfg!(feature = "eternal-fixtures") && granted_by.is_none() {
         if let Some(retained) = crate::eternal_legacy_e7a_v1::retained_stage_ability_on_stack(
             state,
             host_contract,
             ability_index,
         ) {
-            return Ok(retained);
+            let avatars = crate::eternal_vintage_e7b_v1::statics::granted_avatar_ability_on_stack(
+                host_contract,
+                ability_index,
+            )
+            .filter(|avatars| effect == Some(&(avatars.effect)()));
+            return Ok(avatars.unwrap_or(retained));
         }
     }
     // Avatar of Burgeoning Echoes' granted loyalty ability (eternal wave

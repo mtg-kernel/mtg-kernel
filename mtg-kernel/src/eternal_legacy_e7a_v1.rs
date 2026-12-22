@@ -3475,18 +3475,16 @@ pub(crate) fn end_stage_copy(state: &mut GameState, host: ObjectLinkV4) {
 /// The retained ability of a stack item activated by a Stage copy, whose
 /// source contract names the copied definition: the ability one past the
 /// copied definition's own. The source may have become another copy since.
-/// It then was both Stage and the copied card during this stay. Stage copies
-/// lands, so a planeswalker's ability at that index is never Stage's: it is
-/// the one Avatar of Burgeoning Echoes gives it.
+/// It then was both Stage and the copied card during this stay. If the copied
+/// card is a planeswalker, Avatar of Burgeoning Echoes can give it an ability
+/// at the same index.
 pub(crate) fn retained_stage_ability_on_stack(
     state: &GameState,
     host: AbilitySourceContractV4,
     ability_index: u8,
 ) -> Option<crate::card_def::ActivatedAbilityDef> {
     let copied = CARD_DEFS.get(usize::from(host.card_def))?;
-    if usize::from(ability_index) != copied.activated_abilities.len()
-        || copied.has_type(CardType::Planeswalker)
-    {
+    if usize::from(ability_index) != copied.activated_abilities.len() {
         return None;
     }
     let link = ObjectLinkV4 {
