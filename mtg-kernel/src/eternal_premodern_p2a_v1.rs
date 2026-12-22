@@ -1407,7 +1407,8 @@ fn note_milled(state: &mut GameState, events: &[CommittedEvent]) {
     }
 }
 
-/// Drops records whose objects moved on.
+/// Drops records whose objects moved on. A phased-out Black Vise keeps its
+/// chosen player (702.26d).
 fn prune(state: &mut GameState) {
     let Some(p2a) = read_state(state) else {
         return;
@@ -1418,7 +1419,7 @@ fn prune(state: &mut GameState) {
     let vises = p2a
         .vises
         .iter()
-        .filter(|(link, _)| link_live_in(state, *link, Zone::Battlefield))
+        .filter(|(link, _)| crate::state::battlefield_incarnation_holds(state, *link))
         .copied()
         .collect::<Vec<_>>();
     let bane_x = p2a

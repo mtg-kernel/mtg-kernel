@@ -798,7 +798,9 @@ fn note_turned_face_up(state: &mut GameState, events: &[CommittedEvent]) {
 /// Echo (702.30a): "At the beginning of your upkeep, if this permanent came
 /// under your control since the beginning of your last upkeep, sacrifice it
 /// unless you pay its echo cost." The permanents owed are recorded as they
-/// enter.
+/// enter. The controller's next upkeep uses the record up. If the permanent is
+/// phased out then, it isn't there to trigger, and by the next upkeep it no
+/// longer came under their control since the last one.
 fn note_upkeep(state: &mut GameState, events: &[CommittedEvent]) {
     for event in events {
         let CommittedEvent::UpkeepBegan { player } = *event else {
@@ -811,11 +813,14 @@ fn note_upkeep(state: &mut GameState, events: &[CommittedEvent]) {
             continue;
         }
         let (due, waiting): (Vec<_>, Vec<_>) = owed.into_iter().partition(|link| {
-            link_live_in(state, *link, Zone::Battlefield)
+            crate::state::battlefield_incarnation_holds(state, *link)
                 && state.objects.get(link.object).controller == player
         });
         p2b_state(state).echo_owed = waiting;
         for link in due {
+            if !link_live_in(state, link, Zone::Battlefield) {
+                continue;
+            }
             let source = AbilitySourceContractV4::capture(state, link.object);
             queue_trigger(state, source, player, p2b(P2bOpV1::EchoUpkeepV1), None);
         }
@@ -823,7 +828,7 @@ fn note_upkeep(state: &mut GameState, events: &[CommittedEvent]) {
 }
 
 /// Drops records whose objects left the battlefield and arrivals from an
-/// earlier turn.
+/// earlier turn. The records of a phased-out permanent stay (702.26d).
 fn prune(state: &mut GameState) {
     let Some(p2b) = read_state(state) else {
         return;
@@ -832,18 +837,18 @@ fn prune(state: &mut GameState) {
         return;
     }
     let now = TurnV1::now(state);
-    let on_battlefield = |link: &ObjectLinkV4| link_live_in(state, *link, Zone::Battlefield);
+    let holds = |link: &ObjectLinkV4| crate::state::battlefield_incarnation_holds(state, *link);
     let echo_owed = p2b
         .echo_owed
         .iter()
         .copied()
-        .filter(on_battlefield)
+        .filter(holds)
         .collect::<Vec<_>>();
     let fade_counters = p2b
         .fade_counters
         .iter()
         .copied()
-        .filter(|(host, _)| on_battlefield(host))
+        .filter(|(host, _)| holds(host))
         .collect::<Vec<_>>();
     let arrivals = p2b.graveyard_arrivals.filter(|record| record.turn == now);
     if echo_owed.len() != p2b.echo_owed.len()
