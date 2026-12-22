@@ -5,7 +5,7 @@
 //! first and the staged draw keeps them across a save.
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision};
-use mtg_kernel::event::{self, ProposedEvent};
+use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
@@ -229,6 +229,56 @@ fn kaito_draws_nothing_when_no_opponent_lost_life() {
     assert_eq!(treasures(&state, P1), 0);
     assert!(!state.players[0].has_lost);
     assert!(state.engine.halted.is_none());
+}
+
+/// #1479: Kaito's -2 stuns a creature that is already tapped, but only an
+/// untapped creature becomes tapped.
+#[test]
+fn issue1479_kaito_stuns_a_tapped_creature_without_tapping_it_again() {
+    for player in [P0, P1] {
+        for already_tapped in [true, false] {
+            let mut state = game(&["Island"; 4]);
+            state.active_player = player;
+            state.priority_player = player;
+            let kaito = enter(&mut state, player, "Kaito, Bane of Nightmares");
+            let victim = put(
+                &mut state,
+                player.opponent(),
+                "Gurmag Angler",
+                Zone::Battlefield,
+            );
+            state.objects.get_mut(victim).tapped = already_tapped;
+            act(&mut state, Action::ActivateAbility(kaito, 2));
+            match next(&mut state) {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&Target::Object(victim)));
+                }
+                other => panic!("expected Kaito's target, got {other:?}"),
+            }
+            let mut reloaded = restored(&state);
+            for game in [&mut state, &mut reloaded] {
+                act(game, Action::ChooseTarget(Target::Object(victim)));
+                assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+                assert_eq!(game.stack.len(), 1);
+                *game = restored(game);
+                settled(game);
+                let taps: Vec<ObjectId> = game
+                    .engine
+                    .event_history
+                    .iter()
+                    .filter_map(|event| match event {
+                        CommittedEvent::Tap { object } => Some(*object),
+                        _ => None,
+                    })
+                    .collect();
+                let expected = if already_tapped { vec![] } else { vec![victim] };
+                assert_eq!(taps, expected);
+                assert!(game.objects.get(victim).tapped);
+                assert_eq!(game.objects.get(victim).counters.stun, 2);
+            }
+            assert_eq!(state, reloaded);
+        }
+    }
 }
 
 // ---- Braided Quipu (item 8) ---------------------------------------------
