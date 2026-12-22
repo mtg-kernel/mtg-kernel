@@ -548,8 +548,9 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 
 /// The next choice a checked position offers, and how to answer it. `Settle`
 /// passes until the stack is empty. `Through` also answers every other choice,
-/// after it uses the card of the given name. Only Eternal builds have the cards
-/// for the last five.
+/// after it uses the card of the given name. `NextTurn` passes until the other
+/// player's first main phase. Only Eternal builds have the cards for the last
+/// six.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -562,6 +563,7 @@ pub(super) enum Next {
     BoltToken,
     UntapLand,
     Through(Option<&'static str>),
+    NextTurn,
 }
 
 fn answer(session: &mut FastActorSessionV1, wanted: impl Fn(&Semantic) -> bool, at: &str) {
@@ -678,7 +680,9 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 );
             }
             for _ in 0..64 {
-                let menu = session.diagnostic_current_action_semantics().unwrap();
+                let menu = session
+                    .diagnostic_current_action_semantics()
+                    .unwrap_or_else(|| panic!("{at}: {:?}", session.current_response()));
                 let pass = menu.iter().position(|a| matches!(a, Semantic::Pass { .. }));
                 if pass.is_some() && session.game_state().stack.is_empty() {
                     return;
@@ -687,6 +691,25 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 resume_with(session, index).unwrap_or_else(|error| panic!("{at}: {error}"));
             }
             panic!("{at}: the stack never emptied");
+        }
+        Next::NextTurn => {
+            let player = session.game_state().active_player;
+            for _ in 0..64 {
+                let state = session.game_state();
+                let there = state.active_player != player
+                    && state.step == crate::state::Step::Main1
+                    && state.stack.is_empty();
+                let menu = session
+                    .diagnostic_current_action_semantics()
+                    .unwrap_or_else(|| panic!("{at}: {:?}", session.current_response()));
+                let pass = menu.iter().position(|a| matches!(a, Semantic::Pass { .. }));
+                if there && pass.is_some() {
+                    return;
+                }
+                let index = pass.unwrap_or(menu.len() - 1) as u32;
+                resume_with(session, index).unwrap_or_else(|error| panic!("{at}: {error}"));
+            }
+            panic!("{at}: the next turn never came");
         }
         Next::BoltToken => {
             let state = session.game_state();
@@ -2590,10 +2613,21 @@ mod monarch_draw {
     ) {
         check_views(state, lists, label, next, &[me]);
         for (mode, export) in EXPORT_MODES {
+            let (code, detail) = if mode == "reveal_v4" {
+                (
+                    RefusalCodeV1::R7,
+                    "reveal-name bound overlaps an unresolved physical pin",
+                )
+            } else {
+                (
+                    RefusalCodeV1::R1,
+                    crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                )
+            };
             assert_export_refused(
                 export(&token_input(state, me.opponent(), lists)),
-                RefusalCodeV1::R1,
-                crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                code,
+                detail,
                 &format!("{label}, {mode}"),
             );
         }
@@ -2783,8 +2817,19 @@ mod row_hashes {
     const ORNAMENT: &str = "Bonder's Ornament";
     const BOLT: &str = "Lightning Bolt";
 
-    /// A position of a game, and how to play on from it.
-    type Shot = (&'static str, GameState, Next);
+    /// A position of a game, how to play on from it, and what the opponent's
+    /// view does.
+    type Shot = (&'static str, GameState, Next, Other);
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Other {
+        Same,
+        /// The next card comes from a hand that this view doesn't know, so it
+        /// only passes.
+        Passes,
+        /// Portent's caster looked at hidden cards, and the history names them.
+        Refused,
+    }
 
     /// Any decision but a pass gets its last answer.
     fn step(state: &mut GameState) {
@@ -2858,7 +2903,11 @@ mod row_hashes {
     fn shot(name: &'static str, state: &GameState, me: PlayerId, next: Next) -> Shot {
         let mut state = state.clone();
         float(&mut state, me.opponent(), &RED);
-        (name, state, next)
+        let other = match next {
+            Next::Through(Some(_)) => Other::Passes,
+            _ => Other::Same,
+        };
+        (name, state, next, other)
     }
 
     /// The opponent casts Lightning Bolt at `me` and passes.
@@ -2900,15 +2949,19 @@ mod row_hashes {
         cast(&mut state, me, (PORTENT, which), &blue, aim);
         let waits = shot("waits", &state, me, Next::Through(None));
         settle(&mut state);
+        let mut scheduled = shot("before the upkeep", &state, me, Next::NextTurn);
+        scheduled.3 = Other::Refused;
         step_until(&mut state, |state| !state.stack.is_empty());
-        let trigger = shot("the trigger waits", &state, me, Next::Through(None));
+        let mut trigger = shot("the trigger waits", &state, me, Next::Through(None));
+        trigger.3 = Other::Refused;
         settle(&mut state);
         step_until(&mut state, |state| {
             state.active_player == me && state.step == Step::Main1 && state.stack.is_empty()
         });
         float(&mut state, me, &blue);
-        let again = shot("again", &state, me, Next::Through(Some(PORTENT)));
-        (vec![waits, trigger, again], lists)
+        let mut again = shot("again", &state, me, Next::Through(Some(PORTENT)));
+        again.3 = Other::Refused;
+        (vec![waits, scheduled, trigger, again], lists)
     }
 
     fn denial_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
@@ -2924,6 +2977,7 @@ mod row_hashes {
         cast(&mut state, me, (DENIAL, which), &BLUE_AND_ONE, bolt);
         let waits = shot("waits", &state, me, Next::Through(None));
         settle(&mut state);
+        let scheduled = shot("before the upkeep", &state, me, Next::NextTurn);
         step_until(&mut state, |state| !state.stack.is_empty());
         assert_eq!(state.stack.len(), 2);
         let triggers = shot("the triggers wait", &state, me, Next::Through(None));
@@ -2934,7 +2988,7 @@ mod row_hashes {
         bolt_me(&mut state, me);
         float(&mut state, me, &BLUE_AND_ONE);
         let again = shot("again", &state, me, Next::Through(Some(DENIAL)));
-        (vec![waits, triggers, again], lists)
+        (vec![waits, scheduled, triggers, again], lists)
     }
 
     fn standstill_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
@@ -2973,22 +3027,29 @@ mod row_hashes {
         assert_eq!(state.stack.last().unwrap().source, ornament);
     }
 
+    /// The second Ornament enters after the first one's ability is done. A Bolt
+    /// follows, or its payment would still name one of two Ornaments that this
+    /// view can't tell apart.
     fn ornament_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
         let mine = [
-            ORNAMENT, ORNAMENT, "Island", "Mountain", "Island", "Mountain", "Island",
+            ORNAMENT, ORNAMENT, BOLT, "Mountain", "Island", "Mountain", "Island",
         ];
         let theirs = [BOLT, BOLT, "Island", "Island", "Mountain"];
         let (mut state, lists) = game(me, &mine, &theirs);
         let three = [(ManaColor::C, 3)];
         let ornament = cast(&mut state, me, (ORNAMENT, which), &three, None);
         settle(&mut state);
-        cast(&mut state, me, (ORNAMENT, 0), &three, None);
-        settle(&mut state);
         activate(&mut state, me, ornament);
         let waits = shot("waits", &state, me, Next::Through(None));
         settle(&mut state);
+        cast(&mut state, me, (ORNAMENT, 0), &three, None);
+        settle(&mut state);
+        let aim = Some(Target::Player(me.opponent()));
+        cast(&mut state, me, (BOLT, 0), &RED, aim);
+        settle(&mut state);
         float(&mut state, me, &[(ManaColor::C, 4)]);
-        let again = shot("again", &state, me, Next::Through(Some(ORNAMENT)));
+        let mut again = shot("again", &state, me, Next::Through(Some(ORNAMENT)));
+        again.3 = Other::Same;
         (vec![waits, again], lists)
     }
 
@@ -3022,7 +3083,8 @@ mod row_hashes {
         let left = shot("the copy left", &state, me, Next::Through(None));
         settle(&mut state);
         float(&mut state, me, &[(ManaColor::C, 4)]);
-        let again = shot("again", &state, me, Next::Through(Some(ORNAMENT)));
+        let mut again = shot("again", &state, me, Next::Through(Some(ORNAMENT)));
+        again.3 = Other::Same;
         (vec![stays, left, again], lists)
     }
 
@@ -3062,7 +3124,10 @@ mod row_hashes {
         }
         let waits = shot("changed", &state, me, Next::Through(None));
         settle(&mut state);
-        let done = shot("finished", &state, me, Next::Priority);
+        let mut done = shot("finished", &state, me, Next::NextTurn);
+        if card == PORTENT {
+            done.3 = Other::Refused;
+        }
         (vec![waits, done], lists)
     }
 
@@ -3073,13 +3138,31 @@ mod row_hashes {
     fn check_shots(play: Game, which: usize) {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (shots, lists) = play(me, which);
-            for (name, state, next) in shots {
+            for (name, state, next, other) in shots {
                 let at = format!("{me:?}, {name}");
-                check(&state, &lists, &at, next);
+                check_views(&state, &lists, &at, next, &[me]);
+                let opponent = &[me.opponent()];
+                match other {
+                    Other::Same => check_views(&state, &lists, &at, next, opponent),
+                    Other::Passes => check_views(&state, &lists, &at, Next::Priority, opponent),
+                    Other::Refused => {
+                        for (mode, export) in EXPORT_MODES {
+                            assert_export_refused(
+                                export(&token_input(&state, me.opponent(), &lists)),
+                                RefusalCodeV1::R2,
+                                "a EternalOwnedDrawV1 event names a hidden object",
+                                &format!("{at}, {mode}"),
+                            );
+                        }
+                    }
+                }
                 let hashes = stored_hashes(&state);
                 assert!(!hashes.is_empty(), "{at}");
                 for (mode, export) in EXPORT_MODES {
                     for viewer in [PlayerId::P0, PlayerId::P1] {
+                        if viewer != me && other == Other::Refused {
+                            continue;
+                        }
                         let out = export(&token_input(&state, viewer, &lists)).unwrap();
                         let text = String::from_utf8(out.bytes).unwrap();
                         for hash in &hashes {
@@ -3165,11 +3248,14 @@ mod row_hashes {
     fn check_numbers(play: Game, which: usize) {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (shots, lists) = play(me, which);
-            for (name, state, _) in shots {
+            for (name, state, _, other_view) in shots {
                 for seed in 0..=3 {
                     let (other, journal) = renumbered(&state, seed);
                     for (mode, export) in EXPORT_MODES {
                         for viewer in [PlayerId::P0, PlayerId::P1] {
+                            if viewer != me && other_view == Other::Refused {
+                                continue;
+                            }
                             let at = format!("{me:?}, {name}, {seed}, {mode}, {viewer:?}");
                             let input = token_input(&state, viewer, &lists);
                             let one = export(&input).unwrap_or_else(|e| panic!("{at}: {e:?}"));
@@ -3192,7 +3278,10 @@ mod row_hashes {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (first, lists) = play(me, 0);
             let (second, _) = play(me, 1);
-            for ((name, one, _), (_, two, _)) in first.iter().zip(&second) {
+            for ((name, one, _, other), (_, two, ..)) in first.iter().zip(&second) {
+                if *other == Other::Refused {
+                    continue;
+                }
                 for (mode, export) in EXPORT_MODES {
                     let bytes = |state: &GameState| {
                         let input = token_input(state, me.opponent(), &lists);
