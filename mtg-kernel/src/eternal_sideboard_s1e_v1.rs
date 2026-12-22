@@ -787,7 +787,16 @@ pub(crate) fn execute(op: &S1eOpV1, ctx: &ExecCtx, state: &mut GameState) {
             let Some(creature) = legal_object_target(ctx, state, 0, TargetSpec::Creature) else {
                 return;
             };
-            event::propose_and_commit(state, ProposedEvent::zone_change(creature, Zone::Exile));
+            // A crossing at the exile ends the spell before the time counters
+            // and the suspend record.
+            if event::try_propose_and_commit(
+                state,
+                ProposedEvent::zone_change(creature, Zone::Exile),
+            )
+            .is_err()
+            {
+                return;
+            }
             // A token ceases to exist in exile (704.5d). No catalog creature has
             // printed suspend, so the card always gains it.
             let exiled = state

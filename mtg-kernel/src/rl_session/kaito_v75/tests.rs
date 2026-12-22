@@ -226,6 +226,53 @@ fn paid_kaito_optional_target_actual_draw_private_discard_and_restore_match_nati
         }
     }
 }
+/// Compares the current decision's families with a full rebuild, which repeats the
+/// common build for each one. That is slow, so callers check selected decisions.
+fn assert_shared_families(session: &KaitoSessionV75) {
+    let session = &session.inner;
+    let current = session.current.as_ref().unwrap();
+    crate::akroma_family_public_v40::assert_shared_build_equals_full_rebuild(
+        &session.state,
+        &session.surface,
+        current.actor,
+        session.policy_step_count,
+        current.physical_decision_id,
+        (current.substep_index, current.substep_count),
+        crate::rl::CommonProjectionScopeV42::KaitoV75,
+    );
+}
+
+#[test]
+fn paid_kaito_shared_common_build_equals_full_rebuild_through_discard_and_restore_both_seats() {
+    for p in [PlayerId::P0, PlayerId::P1] {
+        let (s, k, c) = owning_ready(p, false, "Island");
+        let mut pair = Pair::new(s);
+        assert_shared_families(&pair.own);
+        pair.activate(k, 0);
+        assert_shared_families(&pair.own);
+        pair.target(c);
+        for _ in 0..64 {
+            let decision = pair.own.decision_v75().unwrap();
+            if decision.observation().kaito.activations[0].stage == facts::StageV75::WaitingDiscard
+            {
+                break;
+            }
+            pair.quiet();
+        }
+        let decision = pair.own.decision_v75().unwrap();
+        assert_eq!(
+            decision.observation().kaito.activations[0].stage,
+            facts::StageV75::WaitingDiscard
+        );
+        assert_shared_families(&pair.own);
+        let saved = pair.own.snapshot_v75();
+        pair.complete_root();
+        assert_shared_families(&pair.own);
+        pair.own.restore_v75(&saved).unwrap();
+        assert_shared_families(&pair.own);
+    }
+}
+
 #[test]
 fn paid_kaito_minus_two_season_exact_ninja_batches_and_full_current_forms_both_seats() {
     for p in [PlayerId::P0, PlayerId::P1] {

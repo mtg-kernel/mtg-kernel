@@ -844,6 +844,8 @@ pub(crate) fn execute(op: &P2aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                     state.objects.get(land).zone == Zone::Battlefield
                         && state.objects.get(land).controller == player
                         && has_type(state, land, CardType::Land)
+                        // A tapped land can't become tapped again.
+                        && !state.objects.get(land).tapped
                 })
                 .collect::<Vec<_>>();
             for land in lands {
