@@ -506,8 +506,10 @@ fn check_menu(session: &mut FastActorSessionV1, lands: usize, at: &str) {
 }
 
 /// In the game itself, in a reloaded copy and in every export for both
-/// players, the menu has the same lands. The opponent's exports are the same
-/// whichever card lies face down.
+/// players, the menu has the same lands. What a later export gives the
+/// opponent, a payload or a refusal, is the same whichever card lies face
+/// down. Version 1 has always followed every permanent on the battlefield by
+/// its card, so only its menu is checked.
 #[test]
 fn issue1738_menus_and_exports_do_not_show_the_face_down_card() {
     let template = import_template();
@@ -542,12 +544,12 @@ fn issue1738_menus_and_exports_do_not_show_the_face_down_card() {
                     Err(ExportErrorV1::Refused { .. }) if mode != "v1" => {}
                     Err(error) => panic!("{at}: {error:?}"),
                 }
-                if viewer != me {
+                if viewer != me && mode != "v1" {
                     exports.push(result.map(|out| out.bytes));
                 }
             }
         }
-        let (forest, bolt) = exports.split_at(EXPORT_MODES.len());
+        let (forest, bolt) = exports.split_at(EXPORT_MODES.len() - 1);
         assert!(forest == bolt, "{outlet:?}, {lands}, {me:?}");
     }
 }
