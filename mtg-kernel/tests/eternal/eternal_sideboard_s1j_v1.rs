@@ -6,6 +6,7 @@ use mtg_kernel::card_def::{
     card_id_by_name, CardCapability, CardDef, CardType, Keywords, Subtype, CARD_DEFS,
 };
 use mtg_kernel::engine::{self, Action, Decision};
+use mtg_kernel::eternal_cube_c9c_v1::NissaAnimatedLandV1;
 use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
@@ -1069,6 +1070,215 @@ fn issue1521_academy_makes_no_mana_for_a_land_that_left() {
                 assert!(paid.objects.get(academy).tapped);
                 assert_eq!(zone(&paid, mine), Zone::Graveyard);
                 assert_eq!(paid.players[player.index()].mana_pool, [0; 6]);
+            }
+        }
+    }
+}
+
+/// Mox Opal needs the Treasure as its third artifact, so it makes no mana
+/// once the Treasure is sacrificed. Tapping Opal first would pay {4}: this
+/// attack waits for #1516.
+#[test]
+fn issue1521_mox_opal_makes_no_mana_for_a_treasure_that_left() {
+    for player in [P0, P1] {
+        let (state, _, anglers) = attack_with(player, 1, 4, |state| {
+            let forest = put(state, player, "Forest", Zone::Battlefield);
+            attach(state, player, GROWTH, forest, None);
+            put(state, player, "Mox Opal", Zone::Battlefield);
+            put(state, player, "Mishra's Bauble", Zone::Battlefield);
+            let treasure = put(state, player, "Treasure Token", Zone::Battlefield);
+            state.objects.get_mut(treasure).v4.is_token = true;
+        });
+        for state in live_and_reloaded(&state) {
+            assert!(declare(&state, &anglers).is_err());
+            check_scan(&state, &anglers, up_to(&anglers, 3));
+        }
+    }
+}
+
+// ---- Issue 1521: an attacker that leaves while its attack is paid for ----------------
+
+fn link(state: &GameState, object: ObjectId) -> ObjectLinkV4 {
+    ObjectLinkV4 {
+        object,
+        zone_change_count: state.objects.get(object).zone_change_count,
+    }
+}
+
+/// `player` attacks into one Archon with `mines` Gemstone Mines, each on its
+/// last counter and animated by Nissa, Who Shakes the World. They have
+/// vigilance, so an attacking Mine can still pay, and paying sacrifices it.
+/// The first Mine has Wild Growth if `growth`. Returns the Mines.
+fn mine_attack(
+    player: PlayerId,
+    mines: usize,
+    growth: bool,
+    others: impl FnOnce(&mut GameState),
+) -> (GameState, Vec<ObjectId>) {
+    let (state, mines, _) = attack_with(player, 1, 0, |state| {
+        let name = "Nissa, Who Shakes the World";
+        let nissa = put(state, player, name, Zone::Hand);
+        pool(state, player, &[ManaColor::G, ManaColor::G], 3);
+        act(state, Action::CastSpell(nissa));
+        settled(state);
+        let mines: Vec<ObjectId> = (0..mines)
+            .map(|_| {
+                let mine = entered(state, player, "Gemstone Mine");
+                let counted = link(state, mine);
+                let mining = &mut state.eternal_v1.as_mut().unwrap().p1a.mining;
+                let entry = mining.iter_mut().find(|(land, _)| *land == counted);
+                let counters = &mut entry.expect("the Mine entered with counters").1;
+                assert_eq!(*counters, 3);
+                *counters = 1;
+                mine
+            })
+            .collect();
+        // Nissa's +1 animates the first Mine.
+        act(state, Action::ActivateAbility(nissa, 0));
+        let target = Target::Object(mines[0]);
+        match next(state) {
+            Decision::ChooseTargets { .. } => act(state, Action::ChooseTarget(target)),
+            Decision::ChooseEffectTargets { .. } => {
+                act(state, Action::ChooseEffectTarget(target));
+            }
+            other => panic!("expected targets, got {other:?}"),
+        }
+        settled(state);
+        // The others get the same record, as if from earlier turns.
+        for &mine in &mines[1..] {
+            let land = link(state, mine);
+            let animated = &mut state.eternal_v1.as_mut().unwrap().c9c.nissa_animated_lands;
+            let first = animated[0];
+            animated.push(NissaAnimatedLandV1 { land, ..first });
+            state.objects.get_mut(mine).counters.plus1_plus1 = 3;
+        }
+        if growth {
+            attach(state, player, GROWTH, mines[0], None);
+        }
+        others(state);
+        mines
+    });
+    for &mine in &mines {
+        assert!(engine::has_effective_keyword(
+            &state,
+            mine,
+            Keywords::VIGILANCE
+        ));
+    }
+    (state, mines)
+}
+
+/// Checks that a declaration paid from `before` tapped the Mines for
+/// `made` mana in all, that they left, that `left` green mana remains, and
+/// that every record of the attack names exactly `attacking`.
+fn check_survivors(
+    before: &GameState,
+    paid: &GameState,
+    mines: &[ObjectId],
+    attacking: &[ObjectId],
+    made: usize,
+    left: u8,
+) {
+    let player = before.active_player;
+    assert!(paid.engine.halted.is_none());
+    assert!(paid.engine.combat.attackers_declared);
+    for &mine in mines {
+        assert_eq!(zone(paid, mine), Zone::Graveyard);
+    }
+    let start = before.engine.event_history.len();
+    let mut total = 0;
+    let mut declared = Vec::new();
+    let mut whenever_you_attack = 0;
+    for event in paid.engine.event_history.range_v2(start..).iter() {
+        match event {
+            CommittedEvent::ManaAdded { colors, .. } => total += colors.len(),
+            CommittedEvent::DeclaredAttacker { source, .. } => declared.push(*source),
+            CommittedEvent::ControllerAttacked { .. } => whenever_you_attack += 1,
+            _ => {}
+        }
+    }
+    assert_eq!(total, made);
+    let mut pool = [0; 6];
+    pool[ManaColor::G.pool_index()] = left;
+    assert_eq!(paid.players[player.index()].mana_pool, pool);
+    // 508.1k: only the creatures still there become attackers.
+    assert_eq!(paid.engine.combat.attackers, attacking);
+    assert_eq!(declared, attacking);
+    let attacked = u32::try_from(attacking.len()).unwrap();
+    assert_eq!(paid.creatures_attacked_this_turn_v1(), attacked);
+    if attacking.is_empty() {
+        assert_eq!(whenever_you_attack, 0);
+    }
+    assert_eq!(restored(paid).state_hash(), paid.state_hash());
+}
+
+#[test]
+fn issue1521_a_mine_sacrificed_for_the_cost_does_not_attack() {
+    for player in [P0, P1] {
+        for growth in [true, false] {
+            let mut pup = None;
+            let (state, mines) = mine_attack(player, 1, growth, |state| {
+                let host = put(state, player, "Jackal Pup", Zone::Battlefield);
+                attach(state, player, "Glimmer Lens", host, None);
+                pup = Some(host);
+            });
+            let pup = pup.unwrap();
+            let attackers = [mines[0], pup];
+            for state in live_and_reloaded(&state) {
+                // The Mine leaves, but its {1} is part of the cost: without
+                // Wild Growth the {2} can't be paid.
+                if !growth {
+                    assert!(declare(&state, &attackers).is_err());
+                    continue;
+                }
+                let hand = state.players[player.index()].hand.len();
+                for mut paid in [
+                    declare(&state, &attackers).unwrap(),
+                    declare_by_scan(&state, &attackers),
+                ] {
+                    check_survivors(&state, &paid, &mines, &[pup], 2, 0);
+                    // Glimmer Lens needs a second attacker to draw.
+                    settled(&mut paid);
+                    assert_eq!(paid.players[player.index()].hand.len(), hand);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1521_an_attack_whose_attackers_all_left_is_no_attack() {
+    // One Mine pays its own {1}, and two Mines pay {2}. Wild Growth's mana
+    // is then left over.
+    for player in [P0, P1] {
+        for (count, growth) in [(1, false), (1, true), (2, false)] {
+            // "Whenever you attack" of a creature that stays home.
+            let (state, mines) = mine_attack(player, count, growth, |state| {
+                put(state, player, "Seasoned Dungeoneer", Zone::Battlefield);
+            });
+            for state in live_and_reloaded(&state) {
+                for mut paid in [
+                    declare(&state, &mines).unwrap(),
+                    declare_by_scan(&state, &mines),
+                ] {
+                    let extra = usize::from(growth);
+                    check_survivors(&state, &paid, &mines, &[], count + extra, u8::from(growth));
+                    // The turn goes on without a combat.
+                    let life = paid.players[player.opponent().index()].life;
+                    for _ in 0..20 {
+                        let decision = next(&mut paid);
+                        if paid.step == Step::Main2 {
+                            break;
+                        }
+                        assert!(
+                            matches!(decision, Decision::CastSpellOrPass { .. }),
+                            "{decision:?}"
+                        );
+                        act(&mut paid, Action::Pass);
+                    }
+                    assert_eq!(paid.step, Step::Main2);
+                    assert_eq!(paid.players[player.opponent().index()].life, life);
+                }
             }
         }
     }
