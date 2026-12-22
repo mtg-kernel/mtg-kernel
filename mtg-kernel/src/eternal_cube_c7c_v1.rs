@@ -760,6 +760,17 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
         .max()
 }
 
+/// Ends for good what The Wondrous Wasp `wasp` did "for as long as" it remains
+/// on the battlefield. Called as it phases out (702.26f, 611.2b), and as it
+/// phases in for a game that an earlier version saved in between.
+pub(crate) fn retire_stings_by(state: &mut GameState, wasp: ObjectLinkV4) {
+    if read_state(state).is_some_and(|c7c| c7c.wasp_stings.iter().any(|entry| entry.wasp == wasp)) {
+        c7c_state(state)
+            .wasp_stings
+            .retain(|entry| entry.wasp != wasp);
+    }
+}
+
 /// Sanctum Lurker: "Planeswalkers you control aren't put into their owners'
 /// graveyards for having 0 loyalty."
 pub(crate) fn planeswalker_survives_zero_loyalty(state: &GameState, object: ObjectId) -> bool {

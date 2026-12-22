@@ -214,6 +214,7 @@ fn phase_out_one(
     });
     // What lasts "for as long as" this permanent remains on the battlefield
     // ends here and does not start again when it phases in (702.26f, 611.2b).
+    crate::eternal_cube_c7c_v1::retire_stings_by(state, link);
     let ended = crate::standard_creatures_v1::retire_suppression_by(state, link);
     if ended.is_empty() {
         return;
@@ -552,6 +553,7 @@ fn phase_in_one(state: &mut GameState, phased: PhasedOutV1, controller: PlayerId
     // can still hold its links. They ended when it phased out, so they must
     // not apply again now.
     crate::standard_creatures_v1::retire_suppression_by(state, phased.object);
+    crate::eternal_cube_c7c_v1::retire_stings_by(state, phased.object);
     let id = phased.object.object;
     let live = state.objects.get_mut(id);
     live.zone = Zone::Battlefield;
