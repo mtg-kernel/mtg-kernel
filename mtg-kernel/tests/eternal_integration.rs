@@ -199,6 +199,8 @@ mod eternal_ward_public_v1;
 mod hallow_overlap_v1;
 #[path = "eternal/premodern_feb_jsonl_v1.rs"]
 mod premodern_feb_jsonl_v1;
+#[path = "eternal/sage_token_ward_v1.rs"]
+mod sage_token_ward_v1;
 
 #[path = "eternal/bonder_owned_draws_v1.rs"]
 mod bonder_owned_draws_v1;
