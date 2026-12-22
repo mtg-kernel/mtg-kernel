@@ -1623,6 +1623,18 @@ fn export_versioned(
             "a live reference names an untracked object",
         ));
     }
+    // A token or spell copy is no card. Once it has ceased, it is in no
+    // hidden zone, though its waiting ability may still name it (#1692).
+    // Never let it take a slot there as a real card.
+    if pinned_untracked.iter().any(|id| {
+        let object = state.objects.get(*id);
+        object.v4.is_token || object.spell_copy_origin.is_some()
+    }) {
+        return Err(refuse(
+            RefusalCodeV1::R7,
+            "a gone token or spell copy cannot fill a hidden slot",
+        ));
+    }
     // Step 4: joint pinned allocation.
     let opp_hand_slots = slots
         .iter()
