@@ -12656,13 +12656,31 @@ fn discard_count_in(components: &[CostComponent]) -> Option<u8> {
     })
 }
 
+/// Whether the permanent `id` can pay for "Sacrifice a land": it has to be a
+/// land now. A face-down card isn't one (708.2a), and a double-faced card
+/// counts by the face that is up.
+fn pays_as_land_v1(state: &GameState, id: ObjectId) -> bool {
+    let Some(object) = state.objects.try_get(id) else {
+        return false;
+    };
+    let def = &card_def::CARD_DEFS[object.card_def as usize];
+    // Only an Aura makes a land of a permanent whose upper face isn't one.
+    // Volrath's Shapeshifter has the types of another card.
+    let never = object.attachments.is_empty()
+        && !def
+            .types_for_face(object.v4.face_index)
+            .contains(&CardType::Land)
+        && !crate::full_text_v1::owns_definition(def);
+    !never && object_has_type(state, id, CardType::Land)
+}
+
 /// `pub(crate)`: also read by `effect::execute`'s `MayPayCostThen` handler
 /// to check whether the sacrifice-a-land sub-cost is currently payable.
 pub(crate) fn count_controlled_lands(player: PlayerId, state: &GameState) -> u32 {
     state.players[player.index()]
         .battlefield
         .iter()
-        .filter(|&&id| card_def::CARD_DEFS[state.objects.get(id).card_def as usize].is_land)
+        .filter(|&&id| pays_as_land_v1(state, id))
         .count() as u32
 }
 
@@ -14303,7 +14321,7 @@ fn validate_cost_component_choices_v1(
                 || state.objects.try_get(*id).is_none_or(|object| {
                     object.controller != player
                         || object.zone != Zone::Battlefield
-                        || !card_def::CARD_DEFS[object.card_def as usize].is_land
+                        || !pays_as_land_v1(state, *id)
                 })
         });
         let aliases_source_departure = object_cost_chosen.contains(&source)
@@ -15804,10 +15822,7 @@ fn sacrificeable_lands(
         .battlefield
         .iter()
         .copied()
-        .filter(|&id| {
-            card_def::CARD_DEFS[state.objects.get(id).card_def as usize].is_land
-                && !already_chosen.contains(&id)
-        })
+        .filter(|&id| pays_as_land_v1(state, id) && !already_chosen.contains(&id))
         .collect()
 }
 
@@ -15840,9 +15855,7 @@ pub(crate) fn permanent_matches_filter(
         }
         PermanentFilter::Artifact => object_has_type(state, id, CardType::Artifact),
         PermanentFilter::Creature => object_has_type(state, id, CardType::Creature),
-        PermanentFilter::Land => {
-            card_def::CARD_DEFS[state.objects.get(id).card_def as usize].is_land
-        }
+        PermanentFilter::Land => pays_as_land_v1(state, id),
         PermanentFilter::AnotherArtifact => object_has_type(state, id, CardType::Artifact),
         PermanentFilter::AnotherWithSubtype(subtype) | PermanentFilter::WithSubtypeV1(subtype) => {
             has_effective_subtype(state, id, subtype)
@@ -25490,10 +25503,7 @@ fn validate_single_cast_object_prefix(
                     || !state.players[pending.controller.index()]
                         .battlefield
                         .contains(&land)
-                    || state
-                        .objects
-                        .try_get(land)
-                        .is_none_or(|object| !card_def::CARD_DEFS[object.card_def as usize].is_land)
+                    || !pays_as_land_v1(state, land)
             })
         {
             return Err("pending cast sacrifice prefix is not unique controlled lands".to_string());
