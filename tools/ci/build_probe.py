@@ -49,7 +49,7 @@ TESTS = {
     ],
 }
 # Prefixes add tests whose full names are long.
-MORE = {'workspace': [], 'limited': [
+MORE = {'workspace': [], 'eternal': ['full_text_v1::tests::registered::volrath_native_'], 'limited': [
     'current_mixed_policy_v1::kaito::tests::burst_lightning::paid_burst_both_kicker_routes_damage_real_paid_liliana',
     'current_mixed_policy_v1::kaito::tests::threshold_loot::paid_scavenger_empty_draw_still_discards_then_loses_nat',
     'current_mixed_policy_v1::next_five::tests::paid_snack_and_infernal_death_keep_original_owner_controller_and_re',
@@ -101,12 +101,12 @@ def main():
     if what == 'workspace':
         command = ['cargo', 'test', '--release', '--locked', '--workspace', '--lib', '--no-run']
     else:
-        command = ['cargo', 'test', '--release', '--locked', '-p', 'mtg-kernel', '--features', 'limited-fdn-fixtures', '--lib', '--no-run']
+        command = ['cargo', 'test', '--release', '--locked', '-p', 'mtg-kernel', '--features', what.replace('limited', 'limited-fdn') + '-fixtures', '--lib', '--no-run']
     threading.Thread(target=sample, daemon=True).start()
     programs = {}
     for build in sys.argv[2:]:
-        lto, units = build.split('/')
-        env.update(CARGO_PROFILE_RELEASE_LTO=lto, CARGO_PROFILE_RELEASE_CODEGEN_UNITS=units, CARGO_TARGET_DIR=str(root / build.replace('/', '-')))
+        lto, units, jobs = build.split('/')
+        env.update(CARGO_BUILD_JOBS=jobs, CARGO_PROFILE_RELEASE_LTO=lto, CARGO_PROFILE_RELEASE_CODEGEN_UNITS=units, CARGO_TARGET_DIR=str(root / build.replace('/', '-')))
         first, start = len(rows), time.time()
         log = sp.run(command, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, encoding='utf8', errors='replace')
         took, mine = time.time() - start, rows[first:]
@@ -126,7 +126,7 @@ def main():
         print(f'PROBE {build}: program {programs[build].stat().st_size / 1e6:.0f} MB')
     stop.set()
     names = [x[:-6] for x in sp.run([str(next(iter(programs.values()))), '--list'], capture_output=True, text=True).stdout.splitlines() if x.endswith(': test')]
-    chosen = [n for n in names if n in TESTS[what] or n.startswith(tuple(MORE[what] or ['?']))]
+    chosen = [n for n in names if n in TESTS.get(what, []) or n.startswith(tuple(MORE[what] or ['?']))]
     # Alternate the programs, so a machine that slows down slows both.
     for turn in range(3):
         for build, exe in programs.items():

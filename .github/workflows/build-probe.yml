@@ -1,4 +1,4 @@
-# Temporary: measures the shared CI builds with and without LTO. Not for merging.
+# Temporary: measures the shared Linux builds with two and four compiler jobs, LTO off. Not for merging.
 name: Build probe
 on:
   pull_request:
@@ -20,12 +20,10 @@ jobs:
       fail-fast: false
       matrix:
         v:
-          - {name: windows workspace 16 no LTO, os: windows-2025, what: workspace, jobs: 4, builds: "off/16"}
-          - {name: windows workspace 8 no LTO, os: windows-2025, what: workspace, jobs: 4, builds: "off/8"}
-          - {name: linux limited 8 no LTO, os: ubuntu-24.04, what: limited, jobs: 4, builds: "off/8"}
-          - {name: linux limited 16 no LTO, os: ubuntu-24.04, what: limited, jobs: 4, builds: "off/16"}
-          - {name: linux workspace pair, os: ubuntu-24.04, what: workspace, jobs: 4, builds: "off/16 false/16"}
-          - {name: linux limited pair, os: ubuntu-24.04, what: limited, jobs: 2, builds: "off/16 false/16"}
+          - {name: linux limited jobs pair, os: ubuntu-24.04, what: limited, jobs: 2, builds: "off/16/2 off/16/4"}
+          - {name: linux limited jobs pair reversed, os: ubuntu-24.04, what: limited, jobs: 2, builds: "off/16/4 off/16/2"}
+          - {name: linux eternal jobs pair, os: ubuntu-24.04, what: eternal, jobs: 2, builds: "off/16/2 off/16/4"}
+          - {name: linux eternal jobs pair reversed, os: ubuntu-24.04, what: eternal, jobs: 2, builds: "off/16/4 off/16/2"}
     env:
       CARGO_BUILD_JOBS: ${{ matrix.v.jobs }}
     steps:
