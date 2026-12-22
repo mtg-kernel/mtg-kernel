@@ -1817,6 +1817,7 @@ mod copied_permanent {
         AbsorbingMan,
         Aegis,
         Image,
+        SpiderMan,
         Metamorph,
     }
 
@@ -1831,6 +1832,7 @@ mod copied_permanent {
                 By::AbsorbingMan => ["Absorbing Man", "Sol Ring"],
                 By::Aegis => ["Tolarian Terror", "Llanowar Elves"],
                 By::Image => ["Phantasmal Image", "Llanowar Elves"],
+                By::SpiderMan => ["Superior Spider-Man", "Llanowar Elves"],
                 By::Metamorph => ["Phyrexian Metamorph", "Sol Ring"],
             }
         }
@@ -1881,7 +1883,8 @@ mod copied_permanent {
             Decision::CastSpellOrPass { .. } => Action::Pass,
             Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
             Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
-            // Phantasmal Image copies the first creature it can.
+            // The first creature that Phantasmal Image or Superior Spider-Man
+            // can copy.
             Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
             Decision::ChooseTargets { legal_targets, .. } => {
                 pick(legal_targets).map_or(Action::FinishEffectSelection, Action::ChooseTarget)
@@ -1949,6 +1952,10 @@ mod copied_permanent {
                 activate(state, me, card, &TWO, &[donor]);
             }
             "Phantasmal Image" => cast(state, me, card, &BLUE, &[]),
+            "Superior Spider-Man" => {
+                let mana = [(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
+                cast(state, me, card, &mana, &[]);
+            }
             "Phyrexian Metamorph" => {
                 let mana = [(ManaColor::U, 1), (ManaColor::C, 3)];
                 cast(state, me, card, &mana, &[donor]);
@@ -2008,7 +2015,7 @@ mod copied_permanent {
                 theirs.push(other);
             }
             By::Stage | By::AbsorbingMan => theirs.push(other),
-            By::Image | By::Metamorph => {
+            By::Image | By::SpiderMan | By::Metamorph => {
                 mine.push("Lotus Petal");
                 theirs.push(other);
             }
@@ -2026,16 +2033,19 @@ mod copied_permanent {
                 let card = in_hand(&state, me, name);
                 put(&mut state, card, Zone::Graveyard);
             }
+        } else if by == By::SpiderMan {
+            put(&mut state, donor, Zone::Graveyard);
         } else {
             put(&mut state, donor, Zone::Battlefield);
         }
-        if !matches!(by, By::Stage | By::Image | By::Metamorph) {
+        let played = matches!(by, By::Stage | By::Image | By::SpiderMan | By::Metamorph);
+        if !played {
             put(&mut state, copy, Zone::Battlefield);
         }
         let mut aegis = None;
         match by {
             By::Stage => play_copy(&mut state, me, copy, donor),
-            By::Image | By::Metamorph => {
+            By::Image | By::SpiderMan | By::Metamorph => {
                 play_copy(&mut state, me, copy, donor);
                 cast_free(&mut state, me, "Lotus Petal");
             }
@@ -2061,10 +2071,10 @@ mod copied_permanent {
             By::Woodland | By::Saheeli => pass_turns(&mut ended, 1, &[]),
             By::AbsorbingMan => pass_turns(&mut ended, 2, &[]),
             By::Aegis => put(&mut ended, aegis.unwrap(), Zone::Graveyard),
-            By::Stage | By::Curie | By::Image | By::Metamorph => {}
+            _ => {}
         }
         // The other copies last as long as the permanent.
-        if !matches!(by, By::Stage | By::Curie | By::Image | By::Metamorph) {
+        if !played && by != By::Curie {
             games.push(("ended", ended));
         }
         for (label, zone) in [
@@ -2248,6 +2258,11 @@ mod copied_permanent {
     #[test]
     fn issue1560_a_copy_by_phantasmal_image_exports_and_resumes() {
         check_copy(By::Image, 1);
+    }
+
+    #[test]
+    fn issue1560_a_copy_by_superior_spider_man_exports_and_resumes() {
+        check_copy(By::SpiderMan, 1);
     }
 
     #[test]
