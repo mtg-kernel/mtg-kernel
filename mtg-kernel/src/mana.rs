@@ -434,9 +434,149 @@ fn authenticated_restricted_unit_v60(state: &GameState, unit: &RestrictedManaUni
     }
 }
 
+/// A last try at a payment that a full pool refused. Every payment the
+/// usual search finds is kept, so the last try starts only after all the
+/// alternatives of the outermost quote have failed: each balance, number of
+/// cards exiled with Delve, creature choice, and a Treasure.
+#[cfg(feature = "eternal-fixtures")]
+mod last_resort {
+    use std::cell::Cell;
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Attempt {
+        Usual,
+        /// The usual attempt met a payment the last one may complete.
+        Missed,
+        Last,
+    }
+
+    /// The extra work done so far, shared by all alternatives of a quote.
+    #[derive(Clone, Copy, Default)]
+    struct Work {
+        symbol_steps: u32,
+    }
+
+    /// Each step tries to pay one mana symbol, or the generic mana.
+    const MAX_SYMBOL_STEPS: u32 = 16_384;
+
+    thread_local! {
+        static ATTEMPT: Cell<Option<Attempt>> = const { Cell::new(None) };
+        static WORK: Cell<Option<Work>> = const { Cell::new(None) };
+    }
+
+    struct EndAttempt;
+
+    impl Drop for EndAttempt {
+        fn drop(&mut self) {
+            ATTEMPT.set(None);
+        }
+    }
+
+    /// Runs `quote`, which must not change anything. If it finds no payment
+    /// because the pool was too full, runs it once more with the last
+    /// resorts allowed. A quote inside another one leaves that to it.
+    pub(crate) fn or_last_resort<T>(quote: impl Fn() -> T, paid: impl Fn(&T) -> bool) -> T {
+        if ATTEMPT.get().is_some() {
+            return quote();
+        }
+        let _limit = share_limit();
+        let _end = EndAttempt;
+        ATTEMPT.set(Some(Attempt::Usual));
+        let usual = quote();
+        if paid(&usual) || ATTEMPT.get() != Some(Attempt::Missed) {
+            return usual;
+        }
+        ATTEMPT.set(Some(Attempt::Last));
+        let last = quote();
+        if paid(&last) {
+            last
+        } else {
+            usual
+        }
+    }
+
+    #[must_use]
+    pub(crate) struct SharedLimit {
+        outermost: bool,
+    }
+
+    /// Until dropped, all quotes share one limit on their extra work.
+    pub(crate) fn share_limit() -> SharedLimit {
+        let outermost = WORK.get().is_none();
+        if outermost {
+            WORK.set(Some(Work::default()));
+        }
+        SharedLimit { outermost }
+    }
+
+    impl Drop for SharedLimit {
+        fn drop(&mut self) {
+            if self.outermost {
+                WORK.set(None);
+            }
+        }
+    }
+
+    pub(super) fn missed() {
+        if ATTEMPT.get() == Some(Attempt::Usual) {
+            ATTEMPT.set(Some(Attempt::Missed));
+        }
+    }
+
+    pub(super) fn trying() -> bool {
+        ATTEMPT.get() == Some(Attempt::Last)
+    }
+
+    /// Whether the symbol search may go on. Only the last try is limited.
+    pub(super) fn take_symbol_step() -> bool {
+        !trying() || take(|work| &mut work.symbol_steps, MAX_SYMBOL_STEPS)
+    }
+
+    fn take(count: fn(&mut Work) -> &mut u32, limit: u32) -> bool {
+        let Some(mut work) = WORK.get() else {
+            return false;
+        };
+        let used = count(&mut work);
+        if *used >= limit {
+            return false;
+        }
+        *used += 1;
+        WORK.set(Some(work));
+        true
+    }
+}
+
+/// Only the eternal catalog has a last resort.
+#[cfg(not(feature = "eternal-fixtures"))]
+mod last_resort {
+    pub(crate) fn or_last_resort<T>(quote: impl Fn() -> T, _paid: impl Fn(&T) -> bool) -> T {
+        quote()
+    }
+
+    #[must_use]
+    pub(crate) struct SharedLimit;
+
+    pub(crate) fn share_limit() -> SharedLimit {
+        SharedLimit
+    }
+
+    pub(super) fn missed() {}
+
+    pub(super) fn trying() -> bool {
+        false
+    }
+
+    pub(super) fn take_symbol_step() -> bool {
+        true
+    }
+}
+
+pub(crate) use last_resort::{or_last_resort, share_limit};
+
 /// Ordinary and restricted mana live in separate stores. A spell may use
 /// more than 255 of one color across those stores, even though each ordinary
 /// lane is a byte. Keep the running balance wide until the solution is known.
+#[derive(Clone)]
 struct FloatingPool {
     available: [u32; 6],
     eligible: Vec<(usize, ManaColor)>,
@@ -557,14 +697,18 @@ impl FloatingPool {
         }
         for (index, count) in spent.into_iter().enumerate() {
             // A wide balance can spend a whole ordinary pool before a
-            // later pip tap earns a credit. Keep other lanes unchanged.
+            // later pip tap earns a credit. An exactly full pool can too,
+            // but other payments come first. Keep other lanes unchanged.
             let cap = u32::from(u8::MAX);
-            plan.pool_used[index] = if count > cap && self.available[index] > cap {
+            plan.pool_used[index] = if count <= cap {
+                u8::try_from(count).ok()?
+            } else if self.available[index] > cap || last_resort::trying() {
                 let excess = u8::try_from(count - cap).ok()?;
                 plan.charge_spent_credits(index, excess, sources, choices)?;
                 u8::MAX
             } else {
-                u8::try_from(count).ok()?
+                last_resort::missed();
+                return None;
             };
         }
         Some(())
@@ -1429,19 +1573,24 @@ fn solve_spell_sources(
         }
         Some((plan, convoked))
     };
-    floating.solve_spell(|balance| {
-        // Restart from all sources, including any that overflowed solely
-        // because the first payment left a different color unspent.
-        solve_with_tap_bonuses(
-            state,
-            player,
-            sources,
-            choices,
-            Some(balance),
-            generic,
-            |sources, cost| solve(sources, balance, cost),
-        )
-    })
+    or_last_resort(
+        || {
+            floating.clone().solve_spell(|balance| {
+                // Restart from all sources, including any that overflowed solely
+                // because the first payment left a different color unspent.
+                solve_with_tap_bonuses(
+                    state,
+                    player,
+                    sources,
+                    choices,
+                    Some(balance),
+                    generic,
+                    |sources, cost| solve(sources, balance, cost),
+                )
+            })
+        },
+        Option::is_some,
+    )
 }
 
 /// Compare retries only while choosing a payment. The actual ability used
@@ -1724,17 +1873,20 @@ pub fn delve_payment_plan(
 ) -> Option<(PaymentPlan, Vec<ObjectId>)> {
     let graveyard = &state.players[player.index()].graveyard;
     let max_k = graveyard.len().min(usize::from(cost.generic));
-    for k in 0..=max_k {
-        let reduced = Cost {
-            pips: cost.pips,
-            generic: cost.generic - k as u8,
-            x_count: cost.x_count,
-        };
-        if let Some(plan) = can_pay_spell(&reduced, x_value, player, state, creature_spell) {
-            return Some((plan, graveyard[..k].to_vec()));
-        }
-    }
-    None
+    or_last_resort(
+        || {
+            (0..=max_k).find_map(|k| {
+                let reduced = Cost {
+                    pips: cost.pips,
+                    generic: cost.generic - k as u8,
+                    x_count: cost.x_count,
+                };
+                can_pay_spell(&reduced, x_value, player, state, creature_spell)
+                    .map(|plan| (plan, graveyard[..k].to_vec()))
+            })
+        },
+        Option::is_some,
+    )
 }
 
 /// The planner and the printed tap program share the pool's byte limit.
@@ -2175,9 +2327,13 @@ pub fn solve(
 
 /// Only the spell and activation planners own the whole choice of payers.
 /// Other callers can have a further payment pass outside this solver.
+#[derive(Clone, Copy)]
 enum TapPayment {
     SpellOrActivation,
     Other,
+    /// The caller chose the only payer, or allows none.
+    #[cfg(feature = "eternal-fixtures")]
+    ChosenPayer,
 }
 
 #[derive(Clone, Copy)]
@@ -2189,7 +2345,18 @@ enum PipPass<'a> {
 
 impl TapPayment {
     fn plan(self, quote: impl Fn(PipPass<'_>) -> Option<TapSolution<()>>) -> Option<PaymentPlan> {
-        if matches!(self, Self::Other) {
+        #[cfg(feature = "eternal-fixtures")]
+        if matches!(self, Self::ChosenPayer) {
+            return quote(PipPass::Other).map(|solution| solution.plan);
+        }
+        or_last_resort(|| self.search(&quote), Option::is_some)
+    }
+
+    fn search(
+        self,
+        quote: &impl Fn(PipPass<'_>) -> Option<TapSolution<()>>,
+    ) -> Option<PaymentPlan> {
+        if !matches!(self, Self::SpellOrActivation) {
             return quote(PipPass::Other).map(|solution| solution.plan);
         }
         // A shortfall on one balance or inventory must not displace a
@@ -2463,6 +2630,9 @@ fn solve_pips_with_mana_policy_v72(
     policy: PipManaPolicyV72,
     caverns: &[ObjectId],
 ) -> bool {
+    if !last_resort::take_symbol_step() {
+        return false;
+    }
     if let Some(generic) = generic_needed.filter(|_| idx == 0) {
         // Reject an impossible total before permuting interchangeable pip
         // sources. Wide X probes otherwise enumerate every GGG assignment
@@ -2917,7 +3087,7 @@ pub(crate) fn pay_from_ordinary_color_v1(
         &[],
         state,
         player,
-        TapPayment::Other,
+        TapPayment::ChosenPayer,
     )
 }
 
@@ -2941,7 +3111,7 @@ pub(crate) fn pay_from_granted_tap_v1(
         &[land],
         state,
         player,
-        TapPayment::Other,
+        TapPayment::ChosenPayer,
     )
 }
 

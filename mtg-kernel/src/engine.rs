@@ -13046,6 +13046,19 @@ fn effect_mana_plan(
     state: &GameState,
     nonartifact_cast: bool,
 ) -> Option<EffectManaPlan> {
+    mana::or_last_resort(
+        || find_effect_mana_plan(player, colored, generic, state, nonartifact_cast),
+        Option::is_some,
+    )
+}
+
+fn find_effect_mana_plan(
+    player: PlayerId,
+    colored: &[mana::ManaColor],
+    generic: u8,
+    state: &GameState,
+    nonartifact_cast: bool,
+) -> Option<EffectManaPlan> {
     let pips = colored
         .iter()
         .copied()
@@ -18884,10 +18897,15 @@ fn minimum_payable_cast_x(
         method,
         pending.source_contract.breach_escape(),
     ) {
-        return (0..=u16::from(limit)).find(|&x| {
-            pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state)
-                .is_some()
-        });
+        return mana::or_last_resort(
+            || {
+                (0..=u16::from(limit)).find(|&x| {
+                    let kicked = pending.kicked == Some(true);
+                    pending_cast_quote_v1(def, pending, method, kicked, x, state).is_some()
+                })
+            },
+            Option::is_some,
+        );
     }
     Some(u16::from(crate::standard_cards_v1::minimum_x(
         def,

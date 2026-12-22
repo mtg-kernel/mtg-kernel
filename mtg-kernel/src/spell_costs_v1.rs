@@ -567,7 +567,10 @@ impl SelectedSpellManaCostsV1 {
         reserved: &[ObjectId],
     ) -> Option<SpellManaPaymentV1> {
         let Some(power) = self.teamwork else {
-            return self.mana_payment_plan(x, player, state, increase, reduction, reserved);
+            return mana::or_last_resort(
+                || self.mana_payment_plan(x, player, state, increase, reduction, reserved),
+                Option::is_some,
+            );
         };
         // Teamwork: some untapped creatures with total power `power` or more
         // that the mana payment can do without. Creatures without positive
@@ -582,7 +585,10 @@ impl SelectedSpellManaCostsV1 {
         let plan = |chosen: &[ObjectId]| {
             self.teamwork_payment(x, player, state, (increase, reduction), reserved, chosen)
         };
-        teamwork_search(&candidates, &mut Vec::new(), i64::from(power), &plan, state)
+        mana::or_last_resort(
+            || teamwork_search(&candidates, &mut Vec::new(), i64::from(power), &plan, state),
+            Option::is_some,
+        )
     }
 
     /// The teamwork payment that taps `chosen`: their total power must reach
@@ -603,8 +609,10 @@ impl SelectedSpellManaCostsV1 {
         let mut excluded = reserved.to_vec();
         excluded.extend(chosen.iter().copied());
         let (increase, reduction) = generic_modifiers;
-        let mut payment =
-            self.mana_payment_plan(x, player, state, increase, reduction, &excluded)?;
+        let mut payment = mana::or_last_resort(
+            || self.mana_payment_plan(x, player, state, increase, reduction, &excluded),
+            Option::is_some,
+        )?;
         payment.convoke_tapped = chosen.to_vec();
         Some(payment)
     }

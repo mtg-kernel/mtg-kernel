@@ -289,6 +289,7 @@ impl Costs {
         reserved: &[ObjectId],
         meter: &crate::step_bound_v1::PreviewMeterV1,
     ) -> Option<(SpellManaPaymentV1, Payment)> {
+        let _limit = mana::share_limit();
         let printed_exiles = matches!(
             self.printed.component(),
             Some(CostComponent::ExileOtherCardsFromOwnGraveyard(_))
