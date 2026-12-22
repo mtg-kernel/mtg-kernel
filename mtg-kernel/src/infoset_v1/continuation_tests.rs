@@ -4281,12 +4281,24 @@ mod copied_permanent {
         fn records(tally: &mut Tally, seed: u64) {
             let (mut game, lists) = begin(RECORDS, seed);
             let mut rng = SplitMix64::seed(seed ^ 0x51ed);
+            let mut last: Vec<String> = Vec::new();
             tally.add("games");
-            for _ in 0..DECISIONS {
+            for at in 0..DECISIONS {
                 let decision = match game.current_response() {
                     FastActorResponseV1::Decision(decision) => decision,
                     FastActorResponseV1::Terminal(end) => {
                         tally.add(format!("game ends: {:?}", end.terminal_classification));
+                        let state = game.game_state();
+                        if let Some((mechanic, id)) = state.engine.halted {
+                            let card = own_card_v1(state, id);
+                            let name = CARD_DEFS[usize::from(card)].name;
+                            tally.add(format!("halted: {mechanic:?} of {name}"));
+                            let from = last.len().saturating_sub(4);
+                            tally.note(format!(
+                                "seed {seed}, decision {at}: {mechanic:?} of {name} after {:?}",
+                                &last[from..]
+                            ));
+                        }
                         break;
                     }
                 };
@@ -4335,6 +4347,14 @@ mod copied_permanent {
                     .diagnostic_current_action_semantics()
                     .unwrap_or_default();
                 let row = choose(&rows, &mut rng);
+                let chosen = serde_json::to_value(&rows[row]).unwrap();
+                let source = chosen["source"]["arena_id"].as_u64();
+                let source = source.map(|id| {
+                    let card = own_card_v1(state, ObjectId(id as u32));
+                    CARD_DEFS[usize::from(card)].name
+                });
+                let text: String = chosen.to_string().chars().take(300).collect();
+                last.push(format!("{source:?} {text}"));
                 if let Err(error) = game.step(decision.episode_id, decision.step, row as u32) {
                     tally.note(format!("seed {seed}: {error:?}"));
                     break;
