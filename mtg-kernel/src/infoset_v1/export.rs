@@ -2,6 +2,7 @@
 
 use super::ledger::{AllocationErrorV1, NameKeyV1, NamesV1};
 use super::pins::{allocate_pins, allocate_pins_independent_v4, PinCapacityV1, PinV1};
+use super::projection::waiting_ward_v1;
 use super::projection::{
     ceased_copy_v1, is_public, live_outside_pool_v1, project_for_export, project_v1, ProjectionV1,
     SpanV1,
@@ -1096,6 +1097,15 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
             };
             links.insert((at, *copy));
             links.insert((entry.start_event, *copy));
+            // The same holds for every event in which the token became a
+            // target on the battlefield. After it left, its waiting ward or
+            // a spell that still names it can need that event (#1696).
+            let targeted = history.of_kinds_v2(&[crate::event_history_v1::EventKindV1::Targeted]);
+            links.extend(targeted.filter_map(|(at, event)| {
+                matches!(event, E::Targeted { target, target_zone_change_count, .. }
+                    if target == copy && *target_zone_change_count == entry.start_gen)
+                .then_some((at, *copy))
+            }));
         }
         if origin.parent_was_copy {
             continue;
@@ -2608,7 +2618,8 @@ fn export_versioned(
 /// whose resolving row is gone). Play then authenticates a resolved permanent
 /// spell copy (Sage of the Skies' token) whenever it is a target or an
 /// ability source: refuse a state whose copy would fail there too, so every
-/// published payload resumes.
+/// published payload resumes. The ward of such a token reads the same records,
+/// also after the token left.
 fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
     let mut restored = out.clone();
     restored.restored_cast_receipts_v1.0 = true;
@@ -2626,6 +2637,13 @@ fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
             format!("{R2_RESOLVED_COPY_DETAIL_V1}: {error}"),
         )
     })?;
+    for row in restored.stack.iter().filter(|row| waiting_ward_v1(row)) {
+        let source = restored.objects.try_get(row.source);
+        if source.is_some_and(|source| source.spell_copy_origin.is_some()) {
+            crate::engine::validated_stack_item_target_spec(row, &restored)
+                .map_err(stack_continuation_refusal_v1)?;
+        }
+    }
     if let Some(pending) = &restored.engine.pending_spell_copy {
         crate::engine::validate_pending_spell_copy(&restored, pending)
             .map_err(stack_continuation_refusal_v1)?;

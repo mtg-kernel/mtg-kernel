@@ -6265,6 +6265,72 @@ pub(crate) fn authenticate_resolved_permanent_copy(
     Ok(())
 }
 
+/// Whether the copy record in `ward_target`, the permanent a ward trigger
+/// belongs to, is right (#1696). A permanent that is no copied spell must have
+/// none. The only permanent spell that gets copied is Sage of the Skies, whose
+/// copy becomes a token. For that token the game must prove:
+///
+/// - the token came from the recorded cast, with this same record;
+/// - the ward names the token's only time on the battlefield, generation one,
+///   also after the token left;
+/// - `targeting_stack_item` had that token as a target. The spell or ability
+///   shows it while it is on the stack, and its targeting event does
+///   afterwards.
+pub(crate) fn ward_copy_record_holds(
+    state: &GameState,
+    ward_target: StackTargetContractV4,
+    targeting_stack_item: StackItemId,
+) -> bool {
+    let StackTargetContractV4::Object {
+        object,
+        zone_change_count,
+        spell_copy_origin,
+        ..
+    } = ward_target
+    else {
+        return false;
+    };
+    let Some(origin) = spell_copy_origin else {
+        return state
+            .objects
+            .try_get(object)
+            .is_some_and(|live| live.spell_copy_origin.is_none());
+    };
+    let copies_sage = card_def::CARD_DEFS
+        .get(usize::from(origin.parent_card_def))
+        .is_some_and(|parent| parent.name == crate::eternal_cube_c4b_v1::SAGE_OF_THE_SKIES);
+    if !copies_sage
+        || zone_change_count != 1
+        || authenticate_resolved_permanent_copy(state, object, origin).is_err()
+    {
+        return false;
+    }
+    let targeting = state
+        .stack
+        .iter()
+        .find(|item| item.v4.stack_item_id == targeting_stack_item);
+    if let Some(item) = targeting {
+        return item.v4.target_contracts.contains(&ward_target);
+    }
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::Targeted])
+        .any(|(_, event)| {
+            matches!(
+                event,
+                CommittedEvent::Targeted {
+                    target,
+                    target_zone_change_count,
+                    targeting_stack_item: targeting,
+                    ..
+                } if *target == object
+                    && *target_zone_change_count == zone_change_count
+                    && *targeting == targeting_stack_item
+            )
+        })
+}
+
 /// The parts of [`authenticate_resolved_permanent_copy`] that read no cast
 /// receipt and no printing (#1134). They run for a recorded copy outside the
 /// stack whose physical parent the history shows cast with no receipt naming
@@ -30609,12 +30675,15 @@ fn triggered_stack_item_expected_target_spec(
                             controller,
                             zone: Zone::Battlefield,
                             zone_change_count,
-                            spell_copy_origin: None,
+                            spell_copy_origin,
                         } if object == item.source
                             && card_def == source_contract.card_def
                             && owner == source_contract.owner
                             && controller == item.controller
                             && source.zone_change_count >= zone_change_count
+                            && (spell_copy_origin.is_none()
+                                || zone_change_count == source_contract.zone_change_count)
+                            && ward_copy_record_holds(state, *ward_target, *targeting_stack_item)
                             // A Ward source that phased out has not left the
                             // battlefield (702.26d).
                             && (source.zone_change_count != zone_change_count
