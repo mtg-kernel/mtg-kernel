@@ -19033,15 +19033,13 @@ impl CastXCost {
 
 /// Whether the player still has to choose an amount for this cast, such as X
 /// or how often to replicate. Before the cast starts, that depends on the card.
+/// So it does until the form is chosen: Bolas's Citadel stores X = 0, and
+/// Bestow can open X again (`select_pending_spell_mode`).
 fn cast_amount_is_open(def: &card_def::CardDef, source: ObjectId, state: &GameState) -> bool {
-    match state
-        .engine
-        .pending_cast
-        .as_ref()
-        .filter(|pending| pending.spell == source)
-    {
-        Some(pending) => pending.selected_x_v59().is_none(),
-        None => CastXCost::of(def, true).seed(def, false).is_none(),
+    let pending = state.engine.pending_cast.as_ref();
+    match pending.filter(|pending| pending.spell == source) {
+        Some(pending) if pending.mode_chosen.is_some() => pending.selected_x_v59().is_none(),
+        _ => CastXCost::of(def, true).seed(def, false).is_none(),
     }
 }
 

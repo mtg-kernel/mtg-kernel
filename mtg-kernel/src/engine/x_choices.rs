@@ -491,6 +491,68 @@ mod full_pool_tests {
         }
     }
 
+    /// Bolas's Citadel fixes X at zero before the player chooses a form.
+    /// Bestow then pays mana through Future Sight and opens X again. With 253
+    /// blue, only the last two Forests leave room for all the blue, and only a
+    /// last try finds them, so Hydra is a creature without a question. With
+    /// 252 the first two Forests can pay, and the player chooses the form.
+    #[test]
+    fn issue1413_bestow_that_opens_x_again_is_offered_without_a_last_try() {
+        for player in [PlayerId::P0, PlayerId::P1] {
+            for (blue, bestow) in [(252, true), (253, false)] {
+                let mut start = ready_state_for(player);
+                for name in ["Future Sight", "Bolas's Citadel", "Myr Enforcer"] {
+                    put(&mut start, player, name, Zone::Battlefield);
+                }
+                for sprawls in [2, 1, 1] {
+                    let forest = put(&mut start, player, "Forest", Zone::Battlefield);
+                    for _ in 0..sprawls {
+                        enchant(&mut start, forest, "Utopia Sprawl", U);
+                    }
+                }
+                let hydra = put(&mut start, player, "Nyxborn Hydra", Zone::Library);
+                start.players[player.index()].mana_pool[U.pool_index()] = blue;
+                let life = start.players[player.index()].life;
+                for mut state in [start.clone(), reloaded(&start)] {
+                    let Decision::CastSpellOrPass {
+                        castable_spells, ..
+                    } = advance_until_decision(&mut state)
+                    else {
+                        panic!("no priority")
+                    };
+                    assert!(castable_spells.contains(&hydra));
+                    issue_and_step_for_test(&mut state, Action::CastSpell(hydra)).unwrap();
+                    let next = advance_until_decision(&mut state);
+                    assert_eq!(advance_until_decision(&mut reloaded(&state)), next);
+                    if bestow {
+                        assert_eq!(
+                            next,
+                            Decision::ChooseSpellMode {
+                                player,
+                                spell: hydra,
+                                mode_count: 2,
+                                legal_modes: vec![0, 1],
+                            }
+                        );
+                        let amount = |state: &GameState| {
+                            let pending = state.engine.pending_cast.as_ref().unwrap();
+                            pending.selected_x_v59()
+                        };
+                        assert_eq!(amount(&state), Some(0));
+                        issue_and_step_for_test(&mut state, Action::ChooseSpellMode(1)).unwrap();
+                        assert_eq!(amount(&state), None);
+                    } else {
+                        assert!(matches!(next, Decision::CastSpellOrPass { .. }), "{next:?}");
+                        let item = state.stack.iter().find(|item| item.source == hydra);
+                        let method = item.unwrap().v4.cast_method;
+                        assert_eq!(method, Some(CastMethodV4::Normal));
+                        assert_eq!(state.players[player.index()].life, life - 1);
+                    }
+                }
+            }
+        }
+    }
+
     /// Two Spheres cost two more, and Gigadrowse can also be free. With 255
     /// Wild Growths on the Swamp, the usual search pays three Islands for the
     /// spell. For the free cast it taps the Swamp first, which leaves no room
