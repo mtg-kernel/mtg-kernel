@@ -3456,6 +3456,146 @@ pub(crate) mod tests {
         }
     }
 
+    /// At the start of `actor`'s main phase, `actor` has Ancient Tomb and the
+    /// opponent has Yavimaya, so the Tomb can also be tapped for {G}. If
+    /// `hidden` is a card, the opponent's Abhorrent Oculus has manifested it.
+    #[cfg(feature = "eternal-fixtures")]
+    fn tomb_beside_a_manifested_card(
+        actor: PlayerId,
+        hidden: Option<&str>,
+    ) -> (GameState, ObjectId) {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::state::Target;
+        let owner = actor.opponent();
+        let mut state = ready_state_for(owner);
+        let tomb = put(&mut state, actor, "Ancient Tomb", Zone::Battlefield);
+        put(
+            &mut state,
+            owner,
+            "Yavimaya, Cradle of Growth",
+            Zone::Battlefield,
+        );
+        for _ in 0..8 {
+            put(&mut state, actor, "Forest", Zone::Library);
+        }
+        // The Oculus looks at the only two cards in its owner's library.
+        let looked = hidden.map(|name| {
+            put(&mut state, owner, "Abhorrent Oculus", Zone::Battlefield);
+            put(&mut state, owner, "Island", Zone::Library);
+            put(&mut state, owner, name, Zone::Library)
+        });
+        if looked.is_none() {
+            for _ in 0..8 {
+                put(&mut state, owner, "Island", Zone::Library);
+            }
+        }
+        for _ in 0..100 {
+            let action = match engine::advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { player, .. }
+                    if player == actor
+                        && state.active_player == actor
+                        && state.step == Step::Main1 =>
+                {
+                    let face_down = state
+                        .objects
+                        .iter()
+                        .find(|(_, object)| object.v4.face_down_v1.is_some())
+                        .map(|(id, object)| (id, object.zone));
+                    assert_eq!(face_down, looked.map(|card| (card, Zone::Battlefield)));
+                    return (state, tomb);
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                Decision::ChooseEffectTargets { player, .. } => {
+                    assert_eq!(player, owner);
+                    Action::ChooseEffectTarget(Target::Object(looked.unwrap()))
+                }
+                other => panic!("{actor:?}: {other:?}"),
+            };
+            engine::issue_and_step_for_test(&mut state, action).unwrap();
+        }
+        panic!("{actor:?}: the turn never came");
+    }
+
+    /// The graph names the card behind a face-down one (#1724). A decision
+    /// with a granted tap had no graph before #1651, and it gets none while a
+    /// card is face down. Without one it has a graph with a node for the tap.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1651_a_granted_tap_beside_a_face_down_card_gives_no_graph() {
+        use crate::policy_observation_v6::tests::put;
+        let graphs = |state: &GameState, actor: PlayerId, tomb: ObjectId| {
+            let saved = serde_json::to_vec(state).unwrap();
+            [state.clone(), serde_json::from_slice(&saved).unwrap()].map(|mut state| {
+                let decision = PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+                    engine::advance_until_decision(&mut state),
+                ));
+                let candidates =
+                    crate::rl::core_policy_action_candidates_v5(&decision, &state).unwrap();
+                let green = candidates
+                    .iter()
+                    .position(|candidate| {
+                        matches!(
+                            &candidate.policy_action,
+                            PolicyActionV5::Surface(SurfaceAction::Action(
+                                Action::ActivateManaAbilityChoice(source, ManaColor::G)
+                            )) if *source == tomb
+                        )
+                    })
+                    .unwrap_or_else(|| panic!("{actor:?}: no {{G}}"));
+                let surface = PolicySurfaceV5::new();
+                let [quiet, named] = [false, true].map(|debug| {
+                    encode_decision_v1(&state, &surface, actor, &decision, &candidates, debug)
+                });
+                assert_eq!(quiet.is_some(), named.is_some(), "{actor:?}");
+                named.map(|graph| (green, graph))
+            })
+        };
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for hidden in ["Lotus Petal", "Sol Ring"] {
+                let (state, tomb) = tomb_beside_a_manifested_card(actor, Some(hidden));
+                for graph in graphs(&state, actor, tomb) {
+                    assert!(graph.is_none(), "{actor:?}, {hidden}");
+                }
+            }
+
+            let (state, tomb) = tomb_beside_a_manifested_card(actor, None);
+            for graph in graphs(&state, actor, tomb) {
+                let (green, graph) = graph.unwrap_or_else(|| panic!("{actor:?}: no graph"));
+                let CandidateV1::Node(node) = graph.candidates[green] else {
+                    panic!("{actor:?}: {:?}", graph.candidates[green]);
+                };
+                let names = &graph.debug.as_ref().unwrap().node_names;
+                let mut edges = graph.edge_parent.iter().zip(&graph.edge_child);
+                assert!(
+                    edges.any(|(&parent, &child)| parent == node as i32
+                        && names[child as usize] == "{T}: Add {G}."),
+                    "{actor:?}"
+                );
+            }
+
+            // Memory Jar exiles both hands face down.
+            let mut state = state;
+            let jar = put(&mut state, actor, "Memory Jar", Zone::Battlefield);
+            let hidden = put(&mut state, actor.opponent(), "Sol Ring", Zone::Hand);
+            let mut action = Action::ActivateAbility(jar, 0);
+            loop {
+                engine::issue_and_step_for_test(&mut state, action).unwrap();
+                match engine::advance_until_decision(&mut state) {
+                    Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+                    Decision::CastSpellOrPass { .. } => action = Action::Pass,
+                    other => panic!("{actor:?}: {other:?}"),
+                }
+            }
+            let card = state.objects.get(hidden);
+            assert_eq!(card.zone, Zone::Exile, "{actor:?}");
+            assert!(card.v4.face_down_v1.is_some(), "{actor:?}");
+            for graph in graphs(&state, actor, tomb) {
+                assert!(graph.is_none(), "{actor:?}, Memory Jar");
+            }
+        }
+    }
+
     #[test]
     fn historical_targets_do_not_identify_which_copy_came_back() {
         use crate::policy_observation_v6::tests::{put, ward_multi_targeter_state};
