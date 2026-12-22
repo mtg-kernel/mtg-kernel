@@ -3462,9 +3462,17 @@ mod day_and_night_as_a_turn_begins {
         }
     }
 
-    /// Brutal Cathar's trigger asks `player` for its target in their upkeep,
-    /// and exiles `victim`.
-    fn cathar_exiles(state: &mut GameState, player: PlayerId, victim: ObjectId) {
+    /// `player`'s opponent has two creatures for Brutal Cathar to choose from,
+    /// so that a second trigger would ask as well.
+    fn two_victims(state: &mut GameState, player: PlayerId) -> [ObjectId; 2] {
+        ["Thraben Inspector", "Llanowar Elves"]
+            .map(|name| put(state, player.opponent(), name, Zone::Battlefield))
+    }
+
+    /// Goes on from `player`'s untap step to their first main phase. Brutal
+    /// Cathar triggers exactly once, in the upkeep, and exiles the first of
+    /// `victims`.
+    fn cathar_exiles_one(state: &mut GameState, player: PlayerId, victims: [ObjectId; 2]) {
         let decision = run_until(state, |state, decision| {
             matches!(decision, Decision::ChooseTargets { .. }) || upkeep_of(player)(state, decision)
         });
@@ -3473,23 +3481,42 @@ mod day_and_night_as_a_turn_begins {
         let Decision::ChooseTargets { legal_targets, .. } = decision else {
             panic!("Brutal Cathar did not trigger");
         };
-        assert_eq!(legal_targets, vec![Target::Object(victim)]);
-        act(state, Action::ChooseTarget(Target::Object(victim)));
-        settle(state);
-        assert_eq!(state.objects.get(victim).zone, Zone::Exile);
+        assert_eq!(legal_targets.len(), 2, "{legal_targets:?}");
+        for victim in victims {
+            assert!(legal_targets.contains(&Target::Object(victim)));
+        }
+        act(state, Action::ChooseTarget(Target::Object(victims[0])));
+        nothing_triggers_until_the_main_phase(state, player);
+        assert_eq!(state.objects.get(victims[0]).zone, Zone::Exile);
+        assert_eq!(state.objects.get(victims[1]).zone, Zone::Battlefield);
+    }
+
+    /// Goes on to `player`'s first main phase, and nothing asks for a target
+    /// on the way.
+    fn nothing_triggers_until_the_main_phase(state: &mut GameState, player: PlayerId) {
+        let decision = run_until(state, |state, decision| {
+            matches!(decision, Decision::ChooseTargets { .. })
+                || (priority_for(player)(state, decision)
+                    && state.active_player == player
+                    && state.step == Step::Main1
+                    && state.stack.is_empty())
+        });
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { .. }),
+            "{decision:?}"
+        );
     }
 
     /// Brutal Cathar turns back to its front face before Winter Orb's choice.
     /// Its trigger waits for the upkeep. Without the fix the choice comes with
-    /// the back face still showing, and the trigger goes on the stack in the
-    /// untap step.
+    /// the back face still showing.
     #[test]
     fn brutal_cathars_trigger_waits_for_the_upkeep() {
         for player in SEATS {
             let other = player.opponent();
             let mut state = turn_of(other);
             let orb = put(&mut state, other, "Winter Orb", Zone::Battlefield);
-            let victim = put(&mut state, other, "Thraben Inspector", Zone::Battlefield);
+            let victims = two_victims(&mut state, player);
             two_tapped_lands(&mut state, player);
             let cathar = put(&mut state, player, "Brutal Cathar", Zone::Battlefield);
             make_it(&mut state, Night);
@@ -3502,32 +3529,39 @@ mod day_and_night_as_a_turn_begins {
             });
             in_step(&mut state, |game| {
                 act(game, Action::ChooseEffectOption(0));
-                cathar_exiles(game, player, victim);
+                cathar_exiles_one(game, player, victims);
                 shows(game, cathar, Day);
             });
         }
     }
 
-    /// Brutal Cathar phases out by day and phases in at night, in a step that
-    /// makes it day again. It turns to its back face as it phases in, and then
-    /// to its front face, which triggers. Without the fix it never turns over.
-    #[test]
-    fn brutal_cathar_turns_over_twice_as_it_phases_in() {
+    /// It is `time` when `player`'s Brutal Cathar phases out. While it is away
+    /// that changes, and the step in which it phases in changes it back. So it
+    /// turns over as it phases in, and once more in the same step. One of the
+    /// two is the turn to its front face, which triggers once.
+    fn turns_over_twice_as_it_phases_in(time: DayNightV1) {
         for player in SEATS {
             for with_orb in [false, true] {
                 let other = player.opponent();
+                let (away, own, theirs) = match time {
+                    Day => (Night, 0, 2),
+                    Night => (Day, 2, 0),
+                };
                 let mut state = turn_of(player);
                 let cathar = put(&mut state, player, "Brutal Cathar", Zone::Battlefield);
-                make_it(&mut state, Day);
+                make_it(&mut state, time);
+                shows(&state, cathar, time);
                 phase_out_with_gates(&mut state, player, cathar);
                 settle(&mut state);
+                cast_rings(&mut state, player, own);
                 to_end_step(&mut state, player);
                 run_until(&mut state, upkeep_of(other));
-                assert_eq!(state.day_night_v1, Some(Night), "no spell was cast");
+                assert_eq!(state.day_night_v1, Some(away));
                 assert!(phased_out(&state, cathar));
-                assert_eq!(state.objects.get(cathar).v4.face_index, 0);
+                let face = state.objects.get(cathar).v4.face_index;
+                assert_eq!(face, u8::from(time == Night), "nothing turns it over");
 
-                let victim = put(&mut state, other, "Thraben Inspector", Zone::Battlefield);
+                let victims = two_victims(&mut state, player);
                 let orb = with_orb.then(|| {
                     two_tapped_lands(&mut state, player);
                     put(&mut state, other, "Winter Orb", Zone::Battlefield)
@@ -3535,26 +3569,104 @@ mod day_and_night_as_a_turn_begins {
                 run_until(&mut state, |state, decision| {
                     priority_for(other)(state, decision) && state.step == Step::Main1
                 });
-                cast_rings(&mut state, other, 2);
+                cast_rings(&mut state, other, theirs);
                 to_end_step(&mut state, other);
                 let turned = transforms(&state, cathar);
 
                 if let Some(orb) = orb {
                     in_step(&mut state, |game| {
                         land_choice(game, player, orb);
-                        shows(game, cathar, Day);
+                        shows(game, cathar, time);
+                        // Without the fix it has not turned over at all.
                         assert_eq!(transforms(game, cathar), turned + 2);
                     });
                     in_step(&mut state, |game| {
                         act(game, Action::ChooseEffectOption(0));
-                        cathar_exiles(game, player, victim);
+                        cathar_exiles_one(game, player, victims);
                     });
                 } else {
-                    in_step(&mut state, |game| cathar_exiles(game, player, victim));
+                    in_step(&mut state, |game| cathar_exiles_one(game, player, victims));
                 }
-                shows(&state, cathar, Day);
+                shows(&state, cathar, time);
                 assert_eq!(transforms(&state, cathar), turned + 2);
             }
+        }
+    }
+
+    /// Front, back, front.
+    #[test]
+    fn brutal_cathar_turns_over_twice_as_it_phases_in() {
+        turns_over_twice_as_it_phases_in(Day);
+    }
+
+    /// Back, front, back. It triggers although its back face shows again by
+    /// the time the trigger goes on the stack.
+    #[test]
+    fn moonrage_brute_turns_over_twice_as_it_phases_in() {
+        turns_over_twice_as_it_phases_in(Night);
+    }
+
+    /// Phasing in is not entering the battlefield, and nothing turns over
+    /// here, so Brutal Cathar does not trigger.
+    #[test]
+    fn brutal_cathar_phases_in_without_a_trigger() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(player);
+            let cathar = put(&mut state, player, "Brutal Cathar", Zone::Battlefield);
+            make_it(&mut state, Day);
+            two_victims(&mut state, player);
+            phase_out_with_gates(&mut state, player, cathar);
+            settle(&mut state);
+            cast_rings(&mut state, player, 1);
+            to_end_step(&mut state, player);
+            run_until(&mut state, |state, decision| {
+                priority_for(other)(state, decision)
+                    && state.active_player == other
+                    && state.step == Step::Main1
+            });
+            cast_rings(&mut state, other, 1);
+            to_end_step(&mut state, other);
+            assert!(phased_out(&state, cathar));
+            let turned = transforms(&state, cathar);
+            in_step(&mut state, |game| {
+                nothing_triggers_until_the_main_phase(game, player);
+                assert_eq!(game.objects.get(cathar).zone, Zone::Battlefield);
+                shows(game, cathar, Day);
+                assert_eq!(transforms(game, cathar), turned);
+            });
+        }
+    }
+
+    /// Moonrage Brute turns to its front face, leaves and comes back, all by
+    /// hand and before anything looks for triggers. It is night, so it comes
+    /// back with its back face up. The new permanent never turned over, and it
+    /// does not trigger for the old one.
+    #[test]
+    fn a_new_permanent_does_not_trigger_for_the_old_one() {
+        for player in SEATS {
+            let mut state = turn_of(player);
+            let cathar = put(&mut state, player, "Brutal Cathar", Zone::Battlefield);
+            two_victims(&mut state, player);
+            make_it(&mut state, Night);
+            settle(&mut state);
+            shows(&state, cathar, Night);
+            let old = tidebinder_incarnation(&state, cathar);
+            for event in [
+                ProposedEvent::transform_in_place(cathar, 0),
+                ProposedEvent::zone_change(cathar, Zone::Exile),
+                ProposedEvent::zone_change(cathar, Zone::Battlefield),
+            ] {
+                propose_and_commit(&mut state, event);
+            }
+            assert_ne!(tidebinder_incarnation(&state, cathar), old);
+            shows(&state, cathar, Night);
+            let decision = next(&mut state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "{decision:?}"
+            );
+            assert!(state.stack.is_empty());
         }
     }
 }
