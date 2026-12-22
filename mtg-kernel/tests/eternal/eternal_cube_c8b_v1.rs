@@ -5813,3 +5813,60 @@ fn cube_copies_hash_changes_only_with_a_copied_haste() {
     mods.added_haste = true;
     assert_ne!(hashed(&mods), before);
 }
+
+/// #1610: the prototype values are copiable (CR 718.3b), so Reflection's token
+/// of a prototyped Golem is a green 3/3 with mana value 4 and gains 3 life. A
+/// full Golem, or a prototyped one that is another Golem through Assimilation
+/// Aegis, gives a 6/5 that gains 6. With Elspeth, Storm Slayer the same holds
+/// for each of the two tokens. Reanimate's Metamorph copies a token's values.
+#[test]
+fn cube_copies_reflection_token_copies_the_prototype_values() {
+    for (actor, count, model) in [P0, P1].into_iter().flat_map(|actor| {
+        [1, 2].into_iter().flat_map(move |count| {
+            ["prototyped", "full", "covered"].map(|model| (actor, count, model))
+        })
+    }) {
+        let (mut state, saheeli) = with_saheeli(actor);
+        if count == 2 {
+            let elspeth = put(&mut state, actor, "Elspeth, Storm Slayer", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::W; 2], 3);
+            cast(&mut state, elspeth, &[]);
+            settled(&mut state);
+        }
+        let name = "Boulderbranch Golem";
+        let golem = if model == "full" {
+            put(&mut state, actor, name, Zone::Battlefield)
+        } else {
+            cast_prototyped_golem(&mut state, actor)
+        };
+        if model == "covered" {
+            let exiled = put(&mut state, actor.opponent(), name, Zone::Battlefield);
+            let aegis = aegis_exiling(&mut state, actor, exiled);
+            equip_aegis(&mut state, actor, aegis, golem, exiled);
+        }
+        let prototyped = model == "prototyped";
+        let has_values = |state: &GameState, object: ObjectId| {
+            if prototyped {
+                is_prototyped_golem(state, object);
+            } else {
+                is_full_golem(state, object);
+            }
+        };
+        let before = life(&state, actor);
+        let tokens = reflection_copies(&mut state, actor, golem, count);
+        let each = if prototyped { 3 } else { 6 };
+        let gained = each * i32::try_from(count).unwrap();
+        assert_eq!(life(&state, actor), before + gained, "{actor:?} {model}");
+        live_and_reloaded(state, |state| {
+            for &token in &tokens {
+                has_values(state, token);
+                assert!(hasty(state, token));
+            }
+            let copy = copy_with(state, actor, saheeli, "Reanimate", tokens[0]);
+            to_main_of(state, actor.opponent());
+            has_values(state, copy);
+            assert!(hasty(state, copy));
+            next(&mut reload(state));
+        });
+    }
+}

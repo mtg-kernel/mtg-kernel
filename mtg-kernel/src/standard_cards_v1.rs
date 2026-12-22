@@ -2942,7 +2942,16 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                         ..Default::default()
                     });
                 }
-                return event::try_propose_and_commit_batch(state, vec![proposal]);
+                let prototyped =
+                    crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, object);
+                if prototyped {
+                    crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, true);
+                }
+                let created = event::try_propose_and_commit_batch(state, vec![proposal]);
+                if prototyped {
+                    crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, false);
+                }
+                return created;
             }
             if let Some(token) = try_create_token_copy(state, object, ctx.controller)? {
                 let incarnation = (token, state.objects.get(token).zone_change_count);
@@ -3113,7 +3122,14 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
     if haste {
         crate::eternal_cube_c8b_v1::stage_token_haste(state);
     }
+    let prototyped = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, original);
+    if prototyped {
+        crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, true);
+    }
     let created = create_staged_token_copy(state, original, controller);
+    if prototyped {
+        crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, false);
+    }
     if haste {
         crate::eternal_cube_c8b_v1::unstage_token_haste(state);
     }
