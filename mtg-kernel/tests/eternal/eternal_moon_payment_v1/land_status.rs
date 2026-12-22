@@ -225,6 +225,8 @@ fn check_payment(state: &GameState, land: ObjectId, color: ManaColor, pays: bool
     let (name, targets) = match color {
         ManaColor::U => ("Brainstorm", Vec::new()),
         ManaColor::R => ("Lightning Bolt", vec![Target::Player(opponent_of(player))]),
+        ManaColor::B => ("Dark Ritual", Vec::new()),
+        ManaColor::G => ("Llanowar Elves", Vec::new()),
         other => panic!("{other:?}"),
     };
     let spell = put(&mut paid, player, name, Zone::Hand);
@@ -765,6 +767,79 @@ fn issue1496_a_reconfigured_creature_land_keeps_added_land_types_as_before() {
                 let (land_type, colors) = give_land_type(&mut state, actor, land, &own, source);
                 let what = format!("{name}, {source}");
                 check_reconfigured(state, actor, land, (land_type, &colors), &own, &what);
+            }
+        }
+    }
+}
+
+/// `actor`'s only land is an Urborg or Yavimaya, `name`, that Badgermole Cub
+/// made a creature.
+fn animated_type_source(actor: PlayerId, name: &str) -> GameState {
+    let mut state = game(actor);
+    let source = put(&mut state, actor, name, Zone::Battlefield);
+    animate_with_cub(&mut state, actor, source);
+    state
+}
+
+/// Under Dress Down a creature Urborg or Yavimaya still adds its land type to
+/// lands (613.6), but not to a land that became a Vehicle, as before #1540.
+#[test]
+fn issue1540_a_dressed_down_urborg_adds_nothing_to_a_reconfigured_land() {
+    use ManaColor::{B, G, U, W};
+    for actor in [P0, P1] {
+        for (name, land_type, color) in
+            [(URBORG, Subtype::Swamp, B), (YAVIMAYA, Subtype::Forest, G)]
+        {
+            let mut state = animated_type_source(actor, name);
+            let land = put(&mut state, actor, COLONNADE, Zone::Battlefield);
+            pool(&mut state, actor, &[W, U], 3);
+            act(&mut state, Action::ActivateAbility(land, 0));
+            settled(&mut state);
+            let targets = [Target::Object(land)];
+            cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
+            assert_offers(&mut state, land, &[W, U, color], "before Dress Down");
+            let dress = cast_dress_down(&mut state, actor);
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                assert!(!engine::object_has_type(&branch, land, CardType::Land));
+                check_subtypes(&branch, land, &[Subtype::Vehicle], name);
+                assert_offers(&mut branch, land, &[W, U], name);
+                reject_tap(&branch, Action::ActivateManaAbilityChoice(land, color));
+                check_payment(&branch, land, color, false, name);
+                check_payment(&branch, land, U, true, name);
+
+                let mut with_land = branch.clone();
+                let tundra = put(&mut with_land, actor, "Tundra", Zone::Battlefield);
+                let types = [Subtype::Plains, Subtype::Island, land_type];
+                check_land(&mut with_land, tundra, &types, &[W, U, color], name);
+
+                remove_setter(&mut branch, actor, dress);
+                assert_offers(&mut branch, land, &[W, U, color], "Dress Down gone");
+            }
+        }
+    }
+}
+
+/// An Urza's Saga whose first chapter was countered has no mana of its own. As
+/// a Vehicle it gets none from an Urborg or Yavimaya under Dress Down either,
+/// neither by hand nor in a payment.
+#[test]
+fn issue1540_a_dressed_down_urborg_gives_a_reconfigured_saga_no_mana() {
+    for actor in [P0, P1] {
+        for (name, color) in [(URBORG, ManaColor::B), (YAVIMAYA, ManaColor::G)] {
+            let mut state = animated_type_source(actor, name);
+            let saga = put(&mut state, actor, "Urza's Saga", Zone::Hand);
+            act(&mut state, Action::PlayLand(saga));
+            finish_saga_chapter(&mut state, actor, true);
+            assert_offers(&mut state, saga, &[color], "a land");
+            cast_life(&mut state, actor);
+            let targets = [Target::Object(saga)];
+            cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            cast_dress_down(&mut state, actor);
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                assert!(!engine::object_has_type(&branch, saga, CardType::Land));
+                assert_offers(&mut branch, saga, &[], name);
+                reject_tap(&branch, Action::ActivateManaAbility(saga));
+                check_payment(&branch, saga, color, false, name);
             }
         }
     }
