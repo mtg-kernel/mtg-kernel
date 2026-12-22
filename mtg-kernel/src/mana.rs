@@ -3026,24 +3026,44 @@ fn solve_pips_with_mana_policy_v72(
         // before discovering that the remaining Forests cannot pay X.
         // Phyrexian pips may use life. Counting every unused source at its
         // full yield, including Convoke aliases, overestimates capacity.
-        // A feasible branch therefore retains its exact original order.
+        // A feasible branch therefore retains its exact original order. A
+        // source that left no room for its triggers has no choices anymore.
         let minimum_mana = pips.iter().fold(u64::from(generic.amount), |total, pip| {
             total.saturating_add(u64::from(!pip.accepts_life()))
         });
-        let capacity = sources.iter().zip(used.iter()).fold(
+        let unused = || {
+            sources.iter().enumerate().filter_map(|(i, source)| {
+                let convoke = source_choices.is_some_and(|choices| choices.convoke[i]);
+                (!used[i] && (convoke || !source.choices.is_empty())).then_some(source)
+            })
+        };
+        let capacity = unused().fold(
             pool_remaining
                 .iter()
                 .map(|&amount| u64::from(amount))
                 .sum::<u64>(),
-            |total, (source, &used)| {
-                total.saturating_add(if used {
-                    0
-                } else {
-                    u64::from(source.yield_per_tap.max(1))
-                })
-            },
+            |total, source| total.saturating_add(u64::from(source.yield_per_tap.max(1))),
         );
         if minimum_mana > capacity {
+            return false;
+        }
+        // The same holds for each color that only mana of that color can pay.
+        // The direct retry has its own way to stop early.
+        let too_little = |color: ManaColor| {
+            let symbols = pips.iter().filter(|&&pip| pip == Pip::Colored(color));
+            let floating = u64::from(pool_remaining[color.pool_index()]);
+            let missing = (symbols.count() as u64).saturating_sub(floating);
+            missing > 0
+                && missing
+                    > unused()
+                        .filter(|source| source.choices.contains(&color))
+                        .map(|source| u64::from(source.yield_for(color)))
+                        .sum::<u64>()
+        };
+        if policy == PipManaPolicyV72::Ordinary
+            && generic.replay_minimum_life.is_none()
+            && GENERIC_POOL_PAYMENT_ORDER.into_iter().any(too_little)
+        {
             return false;
         }
     }
@@ -3129,15 +3149,15 @@ fn solve_pips_with_mana_policy_v72(
         order.sort_by_key(|&i| cavern_can_protect(i));
         order
     });
-    let replay = replay_minimum.is_some() && source_choices.is_none() && caverns.is_empty();
+    let skip_equal = generic_needed.is_some() && source_choices.is_none() && caverns.is_empty();
     let mut failed: Option<&ManaSource> = None;
     for i in (0..sources.len()).map(|i| order.as_ref().map_or(i, |order| order[i])) {
         if used[i] {
             continue;
         }
         // Once every color failed, the next identical unused source leaves
-        // the same ordered inventory up to swapping two IDs. The direct
-        // search checks physical tap bonuses only after a successful leaf.
+        // the same ordered inventory up to swapping two IDs. The search
+        // checks physical tap bonuses only after a successful leaf.
         // Keep the first success and never skip across a different payer.
         if failed.is_some_and(|source| source.same_payment_options(&sources[i])) {
             continue;
@@ -3202,7 +3222,7 @@ fn solve_pips_with_mana_policy_v72(
             plan.taps.pop();
             set_spell_source_used_v1(used, i, false, source_choices);
         }
-        if replay {
+        if skip_equal {
             failed = Some(&sources[i]);
         }
     }

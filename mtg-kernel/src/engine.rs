@@ -19064,43 +19064,15 @@ fn payable_cast_x(
         pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state)
             .is_some()
     };
-    if wide {
-        return payable_wide_cast_x(minimum, breakpoint, payable);
-    }
     // More generic mana can make room in a full pool for a tap trigger, so a
     // larger X, or one more replicate, can be payable although a smaller one
-    // is not. Then offer only the values that can be paid.
-    if mana::pool_may_fill(pending.controller, state) {
+    // is not. Then offer only the values that can be paid. A wide menu has
+    // too many values to check each of them, so it still searches for the
+    // highest one and offers every value below it.
+    if !wide && mana::pool_may_fill(pending.controller, state) {
         return PayableCastX::checked(minimum, maximum, payable);
     }
-    payable_cast_x_runs(minimum, maximum, false, breakpoint, payable)
-}
-
-/// This menu has too many values to check each of them. Its search expects
-/// every value below a payable one to be payable too, so it leaves out the
-/// last try at a payment that a full pool refused. If only a last try can
-/// pay the lowest value, that value is offered before what the search finds.
-fn payable_wide_cast_x(
-    minimum: u16,
-    breakpoint: Option<u16>,
-    payable: impl Fn(u16) -> bool,
-) -> Option<PayableCastX> {
-    let search_from = |start: u16| {
-        payable_cast_x_runs(start, u16::MAX, true, breakpoint, |x| {
-            mana::without_last_resort(|| payable(x))
-        })
-    };
-    search_from(minimum).or_else(|| {
-        let lowest = [Some(minimum), breakpoint.filter(|&x| x > minimum)]
-            .into_iter()
-            .flatten()
-            .find(|&x| payable(x))?;
-        let higher = lowest.checked_add(1).and_then(search_from);
-        PayableCastX::from_runs(
-            std::iter::once(u32::from(lowest)..u32::from(lowest) + 1)
-                .chain(higher.into_iter().flat_map(|options| options.runs)),
-        )
-    })
+    payable_cast_x_runs(minimum, maximum, wide, breakpoint, payable)
 }
 
 fn payable_cast_x_runs(

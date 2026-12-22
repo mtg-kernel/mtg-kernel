@@ -218,6 +218,11 @@ pub(super) struct SelectedSpellManaCostsV1 {
     /// Emerge from artifact (Crabomination, wave C9a): reduces generic mana by
     /// the sacrificed artifact's mana value.
     pub(super) emerge_artifact: bool,
+    /// The X menu has too many values to check each of them, and it offers
+    /// every value up to the highest one. No quote for this spell then makes
+    /// a last try: that can pay an X although a higher or lower one stays
+    /// unpayable.
+    wide_x: bool,
 }
 
 impl SelectedSpellManaCostsV1 {
@@ -567,10 +572,12 @@ impl SelectedSpellManaCostsV1 {
         reserved: &[ObjectId],
     ) -> Option<SpellManaPaymentV1> {
         let Some(power) = self.teamwork else {
-            return mana::or_last_resort(
-                || self.mana_payment_plan(x, player, state, increase, reduction, reserved),
-                Option::is_some,
-            );
+            let quote = || self.mana_payment_plan(x, player, state, increase, reduction, reserved);
+            return if self.wide_x {
+                mana::without_last_resort(quote)
+            } else {
+                mana::or_last_resort(quote, Option::is_some)
+            };
         };
         // Teamwork: some untapped creatures with total power `power` or more
         // that the mana payment can do without. Creatures without positive
@@ -956,6 +963,7 @@ fn selected_spell_mana_costs_with_escape(
         emerge_artifact: cfg!(feature = "eternal-fixtures")
             && method == CastMethodV4::Alternative
             && crate::eternal_cube_c9a_v1::is_emerge_artifact(definition.name),
+        wide_x: false,
     };
     match method {
         CastMethodV4::Normal => {
@@ -1311,6 +1319,10 @@ fn selected_spell_mana_costs_for_source_grant_v1(
         state,
         grant == Some(super::sphinx_lore_cast_v1::CostGrant::Breach),
     )?;
+    selected.wide_x = state
+        .objects
+        .try_get(source)
+        .is_some_and(|object| super::supports_wide_cast_x_v59(object.card_def, definition));
     if state.engine.pending_cast.as_ref().is_some_and(|pending| {
         pending.spell == source
             && pending.cast_mode == Some(super::CastMode::Alternative)
@@ -1694,6 +1706,8 @@ pub(super) fn selected_spell_quote_with_grant_wide_x_v59(
     grant: Option<super::sphinx_lore_cast_v1::CostGrant>,
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<SpellManaPaymentV1> {
+    // Both ways to pay a mandatory cost count as one quote.
+    let _limit = mana::share_limit();
     let bitter = crate::eternal_legacy_e8a_v1::independent_life_choice(
         definition,
         source,
@@ -1817,6 +1831,9 @@ fn selected_spell_quote_branch_grant_v1(
     if meter.crossed() {
         return None;
     }
+    // Trying each object that could pay another cost of the spell, such as
+    // each land that Deprive could return, also counts as one quote.
+    let _limit = mana::share_limit();
     // Every route, including resolution-time permissions and X menus, uses
     // this quote. Evaluate cast restrictions with the selected form and X.
     #[cfg(feature = "eternal-fixtures")]
