@@ -1650,8 +1650,9 @@ fn card_template(card_def: u16, face: u8, name: &str) -> CardT {
 }
 
 /// The encoding of a face-down object that the deciding player may not look
-/// at: no printed fact. A spell or permanent is a creature (708.2a), a card
-/// in exile has no characteristics (406.3a).
+/// at: no printed fact. A permanent is a creature (708.2a), and so is a spell
+/// that is cast face down (708.2, 708.4). A card in exile has no
+/// characteristics (406.3a).
 fn hidden_template(name: &str, zone: Zone) -> CardT {
     let types: &[&str] = if matches!(zone, Zone::Stack | Zone::Battlefield) {
         &["PermanentType", "CREATURE"]
