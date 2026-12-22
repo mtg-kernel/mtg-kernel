@@ -534,6 +534,27 @@ fn hidden_card(
     }
 }
 
+/// `active` casts Phyrexian Metamorph, and both players cast Hallow on it. It
+/// enters as a copy of `model`.
+fn copy_arrives(state: &mut GameState, active: PlayerId, model: ObjectId) -> ObjectId {
+    state.players[active.index()].mana_pool[ManaColor::U.pool_index()] = 1;
+    state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+    let copy = cast(state, active, "Phyrexian Metamorph", None);
+    shields(state, copy, &[active, active.opponent()]);
+    loop {
+        match engine::advance_until_decision(state) {
+            Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+            Decision::ChooseEffectTargets { source, .. } => {
+                assert_eq!(source, copy);
+                break;
+            }
+            other => panic!("unexpected decision {other:?}"),
+        }
+    }
+    act(state, Action::ChooseEffectTarget(Target::Object(model)));
+    copy
+}
+
 /// `active` casts their first Pyrogoyf. Its own arrival deals no damage,
 /// because every graveyard is empty.
 fn first_pyrogoyf(state: &mut GameState, active: PlayerId) {
@@ -773,21 +794,7 @@ fn issue1777_hallow_answers_say_nothing_new_about_a_copied_lhurgoyf() {
                 panic!("unexpected choice {decision:?}")
             });
 
-            state.players[active.index()].mana_pool[ManaColor::U.pool_index()] = 1;
-            state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 3;
-            let copy = cast(&mut state, active, "Phyrexian Metamorph", None);
-            shields(&mut state, copy, &[active, active.opponent()]);
-            loop {
-                match engine::advance_until_decision(&mut state) {
-                    Decision::CastSpellOrPass { .. } => act(&mut state, Action::Pass),
-                    Decision::ChooseEffectTargets { source, .. } => {
-                        assert_eq!(source, copy);
-                        break;
-                    }
-                    other => panic!("unexpected decision {other:?}"),
-                }
-            }
-            act(&mut state, Action::ChooseEffectTarget(Target::Object(goyf)));
+            let copy = copy_arrives(&mut state, active, goyf);
             aim_pyrogoyf(&mut state, active.opponent(), 1);
             let copied = state.objects.get(copy);
             assert_eq!(copied.zone, Zone::Battlefield);
@@ -801,6 +808,56 @@ fn issue1777_hallow_answers_say_nothing_new_about_a_copied_lhurgoyf() {
             };
             assert_eq!(*player, active.opponent(), "{zone:?}");
             assert_eq!(sources(answers), [&card, &card], "{zone:?}");
+        }
+    }
+}
+
+/// The same for a Phyrexian Metamorph that is a copy of Crypt Rats when its
+/// ability is activated. The original Rats stay and are dealt damage too.
+#[test]
+fn issue1777_hallow_answers_say_nothing_new_about_copied_crypt_rats() {
+    let deck = [
+        "Crypt Rats",
+        "Phyrexian Metamorph",
+        "Hallow",
+        "Snap",
+        "Brainstorm",
+        "Plains",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Forest",
+    ];
+    let black = ManaColor::B.pool_index();
+    for active in SEATS {
+        for zone in [Zone::Hand, Zone::Library] {
+            let mut state = board_with(active, deck);
+            state.players[active.index()].mana_pool[black] = 1;
+            state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+            let rats = cast(&mut state, active, "Crypt Rats", None);
+            settle(&mut state, |_, decision| {
+                panic!("unexpected choice {decision:?}")
+            });
+
+            let copy = copy_arrives(&mut state, active, rats);
+            engine::advance_until_decision(&mut state);
+            let copied = state.objects.get(copy);
+            assert_eq!(copied.zone, Zone::Battlefield);
+            assert_eq!(copied.card_def, state.objects.get(rats).card_def);
+            state.players[active.index()].mana_pool[black] = 1;
+            act(&mut state, Action::ActivateAbility(copy, 0));
+            engine::advance_until_decision(&mut state);
+            assert_eq!(state.stack.len(), 1);
+
+            creature_goes_to(&mut state, active, copy, zone);
+            let card = hidden_card(&state, copy, "Phyrexian Metamorph", active, zone);
+            let asked = prevention_choices(&mut state, active);
+            for player in SEATS {
+                assert!(asked.iter().any(|(asked, _)| *asked == player), "{zone:?}");
+            }
+            for (player, answers) in &asked {
+                assert_eq!(sources(answers), [&card, &card], "{player:?}, {zone:?}");
+            }
         }
     }
 }

@@ -8269,11 +8269,13 @@ fn name_damage_source_v1<'a>(
 }
 
 /// What the game remembers of `link`. A Lhurgoyf can have a record from when it
-/// left, for Pyrogoyf's ability, and that comes first. Otherwise it is what the
-/// uppermost ability on the stack with that source captured. This isn't always
-/// what the permanent was at the end. An ability captured its controller
-/// earlier, and names a copy that left by its own card. The record has the
-/// copied card even if the copy kept its own name, as Absorbing Man does.
+/// left, for Pyrogoyf's ability. Otherwise it is what the uppermost ability on
+/// the stack with that source captured. This isn't always what the permanent
+/// was at the end, because an ability captured its controller earlier.
+///
+/// `None` if that ability was captured from another card than the source is
+/// now. The permanent was a copy then, but the reference to the ability's
+/// source would name its own card.
 fn captured_damage_source_v1(
     state: &GameState,
     link: crate::state::ObjectLinkV4,
@@ -8302,7 +8304,10 @@ fn captured_damage_source_v1(
         }
         let captured = stack_source_ref(state, item)?;
         if captured.zone_change_count == link.zone_change_count {
-            return Ok(Some(captured));
+            let card = state.objects.get(link.object).card_def;
+            let frozen = item.v4.ability_source_contract;
+            let same_card = frozen.is_none_or(|source| source.card_def == card);
+            return Ok(same_card.then_some(captured));
         }
     }
     Ok(None)
