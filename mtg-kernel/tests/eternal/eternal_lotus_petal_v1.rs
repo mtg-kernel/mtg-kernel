@@ -573,12 +573,13 @@ impl Table {
             .unwrap_or_else(|error| panic!("{:?}, {action:?}: {error}", self.rule));
     }
 
-    /// Passes and attacks with nothing until `stop` holds for a decision.
-    fn pass_until(&mut self, stop: impl Fn(&GameState, &Decision) -> bool) {
+    /// Passes and attacks with nothing until `stop` holds for a decision,
+    /// which it returns.
+    fn pass_until(&mut self, stop: impl Fn(&GameState, &Decision) -> bool) -> Decision {
         for _ in 0..500 {
             let decision = self.next();
             if stop(&self.game.state, &decision) {
-                return;
+                return decision;
             }
             let action = match decision {
                 Decision::CastSpellOrPass { .. } => Action::Pass,
@@ -771,5 +772,157 @@ fn issue1618_the_only_plot_beside_a_tapped_petal_can_be_taken() {
                 }
             }
         }
+    }
+}
+
+/// The opponent's end step, with an empty stack. `player` has Urza, an
+/// untapped Winter Orb, two tapped Islands and Lightning Bolt in hand, and
+/// either an untapped Petal or {U} floating without any Petal. The rest is the
+/// same.
+fn before_the_orb(mut game: Game, petal: bool) -> (Game, [ObjectId; 4], Option<ObjectId>) {
+    let opponent = game.player.opponent();
+    game.state.active_player = opponent;
+    game.state.priority_player = opponent;
+    game.state.step = Step::End;
+    let urza = game.put("Urza, Lord High Artificer", Zone::Battlefield);
+    let orb = game.put("Winter Orb", Zone::Battlefield);
+    let islands = [(); 2].map(|()| {
+        let island = game.put("Island", Zone::Battlefield);
+        game.state.objects.get_mut(island).tapped = true;
+        island
+    });
+    game.put("Lightning Bolt", Zone::Hand);
+    let petal = if petal {
+        Some(game.put(PETAL, Zone::Battlefield))
+    } else {
+        game.add_mana(ManaColor::U, 1);
+        None
+    };
+    (game, [urza, orb, islands[0], islands[1]], petal)
+}
+
+/// After Urza taps the Petal in the opponent's end step, tapping Winter Orb
+/// for a second {U} is all that is left to do, and that pays for nothing. But
+/// a tapped Orb lets all lands untap in the player's untap step. The engine
+/// and `EngineWindowsV1` offer that tap, and it can be taken. The two
+/// `ActionWindows` rules pass over it, so that only one land untaps. All of
+/// this is the same without any Petal.
+#[test]
+fn issue1618_a_window_with_only_a_winter_orb_tap_is_the_same_without_a_petal() {
+    for rule in [
+        SeatPriorityWindowsV1::ActionWindowsEndStepV1,
+        SeatPriorityWindowsV1::ActionWindowsV1,
+        SeatPriorityWindowsV1::EngineWindowsV1,
+    ] {
+        let play = |petal: bool| {
+            let mut results = Vec::new();
+            for start in games() {
+                let label = format!(
+                    "{rule:?}, {:?}, reload {}, petal {petal}",
+                    start.player, start.reload
+                );
+                let (game, [urza, orb, first, second], petal) = before_the_orb(start, petal);
+                let player = game.player;
+                let blue = ManaColor::U;
+                let tap_orb = Action::ActivateManaAbilityWithCostTarget(urza, blue, orb);
+                let blue_mana = |amount: u8| {
+                    let mut mana = [0; 6];
+                    mana[blue.pool_index()] = amount;
+                    mana
+                };
+                let asks_player = |_: &GameState, decision: &Decision| {
+                    matches!(
+                        decision,
+                        Decision::CastSpellOrPass { player: asked, .. } if *asked == player
+                    )
+                };
+                let after_untap = |state: &GameState, _: &Decision| {
+                    state.active_player == player && state.step != Step::Untap
+                };
+                let untapped = |state: &GameState| {
+                    [orb, first, second].map(|object| !state.objects.get(object).tapped)
+                };
+                // Tapping the Orb is all that `player` can do besides passing.
+                let check_only_the_orb = |state: &GameState, decision: &Decision| {
+                    assert_eq!(state.step, Step::End, "{label}");
+                    assert_eq!(
+                        *decision,
+                        Decision::CastSpellOrPass {
+                            player,
+                            castable_spells: Vec::new(),
+                            mana_abilities: vec![urza],
+                            land_drops: Vec::new(),
+                            activatable_abilities: Vec::new(),
+                            plot_actions: Vec::new(),
+                        },
+                        "{label}"
+                    );
+                    let menu = SurfaceDecision::Decision(decision.clone());
+                    let taps: Vec<SurfaceAction> = legal_action_candidates_v1(&menu, state)
+                        .unwrap()
+                        .into_iter()
+                        .map(|row| row.surface_action)
+                        .filter(|action| *action != SurfaceAction::Action(Action::Pass))
+                        .collect();
+                    assert_eq!(taps, [SurfaceAction::Action(tap_orb.clone())], "{label}");
+                };
+
+                let mut table = Table::new(&game, rule);
+                if let Some(petal) = petal {
+                    // Every rule asks while the Petal can still pay for the Bolt.
+                    table.pass_until(asks_player);
+                    assert_eq!(table.game.state.step, Step::End, "{label}");
+                    let tap_petal = Action::ActivateManaAbilityWithCostTarget(urza, blue, petal);
+                    table.act(SurfaceAction::Action(tap_petal));
+                    assert!(table.game.state.objects.get(petal).tapped, "{label}");
+                }
+                assert_eq!(table.game.mana(), blue_mana(1), "{label}");
+
+                // The engine itself. With the Orb tapped, everything untaps, and
+                // nobody has to choose a land.
+                let mut raw = Game {
+                    state: table.game.state.clone(),
+                    ..table.game
+                };
+                let decision = raw.pass_until(asks_player);
+                check_only_the_orb(&raw.state, &decision);
+                raw.act(tap_orb.clone());
+                assert_eq!(raw.mana(), blue_mana(2), "{label}");
+                raw.pass_until(after_untap);
+                assert_eq!(untapped(&raw.state), [true; 3], "{label}");
+
+                let decision = if rule == SeatPriorityWindowsV1::EngineWindowsV1 {
+                    let decision = table.pass_until(asks_player);
+                    check_only_the_orb(&table.game.state, &decision);
+                    table.act(SurfaceAction::Action(tap_orb.clone()));
+                    assert_eq!(table.game.mana(), blue_mana(2), "{label}");
+                    table.pass_until(after_untap);
+                    assert_eq!(untapped(&table.game.state), [true; 3], "{label}");
+                    decision
+                } else {
+                    // The next question is already which land to untap.
+                    let decision = table.next();
+                    assert_eq!(
+                        decision,
+                        Decision::ChooseEffectOption {
+                            player,
+                            source: orb,
+                            option_count: 2,
+                        },
+                        "{label}"
+                    );
+                    assert_eq!(table.game.state.step, Step::Untap, "{label}");
+                    table.act(SurfaceAction::Action(Action::ChooseEffectOption(0)));
+                    table.next();
+                    assert_ne!(table.game.state.step, Step::Untap, "{label}");
+                    let state = &table.game.state;
+                    assert_eq!(untapped(state), [true, true, false], "{label}");
+                    decision
+                };
+                results.push(decision);
+            }
+            results
+        };
+        assert_eq!(play(true), play(false), "{rule:?}");
     }
 }
