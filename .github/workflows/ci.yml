@@ -362,31 +362,8 @@ jobs:
       # whole-crate checks run at about 8.8 and 6.5 GB at once, and main
       # itself (a7f3f92) was killed there with 8 MB left. With 8 GB of swap
       # it passes, using about 5.6 GB of it (PR #486).
-      #
-      # The swap this step adds is compressed memory (zram), not a swap
-      # file, and so it is in the other three swap steps of this workflow.
-      # GitHub's hosted Linux runners come from two clouds, and on the AWS
-      # ones a swap file that takes in more than a few GB stops every write
-      # to the disk: the runner never answers again and the job is failed
-      # 45 minutes later as "lost communication", with no log. With zram
-      # the same builds finished on both clouds (measured 2026-11-16,
-      # PR #736). 24G bounds the pages the device takes in. What it costs
-      # in memory depends on how well they compress: rustc's went in at
-      # about 4 to 1 (14.6 GB of pages in 3.5 GB). An AWS runner starts
-      # with a small zram swap on the same device, so the step turns that
-      # off and sets the device up again. An Azure runner keeps its own
-      # 3 GB boot swap file behind the device.
       - name: Add swap space for the whole-crate checks
-        run: |
-          sudo modprobe zram
-          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
-          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
-          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
-          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
-          sudo mkswap /dev/zram0
-          sudo swapon -p 100 /dev/zram0
-          cat /proc/swaps
-          free -m
+        uses: ./.github/actions/zram-swap
 
       - name: Install pinned Rust in a fresh toolchain directory
         shell: bash
@@ -558,26 +535,6 @@ jobs:
     # native-store-1 on MTG_CI_WINDOWS_RUNNER.
     runs-on: ${{ matrix.os == 'windows-2025' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, '[') && endsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, ']') && format('["{0}"]', join(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), '", "')) == vars.MTG_CI_SELF_HOSTED_ACTORS && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.actor) && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.triggering_actor) && fromJSON(inputs.windows_runner || (github.event_name == 'pull_request' && contains(fromJSON(needs.detect-changes.outputs.pr_windows_groups || '[]'), matrix.group) && vars.MTG_CI_PR_WINDOWS_RUNNER) || vars.MTG_CI_WINDOWS_RUNNER || '"windows-2025"') || matrix.os == 'ubuntu-24.04' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, '[') && endsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, ']') && format('["{0}"]', join(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), '", "')) == vars.MTG_CI_SELF_HOSTED_ACTORS && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.actor) && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.triggering_actor) && contains(fromJSON(needs.detect-changes.outputs.mac_groups || '[]'), matrix.group) && contains(fromJSON(vars.MTG_CI_MAC_GROUPS || '[]'), matrix.group) && fromJSON('["self-hosted", "Linux", "ARM64", "fleet-mac-linux"]') || matrix.os == 'ubuntu-24.04' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, '[') && endsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, ']') && format('["{0}"]', join(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), '", "')) == vars.MTG_CI_SELF_HOSTED_ACTORS && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.actor) && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.triggering_actor) && contains(fromJSON(vars.MTG_CI_LINUX_GROUPS || '[]'), matrix.group) && fromJSON(vars.MTG_CI_LINUX_RUNNER || '"ubuntu-24.04"') || matrix.os }}
     steps:
-      # Hosted Linux runners have 16 GB of memory. With 12 GB of swap the
-      # heavy feature builds finished at two and four Cargo jobs (probe of
-      # 2026-11-11: Limited library tests 20 min at two jobs, over 42 min
-      # at one), so the builds below use two jobs instead of one. The swap
-      # this step adds is now compressed memory (zram), not that swap file:
-      # see the note at the first swap step of this workflow (job
-      # rust-quality).
-      - name: Add swap space for the heavy builds
-        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
-        run: |
-          sudo modprobe zram
-          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
-          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
-          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
-          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
-          sudo mkswap /dev/zram0
-          sudo swapon -p 100 /dev/zram0
-          cat /proc/swaps
-          free -m
-
       - name: Limit affected hosted builds to two Cargo jobs
         if: runner.environment == 'github-hosted' && runner.os == 'Linux' && (matrix.group == 'trace' || matrix.group == 'limited-store')
         run: echo 'CARGO_BUILD_JOBS=2' >> "$GITHUB_ENV"
@@ -632,6 +589,13 @@ jobs:
 
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      # Hosted Linux runners have 16 GB of memory. With 12 GB of swap the
+      # heavy feature builds finished at two and four Cargo jobs (probe of
+      # 2026-11-11: Limited library tests 20 min at two jobs, over 42 min
+      # at one), so the builds below use two jobs instead of one.
+      - name: Add swap space for the heavy builds
+        uses: ./.github/actions/zram-swap
 
       - name: Guard the hosted Linux runner's memory
         id: memory_guard
@@ -934,22 +898,6 @@ jobs:
     # the source paths in Cargo's freshness records stay valid.
     runs-on: ${{ matrix.os }}
     steps:
-      # On hosted Linux on 2026-12-22, the Limited library compiled in
-      # 1,073 s with four Cargo jobs and 1,372 s with two on the same runner.
-      # Swap use peaked at 10.8 GB of the 24 GB of compressed swap below.
-      - name: Add swap space for the heavy builds
-        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
-        run: |
-          sudo modprobe zram
-          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
-          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
-          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
-          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
-          sudo mkswap /dev/zram0
-          sudo swapon -p 100 /dev/zram0
-          cat /proc/swaps
-          free -m
-
       # Windows can resolve `bash` to the WSL launcher in System32 first;
       # put Git Bash ahead of it for every later step.
       - name: Use Git Bash for bash steps on Windows
@@ -971,6 +919,12 @@ jobs:
 
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      # On hosted Linux on 2026-12-22, the Limited library compiled in
+      # 1,073 s with four Cargo jobs and 1,372 s with two on the same runner.
+      # Swap use peaked at 10.8 GB of the 24 GB of compressed swap below.
+      - name: Add swap space for the heavy builds
+        uses: ./.github/actions/zram-swap
 
       - name: Guard the hosted Linux runner's memory
         id: memory_guard
@@ -1128,26 +1082,6 @@ jobs:
     # requests from forks never run on self-hosted runners.
     runs-on: ${{ matrix.os == 'windows-2025' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, '[') && endsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, ']') && format('["{0}"]', join(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), '", "')) == vars.MTG_CI_SELF_HOSTED_ACTORS && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.actor) && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.triggering_actor) && fromJSON(inputs.windows_runner || vars.MTG_CI_WINDOWS_RUNNER || '"windows-2025"') || matrix.os == 'ubuntu-24.04' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, '[') && endsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, ']') && format('["{0}"]', join(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), '", "')) == vars.MTG_CI_SELF_HOSTED_ACTORS && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.actor) && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.triggering_actor) && contains(fromJSON(needs.detect-changes.outputs.mac_groups || '[]'), matrix.group) && contains(fromJSON(vars.MTG_CI_MAC_GROUPS || '[]'), matrix.group) && fromJSON('["self-hosted", "Linux", "ARM64", "fleet-mac-linux"]') || matrix.os == 'ubuntu-24.04' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, '[') && endsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, ']') && format('["{0}"]', join(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), '", "')) == vars.MTG_CI_SELF_HOSTED_ACTORS && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.actor) && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.triggering_actor) && contains(fromJSON(vars.MTG_CI_LINUX_GROUPS || '[]'), matrix.group) && fromJSON(vars.MTG_CI_LINUX_RUNNER || '"ubuntu-24.04"') || matrix.os }}
     steps:
-      # The Limited-only shards diff the default-feature library's case list
-      # against the Limited build. The limited-build job now writes that list
-      # once, but a shard run without it (by hand, or with an older workflow)
-      # compiles the default-feature library test binary itself, so hosted
-      # Linux shards keep the same swap space as the other heavy Rust builds
-      # (the step adds compressed memory, not a swap file: see the note at
-      # the first swap step of this workflow, job rust-quality).
-      - name: Add swap space for Limited-only default-library builds
-        if: runner.environment == 'github-hosted' && runner.os == 'Linux' && startsWith(matrix.group, 'limited-only')
-        run: |
-          sudo modprobe zram
-          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
-          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
-          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
-          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
-          sudo mkswap /dev/zram0
-          sudo swapon -p 100 /dev/zram0
-          cat /proc/swaps
-          free -m
-
       # Windows can resolve `bash` to the WSL launcher in System32 first;
       # put Git Bash ahead of it for every later step.
       - name: Use Git Bash for bash steps on Windows
@@ -1198,6 +1132,15 @@ jobs:
 
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      # The Limited-only shards diff the default-feature library's case list
+      # against the Limited build. The limited-build job now writes that list
+      # once, but a shard run without it (by hand, or with an older workflow)
+      # compiles the default-feature library test binary itself, so hosted
+      # Linux shards keep the same swap space as the other heavy Rust builds.
+      - name: Add swap space for Limited-only default-library builds
+        if: startsWith(matrix.group, 'limited-only')
+        uses: ./.github/actions/zram-swap
 
       - name: Guard the hosted Linux runner's memory
         id: memory_guard
@@ -1670,19 +1613,6 @@ jobs:
         os: ${{ fromJSON(needs.detect-changes.outputs.scope == 'pr' && '["ubuntu-24.04"]' || needs.detect-changes.outputs.scope == 'full' && '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}
     runs-on: ${{ matrix.os }}
     steps:
-      - name: Add swap space for the heavy builds
-        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
-        run: |
-          sudo modprobe zram
-          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
-          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
-          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
-          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
-          sudo mkswap /dev/zram0
-          sudo swapon -p 100 /dev/zram0
-          cat /proc/swaps
-          free -m
-
       # Windows can resolve `bash` to the WSL launcher in System32 first;
       # put Git Bash ahead of it for every later step.
       - name: Use Git Bash for bash steps on Windows
@@ -1704,6 +1634,9 @@ jobs:
 
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      - name: Add swap space for the heavy builds
+        uses: ./.github/actions/zram-swap
 
       - name: Guard the hosted Linux runner's memory
         id: memory_guard
@@ -1797,19 +1730,6 @@ jobs:
           - eternal
     runs-on: ${{ matrix.os }}
     steps: &eternal-steps
-      - name: Add swap space for the heavy builds
-        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
-        run: |
-          sudo modprobe zram
-          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
-          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
-          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
-          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
-          sudo mkswap /dev/zram0
-          sudo swapon -p 100 /dev/zram0
-          cat /proc/swaps
-          free -m
-
       # Windows can resolve `bash` to the WSL launcher in System32 first;
       # put Git Bash ahead of it for every later step.
       - name: Use Git Bash for bash steps on Windows
@@ -1853,6 +1773,9 @@ jobs:
 
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      - name: Add swap space for the heavy builds
+        uses: ./.github/actions/zram-swap
 
       - name: Guard the hosted Linux runner's memory
         id: memory_guard
@@ -2215,21 +2138,6 @@ jobs:
     # the source paths in Cargo's freshness records stay valid in the parts.
     runs-on: ${{ matrix.os }}
     steps:
-      # The swap this step adds is compressed memory (zram): see the note at
-      # the first swap step of this workflow (job rust-quality).
-      - name: Add swap space for the heavy builds
-        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
-        run: |
-          sudo modprobe zram
-          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
-          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
-          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
-          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
-          sudo mkswap /dev/zram0
-          sudo swapon -p 100 /dev/zram0
-          cat /proc/swaps
-          free -m
-
       # Windows can resolve `bash` to the WSL launcher in System32 first;
       # put Git Bash ahead of it for every later step.
       - name: Use Git Bash for bash steps on Windows
@@ -2251,6 +2159,9 @@ jobs:
 
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      - name: Add swap space for the heavy builds
+        uses: ./.github/actions/zram-swap
 
       - name: Guard the hosted Linux runner's memory
         id: memory_guard
@@ -2371,23 +2282,6 @@ jobs:
     # records name hosted checkout paths and its binary is for that system.
     runs-on: ${{ matrix.os }}
     steps:
-      # A shard compiles nothing when it reuses the shared build. If Cargo
-      # finds that build stale the part compiles the suite itself, and then
-      # needs the same swap space as the build job (compressed memory: see
-      # the note at the first swap step of this workflow, job rust-quality).
-      - name: Add swap space in case the suite is compiled again
-        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
-        run: |
-          sudo modprobe zram
-          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
-          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
-          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
-          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
-          sudo mkswap /dev/zram0
-          sudo swapon -p 100 /dev/zram0
-          cat /proc/swaps
-          free -m
-
       # Windows can resolve `bash` to the WSL launcher in System32 first;
       # put Git Bash ahead of it for every later step.
       - name: Use Git Bash for bash steps on Windows
@@ -2409,6 +2303,12 @@ jobs:
 
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      # A shard compiles nothing when it reuses the shared build. If Cargo
+      # finds that build stale the part compiles the suite itself, and then
+      # needs the same swap space as the build job.
+      - name: Add swap space in case the suite is compiled again
+        uses: ./.github/actions/zram-swap
 
       - name: Guard the hosted Linux runner's memory
         id: memory_guard
@@ -2618,21 +2518,6 @@ jobs:
     # (The group could be routed to self-hosted runners; these jobs cannot.)
     runs-on: ${{ matrix.os }}
     steps: &workspace-build
-      # The swap this step adds is compressed memory (zram): see the note at
-      # the first swap step of this workflow (job rust-quality).
-      - name: Add swap space for the heavy builds
-        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
-        run: |
-          sudo modprobe zram
-          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
-          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
-          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
-          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
-          sudo mkswap /dev/zram0
-          sudo swapon -p 100 /dev/zram0
-          cat /proc/swaps
-          free -m
-
       # Windows can resolve `bash` to the WSL launcher in System32 first;
       # put Git Bash ahead of it for every later step.
       - name: Use Git Bash for bash steps on Windows
@@ -2654,6 +2539,9 @@ jobs:
 
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      - name: Add swap space for the heavy builds
+        uses: ./.github/actions/zram-swap
 
       - name: Guard the hosted Linux runner's memory
         id: memory_guard
@@ -2769,23 +2657,6 @@ jobs:
     # records name hosted checkout paths and its binary is for that system.
     runs-on: ${{ matrix.os }}
     steps: &workspace-parts
-      # A part compiles nothing when it reuses the shared build. If Cargo
-      # finds that build stale the part compiles the library tests itself,
-      # and then needs the same swap space as the build job (compressed
-      # memory: see the note at the first swap step of this workflow).
-      - name: Add swap space in case the library tests are compiled again
-        if: runner.environment == 'github-hosted' && runner.os == 'Linux'
-        run: |
-          sudo modprobe zram
-          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
-          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
-          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
-          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
-          sudo mkswap /dev/zram0
-          sudo swapon -p 100 /dev/zram0
-          cat /proc/swaps
-          free -m
-
       # Windows can resolve `bash` to the WSL launcher in System32 first;
       # put Git Bash ahead of it for every later step.
       - name: Use Git Bash for bash steps on Windows
@@ -2836,6 +2707,12 @@ jobs:
 
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+
+      # A part compiles nothing when it reuses the shared build. If Cargo
+      # finds that build stale the part compiles the library tests itself,
+      # and then needs the same swap space as the build job.
+      - name: Add swap space in case the library tests are compiled again
+        uses: ./.github/actions/zram-swap
 
       - name: Guard the hosted Linux runner's memory
         id: memory_guard
@@ -3401,16 +3278,8 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
 
-      # As in rust-test-groups (compressed swap, see job rust-quality).
       - name: Add swap space for the library test build
-        run: |
-          sudo modprobe zram
-          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
-          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
-          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
-          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
-          sudo mkswap /dev/zram0
-          sudo swapon -p 100 /dev/zram0
+        uses: ./.github/actions/zram-swap
 
       - name: Install pinned Rust in a fresh toolchain directory
         env:

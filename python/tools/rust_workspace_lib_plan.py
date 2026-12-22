@@ -16,7 +16,9 @@ filter is a substring of its name (several filters are or-ed). A filter can thus
 
 Units go longest first to minimize the longest part, breaking ties by total work. The simulation is libtest's
 schedule: names in sorted order, each started when one of THREADS test threads frees, timed from
-rust_workspace_lib_seconds.json. The times only balance the parts; they never decide which test runs.
+rust_workspace_lib_seconds.json. Tests that take the library's one test lock run one at a time, and a test
+that waits for it keeps its thread, so they are spread over the parts. The times only balance the parts;
+they never decide which test runs.
 
 check_partition() is the rule every part enforces before it runs anything: the selections of all parts,
 as the binary lists them for each part's filters, hold every test exactly once.
@@ -35,6 +37,10 @@ from statistics import median
 from typing import Callable, Iterable
 
 SECONDS_PATH = Path(__file__).with_name("rust_workspace_lib_seconds.json")
+SOURCE = Path(__file__).resolve().parents[2] / "mtg-kernel" / "src"
+# How a test takes the library's one test lock, and a function of a module or of its `mod tests`.
+LOCK_CALL = "acquire_async_flat_scored_test_lock_v1()"
+FUNCTION = re.compile(r"(?: {4})?(?:pub(?:\([a-z]+\))? )?fn (\w+)")
 # Test threads per part, as on GitHub's hosted Linux and Windows runners (four CPUs).
 THREADS = 4
 
@@ -49,6 +55,27 @@ def load_weights(system: str | None = None, path: Path = SECONDS_PATH) -> Callab
             not isinstance(value, (int, float)) or value < 0 for value in recorded.values()):
         raise ValueError(f"{path.name}: every time must be a nonnegative number of seconds")
     return lambda name: recorded.get(name, other)
+
+
+def locked_tests(source: Path = SOURCE) -> frozenset[str]:
+    """The functions that take the test lock, without their modules, read from the library's sources."""
+    found = set()
+    for path in source.rglob("*.rs"):
+        raw = path.read_bytes()
+        if LOCK_CALL.encode() not in raw:
+            continue
+        function = None
+        for line in raw.decode("utf-8").splitlines():
+            match = FUNCTION.match(line)
+            if match:
+                function = match.group(1)
+            elif function and LOCK_CALL in line:
+                found.add(function)
+    return frozenset(found)
+
+
+def takes_lock(name: str, locked: frozenset[str]) -> bool:
+    return name.rsplit("::", 1)[-1] in locked
 
 
 def selected_by(filters: Iterable[str], tests: Iterable[str]) -> list[str]:
@@ -127,17 +154,26 @@ def plan_units(tests: list[str], weight: Callable[[str], float], cap: float) -> 
         filters |= child_filters(split, ordered)
 
 
-def simulated_wall(tests: Iterable[str], weight: Callable[[str], float], threads: int = THREADS) -> float:
-    """Seconds one libtest process takes: names in sorted order, each started on the first free thread."""
+def simulated_wall(tests: Iterable[str], weight: Callable[[str], float], threads: int = THREADS,
+                   locked: frozenset[str] = frozenset()) -> float:
+    """Seconds one libtest process takes: names in sorted order, each started on the first free thread.
+
+    A test that takes the lock starts its work when the one before it is done, and holds its thread until then.
+    """
     free = [0.0] * threads
+    unlocked = 0.0
     for name in sorted(tests):
         start = heapq.heappop(free)
-        heapq.heappush(free, start + weight(name))
+        if takes_lock(name, locked):
+            start = unlocked = max(start, unlocked) + weight(name)
+        else:
+            start += weight(name)
+        heapq.heappush(free, start)
     return max(free)
 
 
-def plan_parts(tests: list[str], count: int, weight: Callable[[str], float],
-               threads: int = THREADS) -> tuple[list[list[str]], list[float]]:
+def plan_parts(tests: list[str], count: int, weight: Callable[[str], float], threads: int = THREADS,
+               locked: frozenset[str] = frozenset()) -> tuple[list[list[str]], list[float]]:
     """(filters of each part, simulated seconds of each part) for `count` parts of `tests`."""
     if count < 1:
         raise ValueError("Part count must be at least 1")
@@ -150,7 +186,7 @@ def plan_parts(tests: list[str], count: int, weight: Callable[[str], float],
     filters: list[list[str]] = [[] for _ in range(count)]
     walls = [0.0] * count
     for unit_filters, unit_tests in sorted(units, key=lambda unit: (-sum(map(weight, unit[1])), unit[0])):
-        trial = [simulated_wall(members[part] + unit_tests, weight, threads) for part in range(count)]
+        trial = [simulated_wall(members[part] + unit_tests, weight, threads, locked) for part in range(count)]
         # A long test sets a floor for the whole run. Among placements that
         # finish by then, leave room for timing variation by spreading work
         # across the parts, even those already running a long test.
@@ -187,12 +223,16 @@ RESULT = re.compile(r"^test (\S+)(?: - should panic)? \.\.\. (ok|FAILED|ignored)
 SLOW = re.compile(r"^test (\S+) has been running for over 60 seconds$")
 
 
-def seconds_from_log(lines: Iterable[str], threads: int = THREADS) -> dict[str, float]:
+def seconds_from_log(lines: Iterable[str], threads: int = THREADS,
+                     locked: frozenset[str] = frozenset()) -> dict[str, float | None]:
     """Seconds of each test that ran in the first libtest process of a timestamped job log.
 
     libtest starts tests in name order whenever one of its threads frees, so the k-th test (counting from
     zero) starts when the (k - threads)-th result line arrives, and the first `threads` start with the run.
     The "running for over 60 seconds" lines check the thread count: each must come 60 s after its start.
+    The time a test waited for the test lock is not its work and is left out.
+    On a busy machine a single result line can reach the log late. The test that seems to start with it then
+    has no known time in this log (None), and neither has any test that takes the lock.
     """
     from datetime import datetime
 
@@ -224,9 +264,17 @@ def seconds_from_log(lines: Iterable[str], threads: int = THREADS) -> dict[str, 
         if threads + index < len(names):
             begin[names[threads + index]] = moment
     off = [name for name, moment in slow.items() if abs(moment - begin[name] - 60) > 2]
-    if off:
+    if len(off) * 10 > len(slow):
         raise ValueError(f"The log does not fit {threads} test threads: {off[:5]}")
-    return {name: moment - begin[name] for moment, name, status in done if status != "ignored"}
+    seconds, unlocked = {}, started
+    for moment, name, status in done:
+        if status == "ignored":
+            continue
+        start, holds = begin[name], takes_lock(name, locked)
+        if holds:
+            start, unlocked = max(start, unlocked), moment
+        seconds[name] = None if off and (holds or name in off) else moment - start
+    return seconds
 
 
 def table_entry(seconds: dict[str, float], source: str, threshold: float) -> dict:
@@ -239,6 +287,7 @@ def table_entry(seconds: dict[str, float], source: str, threshold: float) -> dic
 def median_seconds(runs: list[Path], system: str) -> dict[str, float]:
     """One directory of part logs per run, or one unsplit job log per run."""
     samples: dict[str, list[float]] = {}
+    locked = locked_tests()
     for run in runs:
         parts = []
         times = {}
@@ -254,14 +303,17 @@ def median_seconds(runs: list[Path], system: str) -> dict[str, float]:
                 if not part or "test result: ok." not in text:
                     raise ValueError(f"{path} is not a successful workspace library part")
                 parts.append(tuple(map(int, part.groups())))
-            measured = seconds_from_log(text.splitlines())
+            measured = seconds_from_log(text.splitlines(), locked=locked)
             if times.keys() & measured.keys():
                 raise ValueError(f"Repeated tests in {run}")
             times.update(measured)
         if run.is_dir() and (not parts or sorted(parts) != [(i, len(parts)) for i in range(len(parts))]):
             raise ValueError(f"{run} needs one log per part of a single run and system, got {parts}")
         for name, seconds in times.items():
-            samples.setdefault(name, []).append(seconds)
+            samples.setdefault(name, []).extend([] if seconds is None else [seconds])
+    unknown = sorted(name for name, values in samples.items() if not values)
+    if unknown:
+        raise ValueError(f"No log gives a time for {len(unknown)} test(s), add another run: {unknown[:5]}")
     return {name: median(values) for name, values in samples.items()}
 
 
