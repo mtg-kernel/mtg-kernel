@@ -346,19 +346,25 @@ fn issue1496_an_old_save_at_fireblasts_sacrifice_takes_the_cast_back() {
 fn protected_foundry(actor: PlayerId) -> (GameState, ObjectId) {
     let mut state = game(actor);
     let foundry = put(&mut state, actor, FOUNDRY, Zone::Battlefield);
-    pool(&mut state, actor, &[], 2);
-    act(&mut state, Action::ActivateAbility(foundry, 0));
-    settled(&mut state);
-    assert!(engine::object_has_type(&state, foundry, CardType::Artifact));
+    animate_and_protect(&mut state, actor, foundry);
+    (state, foundry)
+}
+
+/// The Foundry's controller animates it in `actor`'s main phase. Then `actor`
+/// casts Witness Protection on it.
+fn animate_and_protect(state: &mut GameState, actor: PlayerId, foundry: ObjectId) {
+    let controller = state.objects.get(foundry).controller;
+    if controller != actor {
+        act(state, Action::Pass);
+    }
+    pool(state, controller, &[], 2);
+    act(state, Action::ActivateAbility(foundry, 0));
+    settled(state);
+    assert!(engine::object_has_type(state, foundry, CardType::Artifact));
     let host = [Target::Object(foundry)];
     let blue = [ManaColor::U];
-    cast_from_pool(&mut state, actor, "Witness Protection", &blue, 0, &host);
-    assert!(!engine::object_has_type(
-        &state,
-        foundry,
-        CardType::Artifact
-    ));
-    (state, foundry)
+    cast_from_pool(state, actor, "Witness Protection", &blue, 0, &host);
+    assert!(!engine::object_has_type(state, foundry, CardType::Artifact));
 }
 
 /// Makes the Foundry's animation newer than Witness Protection. Before #1442
@@ -434,6 +440,78 @@ fn issue1442_an_old_save_that_assigns_the_wrong_damage_stops() {
             } else {
                 assert_eq!(first.damage + second.damage, 3);
             }
+        }
+    }
+}
+
+/// Kaldra Compleat's Germ tramples over the creature that blocks it. If that is
+/// Nettlecyst's Germ, the old save counts too little damage as lethal, because
+/// the Foundry makes the blocker bigger. The game stops with no damage dealt.
+/// Llanowar Elves are as big as before, so that assignment goes on.
+#[test]
+fn issue1442_an_old_save_that_tramples_with_too_little_lethal_damage_stops() {
+    for actor in [P0, P1] {
+        let opponent = opponent_of(actor);
+        for (elves_block, new) in CASES {
+            let mut state = game(opponent);
+            enable_foundations_combat_v1(&mut state).unwrap();
+            let cyst = cast_from_pool(&mut state, opponent, "Nettlecyst", &[], 3, &[]);
+            let host = state.objects.get(cyst).v4.attached_to;
+            let blocking_germ = host.expect("living weapon").object;
+            let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+            let foundry = put(&mut state, opponent, FOUNDRY, Zone::Battlefield);
+            pass_until(&mut state, |state| {
+                state.active_player == actor && state.step == Step::Main1
+            });
+            animate_and_protect(&mut state, actor, foundry);
+            assert_eq!(engine::effective_toughness(&state, blocking_germ), 1);
+            if new {
+                animate_later(&mut state, foundry);
+                assert_eq!(engine::effective_toughness(&state, blocking_germ), 2);
+            }
+            let kaldra = cast_from_pool(&mut state, actor, "Kaldra Compleat", &[], 7, &[]);
+            let host = state.objects.get(kaldra).v4.attached_to;
+            let germ = host.expect("living weapon").object;
+            pass_until(&mut state, |state| state.step == Step::DeclareAttackers);
+            act(&mut state, Action::DeclareAttackers(vec![germ]));
+            settled(&mut state);
+            while !matches!(next(&mut state), Decision::DeclareBlockers { .. }) {
+                act(&mut state, Action::Pass);
+            }
+            let blocker = if elves_block { elves } else { blocking_germ };
+            act(&mut state, Action::DeclareBlockers(vec![(blocker, germ)]));
+            while !matches!(next(&mut state), Decision::ChooseCombatDamageRange { .. }) {
+                act(&mut state, Action::Pass);
+            }
+            let lethal = if new && !elves_block { 2 } else { 1 };
+            match next(&mut state) {
+                Decision::ChooseCombatDamageRange {
+                    recipient,
+                    minimum,
+                    maximum,
+                    ..
+                } => {
+                    assert_eq!(recipient, Target::Object(blocker));
+                    assert_eq!((minimum, maximum), (lethal, 5));
+                }
+                other => panic!("expected the damage for the blocker, got {other:?}"),
+            }
+
+            let least = Action::ChooseCombatDamageRange { upper_half: false };
+            if !new {
+                animate_later(&mut state, foundry);
+            }
+            if !new && !elves_block {
+                stops(&state, ObjectId(0), least);
+                continue;
+            }
+            let mut loaded = reload_mana_game(&state);
+            while matches!(next(&mut loaded), Decision::ChooseCombatDamageRange { .. }) {
+                act(&mut loaded, least.clone());
+            }
+            settled(&mut loaded);
+            assert_ne!(loaded.objects.get(blocker).zone, Zone::Battlefield);
+            assert_eq!(loaded.players[opponent.index()].life, 20 - (5 - lethal));
         }
     }
 }
