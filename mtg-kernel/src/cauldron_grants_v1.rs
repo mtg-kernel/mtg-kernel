@@ -90,7 +90,7 @@ mod tests {
     /// isn't counted.
     fn most_creature_cards_in_a_tracked_list() -> usize {
         use crate::card_def::{card_id_by_name, CardType, CARD_DEFS};
-        let mut most = 0;
+        let mut most: usize = 0;
         for snapshot in [
             include_str!("../../data/eternal_v1/meta_snapshot_mtggoldfish_20261026.json"),
             include_str!("../../data/eternal_v1/meta_snapshot_mtgtop8_pauper_20261121.json"),

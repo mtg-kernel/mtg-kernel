@@ -530,7 +530,7 @@ fn reveal_v4_detaches_an_unread_payment_after_a_repeated_reveal() {
         if cfg!(feature = "eternal-fixtures") {
             // The search worker is checked in the other builds. No Eternal
             // run has shown yet that it can search this position.
-            return (state.reveal_meaning_v3.transcript(viewer), Ok(v4.bytes));
+            return (state.reveal_meaning_v3.transcript(viewer), v4.bytes);
         }
         let request = serde_json::json!({"root_id":"recovered-public-payment",
             "tree":0, "units":8, "payload":payload, "path":[]})
@@ -552,7 +552,7 @@ fn reveal_v4_detaches_an_unread_payment_after_a_repeated_reveal() {
         assert_eq!(answer["result"]["transitions"], 8, "{answer}");
         assert_eq!(answer["result"]["cap_reached"], true, "{answer}");
         assert!(answer["result"]["edges"].is_null(), "{answer}");
-        (state.reveal_meaning_v3.transcript(viewer), Ok(v4.bytes))
+        (state.reveal_meaning_v3.transcript(viewer), v4.bytes)
     };
     assert_eq!(run(paid, twin), run(twin, paid));
 }
