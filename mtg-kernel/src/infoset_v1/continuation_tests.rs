@@ -2259,6 +2259,9 @@ mod monarch_draw {
     use crate::state::Step;
 
     const ADMIRAL: &str = "Azure Fleet Admiral";
+    const MINE: [&str; 6] = [
+        ADMIRAL, "Island", "Mountain", "Mountain", "Island", "Island",
+    ];
 
     /// What became of the Admiral that made its controller the monarch.
     #[derive(Clone, Copy, Debug)]
@@ -2279,6 +2282,17 @@ mod monarch_draw {
     /// `me` is the monarch, and their draw at the end of the turn waits. The
     /// opponent has a response left, so that no pass is forced.
     fn waiting_draw(me: PlayerId, source: Source) -> (GameState, [Vec<u16>; 2]) {
+        waiting_draw_from(me, source, MINE, 0)
+    }
+
+    /// As above, from the library `mine`. `which` of the Admirals in hand is
+    /// cast.
+    fn waiting_draw_from(
+        me: PlayerId,
+        source: Source,
+        mine: [&str; 6],
+        which: usize,
+    ) -> (GameState, [Vec<u16>; 2]) {
         let id = |name: &str| card_id_by_name(name).unwrap();
         let opponent = me.opponent();
         let (response, mana, zone) = match source {
@@ -2288,16 +2302,17 @@ mod monarch_draw {
             }
             _ => ("Lightning Bolt", vec![(ManaColor::R, 1)], Zone::Graveyard),
         };
-        let mine = [
-            ADMIRAL, "Island", "Mountain", "Mountain", "Island", "Island",
-        ];
         let theirs = [response, "Lightning Bolt", "Island", "Mountain", "Mountain"];
         let mut lists = [Vec::new(), Vec::new()];
         lists[me.index()] = mine.map(id).to_vec();
         lists[opponent.index()] = theirs.map(id).to_vec();
         let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
         float(&mut state, me, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
-        let admiral = hand_card(&state, me, id(ADMIRAL));
+        let hand = state.players[me.index()].hand.iter().copied();
+        let admiral = hand
+            .filter(|&card| state.objects.get(card).card_def == id(ADMIRAL))
+            .nth(which)
+            .unwrap();
         act(&mut state, Action::CastSpell(admiral)).unwrap();
         pass_until_stack_empty(&mut state);
         assert_eq!(state.monarch, Some(me));
@@ -2361,6 +2376,78 @@ mod monarch_draw {
     #[test]
     fn the_monarchs_draw_resumes_after_its_source_returned_to_a_hand() {
         check_waiting_draw(Source::ReturnedWhileTheDrawWaits);
+    }
+
+    /// The Admiral is back in a hand. The opponent sees the same whether it is
+    /// one or the other of two Admirals there, and whatever else is there.
+    #[test]
+    fn the_monarchs_draw_does_not_show_which_card_returned() {
+        let source = Source::ReturnedWhileTheDrawWaits;
+        let two = [ADMIRAL, ADMIRAL, "Island", "Mountain", "Island", "Island"];
+        let mut other = MINE;
+        other.swap(1, 3);
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for [one, another] in [[(two, 0), (two, 1)], [(MINE, 0), (other, 0)]] {
+                let (state, lists) = waiting_draw_from(me, source, one.0, one.1);
+                let (world, _) = waiting_draw_from(me, source, another.0, another.1);
+                for (mode, export) in EXPORT_MODES {
+                    let bytes = |game: &GameState| {
+                        let input = token_input(game, me.opponent(), &lists);
+                        export(&input).unwrap().bytes
+                    };
+                    let at = format!("{mode}, {me:?}, {:?}", one.0);
+                    assert!(bytes(&state) == bytes(&world), "{at}");
+                }
+            }
+        }
+    }
+
+    /// The initiative's trigger waits, and the opponent returned the Hunter
+    /// that gave it. The next pass resolves the trigger.
+    #[test]
+    fn the_initiatives_trigger_resumes_after_its_source_returned_to_a_hand() {
+        const HUNTER: &str = "Avenging Hunter";
+        let id = |name: &str| card_id_by_name(name).unwrap();
+        let mine = [HUNTER, "Forest", "Mountain", "Forest", "Island", "Island"];
+        let theirs = ["Snap", "Lightning Bolt", "Island", "Mountain", "Mountain"];
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let mut lists = [Vec::new(), Vec::new()];
+            lists[me.index()] = mine.map(id).to_vec();
+            lists[opponent.index()] = theirs.map(id).to_vec();
+            let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+            float(&mut state, opponent, &[(ManaColor::R, 1)]);
+            float(&mut state, me, &[(ManaColor::G, 1), (ManaColor::C, 4)]);
+            let hunter = hand_card(&state, me, id(HUNTER));
+            act(&mut state, Action::CastSpell(hunter)).unwrap();
+            advance_until_decision(&mut state);
+            // The Hunter enters, and then its own ability resolves.
+            let started = |state: &GameState| {
+                let mut events = state.engine.event_history.iter();
+                events.any(|e| matches!(e, CommittedEvent::InitiativeTrigger { .. }))
+            };
+            while !started(&state) {
+                pass(&mut state, 1);
+            }
+            assert_eq!(state.stack.len(), 1);
+            check(&state, &lists, &format!("{me:?}, stays"), Next::Priority);
+            pass(&mut state, 1);
+            float(
+                &mut state,
+                opponent,
+                &[(ManaColor::U, 1), (ManaColor::C, 1)],
+            );
+            let snap = hand_card(&state, opponent, id("Snap"));
+            act(&mut state, Action::CastSpell(snap)).unwrap();
+            act(&mut state, Action::ChooseTarget(Target::Object(hunter))).unwrap();
+            advance_until_decision(&mut state);
+            float(&mut state, opponent, &[(ManaColor::R, 1)]);
+            pass(&mut state, 2);
+            assert_eq!(state.objects.get(hunter).zone, Zone::Hand);
+            assert_eq!(state.stack.len(), 1);
+            pass(&mut state, 1);
+            check(&state, &lists, &format!("{me:?}"), Next::Priority);
+        }
     }
 
     /// An ordinary save changes no object number, so each of these games loads
