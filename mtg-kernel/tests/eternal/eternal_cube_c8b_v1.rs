@@ -4762,6 +4762,64 @@ fn cube_copies_newer_copy_hides_that_metamorph_is_an_artifact() {
     }
 }
 
+/// Phantasmal Image or Phyrexian Metamorph entered as Thespian's Stage and used
+/// its ability to become a Volcanic Island. Reanimate returns a Metamorph that
+/// copies this land after Nissa animated it, or Absorbing Man after he copied
+/// it. The new copy has nothing of Image's, and the save is accepted.
+#[test]
+fn cube_copies_load_accepts_a_metamorph_that_copied_a_covered_entry_copy() {
+    for actor in [P0, P1] {
+        for (own, through_man) in [
+            ("Phantasmal Image", false),
+            ("Phantasmal Image", true),
+            ("Phyrexian Metamorph", false),
+            ("Phyrexian Metamorph", true),
+        ] {
+            let (mut state, nissa, stage) = with_animated_land(actor, "Thespian's Stage");
+            let land = put(&mut state, actor, own, Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::U], 3);
+            cast(&mut state, land, &[]);
+            if own == "Phantasmal Image" {
+                settle_option(&mut state, 1);
+            } else {
+                settle_choosing(&mut state, stage);
+            }
+            becomes_volcanic_island(&mut state, actor, land);
+            let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+            pass_until(&mut state, |s| s.active_player != actor);
+            pass_until(&mut state, |s| {
+                s.active_player == actor && s.step == Step::Main1
+            });
+            let donor = if through_man {
+                settle_choosing(&mut state, land);
+                assert_eq!(engine::effective_name(&state, man), "Absorbing Man");
+                man
+            } else {
+                settle_choosing(&mut state, stage);
+                nissa_animates(&mut state, nissa, land);
+                land
+            };
+            assert_eq!(state.objects.get(donor).card_def, id("Volcanic Island"));
+            let opponent = actor.opponent();
+            to_main_of(&mut state, opponent);
+            let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Graveyard);
+            let reanimate = put(&mut state, opponent, "Reanimate", Zone::Hand);
+            pool(&mut state, opponent, &[ManaColor::B], 0);
+            cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+            settle_choosing(&mut state, donor);
+            assert_eq!(zone(&state, land), Zone::Battlefield, "{own}");
+            live_and_reloaded(state, |state| {
+                pass_until(state, |s| s.active_player == actor);
+                assert_eq!(zone(state, metamorph), Zone::Battlefield, "{own}");
+                let shown = state.objects.get(metamorph).card_def;
+                assert_eq!(shown, id("Volcanic Island"));
+                assert!(has_type(state, metamorph, CardType::Artifact));
+                assert!(!has_subtype(state, metamorph, Subtype::Illusion));
+            });
+        }
+    }
+}
+
 /// `actor` casts Superior Spider-Man, who enters as a copy of the Baleful
 /// Strix in their graveyard.
 fn spider_man_as_strix(state: &mut GameState, actor: PlayerId) -> ObjectId {

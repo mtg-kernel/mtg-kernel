@@ -2046,6 +2046,51 @@ fn unrecorded_copy_possible(state: &GameState, link: ObjectLinkV4) -> bool {
         || in_game("Curie, Emergent Intelligence")
 }
 
+/// Whether `link`, which entered as a copy, showed `card_def` before `before`
+/// only through a newer copy, which hid what its entry copy adds. Thespian's
+/// Stage, Shifting Woodland, Curie and Assimilation Aegis leave no receipt of
+/// their copies, so all that shows it is a definition other than the one
+/// `link` entered with.
+fn newer_copy_hid_entry_copy(
+    state: &GameState,
+    link: ObjectLinkV4,
+    card_def: u16,
+    before: usize,
+    depth: u8,
+) -> bool {
+    if !link_could_have_card_def(state, link, card_def)
+        || saheeli_applied_at_entry(state, link, before, depth).is_some()
+        || has_unexpired_absorbing_before(state, link, before)
+    {
+        return false;
+    }
+    let entered_as = state.engine.event_history[..before]
+        .iter()
+        .find_map(|ev| {
+            let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
+                return None;
+            };
+            let ProvenanceV1::EntryCopyApplied { host, values, .. } = journal.as_ref() else {
+                return None;
+            };
+            (*host == link).then_some(values.card_def)
+        })
+        .or_else(|| noncast_entry_link(state, link, before).map(|copy| copy.copied.card_def))
+        .or_else(|| {
+            // A Metamorph that was cast has no receipt either. Its history
+            // begins with its own card and the one it entered as.
+            let own = card_id_by_name("Phyrexian Metamorph")?;
+            let zcc = link.zone_change_count;
+            if !crate::standard_cards_v1::had_card_def(state, link.object, zcc, own) {
+                return None;
+            }
+            crate::standard_cards_v1::find_had_card_def(state, link.object, zcc, |def| {
+                (def != own).then_some(def)
+            })
+        });
+    entered_as.is_some_and(|entered_as| entered_as != card_def)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_absorbing_provenance(
     state: &GameState,
@@ -2156,8 +2201,10 @@ fn validate_absorbing_provenance(
     {
         return false;
     }
-    authenticated_mods_for_link(state, donor, at, depth + 1)
-        .is_some_and(|donor_mods| donor_mods.added_artifact == added_artifact)
+    authenticated_mods_for_link(state, donor, at, depth + 1).is_some_and(|donor_mods| {
+        donor_mods.added_artifact == added_artifact
+            || (!added_artifact && newer_copy_hid_entry_copy(state, donor, card_def, at, depth + 1))
+    })
 }
 
 fn has_unexpired_absorbing_before(state: &GameState, link: ObjectLinkV4, before: usize) -> bool {
@@ -2278,14 +2325,15 @@ fn donor_def_and_face_match(
         };
         (*host == donor).then_some((i, values))
     }) {
-        if entry_values.card_def != card_def
+        if (entry_values.card_def != card_def
             || face_after_transforms_between(
                 state,
                 donor.object,
                 entry_values.face_index,
                 entry_at + 1,
                 at,
-            ) != Some(face_index)
+            ) != Some(face_index))
+            && !newer_copy_hid_entry_copy(state, donor, card_def, at, depth + 1)
         {
             return false;
         }
@@ -4101,7 +4149,10 @@ pub(crate) fn validate_completed_copy(
         let Some(expected_mods) = authenticated_mods_for_link(state, donor_link, entry, 0) else {
             return false;
         };
-        if mods != &expected_mods {
+        if mods != &expected_mods
+            && (mods != &default_mods
+                || !newer_copy_hid_entry_copy(state, donor_link, copy.copied.card_def, entry, 0))
+        {
             return false;
         }
 
