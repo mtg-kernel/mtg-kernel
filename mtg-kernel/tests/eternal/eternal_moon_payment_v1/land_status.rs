@@ -294,11 +294,21 @@ fn charm_lands(state: &mut GameState, player: PlayerId, types: [u16; 2]) {
 /// a creature, on `actor`'s next turn. The Cub is gone, so tapping the
 /// Passage adds only its own mana.
 fn animated_passage(actor: PlayerId) -> (GameState, ObjectId) {
+    animated_passage_with(actor, 1, (Subtype::Island, ManaColor::U))
+}
+
+/// The same with the basic land type `chosen`, given by its place in WUBRG order
+/// and with the color of its mana.
+fn animated_passage_with(
+    actor: PlayerId,
+    option: u16,
+    (chosen, color): (Subtype, ManaColor),
+) -> (GameState, ObjectId) {
     let mut state = game(actor);
     let passage = put(&mut state, actor, "Multiversal Passage", Zone::Hand);
     act(&mut state, Action::PlayLand(passage));
-    // Island, then pay 2 life so it enters untapped.
-    for count in [5, 2] {
+    // The type, then pay 2 life so it enters untapped.
+    for (count, answer) in [(5, option), (2, 1)] {
         match next(&mut state) {
             Decision::ChooseEffectOption {
                 source,
@@ -307,16 +317,10 @@ fn animated_passage(actor: PlayerId) -> (GameState, ObjectId) {
             } => assert_eq!((source, option_count), (passage, count)),
             other => panic!("expected the Passage's choice, got {other:?}"),
         }
-        act(&mut state, Action::ChooseEffectOption(1));
+        act(&mut state, Action::ChooseEffectOption(answer));
     }
     settled(&mut state);
-    check_land(
-        &mut state,
-        passage,
-        &[Subtype::Island],
-        &[ManaColor::U],
-        "as it entered",
-    );
+    check_land(&mut state, passage, &[chosen], &[color], "as it entered");
     animate_with_cub(&mut state, actor, passage);
     to_next_own_main(&mut state, actor);
     (state, passage)
@@ -2128,7 +2132,6 @@ const KATILDA: &str = "Katilda, Dawnhart Prime";
 /// makes it a Scout, and Kellan's first ability makes that a Human. Painter's Servant
 /// makes everything blue. Returns the Vehicle and the Aura.
 fn human_vehicle(actor: PlayerId, name: &str) -> (GameState, ObjectId, ObjectId) {
-    use ManaColor::{G, R, W};
     let mut state = game(actor);
     let land = put(&mut state, actor, name, Zone::Battlefield);
     if !engine::object_has_type(&state, land, CardType::Creature) {
@@ -2138,42 +2141,66 @@ fn human_vehicle(actor: PlayerId, name: &str) -> (GameState, ObjectId, ObjectId)
     let cauldron = put(&mut state, actor, cauldron, Zone::Battlefield);
     let figure = borrow_from_cauldron(&mut state, actor, cauldron, land, "Figure of Fable");
     let targets = [Target::Object(land)];
-    let swift = cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
+    let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
 
     to_next_own_main(&mut state, actor);
-    let pilot = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
-    let kellan = "Kellan, Planar Trailblazer";
-    let kellan = put(&mut state, opponent_of(actor), kellan, Zone::Graveyard);
-    act(&mut state, Action::ActivateAbility(cauldron, 0));
-    act(&mut state, Action::ChooseTarget(Target::Object(kellan)));
-    settled_choosing_first(&mut state);
-    assert_eq!(state.objects.get(kellan).zone, Zone::Exile);
-    crew(&mut state, land, pilot);
+    make_human(&mut state, actor, land, cauldron, figure);
+    (state, land, swift)
+}
+
+/// `actor`'s `cauldron` exiles a creature card `name` from the opponent's graveyard
+/// and puts its counter on the first creature that is offered.
+fn exile_with_cauldron(
+    state: &mut GameState,
+    actor: PlayerId,
+    cauldron: ObjectId,
+    name: &str,
+) -> ObjectId {
+    let card = put(state, opponent_of(actor), name, Zone::Graveyard);
+    act(state, Action::ActivateAbility(cauldron, 0));
+    act(state, Action::ChooseTarget(Target::Object(card)));
+    settled_choosing_first(state);
+    assert_eq!(state.objects.get(card).zone, Zone::Exile);
+    card
+}
+
+/// The second half of `human_vehicle`, all in one main phase. The Vehicle `land` has
+/// a counter, and `cauldron` exiled `figure` in an earlier turn.
+fn make_human(
+    state: &mut GameState,
+    actor: PlayerId,
+    land: ObjectId,
+    cauldron: ObjectId,
+    figure: ObjectId,
+) {
+    use ManaColor::{G, R};
+    let pilot = put(state, actor, "Gurmag Angler", Zone::Battlefield);
+    let kellan = exile_with_cauldron(state, actor, cauldron, "Kellan, Planar Trailblazer");
+    crew(state, land, pilot);
     // One slot is reserved, then come the Figure's three abilities and Kellan's.
     for (slot, donor, color, colorless) in [(1, figure, G, 0), (4, kellan, R, 1)] {
-        pool(&mut state, actor, &[color], colorless);
-        act(&mut state, Action::ActivateAbility(land, slot));
-        next(&mut state);
+        pool(state, actor, &[color], colorless);
+        act(state, Action::ActivateAbility(land, slot));
+        next(state);
         assert_eq!(state.stack.len(), 1);
         let grant = state.stack[0].v4.cauldron_grant.0.expect("a borrowed one");
         assert_eq!((grant.donor.source, grant.local_index), (donor, 0));
-        settled(&mut state);
+        settled(state);
     }
-    assert!(engine::has_effective_subtype(&state, land, Subtype::Human));
+    assert!(engine::has_effective_subtype(state, land, Subtype::Human));
 
-    let painter = put(&mut state, actor, "Painter's Servant", Zone::Hand);
-    pool(&mut state, actor, &[], 2);
-    cast(&mut state, painter, &[]);
-    let choice = settle(&mut state);
+    let painter = put(state, actor, "Painter's Servant", Zone::Hand);
+    pool(state, actor, &[], 2);
+    cast(state, painter, &[]);
+    let choice = settle(state);
     assert!(matches!(choice, Some(Decision::ChooseEffectOption { .. })));
-    act(&mut state, Action::ChooseEffectOption(1));
-    settled(&mut state);
+    act(state, Action::ChooseEffectOption(1));
+    settled(state);
     let color = state.objects.get(painter).v4.chosen_color;
     assert_eq!(color, Some(ManaColor::U));
     assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
     assert!(!state.objects.get(land).tapped);
-    assert!(!engine::object_has_type(&state, land, CardType::Land));
-    (state, land, swift)
+    assert!(!engine::object_has_type(state, land, CardType::Land));
 }
 
 /// `actor` has a Katilda that is tapped herself.
@@ -2285,6 +2312,104 @@ fn issue1519_a_human_vehicle_has_only_katildas_mana() {
                 check_katildas_mana(&state, actor, vehicle, &[], &what);
                 let state = with_katilda(&state, actor);
                 check_katildas_mana(&state, actor, vehicle, colors, &what);
+            }
+        }
+    }
+}
+
+/// Each effect that gives a land a type, before the land becomes a Vehicle. It has the
+/// type and its mana as a land, and has them again without the Aura, so the effect is
+/// still in force. As a Vehicle it has neither. On `main` it keeps that mana, and
+/// Katilda's is missing. Now her mana is all it has, unless Clarion Conqueror locks
+/// it. From the effect on, everything happens in one main phase, because Vision Charm
+/// and Navigator's Compass last for a turn.
+#[test]
+fn issue1519_katildas_mana_replaces_that_of_each_land_type_effect() {
+    use ManaColor::{B, G, R, U};
+    use Subtype::{Forest, Island, Mountain, Swamp};
+    const PASSAGE: &str = "Multiversal Passage";
+    const VOLCANIC: &str = "Volcanic Island";
+    // The effect, the land, the type it gets, the colors as a land and Katilda's.
+    let rows = [
+        (MOON, ARBOR, Mountain, &[R][..], &[U, G][..]),
+        (MAGUS, ARBOR, Mountain, &[R][..], &[U, G][..]),
+        (HARBINGER, ARBOR, Island, &[U][..], &[U, G][..]),
+        (CHARM, ARBOR, Mountain, &[R][..], &[U, G][..]),
+        (URBORG, ARBOR, Swamp, &[B, G][..], &[U, G][..]),
+        // A Dryad Arbor is a Forest already.
+        (YAVIMAYA, VOLCANIC, Forest, &[U, R, G][..], &[U][..]),
+        (COMPASS, ARBOR, Mountain, &[R, G][..], &[U, G][..]),
+        // It sets its own type.
+        (PASSAGE, PASSAGE, Mountain, &[R][..], &[U][..]),
+    ];
+    for actor in [P0, P1] {
+        for (effect, name, land_type, as_land, katildas) in rows {
+            let (mut state, land) = if name == PASSAGE {
+                animated_passage_with(actor, 3, (Mountain, R))
+            } else {
+                let mut state = game(actor);
+                let land = put(&mut state, actor, name, Zone::Battlefield);
+                (state, land)
+            };
+            // Only a creature can get the counter now, and the Aura later.
+            if name == VOLCANIC {
+                cast_life(&mut state, actor);
+            }
+            let cauldron = "Agatha's Soul Cauldron";
+            let cauldron = put(&mut state, actor, cauldron, Zone::Battlefield);
+            let figure = exile_with_cauldron(&mut state, actor, cauldron, "Figure of Fable");
+            assert!(state.objects.get(land).counters.plus1_plus1 > 0);
+            to_next_own_main(&mut state, actor);
+
+            match effect {
+                MOON | MAGUS | HARBINGER => {
+                    cast_setter(&mut state, actor, effect);
+                }
+                // Forests into Mountains.
+                CHARM => charm_lands(&mut state, actor, [4, 3]),
+                COMPASS => compass_adds(&mut state, actor, land, 3),
+                URBORG | YAVIMAYA => {
+                    put(&mut state, actor, effect, Zone::Battlefield);
+                }
+                _ => assert_eq!(effect, PASSAGE),
+            }
+            let turn = state.turn;
+            assert!(engine::object_has_type(&state, land, CardType::Land));
+            assert!(engine::has_effective_subtype(&state, land, land_type));
+            assert_offers(&mut state, land, as_land, effect);
+            if name == VOLCANIC {
+                cast_life(&mut state, actor);
+            }
+            let targets = [Target::Object(land)];
+            let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            check_subtypes(&state, land, &[Subtype::Vehicle], effect);
+            assert_offers(&mut state, land, &[], effect);
+            make_human(&mut state, actor, land, cauldron, figure);
+            assert_eq!((state.turn, state.step), (turn, Step::Main1));
+
+            // Only the Vehicle can pay.
+            let others = state.players[actor.index()].battlefield.clone();
+            for other in others {
+                state.objects.get_mut(other).tapped = other != land;
+            }
+            assert!(!engine::has_effective_subtype(&state, land, land_type));
+            check_katildas_mana(&state, actor, land, &[], effect);
+            let mut granted = with_katilda(&state, actor);
+            check_katildas_mana(&granted, actor, land, katildas, effect);
+            let conqueror = "Clarion Conqueror";
+            put(
+                &mut granted,
+                opponent_of(actor),
+                conqueror,
+                Zone::Battlefield,
+            );
+            check_katildas_mana(&granted, actor, land, &[], effect);
+
+            for mut back in [state.clone(), reload_mana_game(&state)] {
+                remove_setter(&mut back, actor, swift);
+                assert!(engine::object_has_type(&back, land, CardType::Land));
+                assert!(engine::has_effective_subtype(&back, land, land_type));
+                assert_offers(&mut back, land, as_land, effect);
             }
         }
     }
