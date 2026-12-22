@@ -7,6 +7,7 @@ and format).
 import json
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -521,6 +522,36 @@ def job_block(name, following):
     return text[text.index(f"\n  {name}:\n"):text.index(f"\n  {following}:\n")]
 
 
+def shared_build_settings(block):
+    """The profile and the features of each command in a job that compiles Rust: Cargo keeps builds apart by them."""
+    found = []
+    lines = "\n".join(line for line in block.splitlines() if not line.lstrip().startswith("#"))
+    for line in lines.replace("\\\n", " ").splitlines():
+        if not re.search(r"\bcargo |run_rust_\w+\.py ", line):
+            continue
+        words = shlex.shlex(line, posix=True, punctuation_chars=True)
+        words.whitespace_split, words.commenters = True, ""
+        command = []
+        for word in [*words, ";"]:
+            if word not in (";", "&&", "||", "|"):
+                command.append(word)
+                continue
+            args, command = command[:command.index("--")] if "--" in command else command, []
+            runner = any(re.search(r"run_rust_\w+\.py$", item) for item in args)
+            after_cargo = args[args.index("cargo") + 1:] if "cargo" in args else []
+            if not runner and not {"build", "test", "run", "check", "clippy", "bench", "rustc"} & set(after_cargo):
+                continue
+            features = {"--all-features", "--no-default-features"} & set(args)
+            for at, item in enumerate(args):
+                if item in ("--features", "-F"):
+                    features.update(re.split(r"[ ,]+", args[at + 1]))
+                elif re.match(r"--features=|-F.", item):
+                    features.update(re.split(r"[ ,]+", re.sub(r"^(?:--features=|-F=?)", "", item)))
+            # The runner scripts always pass --release.
+            found.append(("release" if runner or "--release" in args else "dev", frozenset(features)))
+    return found
+
+
 def matrix_groups(block):
     listing = block[block.index("        group:\n"):]
     end = re.search(r"^        [a-z]|^    [a-z]", listing[len("        group:\n"):], re.MULTILINE)
@@ -655,23 +686,42 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("name: eternal-integration-build-${{ matrix.os }}-${{ github.run_attempt }}", build)
         self.assertIn("pattern: eternal-integration-build-${{ matrix.os }}-*", parts)
 
-    def test_jobs_on_a_shared_build_use_its_features(self):
-        # Other features make Cargo compile the whole library again. The job still passes, only later, so nothing
-        # else reports it: the Standard suite's step did so from 2026-12-05 to 2026-12-21, 20 to 28 minutes, not 5.
-        def feature_sets(block):
-            commands = [line for line in block.splitlines() if not line.lstrip().startswith("#")
-                        and re.search(r"\bcargo (?:build|test) |run_rust_(?:lib_filters|integration_tests)\.py ", line)
-                        and "--write-default-library-list" not in line]
-            found = [re.search(r"--features[ =]\"?([\w ,-]+?)\"?(?: -| [a-z_\"$]|$)", line) for line in commands]
-            self.assertNotIn(None, found, commands)
-            return [frozenset(re.split(r"[ ,]", match[1])) for match in found]
+    def test_shared_build_settings_read_every_spelling(self):
+        # Quoted lists, repeated and short flags, continued lines and a second command on a line all count.
+        for text in ('cargo test --release --features "a b" --lib',
+                     "cargo --locked build --release -F a -F b --bin x",
+                     "cargo --config x=1 test --release --features a,b",
+                     "true && cargo test --release --features=a,b \\\n  --lib filter::name",
+                     "cargo run --release -Fa,b 2>&1 | tee log",
+                     "python python/tools/run_rust_lib_filters.py --features 'a, b' Upper::case"):
+            with self.subTest(text=text):
+                self.assertEqual(shared_build_settings(f"  run: |\n    {text}\n"), [("release", {"a", "b"})])
+        # What differs from a shared build must read as different.
+        for text, profile, features in (('cargo test --release --features "a b c"', "release", {"a", "b", "c"}),
+                                        ("cargo test --features a,b", "dev", {"a", "b"}),
+                                        ("cargo build --release", "release", set()),
+                                        ("cargo build --release --all-features", "release", {"--all-features"}),
+                                        ("cargo clippy --release --features a", "release", {"a"})):
+            with self.subTest(text=text):
+                self.assertEqual(shared_build_settings(text), [(profile, features)])
+        for text in ("# cargo test --features z", "if command -v cargo >/dev/null; then", "- name: Cache cargo registry",
+                     "cargo fetch --locked"):
+            with self.subTest(text=text):
+                self.assertEqual(shared_build_settings(text), [])
 
-        for build, users, after in (("eternal-integration-build", "rust-eternal-integration-parts",
-                                     "eternal-integration-inventory"),
-                                    ("limited-build", "rust-limited-groups", "rust-tests")):
+    def test_jobs_on_a_shared_build_use_its_features(self):
+        # Other features or another profile make Cargo compile the whole library again. The job still passes, only
+        # later, so nothing else reports it: from 2026-12-05 to 2026-12-21 the Standard suite's step took 20 to 30
+        # minutes instead of about 5.
+        for build, users, after in (
+                ("eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory"),
+                ("limited-build", "rust-limited-groups", "rust-tests")):
             with self.subTest(build=build):
-                (shared,) = set(feature_sets(job_block(build, users)))
-                used = feature_sets(job_block(users, after))
+                # The default-feature case list is compiled in a part of its own, which shares only the list.
+                building = "\n".join(line for line in job_block(build, users).splitlines()
+                                     if "--write-default-library-list" not in line)
+                (shared,) = set(shared_build_settings(building))
+                used = shared_build_settings(job_block(users, after))
                 self.assertGreaterEqual(len(used), 5)
                 self.assertEqual(set(used), {shared})
 
