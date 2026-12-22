@@ -222,6 +222,10 @@ name = "cube_card_ids_v1"
 required-features = ["eternal-fixtures"]
 
 [[example]]
+name = "cube_update_profile_inputs_v1"
+required-features = ["eternal-fixtures"]
+
+[[example]]
 name = "cube_owner_view_v1"
 required-features = ["eternal-fixtures"]
 

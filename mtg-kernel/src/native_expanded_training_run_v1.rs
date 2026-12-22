@@ -17,6 +17,7 @@ use crate::expanded_deck_training_v1::ex1_update_v1::{
 };
 use crate::expanded_deck_training_v1::loaded_source_profile_v1::{scoped_v1, LoadRoleV1};
 use crate::expanded_deck_training_v1::no_state_digest_v1::is_converted_source_v1;
+use crate::expanded_deck_training_v1::probe_phase_clock_v1;
 use crate::expanded_deck_training_v1::search_targets_v1::{
     continuation_identity as search_targets_continuation_identity_v1, SearchTargetsOpponentV1,
     SearchTargetsOptionsV1,
@@ -2462,6 +2463,8 @@ fn run_native_expanded_training_observed_v1(
     notes: &mut dyn Write,
     mut clock: Option<&mut interval_clock_v1::IntervalClockV1>,
 ) -> Result<Value, String> {
+    probe_phase_clock_v1::thread_v1();
+    probe_phase_clock_v1::mark_v1("startup");
     let mut projection = config.validate_with_projection_v1()?;
     config.update_backend.require_compiled_v1()?;
     // The read mode belongs to the process (`verified_bytes_cache_v1`), so the
@@ -2646,6 +2649,7 @@ fn run_native_expanded_training_observed_v1(
     )?;
     for index in 0..config.iterations.len() {
         let directory = iterations_root.join(format!("{index:06}"));
+        probe_phase_clock_v1::mark_v1("schedule");
         let complete_path = directory.join("complete.json");
         if let Some(options) = &config.search_targets {
             check(
@@ -2948,13 +2952,16 @@ fn run_native_expanded_training_observed_v1(
                 voids.as_ref(),
                 attempt.join("collect"),
             );
+            probe_phase_clock_v1::mark_v1("receipts");
             publish(&attempt, "collect-command.json", &collect_command)?;
             if collection_pin.is_none() {
                 let started = Instant::now();
                 if let Some(clock) = clock.as_deref_mut() {
                     clock.collect_dispatch_v1(index, started);
                 }
+                probe_phase_clock_v1::mark_v1("collect");
                 execute_collect_with_carried_v1(collect_command, carried.as_ref())?;
+                probe_phase_clock_v1::mark_v1("check-games");
                 collection_execution_seconds += started.elapsed().as_secs_f64();
                 collection_pin = Some(pin(&attempt.join("collect/collection.json"))?);
             }
@@ -2973,6 +2980,7 @@ fn run_native_expanded_training_observed_v1(
             )?;
             collection_validation_seconds += started.elapsed().as_secs_f64();
             validated_trajectories = Some(trajectories.clone());
+            probe_phase_clock_v1::mark_v1("receipts");
             publish(
                 &attempt,
                 "update-input.json",
@@ -3016,6 +3024,7 @@ fn run_native_expanded_training_observed_v1(
             let started = Instant::now();
             let (_, next_carried) =
                 execute_update_with_carried_v1(update_command, carried.take(), want_next_carried)?;
+            probe_phase_clock_v1::mark_v1("recheck");
             update_execution_seconds += started.elapsed().as_secs_f64();
             pending_carried = next_carried;
             update_pin = Some(pin(&attempt.join("update/update.json"))?);
@@ -3069,6 +3078,7 @@ fn run_native_expanded_training_observed_v1(
             projection.as_ref(),
         )?;
         update_validation_seconds += started.elapsed().as_secs_f64();
+        probe_phase_clock_v1::mark_v1("archive");
         // Every committed trajectory is still on disk and verified here.
         let lineage_update = current_identity.adam_step;
         let archive_record = chain
@@ -3083,6 +3093,7 @@ fn run_native_expanded_training_observed_v1(
                 )
             })
             .transpose()?;
+        probe_phase_clock_v1::mark_v1("receipts");
         let mut receipt = json!({"schema":"mtg-kernel-native-expanded-iteration/v1", "iteration":index,
             "source":current,"episodes_sha256":episode_digest,"collection":collection,"update":update,
             "output_identity":after,"engine":engine});
@@ -3130,6 +3141,7 @@ fn run_native_expanded_training_observed_v1(
         if let Some(clock) = clock.as_deref_mut() {
             clock.published_v1(index);
         }
+        probe_phase_clock_v1::mark_v1("archive");
         // Committed: a light archive drops an unretained update's trajectory
         // files, except protected ones, once the receipt's directory entries
         // are durable. A crash before or during the prune leaves files that
@@ -3146,6 +3158,7 @@ fn run_native_expanded_training_observed_v1(
             }
             chain = record["chain"].as_str().map(str::to_owned);
         }
+        probe_phase_clock_v1::mark_v1("commit");
         receipts.push(published);
         carried = pending_carried.and_then(|pending| pending.commit_v1(&next, &after));
         projection = next_projection;
@@ -3178,6 +3191,7 @@ fn run_native_expanded_training_observed_v1(
                 "cpu_utilization_claim":false}})
         );
     }
+    probe_phase_clock_v1::mark_v1("finish");
     let complete = receipts.len() == config.iterations.len();
     let mut result = run_completion_v1(
         (config, &manifest),

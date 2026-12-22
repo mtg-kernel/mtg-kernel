@@ -1146,6 +1146,8 @@ fn drain_in_parallel_v1<T: Send, S>(
                 .get_or_insert(error);
         }
     };
+    // The calling thread shares this work, so all of it is worker time.
+    crate::expanded_deck_training_v1::probe_phase_clock_v1::mark_v1("learn-backward-shared");
     thread::scope(|scope| {
         let helpers = (1..workers)
             .filter_map(|index| {
@@ -1162,6 +1164,7 @@ fn drain_in_parallel_v1<T: Send, S>(
             }
         }
     });
+    crate::expanded_deck_training_v1::probe_phase_clock_v1::mark_v1("learn-backward");
     match refused.into_inner().unwrap_or_else(PoisonError::into_inner) {
         Some(error) => Err(error),
         None => Ok(()),

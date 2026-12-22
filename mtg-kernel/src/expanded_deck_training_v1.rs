@@ -166,6 +166,7 @@ pub(crate) mod opponent_cache_diagnostics_v1;
 #[cfg(test)]
 pub(crate) mod pool_fixture_v1;
 pub mod portable_chain_v1;
+pub(crate) mod probe_phase_clock_v1;
 pub mod record_envelope_v1;
 pub mod trajectory_container_v1;
 pub use trajectory_container_v1::TrajectoryRecordFormatV1;
@@ -7294,6 +7295,7 @@ fn execute_update_inner_v1(
             || search_targets.is_some()
             || ex1.is_some(),
     )?;
+    probe_phase_clock_v1::mark_v1("load-learner");
     let update_started = std::time::Instant::now();
     ensure(
         verified_replay.is_none() || source.s_learner.is_some(),
@@ -7590,6 +7592,7 @@ fn execute_update_inner_v1(
         source: source.clone(),
         identity: learner_identity,
     };
+    probe_phase_clock_v1::mark_v1("read-games");
     let mut ids = BTreeSet::new();
     let mut hashes = BTreeSet::new();
     let mut total_bytes = 0u64;
@@ -7693,6 +7696,7 @@ fn execute_update_inner_v1(
         teacher.validate_v1(episodes.len())?;
     }
     let input_read_seconds = update_started.elapsed().as_secs_f64();
+    probe_phase_clock_v1::mark_v1("prepare");
     let replay_started = std::time::Instant::now();
     // One dispatch for the whole update: every trajectory in this batch was
     // already required (above) to share the live policy's own source_import
@@ -7980,6 +7984,7 @@ fn execute_update_inner_v1(
         }
         _ => None,
     };
+    probe_phase_clock_v1::mark_v1("learn-forward");
     let learner_started = std::time::Instant::now();
     // In-memory diagnostics are opt-in and never enter model/checkpoint bits.
     let profile_gae = std::env::var_os("MTG_KERNEL_PROFILE_GAE_V1").is_some();
@@ -8497,6 +8502,7 @@ fn execute_update_inner_v1(
     };
     // The offset lived for this update's step only.
     state.set_london_keep_offset_v1(None);
+    probe_phase_clock_v1::mark_v1("checkpoint");
     let checkpoint_started = std::time::Instant::now();
     // The checkpoint records the live state's tensors where the state holds
     // them, after the snapshot's validation, under the state's own digest.
@@ -8659,11 +8665,12 @@ fn execute_update_inner_v1(
         }
         CheckpointRecordFormatV1::V1 | CheckpointRecordFormatV1::Auto => None,
     };
-    let checkpoint_pin = publish_json_shared_v1(
-        &output_directory,
-        "checkpoint.json",
-        &Arc::new(record_envelope.seal_owned_v1(record)?),
-    )?;
+    let checkpoint_pin = {
+        let plain_bytes = record.len();
+        let sealed = Arc::new(record_envelope.seal_owned_v1(record)?);
+        eprintln!("checkpoint-bytes {plain_bytes} {}", sealed.len());
+        publish_json_shared_v1(&output_directory, "checkpoint.json", &sealed)?
+    };
     // Readback exercises the real same-format continuation loader.
     let resumed_source = ExpandedModelSourceV1 {
         checkpoint: Some(checkpoint_pin.clone()),
@@ -8867,6 +8874,7 @@ fn execute_update_inner_v1(
         return Err("crash point: the checkpoint is published, update.json is not".into());
     }
     publish_json(&output_directory, "update.json", &result)?;
+    probe_phase_clock_v1::mark_v1("drop-batch");
     Ok((result, pending_carried))
 }
 

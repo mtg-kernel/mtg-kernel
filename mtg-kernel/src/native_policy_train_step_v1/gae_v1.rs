@@ -1213,6 +1213,7 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
             .transpose()?;
 
         phase_recorder.finish_v1(forward_timer);
+        crate::expanded_deck_training_v1::probe_phase_clock_v1::mark_v1("learn-backward");
         let backward_timer = phase_recorder.start_v1(NativeTrainingPhaseV1::BackwardGauge);
         // Without the exploration regularizer the sequential backward has an
         // exact parallel form; it runs on the update's forward workers.
@@ -1400,6 +1401,7 @@ impl<D: NetDimsV1> NativePolicyValueTrainStateDimsV1<D> {
         gradients[SCORER_SECOND_BIAS][0] = 0.0;
 
         phase_recorder.finish_v1(backward_timer);
+        crate::expanded_deck_training_v1::probe_phase_clock_v1::mark_v1("optimizer");
         let adam_timer = phase_recorder.start_v1(NativeTrainingPhaseV1::AdamMath);
         let next_step = self
             .adam_step
