@@ -1,10 +1,12 @@
 name: Focused Rust tests
 
-# One build, then only the tests named in the input, on any branch. For a fix
-# in progress: show that a new test fails before the change and passes after
-# it, without the whole pull request set.
+# One build, then only the tests named in the input, on any branch of this
+# repository. For a fix in progress: see its new tests run without the whole
+# pull request set. A second job runs Clippy with the same card features. A
+# draft pull request compiles without them, so neither job repeats what a
+# draft already checks.
 #
-#   gh workflow run focused-tests.yml --ref BRANCH \
+#   gh workflow run focused-tests.yml -f branch=BRANCH \
 #     -f suite=eternal_integration -f tests='issue1479_ eternal_premodern_p1b_v1::'
 #
 # This is not a merge check. A pull request still needs its own ci.yml run,
@@ -13,6 +15,12 @@ name: Focused Rust tests
 'on':
   workflow_dispatch:
     inputs:
+      # The branch under test does not need this file. It is a branch name
+      # and nothing else: a commit or a pull request ref could be code from a
+      # fork.
+      branch:
+        description: Branch of this repository to test. Empty tests the branch the run starts from.
+        type: string
       suite:
         description: Integration suite, or lib for the library tests
         type: choice
@@ -43,21 +51,23 @@ name: Focused Rust tests
     paths:
       - .github/workflows/focused-tests.yml
 
-run-name: "Focused tests: ${{ inputs.tests || 'self-test' }}"
+run-name: "Focused tests: ${{ inputs.tests || 'self-test' }}${{ inputs.branch && format(' on {0}', inputs.branch) || '' }}"
 
 permissions:
   contents: read
 
 env:
   CARGO_TERM_COLOR: always
-  # As in ci.yml: neither setting changes what a program computes.
+  # None of these changes what a program computes. The first two are as in
+  # ci.yml. Level 1 builds the Eternal suite in 16 minutes, level 3 in 26.
   CARGO_PROFILE_RELEASE_LTO: "false"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
   CARGO_BUILD_JOBS: "4"
 
 jobs:
   focused:
-    name: Focused tests (${{ inputs.suite || 'self-test' }}, opt-level ${{ matrix.opt }})
+    name: Focused ${{ matrix.task }} (${{ inputs.suite || 'self-test' }})
     # The repository's numeric id, as in pinned-release-build.yml: a fork has
     # another one.
     if: >-
@@ -68,9 +78,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        opt: ["1", "3"]
-    env:
-      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt }}
+        task: [tests, clippy]
     defaults:
       run:
         shell: bash
@@ -90,6 +98,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
+          ref: ${{ inputs.branch && format('refs/heads/{0}', inputs.branch) || '' }}
           persist-credentials: false
 
       - name: Guard the hosted Linux runner's memory
@@ -100,10 +109,12 @@ jobs:
         run: |
           channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
           test -n "$channel"
-          rustup toolchain install "$channel" --profile minimal --no-self-update
+          rustup toolchain install "$channel" --profile minimal --component clippy --no-self-update
 
-      - name: Cache cargo registry
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Restore only. A run started from main shares main's cache, and a
+      # branch under test must not be able to write to it.
+      - name: Restore the cargo registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cargo/registry/index
@@ -143,40 +154,49 @@ jobs:
             [[ "$filter" =~ ^[A-Za-z0-9_:]+$ ]] || { echo "::error::a test filter may hold only letters, digits, _ and :"; exit 1; }
           done
           {
-            echo "CARGO_ARGS=--release --locked -p mtg-kernel $target${features:+ --features $features}"
+            echo "TARGET=$target"
+            echo "CARGO_ARGS=--release --locked -p mtg-kernel${features:+ --features $features}"
             echo "FILTERS=${filters[*]}"
           } >> "$GITHUB_ENV"
           {
-            echo "Commit $(git rev-parse HEAD), suite $SUITE, features ${features:-none}"
+            echo "${{ matrix.task }}: commit $(git rev-parse HEAD), suite $SUITE, features ${features:-none}"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Build the suite and list its tests
+        if: matrix.task == 'tests'
         run: |
           SECONDS=0
-          cargo test $CARGO_ARGS --no-run
+          cargo test $CARGO_ARGS $TARGET --no-run
           echo "Build: $SECONDS s" | tee -a "$GITHUB_STEP_SUMMARY"
-          cargo test $CARGO_ARGS -- --list --format terse > all-tests.txt
-          # A filter that matches nothing would pass without running a test.
-          missing=0
+          cargo test $CARGO_ARGS $TARGET -- --list --format terse > all-tests.txt
+          refused=0
           for filter in $FILTERS; do
-            count=$(grep -c -F -- "$filter" all-tests.txt || true)
-            echo "$filter: $count tests"
-            if [ "$count" -eq 0 ]; then
+            grep -F -- "$filter" all-tests.txt > matched.txt || true
+            echo "$filter: $(wc -l < matched.txt) tests"
+            # A filter that matches nothing would pass without running a test.
+            if [ ! -s matched.txt ]; then
               echo "::error::no test matches $filter"
-              missing=1
+              refused=1
+            fi
+            # These two play whole Cube games for a measurement. They are run
+            # on purpose, never by a filter that happens to include them.
+            if grep -E '::(cube_coverage_census_v1|cube_json_limited_fast_engine_windows_parity_v1): test$' matched.txt; then
+              echo "::error::$filter would start a Cube game measurement; name a narrower filter"
+              refused=1
             fi
           done
-          exit "$missing"
+          exit "$refused"
 
       # libtest matches parts of names, so the summary lists what really ran.
       # Each filter gets its own process, as ci.yml gives each module one.
       - name: Run the chosen tests
+        if: matrix.task == 'tests'
         run: |
           status=0
           for filter in $FILTERS; do
             code=0
-            cargo test $CARGO_ARGS -- "$filter" 2>&1 | tee focused.log || code=$?
+            cargo test $CARGO_ARGS $TARGET -- "$filter" 2>&1 | tee focused.log || code=$?
             [ "$code" -eq 0 ] || status=$code
             {
               echo
@@ -187,6 +207,15 @@ jobs:
             } >> "$GITHUB_STEP_SUMMARY"
           done
           exit "$status"
+
+      # One whole-crate check at a time, library first: see the note at the
+      # Eternal Clippy commands in ci.yml.
+      - name: Run Clippy with the same features
+        if: matrix.task == 'clippy'
+        run: |
+          export CARGO_BUILD_JOBS=2
+          cargo clippy $CARGO_ARGS --lib -- -D warnings
+          cargo clippy $CARGO_ARGS --all-targets -- -D warnings
 
       - name: Report the hosted Linux runner's memory use
         if: always() && steps.memory_guard.outcome == 'success'
