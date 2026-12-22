@@ -23868,16 +23868,21 @@ fn collect_and_queue_triggers(state: &mut GameState) {
     }
     // Nothing is put on the stack in an untap step (502.4). What a permanent
     // causes by turning over there waits in the event log, and is collected
-    // with the upkeep's own triggers.
-    if state.step == Step::Untap
-        && state.stack.is_empty()
-        && state
-            .engine
-            .event_log
-            .iter()
-            .any(|event| matches!(event, CommittedEvent::Transformed { .. }))
-    {
-        return;
+    // with the upkeep's own triggers. Something else that happened in the step
+    // can bring us here before daybound permanents have turned over. The state
+    // check below would do that too late to wait, so it is done first.
+    if state.step == Step::Untap && state.stack.is_empty() {
+        #[cfg(feature = "standard-magezero-fixtures")]
+        crate::standard_keywords_v1::sync_day_night(state);
+        if crate::step_bound_v1::work_exceeded_v1(state)
+            || state
+                .engine
+                .event_log
+                .iter()
+                .any(|event| matches!(event, CommittedEvent::Transformed { .. }))
+        {
+            return;
+        }
     }
     if resolution_cast_v1::defer_triggers(state) {
         return;
