@@ -3212,12 +3212,13 @@ mod copied_permanent {
     }
 
     /// Absorbing Man was cast once, or went back to the hand and was cast
-    /// again.
+    /// again. After that Lotus Petal is cast, for the reason in [`cast_free`].
     #[test]
     fn issue1534_absorbing_man_triggers_once_in_every_export() {
         for me in BOTH {
             let [own, ring] = By::AbsorbingMan.cards();
-            let (mut state, lists) = deal(me, &[own], &["Lightning Bolt", ring]);
+            let petal = "Lotus Petal";
+            let (mut state, lists) = deal(me, &[own, petal], &["Lightning Bolt", ring]);
             let man = in_hand(&state, me, own);
             let ring = in_hand(&state, me.opponent(), ring);
             put(&mut state, ring, Zone::Battlefield);
@@ -3227,6 +3228,7 @@ mod copied_permanent {
             check_one_trigger(&state, &lists, "cast once", [man, ring], own);
             put(&mut state, man, Zone::Hand);
             cast(&mut state, me, man, &mana, &[]);
+            cast_free(&mut state, me, petal);
             check_one_trigger(&state, &lists, "cast twice", [man, ring], own);
         }
     }
@@ -3530,28 +3532,27 @@ mod copied_permanent {
 
     /// Engineered Explosives was sacrificed for its ability, which waits, or
     /// it is phased out. Both still need its color count, so every export has
-    /// it, but not the count of other Explosives that went back to the hand.
+    /// it, but not the count of a Phyrexian Metamorph that was a copy of
+    /// Engineered Explosives and went back to the hand.
     #[test]
     fn issue1560_a_color_count_stays_while_something_needs_it() {
         for me in BOTH {
-            let [stage, furnace] = By::Stage.cards();
-            let explosives = "Engineered Explosives";
-            let theirs = ["Lightning Bolt", furnace, "Llanowar Elves", "Mox Emerald"];
-            let (mut state, lists) = deal(me, &[stage, explosives, explosives], &theirs);
-            let mut both = state.players[me.index()].hand.clone();
-            both.retain(|&id| shown(&state, id) == explosives);
-            let stage = in_hand(&state, me, stage);
-            let [furnace, elves, mox] =
-                [furnace, theirs[2], theirs[3]].map(|name| in_hand(&state, me.opponent(), name));
-            for card in [furnace, elves, mox] {
+            let [own, _] = By::Metamorph.cards();
+            let name = "Engineered Explosives";
+            let theirs = ["Lightning Bolt", "Llanowar Elves", "Mox Emerald", name];
+            let (mut state, lists) = deal(me, &[own, name], &theirs);
+            let [copy, explosives] = [own, name].map(|name| in_hand(&state, me, name));
+            let [elves, mox, donor] =
+                [theirs[1], theirs[2], name].map(|name| in_hand(&state, me.opponent(), name));
+            for card in [elves, mox, donor] {
                 put(&mut state, card, Zone::Battlefield);
             }
-            play_copy(&mut state, me, stage, furnace);
-            cast_explosives(&mut state, me, both[0], &[ManaColor::U, ManaColor::G]);
-            put(&mut state, both[0], Zone::Hand);
-            cast_explosives(&mut state, me, both[1], &[ManaColor::U]);
+            play_copy(&mut state, me, copy, donor);
+            put(&mut state, copy, Zone::Hand);
+            settle(&mut state, &[]);
+            cast_explosives(&mut state, me, explosives, &[ManaColor::U]);
             assert_eq!(color_counts(&state), 2);
-            let objects = [both[1], elves, mox];
+            let objects = [explosives, elves, mox];
             // The one color destroys the Elves and nothing else.
             let destroyed = |state: &GameState, [_, elves, mox]: [ObjectId; 3], at: &str| {
                 let zones = [elves, mox].map(|id| state.objects.get(id).zone);
@@ -3560,9 +3561,9 @@ mod copied_permanent {
 
             let mut waiting = state.clone();
             float(&mut waiting, me, &TWO);
-            act(&mut waiting, Action::ActivateAbility(both[1], 0)).unwrap();
+            act(&mut waiting, Action::ActivateAbility(explosives, 0)).unwrap();
             advance_until_decision(&mut waiting);
-            assert_eq!(waiting.objects.get(both[1]).zone, Zone::Graveyard);
+            assert_eq!(waiting.objects.get(explosives).zone, Zone::Graveyard);
             let games = with_loaded_games(&waiting, &lists, "the ability waits", objects);
             for (index, (at, mut game, objects)) in games.into_iter().enumerate() {
                 assert_eq!(color_counts(&game), if index == 0 { 2 } else { 1 }, "{at}");
@@ -3570,8 +3571,8 @@ mod copied_permanent {
                 destroyed(&game, objects, &at);
             }
 
-            crate::eternal_e5a_v1::phasing::phase_out(&mut state, both[1]);
-            assert_eq!(state.objects.get(both[1]).zone, Zone::Command);
+            crate::eternal_e5a_v1::phasing::phase_out(&mut state, explosives);
+            assert_eq!(state.objects.get(explosives).zone, Zone::Command);
             advance_until_decision(&mut state);
             let games = with_loaded_games(&state, &lists, "phased out", objects);
             for (index, (at, mut game, objects)) in games.into_iter().enumerate() {
