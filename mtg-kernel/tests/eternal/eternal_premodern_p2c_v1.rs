@@ -1709,27 +1709,10 @@ mod revolt_counts_this_turns_untap_step {
         }
     }
 
-    /// The land still returns in its controller's untap step, also if their
-    /// opponent tapped it. That is the wrong step (#1616), so revolt doesn't
-    /// count it.
-    #[test]
-    fn a_paradise_exchanged_after_it_was_tapped_does_not_count() {
-        for player in SEATS {
-            let other = player.opponent();
-            let (mut state, paradise) = exchanged_paradise(player, tap_paradise);
-            to_upkeep_of(&mut state, other);
-            assert!(hand_contains(&state, player, paradise), "{player:?}");
-            for caster in SEATS {
-                assert!(!revolt(&state, caster), "{player:?}: {caster:?}");
-            }
-        }
-    }
-
     /// Before the exchange `player` got mana from the land in another way: Urza
     /// tapped it as an artifact, or Blood Moon made it a Mountain. Neither makes
     /// it return. The opponent then uses the land's own ability, so it returns in
-    /// their untap step and not in `player`'s. The history doesn't tell whose
-    /// mana made it return, so revolt doesn't count it.
+    /// their untap step and not in `player`'s, and counts for them.
     #[test]
     fn mana_from_another_ability_does_not_make_a_paradise_return() {
         for player in SEATS {
@@ -1772,18 +1755,111 @@ mod revolt_counts_this_turns_untap_step {
                     assert!(!revolt(&game, other), "{what}: nothing left");
                     to_upkeep_of(&mut game, other);
                     assert!(hand_contains(&game, player, paradise), "{what}");
-                    assert!(!revolt(&game, other), "{what}: not proven");
+                    assert!(revolt(&game, other), "{what}: they controlled it");
                     assert!(!revolt(&game, player), "{what}");
                 }
             }
         }
     }
 
-    /// `player` taps the land. The opponent gains control of it and phases it
-    /// out, so it isn't there in `player`'s next untap step. It still returns in
-    /// the opponent's, which is wrong (#1616), and revolt doesn't count it.
+    /// "Your next untap step" is that of the player who tapped the land, also
+    /// when their opponent has it by then (109.5). So it stays through the
+    /// opponent's untap step, untaps there like their other permanents, and
+    /// gives them no revolt. It returns to its owner in the next one, and revolt
+    /// then counts for the opponent, who controlled it.
     #[test]
-    fn a_paradise_phased_out_in_the_untap_step_it_was_due_in_does_not_count() {
+    fn issue1616_an_exchanged_paradise_returns_in_the_untap_step_of_who_tapped_it() {
+        for player in SEATS {
+            let other = player.opponent();
+            let (state, paradise) = exchanged_paradise(player, tap_paradise);
+            for mut game in [state.clone(), reload(&state)] {
+                to_upkeep_of(&mut game, other);
+                // Without the fix it has left already.
+                assert_eq!(zone(&game, paradise), Zone::Battlefield, "{player:?}");
+                assert!(!game.objects.get(paradise).tapped);
+                for caster in SEATS {
+                    assert!(!revolt(&game, caster), "{player:?}: nothing left");
+                }
+
+                let mut game = reload(&game);
+                to_upkeep_of(&mut game, player);
+                assert!(hand_contains(&game, player, paradise), "{player:?}");
+                assert!(revolt(&game, other), "{other:?} controlled it");
+                assert!(!revolt(&game, player), "{player:?} only owns it");
+            }
+        }
+    }
+
+    /// Both players tap it, one before the exchange and one after. It returns
+    /// in the first untap step that is due.
+    #[test]
+    fn issue1616_a_paradise_both_players_tapped_returns_in_the_first_untap_step_due() {
+        for player in SEATS {
+            let other = player.opponent();
+            let (mut state, paradise) = exchanged_paradise(player, tap_paradise);
+            to_upkeep_of(&mut state, other);
+            to_main_phase(&mut state);
+            tap_paradise(&mut state, paradise);
+            to_upkeep_of(&mut state, player);
+            assert!(hand_contains(&state, player, paradise), "{player:?}");
+            assert!(revolt(&state, other), "{other:?} controlled it");
+        }
+    }
+
+    /// The opponent gives the land back in their own turn. It stayed through
+    /// their untap step, and returns in the next one of the player who tapped it.
+    #[test]
+    fn issue1616_a_paradise_given_back_still_returns_to_who_tapped_it() {
+        for player in SEATS {
+            let other = player.opponent();
+            let (mut state, paradise) = exchanged_paradise(player, tap_paradise);
+            to_upkeep_of(&mut state, other);
+            // Without the fix it has left already.
+            assert_eq!(zone(&state, paradise), Zone::Battlefield, "{player:?}");
+            to_main_phase(&mut state);
+            take_control(&mut state, player, paradise);
+            for mut game in [state.clone(), reload(&state)] {
+                to_upkeep_of(&mut game, player);
+                assert!(hand_contains(&game, player, paradise), "{player:?}");
+                assert!(revolt(&game, player), "{player:?} controlled it again");
+                assert!(!revolt(&game, other), "{player:?}");
+            }
+        }
+    }
+
+    /// An extra turn comes after the exchange. If it is of the player who tapped
+    /// the land, it returns in it. If it is the opponent's, it stays for both of
+    /// their turns.
+    #[test]
+    fn issue1616_an_extra_turn_after_the_exchange_counts_for_whose_it_is() {
+        for player in SEATS {
+            let other = player.opponent();
+            for extra in SEATS {
+                let (mut state, paradise) = exchanged_paradise(player, tap_paradise);
+                if extra == player {
+                    time_walk(&mut state, player);
+                } else {
+                    to_upkeep_of(&mut state, other);
+                    to_main_phase(&mut state);
+                    time_walk(&mut state, other);
+                    to_upkeep_of(&mut state, other);
+                    assert_eq!(zone(&state, paradise), Zone::Battlefield, "{player:?}");
+                }
+                for mut game in [state.clone(), reload(&state)] {
+                    to_upkeep_of(&mut game, player);
+                    assert!(hand_contains(&game, player, paradise), "{player:?}");
+                    assert!(revolt(&game, other), "{other:?} controlled it");
+                    assert!(!revolt(&game, player), "{player:?} only owns it");
+                }
+            }
+        }
+    }
+
+    /// `player` taps the land. The opponent gains control of it and phases it
+    /// out, so it isn't there in `player`'s next untap step. That was the step
+    /// it was due in, so it stays for good.
+    #[test]
+    fn issue1616_a_paradise_phased_out_in_the_untap_step_it_was_due_in_stays() {
         for player in SEATS {
             let other = player.opponent();
             let mut state = turn_of(player);
@@ -1804,10 +1880,10 @@ mod revolt_counts_this_turns_untap_step {
             for mut game in [state.clone(), reload(&state)] {
                 to_upkeep_of(&mut game, player);
                 assert_eq!(zone(&game, paradise), Zone::Command, "{player:?}");
-                to_upkeep_of(&mut game, other);
-                assert!(hand_contains(&game, player, paradise), "{player:?}");
-                for caster in SEATS {
-                    assert!(!revolt(&game, caster), "{player:?}: {caster:?}");
+                for active in [other, player, other] {
+                    to_upkeep_of(&mut game, active);
+                    // Without the fix it leaves in the first of these turns.
+                    assert_eq!(zone(&game, paradise), Zone::Battlefield, "{player:?}");
                 }
             }
         }
