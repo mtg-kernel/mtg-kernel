@@ -3580,13 +3580,19 @@ fn enforcer_hits_as_curie(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
 /// Myr Enforcer is the opponent's Curie through Assimilation Aegis and has hit
 /// the opponent. While her draw waits, Disenchant destroys the Aegis and the
 /// Enforcer returns to its owner's hand, in either order. The draw counts the
-/// base power it left with: 4 as the Enforcer, 1 as Curie.
+/// base power it left with: 4 as the Enforcer, 1 as Curie. Cards its player
+/// drew in between don't finish it.
 #[test]
 fn cube_copies_curies_waiting_draw_counts_the_power_her_creature_left_with() {
     for actor in [P0, P1] {
         for aegis_first in [true, false] {
             let (state, enforcer, aegis) = enforcer_hits_as_curie(actor);
             live_and_reloaded(state, |state| {
+                let recall = put(state, actor, "Ancestral Recall", Zone::Hand);
+                pool(state, actor, &[ManaColor::U], 0);
+                cast(state, recall, &[Target::Player(actor)]);
+                pass_until(state, |s| zone(s, recall) == Zone::Graveyard);
+                assert_eq!(state.stack.len(), 1, "Curie's draw still waits");
                 let leave = |state: &mut GameState, object: ObjectId, spell: &str| {
                     let spell = put(state, actor, spell, Zone::Hand);
                     pool(state, actor, &[ManaColor::W, ManaColor::U], 1);

@@ -1,12 +1,12 @@
 //! Curie's original combat trigger and base-power last known information.
 
-use super::{own_definition, queue_trigger, E7aOpV1, CURIE};
+use super::{e7a, own_definition, queue_trigger, read_state, E7aOpV1, CURIE};
 use crate::card_def::CARD_DEFS;
 use crate::effect::ExecCtx;
 use crate::eternal_cards_v1::owned_draws_v1::{record, JournalV1};
 use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
-use crate::ids::ObjectId;
+use crate::ids::{ObjectId, PlayerId};
 use crate::state::{AbilitySourceContractV4, GameState, Zone};
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
@@ -124,8 +124,45 @@ pub(crate) struct DepartureV1 {
     pub(crate) power: u32,
 }
 
-/// Whether the draw from the combat damage at `combat_at` has counted its
-/// cards.
+/// Whether the draw from the combat damage at `combat_at` is over. An ordinary
+/// draw leaves no count of its own, so it is over once `controller` has drawn
+/// since and nothing holds the trigger any more. Before that, a trigger just
+/// taken from the events can be in no queue yet.
+fn finished(state: &GameState, combat_at: usize, controller: PlayerId) -> bool {
+    if counted(state, combat_at) {
+        return true;
+    }
+    let drawn = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::Draw])
+        .any(|(at, event)| {
+            at > combat_at
+                && matches!(event, CommittedEvent::Draw { player, .. } if *player == controller)
+        });
+    if !drawn {
+        return false;
+    }
+    let op = E7aOpV1::CurieDrawBoundV1 { combat_at };
+    let draw = e7a(op.clone());
+    let uncollected = state.engine.event_log.iter().any(|event| {
+        matches!(event, CommittedEvent::EternalOwnedDrawV1 { journal }
+            if matches!(**journal, JournalV1::CurieCombat { combat_at: waiting, .. }
+                if waiting == combat_at))
+    });
+    let queued = read_state(state)
+        .is_some_and(|own| own.queued_triggers.iter().any(|trigger| trigger.op == op));
+    !uncollected
+        && !queued
+        && !state
+            .stack
+            .iter()
+            .any(|item| item.inline_effect.as_ref() == Some(&draw))
+        && !crate::engine::queued_triggers_v1(state).any(|trigger| trigger.effect == draw)
+}
+
+/// Whether the draw from the combat damage at `combat_at` has a count of its
+/// cards, which only a draw that a dredge may replace writes.
 fn counted(state: &GameState, combat_at: usize) -> bool {
     state
         .engine
@@ -139,8 +176,8 @@ fn counted(state: &GameState, combat_at: usize) -> bool {
 }
 
 /// The base power `object` leaves the battlefield with, for its draw from
-/// combat damage. A draw that has not counted yet needs it even if `object` is
-/// no longer Curie, because a copy effect ended or a newer one covers her.
+/// combat damage. A draw that is not over needs it even if `object` is no
+/// longer Curie, because a copy effect ended or a newer one covers her.
 pub(crate) fn departure(state: &GameState, object: ObjectId) -> Option<DepartureV1> {
     let live = state.objects.try_get(object)?;
     if live.zone != Zone::Battlefield {
@@ -155,7 +192,8 @@ pub(crate) fn departure(state: &GameState, object: ObjectId) -> Option<Departure
                 if matches!(**journal, JournalV1::CurieCombat { combat_at, source }
                     if source.source == object && source.zone_change_count == live.zone_change_count
                         && combat_source(state, combat_at) == Some(source)
-                        && (curie(state, object) || !counted(state, combat_at))))
+                        && (curie(state, object)
+                            || !finished(state, combat_at, source.controller))))
         });
     original_combat.then(|| DepartureV1 {
         source: AbilitySourceContractV4::capture(state, object),
