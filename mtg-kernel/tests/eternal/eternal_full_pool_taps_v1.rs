@@ -12,7 +12,7 @@ use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor::{self, B, C, G, R, U, W};
 use mtg_kernel::rl::legal_action_candidates_v1;
-use mtg_kernel::state::{GameObject, GameState, ObjectLinkV4, ObjectStateV4, Step, Zone};
+use mtg_kernel::state::{GameObject, GameState, ObjectLinkV4, ObjectStateV4, Step, Target, Zone};
 use mtg_kernel::surface_v2::{SurfaceAction, SurfaceDecision};
 
 const CUB: &str = "Badgermole Cub";
@@ -449,6 +449,44 @@ fn issue1683_a_payment_can_still_make_room_for_the_added_green() {
         assert_eq!(game.state.stack.last().unwrap().source, breach);
         assert!(game.state.objects.get(volcanic).tapped);
         assert_eq!(game.mana(), pool(&[(G, 255)]));
+    }
+}
+
+/// The same land and a Lightning Bolt, with no other red mana. The Bolt costs
+/// only {R}, so no green is spent first. With 254 green the added {G} fits.
+/// With 255 it doesn't, so the Bolt can't be cast and nothing is paid.
+#[test]
+fn issue1683_a_payment_that_makes_no_room_is_refused() {
+    for mut game in games() {
+        let volcanic = game.put("Volcanic Island");
+        game.cast("Blood Moon", &[(R, 1), (C, 2)]);
+        game.enchant(GROWTH, volcanic);
+        let bolt = game.put_for(game.player, "Lightning Bolt", Zone::Hand);
+        for (green, castable) in [(254, true), (255, false)] {
+            let mut copy = game.copy();
+            copy.set_mana(&[(G, green)]);
+            let decision = copy.next();
+            let Decision::CastSpellOrPass {
+                castable_spells, ..
+            } = &decision
+            else {
+                panic!("{decision:?}");
+            };
+            assert_eq!(castable_spells.contains(&bolt), castable, "{green}");
+            if castable {
+                copy.act(Action::CastSpell(bolt));
+                copy.act(Action::ChooseTarget(Target::Player(game.player.opponent())));
+                copy.next();
+                assert_eq!(copy.state.stack.last().unwrap().source, bolt);
+                assert!(copy.state.objects.get(volcanic).tapped);
+                assert_eq!(copy.mana(), pool(&[(G, 255)]));
+            } else {
+                let before = copy.state.diagnostic_state_hash();
+                assert!(engine::step(&mut copy.state, Action::CastSpell(bolt)).is_err());
+                assert_eq!(copy.state.diagnostic_state_hash(), before);
+                assert!(!copy.state.objects.get(volcanic).tapped);
+            }
+        }
     }
 }
 
