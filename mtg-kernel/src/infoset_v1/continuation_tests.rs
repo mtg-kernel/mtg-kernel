@@ -1363,25 +1363,25 @@ mod departed {
         }
     }
 
-    /// `me` steals Llanowar Elves with Dominate and sacrifices them for
-    /// Troublemaker Ouphe's bargain. Stops where `me` has priority with the
-    /// Ouphe on the stack.
+    /// `me` steals Gingerbrute, an artifact creature, with Dominate and
+    /// sacrifices it for Troublemaker Ouphe's bargain. Stops where `me` has
+    /// priority with the Ouphe on the stack.
     fn stolen_bargain(me: PlayerId) -> (GameState, [Vec<u16>; 2]) {
         let opponent = me.opponent();
         let (mut state, lists) = game(
             me,
             &["Dominate", "Troublemaker Ouphe", "Island"],
-            &["Llanowar Elves", "Lightning Bolt", "Burst Lightning"],
+            &["Gingerbrute", "Lightning Bolt", "Burst Lightning"],
         );
         let id = |name| card_id_by_name(name).unwrap();
-        let elves = hand_card(&state, opponent, id("Llanowar Elves"));
-        put(&mut state, elves, Zone::Battlefield);
+        let stolen = hand_card(&state, opponent, id("Gingerbrute"));
+        put(&mut state, stolen, Zone::Battlefield);
         let mana = [(ManaColor::U, 2), (ManaColor::C, 2)];
-        cast(&mut state, me, "Dominate", &mana, Target::Object(elves));
+        cast(&mut state, me, "Dominate", &mana, Target::Object(stolen));
         pass_until_stack_empty(&mut state);
-        assert_eq!(state.objects.get(elves).controller, me);
-        bargained_ouphe(&mut state, me, elves);
-        assert!(state.players[opponent.index()].graveyard.contains(&elves));
+        assert_eq!(state.objects.get(stolen).controller, me);
+        bargained_ouphe(&mut state, me, stolen);
+        assert!(state.players[opponent.index()].graveyard.contains(&stolen));
         (state, lists)
     }
 

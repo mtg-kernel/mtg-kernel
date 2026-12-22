@@ -15402,6 +15402,10 @@ fn left_as_colossus(state: &GameState, paid: &PaidCostRefV4, moved_at: usize) ->
 /// this generation of the card, right after the sacrifice. An earlier sacrifice
 /// of the same card proves nothing.
 ///
+/// The card may have moved on since. If its owner is casting it right now, it is
+/// on the stack already, but the history gets that move only with `SpellCast`,
+/// once the costs are paid.
+///
 /// An exported game still names the card in that move, but a placeholder in the
 /// sacrifice before it. Such a placeholder counts only if it has the same owner
 /// and card, and if no second sacrifice waits for its move there.
@@ -15421,8 +15425,12 @@ fn move_of_sacrifice(state: &GameState, payer: PlayerId, paid: &PaidCostRefV4) -
                 controller_before: payer,
             };
             let generation = || {
+                let announced = live.zone == Zone::Stack
+                    && current_spell_cast_marker(state, paid.object).is_none();
                 let later = object_zone_changes_after(state, paid.object, at)?;
-                live.zone_change_count.checked_sub(later)
+                live.zone_change_count
+                    .checked_sub(later)?
+                    .checked_sub(u32::from(announced))
             };
             (*event == left && generation() == Some(paid.zone_change_count)).then_some(at)
         })?;

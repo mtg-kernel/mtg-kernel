@@ -855,27 +855,27 @@ mod tests {
         ([state, passed], paid)
     }
 
-    /// The paid cards that both flat encoders show to `viewer`.
+    /// How many paid cards both flat encoders show to `viewer`. A card that is
+    /// still where the payment put it has a single row, so this counts the
+    /// relations from a spell to its payment.
     #[cfg(feature = "eternal-fixtures")]
-    fn issue1654_paid_rows(state: &crate::state::GameState, viewer: PlayerId) -> [usize; 2] {
-        use crate::flat_policy_v1::{FlatDecisionEncoderV1, FlatObjectGroupV1};
-        use crate::flat_policy_v2::FlatObjectGroupV2;
+    fn issue1654_paid_relations(state: &crate::state::GameState, viewer: PlayerId) -> [usize; 2] {
+        use crate::flat_policy_v1::{FlatDecisionEncoderV1, FlatRelationRoleV1};
+        use crate::flat_policy_v2::FlatRelationRoleV2;
 
         let surface = crate::policy_surface_v5::PolicySurfaceV5::new();
         let seen = crate::rl::observe_policy_v5(state, &surface, viewer, 0, 0, 0, 1).unwrap();
-        let (first, _) = FlatDecisionEncoderV1::rows_for_test(&seen);
+        let (_, first) = FlatDecisionEncoderV1::rows_for_test(&seen);
         let mut encoder = FlatDecisionEncoderV4::default();
         let (second, _) = issue567_encode(state.clone(), viewer, &mut encoder);
-        let paid_v1 = |row: &&crate::flat_policy_v1::FlatObjectCoreV1| {
-            row.group == FlatObjectGroupV1::HistoricalPaidCost
-        };
-        let paid_v2 = |row: &&crate::flat_policy_v2::FlatObjectCoreV2| {
-            row.group == FlatObjectGroupV2::HistoricalPaidCost
-        };
-        [
-            first.iter().filter(paid_v1).count(),
-            second.objects.iter().filter(paid_v2).count(),
-        ]
+        let first = first
+            .iter()
+            .filter(|relation| relation.role == FlatRelationRoleV1::PaidCost);
+        let second = second
+            .relations
+            .iter()
+            .filter(|relation| relation.role == FlatRelationRoleV2::PaidCost);
+        [first.count(), second.count()]
     }
 
     /// Blightsteel Colossus pays for a spell and is shuffled into a library
@@ -917,13 +917,13 @@ mod tests {
                 // A payment in a graveyard is shown to both.
                 let (public, _) = issue1654_bargained(actor, owner, "Great Furnace");
                 for (state, viewer) in public.iter().zip([actor, actor.opponent()]) {
-                    assert_eq!(issue1654_paid_rows(state, viewer), [1, 1]);
+                    assert_eq!(issue1654_paid_relations(state, viewer), [1, 1]);
                 }
 
                 let (hidden, colossus) = issue1654_bargained(actor, owner, "Blightsteel Colossus");
                 for (state, viewer) in hidden.iter().zip([actor, actor.opponent()]) {
                     assert_eq!(state.objects.get(colossus).zone, Zone::Library);
-                    assert_eq!(issue1654_paid_rows(state, viewer), [0, 0]);
+                    assert_eq!(issue1654_paid_relations(state, viewer), [0, 0]);
                     let seen = shown(state, viewer);
                     for text in &seen.0 {
                         assert!(!text.contains(&format!("\"arena_id\":{},", colossus.0)));

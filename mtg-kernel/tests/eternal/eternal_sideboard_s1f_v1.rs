@@ -1232,11 +1232,76 @@ fn issue1645_a_sacrifice_of_the_same_name_is_no_payment() {
                 CommittedEvent::Sacrificed { object, .. } => Some(object),
                 _ => None,
             })
-            .last()
+            .next_back()
             .unwrap();
         assert_eq!(*last, second);
         *last = first;
         assert!(halts(other));
+    }
+}
+
+/// The owner of the stolen card casts it again, with escape from Underworld
+/// Breach, while the paid spell waits. A game saved at the choice of the cards
+/// to exile plays on: the card is on the stack by then, but its cast isn't in the
+/// history yet.
+#[test]
+fn issue1645_a_stolen_payment_may_be_cast_again() {
+    for player in [P0, P1] {
+        for copied in [false, true] {
+            let mut state = main_phase_of(player);
+            let owner = player.opponent();
+            entered(&mut state, owner, "Underworld Breach");
+            let mage = put(&mut state, owner, "Snapcaster Mage", Zone::Battlefield);
+            for _ in 0..4 {
+                put(&mut state, owner, "Island", Zone::Graveyard);
+            }
+            give_control(&mut state, mage, player);
+            let counter = casualty_spell(&mut state, player, mage);
+            if copied {
+                act(&mut state, Action::Pass);
+                act(&mut state, Action::Pass);
+                assert!(matches!(
+                    next(&mut state),
+                    Decision::ChooseEffectTargets { .. }
+                ));
+                act(&mut state, Action::FinishEffectSelection);
+                next(&mut state);
+            }
+            assert_eq!(state.stack.last().unwrap().is_copy, copied);
+            act(&mut state, Action::Pass);
+            pool(&mut state, owner, &[ManaColor::U], 1);
+            cast(&mut state, mage, &[]);
+            for _ in 0..3 {
+                let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) else {
+                    panic!("escape asks which cards to exile");
+                };
+                assert_eq!(zone(&state, mage), Zone::Stack);
+                resolves(&state, counter);
+
+                // The move to the stack counts once, and the payer still counts.
+                let mut other = restored(&state);
+                *sacrificed_by(&mut other, mage)[0] = owner;
+                assert!(halts(other));
+                for generation in [-1, 1] {
+                    let mut other = restored(&state);
+                    let rows = other.stack.iter_mut();
+                    let paid = rows
+                        .filter(|item| item.source == counter)
+                        .flat_map(|item| &mut item.v4.paid_cost_refs);
+                    for paid in paid {
+                        paid.zone_change_count = paid
+                            .zone_change_count
+                            .checked_add_signed(generation)
+                            .unwrap();
+                    }
+                    assert!(halts(other));
+                }
+                act(&mut state, Action::ChooseCostTarget(candidates[0]));
+            }
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(state.stack.last().unwrap().source, mage);
+            resolves(&state, counter);
+        }
     }
 }
 
@@ -1500,11 +1565,38 @@ fn issue1654_every_other_payment_in_a_library_is_refused() {
     }
 }
 
+/// `thief` took the bargained `beseech`. They search their own library, and the
+/// bargain lets them cast Dark Ritual from there for free, live and after a
+/// reload.
+fn thief_casts_for_free(state: &GameState, thief: PlayerId, beseech: ObjectId, ritual: ObjectId) {
+    let ritual_target = Target::Object(ritual);
+    for mut game in [state.clone(), restored(state)] {
+        assert_eq!(zone(&game, ritual), Zone::Library);
+        let mut offered = false;
+        settle_with(&mut game, |game, decision| match decision {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&ritual_target) =>
+            {
+                offered |= zone(game, ritual) == Zone::Hand;
+                Action::ChooseEffectTarget(ritual_target)
+            }
+            other => first_answer(other),
+        });
+        assert!(offered, "the free cast");
+        assert_eq!(zone(&game, ritual), Zone::Graveyard);
+        assert_eq!(zone(&game, beseech), Zone::Graveyard);
+        let pool = game.players[thief.index()].mana_pool;
+        assert_eq!(pool[ManaColor::B.pool_index()], 3);
+    }
+}
+
 #[test]
 fn issue1655_a_bargained_spell_can_be_commandeered() {
     for player in [P0, P1] {
         for stolen in [false, true] {
             let mut state = main_phase_of(player);
+            let thief = player.opponent();
+            let ritual = put(&mut state, thief, "Dark Ritual", Zone::Library);
             let owner = if stolen { player.opponent() } else { player };
             let furnace = put(&mut state, owner, "Great Furnace", Zone::Battlefield);
             if stolen {
@@ -1512,7 +1604,7 @@ fn issue1655_a_bargained_spell_can_be_commandeered() {
             }
             let beseech = bargained_beseech(&mut state, player, furnace);
             commandeered(&mut state, player, beseech);
-            resolves(&state, beseech);
+            thief_casts_for_free(&state, thief, beseech, ritual);
 
             // The new controller of the spell paid nothing, even if the
             // permanent was theirs.
