@@ -9,6 +9,7 @@ use mtg_kernel::card_def::{
     Supertype, CARD_DEFS,
 };
 use mtg_kernel::cast_identity_v1::PublicIdentityV1;
+use mtg_kernel::effect::{EffectTargetSelectionPurpose, PendingEffectChoice};
 use mtg_kernel::engine::{self, Action, CastMode, Decision, OptionalCostChoice};
 use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId, StackItemId};
@@ -206,6 +207,30 @@ fn settle(state: &mut GameState) -> Option<Decision> {
 fn settled(state: &mut GameState) {
     if let Some(other) = settle(state) {
         panic!("unexpected choice: {other:?}");
+    }
+}
+
+/// `settled`, but a player whose cards are milled together may be asked for
+/// their graveyard order and keeps the order offered. Any other choice
+/// panics.
+fn settled_ordering_mills(state: &mut GameState) {
+    while let Some(decision) = settle(state) {
+        let choice = state
+            .engine
+            .pending_effect
+            .as_ref()
+            .and_then(|pending| pending.choice.as_ref());
+        let (
+            Decision::ChooseEffectTargets { legal_targets, .. },
+            Some(PendingEffectChoice::SelectTargets {
+                purpose: EffectTargetSelectionPurpose::OrderMilledIntoGraveyard,
+                ..
+            }),
+        ) = (&decision, choice)
+        else {
+            panic!("unexpected choice: {decision:?}");
+        };
+        act(state, Action::ChooseEffectTarget(legal_targets[0]));
     }
 }
 
@@ -1631,7 +1656,7 @@ fn pilfered_brain_freeze_storm_copies_belong_to_their_controller_and_retarget() 
             [StackTargetContractV4::Player(P1)]
         );
     }
-    settled(&mut state);
+    settled_ordering_mills(&mut state);
     assert_eq!(
         state.players.each_ref().map(|p| p.library.len()),
         [before[0], before[1] - 9],
@@ -2029,7 +2054,7 @@ fn issue1216_p1_casts(name: &str) {
     let (mut state, spell) = issue1216_storm_copies(P1, name);
     let copies = issue1216_copies(&state);
     issue1216_assert_copies_are_the_casters(&copies, P1, name, spell);
-    settled(&mut state);
+    settled_ordering_mills(&mut state);
     issue1216_assert_resolved(&state, P1, name, spell, &copies);
 }
 
@@ -2043,7 +2068,7 @@ fn issue1216_reload_both_casters(name: &str) {
         let copies = issue1216_copies(&restored);
         issue1216_assert_copies_are_the_casters(&copies, caster, name, spell);
         for branch in [&mut state, &mut restored] {
-            settled(branch);
+            settled_ordering_mills(branch);
             issue1216_assert_resolved(branch, caster, name, spell, &copies);
         }
         assert_eq!(restored.state_hash(), state.state_hash());
@@ -2105,31 +2130,19 @@ fn issue1216_first_retarget_prompt(caster: PlayerId) -> (GameState, ObjectId) {
     (state, spell)
 }
 
-/// From the first retarget prompt, aims copy `moved` at `caster` and keeps
-/// the other copy's target. Checks both copies' targets, that `copy_owner`
-/// owns them and that the original still aims at the opponent. Returns the
-/// copies.
-fn issue1216_aim_one_copy_at_the_caster(
-    state: &mut GameState,
+/// Checks the targets of the original and of both copies once the first
+/// `answered` prompts are answered: copy `moved` aims at `caster` from its
+/// own answer on, and everything else at the opponent, the original's
+/// target. `copy_owner` owns the copies. Returns the copies.
+fn issue1216_assert_aims(
+    state: &GameState,
     caster: PlayerId,
     spell: ObjectId,
     moved: usize,
+    answered: usize,
     copy_owner: PlayerId,
 ) -> Vec<Issue1216Copy> {
     let owner = caster.opponent();
-    for copy in 0..2 {
-        issue1216_assert_retarget_prompt(state, caster, spell);
-        let answer = if copy == moved {
-            Action::ChooseEffectTarget(Target::Player(caster))
-        } else {
-            Action::FinishEffectSelection
-        };
-        act(state, answer);
-    }
-    next(state);
-    assert!(state.engine.pending_effect.is_none());
-
-    assert_eq!(state.stack.len(), 3, "two copies above the original");
     let original = &state.stack[0];
     assert_eq!((original.source, original.is_copy), (spell, false));
     assert_eq!(original.targets, [Target::Player(owner)]);
@@ -2140,7 +2153,11 @@ fn issue1216_aim_one_copy_at_the_caster(
     let copies = issue1216_copies(state);
     assert_eq!(copies.len(), 2);
     for (index, copy) in copies.iter().enumerate() {
-        let aimed_at = if index == moved { caster } else { owner };
+        let aimed_at = if index == moved && index < answered {
+            caster
+        } else {
+            owner
+        };
         assert_eq!(copy.targets, [Target::Player(aimed_at)]);
         assert_eq!(
             copy.target_contracts,
@@ -2151,6 +2168,32 @@ fn issue1216_aim_one_copy_at_the_caster(
         assert_eq!(copy.parent, (spell, owner, caster));
     }
     copies
+}
+
+/// From the first retarget prompt, aims copy `moved` at `caster` and keeps
+/// the other copy's target, checking every target before each answer and
+/// after the last. Returns the copies.
+fn issue1216_aim_one_copy_at_the_caster(
+    state: &mut GameState,
+    caster: PlayerId,
+    spell: ObjectId,
+    moved: usize,
+    copy_owner: PlayerId,
+) -> Vec<Issue1216Copy> {
+    for copy in 0..2 {
+        issue1216_assert_retarget_prompt(state, caster, spell);
+        issue1216_assert_aims(state, caster, spell, moved, copy, copy_owner);
+        let answer = if copy == moved {
+            Action::ChooseEffectTarget(Target::Player(caster))
+        } else {
+            Action::FinishEffectSelection
+        };
+        act(state, answer);
+    }
+    next(state);
+    assert!(state.engine.pending_effect.is_none());
+    assert_eq!(state.stack.len(), 3, "two copies above the original");
+    issue1216_assert_aims(state, caster, spell, moved, 2, copy_owner)
 }
 
 /// The caster mills three cards for the copy aimed at them, and the opponent
@@ -2177,7 +2220,7 @@ fn issue1216_aiming_one_pilfered_brain_freeze_copy_leaves_the_others() {
                 issue1216_aim_one_copy_at_the_caster(&mut state, caster, spell, moved, caster);
             let mut restored = issue1216_reloaded(&mut state);
             for branch in [&mut state, &mut restored] {
-                settled(branch);
+                settled_ordering_mills(branch);
                 issue1216_assert_one_copy_milled_the_caster(branch, caster, spell, &copies);
             }
             assert_eq!(restored.state_hash(), state.state_hash());
@@ -2214,7 +2257,7 @@ fn issue1216_older_save_at_the_first_retarget_prompt_keeps_its_copy_owner() {
         // It can be saved and loaded again while the copies wait.
         let mut again = issue1216_reloaded(&mut older);
         for branch in [&mut older, &mut again] {
-            settled(branch);
+            settled_ordering_mills(branch);
             issue1216_assert_one_copy_milled_the_caster(branch, caster, spell, &copies);
         }
         assert_eq!(again.state_hash(), older.state_hash());
