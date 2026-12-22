@@ -2678,7 +2678,7 @@ fn council_of_reeds_copies_itself_after_memory_jar_exiled_it_face_down() {
             let mut state = first_main(actor);
             let council = put(&mut state, actor, "Council of Reeds", Zone::Battlefield);
             let jar = put(&mut state, actor, "Memory Jar", Zone::Battlefield);
-            let boomerang = put(&mut state, actor, "Boomerang", Zone::Hand);
+            let truth = put(&mut state, actor, "Echoing Truth", Zone::Hand);
             if doubled {
                 let elspeth = put(&mut state, actor, "Elspeth, Storm Slayer", Zone::Hand);
                 pool(&mut state, actor, &[ManaColor::W; 2], 3);
@@ -2689,8 +2689,8 @@ fn council_of_reeds_copies_itself_after_memory_jar_exiled_it_face_down() {
             pass_until(&mut state, |state| {
                 state.step == Step::BeginCombat && !state.stack.is_empty()
             });
-            pool(&mut state, actor, &[ManaColor::U; 2], 0);
-            cast(&mut state, boomerang, &[Target::Object(council)]);
+            pool(&mut state, actor, &[ManaColor::U], 1);
+            cast(&mut state, truth, &[Target::Object(council)]);
             pass_until(&mut state, |state| zone(state, council) == Zone::Hand);
             activate(&mut state, jar, 0, &[]);
             pass_until(&mut state, |state| zone(state, council) == Zone::Exile);
