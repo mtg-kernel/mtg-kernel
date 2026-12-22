@@ -25303,8 +25303,17 @@ fn execute_in_departure_scope_v1(
             {
                 return Ok(());
             }
+            // A target that is already tapped can't become tapped again. Any
+            // later part of the effect, such as a stun counter, still happens.
+            // This applies to every card in an `eternal-fixtures` build,
+            // including the Standard, Pauper and Limited cards it contains.
+            // Builds without that feature keep the extra tap event.
+            let targeted = matches!(object, ObjectRef::Target(_));
             let object = ctx.resolve_object(*object);
-            event::propose_and_commit(state, event::ProposedEvent::tap(object));
+            if !(cfg!(feature = "eternal-fixtures") && targeted && state.objects.get(object).tapped)
+            {
+                event::propose_and_commit(state, event::ProposedEvent::tap(object));
+            }
         }
         EffectOp::GainControlOfTargetCreatureUntilEndOfTurn { target_index } => {
             let Ok(()) = temporary_control_v1::gain_control(ctx, usize::from(*target_index), state)
