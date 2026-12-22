@@ -97,7 +97,7 @@ fn issue1342_survey_play_checks_after_the_reset() {
 fn issue1342_survey_play_checks_of_a_decision() {
     // When to meddle, the failed check, and the words that are gone then from
     // the uniform stream and from that of the acting seat.
-    let cases: [(&str, u32, Meddle, &str, u64, u64); 11] = [
+    let cases: [(&str, u32, Meddle, &str, u64, u64); 12] = [
         (
             "menu",
             2,
@@ -126,6 +126,19 @@ fn issue1342_survey_play_checks_of_a_decision() {
             "check",
             2,
             |live| live.record.open.shown = live.record.open.menu.clone(),
+            "the shown menu fits: false, not true",
+            0,
+            0,
+        ),
+        // A session without an open decision has no second form of the menu.
+        (
+            "check",
+            2,
+            |live| {
+                let mut ended = session(&game(0, json!({"max_physical_decisions": 1})));
+                answer(&mut ended, 0);
+                live.record.open.read_shown(&ended).unwrap();
+            },
             "the shown menu fits: false, not true",
             0,
             0,
