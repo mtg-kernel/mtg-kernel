@@ -8189,7 +8189,10 @@ fn feasible_core_policy_action_candidates_v5(
 /// hand or library. One rule for every zone, as [`canonical_effect_rows_v1`]
 /// has it. This is for the public records only. The core rows keep the live
 /// reference, because FlatV1 and FlatV2 look the card up by it.
-fn name_ward_source_as_triggered_v1<'a>(
+///
+/// Whatever records core rows for a player goes through here, through
+/// [`canonical_effect_rows_v1`], or takes the source from the observation.
+pub(crate) fn name_ward_source_as_triggered_v1<'a>(
     state: &GameState,
     rows: impl Iterator<Item = &'a mut ActionSemanticV1>,
 ) -> Result<()> {

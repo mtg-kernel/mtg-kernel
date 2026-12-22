@@ -433,7 +433,7 @@ fn issue1604_a_ward_payment_is_offered_after_the_aegis_copy_ended() {
                 "card_db_id": card_id_by_name("Llanowar Elves").unwrap(),
                 "owner": seat(me),
                 "controller": seat(me),
-                "zone": "battlefield",
+                "zone": Zone::Battlefield,
                 "zone_change_count": state.objects.get(elves).zone_change_count,
             });
 

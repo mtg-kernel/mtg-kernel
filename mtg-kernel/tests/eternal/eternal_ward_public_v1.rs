@@ -373,9 +373,14 @@ mod positions {
     use mtg_kernel::effect::{EffectBooleanChoicePurpose, EffectOp};
     use mtg_kernel::engine::{self, Action, Decision};
     use mtg_kernel::event::{propose_and_commit, ProposedEvent};
+    use mtg_kernel::human_bo3_v1::variable_cast_v1::{
+        HumanVariableCastDecisionV1, HumanVariableCastSessionV1,
+    };
+    use mtg_kernel::human_bo3_v1::HumanDecisionErrorV1;
     use mtg_kernel::ids::{ObjectId, PlayerId, StackItemId};
     use mtg_kernel::mana::ManaColor;
     use mtg_kernel::policy_surface_v5::{PolicyDecisionV5, PolicySurfaceV5};
+    use mtg_kernel::rl_session::variable_cast_v1::VariableCastSessionV1;
     use mtg_kernel::state::{
         DayNightV1, GameObject, GameState, ObjectStateV4, StackItem, StackItemKind,
         StackTargetContractV4, Step, Target, Zone,
@@ -1114,11 +1119,34 @@ mod positions {
         records
     }
 
+    type HumanView = Result<HumanVariableCastDecisionV1, HumanDecisionErrorV1>;
+
+    /// The variable-cast session at the same decision: its observation, its
+    /// answers, and what it shows a human `payer`. The binding is left out,
+    /// because no two sessions share one.
+    fn session_view(state: &GameState, payer: PlayerId) -> (Value, Vec<Value>, HumanView) {
+        let session = VariableCastSessionV1::from_state(1604, state.clone()).unwrap();
+        let shown = session.current().unwrap();
+        let answers = shown
+            .actions
+            .iter()
+            .map(|action| serde_json::to_value(action).unwrap())
+            .collect();
+        let human = HumanVariableCastSessionV1::new(session, payer.into()).current();
+        let observation = serde_json::to_value(&shown.observation).unwrap();
+        (observation, answers, human)
+    }
+
     /// The payer can't learn from their own answers where the creature is.
     /// Each answer names it as it was when the ward triggered.
     fn check_answers_hide_the_creature(mut ward: SquelcherWard, name: &str) {
         let shown = card_stable(&ward.state, ward.elves);
-        assert_eq!(shown["zone"], "battlefield");
+        assert_eq!(shown["zone"], json!(Zone::Battlefield));
+        // The human view has no text for a back face's life payment.
+        let human_can_answer = !matches!(
+            ward.triggers[0].inline_effect,
+            Some(EffectOp::CounterUnlessPaysLife { .. })
+        );
         for public_shroud in [true, false] {
             let at = format!("{name}, {:?}, public shroud {public_shroud}", ward.payer);
             ward.state.public_shroud_v1 = public_shroud;
@@ -1128,13 +1156,34 @@ mod positions {
                     serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
                 let records = payment_records(&state, ward.payer);
                 assert_eq!(payment_records(&reloaded, ward.payer), records, "{at}");
-                records
+                let session = session_view(&state, ward.payer);
+                assert_eq!(session_view(&reloaded, ward.payer), session, "{at}");
+                (records, session)
             });
             assert_eq!(put_back, kept, "{at}");
+            let (records, (_, answers, human)) = put_back;
             // Two answers or more, from each of the three functions.
-            assert!(put_back.len() >= 6, "{at}: {put_back:?}");
-            for record in &put_back {
+            assert!(records.len() >= 6, "{at}: {records:?}");
+            for record in &records {
                 assert_eq!(record["semantic"]["source"], shown, "{at}");
+            }
+            assert!(answers.len() >= 2, "{at}: {answers:?}");
+            for answer in &answers {
+                assert_eq!(answer["semantic"]["action"]["source"], shown, "{at}");
+            }
+            if human_can_answer {
+                let labels: Vec<String> = human
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                    .actions
+                    .into_iter()
+                    .map(|action| action.label)
+                    .collect();
+                assert_eq!(labels.len(), answers.len(), "{at}: {labels:?}");
+                let creature = format!("{name} [");
+                assert!(
+                    labels.iter().all(|label| label.contains(&creature)),
+                    "{at}: {labels:?}"
+                );
             }
         }
     }
