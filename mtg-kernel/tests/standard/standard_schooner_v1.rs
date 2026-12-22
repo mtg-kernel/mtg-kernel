@@ -477,7 +477,7 @@ fn issue1735_an_older_save_with_the_question_open_keeps_its_player() {
     }
 }
 
-/// Dominate is in the Eternal catalog only.
+/// The cards used here are in the Eternal catalog only.
 #[cfg(feature = "eternal-fixtures")]
 mod stolen_explorer {
     use super::*;
@@ -491,9 +491,7 @@ mod stolen_explorer {
         act(state, Action::Pass);
         assert!(matches!(next(state), Decision::CastSpellOrPass { player, .. } if player == thief));
         let spell = hold(state, thief, "Dominate");
-        let pool = &mut state.players[thief.index()].mana_pool;
-        pool[ManaColor::U.pool_index()] = 2;
-        pool[ManaColor::C.pool_index()] = 2;
+        mana(state, thief, 2, 2);
         next(state);
         act(state, Action::CastSpell(spell));
         match next(state) {
@@ -590,5 +588,184 @@ mod stolen_explorer {
     #[test]
     fn issue1735_a_stolen_cenote_scout_explores_for_its_new_controller() {
         check(false);
+    }
+
+    /// Fills `player`'s mana pool with exactly `blue` {U} and `generic` {C}.
+    fn mana(state: &mut GameState, player: PlayerId, blue: u8, generic: u8) {
+        let pool = &mut state.players[player.index()].mana_pool;
+        pool[ManaColor::U.pool_index()] = blue;
+        pool[ManaColor::C.pool_index()] = generic;
+    }
+
+    /// A Map Token that `owner` made on an earlier turn.
+    fn map_token(state: &mut GameState, owner: PlayerId) -> ObjectId {
+        let map = hold(state, owner, "Map Token");
+        let seat = &mut state.players[owner.index()];
+        assert_eq!(seat.hand.pop(), Some(map));
+        seat.battlefield.push(map);
+        state.objects.get_mut(map).zone = Zone::Battlefield;
+        map
+    }
+
+    /// `player` takes the opponent's `artifact` with a Thieving Skydiver
+    /// kicked for one.
+    fn steal(state: &mut GameState, player: PlayerId, artifact: ObjectId) {
+        let skydiver = hold(state, player, "Thieving Skydiver");
+        mana(state, player, 1, 2);
+        next(state);
+        act(state, Action::CastSpell(skydiver));
+        loop {
+            match next(state) {
+                Decision::ChooseKicker { .. } => act(state, Action::ChooseKicker(true)),
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&Target::Object(artifact)));
+                    act(state, Action::ChooseTarget(Target::Object(artifact)));
+                }
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+                Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+                other => panic!("unexpected decision while stealing: {other:?}"),
+            }
+        }
+        assert_eq!(state.objects.get(artifact).controller, player);
+    }
+
+    /// `player` sacrifices `source` for its first ability, which waits on the
+    /// stack with `target`.
+    fn sacrifice_for(state: &mut GameState, player: PlayerId, source: ObjectId, target: ObjectId) {
+        next(state);
+        act(state, Action::ActivateAbility(source, 0));
+        match next(state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(target)));
+                act(state, Action::ChooseTarget(Target::Object(target)));
+            }
+            other => panic!("expected the ability's target choice, got {other:?}"),
+        }
+        assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].controller, player);
+        assert_ne!(state.objects.get(source).zone, Zone::Battlefield);
+    }
+
+    /// Nobody has seen a card of either library.
+    fn assert_nothing_revealed(state: &GameState, what: &str) {
+        for seat in [P0, P1] {
+            for library in [P0, P1] {
+                assert!(
+                    state.known_library_cards(seat, library).is_empty(),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// A Map Token targets "a creature you control": the player who used it
+    /// controls it, also when the Map was the opponent's (109.5). The creature
+    /// explores for that player.
+    #[test]
+    fn issue1735_a_stolen_map_explores_for_the_player_who_used_it() {
+        for player in [P0, P1] {
+            for stolen in [false, true] {
+                for (library, option, zone, counters) in [
+                    ("Island", None, Zone::Hand, 0),
+                    (CREW, Some(1), Zone::Graveyard, 1),
+                ] {
+                    for saved in [false, true] {
+                        let what = format!("{player:?} {library} stolen: {stolen} saved: {saved}");
+                        let opponent = player.opponent();
+                        let mut state = game(player, library);
+                        let explorer = put(&mut state, player, CREW);
+                        let owner = if stolen { opponent } else { player };
+                        let map = map_token(&mut state, owner);
+                        if stolen {
+                            steal(&mut state, player, map);
+                        }
+                        let own = state.players[player.index()].library[0];
+                        let theirs = state.players[opponent.index()].library[0];
+                        mana(&mut state, player, 0, 1);
+                        sacrifice_for(&mut state, player, map, explorer);
+                        reload(&mut state, saved);
+                        assert_eq!(
+                            explore_question(&mut state),
+                            option.map(|_| player),
+                            "{what}"
+                        );
+                        if let Some(option) = option {
+                            act(&mut state, Action::ChooseEffectOption(option));
+                            assert_eq!(explore_question(&mut state), None, "{what}");
+                        }
+                        assert_eq!(state.objects.get(own).zone, zone, "{what}");
+                        assert_eq!(state.objects.get(theirs).zone, Zone::Library, "{what}");
+                        let live = state.objects.get(explorer);
+                        assert_eq!(live.counters.plus1_plus1, counters, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Once the opponent has taken the creature in response, the Map's target
+    /// is illegal (608.2b): no card is revealed, there is no counter and no
+    /// question. Sacrificing a stolen Map gives it back to its owner, who is
+    /// that opponent, and this doesn't make the target legal.
+    #[test]
+    fn issue1735_a_stolen_map_does_nothing_for_a_creature_the_opponent_took() {
+        for player in [P0, P1] {
+            for stolen in [false, true] {
+                for library in ["Island", CREW] {
+                    for saved in [false, true] {
+                        let what = format!("{player:?} {library} stolen: {stolen} saved: {saved}");
+                        let opponent = player.opponent();
+                        let mut state = game(player, library);
+                        let explorer = put(&mut state, player, CREW);
+                        let owner = if stolen { opponent } else { player };
+                        let map = map_token(&mut state, owner);
+                        if stolen {
+                            steal(&mut state, player, map);
+                        }
+                        let tops = [P0, P1].map(|seat| state.players[seat.index()].library[0]);
+                        mana(&mut state, player, 0, 1);
+                        sacrifice_for(&mut state, player, map, explorer);
+                        dominate(&mut state, player, explorer, saved);
+                        assert_eq!(explore_question(&mut state), None, "{what}");
+                        assert_nothing_revealed(&state, &what);
+                        for top in tops {
+                            assert_eq!(state.objects.get(top).zone, Zone::Library, "{what}");
+                        }
+                        let live = state.objects.get(explorer);
+                        assert_eq!(live.zone, Zone::Battlefield, "{what}");
+                        assert_eq!(live.controller, opponent, "{what}");
+                        assert_eq!(live.counters.plus1_plus1, 0, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hexproof stops only the opponents of the creature's controller
+    /// (702.11b). A stolen Aether Spellbomb returns the hexproof creature of
+    /// the player who sacrificed it.
+    #[test]
+    fn issue1735_a_stolen_spellbomb_returns_your_own_hexproof_creature() {
+        for player in [P0, P1] {
+            for stolen in [false, true] {
+                for saved in [false, true] {
+                    let what = format!("{player:?} stolen: {stolen} saved: {saved}");
+                    let mut state = game(player, "Island");
+                    let bogle = put(&mut state, player, "Slippery Bogle");
+                    let owner = if stolen { player.opponent() } else { player };
+                    let bomb = put(&mut state, owner, "Aether Spellbomb");
+                    if stolen {
+                        steal(&mut state, player, bomb);
+                    }
+                    mana(&mut state, player, 1, 0);
+                    sacrifice_for(&mut state, player, bomb, bogle);
+                    reload(&mut state, saved);
+                    assert_eq!(resolve_stack(&mut state, 0), 0, "{what}");
+                    assert_eq!(state.objects.get(bogle).zone, Zone::Hand, "{what}");
+                    assert_eq!(state.objects.get(bomb).zone, Zone::Graveyard, "{what}");
+                }
+            }
+        }
     }
 }

@@ -12234,6 +12234,10 @@ fn activation_legal_targets_with_source_lki(
     {
         return crate::source_power_activation_v1::current_targets(state, source);
     }
+    // "You" is the player who activated the ability (109.5), also once its
+    // source has changed hands, or has left and gone back to its owner.
+    let controller =
+        captured_source.map_or_else(|| state.objects.get(source).controller, |s| s.controller);
     // Legacy's Allure's target stays bounded by its sacrificed incarnation
     // after the card returns (Premodern wave P1b).
     let captured_source = captured_source.filter(|_| {
@@ -12244,8 +12248,6 @@ fn activation_legal_targets_with_source_lki(
                     ability.target_spec,
                 ))
     });
-    let controller =
-        captured_source.map_or_else(|| state.objects.get(source).controller, |s| s.controller);
     legal_targets_for_controller_from_source(
         ability.target_spec,
         targets_chosen,
