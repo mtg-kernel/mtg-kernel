@@ -1881,18 +1881,26 @@ fn export_versioned(
     // every other test still runs, on every reference it does not refuse,
     // and the export refuses with the reveal subclass only where it would
     // otherwise deliver (the end of this function).
-    let checked_refs = (!detached_receipts.is_empty()).then(|| {
-        refs.iter()
-            .filter(|(r, _)| detached_paid(r).is_none())
-            .cloned()
-            .collect::<Vec<_>>()
-    });
-    let hand = same_name_hand_v1(
-        state,
-        &projection,
-        checked_refs.as_deref().unwrap_or(&refs),
-        opp,
-    );
+    // The rows of a delayed trigger will name their spells like a live
+    // reference, so they take the same tests in the same order (#1691).
+    // Whether V followed the spells comes after all of these. An error in the
+    // rows is reported there too.
+    let trigger_rows = delayed_trigger_rows_v1(state);
+    let row_spells: BTreeSet<(usize, ObjectId)> = trigger_rows
+        .iter()
+        .flatten()
+        .filter(|row| row.spell.is_some())
+        .map(|row| (row.at, row.object))
+        .collect();
+    let checked_refs: Vec<(RefV1, &'static str)> = refs
+        .iter()
+        .filter(|(r, region)| match r.class {
+            ClassV1::Event(e) => row_spells.contains(&(e, r.object)),
+            _ => *region == "live" && detached_paid(r).is_none(),
+        })
+        .map(|(r, _)| (r.clone(), "live"))
+        .collect();
+    let hand = same_name_hand_v1(state, &projection, &checked_refs, opp);
     if hand.seam.is_some() {
         return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_HAND_DETAIL));
     }
@@ -1915,20 +1923,16 @@ fn export_versioned(
     };
 
     let bounds = projection.batch_bounds(input.marks);
-    for (r, region) in &refs {
-        if *region == "live"
-            && detached_paid(r).is_none()
-            && !hand.reveal_refuses(r)
-            && batch_twin_v1(state, &projection, &bounds, r).is_some()
-        {
+    for (r, _) in &checked_refs {
+        if !hand.reveal_refuses(r) && batch_twin_v1(state, &projection, &bounds, r).is_some() {
             return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
         }
     }
 
     // R1b (a name-level, public-event predicate), then R1 and R2. A
     // reference the reveal-triggered rule refused takes none of them.
-    for (r, region) in &refs {
-        if *region != "live" || detached_paid(r).is_some() || hand.reveal_refuses(r) {
+    for (r, _) in &checked_refs {
+        if hand.reveal_refuses(r) {
             continue;
         }
         for &g in &r.generations {
@@ -1968,12 +1972,8 @@ fn export_versioned(
             }
         }
     }
-    for (r, region) in &refs {
-        if *region != "live"
-            || detached_paid(r).is_some()
-            || projection.tracked(r.object)
-            || hand.reveal_refuses(r)
-        {
+    for (r, _) in &checked_refs {
+        if projection.tracked(r.object) || hand.reveal_refuses(r) {
             continue;
         }
         if pinned_untracked.contains(&r.object) || paid_tomb(r) {
@@ -2376,14 +2376,21 @@ fn export_versioned(
     };
     let mut continuation = continuation_links(state, &projection);
     // The rows of a delayed trigger keep a spell only if V followed it from the
-    // stack through public zones. The import would stop at any other row.
+    // stack through public zones. The import would stop at any other row. A
+    // spell that the reveal rule refused has no span to follow: its rows stay
+    // unlinked, and the export is refused at its end.
     let mut trigger_sources = Vec::new();
     let mut trigger_spells = BTreeSet::new();
-    for TriggerRowV1 { at, object, spell } in delayed_trigger_rows_v1(state)? {
+    for TriggerRowV1 { at, object, spell } in trigger_rows? {
         let Some(g) = spell else {
             trigger_sources.push((at, object));
             continue;
         };
+        let row = ClassV1::Event(at);
+        let mut refused = hand.reveal.iter();
+        if refused.any(|r| r.class == row && r.object == object) {
+            continue;
+        }
         let followed = projection.tracked_at(object, g).is_some_and(|span| {
             projection
                 .public_path_from_stack(state, object, span)
@@ -2393,14 +2400,6 @@ fn export_versioned(
             return Err(refuse(RefusalCodeV1::R1, R1_DELAYED_TRIGGER_DETAIL));
         }
         trigger_spells.insert((at, object));
-    }
-    // Nor may such a link say which of two equal cards the spell was, if V
-    // can't tell. This is the test every live reference takes.
-    if refs.iter().any(|(r, _)| {
-        matches!(r.class, ClassV1::Event(e) if trigger_spells.contains(&(e, r.object)))
-            && batch_twin_v1(state, &projection, &bounds, r).is_some()
-    }) {
-        return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
     }
     continuation.extend(trigger_spells);
     let linkable = |r: &RefV1| -> bool {
