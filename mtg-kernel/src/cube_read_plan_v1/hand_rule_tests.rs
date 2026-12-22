@@ -29,7 +29,7 @@ impl GamePilot for HaltsBySeed {
 
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         let mut pilot = FixturePilot::natural();
-        if spec.action_seed % 8 == 0 {
+        if spec.action_seed.is_multiple_of(8) {
             pilot.halt_episodes.insert(spec.episode);
         }
         pilot.play(spec, caps)
