@@ -104,3 +104,31 @@ fn public_selected_counters_are_full_width_and_dto_tampering_is_not_authority() 
         assert!(crate::spinner_public_v54::validate(&state, &forged).is_err());
     }
 }
+
+/// A public form lists each kind of continuous source once, even when its
+/// caller has no frame open.
+#[test]
+fn a_public_form_lists_each_continuous_source_once_both_seats() {
+    use crate::continuous_source_frame_v1::tallied;
+    let memorial = crate::controlled_creature_grants_v1::MEMORIAL.keywords.0;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_for(actor);
+        let own = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        let other = put(
+            &mut state,
+            actor.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        put(&mut state, actor, "Akroma's Memorial", Zone::Battlefield);
+        for (id, keyword_bits) in [(own, memorial), (other, 0)] {
+            for checked in [false, true] {
+                let (framed, tally) = tallied(|| super::form_inner(&state, id, checked).unwrap());
+                assert_eq!(tally.unframed, 0);
+                assert!((1..=6).contains(&tally.collected), "{tally:?}");
+                assert_eq!(framed.keyword_bits, keyword_bits);
+                assert_eq!(framed, super::form_unframed(&state, id, checked).unwrap());
+            }
+        }
+    }
+}

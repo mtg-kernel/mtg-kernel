@@ -2857,6 +2857,10 @@ mod tests {
     }
 
     #[test]
+    #[cfg_attr(
+        feature = "standard-magezero-fixtures",
+        ignore = "FlatV2 refuses the attack count that Standard and Eternal games record (#1171)"
+    )]
     fn prepared_and_manifest_bound_updates_abort_unchanged_and_retry_exactly() {
         let (manifest, payload) = common_model_snapshot_paths_v1();
         let config = burn_config_v1(2);

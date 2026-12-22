@@ -23,7 +23,8 @@ use crate::card_def::KERNEL_CARDDB_HASH;
 use crate::cube_draft_v1::{game_decision_counter, Deck, GameCaps, GameEnd};
 use crate::cube_read_plan_v1::{sha256_hex, to_canonical_compact_json};
 use crate::cube_seat_v1::{
-    AttemptOutcome, AttemptSpec, GamePilot, PilotSampleCounts, UniformPilot,
+    AttemptOutcome, AttemptSpec, ByNamePilot, ByNameReset, GamePilot, PilotSampleCounts,
+    UniformPilot,
 };
 use crate::cube_training_driver_v1::{PilotPin, PilotProvider, TrainingDriverError};
 use crate::encoder_refusal_kind_v1::is_encoder_refusal_kind_v1;
@@ -599,6 +600,37 @@ impl<C: ByNameFastSessionCollector> D9GamePilot<C> {
         self.run_with_proof(spec, caps, sample_pilot_path, |request, proof| {
             self.collector.play_attempt_by_name(request, proof)
         })
+    }
+}
+
+impl<C: ByNameFastSessionCollector> ByNamePilot for D9GamePilot<C> {
+    /// Reads the status from the proof of this attempt's own reset. A deal over
+    /// the work bound fails a D9 reset, and the rule is set right after the
+    /// deal. So a proven attempt is confirmed even if it stops before its first
+    /// decision, and [`ByNameReset::OpeningWorkBound`] never occurs.
+    fn play_by_name(
+        &self,
+        spec: &AttemptSpec<'_>,
+        caps: &GameCaps,
+        sample_pilot_path: bool,
+    ) -> Result<(AttemptOutcome, ByNameReset), String> {
+        let (outcome, proof) = self.play_by_name_with_proof(spec, caps, sample_pilot_path);
+        let status = match proof {
+            None => ByNameReset::Unconfirmed,
+            Some(FastSessionResetProof {
+                hand_knowledge_by_name_v2: true,
+                hand_departures_by_name_v1: false,
+                ..
+            }) => ByNameReset::ConfirmedByNameV2,
+            Some(proof) => return Err(format!("the reset selected another hand rule: {proof:?}")),
+        };
+        if proof.map(|proof| proof.first_player_seat) != outcome.first_player_seat {
+            return Err(format!(
+                "the reset proved {proof:?}, but the outcome's first seat is {:?}",
+                outcome.first_player_seat
+            ));
+        }
+        Ok((outcome, status))
     }
 }
 
@@ -1581,5 +1613,217 @@ mod tests {
             ));
             assert_eq!(request.sample_pilot_path, sampled);
         }
+    }
+
+    /// Its first reset proves `proof` and later ones prove nothing. Every
+    /// attempt makes `decisions` decisions and stops with `end`, or panics if
+    /// there is none.
+    struct StubCollector {
+        pin: PilotPin,
+        proof: Mutex<Option<FastSessionResetProof>>,
+        starter: Option<usize>,
+        decisions: u64,
+        end: Option<GameEnd>,
+    }
+
+    impl FastSessionCollector for StubCollector {
+        fn pin(&self) -> &PilotPin {
+            &self.pin
+        }
+
+        fn play_attempt(&self, req: &FastSessionRequest) -> FastSessionOutcome {
+            req.decision_counter
+                .store(self.decisions, Ordering::Relaxed);
+            let Some(end) = self.end.clone() else {
+                panic!("fixture panic");
+            };
+            FastSessionOutcome::Finished {
+                decisions: self.decisions,
+                physical_decisions: None,
+                policy_steps: None,
+                end,
+                last_action_source: None,
+                first_player_seat: self.starter,
+                last_acting_seat: Some(req.seats[1]),
+                pilot_sample: req.sample_pilot_path.then(PilotSampleCounts::default),
+            }
+        }
+    }
+
+    impl ByNameFastSessionCollector for StubCollector {
+        fn play_attempt_by_name(
+            &self,
+            req: &FastSessionRequest,
+            proof: &mut Option<FastSessionResetProof>,
+        ) -> FastSessionOutcome {
+            assert_eq!(*proof, None);
+            *proof = self.proof.lock().unwrap().take();
+            self.play_attempt(req)
+        }
+    }
+
+    fn stub_pilot(
+        proof: Option<FastSessionResetProof>,
+        starter: Option<usize>,
+        decisions: u64,
+        end: Option<GameEnd>,
+    ) -> D9GamePilot<StubCollector> {
+        let pin = sample_pin();
+        let config =
+            D9PilotConfig::for_compiled_kernel(pin.clone(), D9DecodingMode::SampleTemp1Wide, 0.0);
+        let collector = StubCollector {
+            pin,
+            proof: Mutex::new(proof),
+            starter,
+            decisions,
+            end,
+        };
+        D9GamePilot::new(config, collector).unwrap()
+    }
+
+    fn natural_end(winner_seat: Option<usize>) -> Option<GameEnd> {
+        Some(GameEnd::Natural {
+            winner_seat,
+            reason: "game_over".to_owned(),
+        })
+    }
+
+    /// A D9 attempt has the status that its own reset proved, however it ends,
+    /// and that status fits its outcome.
+    #[test]
+    fn issue1342_a_d9_status_is_what_its_own_reset_proved() {
+        let deck = canonical_deck(&[card_id_by_name("Forest").unwrap(); 40]);
+        // The real collector has no known plain error after its reset, and no
+        // known panic before it. The stub stands in for both.
+        let error = Some(GameEnd::SessionError {
+            code: "d9_collector_error".to_owned(),
+            message: "fixture error".to_owned(),
+        });
+        let bound = Some(GameEnd::Terminal {
+            code: "fail_closed".to_owned(),
+            classification: "halted".to_owned(),
+            reason: "engine_halted:StepBoundExceeded:source:None".to_owned(),
+        });
+        for (seats, sampled) in [
+            ([2, 5], false),
+            ([2, 5], true),
+            ([5, 2], false),
+            ([5, 2], true),
+        ] {
+            let spec = AttemptSpec {
+                decks: [&deck, &deck],
+                seats,
+                episode: 0,
+                env_seed: 1,
+                action_seed: 2,
+            };
+            for (proven, decisions, end) in [
+                (true, 3, natural_end(Some(5))),
+                (true, 3, natural_end(None)),
+                (true, 3, error.clone()),
+                (true, 3, None),
+                (true, 0, bound.clone()),
+                (false, 0, error.clone()),
+                (false, 0, None),
+            ] {
+                let starter = proven.then_some(seats[0]);
+                let proof = starter.map(|first_player_seat| FastSessionResetProof {
+                    first_player_seat,
+                    hand_knowledge_by_name_v2: true,
+                    hand_departures_by_name_v1: false,
+                });
+                let (outcome, status) = stub_pilot(proof, starter, decisions, end.clone())
+                    .play_by_name(&spec, &GameCaps::default(), sampled)
+                    .unwrap();
+                let finished = end.is_some();
+                assert_eq!(
+                    outcome,
+                    AttemptOutcome {
+                        decisions,
+                        physical_decisions: None,
+                        policy_steps: None,
+                        end: end.unwrap_or(GameEnd::Panic {
+                            message: "fixture panic".to_owned(),
+                        }),
+                        last_action_source: None,
+                        first_player_seat: starter,
+                        last_acting_seat: (finished && decisions > 0).then_some(seats[1]),
+                        pilot_sample: (finished && sampled).then(PilotSampleCounts::default),
+                    }
+                );
+                let expected = if proven {
+                    ByNameReset::ConfirmedByNameV2
+                } else {
+                    ByNameReset::Unconfirmed
+                };
+                assert_eq!(status, expected, "{outcome:?}");
+                status.check(&outcome, seats).unwrap();
+            }
+        }
+    }
+
+    /// Evidence of another hand rule, of another starter or of an earlier
+    /// attempt gives no result.
+    #[test]
+    fn issue1342_a_d9_attempt_with_other_evidence_has_no_result() {
+        let deck = canonical_deck(&[card_id_by_name("Forest").unwrap(); 40]);
+        let seats = [2, 5];
+        let play = |pilot: &D9GamePilot<StubCollector>| {
+            let spec = AttemptSpec {
+                decks: [&deck, &deck],
+                seats,
+                episode: 0,
+                env_seed: 1,
+                action_seed: 2,
+            };
+            pilot.play_by_name(&spec, &GameCaps::default(), false)
+        };
+        let reset = |first_player_seat, hand_knowledge_by_name_v2, hand_departures_by_name_v1| {
+            FastSessionResetProof {
+                first_player_seat,
+                hand_knowledge_by_name_v2,
+                hand_departures_by_name_v1,
+            }
+        };
+        for proof in [
+            reset(2, true, true),
+            reset(2, false, false),
+            reset(2, false, true),
+        ] {
+            // An ordinary end, then a panic.
+            for end in [natural_end(Some(2)), None] {
+                assert_eq!(
+                    play(&stub_pilot(Some(proof), Some(2), 3, end)).unwrap_err(),
+                    format!("the reset selected another hand rule: {proof:?}")
+                );
+            }
+        }
+        let by_name = reset(2, true, false);
+        let elsewhere = reset(5, true, false);
+        for (proof, starter) in [
+            (Some(elsewhere), Some(2)),
+            (Some(by_name), None),
+            (None, Some(2)),
+        ] {
+            assert_eq!(
+                play(&stub_pilot(proof, starter, 3, natural_end(Some(2)))).unwrap_err(),
+                format!("the reset proved {proof:?}, but the outcome's first seat is {starter:?}")
+            );
+        }
+        // A panicked game has only the proof's starter, so the check of the
+        // status refuses the wrong one.
+        let (outcome, status) = play(&stub_pilot(Some(elsewhere), None, 3, None)).unwrap();
+        assert!(status.check(&outcome, seats).is_err());
+
+        // The second attempt of a pilot never has the proof of its first.
+        let pilot = stub_pilot(Some(by_name), Some(2), 3, natural_end(Some(2)));
+        assert_eq!(play(&pilot).unwrap().1, ByNameReset::ConfirmedByNameV2);
+        assert_eq!(
+            play(&pilot).unwrap_err(),
+            "the reset proved None, but the outcome's first seat is Some(2)"
+        );
+        let pilot = stub_pilot(Some(by_name), None, 0, None);
+        assert_eq!(play(&pilot).unwrap().1, ByNameReset::ConfirmedByNameV2);
+        assert_eq!(play(&pilot).unwrap().1, ByNameReset::Unconfirmed);
     }
 }
