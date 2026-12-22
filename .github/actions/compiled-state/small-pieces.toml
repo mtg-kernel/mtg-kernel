@@ -1,0 +1,8 @@
+# How a build that has a compiled state, or leaves one, compiles mtg-kernel.
+# With the usual 16 pieces nearly every change is in all of them; with this
+# many each module has its own. The build and the parts that run its tests
+# copy this file to a place Cargo reads: an environment variable cannot name
+# a package, and the other packages are to stay as in an ordinary build.
+[profile.release.package.mtg-kernel]
+incremental = true
+codegen-units = 4096

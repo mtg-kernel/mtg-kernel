@@ -34,7 +34,9 @@ runs:
     # rustc itself uses no state of another compiler, of other settings or of
     # other dependencies. It then compiles everything in small pieces, which
     # takes longer than an ordinary build. So a state comes with this list,
-    # and a build with another list does not take it.
+    # and a build with another list does not take it. It holds every variable
+    # and configuration that Cargo and rustc could read: one that makes no
+    # difference costs an ordinary build when it changes, no more.
     - name: List what a state depends on
       id: settings
       if: inputs.mode == 'save' || inputs.run != ''
@@ -43,9 +45,12 @@ runs:
       run: |
         {
           rustc -vV
-          env | grep -E '^(CARGO_PROFILE_|CARGO_INCREMENTAL=|CARGO_BUILD_RUSTFLAGS=|CARGO_ENCODED_RUSTFLAGS=|RUSTFLAGS=|COMPILED_STATE_)' | sort
-          sha256sum Cargo.lock Cargo.toml mtg-kernel/Cargo.toml mtg-kernel-json/Cargo.toml python/tools/run_rust_workspace_tests.py
-          cat .cargo/config.toml 2> /dev/null || echo "no .cargo/config.toml"
+          env | grep -E '^(CARGO|RUST)' | sort
+          sha256sum Cargo.lock Cargo.toml mtg-kernel/Cargo.toml mtg-kernel-json/Cargo.toml python/tools/run_rust_workspace_tests.py .github/actions/compiled-state/small-pieces.toml
+          for config in .cargo/config.toml "${CARGO_HOME:-$HOME/.cargo}/config.toml"; do
+            echo "$config:"
+            cat "$config" 2> /dev/null || echo none
+          done
         } > "$RUNNER_TEMP/compiled-state-settings.txt"
         cat "$RUNNER_TEMP/compiled-state-settings.txt"
     - name: Download the state main left
@@ -70,9 +75,11 @@ runs:
         # runs out of space fails, an ordinary one needs less.
         free=$(df -Pm . | awk 'NR == 2 { print $4 }')
         echo "$free MB free"
-        # Only the state's own folder, whatever else the archive may hold.
+        # Only the state's own folder, whatever else the archive may hold, and
+        # only if it does hold a state of the crate.
         if diff "$state/settings.txt" "$RUNNER_TEMP/compiled-state-settings.txt" && [ "$free" -ge 20000 ] &&
-          zstd -dc "$state/state.tar.zst" | tar -xf - -C target/release incremental; then
+          zstd -dc "$state/state.tar.zst" | tar -xf - -C target/release incremental &&
+          ls target/release/incremental/mtg_kernel-*/s-*/dep-graph.bin; then
           echo "restored=true" >> "$GITHUB_OUTPUT"
         else
           echo "::warning::no compiled state for this build, or no space for it; compiling everything"
@@ -89,6 +96,7 @@ runs:
         if [ "$RUNNER_OS" = Windows ]; then state=$(cygpath -u "$state"); fi
         mkdir -p "$state"
         cp "$RUNNER_TEMP/compiled-state-settings.txt" "$state/settings.txt"
+        ls target/release/incremental/mtg_kernel-*/s-*/dep-graph.bin
         du -sm target/release/incremental
         tar -cf - -C target/release incremental | zstd -T0 -3 -q -o "$state/state.tar.zst"
         ls -l "$state"
