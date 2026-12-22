@@ -242,16 +242,29 @@ impl Kit {
         ] {
             kit.files.insert(name, file(name));
         }
-        kit
+        kit.with_fitting_rules()
     }
 
     /// A rehearsal on the made-up Cube, for tests that play no real game.
     pub(super) fn made_up(base: &FrozenPlayPolicyV1, first: u64, count: u64) -> Self {
-        Self::playable(base, first, count, [100, 200])
+        Self::playable(base, first, count, [100, 200]).with_fitting_rules()
     }
 
-    /// The same with limits on the physical decisions and the policy steps. The
-    /// pool and the decks are the ones that the program itself would write.
+    /// The draft rules, but they ask for this deal in every phase, and for each
+    /// worker count that a test has.
+    fn with_fitting_rules(mut self) -> Self {
+        let mut rules = draft_rules();
+        for key in ["screen_count", "final_count"] {
+            rules[key] = self.deal["count"].clone();
+        }
+        rules["screen_workers"] = json!([1, 2, 4, 8, 12]);
+        self.files.insert("rules.json", canonical(&rules));
+        self
+    }
+
+    /// A rehearsal with the draft rules as they are, and with these limits on
+    /// the physical decisions and the policy steps. The pool and the decks are
+    /// the ones that the program itself would write.
     fn playable(
         base: &FrozenPlayPolicyV1,
         first: u64,
