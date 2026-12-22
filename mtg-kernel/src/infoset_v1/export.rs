@@ -117,6 +117,11 @@ pub(crate) const R1_SAME_NAME_BATCH_DETAIL: &str =
 pub(crate) const R1_SAME_NAME_HAND_DETAIL: &str =
     "a live reference names one of two same-name copies in the opponent's hand that V cannot tell apart";
 
+/// R1's detail for a delayed trigger that is due or waits, if a spell in its
+/// history rows has since been in a hidden zone (#1691).
+pub(crate) const R1_DELAYED_TRIGGER_DETAIL: &str =
+    "the history of a delayed trigger names a card that went to a hidden zone";
+
 /// R1's detail when the reveal-triggered moves-without-events rule
 /// (amendment 43.8 sections 7 and 8) is the sole test refusing the unit:
 /// the wire subclass `same_name_hand_reveal`, ineligible by definition, not
@@ -900,6 +905,17 @@ fn live_storm_markers_v1(
     Ok(markers)
 }
 
+/// The effects of triggers on the stack, resolving, or waiting to go there.
+fn waiting_effects_v1(state: &GameState) -> impl Iterator<Item = &crate::effect::EffectOp> + '_ {
+    let engine = &state.engine;
+    let stack = state
+        .stack
+        .iter()
+        .chain(engine.pending_effect.iter().map(|p| &p.resolving_item))
+        .filter_map(|row| row.inline_effect.as_ref());
+    stack.chain(engine.pending_triggers.iter().map(|t| &t.effect))
+}
+
 /// A waiting trigger of the monarch or the initiative names both its source and
 /// its exact history row, and that row holds the same binding once more. The
 /// source may have left since. Keep it in the row, or the two no longer agree
@@ -907,14 +923,8 @@ fn live_storm_markers_v1(
 fn live_designation_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
     use crate::effect::EffectOp::{ResolveInitiativeTrigger, ResolveMonarchTrigger};
     use crate::event::CommittedEvent::{InitiativeTrigger, MonarchTrigger};
-    let engine = &state.engine;
-    let stack = state
-        .stack
-        .iter()
-        .chain(engine.pending_effect.iter().map(|p| &p.resolving_item))
-        .filter_map(|row| row.inline_effect.as_ref());
-    let waiting = engine.pending_triggers.iter().map(|t| &t.effect);
-    stack.chain(waiting).filter_map(move |effect| {
+    let history = &state.engine.event_history;
+    waiting_effects_v1(state).filter_map(move |effect| {
         let (at, source, row) = match *effect {
             ResolveMonarchTrigger { binding } => (
                 binding.history_index,
@@ -929,8 +939,171 @@ fn live_designation_markers_v1(state: &GameState) -> impl Iterator<Item = (usize
             _ => return None,
         };
         let at = at as usize;
-        (engine.event_history.get(at) == Some(&row)).then_some((at, source.source))
+        (history.get(at) == Some(&row)).then_some((at, source.source))
     })
+}
+
+/// A card named by a history row that a delayed trigger is checked against.
+pub(crate) struct TriggerRowV1 {
+    at: usize,
+    object: ObjectId,
+    /// The card's generation on the stack. `None` if the waiting trigger names
+    /// the card itself.
+    spell: Option<u32>,
+}
+
+/// The history rows that the triggers of Portent, Arcane Denial and Standstill
+/// are checked against, from the moment a trigger is due until it is done. The
+/// rules compare the cards in these rows with each other and with the trigger.
+/// Refuses if they don't agree in this game: an export must not repair that.
+pub(crate) fn delayed_trigger_rows_v1(
+    state: &GameState,
+) -> Result<Vec<TriggerRowV1>, ExportErrorV1> {
+    use crate::eternal_cards_v1::owned_draws_v1::{denial, portent, standstill, JournalV1};
+    use crate::event::CommittedEvent as E;
+    use denial::JournalV1 as D;
+    use portent::JournalV1 as P;
+    use JournalV1::{DenialV1, PortentV1, StandstillV1};
+    let history = &state.engine.event_history;
+    let journal = |at: usize| match history.get(at) {
+        Some(E::EternalOwnedDrawV1 { journal }) => Some(&**journal),
+        _ => None,
+    };
+    let rows: Vec<(usize, &JournalV1)> = history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::EternalOwnedDrawV1])
+        .filter_map(|(at, _)| journal(at).map(|row| (at, row)))
+        .collect();
+    let published = |queued: usize| {
+        rows.iter().any(|(_, row)| {
+            matches!(row,
+                PortentV1(P::Published { queued_at, .. }) | DenialV1(D::Published { queued_at, .. })
+                    if *queued_at == queued)
+        })
+    };
+    let waits = |queued: usize| {
+        waiting_effects_v1(state)
+            .any(|e| portent::bound(e).or_else(|| denial::bound(e)) == Some(queued))
+    };
+    // A scheduled trigger is due until the next upkeep queued it and each of
+    // its abilities has left the stack.
+    let due = |scheduled: usize| {
+        let mut queued = rows
+            .iter()
+            .filter(|(_, row)| {
+                matches!(row,
+                    PortentV1(P::Queued { scheduled_at, .. }) | DenialV1(D::Queued { scheduled_at, .. })
+                        if *scheduled_at == scheduled)
+            })
+            .map(|(at, _)| *at)
+            .peekable();
+        queued.peek().is_none() || queued.any(|at| !published(at) || waits(at))
+    };
+    let disagree = || {
+        refuse(
+            RefusalCodeV1::R2,
+            "the history rows of a delayed trigger disagree",
+        )
+    };
+    let spell = |at: usize, source: &crate::state::StackSourceContractV4| TriggerRowV1 {
+        at,
+        object: source.source,
+        spell: Some(source.zone_change_count),
+    };
+    let mut out = Vec::new();
+    for &(at, row) in &rows {
+        match row {
+            PortentV1(P::Scheduled {
+                paid_at, source, ..
+            }) if due(at) => {
+                match journal(*paid_at) {
+                    Some(PortentV1(P::Paid { source: paid, .. })) if paid == source => {}
+                    _ => return Err(disagree()),
+                }
+                out.extend([spell(at, source), spell(*paid_at, source)]);
+            }
+            DenialV1(D::Scheduled {
+                paid_at,
+                target_at,
+                source,
+                ..
+            }) if due(at) => {
+                let (root, paid, target) = match journal(*paid_at) {
+                    Some(DenialV1(D::Paid { source, target, .. })) => (paid_at, source, target),
+                    Some(DenialV1(D::Rebound {
+                        paid_at: root,
+                        source,
+                        target,
+                        ..
+                    })) => (root, source, target),
+                    _ => return Err(disagree()),
+                };
+                let Some(DenialV1(D::Target {
+                    paid_at: chosen,
+                    source: countered,
+                    ..
+                })) = journal(*target_at)
+                else {
+                    return Err(disagree());
+                };
+                let same_target = matches!(target,
+                    crate::state::StackTargetContractV4::Object { object, zone_change_count, .. }
+                        if *object == countered.source
+                            && *zone_change_count == countered.zone_change_count);
+                if paid != source || chosen != paid_at || !same_target {
+                    return Err(disagree());
+                }
+                out.extend([
+                    spell(at, source),
+                    spell(*paid_at, countered),
+                    spell(*target_at, countered),
+                ]);
+                // The payment and every later change of the controller.
+                for &(at, row) in &rows {
+                    let bound = match row {
+                        DenialV1(D::Paid { source, .. }) if at == *root => source,
+                        DenialV1(D::Rebound {
+                            paid_at, source, ..
+                        }) if paid_at == root => source,
+                        _ => continue,
+                    };
+                    if (bound.source, bound.zone_change_count)
+                        != (source.source, source.zone_change_count)
+                    {
+                        return Err(disagree());
+                    }
+                    out.push(spell(at, source));
+                }
+            }
+            StandstillV1(standstill::JournalV1::Triggered {
+                cast_at,
+                cast,
+                source,
+            }) if waiting_effects_v1(state)
+                .any(|e| standstill::bound(e).is_some_and(|(bound, _)| bound == at)) =>
+            {
+                let receipt_at = cast_at.checked_sub(1).ok_or_else(disagree)?;
+                let agree = matches!(history.get(receipt_at),
+                    Some(E::PublishedCastIdentityV1 { receipt }) if receipt == cast)
+                    && matches!(history.get(*cast_at),
+                        Some(E::SpellCast { spell, .. }) if *spell == cast.spell);
+                if !agree {
+                    return Err(disagree());
+                }
+                out.extend([at, receipt_at, *cast_at].map(|at| TriggerRowV1 {
+                    at,
+                    object: cast.spell,
+                    spell: Some(cast.stack_zone_change_count),
+                }));
+                out.push(TriggerRowV1 {
+                    at,
+                    object: source.source,
+                    spell: None,
+                });
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 /// The exported state of one viewer at one decision.
@@ -2089,7 +2262,35 @@ fn export_versioned(
     } else {
         BTreeSet::new()
     };
-    let continuation = continuation_links(state, &projection);
+    let mut continuation = continuation_links(state, &projection);
+    // The rows of a delayed trigger keep a spell only if V followed it from the
+    // stack through public zones. The import would stop at any other row.
+    let mut trigger_sources = Vec::new();
+    let mut trigger_spells = BTreeSet::new();
+    for TriggerRowV1 { at, object, spell } in delayed_trigger_rows_v1(state)? {
+        let Some(g) = spell else {
+            trigger_sources.push((at, object));
+            continue;
+        };
+        let followed = projection.tracked_at(object, g).is_some_and(|span| {
+            projection
+                .public_path_from_stack(state, object, span)
+                .is_some()
+        });
+        if !followed {
+            return Err(refuse(RefusalCodeV1::R1, R1_DELAYED_TRIGGER_DETAIL));
+        }
+        trigger_spells.insert((at, object));
+    }
+    // Nor may such a link say which of two equal cards the spell was, if V
+    // can't tell. This is the test every live reference takes.
+    if refs.iter().any(|(r, _)| {
+        matches!(r.class, ClassV1::Event(e) if trigger_spells.contains(&(e, r.object)))
+            && batch_twin_v1(state, &projection, &bounds, r).is_some()
+    }) {
+        return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
+    }
+    continuation.extend(trigger_spells);
     let linkable = |r: &RefV1| -> bool {
         if matches!(r.class, ClassV1::Event(e) if continuation.contains(&(e, r.object))) {
             return true;
@@ -2243,6 +2444,7 @@ fn export_versioned(
     };
     let mut waiting_markers = live_storm_markers_v1(state, &projection)?;
     waiting_markers.extend(live_designation_markers_v1(state));
+    waiting_markers.extend(trigger_sources);
     // Amendment 43.5's tombstones are `H:<e>:<k>`: e numbers past every
     // event and history-like record, k counts them in walk order.
     let paid_e = (state.engine.event_history.len() + record_count_v1(&tagged)) as u32;
