@@ -75,7 +75,10 @@ env:
   # feature set is a full release build, and thin LTO with one codegen unit
   # made those builds most of a multi-hour run. Neither setting changes
   # program semantics (Rust never relaxes floating-point arithmetic).
-  CARGO_PROFILE_RELEASE_LTO: "false"
+  # It must be "off". With "false", Cargo still runs thin LTO across the
+  # crate's own 16 units: 488 of the 1,167 seconds that the workspace library
+  # test build took on hosted Linux (2026-12-22).
+  CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
