@@ -2251,6 +2251,20 @@ fn has_unexpired_absorbing_before(state: &GameState, link: ObjectLinkV4, before:
         })
 }
 
+/// Whether Absorbing Man's ability made `link` another copy after `after`.
+fn absorbed_again_after(state: &GameState, link: ObjectLinkV4, after: usize) -> bool {
+    state.engine.event_history[after..].iter().any(|ev| {
+        matches!(
+            ev,
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+                if matches!(
+                    journal.as_ref(),
+                    ProvenanceV1::AbsorbingCopyApplied { host, .. } if *host == link
+                )
+        )
+    })
+}
+
 /// Payment may be inspected after the host has left. Require a copy that
 /// was still active at payment and validate its original target and form.
 pub(crate) fn absorbing_form_at_payment(
@@ -4238,7 +4252,7 @@ pub(crate) fn validate_completed_copy(
                 // values from the Metamorph, or may hide them only now. And
                 // Absorbing Man may have copied another Golem since.
                 if prototyped != live_vals.prototyped
-                    && !donor_was_absorbing
+                    && !absorbed_again_after(state, donor_link, entry)
                     && !crate::eternal_pauper_pf2c_v1::has_prototype_mark(state, copy.copied.source)
                 {
                     return false;

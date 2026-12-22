@@ -4005,3 +4005,68 @@ fn cube_copies_aegis_copy_hides_absorbing_mans_prototype_values() {
         }
     }
 }
+
+/// Whether `save` loads. If not, the game stops.
+fn loads(save: &Value) -> bool {
+    let mut loaded: GameState = serde_json::from_value(save.clone()).unwrap();
+    match engine::advance_until_decision(&mut loaded) {
+        Decision::CastSpellOrPass { .. } => true,
+        Decision::Halted { .. } => false,
+        other => panic!("unexpected decision: {other:?}"),
+    }
+}
+
+/// The save of `state`, changed to say that `metamorph` copied a full Golem and not
+/// a prototyped one.
+fn save_with_a_full_golem(state: &GameState, metamorph: ObjectId) -> Value {
+    let mut state = state.clone();
+    state.objects.get_mut(metamorph).v4.effective_color_mask = 0;
+    let mut save = serde_json::to_value(&state).unwrap();
+    let mut receipts = 0;
+    for event in save["engine"]["event_history"].as_array_mut().unwrap() {
+        let Some(entry) = event.get_mut("MeddlingMageEntryV1") else {
+            continue;
+        };
+        for row in ["NoncastCopyPrepared", "MetamorphCopied"] {
+            if let Some(row) = entry["journal"].get_mut(row) {
+                let prototyped = &mut row["copy"]["values"]["prototyped"];
+                assert_eq!(*prototyped, true);
+                *prototyped = false.into();
+                receipts += 1;
+            }
+        }
+    }
+    assert_eq!(receipts, 2);
+    let marks = &mut save["eternal_v1"]["pf2c"]["prototyped_permanents"];
+    let marks = marks.as_array_mut().unwrap();
+    let before = marks.len();
+    marks.retain(|link| link["object"] != metamorph.0);
+    assert_eq!(marks.len(), before - 1);
+    save
+}
+
+/// A returned Metamorph copied Absorbing Man while he was a prototyped Golem. A
+/// save changed to say that he was a full one is refused, until he copies a full
+/// Golem himself.
+#[test]
+fn cube_copies_load_refuses_other_golem_values_than_absorbing_man_has() {
+    for actor in [P0, P1] {
+        let (mut state, man) = man_as_golem(actor, true);
+        let full = golem(&mut state, actor, false);
+        let opponent = actor.opponent();
+        pass_until(&mut state, |s| {
+            s.active_player == opponent && s.step == Step::Main1 && s.stack.is_empty()
+        });
+        let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Graveyard);
+        let reanimate = put(&mut state, opponent, "Reanimate", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::B], 0);
+        cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+        settle_choosing(&mut state, man);
+        next(&mut state);
+        is_golem(&state, metamorph, "Absorbing Man", (4, 4), true);
+        assert!(loads(&serde_json::to_value(&state).unwrap()));
+        assert!(!loads(&save_with_a_full_golem(&state, metamorph)));
+        assert_eq!(precombat_main_choices(&mut state, actor, full), [man]);
+        assert!(loads(&save_with_a_full_golem(&state, metamorph)));
+    }
+}
