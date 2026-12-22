@@ -296,7 +296,7 @@ jobs:
           MAC_SLOTS: ${{ vars.MTG_CI_MAC_SLOTS || '3' }}
           # Same tests and outcomes on Linux arm64 as hosted at b36c5aefe
           # (PR #876). Not here: groups that run Clippy with -D warnings
-          # (eternal-clippy, popular, trace, saved-input have x86-only code),
+          # (eternal-clippy, popular-clippy, trace, saved-input have x86-only code),
           # Eternal tests and examples (no arm64 parity check),
           # the workspace library tests (x86 state-hash and MXCSR pins; hosted
           # jobs of their own, never routed), cuda (four x86-only
@@ -503,6 +503,7 @@ jobs:
           - eternal
           - eternal-clippy
           - popular
+          - popular-clippy
           - cuda
           - native-store
           - native-store-1
@@ -517,7 +518,7 @@ jobs:
         # Popular runs only on Linux, so every set excludes it on Windows.
         # native-store-1 is a Windows-only part (see its step), so every Linux
         # set excludes it.
-        exclude: ${{ fromJSON((needs.detect-changes.outputs.scope == 'pr' || needs.detect-changes.outputs.scope == 'windows-pr') && '[{"os":"windows-2025","group":"popular"},{"os":"windows-2025","group":"standard"},{"os":"windows-2025","group":"eternal"},{"os":"windows-2025","group":"eternal-clippy"},{"os":"windows-2025","group":"cuda"},{"os":"windows-2025","group":"trace"},{"os":"windows-2025","group":"saved-input"},{"os":"windows-2025","group":"limited-store"},{"os":"ubuntu-24.04","group":"native-store-1"}]' || needs.detect-changes.outputs.scope == 'windows-complement' && '[{"os":"windows-2025","group":"popular"},{"os":"windows-2025","group":"workspace-targets"},{"os":"windows-2025","group":"native-store"},{"os":"windows-2025","group":"native-store-1"}]' || '[{"os":"windows-2025","group":"popular"},{"os":"ubuntu-24.04","group":"native-store-1"}]') }}
+        exclude: ${{ fromJSON((needs.detect-changes.outputs.scope == 'pr' || needs.detect-changes.outputs.scope == 'windows-pr') && '[{"os":"windows-2025","group":"popular"},{"os":"windows-2025","group":"popular-clippy"},{"os":"windows-2025","group":"standard"},{"os":"windows-2025","group":"eternal"},{"os":"windows-2025","group":"eternal-clippy"},{"os":"windows-2025","group":"cuda"},{"os":"windows-2025","group":"trace"},{"os":"windows-2025","group":"saved-input"},{"os":"windows-2025","group":"limited-store"},{"os":"ubuntu-24.04","group":"native-store-1"}]' || needs.detect-changes.outputs.scope == 'windows-complement' && '[{"os":"windows-2025","group":"popular"},{"os":"windows-2025","group":"popular-clippy"},{"os":"windows-2025","group":"workspace-targets"},{"os":"windows-2025","group":"native-store"},{"os":"windows-2025","group":"native-store-1"}]' || '[{"os":"windows-2025","group":"popular"},{"os":"windows-2025","group":"popular-clippy"},{"os":"ubuntu-24.04","group":"native-store-1"}]') }}
     # Linux groups use GitHub's hosted runners, which are free for this
     # public repository: the WSL runners can't be pinned to cores, so they
     # pause for any host reservation. Windows groups default to GitHub's
@@ -792,7 +793,7 @@ jobs:
           cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
 
       - name: Lint the Popular catalog
-        if: matrix.group == 'popular'
+        if: matrix.group == 'popular-clippy'
         env:
           # The plain library and the test crate cannot fit side by side.
           CARGO_BUILD_JOBS: "1"
@@ -812,12 +813,12 @@ jobs:
         run: |
           # Filters from the difference of the two --list outputs with
           # popular-202612-fixtures vs eternal-fixtures, both with m5-driver-fixtures.
-          cargo test --release --locked -p mtg-kernel --features popular-202612-fixtures,m5-driver-fixtures --lib -- \
+          python python/tools/run_rust_lib_filters.py --features popular-202612-fixtures,m5-driver-fixtures --lib \
             popular_ tablet copy_entry_v1::creature::tests:: \
             shuffle_blocked_gamble_stops_at_the_random_discard \
             a_revelation_turned_to_another_player_names_a_ceased_prepared_recall_again \
             a_spider_sense_turned_from_a_trigger_names_a_ceased_prepared_recall
-          cargo test --release --locked -p mtg-kernel --features popular-202612-fixtures,m5-driver-fixtures --test eternal_integration -- \
+          python python/tools/run_rust_lib_filters.py --features popular-202612-fixtures,m5-driver-fixtures --test eternal_integration \
             popular_ eternal_registry_follows_the_pauper_and_standard_ids \
             herald_preserves_the_gap_and_wide_announcements_for_march \
             deluge_spends_both_mine_units_and_keeps_the_unused_tablet_unit_restricted \
