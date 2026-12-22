@@ -2031,19 +2031,25 @@ fn link_could_have_card_def(state: &GameState, link: ObjectLinkV4, card_def: u16
 /// Such a copy of a card of the same name shows none of the values Saheeli's
 /// has.
 fn unrecorded_copy_possible(state: &GameState, link: ObjectLinkV4) -> bool {
-    let in_game = |name: &str| {
-        card_id_by_name(name).is_some_and(|card| {
-            state.objects.iter().any(|(object, live)| {
-                live.card_def == card
-                    || crate::standard_cards_v1::printing_beneath_copies(state, object) == card
-            })
+    ended_copy_possible(state, link)
+        || link_had_name(state, link, "Thespian's Stage")
+        || any_object_is(state, "Curie, Emergent Intelligence")
+}
+
+/// Whether such a copy can have ended while `link` stayed. Stage's and Curie's
+/// have no end, so only Shifting Woodland's or Assimilation Aegis's can.
+fn ended_copy_possible(state: &GameState, link: ObjectLinkV4) -> bool {
+    link_had_name(state, link, "Shifting Woodland") || any_object_is(state, "Assimilation Aegis")
+}
+
+/// Whether an object in any zone is a `name`, perhaps beneath a copy.
+fn any_object_is(state: &GameState, name: &str) -> bool {
+    card_id_by_name(name).is_some_and(|card| {
+        state.objects.iter().any(|(object, live)| {
+            live.card_def == card
+                || crate::standard_cards_v1::printing_beneath_copies(state, object) == card
         })
-    };
-    ["Thespian's Stage", "Shifting Woodland"]
-        .iter()
-        .any(|name| link_had_name(state, link, name))
-        || in_game("Assimilation Aegis")
-        || in_game("Curie, Emergent Intelligence")
+    })
 }
 
 /// The card that `link` entered as, if it left a receipt as an entry copy or a
@@ -2453,7 +2459,7 @@ fn donor_form_matches(
         if shows == card_def {
             reconstruct_face_at_entry(state, donor.object, shows_face, at) == Some(face_index)
         } else {
-            unrecorded_copy_possible(state, donor)
+            ended_copy_possible(state, donor)
         }
     };
     if same_incarnation

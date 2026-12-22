@@ -5221,6 +5221,10 @@ fn cube_copies_load_refuses_a_hidden_entry_copy_without_a_copy_that_hides_it() {
             save
         };
         assert!(!loads(&changed(&state)), "{actor:?}");
+        // Curie's copy would still be there.
+        let curie = "Curie, Emergent Intelligence";
+        put(&mut state, actor, curie, Zone::Hand);
+        assert!(!loads(&changed(&state)), "{actor:?}");
         put(&mut state, actor, "Assimilation Aegis", Zone::Hand);
         assert!(loads(&changed(&state)), "{actor:?}");
     }
