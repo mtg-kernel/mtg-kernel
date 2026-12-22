@@ -3351,6 +3351,66 @@ mod triggers_from_the_untap_step {
             });
         }
     }
+
+    /// A save from before this rule, with one ability left on the stack in the
+    /// untap step. Reflection of Kiki-Jiki copies a second one, and the token
+    /// turns over to its back face as it is made. After that nothing was put on
+    /// the stack in the untap step before either (#1559). So Staff of the
+    /// Storyteller's trigger waits, and `player` orders it with Delver's.
+    ///
+    /// The position is made by hand: the ability is activated in the main
+    /// phase, and the step is set back.
+    #[test]
+    fn an_old_save_that_makes_a_transformed_token_waits_for_the_upkeep() {
+        for player in SEATS {
+            let mut state = turn_of(player);
+            let [staff, delver] = ["Staff of the Storyteller", "Delver of Secrets"]
+                .map(|name| put(&mut state, player, name, Zone::Battlefield));
+            let [first, second] = [(); 2].map(|()| {
+                let fable = put(
+                    &mut state,
+                    player,
+                    "Fable of the Mirror-Breaker",
+                    Zone::Battlefield,
+                );
+                propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+                fable
+            });
+            settle(&mut state);
+            run_until(&mut state, priority_for(player));
+            pool(&mut state, player, &[ManaColor::R], 0);
+            act(&mut state, Action::ActivateAbility(first, 0));
+            let target = Target::Object(second);
+            match next(&mut state) {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&target), "{legal_targets:?}");
+                    act(&mut state, Action::ChooseTarget(target));
+                }
+                other => panic!("expected a creature to copy, got {other:?}"),
+            }
+            next(&mut state);
+            assert_eq!(on_the_stack(&state), [first]);
+            state.step = Step::Untap;
+
+            in_step(&mut state, |game| {
+                let decision = run_until(game, |state, decision| match decision {
+                    Decision::OrderTriggers { .. } => true,
+                    Decision::CastSpellOrPass { .. } => on_the_stack(state) != [first],
+                    _ => false,
+                });
+                // Without the fix the Staff's trigger is on the stack in the
+                // untap step.
+                assert_eq!((game.active_player, game.step), (player, Step::Upkeep));
+                orders(decision, player, &[staff, delver]);
+                assert!(game.stack.is_empty());
+            });
+            in_step(&mut state, |game| {
+                act(game, Action::OrderTriggers(vec![1, 0]));
+                to_the_main_phase(game, player);
+                assert_eq!(game.objects.get(staff).counters.charge, 1);
+            });
+        }
+    }
 }
 
 /// #1559. Whether it becomes day or night as a turn begins depends on the
@@ -3879,6 +3939,93 @@ mod day_and_night_as_a_turn_begins {
     #[test]
     fn brutal_cathar_waits_when_paradise_returns_after_a_skipped_turn() {
         cathar_and_delver_wait_together(true);
+    }
+
+    /// #1582. Dress Down kept Painter's Servant from choosing a color as it
+    /// entered. It phased out before Dress Down left, and now it phases in and
+    /// asks for the color in the untap step. Brutal Cathar has turned over by
+    /// then. Its trigger waits for the upkeep after the answer as well, and
+    /// `player` orders it with Delver's.
+    #[test]
+    fn brutal_cathar_waits_when_painters_servant_asks_for_its_color() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(player);
+            let [cathar, delver] = ["Brutal Cathar", "Delver of Secrets"]
+                .map(|name| put(&mut state, player, name, Zone::Battlefield));
+            let victims = two_victims(&mut state, player);
+            make_it(&mut state, Night);
+            let dress = put(&mut state, other, "Dress Down", Zone::Hand);
+            run_until(&mut state, priority_for(other));
+            pool(&mut state, other, &[ManaColor::U], 1);
+            act(&mut state, Action::CastSpell(dress));
+            settle(&mut state);
+            assert_eq!(state.objects.get(dress).zone, Zone::Battlefield);
+            let painter = put(&mut state, player, "Painter's Servant", Zone::Hand);
+            run_until(&mut state, priority_for(player));
+            pool(&mut state, player, &[], 2);
+            act(&mut state, Action::CastSpell(painter));
+            settle(&mut state);
+            assert_eq!(state.objects.get(painter).zone, Zone::Battlefield);
+            assert_eq!(state.objects.get(painter).v4.chosen_color, None);
+            phase_out_with_gates(&mut state, player, painter);
+            to_end_step(&mut state, player);
+            assert_eq!(state.objects.get(dress).zone, Zone::Graveyard);
+
+            run_until(&mut state, |state, decision| {
+                priority_for(other)(state, decision)
+                    && state.active_player == other
+                    && state.step == Step::Main1
+            });
+            shows(&state, cathar, Night);
+            cast_rings(&mut state, other, 2);
+            to_end_step(&mut state, other);
+            assert!(phased_out(&state, painter));
+
+            in_step(&mut state, |game| {
+                let decision = run_until(game, |_, decision| {
+                    matches!(decision, Decision::ChooseEffectOption { .. })
+                });
+                assert_eq!(
+                    decision,
+                    Decision::ChooseEffectOption {
+                        player,
+                        source: painter,
+                        option_count: 5,
+                    }
+                );
+                assert_eq!((game.active_player, game.step), (player, Step::Untap));
+                shows(game, cathar, Day);
+            });
+            in_step(&mut state, |game| {
+                act(game, Action::ChooseEffectOption(2));
+                let decision = run_until(game, |state, decision| {
+                    matches!(
+                        decision,
+                        Decision::OrderTriggers { .. } | Decision::ChooseTargets { .. }
+                    ) || upkeep_of(player)(state, decision)
+                });
+                // Without the fix Brutal Cathar asks for its target in the
+                // untap step.
+                assert_eq!((game.active_player, game.step), (player, Step::Upkeep));
+                let Decision::OrderTriggers {
+                    player: asked,
+                    pending,
+                } = decision
+                else {
+                    panic!("expected both triggers, got {decision:?}");
+                };
+                assert_eq!(asked, player);
+                let sources = pending
+                    .iter()
+                    .map(|trigger| trigger.source)
+                    .collect::<Vec<_>>();
+                assert_eq!(sources.len(), 2, "{sources:?}");
+                assert!(sources.contains(&cathar) && sources.contains(&delver));
+                act(game, Action::OrderTriggers(vec![1, 0]));
+                cathar_exiles_one(game, player, victims);
+            });
+        }
     }
 
     /// It is `time` when `player`'s Brutal Cathar phases out. While it is away

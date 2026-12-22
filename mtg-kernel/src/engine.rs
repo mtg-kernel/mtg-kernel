@@ -23874,7 +23874,8 @@ pub(crate) fn mid_resolution_deferring(state: &GameState) -> bool {
 ///
 /// A save from before this rule can have an ability on the stack in an untap
 /// step. That game plays on as it did: triggers are collected while anything is
-/// on the stack, and by `collect_and_queue_triggers` as the last one finishes.
+/// on the stack, and by `collect_and_queue_triggers` as the last one finishes,
+/// unless something turned over.
 fn collect_unless_untapping(state: &mut GameState) {
     if state.step == Step::Untap && state.stack.is_empty() {
         #[cfg(feature = "standard-magezero-fixtures")]
@@ -23888,6 +23889,24 @@ fn collect_and_queue_triggers(state: &mut GameState) {
     // A crossed interval collects nothing: no capture, sweep or placement.
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return;
+    }
+    // Nothing is put on the stack in an untap step (502.4). What a permanent
+    // causes by turning over there waits in the event log, and is collected
+    // with the upkeep's own triggers. Something else that happened in the step
+    // can bring us here before daybound permanents have turned over. The state
+    // check below would do that too late to wait, so it is done first.
+    if state.step == Step::Untap && state.stack.is_empty() {
+        #[cfg(feature = "standard-magezero-fixtures")]
+        crate::standard_keywords_v1::sync_day_night(state);
+        if crate::step_bound_v1::work_exceeded_v1(state)
+            || state
+                .engine
+                .event_log
+                .iter()
+                .any(|event| matches!(event, CommittedEvent::Transformed { .. }))
+        {
+            return;
+        }
     }
     if resolution_cast_v1::defer_triggers(state) {
         return;
@@ -40889,8 +40908,8 @@ fn apply_choose_optional_cost(
         apply_owned_optional_cost_choice(state, poc, choice)
     })?;
     // These answers end the resolution, and the advance loop collects what
-    // they caused. In an untap step it leaves that to the upkeep. Only a save
-    // from before that rule can be answered there, so it is collected here.
+    // they caused. In an untap step it leaves that to the upkeep. A save from
+    // before that rule can be answered there, so it is collected here.
     if finished
         && state.step == Step::Untap
         && state.stack.is_empty()
@@ -48933,6 +48952,10 @@ mod tests {
     /// step. As the last of it finishes, what it caused is collected in that
     /// step, as when the save was made. Here Glint Hawk enters, and then its
     /// own trigger ends with its sacrifice.
+    ///
+    /// The position is made by hand: Glint Hawk was cast in a main phase, and
+    /// the step is set back. No real save has that history. Nothing triggers on
+    /// the sacrifice either, so the test only sees that it is collected.
     #[test]
     fn an_old_save_finishes_its_stack_inside_the_untap_step() {
         let mut state = ready_game_in_main1(0);

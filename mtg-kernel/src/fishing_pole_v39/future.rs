@@ -583,6 +583,9 @@ fn an_untap_step_trigger_waits_for_the_upkeep_both_seats() {
 /// Fish enter and its trigger goes on the stack in the same step, as when the
 /// save was made. So the life is gained before Phyrexian Arena takes one in
 /// the upkeep, and a player at one life survives.
+///
+/// The position is made by hand: the step is set back from the upkeep. So the
+/// game's history already names an upkeep that a real save wouldn't have yet.
 #[test]
 #[cfg(all(
     feature = "limited-fdn-fixtures",
