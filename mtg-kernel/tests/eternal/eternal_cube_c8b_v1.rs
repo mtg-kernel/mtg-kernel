@@ -3750,3 +3750,77 @@ fn cube_copies_sneak_attacks_creature_keeps_its_haste_as_a_copy() {
         });
     }
 }
+
+/// Phyrexian Metamorph is the actor's own creature card while it is a copy of
+/// the opponent's Bonder's Ornament or Mogg Fanatic, also beneath a Saheeli
+/// copy. A new Cavern of Souls, Secluded Courtyard or Shared Triumph offers
+/// the same types as before the copy, and no type of the opponent's card. The
+/// chosen type then applies to the Metamorph after it returns to hand (#1310).
+#[test]
+fn cube_copies_creature_type_choice_still_offers_a_copying_metamorphs_types() {
+    use mtg_kernel::eternal_cards_v1::e3::cavern_type_options;
+
+    for (actor, donor, covered) in [P0, P1].into_iter().flat_map(|actor| {
+        ["Bonder's Ornament", "Mogg Fanatic"]
+            .into_iter()
+            .flat_map(move |donor| [false, true].map(|covered| (actor, donor, covered)))
+    }) {
+        for chooser in ["Cavern of Souls", "Secluded Courtyard", "Shared Triumph"] {
+            let (mut state, saheeli) = with_saheeli(actor);
+            let donor = put(&mut state, actor.opponent(), donor, Zone::Battlefield);
+            let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+            let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+            let own = cavern_type_options(&state, actor);
+            assert!(own.contains(&Subtype::Phyrexian));
+            assert!(own.contains(&Subtype::Elf));
+            assert!(!own.contains(&Subtype::Goblin));
+            let shapeshifter = own.iter().position(|ty| *ty == Subtype::Shapeshifter);
+            let shapeshifter = u16::try_from(shapeshifter.unwrap()).unwrap();
+            pool(&mut state, actor, &[ManaColor::U], 3);
+            cast(&mut state, metamorph, &[]);
+            settle_choosing(&mut state, donor);
+            assert_eq!(
+                state.objects.get(metamorph).card_def,
+                state.objects.get(donor).card_def
+            );
+            if covered {
+                saheeli_copies(&mut state, saheeli, metamorph, elves);
+            }
+            live_and_reloaded(state, |state| {
+                assert_eq!(cavern_type_options(state, actor), own);
+                let permanent = put(state, actor, chooser, Zone::Hand);
+                if chooser == "Shared Triumph" {
+                    pool(state, actor, &[ManaColor::W], 1);
+                    cast(state, permanent, &[]);
+                } else {
+                    next(state);
+                    act(state, Action::PlayLand(permanent));
+                }
+                settle_option(state, shapeshifter);
+                assert_eq!(zone(state, permanent), Zone::Battlefield);
+                event::propose_and_commit(state, ProposedEvent::zone_change(metamorph, Zone::Hand));
+                assert_eq!(
+                    state.objects.get(metamorph).card_def,
+                    id("Phyrexian Metamorph")
+                );
+                assert_eq!(cavern_type_options(state, actor), own);
+                if chooser == "Shared Triumph" {
+                    // Not copying anything, it is a 0/0 Shapeshifter.
+                    pool(state, actor, &[ManaColor::U], 3);
+                    cast(state, metamorph, &[]);
+                    settle_first(state);
+                    assert_eq!(zone(state, metamorph), Zone::Battlefield);
+                    assert_eq!(power_toughness(state, metamorph), (1, 1));
+                } else {
+                    // At 1 life only the land's blue mana can pay {U/P}.
+                    state.players[actor.index()].life = 1;
+                    pool(state, actor, &[], 3);
+                    cast(state, metamorph, &[]);
+                    settle_choosing(state, donor);
+                    assert_eq!(zone(state, metamorph), Zone::Battlefield);
+                    assert!(state.objects.get(permanent).tapped);
+                }
+            });
+        }
+    }
+}

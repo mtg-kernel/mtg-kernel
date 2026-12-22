@@ -5924,6 +5924,17 @@ pub(crate) fn archived_copy_printing(
         .then_some(physical)
 }
 
+/// The definition of `object` as its own card, beneath every copy effect on
+/// it. If an older save's records can't tell, the one it shows.
+pub(crate) fn printing_beneath_copies(state: &GameState, object: ObjectId) -> u16 {
+    let live = state.objects.get(object);
+    let host = crate::state::ObjectLinkV4 {
+        object,
+        zone_change_count: live.zone_change_count,
+    };
+    archived_copy_printing(state, host, live.card_def).unwrap_or(live.card_def)
+}
+
 /// What the one copy on `host` without a saved order was made over, `Some(None)`
 /// if there is no copy. `None` if several copies disagree.
 fn unordered_copy_printing(
