@@ -1712,18 +1712,14 @@ mod positions {
         /// when its ability triggered.
         fn check_answers_hide_the_source(mut self, bounce: &str) {
             let shown = card_stable(&self.state, self.source);
-            assert_eq!(shown["zone"], "battlefield");
+            assert_eq!(shown["zone"], json!(Zone::Battlefield));
             for public_shroud in [true, false] {
                 self.state.public_shroud_v1 = public_shroud;
                 for then in [Then::Nothing, Then::MemoryJar] {
                     let at = format!("{:?}, {then:?}, {public_shroud}", self.chooser);
                     let [put_back, kept] = [true, false].map(|put_back| {
                         let state = self.choice(bounce, then, put_back);
-                        let reloaded: GameState =
-                            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-                        let records = payment_records(&state, self.chooser);
-                        assert_eq!(payment_records(&reloaded, self.chooser), records, "{at}");
-                        records
+                        records_and_reload(&state, self.chooser, &at)
                     });
                     assert_eq!(put_back, kept, "{at}");
                     // Two answers or more, from each of the three functions.
@@ -1734,6 +1730,17 @@ mod positions {
                 }
             }
         }
+    }
+
+    fn reload(state: &GameState) -> GameState {
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+    }
+
+    /// `player`'s answers, which are the same in a reload of the game.
+    fn records_and_reload(state: &GameState, player: PlayerId, at: &str) -> Vec<Value> {
+        let records = payment_records(state, player);
+        assert_eq!(payment_records(&reload(state), player), records, "{at}");
+        records
     }
 
     /// `active`'s first main phase. `chooser` has two creatures to choose from.
@@ -1795,15 +1802,27 @@ mod positions {
     }
 
     /// Delver asks its controller in their upkeep whether they reveal a card.
-    /// The variable-cast session doesn't show where Delver went either.
+    /// The variable-cast session doesn't show where Delver went either. The
+    /// human view has no text for this question.
     #[test]
     fn issue1687_a_yes_or_no_choice_hides_where_delver_of_secrets_went() {
         for chooser in [P0, P1] {
             let waiting = reanimated(chooser, "Delver of Secrets");
             let shown = card_stable(&waiting.state, waiting.source);
-            let states =
-                [true, false].map(|put_back| waiting.choice("Snap", Then::Nothing, put_back));
-            check_same_answers(&states, chooser, &shown, None, &format!("{chooser:?}"));
+            let [put_back, kept] = [true, false].map(|put_back| {
+                let state = waiting.choice("Snap", Then::Nothing, put_back);
+                let (observation, answers, _) = session_view(&state, chooser);
+                let (again, same_answers, _) = session_view(&reload(&state), chooser);
+                assert_eq!((again, &same_answers), (observation.clone(), &answers));
+                (observation, answers)
+            });
+            assert_eq!(put_back, kept, "{chooser:?}");
+            let (_, answers) = put_back;
+            assert_eq!(answers.len(), 2, "{chooser:?}: {answers:?}");
+            for answer in &answers {
+                let source = &answer["semantic"]["action"]["source"];
+                assert_eq!(source, &shown, "{chooser:?}");
+            }
             waiting.check_answers_hide_the_source("Snap");
         }
     }
@@ -1832,11 +1851,130 @@ mod positions {
                 propose_and_commit(&mut waiting.state, ProposedEvent::zone_change(source, zone));
                 let state = waiting.play_to_choice(waiting.state.clone());
                 let shown = card_stable(&state, source);
-                let records = payment_records(&state, chooser);
+                let records = records_and_reload(&state, chooser, &format!("{zone:?}"));
                 assert!(records.len() >= 6, "{zone:?}: {records:?}");
                 for record in &records {
                     assert_eq!(record["semantic"]["source"], shown, "{zone:?}");
                 }
+            }
+        }
+    }
+
+    /// `owner`'s Metamorphosis Fanatic has the ability of Jace, Vryn's Prodigy
+    /// from Agatha's Soul Cauldron: draw a card, then discard a card. The
+    /// opponent answers it with Unexpectedly Absent, so it draws the Fanatic.
+    /// Stops where `owner` may reveal the Fanatic for its miracle, before the
+    /// discard.
+    fn fanatic_draws_itself(owner: PlayerId) -> (GameState, ObjectId, ObjectId) {
+        let opponent = owner.opponent();
+        let mut state = game();
+        state.active_player = opponent;
+        state.priority_player = opponent;
+        let cauldron = put(
+            &mut state,
+            owner,
+            "Agatha's Soul Cauldron",
+            Zone::Battlefield,
+        );
+        let fanatic = put(
+            &mut state,
+            owner,
+            "Metamorphosis Fanatic",
+            Zone::Battlefield,
+        );
+        // Another creature that could get the counter.
+        put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
+        let jace = put(&mut state, owner, "Jace, Vryn's Prodigy", Zone::Graveyard);
+        let island = put(&mut state, owner, "Island", Zone::Hand);
+        run_until(&mut state, priority_for(owner));
+        act(&mut state, Action::ActivateAbility(cauldron, 0));
+        settle_with(&mut state, &[jace, fanatic]);
+        assert_eq!(state.objects.get(jace).zone, Zone::Exile);
+
+        let decision = run_until(&mut state, priority_for(owner));
+        let Decision::CastSpellOrPass {
+            activatable_abilities,
+            ..
+        } = decision
+        else {
+            panic!("expected priority, got {decision:?}");
+        };
+        let borrowed: Vec<u8> = activatable_abilities
+            .iter()
+            .filter(|(source, _)| *source == fanatic)
+            .map(|&(_, index)| index)
+            .collect();
+        let [borrowed] = borrowed[..] else {
+            panic!("expected Jace's ability: {activatable_abilities:?}");
+        };
+        act(&mut state, Action::ActivateAbility(fanatic, borrowed));
+
+        // Two white mana pay for X = 0 only.
+        run_until(&mut state, priority_for(opponent));
+        let absent = put(&mut state, opponent, "Unexpectedly Absent", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::W; 2], 0);
+        act(&mut state, Action::CastSpell(absent));
+        let decision = next(&mut state);
+        assert!(
+            matches!(decision, Decision::ChooseTargets { .. }),
+            "{decision:?}"
+        );
+        act(&mut state, Action::ChooseTarget(Target::Object(fanatic)));
+        run_until(&mut state, |state, _| {
+            state.objects.get(absent).zone == Zone::Graveyard
+        });
+        assert_eq!(state.players[owner.index()].library[0], fanatic);
+
+        run_until(&mut state, |_, decision| {
+            matches!(decision, Decision::ChooseEffectOption { player, source, option_count: 2 }
+                if *player == owner && *source == fanatic)
+        });
+        let pending = state.engine.pending_effect.as_ref().unwrap();
+        assert_eq!(pending.resolving_item.source, fanatic);
+        (state, fanatic, island)
+    }
+
+    /// The Fanatic's own ability waits for its discard, but the miracle
+    /// question is about the card in hand. Both answers name that card.
+    #[test]
+    fn issue1687_a_miracle_reveal_names_the_card_that_its_own_ability_drew() {
+        for owner in [P0, P1] {
+            let (state, fanatic, island) = fanatic_draws_itself(owner);
+            let shown = card_stable(&state, fanatic);
+            assert_eq!(shown["zone"], json!(Zone::Hand));
+            assert_eq!(shown["zone_change_count"], 2);
+            let records = records_and_reload(&state, owner, &format!("{owner:?}"));
+            // Two answers from each of the three functions.
+            assert_eq!(records.len(), 6, "{owner:?}: {records:?}");
+            for (at, record) in records.iter().enumerate() {
+                assert_eq!(record["semantic"]["source"], shown, "{owner:?}");
+                assert_eq!(record["semantic"]["option_index"], at % 2, "{owner:?}");
+            }
+
+            // Option 1 reveals the card, and its miracle triggers.
+            for reveal in [0, 1] {
+                let at = format!("{owner:?}, option {reveal}");
+                let mut state = state.clone();
+                act_and_reload(&mut state, Action::ChooseEffectOption(reveal));
+                let decision = next(&mut state);
+                let Decision::Discard {
+                    player, choices, ..
+                } = decision
+                else {
+                    panic!("{at}: expected the discard, got {decision:?}");
+                };
+                assert_eq!(player, owner, "{at}");
+                assert!(choices.contains(&fanatic), "{at}: {choices:?}");
+                act_and_reload(&mut state, Action::Discard(vec![island]));
+                assert_eq!(state.objects.get(island).zone, Zone::Graveyard, "{at}");
+                assert_eq!(state.objects.get(fanatic).zone, Zone::Hand, "{at}");
+                let waiting: Vec<ObjectId> = state.stack.iter().map(|item| item.source).collect();
+                let miracle = if reveal == 1 {
+                    vec![fanatic]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(waiting, miracle, "{at}");
             }
         }
     }

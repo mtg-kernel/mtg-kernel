@@ -8190,6 +8190,8 @@ fn feasible_core_policy_action_candidates_v5(
 /// - A ward payment has one rule for every zone, as
 ///   [`canonical_effect_rows_v1`] has it.
 /// - Any other ability's answers name a source in a public zone where it is.
+/// - A question that a later life of the same card asks isn't the ability's
+///   ([`later_life_asks_v1`]). It names that card where it is.
 ///
 /// This is for the public records only. The core rows keep the live reference,
 /// because FlatV1 and FlatV2 look the card up by it.
@@ -8217,7 +8219,7 @@ pub(crate) fn name_captured_source_v1<'a>(
         .filter_map(effect_source_mut_v1)
         .filter(|source| source.arena_id == ability.source.0)
         .peekable();
-    if sources.peek().is_none() {
+    if sources.peek().is_none() || later_life_asks_v1(state, ability.source) {
         return Ok(());
     }
     let captured = stack_source_ref(state, ability)?;
@@ -8227,8 +8229,52 @@ pub(crate) fn name_captured_source_v1<'a>(
     Ok(())
 }
 
+/// Whether the open question comes from what happens to `card` now, and not
+/// from its ability that is resolving. The driver asks such questions before
+/// the ability's own: the order in which cards go to a graveyard, a choice for
+/// a card that is entering, or whether to reveal a drawn card for its miracle.
+/// Only the card's owner or the player who puts it in is asked.
+fn later_life_asks_v1(state: &GameState, card: ObjectId) -> bool {
+    use crate::graveyard_order_v1 as graveyard_order;
+    use crate::linked_aura_operation_v1 as linked;
+    if graveyard_order::paused(state) || graveyard_order::has_saved_choice_v1(state) {
+        return true;
+    }
+    if linked::has_pending(state) {
+        return linked::pending_decision_source_v1(state) == Some(card)
+            && !resolving_effect_asks_linked_v1(state);
+    }
+    cfg!(feature = "eternal-fixtures")
+        && crate::eternal_cards_v1::e3::entry_choice_decision(state).is_some()
+}
+
+/// Whether the pending linked operation asks about damage, a new token, a
+/// graveyard replacement or what Aether Vial puts in. Such a question names
+/// the source of an ability, and not a card that is entering.
+fn resolving_effect_asks_linked_v1(state: &GameState) -> bool {
+    use crate::linked_aura_operation_v1::GeneralChoiceV36;
+    let linked = &state.engine.linked_aura_operation_v1;
+    let entry = linked.pending_meddling_mage_v1.as_ref();
+    let general = linked.pending_general_v36.as_ref();
+    linked.pending_hallow_v1.is_some()
+        || linked.pending_token_attachment_v48.is_some()
+        || entry
+            .map(|pending| &pending.choice)
+            .into_iter()
+            .chain(general.map(|pending| &pending.choice))
+            .any(|choice| match choice {
+                GeneralChoiceV36::HallowV1 { .. }
+                | GeneralChoiceV36::TokenEquipmentV48 { .. }
+                | GeneralChoiceV36::VialMetamorphV1 { .. } => true,
+                #[cfg(feature = "popular-202612-fixtures")]
+                GeneralChoiceV36::ExileOrderV1 { .. } => true,
+                GeneralChoiceV36::ShowAndTellV1 { choice, .. } => choice.physical.is_none(),
+                _ => false,
+            })
+}
+
 /// Whether `object` is in a hand, in a library or face down in exile, where
-/// not every player knows it.
+/// a player may not know it.
 fn is_in_hidden_zone_v1(state: &GameState, object: ObjectId) -> bool {
     state
         .objects
