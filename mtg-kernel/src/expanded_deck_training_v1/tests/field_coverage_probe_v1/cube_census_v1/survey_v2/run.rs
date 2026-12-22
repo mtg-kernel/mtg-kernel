@@ -725,8 +725,10 @@ mod tests {
 
     #[test]
     fn issue1342_survey_run_refuses_rows_that_do_not_fit_together() {
+        /// A game, what is wrong with its rows, and what the run says then.
+        type Wrong = (u64, fn(&mut Played), &'static str);
         let base = flat_v9_policy();
-        let edits: [(u64, fn(&mut Played), &str); 7] = [
+        let edits: [Wrong; 7] = [
             (
                 3,
                 |played| played.game["ledger_rows"] = json!(2),
