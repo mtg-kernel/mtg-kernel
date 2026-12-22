@@ -632,7 +632,7 @@ fn issue1683_an_additional_ability_with_a_fixed_amount_counts_the_cub() {
 
         game.set_mana(&[(G, 253)]);
         let only = Action::ActivateManaAbility(fanatic);
-        assert_eq!(game.taps(fanatic), [only.clone()]);
+        assert_eq!(game.taps(fanatic), std::slice::from_ref(&only));
         game.act(only);
         assert_eq!(game.mana(), pool(&[(G, 255)]));
         game.next();
@@ -690,7 +690,7 @@ fn issue1683_a_printed_cost_pays_if_the_granted_tap_has_no_room() {
         let ring = game.put("Sol Ring");
         let own = Action::ActivateManaAbility(urza);
         game.set_mana(&[(G, 254)]);
-        assert_eq!(game.taps(urza), [own.clone()]);
+        assert_eq!(game.taps(urza), std::slice::from_ref(&own));
         let mut tapped = game.copy();
         tapped.act(own.clone());
         assert_eq!(tapped.mana(), pool(&[(U, 1), (G, 255)]));
@@ -698,7 +698,7 @@ fn issue1683_a_printed_cost_pays_if_the_granted_tap_has_no_room() {
 
         game.set_mana(&[(G, 255)]);
         let action = Action::ActivateManaAbilityWithCostTarget(urza, U, ring);
-        assert_eq!(game.taps(urza), [action.clone()]);
+        assert_eq!(game.taps(urza), std::slice::from_ref(&action));
         game.next();
         let before = game.state.diagnostic_state_hash();
         assert!(engine::step(&mut game.state, own).is_err());
