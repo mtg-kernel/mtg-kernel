@@ -159,6 +159,38 @@ impl Game {
         panic!("the stack never emptied");
     }
 
+    /// Saheeli, Sublime Artificer makes the artifact `host` a copy of
+    /// `original` until the end of the turn. The mana pool is empty then.
+    fn copy_with_saheeli(&mut self, host: ObjectId, original: ObjectId) {
+        let saheeli = self.put("Saheeli, Sublime Artificer", Zone::Hand);
+        self.set_colorless(1);
+        let pool = &mut self.state.players[self.player.index()].mana_pool;
+        pool[ManaColor::U.pool_index()] = 1;
+        pool[ManaColor::R.pool_index()] = 1;
+        self.act(Action::CastSpell(saheeli));
+        self.resolve(host);
+        self.act(Action::ActivateAbility(saheeli, 0));
+        self.act(Action::ChooseTarget(Target::Object(host)));
+        self.resolve(original);
+        let card_def = |object| self.state.objects.get(object).card_def;
+        assert_eq!(card_def(host), card_def(original), "{}", self.label());
+        assert_eq!(self.mana(), [0; 6], "{}", self.label());
+    }
+
+    /// Liquimetal Coating makes `host` an artifact until the end of the turn.
+    fn coat(&mut self, host: ObjectId) {
+        let coating = self.put("Liquimetal Coating", Zone::Battlefield);
+        self.act(Action::ActivateAbility(coating, 0));
+        self.act(Action::ChooseTarget(Target::Object(host)));
+        self.resolve(host);
+    }
+
+    /// The restricted mana that floats in the player's pool.
+    fn restricted(&self) -> usize {
+        let seat = &self.state.players[self.player.index()];
+        seat.restricted_mana_pool.0.len()
+    }
+
     /// An action that isn't offered is refused and changes nothing.
     fn refuse(&mut self, action: Action) {
         self.next();
@@ -188,6 +220,7 @@ impl Game {
                         &action,
                         Action::ActivateManaAbility(id)
                             | Action::ActivateManaAbilityChoice(id, _)
+                            | Action::ActivateManaAbilityWithCostTarget(id, _, _)
                             if *id == source
                     ) =>
                 {
@@ -288,17 +321,7 @@ fn issue1651_a_copy_of_a_scion_has_its_ability() {
         game.state.objects.get_mut(ring).tapped = true;
         let label = game.label();
         assert!(game.taps(ring).is_empty(), "{label}");
-        let saheeli = game.put("Saheeli, Sublime Artificer", Zone::Hand);
-        game.set_colorless(1);
-        let pool = &mut game.state.players[game.player.index()].mana_pool;
-        pool[ManaColor::U.pool_index()] = 1;
-        pool[ManaColor::R.pool_index()] = 1;
-        game.act(Action::CastSpell(saheeli));
-        game.resolve(ring);
-        assert_eq!(game.mana(), [0; 6], "{label}");
-        game.act(Action::ActivateAbility(saheeli, 0));
-        game.act(Action::ChooseTarget(Target::Object(ring)));
-        game.resolve(scion);
+        game.copy_with_saheeli(ring, scion);
         assert_eq!(game.battlefield(SCION), [ring, scion], "{label}");
 
         let action = Action::ActivateManaAbility(ring);
@@ -307,6 +330,136 @@ fn issue1651_a_copy_of_a_scion_has_its_ability() {
         assert_eq!(game.mana(), colorless(1), "{label}");
         assert_eq!(game.battlefield(SCION), [scion], "{label}");
         assert_eq!(game.state.objects.get(ring).zone, Zone::Graveyard);
+    }
+}
+
+/// The first chapter of Urza's Saga gives it "{T}: Add {C}", and it keeps
+/// that as a copy of a Scion or Spawn. While it can be tapped, that ability
+/// makes the mana. Tapped, or a creature that came this turn, it has only the
+/// copied ability left and is sacrificed for that. Badgermole Cub adds {G}
+/// for the tap and nothing for the sacrifice.
+#[test]
+fn issue1651_a_tapped_saga_that_copies_a_scion_is_sacrificed() {
+    let green = ManaColor::G.pool_index();
+    for name in [SCION, SPAWN] {
+        for (tapped, new, cubs) in [
+            (true, false, 0),
+            (true, false, 1),
+            (false, true, 1),
+            (false, false, 0),
+            (false, false, 1),
+        ] {
+            for mut game in games() {
+                let saga = game.put("Urza's Saga", Zone::Hand);
+                game.act(Action::PlayLand(saga));
+                game.resolve(saga);
+                assert_eq!(game.taps(saga), [Action::ActivateManaAbility(saga)]);
+                let token = game.put(name, Zone::Battlefield);
+                game.coat(saga);
+                game.copy_with_saheeli(saga, token);
+                for _ in 0..cubs {
+                    game.put("Badgermole Cub", Zone::Battlefield);
+                }
+                let live = game.state.objects.get_mut(saga);
+                live.tapped = tapped;
+                live.summoning_sick = new;
+                let label = format!(
+                    "{name}, tapped {tapped}, new {new}, {cubs} Cubs, {}",
+                    game.label()
+                );
+                let action = Action::ActivateManaAbility(saga);
+                let mut made = colorless(0);
+                if !tapped && !new {
+                    assert_eq!(game.taps(saga), [action.clone()], "{label}");
+                    game.act(action.clone());
+                    made = colorless(1);
+                    made[green] = cubs;
+                    assert_eq!(game.mana(), made, "{label}");
+                    assert!(game.state.objects.get(saga).tapped, "{label}");
+                    assert!(game.battlefield(name).contains(&saga), "{label}");
+                }
+                assert_eq!(game.taps(saga), [action.clone()], "{label}");
+                game.act(action.clone());
+                made[ManaColor::C.pool_index()] += 1;
+                assert_eq!(game.mana(), made, "{label}");
+                assert_eq!(game.battlefield(name), [token], "{label}");
+                assert_eq!(game.state.objects.get(saga).zone, Zone::Graveyard);
+                game.refuse(action);
+            }
+        }
+    }
+}
+
+/// Katilda gives Urza "{T}: Add {U}", and Urza can also tap an untapped
+/// artifact for {U}. While Urza can be tapped, Katilda's ability makes the
+/// mana. Once Urza is tapped, or if Urza came this turn, an artifact pays.
+#[test]
+fn issue1651_a_tapped_urza_with_katilda_taps_an_artifact() {
+    let blue = ManaColor::U.pool_index();
+    for (tapped, new) in [(true, false), (false, true), (false, false)] {
+        for mut game in games() {
+            game.put("Katilda, Dawnhart Prime", Zone::Battlefield);
+            let urza = game.put("Urza, Lord High Artificer", Zone::Battlefield);
+            let ring = game.put("Sol Ring", Zone::Battlefield);
+            let live = game.state.objects.get_mut(urza);
+            live.tapped = tapped;
+            live.summoning_sick = new;
+            let label = format!("tapped {tapped}, new {new}, {}", game.label());
+            let own = Action::ActivateManaAbility(urza);
+            let mut made = 0;
+            if !tapped && !new {
+                assert_eq!(game.taps(urza), [own.clone()], "{label}");
+                game.act(own.clone());
+                made = 1;
+                assert_eq!(game.mana()[blue], made, "{label}");
+                assert!(game.state.objects.get(urza).tapped, "{label}");
+                assert!(!game.state.objects.get(ring).tapped, "{label}");
+            }
+            let action = Action::ActivateManaAbilityWithCostTarget(urza, ManaColor::U, ring);
+            assert_eq!(game.taps(urza), [action.clone()], "{label}");
+            game.refuse(own);
+            game.act(action);
+            assert_eq!(game.mana()[blue], made + 1, "{label}");
+            assert!(game.state.objects.get(ring).tapped, "{label}");
+            assert!(game.taps(urza).is_empty(), "{label}");
+        }
+    }
+}
+
+/// The mana of these three is restricted, but as a copy of a Scion or Spawn
+/// they make ordinary mana. The sacrifice ends the copy. That restricts
+/// neither the new mana nor what was floating before: two ordinary mana, and
+/// one restricted mana from another Powerstone.
+#[test]
+fn issue1651_a_sacrificed_copy_restricts_no_mana() {
+    for name in [SCION, SPAWN] {
+        for host in [
+            "The Mightstone and Weakstone",
+            "Powerstone Token",
+            "Mishra's Workshop",
+        ] {
+            for mut game in games() {
+                let source = game.put(host, Zone::Battlefield);
+                let token = game.put(name, Zone::Battlefield);
+                game.coat(source);
+                game.copy_with_saheeli(source, token);
+                let label = format!("{name}, {host}, {}", game.label());
+                let wail = game.put("Warping Wail", Zone::Hand);
+                assert!(!game.castable(wail), "{label}");
+                game.set_colorless(2);
+                let powerstone = game.put("Powerstone Token", Zone::Battlefield);
+                game.act(Action::ActivateManaAbility(powerstone));
+                assert_eq!(game.mana(), colorless(2), "{label}");
+                assert_eq!(game.restricted(), 1, "{label}");
+                assert!(game.castable(wail), "{label}");
+
+                game.act(Action::ActivateManaAbility(source));
+                assert_eq!(game.battlefield(name), [token], "{label}");
+                assert_eq!(game.mana(), colorless(3), "{label}");
+                assert_eq!(game.restricted(), 1, "{label}");
+                assert!(game.castable(wail), "{label}");
+            }
+        }
     }
 }
 
@@ -348,8 +501,9 @@ fn issue1651_a_sacrificed_scion_is_not_tapped_for_mana() {
     }
 }
 
-/// Paying for a spell never sacrifices a Scion unasked. The player makes the
-/// mana first, and then the spell can be cast.
+/// Paying for a spell never sacrifices a Scion unasked. Without other mana
+/// the spell can't be cast until the player sacrifices the Scion. With an
+/// Island the spell is paid automatically, and the Scion stays.
 #[test]
 fn issue1651_an_automatic_payment_leaves_a_scion_alone() {
     for mut game in games() {
@@ -357,7 +511,20 @@ fn issue1651_an_automatic_payment_leaves_a_scion_alone() {
         let ring = game.put("Sol Ring", Zone::Hand);
         let label = game.label();
         assert!(!game.castable(ring), "{label}");
+        let mut other = Game {
+            state: game.state.clone(),
+            ..game
+        };
         game.act(Action::ActivateManaAbility(scion));
         assert!(game.castable(ring), "{label}");
+
+        let island = other.put("Island", Zone::Battlefield);
+        assert!(other.castable(ring), "{label}");
+        other.act(Action::CastSpell(ring));
+        other.resolve(ring);
+        assert!(other.state.objects.get(island).tapped, "{label}");
+        assert_eq!(other.battlefield("Sol Ring"), [ring], "{label}");
+        assert_eq!(other.battlefield(SCION), [scion], "{label}");
+        assert_eq!(other.mana(), [0; 6], "{label}");
     }
 }
