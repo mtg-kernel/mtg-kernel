@@ -8098,7 +8098,9 @@ pub fn legal_action_candidates_v5(
     decision: &PolicyDecisionV5,
     state: &GameState,
 ) -> Result<Vec<PolicyLegalActionCandidateV5>> {
-    legal_action_records_v5(core_policy_action_candidates_v5(decision, state)?)
+    let mut core = core_policy_action_candidates_v5(decision, state)?;
+    name_ward_source_as_triggered_v1(state, core.iter_mut().map(|row| &mut row.semantic))?;
+    legal_action_records_v5(core)
 }
 
 /// The legal actions a policy is offered at `decision`: the original
@@ -8177,7 +8179,54 @@ fn feasible_core_policy_action_candidates_v5(
             _ => true,
         });
     }
+    name_ward_source_as_triggered_v1(state, core.iter_mut().map(|row| &mut row.semantic))?;
     Ok(core)
+}
+
+/// Names the source of a ward payment's answers as the trigger captured it.
+/// The payer must not learn from their own answers where the creature went:
+/// after a bounce and Brainstorm, only its owner knows whether it is in their
+/// hand or library. One rule for every zone, as [`canonical_effect_rows_v1`]
+/// has it. This is for the public records only. The core rows keep the live
+/// reference, because FlatV1 and FlatV2 look the card up by it.
+fn name_ward_source_as_triggered_v1<'a>(
+    state: &GameState,
+    rows: impl Iterator<Item = &'a mut ActionSemanticV1>,
+) -> Result<()> {
+    use crate::effect::EffectOp;
+
+    let Some(ward) = state
+        .engine
+        .pending_effect
+        .as_ref()
+        .map(|pending| &pending.resolving_item)
+        .filter(|item| {
+            matches!(
+                item.inline_effect,
+                Some(
+                    EffectOp::CounterUnlessPaysGeneric { .. }
+                        | EffectOp::CounterUnlessPaysLife { .. }
+                        | EffectOp::CounterUnlessPaysLifeWithChoice { .. }
+                        | EffectOp::CounterUnlessDiscardsCard { .. }
+                        | EffectOp::CounterUnlessCollectsEvidence { .. }
+                )
+            )
+        })
+    else {
+        return Ok(());
+    };
+    let mut sources = rows
+        .filter_map(effect_source_mut_v1)
+        .filter(|source| source.arena_id == ward.source.0)
+        .peekable();
+    if sources.peek().is_none() {
+        return Ok(());
+    }
+    let captured = stack_source_ref(state, ward)?;
+    for source in sources {
+        *source = captured.clone();
+    }
+    Ok(())
 }
 
 fn legal_action_records_v5(
@@ -8803,7 +8852,8 @@ pub fn legal_action_candidates_v1(
     decision: &SurfaceDecision,
     state: &GameState,
 ) -> Result<Vec<LegalActionCandidateV1>> {
-    let core = core_surface_action_candidates_v1(decision, state)?;
+    let mut core = core_surface_action_candidates_v1(decision, state)?;
+    name_ward_source_as_triggered_v1(state, core.iter_mut().map(|row| &mut row.semantic))?;
     let out = core
         .into_iter()
         .enumerate()
@@ -9498,7 +9548,9 @@ fn core_surface_action_candidates_fake_scoped_v50(
                 // incarnation its trigger showed (`ward_payments`), never by
                 // a zone it has since moved to: a bounced source put back
                 // into its owner's library (Brainstorm) stays hidden. Every
-                // other mode keeps the current reference.
+                // other mode keeps the current reference in these rows. The
+                // public records replace it for every ward cost
+                // (`name_ward_source_as_triggered_v1`).
                 let ward = matches!(
                     purpose,
                     crate::effect::EffectBooleanChoicePurpose::CounterUnlessPaysGeneric { .. }
