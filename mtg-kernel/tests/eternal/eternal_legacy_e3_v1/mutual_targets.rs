@@ -278,8 +278,9 @@ fn issue1346_a_missing_duplicate_or_conflicting_row_is_still_refused() {
     }
 }
 
-/// The lower Counterspell names the wrong controller for the one it targets.
-/// Nobody took control of that one, so the save isn't real.
+/// The lower Flusterstorm names the wrong controller for the one it targets.
+/// Nobody took control of that one, so the save isn't real. A Counterspell
+/// doesn't check the targets of the spell that it counters.
 #[test]
 fn issue1346_a_target_with_the_wrong_controller_is_still_refused() {
     let forge = |state: &GameState, lower: ObjectId| {
@@ -294,12 +295,6 @@ fn issue1346_a_target_with_the_wrong_controller_is_still_refused() {
         state
     };
     for caster in [P0, P1] {
-        let (mut state, [_, lower, _]) = mutual(caster, "Counterspell", "Counterspell");
-        act(&mut state, Action::Pass);
-        act(&mut state, Action::Pass);
-        assert!(!refused(&state, None));
-        assert!(refused(&forge(&state, lower), None));
-
         let (state, [_, lower, _]) = at_the_payment(caster);
         let answer = Some(Action::ChooseEffectBoolean(false));
         assert!(!refused(&state, answer.clone()));
