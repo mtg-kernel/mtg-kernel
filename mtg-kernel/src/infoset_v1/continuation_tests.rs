@@ -3056,6 +3056,19 @@ mod copied_permanent {
         panic!("\n{}", rows.join("\n"));
     }
 
+    /// Adds the rows of one case, or why it failed.
+    fn add_rows(rows: &mut Vec<String>, label: &str, run: impl FnOnce(&mut Vec<String>)) {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let Err(message) = catch_unwind(AssertUnwindSafe(|| run(rows))) else {
+            return;
+        };
+        let text = message
+            .downcast_ref::<String>()
+            .map_or("?", |text| text.as_str());
+        let text: String = text.chars().take(600).collect();
+        rows.push(format!("ROW {label} fails: {}", text.replace('\n', " | ")));
+    }
+
     /// For hosted runs only, not for a pull request: which cards keep a
     /// record that names them in a hand, so that the opponent's exports
     /// refuse? In some rows the card was a copy.
@@ -3077,32 +3090,34 @@ mod copied_permanent {
             (metamorph, four, Some(explosives)),
             (metamorph, four, Some(prism)),
         ] {
-            let theirs = ["Lightning Bolt", donor.unwrap_or("Island")];
-            let (mut state, lists) = deal(me, &[name, "Lotus Petal"], &theirs);
-            let mut picks = Vec::new();
-            if let Some(donor) = donor {
-                let donor = in_hand(&state, me.opponent(), donor);
-                put(&mut state, donor, Zone::Battlefield);
-                picks.push(donor);
-            }
-            let spell = in_hand(&state, me, name);
-            cast(&mut state, me, spell, mana, &picks);
-            put(&mut state, spell, Zone::Hand);
-            settle(&mut state, &[]);
-            cast_free(&mut state, me, "Lotus Petal");
-            float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
-            for viewer in BOTH {
-                let input = token_input(&state, viewer, &lists);
-                let mut results = std::collections::BTreeSet::new();
-                for (_, export) in EXPORT_MODES {
-                    results.insert(match export(&input) {
-                        Ok(_) => "exports".to_string(),
-                        Err(error) => random::refusal(&error, &input),
-                    });
+            add_rows(&mut rows, &format!("{name} as {donor:?}"), |rows| {
+                let theirs = ["Lightning Bolt", donor.unwrap_or("Island")];
+                let (mut state, lists) = deal(me, &[name, "Lotus Petal"], &theirs);
+                let mut picks = Vec::new();
+                if let Some(donor) = donor {
+                    let donor = in_hand(&state, me.opponent(), donor);
+                    put(&mut state, donor, Zone::Battlefield);
+                    picks.push(donor);
                 }
-                let label = donor.map_or(String::new(), |donor| format!(" as {donor}"));
-                rows.push(format!("ROW {name}{label}, {viewer:?}: {results:?}"));
-            }
+                let spell = in_hand(&state, me, name);
+                cast(&mut state, me, spell, mana, &picks);
+                put(&mut state, spell, Zone::Hand);
+                settle(&mut state, &[]);
+                cast_free(&mut state, me, "Lotus Petal");
+                float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                for viewer in BOTH {
+                    let input = token_input(&state, viewer, &lists);
+                    let mut results = std::collections::BTreeSet::new();
+                    for (_, export) in EXPORT_MODES {
+                        results.insert(match export(&input) {
+                            Ok(_) => "exports".to_string(),
+                            Err(error) => random::refusal(&error, &input),
+                        });
+                    }
+                    let label = donor.map_or(String::new(), |donor| format!(" as {donor}"));
+                    rows.push(format!("ROW {name}{label}, {viewer:?}: {results:?}"));
+                }
+            });
         }
         panic!("\n{}", rows.join("\n"));
     }
@@ -3120,36 +3135,39 @@ mod copied_permanent {
             &[bombardment, "Llanowar Elves"],
             &["Absorbing Man", bombardment],
         ] {
-            let (mut state, lists) = deal(me, mine, &["Lightning Bolt"]);
-            let cards: Vec<ObjectId> = mine.iter().map(|name| in_hand(&state, me, name)).collect();
-            for &card in &cards {
-                put(&mut state, card, Zone::Battlefield);
-            }
-            if mine[0] == "Absorbing Man" {
-                pass_turns(&mut state, 1, &cards[1..]);
-            }
-            let face = Target::Player(me.opponent());
-            act(&mut state, Action::ActivateAbility(cards[0], 0)).unwrap();
-            act(&mut state, Action::ChooseTarget(face)).unwrap();
-            advance_until_decision(&mut state);
-            let waiting = state.clone();
-            settle(&mut state, &[]);
-            for (when, mut state) in [("waits", waiting), ("has resolved", state)] {
-                float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
-                let mut results = std::collections::BTreeSet::new();
-                for viewer in BOTH {
-                    let input = token_input(&state, viewer, &lists);
-                    for (_, export) in EXPORT_MODES {
-                        results.insert(match export(&input) {
-                            Ok(_) => "exports".to_string(),
-                            Err(error) => random::refusal(&error, &input),
-                        });
-                    }
+            add_rows(&mut rows, &mine.join(" with "), |rows| {
+                let (mut state, lists) = deal(me, mine, &["Lightning Bolt"]);
+                let cards: Vec<ObjectId> =
+                    mine.iter().map(|name| in_hand(&state, me, name)).collect();
+                for &card in &cards {
+                    put(&mut state, card, Zone::Battlefield);
                 }
-                let life = state.players[me.opponent().index()].life;
-                let cards = mine.join(" with ");
-                rows.push(format!("ROW {cards}, {when}, life {life}: {results:?}"));
-            }
+                if mine[0] == "Absorbing Man" {
+                    pass_turns(&mut state, 1, &cards[1..]);
+                }
+                let face = Target::Player(me.opponent());
+                act(&mut state, Action::ActivateAbility(cards[0], 0)).unwrap();
+                act(&mut state, Action::ChooseTarget(face)).unwrap();
+                advance_until_decision(&mut state);
+                let waiting = state.clone();
+                settle(&mut state, &[]);
+                for (when, mut state) in [("waits", waiting), ("has resolved", state)] {
+                    float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                    let mut results = std::collections::BTreeSet::new();
+                    for viewer in BOTH {
+                        let input = token_input(&state, viewer, &lists);
+                        for (_, export) in EXPORT_MODES {
+                            results.insert(match export(&input) {
+                                Ok(_) => "exports".to_string(),
+                                Err(error) => random::refusal(&error, &input),
+                            });
+                        }
+                    }
+                    let life = state.players[me.opponent().index()].life;
+                    let cards = mine.join(" with ");
+                    rows.push(format!("ROW {cards}, {when}, life {life}: {results:?}"));
+                }
+            });
         }
         panic!("\n{}", rows.join("\n"));
     }
@@ -3172,43 +3190,47 @@ mod copied_permanent {
             By::Metamorph,
         ] {
             for me in BOTH {
-                let Positions { games, lists, copy } = copy_positions(by, me, 1);
-                let mut state = games[0].1.clone();
-                crate::eternal_e5a_v1::phasing::phase_out(&mut state, copy);
-                settle(&mut state, &[]);
-                float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
-                let now = state.objects.get(copy);
-                let mut results = std::collections::BTreeSet::new();
-                for viewer in BOTH {
-                    let input = token_input(&state, viewer, &lists);
-                    for (_, export) in EXPORT_MODES {
-                        results.insert(match export(&input) {
-                            Ok(out) => {
-                                let new = number(&out, copy).map(|id| out.state.objects.get(id));
-                                let same = new.map(|new| (new.zone, new.card_def == now.card_def));
-                                format!("exports, zone and card: {same:?}")
-                            }
-                            Err(error) => random::refusal(&error, &input),
-                        });
+                add_rows(&mut rows, &format!("{by:?}, {me:?}"), |rows| {
+                    let Positions { games, lists, copy } = copy_positions(by, me, 1);
+                    let mut state = games[0].1.clone();
+                    crate::eternal_e5a_v1::phasing::phase_out(&mut state, copy);
+                    settle(&mut state, &[]);
+                    float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                    let now = state.objects.get(copy);
+                    let mut results = std::collections::BTreeSet::new();
+                    for viewer in BOTH {
+                        let input = token_input(&state, viewer, &lists);
+                        for (_, export) in EXPORT_MODES {
+                            results.insert(match export(&input) {
+                                Ok(out) => {
+                                    let new =
+                                        number(&out, copy).map(|id| out.state.objects.get(id));
+                                    let same =
+                                        new.map(|new| (new.zone, new.card_def == now.card_def));
+                                    format!("exports, zone and card: {same:?}")
+                                }
+                                Err(error) => random::refusal(&error, &input),
+                            });
+                        }
                     }
-                }
-                let turns = if by == By::AbsorbingMan { 1 } else { 2 };
-                let played = catch_unwind(AssertUnwindSafe(|| {
-                    check(&state, &lists, "phased out", Next::Turns(turns));
-                }));
-                let played = match &played {
-                    Ok(()) => "plays on",
-                    Err(message) => message
-                        .downcast_ref::<String>()
-                        .map_or("fails", |text| text.as_str()),
-                };
-                let played: String = played.chars().take(600).collect();
-                rows.push(format!(
-                    "ROW {by:?}, {me:?}, {} in {:?}: {results:?}, {}",
-                    shown(&state, copy),
-                    now.zone,
-                    played.replace('\n', " | "),
-                ));
+                    let turns = if by == By::AbsorbingMan { 1 } else { 2 };
+                    let played = catch_unwind(AssertUnwindSafe(|| {
+                        check(&state, &lists, "phased out", Next::Turns(turns));
+                    }));
+                    let played = match &played {
+                        Ok(()) => "plays on",
+                        Err(message) => message
+                            .downcast_ref::<String>()
+                            .map_or("fails", |text| text.as_str()),
+                    };
+                    let played: String = played.chars().take(600).collect();
+                    rows.push(format!(
+                        "ROW {by:?}, {me:?}, {} in {:?}: {results:?}, {}",
+                        shown(&state, copy),
+                        now.zone,
+                        played.replace('\n', " | "),
+                    ));
+                });
             }
         }
         panic!("\n{}", rows.join("\n"));
@@ -3270,6 +3292,9 @@ mod copied_permanent {
             ("Memory Lapse", 1),
             ("Engineered Explosives", 2),
             ("Pentad Prism", 1),
+            ("Pithing Needle", 2),
+            ("Meddling Mage", 1),
+            ("Walking Ballista", 1),
             ("Mishra's Factory", 1),
             ("Urza's Saga", 1),
         ];
