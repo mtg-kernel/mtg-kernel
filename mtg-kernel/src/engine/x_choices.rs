@@ -394,6 +394,16 @@ mod full_pool_tests {
                 // Six and seven each stop at the limit, without a last try.
                 assert!((2 * 16_384..40_000).contains(&usual), "{usual}");
                 assert_eq!((payer_sets, symbol_steps), (0, 0));
+                // A quote for seven alone searches to the end, as it always
+                // did. After such a long search it makes no last try either.
+                let method =
+                    finalized_cast_method(pending, pending.source_contract.cast_method, def);
+                let (paid, [usual, payer_sets, symbol_steps]) = crate::mana::count_work(|| {
+                    pending_cast_quote_v1(def, pending, method, false, 7, state).is_some()
+                });
+                assert!(!paid);
+                assert!(usual > 16_384, "{usual}");
+                assert_eq!((payer_sets, symbol_steps), (0, 0));
                 for count in [6, 7] {
                     let mut chosen = pending.clone();
                     chosen.set_selected_x_v59(count);
