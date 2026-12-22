@@ -31,6 +31,7 @@ import json
 import platform
 import re
 from pathlib import Path
+from statistics import median
 from typing import Callable, Iterable
 
 SECONDS_PATH = Path(__file__).with_name("rust_workspace_lib_seconds.json")
@@ -230,15 +231,39 @@ def table_entry(seconds: dict[str, float], source: str, threshold: float) -> dic
             "seconds": {name: round(value, 1) for name, value in sorted(seconds.items()) if value >= threshold}}
 
 
+def median_seconds(runs: list[Path]) -> dict[str, float]:
+    """One directory of part logs per run, or one unsplit job log per run."""
+    samples: dict[str, list[float]] = {}
+    for run in runs:
+        parts = []
+        times = {}
+        for path in sorted(run.glob("*.log")) if run.is_dir() else [run]:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+            if run.is_dir():
+                part = re.search(r"Running workspace library part (\d+)/(\d+):", text)
+                if not part or "test result: ok." not in text:
+                    raise ValueError(f"{path} is not a successful workspace library part")
+                parts.append(tuple(map(int, part.groups())))
+            measured = seconds_from_log(text.splitlines())
+            if times.keys() & measured.keys():
+                raise ValueError(f"Repeated tests in {run}")
+            times.update(measured)
+        if run.is_dir() and (not parts or sorted(parts) != [(i, len(parts)) for i in range(len(parts))]):
+            raise ValueError(f"{run} needs one log per part of a single run and system, got {parts}")
+        for name, seconds in times.items():
+            samples.setdefault(name, []).append(seconds)
+    return {name: median(values) for name, values in samples.items()}
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Refresh one system's times in rust_workspace_lib_seconds.json "
-                                                 "from a hosted job log of the unsplit workspace library tests")
-    parser.add_argument("log", type=Path)
+    parser = argparse.ArgumentParser(description="Refresh one system's median workspace library times")
+    parser.add_argument("runs", type=Path, nargs="+",
+                        help="One directory per run with all part logs for that system (*.log), or an unsplit job log")
     parser.add_argument("--system", required=True, choices=["Linux", "Windows"])
-    parser.add_argument("--source", required=True, help="Which job the log is, for the table")
+    parser.add_argument("--source", required=True, help="Run IDs for the table")
     parser.add_argument("--threshold", type=float, default=1.0)
     args = parser.parse_args()
-    seconds = seconds_from_log(args.log.read_text(encoding="utf-8", errors="replace").splitlines())
+    seconds = median_seconds(args.runs)
     table = json.loads(SECONDS_PATH.read_text(encoding="utf-8"))
     table["systems"][args.system] = table_entry(seconds, args.source, args.threshold)
     SECONDS_PATH.write_text(json.dumps(table, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")

@@ -438,7 +438,7 @@ class EvidenceTests(unittest.TestCase):
 
         def block(name):
             body = text[text.index(f"\n  {name}:\n"):]
-            return body[:body.index("\n    steps:\n")]
+            return body[:body.index("\n    steps:")]
 
         def groups(name):
             matrix = block(name).split("        group:\n", 1)[1]
@@ -453,7 +453,8 @@ class EvidenceTests(unittest.TestCase):
                          tuple(g for g in pr_lookup.RUST_TEST_GROUPS if g not in linux_excluded))
         self.assertIn("    name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})\n", block("rust-test-groups"))
         self.assertIn('"ubuntu-24.04"', block("rust-test-groups").split("        os: ", 1)[1].split("\n", 1)[0])
-        for other in ("rust-limited-groups", "rust-eternal-integration-parts", "rust-workspace-lib-parts"):
+        for other in ("rust-limited-groups", "rust-eternal-integration-parts", "rust-workspace-lib-parts",
+                      "rust-workspace-lib-parts-linux"):
             with self.subTest(job=other):
                 self.assertTrue(groups(other))
                 self.assertFalse(set(groups(other)) & set(pr_lookup.RUST_TEST_GROUPS))

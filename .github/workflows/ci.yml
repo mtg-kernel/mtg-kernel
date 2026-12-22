@@ -1812,7 +1812,7 @@ jobs:
 
   rust-tests:
     name: Rust tests (${{ matrix.os }})
-    needs: [detect-changes, rust-test-groups, limited-build, rust-limited-groups, eternal-integration-build, rust-eternal-integration-parts, eternal-integration-inventory, workspace-lib-build, rust-workspace-lib-parts, workspace-lib-inventory]
+    needs: [detect-changes, rust-test-groups, limited-build, rust-limited-groups, eternal-integration-build, rust-eternal-integration-parts, eternal-integration-inventory, workspace-lib-build, rust-workspace-lib-parts, workspace-lib-inventory, workspace-lib-build-linux, rust-workspace-lib-parts-linux, workspace-lib-inventory-linux]
     if: always() && needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 10
     strategy:
@@ -1835,8 +1835,13 @@ jobs:
             # Skipped when a part failed, so it also fails the gate then.
             test "${{ needs.eternal-integration-inventory.result }}" = success
           fi
-          # Every set but the Windows complement has the workspace library
-          # tests (the pull request's own run has them on both systems).
+          # Only pr and full include the Linux workspace library.
+          if [ "${{ needs.detect-changes.outputs.scope }}" = pr ] || [ "${{ needs.detect-changes.outputs.scope }}" = full ]; then
+            test "${{ needs.workspace-lib-build-linux.result }}" = success
+            test "${{ needs.rust-workspace-lib-parts-linux.result }}" = success
+            test "${{ needs.workspace-lib-inventory-linux.result }}" = success
+          fi
+          # The Windows complement already has these tests from the pull request.
           if [ "${{ needs.detect-changes.outputs.scope }}" != windows-complement ]; then
             test "${{ needs.workspace-lib-build.result }}" = success
             test "${{ needs.rust-workspace-lib-parts.result }}" = success
@@ -2259,7 +2264,7 @@ jobs:
     name: Build shared workspace library tests (${{ matrix.os }})
     needs: detect-changes
     env:
-      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.os == 'windows-2025' && 'off' || 'false' }}
+      CARGO_PROFILE_RELEASE_LTO: "off"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 120
     defaults:
@@ -2268,12 +2273,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) && '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}
+        os: [windows-2025]
     # Hosted runners only: every hosted job checks out to the same path, so
     # the source paths in Cargo's freshness records stay valid in the parts.
     # (The group could be routed to self-hosted runners; these jobs cannot.)
     runs-on: ${{ matrix.os }}
-    steps:
+    steps: &workspace-build
       # The swap this step adds is compressed memory (zram): see the note at
       # the first swap step of this workflow (job rust-quality).
       - name: Add swap space for the heavy builds
@@ -2344,7 +2349,7 @@ jobs:
             cargo-registry-tests-${{ matrix.os }}-
 
       # The compiled output the workspace-lib group kept between runs: with
-      # it only the mtg-kernel crate compiles. The last part saves it again,
+      # it only the mtg-kernel crate compiles. Part 1 saves it again,
       # after its tests, so the save never delays the parts' start.
       - name: Cache compiled test output
         uses: ./.github/actions/cargo-build-cache
@@ -2393,18 +2398,16 @@ jobs:
 
   # The parts of the workspace library tests start from the shared build
   # above. rust_workspace_lib_plan.py groups the tests into units whose
-  # libtest filters select disjoint tests and places them into four parts by
+  # libtest filters select disjoint tests and places them into parts by
   # libtest's own schedule and rust_workspace_lib_seconds.json. Every part
   # asks the binary to list what each part's filters select, fails unless
   # each test is in exactly one part, and writes the names of the tests it
-  # executed. Part 0 then runs the snapshot timing gate alone. The longest
-  # single tests take about 10 minutes on hosted Windows and 7 to 8 on Linux,
-  # about as long as a part, so more parts would not end much sooner.
+  # executed. Part 0 then runs the snapshot timing gate alone.
   rust-workspace-lib-parts:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, workspace-lib-build]
     env:
-      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.os == 'windows-2025' && 'off' || 'false' }}
+      CARGO_PROFILE_RELEASE_LTO: "off"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 90
     defaults:
@@ -2413,17 +2416,20 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) && '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}
+        os: [windows-2025]
+        count: [6]
         # Parts are named <group>, <group>-1, ..., one per part of the plan.
         group:
           - workspace-lib
           - workspace-lib-1
           - workspace-lib-2
           - workspace-lib-3
+          - workspace-lib-4
+          - workspace-lib-5
     # Hosted runners only, on the system of the shared build: its freshness
     # records name hosted checkout paths and its binary is for that system.
     runs-on: ${{ matrix.os }}
-    steps:
+    steps: &workspace-parts
       # A part compiles nothing when it reuses the shared build. If Cargo
       # finds that build stale the part compiles the library tests itself,
       # and then needs the same swap space as the build job (compressed
@@ -2586,7 +2592,7 @@ jobs:
             part='${{ matrix.group }}'
             part="${part##*-}"
           fi
-          python python/tools/run_rust_workspace_tests.py --part lib --shard-index "$part" --shard-count 4 --executed-list workspace-lib-executed.json
+          python python/tools/run_rust_workspace_tests.py --part lib --shard-index "$part" --shard-count ${{ matrix.count }} --executed-list workspace-lib-executed.json
 
       - name: Upload the names of the tests this part executed
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -2599,15 +2605,10 @@ jobs:
 
       # The compiled output for the next run's build job (the action saves
       # only on main, tags and manual runs, never for a pull request). The
-      # last part holds the same build as every part. The inventory job and
-      # the Rust gate wait for this part, save included, and the plan balances
-      # the parts to within seconds (9.9 and 9.8 simulated minutes on Windows,
-      # 10.2 each on Linux), so on main the save adds its own duration to the
-      # gate. Accepted: before the
-      # split the gate waited for the same save at the end of the one
-      # workspace-lib job, and saving from the build job would hold every part.
+      # same build is in every part. Save it just once per system, after
+      # the tests so the save never delays the start of the other parts.
       - name: Save compiled test output
-        if: success() && matrix.group == 'workspace-lib-3'
+        if: success() && matrix.group == 'workspace-lib-1'
         uses: ./.github/actions/cargo-build-cache
         with:
           scope: tests-workspace-lib
@@ -2631,11 +2632,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: ${{ fromJSON(contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) && '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}
+        os: [windows-2025]
+        count: [6]
     # The check reads small JSON files; matrix.os names the system whose
     # parts it checks, not its own runner.
     runs-on: ubuntu-24.04
-    steps:
+    steps: &workspace-inventory
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
 
@@ -2654,7 +2656,60 @@ jobs:
           path: workspace-lib-parts
 
       - name: Require every listed test in exactly one part
-        run: python3 python/tools/check_rust_integration_parts.py --listed workspace-lib-lists --parts workspace-lib-parts --count 4
+        run: python3 python/tools/check_rust_integration_parts.py --listed workspace-lib-lists --parts workspace-lib-parts --count ${{ matrix.count }}
+
+  # Each system waits only for its own build. Both use the same steps,
+  # with a fixed count even when re-running a single part.
+  workspace-lib-build-linux:
+    name: Build shared workspace library tests (${{ matrix.os }})
+    needs: detect-changes
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+    if: needs.detect-changes.outputs.rust_relevant == 'true' && contains(fromJSON('["pr", "full"]'), needs.detect-changes.outputs.scope) && needs.detect-changes.outputs.checks == 'all'
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+    runs-on: ${{ matrix.os }}
+    steps: *workspace-build
+
+  rust-workspace-lib-parts-linux:
+    name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
+    needs: [detect-changes, workspace-lib-build-linux]
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+    if: needs.detect-changes.outputs.rust_relevant == 'true' && contains(fromJSON('["pr", "full"]'), needs.detect-changes.outputs.scope) && needs.detect-changes.outputs.checks == 'all'
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        count: [2]
+        group:
+          - workspace-lib
+          - workspace-lib-1
+    runs-on: ${{ matrix.os }}
+    steps: *workspace-parts
+
+  workspace-lib-inventory-linux:
+    name: Workspace library inventory (${{ matrix.os }})
+    needs: [detect-changes, workspace-lib-build-linux, rust-workspace-lib-parts-linux]
+    if: needs.detect-changes.outputs.rust_relevant == 'true' && contains(fromJSON('["pr", "full"]'), needs.detect-changes.outputs.scope) && needs.detect-changes.outputs.checks == 'all'
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        count: [2]
+    runs-on: ubuntu-24.04
+    steps: *workspace-inventory
 
   # The Python shards of one system test the same three default-feature
   # binaries. One hosted job per system builds them once (each shard built
@@ -3109,7 +3164,7 @@ jobs:
   # line run that branch's own ci.yml, which carries its own copy.
   post-merge-report:
     name: Report a red post-merge run
-    needs: [detect-changes, rust-quality, rust-test-groups, limited-build, rust-limited-groups, eternal-integration-build, rust-eternal-integration-parts, eternal-integration-inventory, workspace-lib-build, rust-workspace-lib-parts, workspace-lib-inventory, rust-tests, python-env-build, python-tests]
+    needs: [detect-changes, rust-quality, rust-test-groups, limited-build, rust-limited-groups, eternal-integration-build, rust-eternal-integration-parts, eternal-integration-inventory, workspace-lib-build, rust-workspace-lib-parts, workspace-lib-inventory, workspace-lib-build-linux, rust-workspace-lib-parts-linux, workspace-lib-inventory-linux, rust-tests, python-env-build, python-tests]
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && needs.detect-changes.outputs.scope != 'draft' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.windows_runner == '' && inputs.scope == '')) && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10

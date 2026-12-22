@@ -257,6 +257,8 @@ class DraftLightTests(unittest.TestCase):
                     self.assertEqual(cond, "")
                 elif name == "rust-quality":
                     self.assertIn("""contains(fromJSON('["full", "pr", "draft"]'), needs.detect-changes.outputs.scope)""", cond)
+                elif name in ("workspace-lib-build-linux", "rust-workspace-lib-parts-linux", "workspace-lib-inventory-linux"):
+                    self.assertIn("""contains(fromJSON('["pr", "full"]'), needs.detect-changes.outputs.scope)""", cond)
                 elif name == "hosted-fallback":
                     self.assertIn("needs.detect-changes.result == 'success' && "
                                   "needs.detect-changes.outputs.scope != 'draft'", cond)
