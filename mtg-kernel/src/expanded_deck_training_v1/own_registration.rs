@@ -296,7 +296,8 @@ pub(super) fn learner_groups(
 /// collection boundary (`verify_collection_opponent_sources_v1`). The process
 /// opponent cache loads each from disk once and, while it holds it, serves it
 /// from memory to later games of this call and of later calls. Any other
-/// opponent loads from its files, with every check, in each call.
+/// opponent loads from its files, with every check, once per worker in each
+/// call.
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit collection identity and placement contract"
@@ -982,7 +983,8 @@ mod tests {
             );
             let features = [game("features", 0, v3)];
             let verified = verify_collection_opponent_sources_v1(&features).unwrap();
-            for _ in 0..2 {
+            for held in [false, true] {
+                assert_eq!(ordered_update_preparation::holds_source_v1(v3), held);
                 let error = collected(&platform, &features, &verified, 1, 1).unwrap_err();
                 assert!(
                     error.ends_with(
