@@ -997,6 +997,88 @@ pub(crate) fn resolution_cast_card(
         .find(|binding| binding.object == object)
 }
 
+/// Whether Crabomination's list can hold every exiled card its controller can
+/// cast; any other list can. A save keeps only the offered cards, so what was
+/// exiled is read back from the history: up to one card each from the
+/// opponent's library, graveyard and hand, in that order, as its newest
+/// exiles. An earlier effect may have exiled the first of those cards. Then
+/// the list may fit any of the ways to read them.
+pub(crate) fn list_can_be_complete(
+    state: &GameState,
+    pending: &EffectContinuation,
+    choice: &E3ChoiceV1,
+) -> bool {
+    const ORDER: [Zone; 3] = [Zone::Library, Zone::Graveyard, Zone::Hand];
+    let E3ChoiceKindV1::C9aV1(C9aChoiceV1::CrabominationCastV1) = choice.kind else {
+        return true;
+    };
+    let Some(&Target::Player(opponent)) = pending.ctx.targets.first() else {
+        return true;
+    };
+    let zones = &state.players[opponent.index()];
+    // A zone that has a card left had one to exile.
+    let has_left = [
+        !zones.library.is_empty(),
+        zones.graveyard.iter().any(|&card| {
+            let object = state.objects.get(card);
+            !object.v4.is_token
+                && !CARD_DEFS[usize::from(object.card_def)].is_token
+                && object.spell_copy_origin.is_none()
+        }),
+        !zones.hand.is_empty(),
+    ];
+    let mut listed = choice.bindings.clone();
+    listed.sort_by_key(|card| card.object);
+    let mut castable = Vec::new();
+    let mut exiled_from = [false; 3];
+    let mut earlier = ORDER.len();
+    let mut readable = false;
+    for event in state.engine.event_history.iter().rev() {
+        let &CommittedEvent::ZoneChange {
+            object, from, to, ..
+        } = event
+        else {
+            continue;
+        };
+        let place = ORDER[..earlier].iter().position(|&zone| zone == from);
+        let (Some(place), Zone::Exile) = (place, to) else {
+            break;
+        };
+        // The history of a game rebuilt for one player can name a stand-in.
+        let Some(live) = state
+            .objects
+            .try_get(object)
+            .filter(|live| live.zone == Zone::Exile && state.exile.contains(&object))
+        else {
+            return true;
+        };
+        if live.owner != opponent {
+            break;
+        }
+        let card = bind(state, object);
+        if !live.v4.is_token
+            && crate::engine::resolution_cast_v1::can_cast_exiled_without_mana(
+                state,
+                choice.player,
+                card,
+                None,
+            )
+        {
+            castable.push(card);
+            castable.sort_by_key(|card| card.object);
+        }
+        earlier = place;
+        exiled_from[place] = true;
+        if (0..ORDER.len()).all(|at| exiled_from[at] || !has_left[at]) {
+            if castable == listed {
+                return true;
+            }
+            readable = true;
+        }
+    }
+    !readable
+}
+
 /// Authenticates the free resolution cast authorized by Crabomination's ETB.
 pub(crate) fn validate_resolution_cast(
     suspended: &EffectContinuation,

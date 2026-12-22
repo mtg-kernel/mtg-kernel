@@ -883,17 +883,38 @@ pub(crate) fn validate_selection(
     // chosen. An older save may offer one that nothing pays for any more.
     // Beseech the Mirror's card is hidden from the opponent, whose own copy
     // of the game can hold another card there.
-    let limit = dungeons::resolution_cast_limit(choice);
-    if !matches!(choice.kind, E3ChoiceKindV1::E5aV1(_))
-        && choice
-            .candidates
+    let casts = choice
+        .candidates
+        .iter()
+        .filter_map(|&candidate| dungeons::resolution_cast_card(choice, &[candidate]))
+        .collect::<Vec<_>>();
+    if !casts.is_empty() && !matches!(choice.kind, E3ChoiceKindV1::E5aV1(_)) {
+        let limit = dungeons::resolution_cast_limit(choice);
+        let offered_in = while_resolving(state, pending);
+        if casts
             .iter()
-            .filter_map(|&candidate| dungeons::resolution_cast_card(choice, &[candidate]))
-            .any(|card| !castable_now(state, choice.player, card, limit))
-    {
-        return Err("eternal choice offers a card that can't be cast".to_string());
+            .any(|&card| !castable_now(&offered_in, choice.player, card, limit))
+        {
+            return Err("eternal choice offers a card that can't be cast".to_string());
+        }
+        if !crate::eternal_cube_c9a_v1::list_can_be_complete(&offered_in, pending, choice) {
+            return Err("eternal choice lacks a card that can be cast".to_string());
+        }
     }
     Ok(())
+}
+
+/// `state` as it was when `pending` made its offer. The engine puts the
+/// resolving spell or ability back onto the stack only while its controller
+/// chooses, so the offer didn't count it as a target for a card like Stifle.
+fn while_resolving(state: &GameState, pending: &EffectContinuation) -> GameState {
+    let item = &pending.resolving_item;
+    let index = crate::engine::resolution_cast_v1::resolving_index(state, item.v4.stack_item_id);
+    let mut state = state.clone();
+    if let Some(index) = index.filter(|&index| state.stack.get(index) == Some(item)) {
+        state.stack.remove(index);
+    }
+    state
 }
 
 /// Whether `player` can cast `card` during this resolution.
@@ -937,7 +958,8 @@ pub(crate) fn validate_offered_cast(
         expected_zone: Zone::Exile,
         expected_zone_change_count: card.zone_change_count,
     };
-    if !castable_now(state, pending.ctx.controller, card, limit) {
+    let offered_in = while_resolving(state, pending);
+    if !castable_now(&offered_in, pending.ctx.controller, card, limit) {
         return Err("the offered card can't be cast".to_string());
     }
     Ok(())
