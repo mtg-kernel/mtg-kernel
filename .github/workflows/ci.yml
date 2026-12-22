@@ -882,13 +882,33 @@ jobs:
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures native_flat_tensorizer_v2::tests::
 
+      # The whole module, as the workspace library parts run it with default
+      # features. Linux only, because it is long. The Windows job runs just the
+      # infoset tests named in its own two steps below and in the Storm step.
+      - name: Check infoset exports with the Eternal catalog
+        if: matrix.group == 'eternal' && runner.os == 'Linux'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures infoset_v1::
+
       - name: Check bound-copy references in Eternal infoset exports
-        if: matrix.group == 'eternal'
+        if: matrix.group == 'eternal' && runner.os == 'Windows'
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures --nocapture infoset_v1::fixtures::l8_bound_copies_
 
-      - name: Check live and archived optional-cost offers in infoset exports
+      # Shared library tests that once failed in this build, because they
+      # assumed a smaller card catalog (#1129, #1171).
+      - name: Check shared library tests with the Eternal catalog
         if: matrix.group == 'eternal'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            cauldron_grants_v1::tests::two_tracked_decks_fit_cauldron_action_indices \
+            engine::anytarget_planeswalker_tests::anytarget_recipient_scope_matches_catalog_precedence_and_existing_order \
+            limited_match_v1::tests::closed_list_v2_rejects_rules_only_reset_outside_foundations \
+            spellbench_scorer_v1::tests::ready_record_carries_exactly_the_values_the_bot_pins \
+            spellbench_scorer_v1::tests::ready_record_names_the_v4_identity_and_selection
+
+      - name: Check live and archived optional-cost offers in infoset exports
+        if: matrix.group == 'eternal' && runner.os == 'Windows'
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
             resolved_hand_offer_exports_only_referenced_handles \
