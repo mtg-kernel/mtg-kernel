@@ -1,0 +1,66 @@
+//! Shapes that no menu of the played positions has.
+
+use super::*;
+use crate::card_def::card_id_by_name;
+use crate::policy_observation_v6::tests::{put, ready_state_for};
+use crate::rl::card_ref;
+use crate::state::Zone;
+
+fn reference(arena_id: u32) -> Value {
+    json!({
+        "arena_id": arena_id,
+        "card_db_id": 1,
+        "controller": "p0",
+        "owner": "p0",
+        "zone": "Hand",
+        "zone_change_count": 0,
+    })
+}
+
+/// A reference is known by its six keys alone. It is found at any depth, in
+/// the order of the canonical text.
+#[test]
+fn issue1342_survey_play_finds_references_by_their_keys() {
+    let mut seven_keys = reference(8);
+    seven_keys["name"] = json!("Island");
+    let mut five_keys = reference(9);
+    five_keys.as_object_mut().unwrap().remove("owner");
+    let action = json!({
+        "action_kind": "made_up",
+        "target": {"kind": "object", "object": reference(5)},
+        "source": reference(4),
+        "cost_targets": [reference(1), reference(2)],
+        "deep": [[{"inside": reference(3)}]],
+        "five_keys": five_keys,
+        "option_text": reference(10).to_string(),
+        "seven_keys": seven_keys,
+    });
+    let mut found = Vec::new();
+    find_references(&action, "", &mut found);
+    let found = found.iter().map(|(role, card)| json!([role, card]));
+    let due = [
+        ("cost_targets.0", 1),
+        ("cost_targets.1", 2),
+        ("deep.0.0.inside", 3),
+        ("source", 4),
+        ("target.object", 5),
+    ];
+    let due = due.map(|(role, arena_id)| json!([role, reference(arena_id)]));
+    assert_eq!(found.collect::<Vec<_>>(), due);
+}
+
+/// The reference to a face-down card has the ID of a stand-in. Only the live
+/// object tells which card it is.
+#[test]
+fn issue1342_survey_play_names_the_live_card() {
+    let player = PlayerId(0);
+    let mut state = ready_state_for(player);
+    let id = put(&mut state, player, "Lightning Bolt", Zone::Battlefield);
+    let mut card = json!(card_ref(&state, id).unwrap());
+    card["card_db_id"] = json!(card_id_by_name("Island").unwrap());
+    let [island, bolt] = ["Island", "Lightning Bolt"].map(|name| Some(name.to_owned()));
+    assert_eq!(names(&card, &state), [island.clone(), bolt]);
+    // The object has moved since, so it is no longer the same card.
+    card["zone_change_count"] = json!(1);
+    assert_eq!(names(&card, &state), [island, None]);
+}
