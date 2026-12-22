@@ -741,7 +741,7 @@ fn issue1618_the_only_plot_beside_a_tapped_petal_can_be_taken() {
                         .map(|row| row.surface_action)
                         .collect();
                 let plot = SurfaceAction::Action(Action::PlotSpell(paladin));
-                assert_eq!(plots, [plot.clone()], "{rule:?}");
+                assert_eq!(plots, std::slice::from_ref(&plot), "{rule:?}");
                 table.act(plot);
                 check_plotted(&table.game);
 
