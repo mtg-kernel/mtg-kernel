@@ -1329,3 +1329,367 @@ fn undiscovered_paradise_stays_through_a_skipped_untap_step() {
     run_until(&mut state, |s| zone(s, paradise) == Zone::Hand, |_, _| None);
     assert!(hand_contains(&state, P0, paradise));
 }
+
+/// #1558. Revolt ("if a permanent left the battlefield under your control this
+/// turn") counts an Undiscovered Paradise that returned to hand in this turn's
+/// untap step, and nothing from the turn before it.
+mod revolt_counts_this_turns_untap_step {
+    use super::*;
+    use mtg_kernel::event::{propose_and_commit, CommittedEvent, ProposedEvent};
+
+    const SEATS: [PlayerId; 2] = [P0, P1];
+
+    fn reload(state: &GameState) -> GameState {
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+    }
+
+    /// `player`'s first main phase.
+    fn turn_of(player: PlayerId) -> GameState {
+        let mut state = islands();
+        state.active_player = player;
+        state.priority_player = player;
+        state
+    }
+
+    fn upkeeps(state: &GameState) -> usize {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| matches!(event, CommittedEvent::UpkeepBegan { .. }))
+            .count()
+    }
+
+    /// Plays on to the next turn's upkeep, which must be `player`'s. A Time
+    /// Vault's owner skips the turn it may skip; Stasis is not paid for.
+    fn to_upkeep_of(state: &mut GameState, player: PlayerId) {
+        let before = upkeeps(state);
+        run_until(state, |s| upkeeps(s) > before, |_, _| None);
+        assert_eq!(upkeeps(state), before + 1);
+        assert_eq!((state.active_player, state.step), (player, Step::Upkeep));
+    }
+
+    fn to_end_step_of(state: &mut GameState, player: PlayerId) {
+        run_until(
+            state,
+            |s| s.active_player == player && s.step == Step::End,
+            |_, _| None,
+        );
+    }
+
+    fn leaves(state: &mut GameState, object: ObjectId, to: Zone) {
+        propose_and_commit(state, ProposedEvent::zone_change(object, to));
+        assert_eq!(zone(state, object), to);
+    }
+
+    /// The active player taps an Undiscovered Paradise they control for mana.
+    fn tap_paradise(state: &mut GameState, paradise: ObjectId) {
+        next(state);
+        act(
+            state,
+            Action::ActivateManaAbilityChoice(paradise, ManaColor::R),
+        );
+        assert!(state.objects.get(paradise).tapped);
+    }
+
+    fn tapped_paradise(state: &mut GameState, player: PlayerId) -> ObjectId {
+        assert_eq!(state.active_player, player);
+        let paradise = put(state, player, "Undiscovered Paradise", Zone::Battlefield);
+        tap_paradise(state, paradise);
+        paradise
+    }
+
+    /// Whether `caster`'s Fatal Push, cast in this upkeep, destroys a creature
+    /// of mana value 3: only with revolt. The game itself and the same game
+    /// saved and loaded here must agree. `state` is left as it was.
+    fn revolt(state: &GameState, caster: PlayerId) -> bool {
+        assert_eq!(state.step, Step::Upkeep);
+        let destroys = |mut game: GameState| {
+            let creature = put(
+                &mut game,
+                caster.opponent(),
+                "Glaring Fleshraker",
+                Zone::Battlefield,
+            );
+            let push = put(&mut game, caster, "Fatal Push", Zone::Hand);
+            if game.active_player != caster {
+                act(&mut game, Action::Pass);
+            }
+            assert!(matches!(
+                next(&mut game),
+                Decision::CastSpellOrPass { player, .. } if player == caster
+            ));
+            assert_eq!(game.step, Step::Upkeep);
+            pool(&mut game, caster, &[ManaColor::B], 0);
+            cast(&mut game, push, &[Target::Object(creature)]);
+            settle_with(&mut game, |_, decision| first_answer(decision));
+            assert_eq!(zone(&game, push), Zone::Graveyard, "it resolved");
+            zone(&game, creature) == Zone::Graveyard
+        };
+        let live = destroys(state.clone());
+        assert_eq!(live, destroys(reload(state)), "live and reloaded differ");
+        live
+    }
+
+    /// The reported case, up to the turn after it.
+    #[test]
+    fn fatal_push_after_paradise_returned() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(player);
+            let paradise = tapped_paradise(&mut state, player);
+            to_upkeep_of(&mut state, other);
+            assert_eq!(zone(&state, paradise), Zone::Battlefield);
+            assert!(!revolt(&state, player), "{player:?}: it hasn't left yet");
+
+            to_upkeep_of(&mut state, player);
+            assert!(hand_contains(&state, player, paradise));
+            // Without the fix Fatal Push misses this departure.
+            assert!(revolt(&state, player), "{player:?}: it left this turn");
+            assert!(!revolt(&state, other), "{player:?}: not {other:?}'s");
+
+            to_upkeep_of(&mut state, other);
+            for caster in SEATS {
+                assert!(!revolt(&state, caster), "{caster:?}: it left last turn");
+            }
+        }
+    }
+
+    /// Pegasus Guardian looks back from its controller's end step, both when
+    /// the ability would trigger and when it resolves.
+    #[test]
+    fn pegasus_guardian_looks_back_to_the_untap_step() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(player);
+            for seat in SEATS {
+                put(&mut state, seat, "Pegasus Guardian", Zone::Battlefield);
+            }
+            let paradise = tapped_paradise(&mut state, player);
+            to_upkeep_of(&mut state, other);
+            to_upkeep_of(&mut state, player);
+            assert!(hand_contains(&state, player, paradise));
+            let tokens = |game: &GameState| {
+                [player, other].map(|seat| controls(game, seat, "Pegasus Token").len())
+            };
+            assert_eq!(tokens(&state), [0, 0], "nothing had left before");
+            for mut game in [state.clone(), reload(&state)] {
+                to_upkeep_of(&mut game, other);
+                // Without the fix there is no token.
+                assert_eq!(tokens(&game), [1, 0], "{player:?}");
+                to_upkeep_of(&mut game, player);
+                to_upkeep_of(&mut game, other);
+                assert_eq!(tokens(&game), [1, 0], "{player:?}: once only");
+            }
+        }
+    }
+
+    /// The untap step can wait for a choice after the Paradise has returned
+    /// (Winter Orb). A game saved there still knows the land left this turn.
+    #[test]
+    fn a_save_in_the_middle_of_the_untap_step_keeps_the_departure() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(player);
+            put(&mut state, other, "Winter Orb", Zone::Battlefield);
+            for _ in 0..2 {
+                let island = put(&mut state, player, "Island", Zone::Battlefield);
+                state.objects.get_mut(island).tapped = true;
+            }
+            let paradise = tapped_paradise(&mut state, player);
+            to_upkeep_of(&mut state, other);
+            run_until(
+                &mut state,
+                |s| s.active_player == player && s.step == Step::Untap,
+                |_, _| None,
+            );
+            assert!(hand_contains(&state, player, paradise));
+            for mut game in [state.clone(), reload(&state)] {
+                to_upkeep_of(&mut game, player);
+                assert!(revolt(&game, player), "{player:?}");
+                assert!(!revolt(&game, other), "{player:?}");
+            }
+        }
+    }
+
+    /// A Paradise that wasn't tapped for mana stays, and one that Stasis holds
+    /// stays too. It counts in the later turn in which it does return.
+    #[test]
+    fn a_paradise_that_stays_is_no_departure() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(player);
+            let unused = put(
+                &mut state,
+                player,
+                "Undiscovered Paradise",
+                Zone::Battlefield,
+            );
+            to_upkeep_of(&mut state, other);
+            to_upkeep_of(&mut state, player);
+            assert_eq!(zone(&state, unused), Zone::Battlefield);
+            assert!(!revolt(&state, player), "{player:?}: it wasn't tapped");
+
+            let mut state = turn_of(player);
+            let stasis = put(&mut state, player, "Stasis", Zone::Battlefield);
+            let paradise = tapped_paradise(&mut state, player);
+            to_upkeep_of(&mut state, other);
+            to_upkeep_of(&mut state, player);
+            assert_eq!(zone(&state, paradise), Zone::Battlefield);
+            assert!(!revolt(&state, player), "{player:?}: the step was skipped");
+
+            // Its upkeep cost isn't paid, so Stasis leaves in this turn.
+            to_upkeep_of(&mut state, other);
+            assert_eq!(zone(&state, stasis), Zone::Graveyard);
+            assert!(!revolt(&state, player), "{player:?}: Stasis left last turn");
+            to_upkeep_of(&mut state, player);
+            assert!(hand_contains(&state, player, paradise));
+            assert!(revolt(&state, player), "{player:?}: now it has left");
+        }
+    }
+
+    /// A Paradise returned to hand in the previous player's end step looks just
+    /// like one returned in the untap step, except for when it left.
+    #[test]
+    fn a_paradise_returned_in_the_previous_end_step_does_not_count() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(other);
+            let paradise = put(
+                &mut state,
+                player,
+                "Undiscovered Paradise",
+                Zone::Battlefield,
+            );
+            to_end_step_of(&mut state, other);
+            leaves(&mut state, paradise, Zone::Hand);
+            to_upkeep_of(&mut state, player);
+            assert!(!revolt(&state, player), "{player:?}");
+        }
+    }
+
+    /// `caster` casts Necromancy in this end step, so it is sacrificed in the
+    /// cleanup step, and the creature it returned with it. Stops in that step.
+    fn necromancy_leaves_in_cleanup(state: &mut GameState, caster: PlayerId) {
+        assert_eq!(state.step, Step::End);
+        let creature = put(state, caster, "Gurmag Angler", Zone::Graveyard);
+        let necromancy = put(state, caster, "Necromancy", Zone::Hand);
+        next(state);
+        if state.active_player != caster {
+            act(state, Action::Pass);
+        }
+        pool(state, caster, &[ManaColor::B], 2);
+        cast(state, necromancy, &[]);
+        settle_with(state, |_, decision| first_answer(decision));
+        assert_eq!(zone(state, necromancy), Zone::Battlefield);
+        assert_eq!(zone(state, creature), Zone::Battlefield);
+        assert_eq!(state.step, Step::End);
+        run_until(state, |s| zone(s, creature) == Zone::Graveyard, |_, _| None);
+        assert_eq!(zone(state, necromancy), Zone::Graveyard);
+        assert_eq!(state.step, Step::Cleanup, "they left in the cleanup step");
+    }
+
+    /// The previous turn lasts through its cleanup step: nothing that left
+    /// there counts, with or without a Paradise that returns right after it.
+    #[test]
+    fn departures_in_the_previous_cleanup_step_do_not_count() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(other);
+            to_end_step_of(&mut state, other);
+            necromancy_leaves_in_cleanup(&mut state, player);
+            to_upkeep_of(&mut state, player);
+            assert!(!revolt(&state, player), "{player:?}: no Paradise");
+
+            let mut state = turn_of(player);
+            let paradise = tapped_paradise(&mut state, player);
+            to_upkeep_of(&mut state, other);
+            to_end_step_of(&mut state, other);
+            necromancy_leaves_in_cleanup(&mut state, other);
+            to_upkeep_of(&mut state, player);
+            assert!(hand_contains(&state, player, paradise));
+            assert!(revolt(&state, player), "{player:?}: the Paradise counts");
+            assert!(!revolt(&state, other), "{player:?}: Necromancy doesn't");
+        }
+    }
+
+    /// Revolt asks who controlled the land, not who owns it.
+    #[test]
+    fn a_stolen_paradise_counts_for_the_player_who_controlled_it() {
+        for player in SEATS {
+            let owner = player.opponent();
+            let mut state = turn_of(player);
+            let paradise = put(
+                &mut state,
+                owner,
+                "Undiscovered Paradise",
+                Zone::Battlefield,
+            );
+            state.players[owner.index()]
+                .battlefield
+                .retain(|&object| object != paradise);
+            state.players[player.index()].battlefield.push(paradise);
+            state.objects.get_mut(paradise).controller = player;
+            tap_paradise(&mut state, paradise);
+            to_upkeep_of(&mut state, owner);
+            assert_eq!(zone(&state, paradise), Zone::Battlefield);
+            to_upkeep_of(&mut state, player);
+            assert!(hand_contains(&state, owner, paradise));
+            assert!(revolt(&state, player), "{player:?} controlled it");
+            assert!(!revolt(&state, owner), "{owner:?} only owns it");
+        }
+    }
+
+    /// An extra turn is a turn of its own, though the active player and the
+    /// round stay the same.
+    #[test]
+    fn an_extra_turn_counts_only_its_own_untap_step() {
+        for player in SEATS {
+            for with_paradise in [false, true] {
+                let mut state = turn_of(player);
+                let bauble = put(&mut state, player, "Mishra's Bauble", Zone::Battlefield);
+                let walk = put(&mut state, player, "Time Walk", Zone::Hand);
+                pool(&mut state, player, &[ManaColor::U], 1);
+                cast(&mut state, walk, &[]);
+                settled(&mut state);
+                let paradise = with_paradise.then(|| tapped_paradise(&mut state, player));
+                leaves(&mut state, bauble, Zone::Graveyard);
+                to_upkeep_of(&mut state, player);
+                if let Some(paradise) = paradise {
+                    assert!(hand_contains(&state, player, paradise));
+                }
+                assert_eq!(revolt(&state, player), with_paradise, "{player:?}");
+                assert!(!revolt(&state, player.opponent()), "{player:?}");
+
+                to_upkeep_of(&mut state, player.opponent());
+                for caster in SEATS {
+                    assert!(!revolt(&state, caster), "{caster:?}: last turn");
+                }
+            }
+        }
+    }
+
+    /// The other player skips their turn (Time Vault), so `player` has two
+    /// turns in a row. The first one's departures still don't count.
+    #[test]
+    fn after_a_skipped_turn_only_the_new_untap_step_counts() {
+        for player in SEATS {
+            let other = player.opponent();
+            for with_paradise in [false, true] {
+                let mut state = turn_of(player);
+                let vault = put(&mut state, other, "Time Vault", Zone::Battlefield);
+                state.objects.get_mut(vault).tapped = true;
+                let bauble = put(&mut state, player, "Mishra's Bauble", Zone::Battlefield);
+                let paradise = with_paradise.then(|| tapped_paradise(&mut state, player));
+                leaves(&mut state, bauble, Zone::Graveyard);
+                to_upkeep_of(&mut state, player);
+                assert!(!state.objects.get(vault).tapped, "the skip untapped it");
+                if let Some(paradise) = paradise {
+                    assert!(hand_contains(&state, player, paradise));
+                }
+                assert_eq!(revolt(&state, player), with_paradise, "{player:?}");
+                assert!(!revolt(&state, other), "{player:?}");
+            }
+        }
+    }
+}
