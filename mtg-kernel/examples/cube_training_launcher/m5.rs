@@ -87,7 +87,7 @@ pub(super) use calibrate::calibration_run_number;
 use mtg_kernel::cube_pilot_adapter_v1::{D9ExportV1, D9PilotConfig};
 use mtg_kernel::cube_pod_runner_v1::{seed, PodPins, SeedPart, DEFAULT_WATCHDOG_SECONDS};
 use mtg_kernel::cube_read_plan_v1::{sha256_hex, verify_m5_panel_pin};
-use mtg_kernel::cube_seat_v1::GamePilot;
+use mtg_kernel::cube_seat_v1::{GamePilot, HandRule};
 use mtg_kernel::cube_training_driver_v1::{
     load_checkpoint_read_only_bytes_v1, m5_panel_digest, m5_pilot_config_sha256, m5_run_id,
     m5_run_phase, verify_m5_manifest_bytes, CensusBaselinePin, CensusEvidence, Checkpoint,
@@ -760,6 +760,7 @@ impl PilotProvider for M5Pilots<'_> {
         let mut pilot = SupervisedD9Pilot::new(
             Duration::from_secs(DEFAULT_WATCHDOG_SECONDS),
             binding.clone(),
+            HandRule::Legacy,
         );
         #[cfg(test)]
         if let Some(command) = TEST_D9_WORKER.with(|worker| worker.borrow().clone()) {

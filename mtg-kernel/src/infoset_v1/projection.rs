@@ -12,7 +12,10 @@
 use super::ledger::SurvivorTreeV1;
 use crate::event::CommittedEvent;
 use crate::ids::{ObjectId, PlayerId};
-use crate::state::{GameState, ObservationNoteKindV1, ObservationNoteV1, Zone};
+use crate::state::{
+    GameState, ObservationNoteKindV1, ObservationNoteV1, StackItemKind, StackTargetContractV4,
+    Target, Zone,
+};
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn is_public(zone: Zone) -> bool {
@@ -203,6 +206,10 @@ pub(crate) struct ProjectionV1 {
     /// departure from the opponent's hand, the names V knew there (L) just
     /// before it.
     pub departure_known: Vec<(usize, Vec<u16>)>,
+    /// Spell copies, and tokens they became, that something live may still
+    /// name after they cease: the parents of copies on the stack and, for an
+    /// export, what [`named_ceased_copies_v1`] finds.
+    pub kept_copies: BTreeSet<ObjectId>,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -264,6 +271,27 @@ impl ProjectionV1 {
                     None => g <= o.moves,
                 }
         })
+    }
+    /// The spans of `id` from `span`, its time on the stack, to its current
+    /// one, if V followed it the whole way through public zones. A card that
+    /// went back to the stack has a later life there, and is not followed.
+    pub(crate) fn public_path_from_stack(&self, id: ObjectId, span: &SpanV1) -> Option<&[SpanV1]> {
+        let o = self.objects.get(id.0 as usize).filter(|o| o.tracked)?;
+        let from = o.spans.iter().position(|s| std::ptr::eq(s, span))?;
+        let path = &o.spans[from..];
+        let followed = path.windows(2).enumerate().all(|(i, pair)| {
+            pair[0].end.is_some_and(|end| {
+                end.split
+                    && is_public(end.from)
+                    && (end.from == Zone::Stack) == (i == 0)
+                    && pair[1].start_item == end.item
+                    && pair[1].start_gen == end.last_gen + 1
+            })
+        });
+        let still_there = path.last().is_some_and(|s| s.end.is_none())
+            && o.zone.is_some_and(is_public)
+            && (o.zone == Some(Zone::Stack)) == (path.len() == 1);
+        (followed && still_there).then_some(path)
     }
     pub(crate) fn last_span(&self, id: ObjectId) -> Option<&SpanV1> {
         self.objects.get(id.0 as usize)?.spans.last()
@@ -337,6 +365,10 @@ struct PutBackV1 {
 
 struct WalkV1<'a> {
     state: &'a GameState,
+    // A live copy of a copy still authenticates against its immediate
+    // parent's arena object, even after that parent ceased (Chain Lightning).
+    kept_copies: BTreeSet<ObjectId>,
+    for_export: bool,
     visibility_v2: bool,
     viewer: PlayerId,
     objs: Vec<ObjectTrackV1>,
@@ -402,7 +434,7 @@ pub(crate) fn project_v1(
     journal: &[ObservationNoteV1],
     viewer: PlayerId,
 ) -> ProjectionV1 {
-    project_versioned(state, journal, viewer, false)
+    project_versioned(state, journal, viewer, false, false)
 }
 
 /// Event-time identity visibility; never inferred from a later incarnation.
@@ -411,7 +443,80 @@ pub(crate) fn project_v2(
     journal: &[ObservationNoteV1],
     viewer: PlayerId,
 ) -> ProjectionV1 {
-    project_versioned(state, journal, viewer, true)
+    project_versioned(state, journal, viewer, true, false)
+}
+
+/// The projection an export reads: `project_v1` or `project_v2`, with the
+/// ceased copies and the copies of departed spells that only a payload needs.
+pub(crate) fn project_for_export(
+    state: &GameState,
+    journal: &[ObservationNoteV1],
+    viewer: PlayerId,
+    visibility_v2: bool,
+) -> ProjectionV1 {
+    let mut projection = project_versioned(state, journal, viewer, visibility_v2, true);
+    // A copy that is no token and ceased in a hand, a graveyard or exile
+    // (after Remand, for example) has no row in the payload: without its
+    // origin it would look like a card.
+    for (id, object) in state.objects.iter() {
+        if !object.v4.is_token && object.zone != Zone::Stack && ceased_copy_v1(state, id) {
+            let track = &mut projection.objects[id.0 as usize];
+            track.exists = false;
+            track.tracked = false;
+        }
+    }
+    projection
+}
+
+/// Whether `id` is a spell copy, or the token one became, that no longer
+/// exists. The engine leaves its last zone on the object and only drops it
+/// from that zone's list, or its row from the stack. Everyone sees a copy or
+/// token cease, in a hand or library too.
+pub(crate) fn ceased_copy_v1(state: &GameState, id: ObjectId) -> bool {
+    let object = state.objects.get(id);
+    if object.spell_copy_origin.is_none() {
+        return false;
+    }
+    let listed = match object.zone {
+        Zone::Stack => state
+            .stack
+            .iter()
+            .any(|row| row.kind == StackItemKind::Spell && row.source == id),
+        Zone::Hand | Zone::Library => live_outside_pool_v1(state, id, object.zone),
+        Zone::Graveyard => state.players[object.owner.index()].graveyard.contains(&id),
+        Zone::Exile => state.exile.contains(&id),
+        // A phased-out token sits in the command zone and still exists.
+        Zone::Battlefield | Zone::Command => true,
+    };
+    !listed
+}
+
+/// The ceased copies, and tokens copies became, that a waiting spell or
+/// ability still targets or that an active replacement effect came from or
+/// still applies to.
+fn named_ceased_copies_v1(state: &GameState) -> BTreeSet<ObjectId> {
+    use crate::event::ReplacementEffectKind as Kind;
+    let named = |contract: &StackTargetContractV4| match contract {
+        StackTargetContractV4::Player(_) => None,
+        StackTargetContractV4::Object { object, .. } => Some(*object),
+        StackTargetContractV4::StackItem { source, .. } => Some(*source),
+    };
+    let mut out = BTreeSet::new();
+    for row in &state.stack {
+        out.extend(row.v4.target_contracts.iter().filter_map(named));
+        out.extend(row.targets.iter().filter_map(|target| match target {
+            Target::Object(id) => Some(*id),
+            _ => None,
+        }));
+    }
+    for replacement in &state.engine.active_replacements {
+        out.insert(replacement.source);
+        if let Kind::ExileIfDiesUntilEndOfTurnV1 { target, .. } = &replacement.kind {
+            out.extend(named(target));
+        }
+    }
+    out.retain(|id| ceased_copy_v1(state, *id));
+    out
 }
 
 fn project_versioned(
@@ -419,6 +524,7 @@ fn project_versioned(
     journal: &[ObservationNoteV1],
     viewer: PlayerId,
     visibility_v2: bool,
+    for_export: bool,
 ) -> ProjectionV1 {
     let n = state.objects.len();
     let mut objs = vec![ObjectTrackV1::default(); n];
@@ -432,8 +538,32 @@ fn project_versioned(
             o.zone = Some(Zone::Library);
         }
     }
+    let mut kept_copies = if for_export {
+        named_ceased_copies_v1(state)
+    } else {
+        BTreeSet::new()
+    };
+    let live_copies = state.stack.iter().filter(|row| row.is_copy);
+    let children: Vec<ObjectId> = live_copies
+        .map(|row| row.source)
+        .chain(kept_copies.iter().copied())
+        .collect();
+    for mut child in children {
+        while let Some(origin) = state
+            .objects
+            .try_get(child)
+            .and_then(|o| o.spell_copy_origin)
+        {
+            if !origin.parent_was_copy || !kept_copies.insert(origin.parent) {
+                break;
+            }
+            child = origin.parent;
+        }
+    }
     let mut w = WalkV1 {
         state,
+        kept_copies,
+        for_export,
         visibility_v2,
         viewer,
         objs,
@@ -670,6 +800,7 @@ fn project_versioned(
         open_item: w.open_item,
         inconsistencies: w.inconsistencies,
         departure_known: w.departure_known,
+        kept_copies: w.kept_copies,
     }
 }
 
@@ -1299,6 +1430,64 @@ impl WalkV1<'_> {
                     vec![]
                 };
                 self.settle(&observed);
+            }
+            CommittedEvent::SpellCopyCreatedV1 { copy, origin, .. } => {
+                // A producer puts a fresh object directly on the stack. It
+                // never leaves a hand and never emits SpellCast. Only open
+                // a span from a public parent, never from a hidden printing
+                // or a historical template in a previously exported world. A
+                // Storm trigger still copies a spell that was countered in
+                // response: V saw that spell on the stack until it left.
+                let g = origin.parent_stack_zone_change_count;
+                let seen = self.objs.get(origin.parent.0 as usize).is_some_and(|p| {
+                    let there = p.tracked && p.zone == Some(Zone::Stack) && p.moves == g;
+                    let left = |s: &SpanV1| {
+                        s.start_gen <= g
+                            && s.end.is_some_and(|end| {
+                                end.from == Zone::Stack
+                                    && end.last_gen == g + u32::from(end.entered)
+                            })
+                    };
+                    there || (self.for_export && p.spans.iter().any(left))
+                });
+                if seen
+                    && self
+                        .objs
+                        .get(copy.0 as usize)
+                        .is_some_and(|o| !o.exists && !o.hidden_v2)
+                    && self
+                        .state
+                        .objects
+                        .try_get(*copy)
+                        .is_some_and(|o| o.spell_copy_origin == Some(*origin))
+                {
+                    let o = &mut self.objs[copy.0 as usize];
+                    o.exists = true;
+                    o.zone = Some(Zone::Stack);
+                    self.settle(&[*copy]);
+                } else {
+                    self.settle(&[]);
+                }
+            }
+            CommittedEvent::SpellCopyCeasedV1 {
+                copy,
+                stack_item_id,
+            } => {
+                // No zone change. Damage before this point keeps its
+                // event-time proof. Unreferenced copies get no live handle.
+                let created = self
+                    .objs
+                    .get(copy.0 as usize)
+                    .and_then(|o| o.spans.last())
+                    .and_then(|span| self.state.engine.event_history.get(span.start_event));
+                if !self.kept_copies.contains(copy)
+                    && matches!(created,
+                    Some(CommittedEvent::SpellCopyCreatedV1 { copy: made, stack_item_id: row, .. })
+                        if made == copy && row == stack_item_id)
+                {
+                    self.objs[copy.0 as usize].exists = false;
+                }
+                self.settle(&[]);
             }
             CommittedEvent::SpellCast { spell, .. } => {
                 let id = *spell;

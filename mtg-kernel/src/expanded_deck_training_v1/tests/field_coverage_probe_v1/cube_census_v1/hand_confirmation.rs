@@ -94,8 +94,9 @@ fn fixture_pool() -> CubePoolV1 {
     pool
 }
 
-fn deal(pool: &CubePoolV1, seed: u64) -> [ExpandedDeckListV1; 2] {
+fn deal(pool: &CubePoolV1, seed: AdmittedSeed) -> [ExpandedDeckListV1; 2] {
     let pair = deal_pair_v1(pool, seed).unwrap();
+    let seed = seed.get();
     check_deal_v1(pool, &pair).unwrap();
     [0_usize, 1].map(|seat| {
         let deck = &pair[seat];
@@ -112,7 +113,7 @@ fn deal(pool: &CubePoolV1, seed: u64) -> [ExpandedDeckListV1; 2] {
 fn predeal(pool: &CubePoolV1) -> [Value; 2] {
     [0_u64, 1].map(|index| {
         let seed = u64::MAX.wrapping_add(index);
-        let lists = deal(pool, seed);
+        let lists = deal(pool, open_seed_v1(seed));
         json!({"profile": "cube-hand/v2", "index": index, "episode": {
             "id": format!("cube-census-{seed:016x}"),
             "seed": seed, "starting_player": seed & 1, "learner_seat": 0,
@@ -165,7 +166,7 @@ fn prepare_counted(
                 && policy.feature_identity_v1() == FRESH_FEATURE_IDENTITY_V9,
             "profile",
         )?;
-        let expected = deal(pool, seed);
+        let expected = deal(pool, open_seed_v1(seed));
         ensure(
             case["index"].as_u64() == Some(i as u64)
                 && e.id == format!("cube-census-{seed:016x}")
