@@ -12079,20 +12079,30 @@ fn payable_activation_legal_targets_for(
         .collect()
 }
 
-fn maximum_activation_mana_x_v1(
+/// The X values that can be paid for `ability`, found as `payable_cast_x`
+/// finds them for a spell.
+fn payable_activation_mana_x_v1(
     state: &GameState,
     pending: &PendingActivation,
     ability: &ActivatedAbilityDef,
-) -> Option<u8> {
-    (0..=u8::MAX).rev().find(|&x| {
-        can_pay_activation_components_with_x(
-            ability.cost,
-            pending.controller,
-            pending.source,
-            state,
-            x,
-        )
-    })
+) -> Option<PayableCastX> {
+    let payable = |x: u16| {
+        x_choices::note_check();
+        u8::try_from(x).is_ok_and(|x| {
+            can_pay_activation_components_with_x(
+                ability.cost,
+                pending.controller,
+                pending.source,
+                state,
+                x,
+            )
+        })
+    };
+    let maximum = u16::from(u8::MAX);
+    if mana::pool_may_fill(pending.controller, state) {
+        return PayableCastX::checked(0, maximum, payable);
+    }
+    payable_cast_x_runs(0, maximum, false, None, payable)
 }
 
 fn activation_x_value(
@@ -13132,6 +13142,9 @@ fn find_effect_mana_plan(
         } else {
             ordinary.taps.push((id, color));
         }
+    }
+    if mana::last_try_needs_spent_treasures(player, state, &ordinary, &treasures) {
+        return None;
     }
     Some(EffectManaPlan {
         ordinary,
@@ -18944,17 +18957,34 @@ pub(crate) fn march_can_omit(state: &GameState, p: &PendingCast, omit: usize) ->
         .is_some()
 }
 
-/// Dense action indices address one or two increasing runs of genuine X
-/// values. Half-open u32 endpoints can represent 65536 without allocating
+/// Dense action indices address increasing runs of genuine X values.
+/// Half-open u32 endpoints can represent 65536 without listing every value
 /// or confusing a sparse menu ending at 65535 with the full range.
 struct PayableCastX {
-    lower: std::ops::Range<u32>,
-    upper: std::ops::Range<u32>,
+    /// In increasing order, none of them empty.
+    runs: Vec<std::ops::Range<u32>>,
 }
 
 impl PayableCastX {
+    fn from_runs(runs: impl IntoIterator<Item = std::ops::Range<u32>>) -> Option<Self> {
+        let runs = runs
+            .into_iter()
+            .filter(|run| !run.is_empty())
+            .collect::<Vec<_>>();
+        (!runs.is_empty()).then_some(Self { runs })
+    }
+
+    /// The payable values from `minimum` to `maximum`, each checked by itself.
+    fn checked(minimum: u16, maximum: u16, payable: impl Fn(u16) -> bool) -> Option<Self> {
+        Self::from_runs(
+            (minimum..=maximum)
+                .filter(|&x| payable(x))
+                .map(|x| u32::from(x)..u32::from(x) + 1),
+        )
+    }
+
     fn len(&self) -> usize {
-        self.lower.len() + self.upper.len()
+        self.runs.iter().map(|run| run.len()).sum()
     }
 
     fn full_range(&self) -> bool {
@@ -18962,10 +18992,7 @@ impl PayableCastX {
     }
 
     fn values(&self) -> impl Iterator<Item = u16> {
-        self.lower
-            .clone()
-            .chain(self.upper.clone())
-            .map(|x| x as u16)
+        self.runs.clone().into_iter().flatten().map(|x| x as u16)
     }
 }
 
@@ -18978,11 +19005,10 @@ fn payable_cast_x(
     let method = finalized_cast_method(pending, pending.source_contract.cast_method, def);
     // "Exile X cards from your graveyard": X is the number exiled.
     if let Some(x) = forced_cast_x(pending, def, state) {
-        return pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state)
-            .map(|_| PayableCastX {
-                lower: u32::from(x)..u32::from(x) + 1,
-                upper: 0..0,
-            });
+        return PayableCastX::checked(x, x, |x| {
+            pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state)
+                .is_some()
+        });
     }
     // Splice onto Arcane: at most the splice cards in hand.
     let cap =
@@ -19033,9 +19059,47 @@ fn payable_cast_x(
         pending.controller,
         state,
     );
-    payable_cast_x_runs(minimum, maximum, wide, breakpoint, |x| {
+    let payable = |x: u16| {
+        x_choices::note_check();
         pending_cast_quote_v1(def, pending, method, pending.kicked == Some(true), x, state)
             .is_some()
+    };
+    if wide {
+        return payable_wide_cast_x(minimum, breakpoint, payable);
+    }
+    // More generic mana can make room in a full pool for a tap trigger, so a
+    // larger X, or one more replicate, can be payable although a smaller one
+    // is not. Then offer only the values that can be paid.
+    if mana::pool_may_fill(pending.controller, state) {
+        return PayableCastX::checked(minimum, maximum, payable);
+    }
+    payable_cast_x_runs(minimum, maximum, false, breakpoint, payable)
+}
+
+/// This menu has too many values to check each of them. Its search expects
+/// every value below a payable one to be payable too, so it leaves out the
+/// last try at a payment that a full pool refused. If only a last try can
+/// pay the lowest value, that value is offered before what the search finds.
+fn payable_wide_cast_x(
+    minimum: u16,
+    breakpoint: Option<u16>,
+    payable: impl Fn(u16) -> bool,
+) -> Option<PayableCastX> {
+    let search_from = |start: u16| {
+        payable_cast_x_runs(start, u16::MAX, true, breakpoint, |x| {
+            mana::without_last_resort(|| payable(x))
+        })
+    };
+    search_from(minimum).or_else(|| {
+        let lowest = [Some(minimum), breakpoint.filter(|&x| x > minimum)]
+            .into_iter()
+            .flatten()
+            .find(|&x| payable(x))?;
+        let higher = lowest.checked_add(1).and_then(search_from);
+        PayableCastX::from_runs(
+            std::iter::once(u32::from(lowest)..u32::from(lowest) + 1)
+                .chain(higher.into_iter().flat_map(|options| options.runs)),
+        )
     })
 }
 
@@ -19063,7 +19127,7 @@ fn payable_cast_x_runs(
         Some(x) => (run(minimum, x - 1), run(x, maximum)),
         None => (run(minimum, maximum), 0..0),
     };
-    (!lower.is_empty() || !upper.is_empty()).then_some(PayableCastX { lower, upper })
+    PayableCastX::from_runs([lower, upper])
 }
 
 fn supports_wide_cast_x_v59(id: u16, def: &card_def::CardDef) -> bool {

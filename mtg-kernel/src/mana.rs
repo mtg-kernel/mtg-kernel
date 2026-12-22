@@ -495,11 +495,12 @@ mod last_resort {
         static WORK: Cell<Option<Work>> = const { Cell::new(None) };
     }
 
-    struct EndAttempt;
+    /// Goes back to the attempt before this one.
+    struct EndAttempt(Option<Attempt>);
 
     impl Drop for EndAttempt {
         fn drop(&mut self) {
-            ATTEMPT.set(None);
+            ATTEMPT.set(self.0);
         }
     }
 
@@ -511,7 +512,7 @@ mod last_resort {
             return quote();
         }
         let _limit = share_limit();
-        let _end = EndAttempt;
+        let _end = EndAttempt(None);
         ATTEMPT.set(Some(Attempt::Usual));
         let usual = quote();
         if paid(&usual) || ATTEMPT.get() != Some(Attempt::Missed) {
@@ -524,6 +525,14 @@ mod last_resort {
         } else {
             usual
         }
+    }
+
+    /// Runs `quote` with the usual search only. A menu that offers every
+    /// amount up to the highest one uses this: a last try can pay a high
+    /// amount although a lower one stays unpayable.
+    pub(crate) fn without_last_resort<T>(quote: impl FnOnce() -> T) -> T {
+        let _end = EndAttempt(ATTEMPT.replace(Some(Attempt::Usual)));
+        quote()
     }
 
     #[must_use]
@@ -595,6 +604,10 @@ mod last_resort {
         quote()
     }
 
+    pub(crate) fn without_last_resort<T>(quote: impl FnOnce() -> T) -> T {
+        quote()
+    }
+
     #[must_use]
     pub(crate) struct SharedLimit;
 
@@ -613,7 +626,116 @@ mod last_resort {
     }
 }
 
-pub(crate) use last_resort::{or_last_resort, share_limit};
+pub(crate) use last_resort::{or_last_resort, share_limit, without_last_resort};
+
+/// Whether tapping everything could give `player` more mana than one color
+/// of the pool can hold. If it can't, there is always room for tap triggers,
+/// and a larger X is never easier to pay than a smaller one. This counts all
+/// colors together, and two mana for a permanent that may make only one.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn pool_may_fill(player: PlayerId, state: &GameState) -> bool {
+    let seat = &state.players[player.index()];
+    let floating = seat
+        .mana_pool
+        .iter()
+        .map(|&n| usize::from(n))
+        .sum::<usize>();
+    let mut total = floating + seat.restricted_mana_pool.0.len();
+    for &id in &seat.battlefield {
+        if state.objects.get(id).tapped {
+            continue;
+        }
+        let made = crate::full_text_v1::mana_definition(state, id)
+            .and_then(|def| def.conditional_tap_yield)
+            .map_or(2, |value| {
+                conditional_tap_yield(value, player, state).max(2)
+            });
+        // A land that leaves when tapped for its printed mana has fewer
+        // triggers then, so a granted tap has the most.
+        let triggered = crate::eternal_pauper_e6b_v1::tap_bonus(state, id, false);
+        total += usize::from(made) + triggered.iter().sum::<usize>();
+    }
+    total > usize::from(u8::MAX)
+}
+
+/// Only the eternal catalog plans for tap triggers.
+#[cfg(not(feature = "eternal-fixtures"))]
+pub(crate) fn pool_may_fill(_player: PlayerId, _state: &GameState) -> bool {
+    false
+}
+
+/// A payment counts each land's mana before it taps anything. Gemstone Mine
+/// with its last counter leaves when it is tapped, and under Mycosynth
+/// Lattice that is one artifact less for Tolarian Academy. So a last try
+/// taps the lands that leave after all others, when the counts no longer
+/// matter. Payments that the usual search finds keep their order.
+fn tap_leaving_lands_last(_state: &GameState, _plan: &mut PaymentPlan) {
+    #[cfg(feature = "eternal-fixtures")]
+    if last_resort::trying() {
+        use crate::eternal_pauper_e8b_v1::depleted_by_tap;
+        use crate::eternal_premodern_p1a_v1::statics::leaves_when_tapped_for_mana;
+        let granted = &_plan.granted_taps;
+        _plan.taps.sort_by_key(|&(land, _)| {
+            !granted.contains(&land)
+                && (leaves_when_tapped_for_mana(_state, land) || depleted_by_tap(_state, land))
+        });
+    }
+}
+
+/// A resolution payment sacrifices its Treasures before it taps anything
+/// else, but it was planned with them still there. Tolarian Academy can then
+/// make less mana, and Mox Opal can stop working. Whether that happens to a
+/// payment the last try found, which must not be offered then. A Treasure
+/// that adds more mana when tapped (a creature with Badgermole Cub) counts
+/// too, as that mana needs room before the cost is paid. Payments that the
+/// usual search finds are not checked.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn last_try_needs_spent_treasures(
+    player: PlayerId,
+    state: &GameState,
+    plan: &PaymentPlan,
+    treasures: &[(ObjectId, ManaColor)],
+) -> bool {
+    if treasures.is_empty() || !last_resort::trying() {
+        return false;
+    }
+    let mut after = state.clone();
+    for &(treasure, _) in treasures {
+        if crate::eternal_pauper_e6b_v1::tap_bonus(state, treasure, true) != [0; 6] {
+            return true;
+        }
+        after.objects.get_mut(treasure).zone = crate::state::Zone::Graveyard;
+        after.players[player.index()]
+            .battlefield
+            .retain(|&id| id != treasure);
+    }
+    let made = |sources: &[ManaSource], id: ObjectId, color: ManaColor| {
+        let source = sources
+            .iter()
+            .find(|source| source.id == id && source.choices.contains(&color))?;
+        Some(if plan.granted_taps.contains(&id) {
+            1
+        } else {
+            source.yield_for(color)
+        })
+    };
+    let before = gather_sources(player, state);
+    let after = gather_sources(player, &after);
+    plan.taps
+        .iter()
+        .any(|&(id, color)| made(&before, id, color) != made(&after, id, color))
+}
+
+/// Only the eternal catalog has a last resort.
+#[cfg(not(feature = "eternal-fixtures"))]
+pub(crate) fn last_try_needs_spent_treasures(
+    _player: PlayerId,
+    _state: &GameState,
+    _plan: &PaymentPlan,
+    _treasures: &[(ObjectId, ManaColor)],
+) -> bool {
+    false
+}
 
 /// Ordinary and restricted mana live in separate stores. A spell may use
 /// more than 255 of one color across those stores, even though each ordinary
@@ -1630,6 +1752,10 @@ fn solve_spell_sources(
                     generic,
                     |sources, cost| solve(sources, balance, cost),
                 )
+                .map(|mut solution| {
+                    tap_leaving_lands_last(state, &mut solution.plan);
+                    solution
+                })
             })
         },
         Option::is_some,
@@ -1831,9 +1957,10 @@ fn solve_with_tap_bonuses<T: PartialEq>(
 /// two triggers can leave no room for the next land, while two lands with
 /// one trigger each fit. For each payment that does not fit, try again
 /// without one of the payers that added extra mana, up to the first tap
-/// that does not fit, earliest payer first. A payment that fits must do
-/// without at least one of them. `quote` returns a payment that fits, or
-/// one that does not and its first tap without room.
+/// that does not fit, earliest payer first. This does not find every
+/// payment: skipping a payer that adds nothing extra can also make room,
+/// because the next land then spends more of its own mana. `quote` returns
+/// a payment that fits, or one that does not and its first tap without room.
 #[cfg(feature = "eternal-fixtures")]
 fn skip_payers<T>(
     state: &GameState,
@@ -2622,7 +2749,7 @@ fn solve_unaliased(
         PipPass::Direct(_) | PipPass::WithGeneric => (Some(pool), i64::from(life.max(0))),
         PipPass::Other => (None, i64::MAX),
     };
-    let solution = solve_with_tap_bonuses(
+    let mut solution = solve_with_tap_bonuses(
         state,
         player,
         sources,
@@ -2634,6 +2761,7 @@ fn solve_unaliased(
                 .map(|plan| (plan, ()))
         },
     )?;
+    tap_leaving_lands_last(state, &mut solution.plan);
     life_payment_affordable(solution.plan.life_paid, life).then_some(solution)
 }
 
@@ -3775,6 +3903,13 @@ mod tests {
             // Eighteen Swamps, each with different triggers that add three to
             // five green. Any two of them add at least six.
             let mut state = ready_state_for(player);
+            // Utopia Sprawl enchants a Forest.
+            put(
+                &mut state,
+                player.opponent(),
+                "Yavimaya, Cradle of Growth",
+                Zone::Battlefield,
+            );
             let mut swamps = Vec::new();
             for growths in 3..=5 {
                 for sprawls in [&[][..], &[W], &[U], &[B], &[R], &[W, U]] {

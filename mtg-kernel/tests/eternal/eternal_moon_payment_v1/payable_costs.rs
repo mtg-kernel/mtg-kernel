@@ -893,3 +893,325 @@ fn issue1440_figures_last_ability_saves_the_land_that_makes_two() {
         }
     }
 }
+
+#[test]
+fn issue1413_stream_offers_two_replicates_when_one_leaves_no_room() {
+    for actor in [P0, P1] {
+        // The Island with two Sprawls comes before the other lands, where
+        // paying for two replicates must skip it, or after them.
+        for sprawled_first in [true, false] {
+            let mut state = game(actor);
+            put(
+                &mut state,
+                actor.opponent(),
+                "Yavimaya, Cradle of Growth",
+                Zone::Battlefield,
+            );
+            let mut land = |name| put(&mut state, actor, name, Zone::Battlefield);
+            let before = sprawled_first.then(|| land("Island"));
+            let [grown, plain, academy] = ["Island", "Island", "Tolarian Academy"].map(&mut land);
+            let sprawled = before.unwrap_or_else(|| land("Island"));
+            for _ in 0..2 {
+                enchant_with_sprawl(&mut state, actor, sprawled, G);
+            }
+            for host in [grown, academy, academy, academy] {
+                enchant_with_growth(&mut state, actor, host);
+            }
+            for _ in 0..3 {
+                put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+            }
+            let stream = put(&mut state, actor, "Stream of Thought", Zone::Hand);
+            let full = [0, 0, 0, 0, 255, 0];
+            state.players[actor.index()].mana_pool = full;
+            from_priority(state, actor, |game, start| {
+                cast(game, stream, &[Target::Player(actor.opponent())]);
+                // One replicate needs three blue, so at least three green
+                // triggers, but its generic mana frees only two green slots.
+                // Two replicates free four slots for four triggers.
+                let menu = Decision::ChooseEffectOption {
+                    player: actor,
+                    source: stream,
+                    option_count: 2,
+                };
+                assert_eq!(next(game), menu);
+                for (option, replicates, taps) in [
+                    (0, 0, &[(plain, 0)][..]),
+                    (1, 2, &[(grown, 1), (plain, 0), (academy, 3)][..]),
+                ] {
+                    let mut played = game.clone();
+                    let mut loaded = reload_mana_game(game);
+                    for branch in [&mut played, &mut loaded] {
+                        // A third option is refused and the choice stays open.
+                        assert_eq!(next(branch), menu);
+                        let before = branch.state_hash();
+                        assert!(engine::step(branch, Action::ChooseEffectOption(2)).is_err());
+                        assert_eq!(branch.state_hash(), before);
+                        assert_eq!(next(branch), menu);
+
+                        act(branch, Action::ChooseEffectOption(option));
+                        check_cast(branch, stream, 1 + 4 * replicates);
+                        assert_eq!(branch.stack[0].source, stream);
+                        assert_eq!(branch.stack[0].v4.x_value, replicates);
+                        let mut events = Vec::new();
+                        for &(land, green) in taps {
+                            events.push(CommittedEvent::Tap { object: land });
+                            events.push(added(actor, U));
+                            if green > 0 {
+                                events.push(CommittedEvent::ManaAdded {
+                                    player: actor,
+                                    colors: vec![G; green],
+                                });
+                            }
+                        }
+                        if replicates == 2 {
+                            events.push(CommittedEvent::ManaAdded {
+                                player: actor,
+                                colors: vec![U; 2],
+                            });
+                        }
+                        assert_eq!(payment_events(branch, start), events);
+                        assert_eq!(branch.players[actor.index()].mana_pool, full);
+                    }
+                    assert_eq!(played, loaded);
+                }
+            });
+        }
+    }
+}
+
+#[test]
+fn issue1413_known_limitation_counterspell_does_not_skip_a_plain_island() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let mut state = game(actor);
+        let island = put(&mut state, actor, "Island", Zone::Battlefield);
+        let (academy, _) = add_academy_with_blue_sprawls(&mut state, actor, 2);
+        let counterspell = put(&mut state, actor, "Counterspell", Zone::Hand);
+        let cost = &CARD_DEFS[usize::from(state.objects.get(counterspell).card_def)].cost;
+        let bolt = put(&mut state, opponent, "Lightning Bolt", Zone::Hand);
+        state.active_player = opponent;
+        state.priority_player = opponent;
+        pool(&mut state, opponent, &[R], 0);
+        cast(&mut state, bolt, &[Target::Player(actor)]);
+        act(&mut state, Action::Pass);
+        for island_tapped in [false, true] {
+            state.objects.get_mut(island).tapped = island_tapped;
+            from_priority(state.clone(), actor, |game, _| {
+                if !island_tapped {
+                    // Known limitation, not correct play: Academy alone can
+                    // pay, as below, so Counterspell should be offered. The
+                    // payment taps the Island first, so Academy's other 254
+                    // blue and its two triggers need one slot too many. The
+                    // last try only skips lands that add extra mana, so it
+                    // keeps the Island. A wider search should change this.
+                    check_quotes(cost, actor, game, false, None);
+                    assert!(!castable(game, counterspell));
+                    reject_tap(game, Action::CastSpell(counterspell));
+                    return;
+                }
+                cast(game, counterspell, &[Target::Object(bolt)]);
+                check_cast(game, counterspell, 2);
+                assert!(game.objects.get(academy).tapped);
+                assert_eq!(game.players[actor.index()].mana_pool, [0, 255, 0, 0, 0, 0]);
+            });
+        }
+    }
+}
+
+#[test]
+fn issue1440_figure_taps_academy_before_mine_leaves_with_its_last_counter() {
+    use mtg_kernel::eternal_premodern_p1a_v1::statics::mining_counters;
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let mine = put(&mut state, actor, "Gemstone Mine", Zone::Hand);
+        act(&mut state, Action::PlayLand(mine));
+        for _ in 0..2 {
+            state.objects.get_mut(mine).tapped = false;
+            act(&mut state, Action::ActivateManaAbilityChoice(mine, W));
+        }
+        state.objects.get_mut(mine).tapped = false;
+        assert_eq!(mining_counters(&state, mine), 1);
+        let figure = put(&mut state, actor, "Figure of Fable", Zone::Battlefield);
+        state.players[actor.index()].mana_pool = [0, 0, 0, 0, 1, 0];
+        act(&mut state, Action::ActivateAbility(figure, 0));
+        settled(&mut state);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+        put(&mut state, actor, "Mycosynth Lattice", Zone::Battlefield);
+        let academy = put(&mut state, actor, "Tolarian Academy", Zone::Battlefield);
+        enchant_with_abundant_growth(&mut state, actor, academy);
+        let life = state.players[actor.index()].life;
+        from_priority(state, actor, |game, start| {
+            // All five permanents are artifacts, until Mine is sacrificed.
+            assert_eq!(tapped_for(game, academy, U), Some(5));
+            let mut mine_first = game.clone();
+            act(&mut mine_first, Action::ActivateManaAbilityChoice(mine, B));
+            assert_eq!(mine_first.objects.get(mine).zone, Zone::Graveyard);
+            next(&mut mine_first);
+            assert_eq!(tapped_for(&mine_first, academy, U), Some(4));
+
+            act(game, Action::ActivateAbility(figure, 1));
+            assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+            assert_eq!(game.stack.last().unwrap().source, figure);
+            assert_eq!(
+                payment_events(game, start),
+                [
+                    CommittedEvent::Tap { object: academy },
+                    added(actor, U),
+                    CommittedEvent::Tap { object: mine },
+                    added(actor, B),
+                    // The rest of Academy's five blue.
+                    CommittedEvent::ManaAdded {
+                        player: actor,
+                        colors: vec![U; 4],
+                    },
+                ]
+            );
+            assert_eq!(game.objects.get(mine).zone, Zone::Graveyard);
+            assert_eq!(game.players[actor.index()].mana_pool, [0, 3, 0, 0, 0, 0]);
+            assert_eq!(game.players[actor.index()].life, life);
+            settled(game);
+            assert_eq!(engine::effective_power(game, figure), 4);
+            assert_eq!(engine::effective_toughness(game, figure), 5);
+        });
+    }
+}
+
+#[test]
+fn issue1411_shanna_offers_no_amount_that_leaves_no_room() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        state.step = Step::Main2;
+        let shanna = put(
+            &mut state,
+            actor,
+            "Shanna, Purifying Blade",
+            Zone::Battlefield,
+        );
+        let island = put(&mut state, actor, "Island", Zone::Battlefield);
+        let (academy, _) = add_academy_with_blue_sprawls(&mut state, actor, 4);
+        enchant_with_sprawl(&mut state, actor, island, U);
+        event::propose_and_commit(&mut state, ProposedEvent::life_gain(actor, 6));
+        pass_until(&mut state, |s| {
+            s.step == Step::End && s.stack.last().is_some_and(|item| item.source == shanna)
+        });
+        // Three mana needs Academy's blue, and its triggers do not fit. Four
+        // would fit without the Island, but this menu has no gaps, so it
+        // still stops at two.
+        assert_eq!(
+            settle(&mut state),
+            Some(Decision::ChooseEffectOption {
+                player: actor,
+                source: shanna,
+                option_count: 3,
+            })
+        );
+        // For two mana, Academy makes one green with Yavimaya.
+        for (amount, blue_left) in [(0, 0), (1, 1), (2, 5)] {
+            let mut played = state.clone();
+            let mut loaded = reload_mana_game(&state);
+            for branch in [&mut played, &mut loaded] {
+                reject_tap(branch, Action::ChooseEffectOption(3));
+                act(branch, Action::ChooseEffectOption(amount));
+                settled(branch);
+                let paid = &branch.players[actor.index()];
+                assert_eq!(paid.hand.len(), usize::from(amount));
+                assert_eq!(paid.mana_pool, [0, blue_left, 0, 0, 0, 0]);
+                assert_eq!(branch.objects.get(island).tapped, amount > 0);
+                assert_eq!(branch.objects.get(academy).tapped, amount == 2);
+            }
+            assert_eq!(played, loaded);
+        }
+    }
+}
+
+#[test]
+fn issue1411_companion_never_counts_a_treasure_that_already_left() {
+    use mtg_kernel::state::ObjectLinkV4;
+    for actor in [P0, P1] {
+        // Both lands make two mana here, but only Academy needs the Treasure
+        // for that. Neither fits after the Island and its two green.
+        for name in ["Tolarian Academy", "Urza's Mine"] {
+            let mut state = game(actor);
+            let mut companions = [None; 2];
+            companions[actor.index()] = card_id_by_name("Lurrus of the Dream-Den");
+            mtg_kernel::eternal_lurrus_v1::add_companions(&mut state, companions);
+            let companion = *state.exile.last().unwrap();
+            let island = put(&mut state, actor, "Island", Zone::Battlefield);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            if name == "Urza's Mine" {
+                for other in ["Urza's Power Plant", "Urza's Tower"] {
+                    let other = put(&mut state, actor, other, Zone::Battlefield);
+                    state.objects.get_mut(other).tapped = true;
+                }
+            }
+            for (host, growths) in [(island, 2), (land, 254)] {
+                for _ in 0..growths {
+                    let growth = put(&mut state, actor, "Wild Growth", Zone::Battlefield);
+                    let link = ObjectLinkV4 {
+                        object: host,
+                        zone_change_count: state.objects.get(host).zone_change_count,
+                    };
+                    state.objects.get_mut(growth).v4.attached_to = Some(link);
+                    state.objects.get_mut(host).attachments.push(growth);
+                }
+            }
+            let treasure = put(&mut state, actor, "Treasure Token", Zone::Battlefield);
+            state.objects.get_mut(treasure).v4.is_token = true;
+            put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+            let companion_action = Action::ActivateAbility(companion, 0);
+            from_priority(state, actor, |game, start| {
+                let controls = |game: &GameState, id| {
+                    let seat = &game.players[actor.index()];
+                    seat.battlefield.contains(&id)
+                };
+                if name == "Urza's Mine" {
+                    assert!(first_ability_offered(game, companion));
+                    act(game, companion_action.clone());
+                    assert_eq!(
+                        payment_events(game, start),
+                        [
+                            CommittedEvent::Tap { object: treasure },
+                            added(actor, W),
+                            CommittedEvent::Tap { object: land },
+                            CommittedEvent::ManaAdded {
+                                player: actor,
+                                colors: vec![C; 2],
+                            },
+                            CommittedEvent::ManaAdded {
+                                player: actor,
+                                colors: vec![G; 254],
+                            },
+                        ]
+                    );
+                    assert!(!controls(game, treasure));
+                    assert_eq!(game.players[actor.index()].mana_pool, [0, 0, 0, 0, 254, 0]);
+                } else {
+                    assert_eq!(tapped_for(game, land, U), Some(2));
+                    let mut treasure_first = game.clone();
+                    act(
+                        &mut treasure_first,
+                        Action::ActivateManaAbilityChoice(treasure, W),
+                    );
+                    next(&mut treasure_first);
+                    assert_eq!(tapped_for(&treasure_first, land, U), Some(1));
+
+                    // Known limitation, not correct play: the player could
+                    // tap Academy, then the Treasure. The automatic payment
+                    // uses the Treasure first and would still count two
+                    // blue, so for now it does not offer this.
+                    assert!(!first_ability_offered(game, companion));
+                    reject_tap(game, companion_action.clone());
+
+                    // Tapping Academy by hand first pays for it.
+                    act(game, Action::ActivateManaAbility(land));
+                    assert!(first_ability_offered(game, companion));
+                    act(game, companion_action.clone());
+                    assert!(controls(game, treasure));
+                    assert_eq!(game.players[actor.index()].mana_pool, [0, 0, 0, 0, 253, 0]);
+                }
+                assert!(!game.objects.get(island).tapped);
+                assert_eq!(game.objects.get(companion).zone, Zone::Hand);
+            });
+        }
+    }
+}
