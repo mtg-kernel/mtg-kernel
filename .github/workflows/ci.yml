@@ -834,6 +834,7 @@ jobs:
             engine::t17_r15_c2_tests::eternal::spirit_guide_exile_ \
             engine::t17_r15_c2_tests::eternal::pauper_ \
             engine::t17_r15_c2_tests::eternal::shuffle_ \
+            engine::t17_r15_c2_tests::eternal::sideboard_ \
             engine::t17_r15_c2_tests::eternal::suspend_exile_ \
             engine::t17_r15_c2_tests::eternal::spider_man_copied_chapter_ \
             engine::t17_event_adapter_tests::resolution::rancid_earth_ \
@@ -2102,14 +2103,20 @@ jobs:
 
       # Pauper, Legacy and Vintage catalog: the Standard catalog plus
       # data/eternal_v1. The Standard suite also runs on it, since every
-      # Standard card keeps its id and program in this build.
+      # Standard card keeps its id and program in this build. It takes the
+      # shared build's features, so only the suite itself compiles: with
+      # eternal-fixtures alone Cargo compiled the whole library again, 20 to
+      # 30 minutes. The test-only m5-driver-fixtures adds code for the Cube
+      # trainer only. The suite also runs without it, on the Standard catalog
+      # (group standard), and Clippy checks the library without it (group
+      # eternal).
       - name: Run the Standard integration suite on the eternal catalog
         if: matrix.group == 'eternal-standard'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             export CARGO_BUILD_JOBS=2
           fi
-          python python/tools/run_rust_integration_tests.py standard_integration --features eternal-fixtures
+          python python/tools/run_rust_integration_tests.py standard_integration --features eternal-fixtures,m5-driver-fixtures
 
       # The Cube training launcher example needs eternal-fixtures (its
       # required-features in mtg-kernel/Cargo.toml). Its tests also take the
