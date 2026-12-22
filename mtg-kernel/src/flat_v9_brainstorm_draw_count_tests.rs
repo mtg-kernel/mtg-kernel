@@ -218,11 +218,24 @@ fn brainstorm_choice(actor: PlayerId, riddler: bool, response: Response) -> Game
 /// is the card a response's draw returns; without it each choice declines.
 fn respond(
     game: &mut Game,
+    plays: Vec<(PlayerId, ObjectId, Option<Target>)>,
+    dredge: Option<ObjectId>,
+) {
+    respond_from(game, plays, dredge, false);
+}
+
+/// `respond`, with a reload before each decision if `reload`.
+fn respond_from(
+    game: &mut Game,
     mut plays: Vec<(PlayerId, ObjectId, Option<Target>)>,
     dredge: Option<ObjectId>,
+    reload: bool,
 ) {
     game.act(Action::CastSpell(game.brainstorm));
     for _ in 0..64 {
+        if reload {
+            game.reload();
+        }
         match engine::advance_until_decision(&mut game.state) {
             Decision::ChooseEffectTargets { source, .. } if source == game.brainstorm => {
                 assert_eq!(plays, Vec::new(), "every response was played");
@@ -959,6 +972,126 @@ fn issue1177_only_one_doubled_creation_shares_an_attempt() {
         ] {
             let error = validate_pending_effect_choice(&game.state).unwrap_err();
             assert!(error.contains(OMITTED), "{actor:?}: {name}: {error}");
+        }
+    }
+}
+
+// ---- Quantum Riddler adds a draw to Mind Stone's (#1504) ----------------------
+
+/// Brainstorm's caster has Quantum Riddler and one card in hand, so Mind
+/// Stone's draw above Brainstorm is two draws, both replaced by Treasures. If
+/// `returned`, Karakas then gives them a second card. Stops at Brainstorm's
+/// first choice.
+fn riddler_stone_choice(actor: PlayerId, returned: bool, reload: bool) -> Game {
+    let opponent = actor.opponent();
+    let mut state = ready_state_for(actor);
+    put(&mut state, opponent, "Island", Zone::Library);
+    let name = "Jace, Wielder of Mysteries";
+    let jace = put(&mut state, actor, name, Zone::Battlefield);
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, jace, 4);
+    put(&mut state, actor, "Quantum Riddler", Zone::Battlefield);
+    put(&mut state, opponent, "Hullbreacher", Zone::Battlefield);
+    let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+    let mut plays = vec![(actor, stone, None)];
+    let island = put(&mut state, actor, "Island", Zone::Hand);
+    let mut islands = [island; 2];
+    if returned {
+        let name = "Ragavan, Nimble Pilferer";
+        let ragavan = put(&mut state, actor, name, Zone::Battlefield);
+        let karakas = put(&mut state, actor, "Karakas", Zone::Battlefield);
+        plays.push((actor, karakas, Some(Target::Object(ragavan))));
+        islands[1] = ragavan;
+    }
+    let brainstorm = put(&mut state, actor, "Brainstorm", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    let original = (0..u32::try_from(state.objects.len()).unwrap()).collect();
+    let mut game = Game {
+        state,
+        actor,
+        brainstorm,
+        islands,
+        original,
+    };
+    respond_from(&mut game, plays, None, reload);
+    game
+}
+
+/// Riddler's extra draw belongs to Mind Stone (#1504), and neither of Mind
+/// Stone's two draws counts against Brainstorm (#1177). With two cards in
+/// hand Brainstorm then makes its three draws. With one card Riddler adds a
+/// fourth. Each choice continues alike live, reloaded and renumbered.
+#[test]
+fn issue1177_riddlers_extra_mind_stone_draw_stays_out_of_brainstorms_count() {
+    for actor in SEATS {
+        for (returned, draws, put_back) in [(true, 3, 2), (false, 4, 1)] {
+            let name = format!("{actor:?}, card returned {returned}");
+            let mut game = riddler_stone_choice(actor, returned, false);
+            let reloaded = riddler_stone_choice(actor, returned, true);
+            assert_eq!(
+                reloaded.state.diagnostic_state_hash(),
+                game.state.diagnostic_state_hash(),
+                "{name}: a reload at each of Mind Stone's choices"
+            );
+            // Mind Stone recorded one printed draw, Riddler's, and both ends.
+            let journal = serde_json::to_value(&game.state).unwrap();
+            let rows = journal["engine"]["event_history"].as_array().unwrap();
+            let counts: Vec<_> = rows
+                .iter()
+                .map(|row| owned_draw(row, "StartedWithRiddlerV1"))
+                .filter(|draw| draw.is_object())
+                .map(|draw| (draw["started"]["total"].as_u64(), draw["extra"].as_u64()))
+                .collect();
+            assert_eq!(counts, [(Some(1), Some(1))], "{name}");
+            let ends = rows
+                .iter()
+                .filter(|row| owned_draw(row, "Completed").is_object())
+                .count();
+            assert_eq!(ends, 2, "{name}");
+
+            for made in 0..draws {
+                let label = format!("{name}, {made} declined");
+                assert_eq!(game.treasures(), 2 + made, "{label}");
+                let (stops, renumberings) = continues_alike(&label, &game, |label, game| {
+                    let state = &game.state;
+                    let seat = &state.players[game.actor.index()];
+                    assert_eq!(game.treasures(), 2 + draws, "{label}");
+                    assert_eq!(seat.draws_this_turn, 0, "{label}");
+                    assert!(seat.hand.is_empty(), "{label}");
+                    assert_eq!(seat.library.len(), put_back, "{label}");
+                    for card in game.islands {
+                        assert!(seat.library.contains(&card), "{label}");
+                    }
+                    let spell = state.objects.get(game.brainstorm);
+                    assert_eq!(spell.zone, Zone::Graveyard, "{label}");
+                });
+                assert_eq!(renumberings, 5, "{label}");
+                let choices: Vec<_> = stops.iter().filter(|stop| stop.can_finish).collect();
+                assert_eq!(choices.len(), draws - made, "{label}");
+                for stop in choices {
+                    assert_eq!(stop.player, actor, "{label}");
+                    assert_eq!(stop.source, game.name(game.brainstorm), "{label}");
+                    assert_eq!(stop.legal.len(), 1, "{label}: Jace alone");
+                }
+                // Jace can still win with any of these draws.
+                let mut renumbered = with_highest_identity(&game);
+                renumbered.reload();
+                for (kind, mut game) in [("live", game.clone()), ("renumbered", renumbered)] {
+                    let Decision::ChooseEffectTargets { legal_targets, .. } =
+                        engine::advance_until_decision(&mut game.state)
+                    else {
+                        panic!("{label}, {kind}: lost Brainstorm's choice");
+                    };
+                    game.act(Action::ChooseEffectTarget(legal_targets[0]));
+                    let winner = Some(actor);
+                    assert_eq!(
+                        engine::advance_until_decision(&mut game.state),
+                        Decision::GameOver { winner },
+                        "{label}, {kind}"
+                    );
+                }
+                game.act(Action::FinishEffectSelection);
+                engine::advance_until_decision(&mut game.state);
+            }
         }
     }
 }
