@@ -3451,7 +3451,7 @@ mod copied_permanent {
         use crate::ids::OBJECT_ID_TAG_PREFIX_V1;
         use crate::infoset_v1::export::{contract_pins, refusal_diagnostics_v1};
         use crate::infoset_v1::harness::{
-            ac3_check, local_menu, move_objects, outcome, seat, swap_objects, view,
+            ac3_check, local_menu, move_objects, native_action, outcome, seat, swap_objects, view,
         };
         use crate::infoset_v1::projection::{own_card_v1, project_v1};
         use crate::rl_session::{FastActorResponseV1, FastActorSessionV1};
@@ -4053,6 +4053,8 @@ mod copied_permanent {
             let [mut one, mut two] = games;
             let mut compared = 0;
             let mut history = false;
+            // Choices that look the same, but use another object.
+            let mut trail: Vec<String> = Vec::new();
             let mut end = "end of the game";
             for (at, chosen) in rows.iter().enumerate() {
                 let (FastActorResponseV1::Decision(d), FastActorResponseV1::Decision(e)) =
@@ -4126,9 +4128,12 @@ mod copied_permanent {
                                     told(&y, &two, viewer, lists),
                                 ],
                             };
+                            let from = trail.len().saturating_sub(3);
                             tally.note(format!(
                                 "DIFFERENT {family} {label}, {viewer:?}, {mode}, {at} later, \
-                                 {copies} copies: {paths:?}"
+                                 {copies} copies: {paths:?}; first other objects: {:?}; last: {:?}",
+                                &trail[..trail.len().min(4)],
+                                &trail[from..],
                             ));
                         }
                         if history {
@@ -4152,6 +4157,12 @@ mod copied_permanent {
                     end = "no such choice in the second game";
                     break;
                 };
+                let [p, q] =
+                    [(&one, a), (&two, b)].map(|(game, row)| native_action(game, row).to_string());
+                if p != q {
+                    let [p, q] = [p, q].map(|text| text.chars().take(240).collect::<String>());
+                    trail.push(format!("{at}: {p} and {q}"));
+                }
                 if one.step(d.episode_id, d.step, a as u32).is_err()
                     || two.step(e.episode_id, e.step, b as u32).is_err()
                 {
@@ -4363,9 +4374,12 @@ mod copied_permanent {
         }
 
         fn run(part: u64, one: fn(&mut Tally, u64)) -> ! {
+            run_from(part * 10_000, one)
+        }
+
+        fn run_from(mut seed: u64, one: fn(&mut Tally, u64)) -> ! {
             let begun = Instant::now();
             let mut tally = Tally::default();
-            let mut seed = part * 10_000;
             while begun.elapsed() < BUDGET {
                 let result = catch_unwind(AssertUnwindSafe(|| one(&mut tally, seed)));
                 if let Err(message) = result {
@@ -4413,6 +4427,22 @@ mod copied_permanent {
         #[test]
         fn random1560_copies_part_6() {
             run(9, pairs_without_saga);
+        }
+
+        /// The seeds after the ones that part 2 reached on a slow machine.
+        #[test]
+        fn random1560_copies_from_20007() {
+            run_from(20_007, pairs);
+        }
+
+        #[test]
+        fn random1560_copies_from_100000() {
+            run_from(100_000, pairs_without_saga);
+        }
+
+        #[test]
+        fn random1560_copies_from_110000() {
+            run_from(110_000, pairs_without_saga);
         }
 
         #[test]
