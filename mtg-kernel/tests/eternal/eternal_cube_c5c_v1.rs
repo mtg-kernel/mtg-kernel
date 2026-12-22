@@ -5,7 +5,7 @@
 
 use crate::eternal_catalog_v1::{play_observed, Policy};
 use mtg_kernel::card_def::{
-    card_id_by_name, CardCapability, CardDef, CardType, Keywords, CARD_DEFS,
+    card_id_by_name, CardCapability, CardDef, CardType, Keywords, Subtype, CARD_DEFS,
 };
 use mtg_kernel::engine::{self, Action, Decision, OptionalCostChoice};
 use mtg_kernel::event::{self, ProposedEvent};
@@ -2228,6 +2228,72 @@ fn cube_copies_stages_ability_on_the_stack_resolves_after_a_curie_copy() {
             assert_eq!(state.stack.len(), 1);
             settled(&mut state);
             stage_copy_lasts_live_and_reloaded(state, actor, stage, "Thespian's Stage");
+        }
+    }
+}
+
+/// Echoing Deeps enters as Dryad Arbor. That copy is not from Curie's ability,
+/// so its combat damage draws nothing.
+#[test]
+fn cube_copies_echoing_deeps_copy_has_no_combat_draw() {
+    for actor in [P0, P1] {
+        let mut state = plains();
+        state.active_player = actor;
+        state.priority_player = actor;
+        put(&mut state, actor, "Dryad Arbor", Zone::Graveyard);
+        let deeps = put(&mut state, actor, "Echoing Deeps", Zone::Hand);
+        next(&mut state);
+        act(&mut state, Action::PlayLand(deeps));
+        settle_option(&mut state, 1);
+        assert_eq!(state.objects.get(deeps).card_def, id("Dryad Arbor"));
+        next_own_main(&mut state, actor);
+        for mut state in [reload(&state), state] {
+            next(&mut state);
+            let hand = state.players[actor.index()].hand.len();
+            let life = state.players[actor.opponent().index()].life;
+            attack_with(&mut state, vec![deeps], |_, _| None);
+            assert_eq!(state.players[actor.opponent().index()].life, life - 1);
+            assert_eq!(state.players[actor.index()].hand.len(), hand, "{actor:?}");
+        }
+    }
+}
+
+/// Echoing Deeps entered as Shifting Woodland, and Woodland's ability makes it
+/// a Baleful Strix. At cleanup it is the Woodland again, still a Cave too.
+#[test]
+fn cube_copies_echoing_deeps_is_its_first_land_again_after_a_woodland_copy() {
+    for actor in [P0, P1] {
+        let mut state = plains();
+        state.active_player = actor;
+        state.priority_player = actor;
+        for card in ["Shifting Woodland", "Lightning Bolt"] {
+            put(&mut state, actor, card, Zone::Graveyard);
+        }
+        let strix = put(&mut state, actor, "Baleful Strix", Zone::Graveyard);
+        let deeps = put(&mut state, actor, "Echoing Deeps", Zone::Hand);
+        next(&mut state);
+        act(&mut state, Action::PlayLand(deeps));
+        settle_option(&mut state, 1);
+        let is_a_cave = |state: &GameState| {
+            engine::effective_subtype_ids(state, deeps).contains(&Subtype::Cave.stable_id())
+        };
+        assert_eq!(state.objects.get(deeps).card_def, id("Shifting Woodland"));
+        assert!(is_a_cave(&state));
+        next_own_main(&mut state, actor);
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+        activate(&mut state, deeps, 0, &[Target::Object(strix)]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(deeps).card_def, id("Baleful Strix"));
+        for mut state in [reload(&state), state] {
+            assert!(!is_a_cave(&state));
+            pass_until(&mut state, |s| s.active_player == actor.opponent());
+            assert_eq!(state.objects.get(deeps).card_def, id("Shifting Woodland"));
+            assert!(is_a_cave(&state), "{actor:?}");
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(deeps, Zone::Graveyard),
+            );
+            assert_eq!(state.objects.get(deeps).card_def, id("Echoing Deeps"));
         }
     }
 }

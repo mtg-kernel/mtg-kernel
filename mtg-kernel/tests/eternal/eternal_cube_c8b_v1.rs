@@ -4643,13 +4643,6 @@ fn nissa_animates(state: &mut GameState, nissa: ObjectId, land: ObjectId) {
     assert!(has_subtype(state, land, Subtype::Elemental));
 }
 
-/// `actor`'s new Liquimetal Coating targets `object`.
-fn coating_targets(state: &mut GameState, actor: PlayerId, object: ObjectId) {
-    let coating = put(state, actor, "Liquimetal Coating", Zone::Battlefield);
-    activate(state, coating, 0, &[Target::Object(object)]);
-    settled(state);
-}
-
 /// `host` shows Thespian's Stage or Shifting Woodland, and its ability makes
 /// it a Volcanic Island.
 fn becomes_volcanic_island(state: &mut GameState, actor: PlayerId, host: ObjectId) {
@@ -4876,4 +4869,327 @@ fn cube_copies_aegis_copy_hides_that_the_tyrants_token_is_an_artifact() {
             shows(state, actor, token, own);
         });
     }
+}
+
+// ---- More orders, older saves and load checks -------------------------------------------
+
+/// The save of `state` as it was before the order was kept, loaded.
+fn loaded_without_orders(state: &GameState) -> GameState {
+    let mut save = serde_json::to_value(state).unwrap();
+    let eternal = save["eternal_v1"].as_object_mut().unwrap();
+    assert!(eternal.remove("copy_order").is_some());
+    let mut old: GameState = serde_json::from_value(save).unwrap();
+    assert!(matches!(next(&mut old), Decision::CastSpellOrPass { .. }));
+    old
+}
+
+/// Casts a second Saheeli for `actor` and keeps it.
+fn second_saheeli(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    let second = put(state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    pool(state, actor, &[ManaColor::U, ManaColor::R], 1);
+    cast(state, second, &[]);
+    settle_with(state, |_, decision| match decision {
+        Decision::ChooseLegendPermanent { .. } => Action::ChooseLegendPermanent(second),
+        other => panic!("unexpected choice: {other:?}"),
+    });
+    assert_eq!(zone(state, second), Zone::Battlefield);
+    second
+}
+
+/// Baleful Strix is Myr Enforcer through one Assimilation Aegis, then Gurmag
+/// Angler through Saheeli, then Llanowar Elves through a second Aegis. In
+/// every order of ending, the newest copy that is left shows.
+#[test]
+fn cube_copies_saheeli_copy_between_two_aegis_copies_ends_in_every_order() {
+    const LAYERS: [&str; 3] = ["Myr Enforcer", "Gurmag Angler", "Llanowar Elves"];
+    for actor in [P0, P1] {
+        for order in [
+            [0, 1, 2],
+            [0, 2, 1],
+            [1, 0, 2],
+            [1, 2, 0],
+            [2, 0, 1],
+            [2, 1, 0],
+        ] {
+            let (mut state, saheeli) = with_saheeli(actor);
+            let (host, own) = copy_host(&mut state, actor, false);
+            let opponent = actor.opponent();
+            let enforcer = put(&mut state, opponent, LAYERS[0], Zone::Battlefield);
+            let angler = put(&mut state, actor, LAYERS[1], Zone::Battlefield);
+            let elves = put(&mut state, opponent, LAYERS[2], Zone::Battlefield);
+            let older = aegis_exiling(&mut state, actor, enforcer);
+            let newer = aegis_exiling(&mut state, actor, elves);
+            equip_aegis(&mut state, actor, older, host, enforcer);
+            saheeli_copies(&mut state, saheeli, host, angler);
+            equip_aegis(&mut state, actor, newer, host, elves);
+            live_and_reloaded(state, |state| {
+                let mut left: Vec<usize> = vec![0, 1, 2];
+                for ended in order {
+                    let newest = LAYERS[*left.last().unwrap()];
+                    assert_eq!(state.objects.get(host).card_def, id(newest), "{order:?}");
+                    match ended {
+                        0 => disenchant_by(state, actor, older),
+                        1 => to_next_main(state, actor),
+                        _ => disenchant_by(state, actor, newer),
+                    }
+                    left.retain(|&layer| layer != ended);
+                }
+                shows(state, actor, host, own);
+                assert!(saved_orders(state).is_empty());
+            });
+        }
+    }
+}
+
+/// Saheeli makes Mind Stone a Shifting Woodland, whose ability makes it a
+/// Baleful Strix. A second Saheeli makes it Gurmag Angler. Her older copy ends
+/// beneath Woodland's, which then hides the Mind Stone itself.
+#[test]
+fn cube_copies_saheeli_copy_ends_beneath_a_woodland_copy() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+        coating_targets(&mut state, actor, woodland);
+        saheeli_copies(&mut state, saheeli, stone, woodland);
+        for card in ["Lightning Bolt", "Island"] {
+            put(&mut state, actor, card, Zone::Graveyard);
+        }
+        let strix = put(&mut state, actor, "Baleful Strix", Zone::Graveyard);
+        woodland_becomes(&mut state, actor, stone, strix);
+        let angler = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+        let second = second_saheeli(&mut state, actor);
+        saheeli_copies(&mut state, second, stone, angler);
+        assert_eq!(
+            saved_orders(&state),
+            [(stone, vec!["Woodland".to_owned(), "Saheeli".to_owned()])]
+        );
+        live_and_reloaded(state, |state| {
+            shows(state, actor, stone, "Gurmag Angler");
+            to_next_main(state, actor);
+            shows(state, actor, stone, "Mind Stone");
+            assert!(saved_orders(state).is_empty());
+        });
+    }
+}
+
+/// A permanent with two copy effects counts as its own card for Cavern of
+/// Souls, whichever effect made the older copy.
+#[test]
+fn cube_copies_creature_types_come_from_beneath_two_copies() {
+    use mtg_kernel::eternal_cards_v1::e3::cavern_type_options;
+
+    for actor in [P0, P1] {
+        for oldest in ["Aegis", "Saheeli", "Curie"] {
+            let (mut state, saheeli) = with_saheeli(actor);
+            let own = match oldest {
+                "Curie" => "Curie, Emergent Intelligence",
+                _ => "Harrier Strix",
+            };
+            let host = put(&mut state, actor, own, Zone::Battlefield);
+            if oldest == "Curie" {
+                let strix = put(&mut state, actor, "Baleful Strix", Zone::Battlefield);
+                pool(&mut state, actor, &[ManaColor::U], 1);
+                activate(&mut state, host, 0, &[]);
+                settle_choosing(&mut state, strix);
+                shows(&state, actor, host, "Baleful Strix");
+            } else {
+                coating_targets(&mut state, actor, host);
+            }
+            let angler = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+            let opponent = actor.opponent();
+            let enforcer = put(&mut state, opponent, "Myr Enforcer", Zone::Battlefield);
+            let aegis = aegis_exiling(&mut state, actor, enforcer);
+            let types = cavern_type_options(&state, actor);
+            let own_type = if oldest == "Curie" {
+                Subtype::Robot
+            } else {
+                Subtype::Bird
+            };
+            let offers = |wanted: Subtype| types.iter().any(|t| t.same_subtype_as(wanted));
+            assert!(offers(own_type), "{oldest}");
+            assert!(!offers(Subtype::Myr), "{oldest}");
+            if oldest == "Aegis" {
+                equip_aegis(&mut state, actor, aegis, host, enforcer);
+                saheeli_copies(&mut state, saheeli, host, angler);
+            } else {
+                saheeli_copies(&mut state, saheeli, host, angler);
+                equip_aegis(&mut state, actor, aegis, host, enforcer);
+            }
+            live_and_reloaded(state, |state| {
+                next(state);
+                assert_eq!(saved_orders(state).len(), 1);
+                assert_eq!(cavern_type_options(state, actor), types, "{oldest}");
+            });
+        }
+    }
+}
+
+/// Two Shifting Woodlands are copies this turn. One of them uses the Curie
+/// ability it copied and stays the Myr Enforcer. The other one still ends its
+/// copy at cleanup.
+#[test]
+fn cube_copies_a_lasting_copy_ends_only_its_own_woodland_copy() {
+    for actor in [P0, P1] {
+        let (mut state, _, other) = woodland_as_strix(actor);
+        let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+        let curie = "Curie, Emergent Intelligence";
+        let curie = put(&mut state, actor, curie, Zone::Graveyard);
+        woodland_becomes(&mut state, actor, woodland, curie);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        activate(&mut state, woodland, 0, &[]);
+        settle_choosing(&mut state, enforcer);
+        shows(&state, actor, woodland, "Myr Enforcer");
+        live_and_reloaded(state, |state| {
+            shows(state, actor, other, "Baleful Strix");
+            to_next_main(state, actor);
+            shows(state, actor, woodland, "Myr Enforcer");
+            assert_eq!(state.objects.get(other).card_def, id("Shifting Woodland"));
+        });
+    }
+}
+
+/// Saheeli makes Mind Stone the Stage that Nissa animated. A Phyrexian
+/// Metamorph returned with Reanimate copies it, and then the Stone uses
+/// Stage's ability. That copy has no end and replaces Saheeli's, so her record
+/// is gone when the game is loaded in the same turn.
+#[test]
+fn cube_copies_load_accepts_a_copied_saheeli_copy_that_was_replaced() {
+    for actor in [P0, P1] {
+        let (mut state, _, stage) = with_animated_land(actor, "Thespian's Stage");
+        let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+        cast(&mut state, saheeli, &[]);
+        settled(&mut state);
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, stone, stage);
+        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Graveyard);
+        let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::B], 0);
+        cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+        settle_choosing(&mut state, stone);
+        shows(&state, actor, metamorph, "Thespian's Stage");
+        becomes_volcanic_island(&mut state, actor, stone);
+        live_and_reloaded(state, |state| {
+            priority(state);
+            shows(state, actor, metamorph, "Thespian's Stage");
+            to_next_main(state, actor);
+            is_plain_volcanic_island(state, stone);
+            shows(state, actor, metamorph, "Thespian's Stage");
+        });
+    }
+}
+
+/// In an older save a Shifting Woodland is Baleful Strix and then Llanowar
+/// Elves without their order. A second Saheeli's copy keeps the first one's
+/// record, as it did then, so the Strix is back at cleanup.
+#[test]
+fn cube_copies_old_save_keeps_its_record_under_another_saheeli_copy() {
+    for actor in [P0, P1] {
+        let (state, woodland) = woodland_as_strix_as_elves(actor);
+        let mut old = loaded_without_orders(&state);
+        let angler = put(&mut old, actor, "Gurmag Angler", Zone::Battlefield);
+        let second = second_saheeli(&mut old, actor);
+        saheeli_copies(&mut old, second, woodland, angler);
+        shows(&old, actor, woodland, "Gurmag Angler");
+        assert!(saved_orders(&old).is_empty());
+        pass_until(&mut old, |s| s.active_player != actor);
+        assert_eq!(old.objects.get(woodland).card_def, id("Baleful Strix"));
+    }
+}
+
+/// In an older save a Shifting Woodland is Baleful Strix and then Curie
+/// through Saheeli, without their order. The copy that Curie's ability makes
+/// still ends at cleanup, because Saheeli's record stays.
+#[test]
+fn cube_copies_old_save_ends_a_curie_copy_with_saheelis() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli, woodland) = woodland_as_strix(actor);
+        let curie = "Curie, Emergent Intelligence";
+        let curie = put(&mut state, actor, curie, Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, woodland, curie);
+        let mut old = loaded_without_orders(&state);
+        let enforcer = put(&mut old, actor, "Myr Enforcer", Zone::Battlefield);
+        pool(&mut old, actor, &[ManaColor::U], 1);
+        activate(&mut old, woodland, 0, &[]);
+        settle_choosing(&mut old, enforcer);
+        assert_eq!(old.objects.get(woodland).card_def, id("Myr Enforcer"));
+        pass_until(&mut old, |s| s.active_player != actor);
+        assert_eq!(old.objects.get(woodland).card_def, id("Baleful Strix"));
+        let dies = ProposedEvent::zone_change(woodland, Zone::Graveyard);
+        event::propose_and_commit(&mut old, dies);
+        assert_eq!(old.objects.get(woodland).card_def, id("Shifting Woodland"));
+    }
+}
+
+/// In an older save Curie is a Baleful Strix through her own ability and then
+/// Llanowar Elves through Saheeli, without their order. She still draws, as
+/// she did then.
+#[test]
+fn cube_copies_old_save_of_a_covered_curie_draws_as_before() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let curie = "Curie, Emergent Intelligence";
+        let curie = put(&mut state, actor, curie, Zone::Battlefield);
+        let strix = put(&mut state, actor, "Baleful Strix", Zone::Battlefield);
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        activate(&mut state, curie, 0, &[]);
+        settle_choosing(&mut state, strix);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, curie, elves);
+        let mut old = loaded_without_orders(&state);
+        assert_eq!(
+            cards_drawn_attacking(&mut old, actor, curie),
+            1,
+            "{actor:?}"
+        );
+    }
+}
+
+/// More rows that don't fit: a copy too many from the list that Stage, Curie
+/// and Woodland share, only Aegis copies, another Aegis attachment, and a
+/// permanent that doesn't exist.
+#[test]
+fn cube_copies_load_refuses_more_rows_that_do_not_fit() {
+    let halts = |save: &Value| {
+        let mut loaded: GameState = serde_json::from_value(save.clone()).unwrap();
+        let decision = engine::advance_until_decision(&mut loaded);
+        assert!(
+            matches!(decision, Decision::Halted { .. }),
+            "{}: {decision:?}",
+            save["eternal_v1"]["copy_order"]
+        );
+    };
+    let (state, _) = woodland_as_strix_as_elves(P0);
+    let save = serde_json::to_value(&state).unwrap();
+    let mut extra = save.clone();
+    extra["eternal_v1"]["copy_order"][0]["copies"] =
+        serde_json::json!(["Stage", "Woodland", "Saheeli"]);
+    halts(&extra);
+    let mut nowhere = save;
+    nowhere["eternal_v1"]["copy_order"][0]["host"]["object"] = 9999.into();
+    halts(&nowhere);
+
+    let (mut state, saheeli) = with_saheeli(P0);
+    let (host, _) = copy_host(&mut state, P0, false);
+    let angler = put(&mut state, P0, "Gurmag Angler", Zone::Battlefield);
+    let enforcer = put(&mut state, P1, "Myr Enforcer", Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, P0, enforcer);
+    equip_aegis(&mut state, P0, aegis, host, enforcer);
+    saheeli_copies(&mut state, saheeli, host, angler);
+    let save = serde_json::to_value(&state).unwrap();
+    assert!(matches!(
+        next(&mut reload(&state)),
+        Decision::CastSpellOrPass { .. }
+    ));
+    let copies = &save["eternal_v1"]["copy_order"][0]["copies"];
+    let mut only_aegis = save.clone();
+    only_aegis["eternal_v1"]["copy_order"][0]["copies"] = serde_json::json!([copies[0], copies[0]]);
+    halts(&only_aegis);
+    let timestamp = copies[0]["Aegis"]["attachment_timestamp"].as_u64().unwrap();
+    let mut other = save.clone();
+    other["eternal_v1"]["copy_order"][0]["copies"][0]["Aegis"]["attachment_timestamp"] =
+        (timestamp + 1).into();
+    halts(&other);
 }
