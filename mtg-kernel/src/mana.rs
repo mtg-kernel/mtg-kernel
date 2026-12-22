@@ -363,6 +363,34 @@ impl PaymentPlan {
         }
         None
     }
+
+    /// Add a tap's extra mana to the surplus, which holds at most 255 of a
+    /// color. As a last resort, first bill the credits that are already
+    /// spent. `unspent` is what the running pool has left of this color.
+    fn credit_extra(
+        &mut self,
+        index: usize,
+        extra: u8,
+        unspent: u32,
+        sources: &[ManaSource],
+        choices: Option<&SpellSourceChoicesV1>,
+    ) -> Option<()> {
+        if self.surplus[index].checked_add(extra).is_none() {
+            if !last_resort::trying() {
+                last_resort::missed();
+                return None;
+            }
+            // Floating mana was spent first, so the rest are credits.
+            let credits = self.surplus[index];
+            let spent = credits.saturating_sub(u8::try_from(unspent).unwrap_or(u8::MAX));
+            if spent == 0 {
+                return None;
+            }
+            self.charge_spent_credits(index, spent, sources, choices)?;
+        }
+        self.surplus[index] = self.surplus[index].checked_add(extra)?;
+        Some(())
+    }
 }
 
 /// One floating restricted unit, retaining its producing incarnation after
@@ -2781,14 +2809,19 @@ fn solve_pips_with_mana_policy_v72(
             // bit-identical to its pre-yield form for the whole pool.
             let extra = sources[i].yield_for(c).saturating_sub(1);
             let pi = c.pool_index();
-            let Some(credit) = plan.surplus[pi].checked_add(sources[i].ordinary_credit(extra))
-            else {
+            let (surplus, billed) = (plan.surplus[pi], plan.extra_spent.len());
+            let credit = sources[i].ordinary_credit(extra);
+            if plan
+                .credit_extra(pi, credit, pool_remaining[pi], sources, source_choices)
+                .is_none()
+            {
+                plan.surplus[pi] = surplus;
+                plan.extra_spent.truncate(billed);
                 continue;
-            };
+            }
             set_spell_source_used_v1(used, i, true, source_choices);
             plan.taps.push((sources[i].id, c));
             pool_remaining[pi] += u32::from(extra);
-            plan.surplus[pi] = credit;
             if solve_pips_with_mana_policy_v72(
                 pips,
                 idx + 1,
@@ -2804,7 +2837,8 @@ fn solve_pips_with_mana_policy_v72(
             ) {
                 return true;
             }
-            plan.surplus[pi] -= sources[i].ordinary_credit(extra);
+            plan.surplus[pi] = surplus;
+            plan.extra_spent.truncate(billed);
             pool_remaining[pi] -= u32::from(extra);
             plan.taps.pop();
             set_spell_source_used_v1(used, i, false, source_choices);
@@ -3001,12 +3035,16 @@ fn pay_generic_with_source_choices_v1(
             let extra = produced - spent;
             if extra > 0 {
                 let pi = c.pool_index();
+                let credit = sources[i].ordinary_credit(extra);
+                // Nothing was left in the pool when this source was tapped.
+                let unspent = pool_remaining[pi];
                 pool_remaining[pi] += u32::from(extra);
-                let Some(credit) = plan.surplus[pi].checked_add(sources[i].ordinary_credit(extra))
-                else {
+                if plan
+                    .credit_extra(pi, credit, unspent, sources, source_choices)
+                    .is_none()
+                {
                     return false;
-                };
-                plan.surplus[pi] = credit;
+                }
             }
         }
     }
