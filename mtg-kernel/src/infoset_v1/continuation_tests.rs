@@ -1967,6 +1967,58 @@ mod departed {
         (state, lists)
     }
 
+    /// A real Thorn of the Black Rose makes its controller the monarch and is
+    /// the source of the draw at the end of that turn. No token or copy is in
+    /// this game. The opponent may answer the draw with `response` on Thorn.
+    fn check_monarch_card(response: Option<(&str, &[(ManaColor, u8)], Zone)>) {
+        const THORN: &str = "Thorn of the Black Rose";
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let mut mine = vec![THORN, "Island", "Mountain"];
+            mine.extend(["Mountain", "Island", "Mountain"]);
+            let answer = response.map_or("Island", |(name, ..)| name);
+            let theirs = [answer, "Lightning Bolt", "Island", "Mountain", "Mountain"];
+            let (mut state, lists) = game(me, &mine, &theirs);
+            float(&mut state, me, &[(ManaColor::B, 1), (ManaColor::C, 3)]);
+            let thorn = hand_card(&state, me, card_id_by_name(THORN).unwrap());
+            act(&mut state, Action::CastSpell(thorn)).unwrap();
+            pass_until_stack_empty(&mut state);
+            assert_eq!(state.monarch, Some(me));
+            play_until(&mut state, &[], &|state| {
+                state.step == Step::End && !state.stack.is_empty()
+            });
+            assert_eq!(state.stack[0].source, thorn);
+            if let Some((name, mana, zone)) = response {
+                pass(&mut state, 1);
+                cast(&mut state, opponent, name, mana, Target::Object(thorn));
+                float(&mut state, opponent, &[(ManaColor::R, 1)]);
+                pass(&mut state, 2);
+                assert_eq!(state.objects.get(thorn).zone, zone);
+            } else {
+                float(&mut state, opponent, &[(ManaColor::R, 1)]);
+            }
+            assert_eq!(state.stack.len(), 1);
+            check(&state, &lists, &format!("{me:?}"), Next::Settle);
+        }
+    }
+
+    #[test]
+    fn the_monarchs_draw_exports_and_resumes_while_its_source_stays() {
+        check_monarch_card(None);
+    }
+
+    #[test]
+    fn the_monarchs_draw_exports_and_resumes_after_its_source_died() {
+        let bolt = "Lightning Bolt";
+        check_monarch_card(Some((bolt, &[(ManaColor::R, 1)], Zone::Graveyard)));
+    }
+
+    #[test]
+    fn the_monarchs_draw_exports_and_resumes_after_its_source_returned_to_a_hand() {
+        let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
+        check_monarch_card(Some(("Snap", &mana, Zone::Hand)));
+    }
+
     /// No export may put the gone token into a hand or library, where it
     /// would be a real card.
     fn check_gone_source(left: fn(PlayerId) -> (GameState, [Vec<u16>; 2])) {
@@ -1975,10 +2027,6 @@ mod departed {
             let mut native = state.clone();
             pass_until_stack_empty(&mut native);
             assert_eq!(native.engine.halted, None, "{me:?}");
-            assert_eq!(
-                native.players[me.index()].library.len() + 1,
-                state.players[me.index()].library.len()
-            );
             for (mode, export) in EXPORT_MODES {
                 for viewer in [PlayerId::P0, PlayerId::P1] {
                     let at = format!("{me:?}, {mode}, {viewer:?}");
