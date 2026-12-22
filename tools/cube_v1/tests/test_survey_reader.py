@@ -674,3 +674,134 @@ class ReaderTests(unittest.TestCase):
                 self.check_runs([wrong], ["last_action"])
             stop.update(refs=[], cards=[], cards_complete=False)
             self.check_runs([run], ["cards_incomplete"])
+
+    def test_stop_evidence(self):
+        def short_refs(run):
+            stop = run.stops[0]
+            stop["refs"].pop()
+            stop["cards"] = sorted({ref[k] for ref in stop["refs"] for k in ("name", "live_name")})
+
+        def complete_without_menu(run):
+            run.rules["classes"]["refused_session"] = "stop"
+            run.stops[0]["cards_complete"] = True
+
+        def before_menu(run):
+            run.rules["classes"]["terminal_before_menu"] = "stop"
+            menu, _, _ = run.opening_menu(0)
+            run.stops[0].update(menu=menu, decision=synth.decision(0, len(menu)), cards_complete=True)
+
+        def physical_limit(run, cap, reason):
+            run.deal["max_physical_decisions"] = run.decks[0]["episode"]["max_physical_decisions"] = cap
+            text = f"physical_decision_cap_reached:{reason}"
+            run.games[0]["ending"]["reason"] = run.stops[0]["error"] = text
+
+        def single_seat(run):
+            game = run.games[0]
+            game["opening"]["pregame_decisions"] = [0, 2]
+            policy = game["streams"]["policy"]
+            policy[:] = [synth.stream(s["start"]) for s in policy]
+            for row in run.ledger:
+                row["decision"]["actor"] = "p1"
+                row["policy_word"] = synth.draw(policy[1])
+
+        def null_known_name(run):
+            stop = run.stops[0]
+            stop["refs"][0]["name"] = None
+            stop["cards_complete"] = False
+
+        def panic_ending(run, **change):
+            run.games[0]["ending"] = run.stops[0]["ending"] = dict(
+                classification="natural", outcome="draw", code="natural_game_over",
+                winner=None, reward=[0, 0], reason="ok") | change
+
+        def refused_opening(run):
+            reset = synth.Run(self.root, "reset", kinds=("terminal_before_menu",))
+            run.games[0]["opening"] = reset.games[0]["opening"]
+
+        def both_starts(run):
+            for seat in run.games[0]["streams"]["policy"]:
+                seat["start"] += 1
+            run.stops[0]["streams"] = run.games[0]["streams"]
+
+        # Changes to a stop alone must leave its matching ledger and game intact.
+        for kind, steps, change, code in (
+            ("refusal_encoding", 4, short_refs, "cards"),
+            ("refused_session", 0, complete_without_menu, "cards"),
+            ("refusal_encoding", 4, lambda r: r.stops[0].update(cards_complete="no"), "cards"),
+            ("terminal_before_menu", 0, before_menu, "class"),
+            ("step_error", 4, lambda r: r.stops[0]["choices"].update(drawn=1, submitted=1), "stream"),
+            ("step_error", 4, lambda r: r.stops[0]["choices"].update(submitted=1), "class"),
+            ("terminal_limit", 4, lambda r: physical_limit(r, 4, 5), "class"),
+            ("terminal_limit", 4, lambda r: physical_limit(r, 5, 5), "class"),
+            ("natural", 2, lambda r: r.games[0]["opening"].update(pregame_decisions=None, first_turn=None), "game"),
+            ("natural", 2, single_seat, "game"),
+            ("refusal_encoding", 4, lambda r: r.stops[0].update(input_digest="none"), "format"),
+            ("refusal_encoding", 4, lambda r: r.stops[0].update({"class": "terminal_halted"}), "class"),
+            ("refusal_encoding", 4, lambda r: r.stops[0].update(counters=synth.counters(3)), "class"),
+            ("terminal_halted", 4, lambda r: r.stops[0].update(ending=None), "class"),
+            ("refusal_encoding", 4, lambda r: r.stops[0]["streams"]["uniform"].update(end=0), "class"),
+            ("terminal_halted", 3, lambda r: r.stops[0]["menu"][1].update(extra=1), "class"),
+            ("terminal_halted", 3, lambda r: r.stops[0]["shown"][1].update(chosen="different"), "class"),
+            ("terminal_halted", 3, lambda r: r.stops[0].update(input_digest="b" * 64), "class"),
+            ("terminal_halted", 3, lambda r: r.stops[0]["choices"].update(drawn=1, submitted=1, confirmed=1), "class"),
+            ("natural", 4, lambda r: r.ledger[1]["decision"].update(revision=0), "ledger"),
+            ("natural", 4, lambda r: r.ledger[1]["decision"].update(physical_decision=0), "ledger"),
+            ("natural", 4, lambda r: r.games[0].update(starting_player=1), "game"),
+            ("natural", 4, lambda r: r.timing.update(workers=2), "count"),
+            ("refusal_encoding", 4, null_known_name, "cards"),
+            ("panic", 4, lambda r: panic_ending(r, code=1), "format"),
+            ("panic", 4, lambda r: panic_ending(r, reward=[0, True]), "format"),
+            ("panic", 4, lambda r: r.stops[0]["decision"].update(actor=1), "format"),
+            ("refused_session", 0, refused_opening, "game"),
+            ("panic", 4, lambda r: r.ledger[1].update(reply="terminal"), "ledger"),
+            ("panic", 4, both_starts, "stream"),
+        ):
+            with self.subTest(kind=kind, line=change.__code__.co_firstlineno):
+                run = synth.Run(self.root, kinds=(kind,), steps=steps)
+                if kind == "step_error":
+                    run.rules["classes"][kind] = "stop"
+                run.stops = copy.deepcopy(run.stops)
+                change(run)
+                self.check_runs([run], [code])
+
+    def test_rules_digest(self):
+        run = synth.Run(self.root)
+        spec = run.write()
+        (run.root / "rules.json").write_bytes(synth.dump(run.rules | dict(repeats=0)))
+        self.check_specs([spec], ["digest"])
+
+    def test_survey_comparisons(self):
+        def policy(run):
+            run.permit["policy"]["parameters_sha256"] = "b" * 64
+            run.started["policy"] = run.permit["policy"].copy()
+
+        def executable(run):
+            run.permit["executable_sha256"] = run.started["executable_sha256"] = "b" * 64
+
+        def inputs(run):
+            run.files["gaps.json"] += b" "
+
+        def limits(run):
+            run.deal["max_policy_steps"] = run.decks[0]["episode"]["max_policy_steps"] = 100
+
+        def stop_only(run):
+            run.stops[0]["error"] = "different"
+
+        for index, change, code in (
+            (1, stop_only, "screen_differs"),
+            (2, stop_only, "repeat_differs"),
+            (3, policy, "mismatch"),
+            (3, executable, "mismatch"),
+            (3, inputs, "mismatch"),
+            (3, limits, "mismatch"),
+        ):
+            with self.subTest(index=index, change=change.__name__):
+                runs = self.batch(kinds=("refusal_encoding",))
+                change(runs[index])
+                self.check_runs(runs, [code], "survey")
+
+        runs = [synth.Run(self.root, "two", "screen", 2, offset=1),
+                synth.Run(self.root, "one", "screen", 1, offset=1),
+                synth.Run(self.root, "rep", "repeat", 1, offset=1),
+                synth.Run(self.root, "end", "final")]
+        self.check_runs(runs, mode="survey")
