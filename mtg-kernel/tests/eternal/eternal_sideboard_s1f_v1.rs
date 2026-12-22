@@ -926,13 +926,20 @@ fn issue1645_a_stolen_creature_pays_a_casualty() {
     }
 }
 
+/// Dack Fayden's -2 steals an artifact card or an artifact token.
 #[test]
-fn issue1645_a_stolen_permanent_pays_a_bargain() {
+fn issue1645_a_stolen_artifact_pays_a_bargain() {
     for player in [P0, P1] {
-        for name in ["Great Furnace", "Servo Token"] {
+        for name in ["Sol Ring", "Servo Token"] {
             let mut state = main_phase_of(player);
             let stolen = put(&mut state, player.opponent(), name, Zone::Battlefield);
-            give_control(&mut state, stolen, player);
+            let dack = put(&mut state, player, "Dack Fayden", Zone::Hand);
+            pool(&mut state, player, &[ManaColor::U, ManaColor::R], 1);
+            cast(&mut state, dack, &[]);
+            settled(&mut state);
+            activate(&mut state, dack, 1, &[Target::Object(stolen)]);
+            settled(&mut state);
+            assert_eq!(state.objects.get(stolen).controller, player);
             let beseech = bargained_beseech(&mut state, player, stolen);
             resolves(&state, beseech);
         }
@@ -1027,6 +1034,11 @@ fn issue1655_a_bargained_spell_can_be_commandeered() {
         let beseech = bargained_beseech(&mut state, player, furnace);
         commandeered(&mut state, player, beseech);
         resolves(&state, beseech);
+
+        // The new controller of the spell paid nothing.
+        let mut other = restored(&state);
+        other.stack[0].v4.paid_cost_refs[0].controller = player.opponent();
+        assert!(halts(other));
     }
 }
 
