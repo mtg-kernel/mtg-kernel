@@ -7,7 +7,8 @@
 //!   28-game round robin ([`mtg_kernel::cube_b_census_v1`]).
 //! - `dealt`: the episodes `[--episode-start, --episode-end)` (default: all)
 //!   of a `tools/cube_v1/deal.py` schedule (`--schedule`), each played once
-//!   in schedule order.
+//!   in schedule order. One game number reserved for the Cube survey,
+//!   anywhere in the file, refuses the whole file.
 //! - `dealt-v2`: an explicitly pinned by-name pair schedule. Require both
 //!   `--schedule-sha256` and `--dealer-sha256` from independent admission.
 //!   A worker failure stops this mode without a replacement game or output.
