@@ -3279,3 +3279,141 @@ fn absorbing_man_copying_enduring_innocence_in_two_trigger_order_batch_resolves_
         assert_eq!(state.objects.get(innocence).zone, Zone::Graveyard);
     }
 }
+
+// ---- Absorbing Man triggers only from the battlefield --------------------------
+
+/// The same game after a save and a load.
+fn reload(state: &GameState) -> GameState {
+    serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+}
+
+/// `actor`'s first main phase. Their Mind Stone is a legal target for
+/// Absorbing Man's ability.
+fn main_phase_with_mind_stone(actor: PlayerId) -> (GameState, ObjectId) {
+    let mut state = plains();
+    state.active_player = actor;
+    state.priority_player = actor;
+    let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+    (state, stone)
+}
+
+/// Plays from the opponent's turn to `actor`'s next precombat main phase and
+/// on until `actor` may act with an empty stack. Returns the source of each
+/// target choice on the way, and answers each with `stone`.
+fn precombat_main_choices(
+    state: &mut GameState,
+    actor: PlayerId,
+    stone: ObjectId,
+) -> Vec<ObjectId> {
+    assert_eq!(state.active_player, actor.opponent());
+    pass_until(state, |state| {
+        state.active_player == actor && state.step == Step::Main1
+    });
+    let mut sources = Vec::new();
+    for _ in 0..40 {
+        match next(state) {
+            Decision::ChooseTargets {
+                spell,
+                legal_targets,
+                ..
+            } => {
+                assert!(legal_targets.contains(&Target::Object(stone)));
+                sources.push(spell);
+                act(state, Action::ChooseTarget(Target::Object(stone)));
+            }
+            Decision::OrderTriggers { pending, .. } => {
+                act(state, Action::OrderTriggers((0..pending.len()).collect()))
+            }
+            Decision::CastSpellOrPass { player, .. }
+                if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
+            {
+                assert_eq!(player, actor);
+                assert_eq!(state.step, Step::Main1);
+                return sources;
+            }
+            Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+            other => panic!("unexpected choice: {other:?}"),
+        }
+    }
+    panic!("the main phase never settled");
+}
+
+/// Runs `check` on the game and on the same game loaded from a save during
+/// the opponent's turn. Both must end in the same state.
+fn live_and_reloaded(mut state: GameState, actor: PlayerId, check: impl Fn(&mut GameState)) {
+    pass_until(&mut state, |state| state.active_player == actor.opponent());
+    let mut loaded = reload(&state);
+    check(&mut state);
+    check(&mut loaded);
+    assert_eq!(
+        serde_json::to_vec(&state).unwrap(),
+        serde_json::to_vec(&loaded).unwrap()
+    );
+}
+
+/// The ability belongs to the permanent. A card in the library, hand,
+/// graveyard or exile has no trigger, so its owner gets no choice and the
+/// opponent learns nothing about it.
+#[test]
+fn cube_copies_absorbing_man_does_not_trigger_outside_the_battlefield() {
+    for actor in [P0, P1] {
+        for place in [Zone::Library, Zone::Hand, Zone::Graveyard, Zone::Exile] {
+            let (mut state, stone) = main_phase_with_mind_stone(actor);
+            let man = put(&mut state, actor, "Absorbing Man", place);
+            if place == Zone::Library {
+                // On the bottom, so that he is not drawn.
+                let library = &mut state.players[actor.index()].library;
+                let card = library.remove(0);
+                assert_eq!(card, man);
+                library.push(card);
+            }
+            live_and_reloaded(state, actor, |state| {
+                let sources = precombat_main_choices(state, actor, stone);
+                assert!(sources.is_empty(), "{actor:?} {place:?}: {sources:?}");
+                assert_eq!(zone(state, man), place, "{actor:?}");
+            });
+        }
+    }
+}
+
+/// Oko's +1 leaves him a 3/3 Elk with no abilities, so nothing triggers.
+#[test]
+fn cube_copies_absorbing_man_does_not_trigger_as_an_elk() {
+    for actor in [P0, P1] {
+        let (mut state, stone) = main_phase_with_mind_stone(actor);
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let oko = put(&mut state, actor, "Oko, Thief of Crowns", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::U], 1);
+        cast(&mut state, oko, &[]);
+        settled(&mut state);
+        activate(&mut state, oko, 1, &[Target::Object(man)]);
+        settled(&mut state);
+        assert_eq!(power_toughness(&state, man), (3, 3));
+        live_and_reloaded(state, actor, |state| {
+            let sources = precombat_main_choices(state, actor, stone);
+            assert!(sources.is_empty(), "{actor:?}: {sources:?}");
+            assert_eq!(power_toughness(state, man), (3, 3));
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+        });
+    }
+}
+
+/// One Absorbing Man on the battlefield still triggers once, however many
+/// others are elsewhere.
+#[test]
+fn cube_copies_absorbing_man_on_the_battlefield_triggers_exactly_once() {
+    for actor in [P0, P1] {
+        let (mut state, stone) = main_phase_with_mind_stone(actor);
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        for place in [Zone::Hand, Zone::Graveyard, Zone::Exile] {
+            put(&mut state, actor, "Absorbing Man", place);
+        }
+        live_and_reloaded(state, actor, |state| {
+            let sources = precombat_main_choices(state, actor, stone);
+            assert_eq!(sources, [man], "{actor:?}");
+            assert_eq!(state.objects.get(man).card_def, id("Mind Stone"));
+            assert_eq!(engine::effective_name(state, man), "Absorbing Man");
+            assert_eq!(power_toughness(state, man), (4, 4));
+        });
+    }
+}

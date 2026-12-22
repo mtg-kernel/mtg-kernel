@@ -277,7 +277,7 @@ impl<const H: usize> TreeModelV2<H> {
             }
             let previous = index.checked_sub(1).map_or([0.; H], |i| tape.hidden[i]);
             let ancestor = parent.map_or([0.; H], |i| tape.hidden[i]);
-            let hidden: [f64; H] = std::array::from_fn(|h| {
+            let mut hidden: [f64; H] = std::array::from_fn(|h| {
                 let mut value = parameters[layout.bias() + h];
                 for (i, feature) in input.iter().enumerate() {
                     value += parameters[h * INPUT + i] * feature;
@@ -287,8 +287,9 @@ impl<const H: usize> TreeModelV2<H> {
                         * (previous[i] + ancestor[i])
                         / 2.;
                 }
-                tanh_v2(value)
+                value
             });
+            tanh_row_v2(&mut hidden);
             for (sum, value) in tape.pooled.iter_mut().zip(hidden) {
                 *sum += value;
             }
@@ -1130,6 +1131,39 @@ fn tanh_v2(x: f64) -> f64 {
     }
     let em1 = expm1_nonnegative_v2(2. * magnitude);
     (em1 / (em1 + 2.)).copysign(x)
+}
+
+/// Independent hidden units share a Horner step, never a sum. Keep exceptional
+/// chunks on the scalar path, including NaNs with their original payloads.
+fn tanh_row_v2(row: &mut [f64]) {
+    let (chunks, tail) = row.as_chunks_mut::<4>();
+    for chunk in chunks {
+        if !chunk.iter().all(|x| x.abs() < TANH_SATURATION) {
+            *chunk = chunk.map(tanh_v2);
+            continue;
+        }
+        // Explicit lane loops keep the polynomial together across codegen units.
+        let mut r = [0.; 4];
+        let mut scale = [0.; 4];
+        for i in 0..4 {
+            let (k, remainder) = reduce_ln2(2. * chunk[i].abs());
+            r[i] = remainder;
+            scale[i] = pow2(k);
+        }
+        let mut value = [INVERSE_FACTORIALS[13]; 4];
+        for coefficient in INVERSE_FACTORIALS[1..13].iter().rev() {
+            for i in 0..4 {
+                value[i] = value[i] * r[i] + coefficient;
+            }
+        }
+        for i in 0..4 {
+            let em1 = (scale[i] - 1.) + scale[i] * (value[i] * r[i]);
+            chunk[i] = (em1 / (em1 + 2.)).copysign(chunk[i]);
+        }
+    }
+    for x in tail {
+        *x = tanh_v2(*x);
+    }
 }
 
 /// Natural logarithm of a positive normal finite `x`: `x = m 2^e` with `m` in

@@ -251,26 +251,40 @@ fn is_bloodletter(state: &GameState, object: ObjectId) -> bool {
 }
 
 /// Whether a spell whose life payment is among the first `history_len` events
-/// is on the stack and has not left it since. A spell that is resolving counts
-/// until it has finished, also while a player makes a choice for it: it has
-/// no place in `state.stack` by then, but the card is still in that zone.
+/// is on the stack and has not left it since. A waiting spell is found by its
+/// number on the stack, which nothing else ever gets. An exported game has
+/// that number too, while its record of the payment no longer names the card:
+/// the export follows a card anew from its cast on, and the life is paid just
+/// before that. A spell that is resolving counts until it has finished, also
+/// while a player makes a choice for it: it has no place in `state.stack` by
+/// then, but the card is still in that zone.
 fn paid_spell_on_the_stack(state: &GameState, history_len: u64) -> bool {
     let history = &state.engine.event_history;
     history
         .of_kinds_v2(&[EventKindV1::CastLifeXPaidV1])
         .any(|(at, event)| {
-            let CommittedEvent::CastLifeXPaidV1 { spell, .. } = event else {
+            let CommittedEvent::CastLifeXPaidV1 {
+                spell, stack_item, ..
+            } = event
+            else {
                 return false;
             };
-            let on_the_stack = state
-                .objects
-                .try_get(*spell)
-                .is_some_and(|live| live.zone == Zone::Stack);
-            (at as u64) < history_len
-                && on_the_stack
-                && !history.range_v2((at + 1)..).iter().any(|later| {
-                    matches!(later, CommittedEvent::ZoneChange { object, .. } if object == spell)
-                })
+            let waiting = || {
+                state
+                    .stack
+                    .iter()
+                    .any(|item| item.v4.stack_item_id == *stack_item)
+            };
+            let resolving = || {
+                state
+                    .objects
+                    .try_get(*spell)
+                    .is_some_and(|live| live.zone == Zone::Stack)
+                    && !history.range_v2((at + 1)..).iter().any(|later| {
+                        matches!(later, CommittedEvent::ZoneChange { object, .. } if object == spell)
+                    })
+            };
+            (at as u64) < history_len && (waiting() || resolving())
         })
 }
 
@@ -849,6 +863,83 @@ mod tests {
                 assert!(ended_suppressions(&state).is_empty());
             }
         }
+    }
+
+    /// In an exported game the record of a life payment names a stand-in for
+    /// the card. The paid spell is still found by its number on the stack, and
+    /// a spell with another number, such as a second Fire Covenant or a copy,
+    /// does not take its place.
+    #[test]
+    fn a_waiting_paid_spell_is_found_by_its_number_on_the_stack() {
+        use crate::ids::StackItemId;
+        use crate::standard_creatures_v1::TidebinderSuppressionV1;
+        use crate::state::{StackItemKind, StackStateV4};
+        let away = |state: &mut GameState, object: ObjectId, zone: Zone| {
+            state.players[0].battlefield.retain(|&id| id != object);
+            state.objects.get_mut(object).zone = zone;
+        };
+        let mut state = game();
+        let spell = put(&mut state, PlayerId::P0, "Fire Covenant");
+        away(&mut state, spell, Zone::Stack);
+        let stand_in = put(&mut state, PlayerId::P0, "Fire Covenant");
+        away(&mut state, stand_in, Zone::Command);
+        state
+            .engine
+            .event_history
+            .push(CommittedEvent::CastLifeXPaidV1 {
+                spell: stand_in,
+                stack_item: StackItemId(2),
+                player: PlayerId::P0,
+                amount: 0,
+                loss: None,
+                bloodletters: Vec::new(),
+            })
+            .defer_crossing_v1();
+        state.stack.push(StackItem {
+            kind: StackItemKind::Spell,
+            source: spell,
+            controller: PlayerId::P0,
+            targets: Vec::new(),
+            is_copy: false,
+            inline_effect: None,
+            discarded: Vec::new(),
+            is_flashback: false,
+            mode_chosen: 0,
+            madness_offer: false,
+            kicked: false,
+            v4: StackStateV4 {
+                stack_item_id: StackItemId(2),
+                ..Default::default()
+            },
+        });
+
+        let tidebinder = put(&mut state, PlayerId::P1, "Tishana's Tidebinder");
+        let host = put(&mut state, PlayerId::P1, "Bloodletter of Aclazotz");
+        let effect = TidebinderSuppressionV1 {
+            source: live_link(&state, tidebinder),
+            timestamp: crate::engine::next_timestamp(&mut state),
+        };
+        state
+            .objects
+            .get_mut(host)
+            .v4
+            .creature_upgrade
+            .get_or_insert_with(Default::default)
+            .suppressed_by
+            .push(effect);
+        phase_out(&mut state, tidebinder);
+        assert_eq!(ended_suppressions(&state).len(), 1);
+        validate_ended_suppressions(&state).unwrap();
+
+        let refused = Err("an ended ability loss has no paid spell left to explain".to_string());
+        let mut another_spell = state.clone();
+        another_spell.stack[0].v4.stack_item_id = StackItemId(3);
+        assert_eq!(validate_ended_suppressions(&another_spell), refused);
+        let mut paid_later = state.clone();
+        e5a_state(&mut paid_later).ended_suppressions.0[0].history_len = 0;
+        assert_eq!(validate_ended_suppressions(&paid_later), refused);
+        state.stack.clear();
+        assert_eq!(validate_ended_suppressions(&state), refused);
     }
 
     #[test]

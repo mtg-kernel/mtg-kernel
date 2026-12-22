@@ -7,11 +7,13 @@
 use super::*;
 use crate::cube_draft_v1::{GameCaps, GameEnd};
 use crate::cube_pilot_adapter_v1::{
-    load_certified_pilot, D9AdapterError, D9DecodingMode, D9GamePilot, D9PilotConfig,
-    D9PilotRegistry, FastSessionCollector, FastSessionOutcome, FastSessionRequest,
-    M3_SAMPLE_TEMP1_WIDE_V1,
+    load_certified_pilot, ByNameFastSessionCollector, D9AdapterError, D9DecodingMode, D9GamePilot,
+    D9PilotConfig, D9PilotRegistry, FastSessionCollector, FastSessionOutcome, FastSessionRequest,
+    FastSessionResetProof, M3_SAMPLE_TEMP1_WIDE_V1,
 };
-use crate::cube_seat_v1::{AttemptSpec, GamePilot, PilotSampleCounts};
+use crate::cube_seat_v1::{
+    AttemptOutcome, AttemptSpec, ByNamePilot, ByNameReset, GamePilot, PilotSampleCounts,
+};
 use crate::cube_training_driver_v1::{PilotPin, PilotProvider};
 use crate::flat_policy_v2::FlatDecisionErrorV2;
 use crate::sideboard::DeckFormatV1::Limited40V1;
@@ -709,4 +711,431 @@ fn d9_episode_is_m3s_cube_contract() {
     assert_eq!(episode.max_stack_objects, Some(128));
     assert!(episode.opponent.is_none() && episode.reset.is_none() && !episode.postboard);
     episode.configurations().unwrap();
+}
+
+/// What a reset with `starter` on the play proves under either hand rule.
+fn proved(starter: usize, by_name: bool) -> FastSessionResetProof {
+    FastSessionResetProof {
+        first_player_seat: starter,
+        hand_knowledge_by_name_v2: by_name,
+        hand_departures_by_name_v1: false,
+    }
+}
+
+/// Two Forest decks. They reveal nothing, so both hand rules play them alike.
+fn forest_request(
+    seed: u64,
+    seats: [usize; 2],
+    caps: GameCaps,
+    sampled: bool,
+) -> FastSessionRequest {
+    let forest = crate::card_def::card_id_by_name("Forest").unwrap();
+    FastSessionRequest {
+        decks: [vec![forest; 40], vec![forest; 40]],
+        ..request(seed, seats, caps, sampled)
+    }
+}
+
+fn pilot() -> D9GamePilot<M2FastSessionCollectorV1> {
+    let config =
+        D9PilotConfig::for_compiled_kernel(fixture_pin(), D9DecodingMode::SampleTemp1Wide, 0.0);
+    D9GamePilot::new(config, collector()).unwrap()
+}
+
+/// Gives `play` the attempt that `request` describes.
+fn attempt<T>(request: &FastSessionRequest, play: impl FnOnce(&AttemptSpec<'_>) -> T) -> T {
+    let decks = [0, 1].map(|i| crate::cube_seat_v1::canonical_deck(&request.decks[i]));
+    play(&AttemptSpec {
+        decks: [&decks[0], &decks[1]],
+        seats: request.seats,
+        episode: request.episode,
+        env_seed: request.env_seed,
+        action_seed: request.action_seed,
+    })
+}
+
+/// Plays `request` by name through the D9 adapter.
+fn play_by_name(
+    pilot: &D9GamePilot<M2FastSessionCollectorV1>,
+    request: &FastSessionRequest,
+) -> (AttemptOutcome, Option<FastSessionResetProof>) {
+    attempt(request, |spec| {
+        pilot.play_by_name_with_proof(spec, &request.caps, request.sample_pilot_path)
+    })
+}
+
+/// The by-name result of `request`, whose status must fit its outcome.
+fn by_name_result<C: ByNameFastSessionCollector>(
+    pilot: &D9GamePilot<C>,
+    request: &FastSessionRequest,
+) -> Result<(AttemptOutcome, ByNameReset), String> {
+    let (outcome, status) = attempt(request, |spec| {
+        pilot.play_by_name(spec, &request.caps, request.sample_pilot_path)
+    })?;
+    status.check(&outcome, request.seats)?;
+    Ok((outcome, status))
+}
+
+/// By-name play changes one field of the episode. The caller holds its proof
+/// from the reset on, so even a panic after the last decision keeps it.
+#[test]
+fn issue1342_d9_by_name_changes_one_field_and_a_late_panic_keeps_its_proof() {
+    on_engine_stack(|| {
+        let pilot = pilot();
+        let request = forest_request(0x0d9_1342, [3, 6], caps(16_384), false);
+        let legacy = cube_d9_collector_v1::episode_for_test_v1(&request, 0);
+        assert!(!legacy.hand_knowledge_by_name_v2);
+        let (send, receive) = std::sync::mpsc::channel();
+        cube_d9_collector_v1::NEXT_TRAJECTORY_FOR_TEST_V1.set(Some(send));
+        let (played, proof) = play_by_name(&pilot, &request);
+        assert!(matches!(played.end, GameEnd::Natural { .. }), "{played:?}");
+        assert_eq!(proof, Some(proved(3, true)));
+        let game = receive.try_recv().expect("by-name D9 trajectory");
+        let by_name = ExpandedEpisodeV1 {
+            hand_knowledge_by_name_v2: true,
+            ..legacy
+        };
+        assert_eq!(game.episode, by_name);
+
+        // The same game, whose trajectory nobody takes: the collector panics.
+        let (send, receive) = std::sync::mpsc::channel();
+        drop(receive);
+        cube_d9_collector_v1::NEXT_TRAJECTORY_FOR_TEST_V1.set(Some(send));
+        let (panicked, proof) = play_by_name(&pilot, &request);
+        assert!(
+            matches!(panicked.end, GameEnd::Panic { .. }),
+            "{panicked:?}"
+        );
+        assert_eq!(panicked.decisions, played.decisions);
+        assert_eq!(panicked.first_player_seat, Some(3));
+        assert_eq!(proof, Some(proved(3, true)));
+    });
+}
+
+/// Real attempts under either rule prove the session's own starter and hand
+/// rules, and the same request plays the same game.
+#[test]
+fn issue1342_d9_attempts_prove_their_own_reset_for_both_starters() {
+    on_engine_stack(|| {
+        let collector = collector();
+        let seats = [3, 6];
+        for (starting, sampled) in [(0u8, false), (0, true), (1, false), (1, true)] {
+            let request = forest_request(0x0d9_1343, seats, caps(40), sampled);
+            let episode = cube_d9_collector_v1::episode_for_test_v1(&request, starting);
+            let session = episode_session_for_test_v1(&episode).unwrap();
+            let starter = seats[session.game_state().starting_player.index()];
+            assert_eq!(starter, seats[usize::from(starting)]);
+            let play = |by_name| {
+                let mut proof = None;
+                let outcome = collector.play_hand_rule_v1(&request, starting, by_name, &mut proof);
+                assert_eq!(proof, Some(proved(starter, by_name)));
+                outcome
+            };
+            let by_name = play(true);
+            let FastSessionOutcome::Finished {
+                decisions,
+                end,
+                first_player_seat,
+                pilot_sample,
+                ..
+            } = &by_name
+            else {
+                panic!("starter {starting}: unexpected refusal {by_name:?}");
+            };
+            assert_eq!((*decisions, end), (40, &GameEnd::DecisionCap));
+            assert_eq!(*first_player_seat, Some(starter));
+            assert_eq!(pilot_sample.is_some(), sampled);
+            assert_eq!(play(true), by_name);
+            // Nothing is revealed here, so legacy play reports the same.
+            assert_eq!(play(false), by_name);
+            assert_eq!(collector.play_v1(&request, starting), by_name);
+        }
+    });
+}
+
+/// A stop after the reset keeps the proof and the starter, even before the
+/// first decision. An attempt without a reset has neither.
+#[test]
+fn issue1342_d9_stops_after_the_reset_keep_its_proof() {
+    on_engine_stack(|| {
+        const REFUSED: u64 = 0x0d9_1344;
+        const SEED: u64 = 0x0d9_1345;
+        encoder_refusal_voids_v1::inject_refusal_for_test_v1(
+            REFUSED,
+            3,
+            FlatDecisionErrorV2::UnsupportedVisibleObservation,
+        );
+        let pilot = pilot();
+        for sampled in [false, true] {
+            let mut short = request(SEED, [2, 5], caps(16_384), sampled);
+            short.decks[0].pop();
+            for (request, decisions, starter, stop) in [
+                (
+                    request(REFUSED, [2, 5], caps(16_384), sampled),
+                    3,
+                    Some(2),
+                    "terminal:encoder_refusal:UnsupportedVisibleObservation",
+                ),
+                (
+                    request(SEED, [5, 2], caps(0), sampled),
+                    0,
+                    Some(5),
+                    "decision_cap",
+                ),
+                (
+                    request(SEED, [2, 2], caps(16_384), sampled),
+                    0,
+                    None,
+                    "session_error:d9_request_refused",
+                ),
+                (short, 0, None, "session_error:d9_collector_error"),
+            ] {
+                let (outcome, proof) = play_by_name(&pilot, &request);
+                assert_eq!(
+                    crate::cube_pod_runner_v1::stop_kind(&outcome.end).as_deref(),
+                    Some(stop)
+                );
+                assert_eq!(
+                    (outcome.decisions, outcome.first_player_seat),
+                    (decisions, starter),
+                    "{stop}"
+                );
+                assert_eq!(proof, starter.map(|seat| proved(seat, true)), "{stop}");
+            }
+        }
+    });
+}
+
+/// Every fact of the proof is read from the session that the reset returned,
+/// never from what was requested.
+#[test]
+fn issue1342_d9_proof_reports_the_session_not_the_request() {
+    on_engine_stack(|| {
+        let request = forest_request(0x0d9_1346, [3, 6], caps(40), false);
+        let episode = cube_d9_collector_v1::episode_for_test_v1(&request, 0);
+        let mut session = episode_session_for_test_v1(&episode).unwrap();
+        for (starting, knowledge, departures) in
+            [(1, true, false), (1, false, true), (0, true, true)]
+        {
+            let state = session.kernel_search_state_mut_for_test_v1();
+            state.starting_player = PlayerId(starting);
+            state.hand_knowledge_by_name_v2 = knowledge;
+            state.hand_departures_by_name_v1 = departures;
+            assert_eq!(
+                cube_d9_collector_v1::reset_proof_for_test_v1(&request, &session),
+                Some(FastSessionResetProof {
+                    first_player_seat: request.seats[usize::from(starting)],
+                    hand_knowledge_by_name_v2: knowledge,
+                    hand_departures_by_name_v1: departures,
+                })
+            );
+        }
+    });
+}
+
+/// A real by-name attempt is confirmed for either seat order once its reset
+/// returned a game. That holds with or without a winner, before the first
+/// decision and for a panic after the last. Without a game it is unconfirmed.
+#[test]
+fn issue1342_d9_by_name_status_follows_the_real_reset() {
+    use ByNameReset::{ConfirmedByNameV2, Unconfirmed};
+    on_engine_stack(|| {
+        const SEED: u64 = 0x0d9_1342;
+        let pilot = pilot();
+        let cut = |max_physical_decisions| GameCaps {
+            max_physical_decisions,
+            ..caps(16_384)
+        };
+        for (seats, sampled) in [
+            ([3, 6], false),
+            ([3, 6], true),
+            ([6, 3], false),
+            ([6, 3], true),
+        ] {
+            let forests = |seats, caps| forest_request(SEED, seats, caps, sampled);
+            let mut short = forests(seats, caps(40));
+            short.decks[1].pop();
+            for (request, stop, expected) in [
+                (forests(seats, caps(16_384)), None, ConfirmedByNameV2),
+                (
+                    forests(seats, caps(40)),
+                    Some("decision_cap"),
+                    ConfirmedByNameV2,
+                ),
+                (
+                    forests(seats, cut(30)),
+                    Some("terminal:decision_cap"),
+                    ConfirmedByNameV2,
+                ),
+                (
+                    forests(seats, caps(0)),
+                    Some("decision_cap"),
+                    ConfirmedByNameV2,
+                ),
+                (
+                    forests([seats[0]; 2], caps(40)),
+                    Some("session_error:d9_request_refused"),
+                    Unconfirmed,
+                ),
+                // A limit of zero is refused before the deal.
+                (
+                    forests(seats, cut(0)),
+                    Some("session_error:d9_collector_error"),
+                    Unconfirmed,
+                ),
+                (short, Some("session_error:d9_collector_error"), Unconfirmed),
+            ] {
+                let (outcome, status) = by_name_result(&pilot, &request).unwrap();
+                assert_eq!(status, expected, "{outcome:?}");
+                assert_eq!(
+                    crate::cube_pod_runner_v1::stop_kind(&outcome.end).as_deref(),
+                    stop
+                );
+                let started = expected == ConfirmedByNameV2;
+                assert_eq!(outcome.first_player_seat, started.then_some(seats[0]));
+                assert_eq!(
+                    outcome.decisions > 0,
+                    started && request.caps.max_decisions > 0,
+                    "{outcome:?}"
+                );
+                if started {
+                    assert_eq!(outcome.pilot_sample.is_some(), sampled);
+                }
+                if let GameEnd::Natural { winner_seat, .. } = outcome.end {
+                    assert!(winner_seat.is_some(), "a Forest deckout has a winner");
+                }
+            }
+        }
+
+        // Nobody takes this trajectory, so the collector panics after the last
+        // decision.
+        let (send, receive) = std::sync::mpsc::channel();
+        drop(receive);
+        cube_d9_collector_v1::NEXT_TRAJECTORY_FOR_TEST_V1.set(Some(send));
+        let request = forest_request(SEED, [3, 6], caps(16_384), true);
+        let (outcome, status) = by_name_result(&pilot, &request).unwrap();
+        assert!(matches!(outcome.end, GameEnd::Panic { .. }), "{outcome:?}");
+        assert_eq!(status, ConfirmedByNameV2);
+        assert!(outcome.decisions > 0);
+        assert_eq!(
+            (outcome.first_player_seat, outcome.last_acting_seat),
+            (Some(3), None)
+        );
+    });
+}
+
+/// A deal over the work bound gives no game. A game that crosses the bound
+/// after its deal, before its first decision, is proven, so it is confirmed,
+/// although its outcome alone would also fit a deal over the bound.
+#[test]
+fn issue1342_d9_work_bound_before_the_first_decision_is_confirmed() {
+    use crate::step_bound_v1::{steps_since_decision_v1, with_bound_v1};
+    on_engine_stack(|| {
+        const SEED: u64 = 0x0d9_1347;
+        let pilot = pilot();
+        for sampled in [false, true] {
+            let request = forest_request(SEED, [2, 5], caps(16_384), sampled);
+            let deal = crate::rl::build_deck_pair_state_with_starting_player_v1(
+                SEED,
+                &request.decks[0],
+                &request.decks[1],
+                PlayerId::P0,
+            )
+            .unwrap();
+            let dealt = steps_since_decision_v1(&deal);
+            let play = |bound| with_bound_v1(bound, || by_name_result(&pilot, &request).unwrap());
+
+            let (outcome, status) = play(dealt - 1);
+            assert!(
+                matches!(&outcome.end, GameEnd::SessionError { code, .. }
+                    if code == D9_COLLECTOR_ERROR_CODE),
+                "{outcome:?}"
+            );
+            assert_eq!(status, ByNameReset::Unconfirmed);
+
+            let (outcome, status) = play(dealt);
+            assert_eq!(status, ByNameReset::ConfirmedByNameV2, "{outcome:?}");
+            assert_eq!((outcome.decisions, outcome.first_player_seat), (0, Some(2)));
+            ByNameReset::OpeningWorkBound
+                .check(&outcome, request.seats)
+                .unwrap();
+        }
+    });
+}
+
+/// Answers by-name requests with play by copy.
+struct ByCopy(M2FastSessionCollectorV1);
+
+impl FastSessionCollector for ByCopy {
+    fn pin(&self) -> &PilotPin {
+        self.0.pin()
+    }
+
+    fn play_attempt(&self, request: &FastSessionRequest) -> FastSessionOutcome {
+        self.0.play_attempt(request)
+    }
+}
+
+impl ByNameFastSessionCollector for ByCopy {
+    fn play_attempt_by_name(
+        &self,
+        request: &FastSessionRequest,
+        proof: &mut Option<FastSessionResetProof>,
+    ) -> FastSessionOutcome {
+        self.0.play_hand_rule_v1(request, 0, false, proof)
+    }
+}
+
+/// Duress shows P0 a hand of Islands, and later P1 plays or discards an Island
+/// that P0 never saw. By copy P0 still knows every Island it saw, by name one
+/// fewer. Only the game that was played by name has a status.
+#[test]
+fn issue1342_d9_by_name_status_tells_the_hand_rules_apart() {
+    on_engine_stack(|| {
+        let id = |name| crate::card_def::card_id_by_name(name).unwrap();
+        let mut duress = vec![id("Swamp"); 36];
+        duress.extend([id("Duress"); 4]);
+        let islands = vec![id("Island"); 40];
+        let by_name = pilot();
+        let by_copy = D9GamePilot::new(by_name.config().clone(), ByCopy(collector())).unwrap();
+        // The deal and the choices decide when P0 sees the hand, so try a few.
+        let parted = (0..8).any(|deal| {
+            let request = FastSessionRequest {
+                decks: [duress.clone(), islands.clone()],
+                ..request(0x0d9_1348 + deal, [3, 6], caps(16_384), false)
+            };
+            let play = |by_name_play: bool| {
+                let (send, receive) = std::sync::mpsc::channel();
+                cube_d9_collector_v1::NEXT_TRAJECTORY_FOR_TEST_V1.set(Some(send));
+                let result = if by_name_play {
+                    by_name_result(&by_name, &request)
+                } else {
+                    by_name_result(&by_copy, &request)
+                };
+                let game = receive.try_recv().expect("the game ends naturally");
+                assert_eq!(game.episode.hand_knowledge_by_name_v2, by_name_play);
+                (result, game.decisions)
+            };
+            let (result, name) = play(true);
+            assert_eq!(result.unwrap().1, ByNameReset::ConfirmedByNameV2);
+            let (result, copy) = play(false);
+            assert_eq!(
+                result.unwrap_err(),
+                format!(
+                    "the reset selected another hand rule: {:?}",
+                    proved(3, false)
+                )
+            );
+            // Up to here both games are the same, so only P0's knowledge can
+            // differ.
+            let Some((name, copy)) = name.iter().zip(&copy).find(|(name, copy)| name != copy)
+            else {
+                return false;
+            };
+            assert_eq!((name.actor, copy.actor), (0, 0));
+            assert!(copy.tensor.object_card_ids.len() > name.tensor.object_card_ids.len());
+            true
+        });
+        assert!(parted, "no unseen Island left a hand that P0 had seen");
+    });
 }

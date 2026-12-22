@@ -38,6 +38,7 @@ def check(listed: list[str], records: list[dict], count: int) -> list[str]:
     missing_parts = sorted(set(range(count)) - set(by_shard))
     if missing_parts:
         problems.append(f"no report from part(s) {missing_parts} of {count}")
+    durations = []
     owner: dict[str, int] = {}
     for index in sorted(by_shard):
         attempts = [record.get("attempt", 0) for record in by_shard[index]]
@@ -45,6 +46,8 @@ def check(listed: list[str], records: list[dict], count: int) -> list[str]:
             # Two files for one part in one attempt: it ran twice, or a file is not what it claims.
             problems.append(f"part {index} reported more than once in one attempt")
         record = newest(by_shard[index])
+        if "workspace_lib_seconds" in record:
+            durations.append(record["workspace_lib_seconds"])
         if sorted(record.get("listed", [])) != sorted(listed):
             problems.append(f"part {index} ran a binary with a different test list than the build job's")
         if record.get("failed"):
@@ -62,6 +65,13 @@ def check(listed: list[str], records: list[dict], count: int) -> list[str]:
         problems.append(f"{len(never)} listed test(s) ran in no part: {never[:20]}")
     if unknown:
         problems.append(f"{len(unknown)} executed test(s) are not in the list: {unknown[:20]}")
+    if not problems and durations and len(durations) == count:
+        print("Workspace library minutes by part: " + ", ".join(
+            f"{i}={seconds / 60:.2f}" for i, seconds in enumerate(durations)))
+        if max(durations) > 1.2 * sum(durations) / count:
+            print("::warning::Longest workspace library part exceeds the mean by over 20%. "
+                  "Refresh with one directory of part logs (*.log) per run for this system: "
+                  "python python/tools/rust_workspace_lib_plan.py --system SYSTEM --source RUN_IDS RUN_DIR ...")
     return problems
 
 
