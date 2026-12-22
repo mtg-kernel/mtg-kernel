@@ -1073,13 +1073,15 @@ jobs:
     # the source paths in Cargo's freshness records stay valid.
     runs-on: ${{ matrix.os }}
     steps:
-      # Hosted Linux runners have 16 GB of memory. With 12 GB of swap the
-      # heavy feature builds finished at two and four Cargo jobs (probe of
-      # 2026-11-11: Limited library tests 20 min at two jobs, over 42 min
-      # at one), so the builds below use two jobs instead of one. The swap
-      # this step adds is now compressed memory (zram), not that swap file:
-      # see the note at the first swap step of this workflow (job
-      # rust-quality).
+      # Hosted Linux runners have 16 GB of memory, and the Limited test build
+      # alone peaks near 19. The swap this step adds is compressed memory
+      # (zram): see the note at the first swap step of this workflow (job
+      # rust-quality). The builds below use four Cargo jobs: no two heavy
+      # compiles run side by side here, and memory falls by half or more once
+      # parallel code generation takes over. In ten pull request runs of
+      # 2026-12-21 the default-feature test build took a median of 946 s at
+      # four jobs (workspace-lib-build) and 1,127 s at two (default-list,
+      # below), using at most 6.4 and 5.1 of the 24 GiB of swap.
       - name: Add swap space for the heavy builds
         if: runner.environment == 'github-hosted' && runner.os == 'Linux'
         run: |
@@ -1161,7 +1163,7 @@ jobs:
         if: matrix.part == 'default-list'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            export CARGO_BUILD_JOBS=2
+            export CARGO_BUILD_JOBS=4
           fi
           python python/tools/run_rust_lib_filters.py --write-default-library-list default-library-list.json
 
@@ -1178,7 +1180,7 @@ jobs:
         if: matrix.part != 'default-list'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            export CARGO_BUILD_JOBS=2
+            export CARGO_BUILD_JOBS=4
           fi
           if [ '${{ matrix.part }}' = tests ]; then
             cargo test --release --locked -p mtg-kernel --features limited-fdn-fixtures --lib --no-run
@@ -2102,14 +2104,19 @@ jobs:
 
       # Pauper, Legacy and Vintage catalog: the Standard catalog plus
       # data/eternal_v1. The Standard suite also runs on it, since every
-      # Standard card keeps its id and program in this build.
+      # Standard card keeps its id and program in this build. It takes the
+      # shared build's features, so only the suite compiles. With
+      # eternal-fixtures alone Cargo compiled the library again, 20 to 28
+      # minutes. The test-only m5-driver-fixtures only adds code to the Cube
+      # training driver, and Clippy checks the library without it (group
+      # eternal).
       - name: Run the Standard integration suite on the eternal catalog
         if: matrix.group == 'eternal-standard'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             export CARGO_BUILD_JOBS=2
           fi
-          python python/tools/run_rust_integration_tests.py standard_integration --features eternal-fixtures
+          python python/tools/run_rust_integration_tests.py standard_integration --features eternal-fixtures,m5-driver-fixtures
 
       # The Cube training launcher example needs eternal-fixtures (its
       # required-features in mtg-kernel/Cargo.toml). Its tests also take the

@@ -655,6 +655,26 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("name: eternal-integration-build-${{ matrix.os }}-${{ github.run_attempt }}", build)
         self.assertIn("pattern: eternal-integration-build-${{ matrix.os }}-*", parts)
 
+    def test_jobs_on_a_shared_build_use_its_features(self):
+        # Other features make Cargo compile the whole library again. The job still passes, only later, so nothing
+        # else reports it: the Standard suite's step did so from 2026-12-05 to 2026-12-21, 20 to 28 minutes, not 5.
+        def feature_sets(block):
+            commands = [line for line in block.splitlines() if not line.lstrip().startswith("#")
+                        and re.search(r"\bcargo (?:build|test) |run_rust_(?:lib_filters|integration_tests)\.py ", line)
+                        and "--write-default-library-list" not in line]
+            found = [re.search(r"--features[ =]\"?([\w ,-]+?)\"?(?: -| [a-z_\"$]|$)", line) for line in commands]
+            self.assertNotIn(None, found, commands)
+            return [frozenset(re.split(r"[ ,]", match[1])) for match in found]
+
+        for build, users, after in (("eternal-integration-build", "rust-eternal-integration-parts",
+                                     "eternal-integration-inventory"),
+                                    ("limited-build", "rust-limited-groups", "rust-tests")):
+            with self.subTest(build=build):
+                (shared,) = set(feature_sets(job_block(build, users)))
+                used = feature_sets(job_block(users, after))
+                self.assertGreaterEqual(len(used), 5)
+                self.assertEqual(set(used), {shared})
+
     def test_the_cube_training_launcher_example_tests_run(self):
         # #1155: no job ran the launcher example's tests. The Eternal Standard part runs them on top of the
         # shared eternal-fixtures build, once per system of the parts matrix, with the example's required
