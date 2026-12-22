@@ -525,6 +525,37 @@ fn issue1600_a_source_turned_face_up_after_the_removal_gives_ward() {
     }
 }
 
+/// Saheeli's copy effect gives Sol Ring the ability that grants ward. This
+/// reads 613.7a so that the grant has the later timestamp of that effect; the
+/// engine only knows when Sol Ring entered. The copied source is older than
+/// the removal too, and has no abilities itself.
+#[test]
+fn issue1600_a_source_copied_after_the_removal_gives_ward() {
+    for me in SEATS {
+        for grant in GRANTS {
+            let mut state = main_phase(me);
+            let creature = put(&mut state, me, grant.creature, Zone::Battlefield);
+            let ring = put(&mut state, me, "Sol Ring", Zone::Battlefield);
+            let source = enter_source(&mut state, me, grant);
+            scream(&mut state, me, source);
+            scream(&mut state, me, creature);
+            let colors = [ManaColor::U, ManaColor::R];
+            let saheeli = "Saheeli, Sublime Artificer";
+            let saheeli = enter(&mut state, me, saheeli, &colors, 1, &[]);
+            assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
+            let targets = [Target::Object(ring), Target::Object(source)];
+            activate(&mut state, saheeli, 0, &targets);
+            settled(&mut state);
+            assert_eq!(engine::effective_name(&state, ring), grant.source);
+            assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
+            // The copy lasts until end of turn.
+            play_to(&mut state, me.opponent(), Step::Main1, me.opponent());
+            assert_eq!(engine::effective_name(&state, ring), "Sol Ring");
+            assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
+        }
+    }
+}
+
 /// The Wondrous Wasp's effect ends for good when it phases out in the end step
 /// before its controller's turn, although `main` lets it come back (#1502).
 #[test]
