@@ -1,7 +1,8 @@
 //! Games saved before #1442, #1496 and #1540 in the middle of a decision that
 //! rests on something those correct. The loaded game stops before the next answer,
-//! or takes back an unpaid cast as it does in any game. A decision that only
-//! stands beside such a thing goes on, and so does a new save at the same place.
+//! or takes back an unpaid cast as it does in any game. A splice question is
+//! asked again with the options there are now. A decision that only stands beside
+//! such a thing goes on, and so does a new save at the same place.
 use super::*;
 use mtg_kernel::combat_damage_v1::enable_foundations_combat_v1;
 use mtg_kernel::engine::{CastMode, CostKind};
@@ -679,6 +680,105 @@ fn issue1540_an_old_save_with_a_borrowed_shot_keeps_that_shot() {
             assert_eq!(resolved.players[opponent.index()].life, 19);
             assert_eq!(resolved.objects.get(seat).zone, Zone::Battlefield);
             assert_eq!(resolved.objects.get(seat).counters.plus1_plus1, 2);
+        }
+    }
+}
+
+// ---- Splice ---------------------------------------------------------------------------
+
+const RITUAL: &str = "Desperate Ritual";
+
+/// What a Ritual can splice with eight mana, from three more and a Through the
+/// Breach in hand: the number of Rituals, and 16 more with the Breach.
+const EIGHT_MANA: [u16; 6] = [0, 1, 2, 3, 16, 17];
+/// The same with seven mana.
+const SEVEN_MANA: [u16; 4] = [0, 1, 2, 16];
+
+/// Puts `spell`, three Desperate Rituals and a Through the Breach into
+/// `actor`'s hand.
+fn splice_hand(state: &mut GameState, actor: PlayerId, spell: &str) -> ObjectId {
+    for name in [RITUAL, RITUAL, RITUAL, "Through the Breach"] {
+        put(state, actor, name, Zone::Hand);
+    }
+    put(state, actor, spell, Zone::Hand)
+}
+
+/// What the paid `spell` splices.
+fn spliced(state: &mut GameState, spell: ObjectId) -> u16 {
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, spell);
+    state.stack[0].v4.x_value
+}
+
+/// What each option of the open splice question splices.
+fn splice_options(state: &GameState, spell: ObjectId) -> Vec<u16> {
+    let mut state = state.clone();
+    let count = match next(&mut state) {
+        Decision::ChooseEffectOption {
+            source,
+            option_count,
+            ..
+        } => {
+            assert_eq!(source, spell);
+            option_count
+        }
+        other => panic!("expected the splice question, got {other:?}"),
+    };
+    (0..count)
+        .map(|option| {
+            let mut chosen = state.clone();
+            act(&mut chosen, Action::ChooseEffectOption(option));
+            spliced(&mut chosen, spell)
+        })
+        .collect()
+}
+
+/// A Ritual asks what to splice when seven Mountains and the Elk could pay. A
+/// save doesn't hold the options, so the loaded game asks with those the
+/// Mountains pay. Option 3 is the Breach then instead of three Rituals. A splice
+/// that was already chosen is saved itself, not as the number of its option: the
+/// Breach stays the Breach, and with three Rituals the game stops. With an
+/// eighth Mountain nothing changes.
+#[test]
+fn issue1496_an_old_save_asks_for_the_splice_again_or_keeps_the_chosen_one() {
+    for actor in [P0, P1] {
+        for (eighth, new) in CASES {
+            let (mut state, elk) = elk_under(actor, MOON);
+            for _ in 0..7 + usize::from(eighth) {
+                put(&mut state, actor, "Mountain", Zone::Battlefield);
+            }
+            let ritual = splice_hand(&mut state, actor, RITUAL);
+
+            let mut asked = state.clone();
+            play_with_elk(&mut asked, new, |state| {
+                act(state, Action::CastSpell(ritual));
+                next(state);
+                assert_eq!(splice_options(state, ritual), EIGHT_MANA);
+            });
+            let mut loaded = reload_mana_game(&asked);
+            if eighth {
+                assert_eq!(splice_options(&loaded, ritual), EIGHT_MANA);
+            } else {
+                assert_eq!(splice_options(&loaded, ritual), SEVEN_MANA);
+                assert!(engine::step(&mut loaded, Action::ChooseEffectOption(4)).is_err());
+                check_untouched(&asked, &loaded);
+            }
+
+            for (option, splice) in [(3, 3), (4, 16)] {
+                let mut chosen = state.clone();
+                play_with_elk(&mut chosen, new, |state| {
+                    act(state, Action::CastSpell(ritual));
+                    act(state, Action::ChooseEffectOption(option));
+                });
+                if splice == 3 && !eighth {
+                    stops(&chosen, ritual, Action::Pass);
+                    continue;
+                }
+                let mut loaded = reload_mana_game(&chosen);
+                assert_eq!(spliced(&mut loaded, ritual), splice);
+                assert!(!loaded.objects.get(elk).tapped);
+            }
         }
     }
 }
