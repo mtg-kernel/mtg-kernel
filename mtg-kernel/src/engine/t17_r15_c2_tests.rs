@@ -4971,4 +4971,274 @@ mod eternal {
         }
         shuffled(&state, &fit, P1);
     }
+
+    #[test]
+    fn sideboard_debt_to_the_deathless_stops_at_the_life_loss_before_the_gain() {
+        let mut state = world();
+        let spell = put(&mut state, P0, "Debt to the Deathless", Zone::Hand);
+        let mana = &mut state.players[P0.index()].mana_pool;
+        mana[ManaColor::W.pool_index()] = 2;
+        mana[ManaColor::B.pool_index()] = 2;
+        mana[ManaColor::C.pool_index()] = 2;
+        cast(&mut state, spell);
+        // X is the index of the chosen option.
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::ChooseEffectOption { option_count, .. } if option_count > 2
+        ));
+        step(&mut state, Action::ChooseEffectOption(2)).unwrap();
+        before_resolution(&mut state, spell, StackItemKind::Spell, &[]);
+        let ((fit, _), (crossed, (halt, deferred))) = at_bound(
+            &state,
+            spell,
+            |s| trace_deferrals(s, Action::Pass),
+            |event| {
+                matches!(
+                    event,
+                    CommittedEvent::LifeLoss {
+                        player: P1,
+                        amount: 4
+                    }
+                )
+            },
+        );
+        assert_eq!(halt, bound_halt(spell));
+        let life = |branch: &GameState, player: PlayerId| branch.players[player.index()].life;
+        for branch in [&fit, &crossed] {
+            assert_eq!(life(branch, P1), life(&state, P1) - 4);
+        }
+        assert_eq!(life(&fit, P0), life(&state, P0) + 4);
+        assert_eq!(life(&crossed, P0), life(&state, P0));
+        // Neither the loss nor a gain behind it deferred the crossing.
+        assert!(
+            !deferred
+                .iter()
+                .any(|site| site.contains("eternal_sideboard_s1b_v1.rs")),
+            "the spell went on after its crossing: {deferred:?}"
+        );
+    }
+
+    #[test]
+    fn sideboard_last_breath_stops_at_the_exile_before_the_life_gain() {
+        let mut state = world();
+        let target = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+        let spell = put(&mut state, P0, "Last Breath", Zone::Hand);
+        let mana = &mut state.players[P0.index()].mana_pool;
+        mana[ManaColor::W.pool_index()] = 1;
+        mana[ManaColor::C.pool_index()] = 1;
+        cast(&mut state, spell);
+        before_resolution(
+            &mut state,
+            spell,
+            StackItemKind::Spell,
+            &[Target::Object(target)],
+        );
+        let ((fit, _), (crossed, (halt, deferred))) = at_bound(
+            &state,
+            spell,
+            |s| trace_deferrals(s, Action::Pass),
+            zone_receipt(target, Zone::Battlefield, Zone::Exile),
+        );
+        assert_eq!(halt, bound_halt(spell));
+        for branch in [&fit, &crossed] {
+            assert_eq!(branch.objects.get(target).zone, Zone::Exile);
+        }
+        // Its controller gains the life.
+        assert_eq!(
+            fit.players[P1.index()].life,
+            state.players[P1.index()].life + 4
+        );
+        assert_eq!(
+            crossed.players[P1.index()].life,
+            state.players[P1.index()].life
+        );
+        // Neither the exile nor a gain behind it deferred the crossing.
+        assert!(
+            !deferred
+                .iter()
+                .any(|site| site.contains("eternal_sideboard_s1d_v1.rs")),
+            "the spell went on after its crossing: {deferred:?}"
+        );
+    }
+
+    #[test]
+    fn sideboard_return_to_dust_stops_at_the_first_exile_before_the_second_choice() {
+        use crate::effect::{EffectContinuation, EffectFrame, PlayerRef};
+        use crate::eternal_cards_v1::{e3, EternalOpV1};
+        use crate::eternal_sideboard_s1d_v1::S1dOpV1;
+        use crate::standard_cards_v1::StandardOpV1;
+
+        let mut state = world();
+        let first = put(&mut state, P1, "Sol Ring", Zone::Battlefield);
+        let second = put(&mut state, P1, "Sol Ring", Zone::Battlefield);
+        let spell = put(&mut state, P0, "Return to Dust", Zone::Hand);
+        let mana = &mut state.players[P0.index()].mana_pool;
+        mana[ManaColor::W.pool_index()] = 2;
+        mana[ManaColor::C.pool_index()] = 2;
+        cast(&mut state, spell);
+        before_resolution(
+            &mut state,
+            spell,
+            StackItemKind::Spell,
+            &[Target::Object(first), Target::Object(second)],
+        );
+        // Ordinary play exiles the first target and offers the second at the
+        // path the spell's program runs at.
+        let mut played = state.clone();
+        assert!(matches!(
+            answer_and_advance(&mut played, Action::Pass),
+            Decision::ChooseEffectOption {
+                player: P0,
+                option_count: 2,
+                ..
+            }
+        ));
+        assert_eq!(played.objects.get(first).zone, Zone::Exile);
+        assert_eq!(played.objects.get(second).zone, Zone::Battlefield);
+        let offered = played.engine.pending_effect.take().unwrap();
+        let path = offered.choice.as_ref().unwrap().structural_path().to_vec();
+        // Hold the spell's continuation so the driver cannot drop its frames on halt.
+        let item = state.stack.pop().unwrap();
+        let ctx = resolution_exec_ctx_v1(&state, &item, None, Vec::new());
+        let op = EternalOpV1::S1dV1(S1dOpV1::ReturnToDustV1);
+        let ((fit, (done, frames)), (crossed, (stopped, late))) = at_bound(
+            &state,
+            spell,
+            |s| {
+                let mut pending = EffectContinuation {
+                    resolving_item: item.clone(),
+                    ctx: ctx.clone(),
+                    frames: Vec::new(),
+                    choice: None,
+                    answered_choice_guard: None,
+                };
+                let result = e3::drive(s, &mut pending, &op, path.clone());
+                (result, pending.frames)
+            },
+            zone_receipt(first, Zone::Battlefield, Zone::Exile),
+        );
+        assert_eq!(done, Ok(false));
+        assert_eq!(
+            frames,
+            vec![EffectFrame::Program {
+                op: EffectOp::Choice {
+                    controller: PlayerRef::Controller,
+                    options: vec![
+                        EffectOp::Sequence(Vec::new()),
+                        EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::S1dV1(
+                            S1dOpV1::ExileSecondTargetV1
+                        ))),
+                    ],
+                },
+                path,
+            }]
+        );
+        assert!(stopped.is_err());
+        assert!(late.is_empty());
+        for branch in [&fit, &crossed] {
+            assert_eq!(branch.objects.get(first).zone, Zone::Exile);
+            assert_eq!(branch.objects.get(second).zone, Zone::Battlefield);
+        }
+    }
+
+    #[test]
+    fn sideboard_suspend_stops_at_the_exile_before_time_counters_and_tracking() {
+        let mut state = world();
+        let creature = put(&mut state, P1, "Llanowar Elves", Zone::Battlefield);
+        let spell = put(&mut state, P0, "Suspend", Zone::Hand);
+        state.players[P0.index()].mana_pool[ManaColor::U.pool_index()] = 1;
+        cast(&mut state, spell);
+        before_resolution(
+            &mut state,
+            spell,
+            StackItemKind::Spell,
+            &[Target::Object(creature)],
+        );
+        let (fit, crossed) = resolve_at_bound(
+            &state,
+            spell,
+            zone_receipt(creature, Zone::Battlefield, Zone::Exile),
+        );
+        for branch in [&fit, &crossed] {
+            assert_eq!(branch.objects.get(creature).zone, Zone::Exile);
+        }
+        let link = ObjectLinkV4 {
+            object: creature,
+            zone_change_count: fit.objects.get(creature).zone_change_count,
+        };
+        assert_eq!(fit.objects.get(creature).v4.time_counters_v1, 2);
+        assert_eq!(fit.eternal_v1.as_ref().unwrap().e7a.suspended, [link]);
+        assert_eq!(crossed.objects.get(creature).v4.time_counters_v1, 0);
+        assert!(crossed
+            .eternal_v1
+            .as_ref()
+            .is_none_or(|eternal| eternal.e7a.suspended.is_empty()));
+    }
+
+    #[test]
+    fn sideboard_overencumbered_stops_at_the_entry_before_recording_its_player() {
+        let mut state = world();
+        let aura = put(&mut state, P0, "Overencumbered", Zone::Hand);
+        let mana = &mut state.players[P0.index()].mana_pool;
+        mana[ManaColor::W.pool_index()] = 1;
+        mana[ManaColor::C.pool_index()] = 1;
+        cast(&mut state, aura);
+        before_resolution(
+            &mut state,
+            aura,
+            StackItemKind::Spell,
+            &[Target::Player(P1)],
+        );
+        let (fit, crossed) = resolve_at_bound(
+            &state,
+            aura,
+            zone_receipt(aura, Zone::Stack, Zone::Battlefield),
+        );
+        for branch in [&fit, &crossed] {
+            assert_eq!(branch.objects.get(aura).zone, Zone::Battlefield);
+        }
+        let host = ObjectLinkV4 {
+            object: aura,
+            zone_change_count: fit.objects.get(aura).zone_change_count,
+        };
+        assert_eq!(fit.eternal_v1.as_ref().unwrap().s1f.enchanted, [(host, P1)]);
+        assert!(crossed
+            .eternal_v1
+            .as_ref()
+            .is_none_or(|eternal| eternal.s1f.enchanted.is_empty()));
+    }
+
+    #[test]
+    fn sideboard_ghost_vacuum_stops_at_the_exile_before_recording_the_card() {
+        let mut state = world();
+        let vacuum = put(&mut state, P0, "Ghost Vacuum", Zone::Battlefield);
+        let card = put(&mut state, P1, "Llanowar Elves", Zone::Graveyard);
+        activate(&mut state, vacuum, 0);
+        before_resolution(
+            &mut state,
+            vacuum,
+            StackItemKind::ActivatedAbility,
+            &[Target::Object(card)],
+        );
+        let (fit, crossed) = resolve_at_bound(
+            &state,
+            vacuum,
+            zone_receipt(card, Zone::Graveyard, Zone::Exile),
+        );
+        for branch in [&fit, &crossed] {
+            assert_eq!(branch.objects.get(card).zone, Zone::Exile);
+        }
+        let link = |object: ObjectId| ObjectLinkV4 {
+            object,
+            zone_change_count: fit.objects.get(object).zone_change_count,
+        };
+        assert_eq!(
+            fit.eternal_v1.as_ref().unwrap().s1g.vacuum_exiles,
+            [(link(vacuum), link(card))]
+        );
+        assert!(crossed
+            .eternal_v1
+            .as_ref()
+            .is_none_or(|eternal| eternal.s1g.vacuum_exiles.is_empty()));
+    }
 }
