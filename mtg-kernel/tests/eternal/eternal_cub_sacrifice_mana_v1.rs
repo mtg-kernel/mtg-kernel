@@ -1204,3 +1204,84 @@ fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
         }
     }
 }
+
+/// Karmic Guide's echo {3}{W}{W} is on the stack in the player's upkeep, next
+/// to a Cub and two creature Treasures. The Moxen are tapped.
+fn await_guides_echo(game: &mut Game) -> (ObjectId, [ObjectId; 2]) {
+    let treasures = two_creature_treasures(game);
+    game.set_mana(game.player, &[(ManaColor::W, 2), (ManaColor::C, 3)]);
+    let guide = game.cast("Karmic Guide");
+    game.play_until_own(Step::Upkeep);
+    assert_eq!(game.state.stack.last().unwrap().source, guide);
+    game.tap_moxen();
+    (guide, treasures)
+}
+
+/// With 254 green a Treasure used by hand adds the last {G} that fits. Then
+/// the other one isn't offered any more and can't help to pay for the echo.
+/// The engine stores at most 255 mana of a color. The rules have no such
+/// limit, so this is only what the engine does today (#1709).
+#[test]
+fn issue1709_one_treasure_used_by_hand_leaves_no_room_for_the_other() {
+    let (white, green, colorless) = (ManaColor::W, ManaColor::G, ManaColor::C);
+    for mut game in games() {
+        let (guide, [used, other]) = await_guides_echo(&mut game);
+        game.set_mana(game.player, &[(green, 254), (colorless, 5)]);
+        let label = game.label();
+        let color =
+            |treasure| FIVE_COLORS.map(|color| Action::ActivateManaAbilityChoice(treasure, color));
+        for treasure in [used, other] {
+            // Its own {G} would leave no room for the Cub's.
+            assert_eq!(game.taps(treasure), color(treasure)[..4], "{label}");
+        }
+        game.act(Action::ActivateManaAbilityChoice(used, white));
+        let floating = pool(&[(white, 1), (green, 255), (colorless, 5)]);
+        assert_eq!(game.mana(), floating, "{label}");
+        assert_eq!(game.taps(other), Vec::new(), "{label}");
+        for action in color(other) {
+            game.refuse(action);
+        }
+
+        game.play_until(|_, decision| matches!(decision, Decision::ChooseEffectOption { .. }));
+        game.act(Action::ChooseEffectOption(0));
+        game.settle();
+        assert!(!game.on_battlefield(guide), "{label}: a known limit");
+        assert!(game.on_battlefield(other), "{label}");
+        assert_eq!(game.mana(), floating, "{label}");
+    }
+}
+
+/// The same echo paid by the resolving ability. With 253 green it is paid.
+/// With more it is refused, and the Guide is sacrificed as if the player had
+/// declined. Nothing else changes. That is a known limit of the engine (#1709).
+/// By the rules both Treasures and the floating mana could pay.
+#[test]
+fn issue1709_a_guides_echo_is_refused_without_room_for_the_cubs_green() {
+    let (green, colorless) = (ManaColor::G, ManaColor::C);
+    for mut game in games() {
+        let (guide, treasures) = await_guides_echo(&mut game);
+        for floating in [253, 254, 255] {
+            for pay in [true, false] {
+                let mut copy = game.copy();
+                copy.set_mana(copy.player, &[(green, floating), (colorless, 5)]);
+                let label = format!("{floating} green, pay {pay}, {}", copy.label());
+                copy.play_until(|_, decision| {
+                    matches!(decision, Decision::ChooseEffectOption { .. })
+                });
+                copy.act(Action::ChooseEffectOption(u16::from(!pay)));
+                copy.settle();
+                let paid = pay && floating == 253;
+                assert_eq!(copy.on_battlefield(guide), paid, "{label}");
+                for treasure in treasures {
+                    assert_eq!(copy.on_battlefield(treasure), !paid, "{label}");
+                }
+                let left = if paid {
+                    pool(&[(green, 255), (colorless, 2)])
+                } else {
+                    pool(&[(green, floating), (colorless, 5)])
+                };
+                assert_eq!(copy.mana(), left, "{label}");
+            }
+        }
+    }
+}
