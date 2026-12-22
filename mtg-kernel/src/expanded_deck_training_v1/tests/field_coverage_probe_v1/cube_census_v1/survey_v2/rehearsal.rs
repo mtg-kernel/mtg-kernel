@@ -166,7 +166,7 @@ const CHAIN_LIMITS: [u64; 2] = [800, 4000];
 
 /// One committed run, for tests that cannot play.
 const SAMPLE_RUN: &str = "tools/cube_v1/tests/fixtures/survey_run_v1";
-const SAMPLE_LIMITS: [u64; 2] = [30, 300];
+const SAMPLE_LIMITS: [u64; 2] = [100, 400];
 
 /// The files of a run folder that depend only on the inputs.
 const INPUT_ONLY: [&str; 4] = [
@@ -572,14 +572,14 @@ fn edit_rows(files: &mut BTreeMap<String, Vec<u8>>, name: &str, edit: impl Fn(&m
 
 /// The files without what two runs may differ in: the time, the digest of the
 /// executable, and what `finished.json` says about files that hold one of them.
-/// The scores use the system's own `tanh`, and the sample is from Linux. So
-/// other systems leave out the scores too.
+/// The scores use the system's own `tanh`, and the sample is from Linux on
+/// x86-64. So any other system leaves out the scores too.
 fn settled(mut files: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
     let mut free = vec![
         ("started.json", vec!["executable_sha256"]),
         ("timing.json", vec!["elapsed_ns"]),
     ];
-    if !cfg!(target_os = "linux") {
+    if !cfg!(all(target_os = "linux", target_arch = "x86_64")) {
         let scores = vec!["logit_bits", "value_bits", "policy_choice"];
         free.push(("ledger.jsonl", scores));
         free.push(("games.jsonl", vec!["ledger_sha256"]));
