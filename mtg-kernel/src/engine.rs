@@ -18030,6 +18030,19 @@ fn has_printed_second_form(def: &card_def::CardDef) -> bool {
             && !crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name))
 }
 
+/// The method of a form cast for its overload or bestow cost. A spell can't
+/// also be cast without paying its mana cost (CR 118.9a), so choosing one of
+/// these forms settles that Omniscience and Aluren don't apply.
+fn paid_alternative_form(def: &card_def::CardDef, mode: Option<u8>) -> Option<CastMethodV4> {
+    if mode != Some(1) {
+        None
+    } else if crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name) {
+        Some(CastMethodV4::Omen)
+    } else {
+        supported_bestow(def).map(|_| CastMethodV4::Bestow)
+    }
+}
+
 pub(crate) fn escape_supports_second_form_v1(def: &card_def::CardDef) -> bool {
     cfg!(feature = "eternal-fixtures") && has_printed_second_form(def)
 }
@@ -26767,8 +26780,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         && pending.hand_free_cast_v1 == Some(HandFreeCastV1::Undecided)
     {
         let kicked = pending.kicked == Some(true);
-        let overload = pending.mode_chosen == Some(1)
-            && crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name);
+        let alternative = paid_alternative_form(def, pending.mode_chosen);
         let method = if cfg!(feature = "eternal-fixtures")
             && pending.mode_chosen == Some(1)
             && has_printed_second_form(def)
@@ -26778,23 +26790,14 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             CastMethodV4::Normal
         };
         let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
-        let pay = if overload {
-            pending_cast_quote_metered_v1(
-                def,
-                &pending,
-                CastMethodV4::Omen,
-                kicked,
-                0,
-                state,
-                &meter,
-            )
-            .is_some()
+        let pay = if let Some(method) = alternative {
+            pending_cast_quote_metered_v1(def, &pending, method, kicked, 0, state, &meter).is_some()
         } else {
             let mut paying = pending.clone();
             paying.hand_free_cast_v1 = Some(HandFreeCastV1::PayManaCost);
             free_cast_projection_quote(def, &paying, method, kicked, state, &meter)
         };
-        let free = !overload
+        let free = alternative.is_none()
             && !meter.crossed()
             && (CastXCost::of(def, kicked) != CastXCost::Mana
                 || crate::standard_cards_v1::minimum_x(def, &pending.targets_chosen, state) == 0)
@@ -38219,8 +38222,7 @@ fn pending_cast_action_stage_metered(
     }
     if pending.cast_mode == Some(CastMode::Normal)
         && pending.hand_free_cast_v1 == Some(HandFreeCastV1::Undecided)
-        && !(pending.mode_chosen == Some(1)
-            && crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name))
+        && paid_alternative_form(def, pending.mode_chosen).is_none()
     {
         return Ok(PendingCastActionStage::ChooseFreeCastV1);
     }
