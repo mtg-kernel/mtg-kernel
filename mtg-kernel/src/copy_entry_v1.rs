@@ -2454,13 +2454,13 @@ fn donor_form_matches(
         && live.zone_change_count == donor.zone_change_count;
     // Whether `donor` can have been `card_def` at `at`, if it is `shows` now. It
     // had that definition once (`link_could_have_card_def`). If it is another
-    // one now, a copy without a receipt gave it that, and has ended since.
+    // one now, a copy without a receipt gave it that, and has ended since. Such a
+    // copy of the same card can also have shown the other face.
     let shown_before = |shows: u16, shows_face: u8| {
-        if shows == card_def {
-            reconstruct_face_at_entry(state, donor.object, shows_face, at) == Some(face_index)
-        } else {
-            ended_copy_possible(state, donor)
-        }
+        ended_copy_possible(state, donor)
+            || (shows == card_def
+                && reconstruct_face_at_entry(state, donor.object, shows_face, at)
+                    == Some(face_index))
     };
     if same_incarnation
         && !crate::standard_cards_v1::active_aegis_copy(state, donor.object)
@@ -4195,25 +4195,25 @@ pub(crate) fn validate_completed_copy(
         // A newer copy without a receipt can cover hers. It adds nothing.
         let newer_copy_possible =
             mods == &default_mods && !prototyped && unrecorded_copy_possible(state, donor_link);
-        let shown = if copy.copied.card_def == applied.card_def {
-            face_after_transforms_between(
+        let hers = copy.copied.card_def == applied.card_def;
+        let shown = (hers
+            && mods == &applied.mods
+            && prototyped == applied.prototyped
+            && face_after_transforms_between(
                 state,
                 copy.copied.source,
                 applied.face_index,
                 saheeli_at + 1,
                 entry,
-            ) == Some(face_index)
-                && ((mods == &applied.mods && prototyped == applied.prototyped)
-                    || newer_copy_possible)
-        } else {
-            newer_copy_possible
-                && crate::standard_cards_v1::had_card_def(
-                    state,
-                    donor_link.object,
-                    donor_link.zone_change_count,
-                    copy.copied.card_def,
-                )
-        };
+            ) == Some(face_index))
+            || (newer_copy_possible
+                && (hers
+                    || crate::standard_cards_v1::had_card_def(
+                        state,
+                        donor_link.object,
+                        donor_link.zone_change_count,
+                        copy.copied.card_def,
+                    )));
         if !shown
             || sacrifices != applied.copied_end_step_sacrifices_v1
             || (nightmare != applied.copied_nightmare_v1 && (nightmare || !newer_copy_possible))
@@ -4315,6 +4315,7 @@ pub(crate) fn validate_completed_copy(
                     return false;
                 }
                 if !crate::eternal_cube_c8c_v1::is_absorbing_copy(state, copy.copied.source)
+                    && !ended_copy_possible(state, donor_link)
                     && reconstruct_face_at_entry(
                         state,
                         copy.copied.source,
