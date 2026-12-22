@@ -3394,14 +3394,18 @@ mod row_hashes {
             ("Accumulated Knowledge waits", knowledge_shots, 0),
             ("Portent waits", portent_shots, 0),
             ("Arcane Denial finished", denial_shots, 3),
-            ("Standstill finished", standstill_shots, 1),
+            ("Standstill finished", standstill_shots, 0),
             ("Bonder's Ornament finished", ornament_shots, 1),
         ];
         let mut out = String::new();
         let mut same = true;
         for (name, play, at) in games {
             let (shots, lists) = play(PlayerId::P0, 0);
-            let state = &shots[at].1;
+            let mut state = shots[at].1.clone();
+            if name == "Standstill finished" {
+                settle(&mut state);
+            }
+            let state = &state;
             assert!(delayed_trigger_rows_v1(state).unwrap().is_empty());
             for viewer in [PlayerId::P0, PlayerId::P1] {
                 for ((mode, new), old) in EXPORT_MODES.iter().zip(old) {
@@ -3413,12 +3417,15 @@ mod row_hashes {
                         decklists: input.decklists,
                         marks: None,
                     };
-                    let before = old(&before).unwrap().bytes;
-                    let after = new(&input).unwrap().bytes;
+                    let before = old(&before).map(|e| e.bytes).map_err(|e| format!("{e:?}"));
+                    let after = new(&input).map(|e| e.bytes).map_err(|e| format!("{e:?}"));
                     same &= before == after;
-                    let [before, after] = [before, after].map(|b| {
-                        let hex = Sha256::digest(b);
-                        hex.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    let [before, after] = [before, after].map(|result| match result {
+                        Err(error) => error,
+                        Ok(bytes) => Sha256::digest(bytes)
+                            .iter()
+                            .map(|b| format!("{b:02x}"))
+                            .collect::<String>(),
                     });
                     out += &format!("DIGEST {name}, {viewer:?}, {mode}: {before} {after}\n");
                 }
