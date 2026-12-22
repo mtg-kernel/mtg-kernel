@@ -1879,13 +1879,14 @@ fn gather_sources_for_spell_restrictions_v1(
         // Spreading Seas, Alpine Moon): nothing of its printed definition
         // applies, neither its colors, its restricted mana, its yield nor its
         // own gates. It is planned for exactly the colors tapping it by hand
-        // adds, one mana a tap, so the two paths cannot disagree. Eternal
+        // adds, one mana a tap, so the two paths cannot disagree. Only the
+        // room for what other permanents add is left to the plan. Eternal
         // build only: every other build keeps the expression below.
         if cfg!(feature = "eternal-fixtures")
             && !granted_colors.is_empty()
             && !crate::continuous_characteristics_v1::printed_abilities_active(state, id)
         {
-            let choices = crate::engine::available_mana_ability_choices(player, id, state);
+            let choices = crate::engine::payment_mana_choices_v1(player, id, state);
             if !choices.is_empty() {
                 sources.push(ManaSource {
                     id,

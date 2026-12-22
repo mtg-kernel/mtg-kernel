@@ -654,7 +654,13 @@ pub(crate) fn nissa_mana(state: &GameState, land: ObjectId) -> usize {
     {
         return 0;
     }
-    count_active_controlled(state, live.controller, NISSA)
+    // The mana menu asks this near a full pool, so it builds no list.
+    let battlefields = state.players.iter().flat_map(|seat| &seat.battlefield);
+    battlefields
+        .filter(|&&id| {
+            state.objects.get(id).controller == live.controller && active_named(state, id, NISSA)
+        })
+        .count()
 }
 
 /// Nissa, Who Shakes the World: "Whenever you tap a Forest for mana, add an

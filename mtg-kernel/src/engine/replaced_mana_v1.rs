@@ -718,6 +718,42 @@ pub(super) fn menu_checks_tap(
         .is_some_and(|effect| color == ManaColor::C || effect.applies(amount >= 2))
 }
 
+/// Whether a plain tap for one mana of `color` has room for it and for what
+/// other permanents add (#1683). With `OutputRoomV1::Ignored` only that one
+/// mana counts. A replacement can change the color that needs room, so then
+/// the replacement menu checks its output instead.
+pub(super) fn plain_tap_fits(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: ManaColor,
+    printed: bool,
+    room: OutputRoomV1,
+) -> bool {
+    let fits = if room == OutputRoomV1::Required {
+        PLAIN.fits(state, player, source, (color, 1), printed, None)
+    } else {
+        taxed_tap_fits(state, player, source, color, printed)
+            .unwrap_or(state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX)
+    };
+    fits || menu_checks_tap(state, source, color, 1)
+}
+
+/// Whether a printed tap for restricted mana has room. That mana needs none in
+/// the ordinary pool, but what other permanents add does (#1683).
+pub(super) fn restricted_tap_fits(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    restriction: Restriction,
+) -> bool {
+    let tap = Tap {
+        restriction: Some(restriction),
+        ..PLAIN
+    };
+    tap.fits(state, player, source, (ManaColor::C, 1), true, None)
+}
+
 pub(super) fn conditional_tap_fits(
     state: &GameState,
     player: PlayerId,
