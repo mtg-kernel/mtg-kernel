@@ -1691,16 +1691,14 @@ impl WalkV1<'_> {
                     return;
                 }
                 let id = *object;
-                let copy = self.state.objects.get(id).spell_copy_origin.is_some();
-                if live_outside_pool_v1(self.state, id, Zone::Hand) || (self.for_export && copy) {
+                if live_outside_pool_v1(self.state, id, Zone::Hand) {
                     // A token or spell copy in the hand is public and tracked
                     // (issue 713): the engine's reveal note names no hidden
                     // card, so it is no hand fact and no reveal-triggered
                     // refusal of a reference to an earlier incarnation. The
                     // search mark is cleared as the ordinary path clears it
                     // for a reveal outside a search run (the token's own zone
-                    // move already cleared it). For an export the same holds
-                    // once a token that was a spell copy has ceased.
+                    // move already cleared it).
                     self.search_mark = None;
                     self.settle(&[]);
                     return;
