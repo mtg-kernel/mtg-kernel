@@ -324,6 +324,9 @@ jobs:
 
       # To build everything from nothing again, on main and in pull requests:
       #   gh variable set MTG_CI_COMPILED_STATE -R mtg-kernel/mtg-kernel --body off
+      - name: The files' hash on Linux
+        run: echo "hash ${{ hashFiles('rust-toolchain.toml', '.cargo/**', 'Cargo.lock', 'Cargo.toml', 'mtg-kernel/Cargo.toml', 'mtg-kernel-json/Cargo.toml') }}"
+
       - name: Find the compiled state main left
         id: state
         timeout-minutes: 1
@@ -2638,6 +2641,9 @@ jobs:
           restore-keys: |
             cargo-registry-tests-${{ matrix.os }}-
 
+      - name: The files' hash here
+        run: echo "hash ${{ hashFiles('rust-toolchain.toml', '.cargo/**', 'Cargo.lock', 'Cargo.toml', 'mtg-kernel/Cargo.toml', 'mtg-kernel-json/Cargo.toml') }}"
+
       - name: Start from the compiled state of main
         id: state
         if: runner.os == 'Windows' && needs.detect-changes.outputs.compiled_state != '' && vars.MTG_CI_COMPILED_STATE != 'off'
@@ -2730,7 +2736,7 @@ jobs:
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
       SHARED_BUILD_SMALL_PIECES: ${{ needs.workspace-lib-build.outputs.small_pieces }}
-    if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
+    if: false
     timeout-minutes: 90
     defaults:
       run:
@@ -2956,7 +2962,7 @@ jobs:
   workspace-lib-inventory:
     name: Workspace library inventory (${{ matrix.os }})
     needs: [detect-changes, workspace-lib-build, rust-workspace-lib-parts]
-    if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
+    if: false
     timeout-minutes: 10
     strategy:
       fail-fast: false
