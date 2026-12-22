@@ -573,15 +573,38 @@ LIBRARY_BLOCKS = tuple(zip(LIBRARY_JOBS, LIBRARY_JOBS[1:] + ("python-env-build",
 
 
 class MatrixTests(unittest.TestCase):
+    def test_fixture_features_are_in_ci(self):
+        import tomllib
+
+        manifest = tomllib.loads((WORKFLOW.parents[2] / "mtg-kernel/Cargo.toml").read_text(encoding="utf-8"))
+        fixtures = {name for name in manifest["features"] if name.endswith("-fixtures")}
+        # Count literal build and test arguments, never comments, step names or lint alone.
+        build = re.compile(r"\s*(?:run: )?(?:cargo (?:build|test)|python3? python/tools/run_rust_\w+\.py) ")
+        workflow = WORKFLOW.read_text(encoding="utf-8").replace("\\\n", " ")
+        commands = "\n".join(line.partition("#")[0] for line in workflow.splitlines() if build.match(line))
+        covered = {feature for _, features in shared_build_settings(commands) for feature in features}
+        self.assertEqual(fixtures - covered, {
+            # The successor catalog changes the frozen Eternal layout. Its separate
+            # validation commands are documented in data/eternal_v1/README.md.
+            "eternal-anonymous-copy-fixtures",
+        })
+
     def test_a_pull_request_and_its_windows_complement_cover_every_group_once(self):
         block = job_block("rust-test-groups", "limited-build")
         groups = matrix_groups(block)
         exclude = block[block.index("        exclude:"):].splitlines()[0]
-        pull_request, complement = (set(re.findall(r'\{"os":"windows-2025","group":"([a-z0-9-]+)"\}', part))
-                                    for part in exclude.split("'windows-complement'"))
+        pull_request, complement, full = (json.loads(part) for part in re.findall(r"'(\[.*?\])'", exclude))
+        # Popular is Linux-only, even on main and in Windows-only dispatches.
+        def excluded(rows):
+            return {row["group"] for row in rows if row["os"] == "windows-2025"}
+
         self.assertEqual(len(groups), len(set(groups)))
+        linux_only = {"popular", "popular-clippy"}
+        self.assertLessEqual(linux_only, set(groups))
+        self.assertEqual(excluded(full), linux_only)
+        pull_request, complement = excluded(pull_request), excluded(complement)
         self.assertEqual(pull_request | complement, set(groups))
-        self.assertFalse(pull_request & complement)
+        self.assertEqual(pull_request & complement, linux_only)
         # Windows runs the Eternal catalog on main and in the complement, never in a pull request's own run.
         self.assertEqual({group for group in groups if group.startswith("eternal")}, ETERNAL_GROUPS)
         self.assertLessEqual(ETERNAL_GROUPS, pull_request)
@@ -654,10 +677,32 @@ class MatrixTests(unittest.TestCase):
         for command in commands:
             self.assertEqual(WORKFLOW.read_text(encoding="utf-8").count(command), 1)
 
-    def test_the_split_eternal_groups_are_required(self):
+    def test_popular_lint_and_both_guarded_test_targets_run_in_their_groups(self):
+        steps = job_block("rust-test-groups", "limited-build").split("\n      - name: ")
+        (lint,) = [step for step in steps if "if: matrix.group == 'popular-clippy'\n" in step]
+        (tests,) = [step for step in steps if "if: matrix.group == 'popular'\n" in step]
+        self.assertIn('CARGO_BUILD_JOBS: "1"', lint)
+        popular = "popular-202612-fixtures"
+        with_driver = f"{popular},m5-driver-fixtures"
+        self.assertEqual([line.strip() for line in lint.splitlines() if "cargo clippy" in line], [
+            f"cargo clippy --release --locked -p mtg-kernel --lib --features {popular} -- -D warnings",
+            f"cargo clippy --release --locked -p mtg-kernel --all-targets --features {with_driver} -- -D warnings",
+        ])
+        prefix = f"python python/tools/run_rust_lib_filters.py --features {with_driver} "
+        library, integration = [line.strip() for line in tests.replace("\\\n", " ").splitlines()
+                                if "run_rust_lib_filters.py" in line]
+        self.assertTrue(library.startswith(prefix + "--lib "))
+        self.assertTrue(integration.startswith(prefix + "--test eternal_integration "))
+        for call in (library, integration):
+            self.assertIn("popular_", call.split())
+        self.assertIn("eternal_registry_follows_the_pauper_and_standard_ids", integration.split())
+
+    def test_popular_and_the_split_eternal_groups_are_required(self):
         gate = job_block("rust-tests", "eternal-integration-build")
         report = WORKFLOW.read_text(encoding="utf-8").split("\n  post-merge-report:\n", 1)[1]
-        for group, job, following in (("eternal-clippy", "rust-test-groups", "limited-build"),
+        for group, job, following in (("popular", "rust-test-groups", "limited-build"),
+                                      ("popular-clippy", "rust-test-groups", "limited-build"),
+                                      ("eternal-clippy", "rust-test-groups", "limited-build"),
                                       ("eternal-examples", "rust-eternal-integration-parts", "eternal-integration-inventory")):
             with self.subTest(group=group):
                 block = job_block(job, following)

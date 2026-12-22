@@ -2800,9 +2800,12 @@ mod redirected_storm {
     }
 }
 
-/// Trial of #1584's Bloodletter test on this code.
+/// #1214: Tishana's Tidebinder takes a permanent's abilities and phases out,
+/// and the permanent then goes back to its owner's hand. What the game keeps
+/// about the ended effect must not name that hidden card, or a player who
+/// cannot see it gets no export.
 #[cfg(feature = "eternal-fixtures")]
-mod dry_tidebinder {
+mod phased_out_tidebinder {
     use super::continuation_tests::{check, Next};
     use super::{copy_game, copy_game_starting, hand_card, token_input, EXPORT_MODES};
     use crate::card_def::card_id_by_name;
@@ -2920,6 +2923,10 @@ mod dry_tidebinder {
         assert_eq!(state.objects.get(creature).zone, Zone::Hand);
     }
 
+    fn records(state: &GameState) -> usize {
+        crate::eternal_e5a_v1::phasing::ended_suppressions(state).len()
+    }
+
     /// Passes until the stack is empty, in a game a player could be in.
     fn plays_on(mut state: GameState) {
         wait_for(&mut state, P0, 0);
@@ -2954,6 +2961,7 @@ mod dry_tidebinder {
                 let at = format!("{viewer:?}, {mode}");
                 let exported = export(&token_input(&state, viewer, &lists))
                     .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                assert_eq!(records(&exported.state), 0, "{at}");
                 plays_on(exported.state);
             }
         }
@@ -3089,6 +3097,7 @@ mod dry_tidebinder {
                 }
                 let at = format!("{owner:?}'s Bloodletter, {kept} records");
                 let game = &games[0].0;
+                assert_eq!(records(game), kept, "{at}");
                 check(game, &lists, &at, Next::Settle);
                 for viewer in [P0, P1] {
                     for (mode, export) in EXPORT_MODES {
@@ -3098,11 +3107,42 @@ mod dry_tidebinder {
                                 .unwrap_or_else(|error| panic!("{at}: {error:?}"))
                         };
                         let out = exported(game);
+                        assert_eq!(records(&out.state), kept, "{at}");
                         assert_one_payment(&out.state, &at);
                         let same = exported(&games[1 + viewer.index()].0);
                         assert!(out.bytes == same.bytes, "{at}: a hidden card shows");
                     }
                 }
+            }
+        }
+    }
+
+    /// On their own turn, P1's Bloodletter would double what P0 loses. Only
+    /// the record of the Tidebinder explains why P0 lost 1 life. Every export
+    /// keeps it, and an exported game that lacks it is refused.
+    #[test]
+    fn an_export_keeps_the_record_that_explains_the_payment() {
+        let (lists, drawn) = covenant_decks(P1);
+        let (state, _) = paid_while_bound(&lists, drawn, P1, P1);
+        assert_eq!(records(&state), 1);
+        for viewer in [P0, P1] {
+            for (mode, export) in EXPORT_MODES {
+                let at = format!("{viewer:?}, {mode}");
+                let out = export(&token_input(&state, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                assert_eq!(records(&out.state), 1, "{at}");
+                assert_one_payment(&out.state, &at);
+                let mut without = out.state.clone();
+                without.restored_cast_receipts_v1.0 = true;
+                let eternal = without.eternal_v1.as_mut().unwrap();
+                eternal.e5a.ended_suppressions = Default::default();
+                let (_, error) =
+                    crate::engine::validate_restored_cast_receipts_v1(&mut without).unwrap_err();
+                assert!(
+                    error.contains("live active Bloodletter omitted from payment"),
+                    "{at}: {error}"
+                );
+                plays_on(out.state);
             }
         }
     }
