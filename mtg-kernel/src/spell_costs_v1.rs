@@ -1254,6 +1254,31 @@ pub(super) fn selected_spell_mana_costs_for_source_v1(
     )
 }
 
+/// Both the base-cost removal and the mana-X restriction use the same
+/// selected spell. Citadel's library payment stays on its existing route.
+fn replaces_printed_mana_cost(
+    state: &GameState,
+    source: ObjectId,
+    player: PlayerId,
+    definition: &card_def::CardDef,
+    method: CastMethodV4,
+    mode: u8,
+) -> bool {
+    if !cfg!(feature = "eternal-fixtures") {
+        return false;
+    }
+    match method {
+        CastMethodV4::Normal => {
+            crate::eternal_cards_v1::e3::free_hand_cast_selected(state, source, player, mode)
+                || crate::eternal_e5a_v1::permissions::citadel_cast(state, source, player)
+        }
+        CastMethodV4::Omen if mode == 1 && super::has_printed_second_form(definition) => {
+            crate::eternal_cards_v1::e3::free_hand_cast_selected(state, source, player, mode)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn selected_spell_mana_costs_for_source_grant_v1(
     source: ObjectId,
@@ -1437,11 +1462,7 @@ fn selected_spell_mana_costs_for_source_grant_v1(
             return None;
         }
         selected.costs.remove(0);
-    } else if cfg!(feature = "eternal-fixtures")
-        && method == CastMethodV4::Normal
-        && (crate::eternal_cards_v1::e3::free_hand_cast_selected(state, source, player, mode)
-            || crate::eternal_e5a_v1::permissions::citadel_cast(state, source, player))
-    {
+    } else if replaces_printed_mana_cost(state, source, player, definition, method, mode) {
         // Omniscience, Aluren: "without paying its mana cost". Bolas's
         // Citadel: "pay life equal to its mana value rather than pay its
         // mana cost", paid as the cast completes.
@@ -1839,11 +1860,7 @@ fn selected_spell_quote_branch_grant_v1(
         && (super::resolution_cast_v1::free_cast_for(state, source, player)
             || (cfg!(feature = "eternal-fixtures")
                 && crate::eternal_cube_c9a_v1::is_airbent_exile_cast(state, source, player))
-            || (cfg!(feature = "eternal-fixtures")
-                && method == CastMethodV4::Normal
-                && (crate::eternal_cards_v1::e3::free_hand_cast_selected(
-                    state, source, player, mode,
-                ) || crate::eternal_e5a_v1::permissions::citadel_cast(state, source, player))))
+            || replaces_printed_mana_cost(state, source, player, definition, method, mode))
     {
         return None;
     }
