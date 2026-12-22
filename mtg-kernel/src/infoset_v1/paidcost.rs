@@ -487,7 +487,18 @@ fn reveal_v4_detaches_an_unread_payment_after_a_repeated_reveal() {
         };
         let old = wire_outcome(export_v1(&input, ExportOptionsV1::default()));
         assert_eq!(reason(&old).as_deref(), Some("R1:same_name_hand_reveal"));
-        let v4 = super::export_reveal_v4(&input).unwrap();
+        let v4 = super::export_reveal_v4(&input);
+        if cfg!(feature = "eternal-fixtures") {
+            // The Lembas cast earlier has a revealed name, so its Eternal
+            // mana record still refuses.
+            let refused = wire_outcome(v4);
+            assert_eq!(
+                reason(&refused).as_deref(),
+                Some("R1:same_name_hand_reveal")
+            );
+            return (state.reveal_meaning_v3.transcript(viewer), refused);
+        }
+        let v4 = v4.unwrap();
         let exported = &v4.state.stack[waiting(&v4.state, OutletV1::Shaman).unwrap()];
         let receipt = &exported.v4.paid_cost_refs[0];
         assert_eq!(receipt.card_def, lembas);
@@ -528,7 +539,7 @@ fn reveal_v4_detaches_an_unread_payment_after_a_repeated_reveal() {
         assert_eq!(answer["result"]["transitions"], 8, "{answer}");
         assert_eq!(answer["result"]["cap_reached"], true, "{answer}");
         assert!(answer["result"]["edges"].is_null(), "{answer}");
-        (state.reveal_meaning_v3.transcript(viewer), v4.bytes)
+        (state.reveal_meaning_v3.transcript(viewer), Ok(v4.bytes))
     };
     assert_eq!(run(paid, twin), run(twin, paid));
 }
@@ -885,6 +896,27 @@ fn different_hand_keys_still_export() {
 ))]
 #[test]
 fn same_name_hand_controls_export() {
+    if cfg!(feature = "eternal-fixtures") {
+        // Eternal builds keep one more reference: the mana record of the last
+        // Lembas cast. Its name was revealed, so each control refuses by the
+        // reveal rule, the same way whichever copy was discarded.
+        let refused = |discard_a, reference| {
+            hand_world_with(HandSecondV1::FromGraveyard, discard_a, reference)
+                .expect_err("the mana record refuses")
+        };
+        let (a, b) = (
+            refused(true, HandRefV1::None),
+            refused(false, HandRefV1::None),
+        );
+        assert_eq!(a, b, "the refusal agrees whichever copy left");
+        for e in [a, refused(true, HandRefV1::Fresh)] {
+            assert!(
+                e.contains(super::export::R1_SAME_NAME_HAND_REVEAL_DETAIL),
+                "{e}"
+            );
+        }
+        return;
+    }
     for discard_a in [true, false] {
         let p = hand_world_with(HandSecondV1::FromGraveyard, discard_a, HandRefV1::None);
         assert!(

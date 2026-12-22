@@ -518,6 +518,14 @@ impl ScriptV1 {
     }
 }
 
+/// The refusal Eternal builds deliver where several fixtures export in other
+/// builds. Eternal records the mana paid for each spell until a later spell
+/// is cast, and the record names the spell as it was on the stack. If a card
+/// of that name was revealed in the opponent's hand, the viewer can't tell
+/// whether the record names that card, so the export refuses. The cast was
+/// public, so the hidden cards don't change the refusal.
+pub(crate) const REVEAL_REFUSAL_V1: &str = "R1:same_name_hand_reveal";
+
 /// What V sees and what each producer exports at one V decision.
 #[derive(Clone, Debug)]
 pub(crate) struct AtV1 {
@@ -534,6 +542,18 @@ pub(crate) struct AtV1 {
     /// Mutant L8's canonical export bytes, when it exports (the L8 bytes
     /// evidence of lead ruling 6).
     pub l8_export: Option<Vec<u8>>,
+    /// The detail of P's refusal, when the export refuses.
+    pub refusal: Option<String>,
+    /// Whether the state holds an Eternal record of a card discarded from a
+    /// hand this turn.
+    pub discard_recorded: bool,
+}
+
+impl AtV1 {
+    /// P's delivered refusal, if any.
+    pub(crate) fn refused(&self) -> Option<&str> {
+        self.p.as_ref().err().map(String::as_str)
+    }
 }
 
 pub(crate) fn observe(
@@ -608,6 +628,14 @@ pub(crate) fn observe(
             })
             .flatten()
             .map(|x| x.bytes),
+        refusal: match &x {
+            Err(ExportErrorV1::Refused { detail, .. }) => Some(detail.clone()),
+            _ => None,
+        },
+        discard_recorded: state
+            .eternal_v1
+            .as_ref()
+            .is_some_and(|e| !e.s1b.resolution_effect_discards.is_empty()),
     }
 }
 
@@ -1279,7 +1307,9 @@ fn spy_versus_terror_engine_fixture() {
         "the survivor node ({{Terror, Ponder, Mystic}}, 1) appears"
     );
     for r in &after {
-        assert!(r.p.is_ok(), "exported while the node holds: {:?}", r.p);
+        if !cfg!(feature = "eternal-fixtures") {
+            assert!(r.p.is_ok(), "exported while the node holds: {:?}", r.p);
+        }
         // Amendment 43.8 revision c (lead ruling 15, fallback D): P claims
         // no opponent-hand names; the reducer still keeps the node.
         assert!(r.known.is_empty(), "no known_name occupant: {:?}", r.known);
@@ -1297,8 +1327,27 @@ fn spy_versus_terror_engine_fixture() {
         "the restored node appears after the draw-back"
     );
     for r in &back {
-        assert!(r.p.is_ok(), "exported after the draw-back: {:?}", r.p);
+        if !cfg!(feature = "eternal-fixtures") {
+            assert!(r.p.is_ok(), "exported after the draw-back: {:?}", r.p);
+        }
         assert!(r.known.is_empty(), "no known_name occupant: {:?}", r.known);
+    }
+    // Eternal builds refuse in every world: Terror cast a Brainstorm, a name
+    // Spy's Mesmeric Fiend had revealed.
+    if cfg!(feature = "eternal-fixtures") {
+        for (world, rec) in records.iter().enumerate() {
+            for r in rec
+                .iter()
+                .filter(|r| r.nodes.contains(&node) || r.nodes.contains(&restored))
+            {
+                assert_eq!(
+                    r.refused(),
+                    Some(REVEAL_REFUSAL_V1),
+                    "world {world}, step {}",
+                    r.step
+                );
+            }
+        }
     }
     assert!(
         records[0].iter().all(|r| r.p != Err("R8".to_string())),
@@ -1352,6 +1401,55 @@ fn fable_bounce_engine_fixture() {
     assert!(reports.iter().all(|r| r.compared > 0));
 }
 
+/// Mutant L8's outcome at a decision.
+fn l8(r: &AtV1) -> Option<Result<Vec<u8>, String>> {
+    r.mutants
+        .iter()
+        .find(|(m, _)| *m == MutantV1::L8)
+        .map(|(_, o)| o.clone())
+}
+
+/// The Lorien fixture in Eternal builds, in one world. `i` is the first
+/// decision with the node. The Hawk's cast refuses by the reveal rule until
+/// the Brainstorm replaces its mana record. Both Loriens are cycled in the
+/// Brainstorm's turn, and Eternal records each discarded card until the next
+/// untap step. The export has no rule for that record and refuses R2, so L8
+/// can't show its R8b. After the untap step P exports again and L8 refuses
+/// R8b, as in other builds.
+fn lorien_node_in_eternal(rec: &[AtV1], i: usize, node: &(Vec<String>, i64)) {
+    assert!(
+        rec[..i]
+            .iter()
+            .any(|r| r.refused() == Some(REVEAL_REFUSAL_V1)),
+        "the revealed Hawk's cast refuses before the node"
+    );
+    // The bridge asks for no export at a decision without a real choice.
+    let absent = Ok(b"absent".to_vec());
+    let mut recorded = 0;
+    for r in rec[i..].iter().filter(|r| r.nodes.contains(node)) {
+        if !r.discard_recorded {
+            assert!(
+                r.p.is_ok() || r.refused() == Some("R3"),
+                "step {}: exports while the node lives: {:?}",
+                r.step,
+                r.refused()
+            );
+            assert_eq!(l8(r), Some(Err("R8b".to_string())), "step {}", r.step);
+        } else if r.p != absent {
+            recorded += 1;
+            assert_eq!(r.refused(), Some("R2"), "step {}", r.step);
+            let detail = r.refusal.as_deref().unwrap_or_default();
+            assert!(
+                detail.contains("`resolution_effect_discards`"),
+                "step {}: {detail}",
+                r.step
+            );
+            assert_eq!(l8(r), Some(Err("R2".to_string())), "step {}", r.step);
+        }
+    }
+    assert!(recorded > 0, "a decision follows a cycled Lorien");
+}
+
 #[cfg(any(
     not(feature = "limited-fdn-fixtures"),
     feature = "standard-magezero-fixtures"
@@ -1381,6 +1479,10 @@ fn cawgates_lorien_engine_fixture() {
             .iter()
             .position(|r| r.nodes.contains(&node))
             .expect("the node ({Hawk x3, Island}, 2) appears");
+        if cfg!(feature = "eternal-fixtures") {
+            lorien_node_in_eternal(rec, i, &node);
+            continue;
+        }
         // Amendment 43.8 revision c (lead ruling 15, fallback D): R8b
         // guards the survivor tree's claims, which P no longer makes; P
         // exports (or refuses R3) while the node lives, also after the second
@@ -1394,12 +1496,6 @@ fn cawgates_lorien_engine_fixture() {
         );
         // The search still taints the node: mutant L8 claims the tree's
         // names and refuses R8b from the second Lorien while the node lives.
-        let l8 = |r: &AtV1| {
-            r.mutants
-                .iter()
-                .find(|(m, _)| *m == MutantV1::L8)
-                .map(|(_, o)| o.clone())
-        };
         let first_refusal = rec[i..]
             .iter()
             .position(|r| l8(r) == Some(Err("R8b".to_string())))
