@@ -8220,6 +8220,34 @@ fn validate_creature_choice_origin(
     Ok(())
 }
 
+/// Whether a saved creature choice may be answered as it was offered. A save
+/// from before the last try can lack an amount of mana that only the last
+/// try pays. So the list can be shorter than the one offered now, but it
+/// needs every option that the usual search offers, and each option must
+/// still be offered, in the same order. There is no question with a single
+/// option. Choices that don't pay mana still have to match exactly, as both
+/// searches give them the same list.
+fn creature_choice_options_hold(
+    kind: crate::standard_creature_choices_v1::CreatureChoiceV1,
+    saved: &[EffectOp],
+    ctx: &ExecCtx,
+    state: &GameState,
+) -> bool {
+    let options = || crate::standard_creature_choices_v1::options(kind, ctx, state);
+    let now = options();
+    if saved == now {
+        return true;
+    }
+    // Whether `all` has the options of `some`, in the same order.
+    let holds = |all: &[EffectOp], some: &[EffectOp]| {
+        let mut rest = all.iter();
+        some.iter().all(|option| rest.any(|other| other == option))
+    };
+    saved.len() > 1
+        && holds(&now, saved)
+        && holds(saved, &crate::mana::without_last_resort(options))
+}
+
 pub(crate) fn effect_op_at_structural_path<'a>(
     root: &'a EffectOp,
     path: &[u16],
@@ -13616,8 +13644,7 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
                 validate_creature_choice_origin(state, pending, *kind, path)?;
                 if *player != pending.ctx.controller
                     || pending.frames != *expected_remaining_frames
-                    || *options
-                        != crate::standard_creature_choices_v1::options(*kind, &pending.ctx, state)
+                    || !creature_choice_options_hold(*kind, options, &pending.ctx, state)
                 {
                     return Err("creature choice options changed".into());
                 }

@@ -1396,3 +1396,154 @@ fn issue1413_known_limitation_march_never_skips_a_land_that_fills_the_pool() {
         from_priority(state, actor, |game, _| assert!(offers_library(game)));
     }
 }
+
+/// Tranquil Frillback asks how much green to pay, with 253 red floating. The
+/// Forests add two, one, one and no red when tapped, so the first one leaves
+/// room only for the last. The other three fit together, which only a last
+/// try finds. Returns the game at that question, saved and loaded.
+fn frillback_question(actor: PlayerId, last_tapped: bool) -> (GameState, ObjectId, [ObjectId; 4]) {
+    let mut state = game(actor);
+    let forests = [2, 1, 1, 0].map(|sprawls| {
+        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+        for _ in 0..sprawls {
+            enchant_with_sprawl(&mut state, actor, forest, R);
+        }
+        forest
+    });
+    state.objects.get_mut(forests[3]).tapped = last_tapped;
+    let frillback = put(&mut state, actor, "Tranquil Frillback", Zone::Hand);
+    pool(&mut state, actor, &[G], 2);
+    cast(&mut state, frillback, &[]);
+    next(&mut state);
+    state.players[actor.index()].mana_pool = [0, 0, 0, 253, 0, 0];
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectOption { player, source, .. })
+            if player == actor && source == frillback
+    ));
+    (reload_mana_game(&state), frillback, forests)
+}
+
+/// The same save with `amounts` as the list that was offered.
+fn frillback_save(state: &GameState, amounts: &[u8]) -> GameState {
+    use mtg_kernel::effect::{EffectOp, PendingEffectChoice};
+    use mtg_kernel::standard_creature_choices_v1::CreatureChoiceV1;
+    let mut save = state.clone();
+    let pending = save.engine.pending_effect.as_mut().unwrap();
+    let Some(PendingEffectChoice::ChooseOption { options, .. }) = &mut pending.choice else {
+        panic!("expected the payment question");
+    };
+    *options = amounts
+        .iter()
+        .map(|&answer| EffectOp::CreatureChoiceAnswerV1 {
+            kind: CreatureChoiceV1::FrillbackPayment,
+            answer,
+        })
+        .collect();
+    reload_mana_game(&save)
+}
+
+#[test]
+fn issue1411_frillback_loads_a_save_from_before_the_last_try() {
+    for actor in [P0, P1] {
+        for (last_tapped, before, now) in [(false, &[0, 1, 2][..], 4), (true, &[0, 1][..], 3)] {
+            let (state, frillback, forests) = frillback_question(actor, last_tapped);
+            let asks = |option_count| Decision::ChooseEffectOption {
+                player: actor,
+                source: frillback,
+                option_count,
+            };
+            assert_eq!(next(&mut state.clone()), asks(now));
+            // The full list is the one that is saved now.
+            let full = (0..u8::try_from(now).unwrap()).collect::<Vec<_>>();
+            assert_eq!(frillback_save(&state, &full), state);
+            for amounts in [before, &full[..]] {
+                let save = frillback_save(&state, amounts);
+                let count = u16::try_from(amounts.len()).unwrap();
+                for paid in 0..count {
+                    let mut game = save.clone();
+                    assert_eq!(next(&mut game), asks(count));
+                    let start = game.engine.event_history.len();
+                    act(&mut game, Action::ChooseEffectOption(paid));
+                    let taps = match (paid, last_tapped) {
+                        (0, _) => vec![],
+                        (1, _) => vec![0],
+                        (2, false) => vec![0, 3],
+                        (2, true) => vec![1, 2],
+                        _ => vec![1, 2, 3],
+                    };
+                    if paid > 0 {
+                        // Gaining 4 life alone is the fourth way to choose
+                        // up to one mode, and the fifth with more.
+                        let mode = if paid == 1 { 3 } else { 4 };
+                        assert!(matches!(
+                            next(&mut game),
+                            Decision::ChooseTriggerMode { player, legal_modes, .. }
+                                if player == actor && legal_modes.contains(&mode)
+                        ));
+                        act(&mut game, Action::ChooseTriggerMode(mode));
+                    }
+                    settled(&mut game);
+                    let tapped = payment_events(&game, start)
+                        .into_iter()
+                        .filter_map(|event| match event {
+                            CommittedEvent::Tap { object } => Some(object),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>();
+                    let forests = taps.iter().map(|&i: &usize| forests[i]);
+                    assert_eq!(tapped, forests.collect::<Vec<_>>());
+                    let seat = &game.players[actor.index()];
+                    let red = if paid == 0 { 253 } else { 255 };
+                    assert_eq!(seat.mana_pool, [0, 0, 0, red, 0, 0]);
+                    assert_eq!(seat.life, if paid == 0 { 20 } else { 24 });
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1411_frillback_still_refuses_a_save_with_a_wrong_list() {
+    for actor in [P0, P1] {
+        for (last_tapped, lists) in [
+            (
+                false,
+                &[
+                    // The usual search finds one and two green.
+                    &[0, 1][..],
+                    &[0, 2],
+                    &[0, 1, 3],
+                    &[0, 2, 3],
+                    &[1, 2],
+                    // Changed order, twice the same, too much.
+                    &[0, 2, 1],
+                    &[0, 1, 2, 2],
+                    &[0, 1, 2, 4],
+                    // With nothing to pay there was no question.
+                    &[0],
+                    &[],
+                ][..],
+            ),
+            // With the last Forest tapped, three green were never payable.
+            (true, &[&[0, 1, 2, 3][..], &[0, 1, 3], &[0, 2], &[0]][..]),
+        ] {
+            let (state, ..) = frillback_question(actor, last_tapped);
+            for amounts in lists {
+                let mut save = frillback_save(&state, amounts);
+                assert_eq!(
+                    mtg_kernel::effect::validate_pending_effect_choice(&save),
+                    Err("creature choice options changed".to_string()),
+                    "{amounts:?}"
+                );
+                assert!(matches!(
+                    engine::advance_until_decision(&mut save),
+                    Decision::Halted {
+                        mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                        ..
+                    }
+                ));
+            }
+        }
+    }
+}
