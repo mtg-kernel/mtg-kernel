@@ -1754,8 +1754,9 @@ mod copied_permanent {
         CARD_DEFS[usize::from(state.objects.get(id).card_def)].name
     }
 
-    /// `me` starts, and each player holds the first five cards of their list.
-    /// Basic lands fill both lists up.
+    /// Each player holds the first five cards of their list, and basic lands
+    /// fill both lists up. `me` starts. With Absorbing Man the opponent does,
+    /// because he has to enter before a main phase of `me` begins.
     fn deal(me: PlayerId, mine: &[&str], theirs: &[&str]) -> (GameState, [Vec<u16>; 2]) {
         fn fill<'a>(names: &[&'a str], land: &'a str) -> Vec<&'a str> {
             let mut names = names.to_vec();
@@ -1764,7 +1765,12 @@ mod copied_permanent {
         }
         let lists = decks(me, &fill(mine, "Forest"), &fill(theirs, "Island"));
         let draws = [&ALTERNATE_THREE[..], &ALTERNATE_THREE[..4]].concat();
-        (copy_game_starting(&lists, &draws, me), lists)
+        let starting = if mine.contains(&"Absorbing Man") {
+            me.opponent()
+        } else {
+            me
+        };
+        (copy_game_starting(&lists, &draws, starting), lists)
     }
 
     fn put(state: &mut GameState, object: ObjectId, zone: Zone) {
@@ -1954,7 +1960,7 @@ mod copied_permanent {
                 cast(&mut state, me, saheeli, &mana, &[]);
                 activate(&mut state, me, saheeli, &[], &[copy, donor]);
             }
-            By::AbsorbingMan => pass_turns(&mut state, 2, &[donor]),
+            By::AbsorbingMan => pass_turns(&mut state, 1, &[donor]),
             By::Aegis => aegis = Some(equip_aegis(&mut state, me, copy, donor)),
         }
         assert_eq!(shown(&state, copy), other);
@@ -2315,7 +2321,7 @@ mod copied_permanent {
             for card in [man, bombardment] {
                 put(&mut state, card, Zone::Battlefield);
             }
-            pass_turns(&mut state, 2, &[bombardment]);
+            pass_turns(&mut state, 1, &[bombardment]);
             assert_eq!(shown(&state, man), "Goblin Bombardment");
             let face = Target::Player(me.opponent());
             act(&mut state, Action::ActivateAbility(man, 0)).unwrap();
