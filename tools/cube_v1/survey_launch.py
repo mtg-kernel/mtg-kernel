@@ -46,12 +46,16 @@ def file_sha256(path: Path) -> str:
         return hashlib.file_digest(file, "sha256").hexdigest()
 
 
+def read_regular(path: Path) -> bytes:
+    """As in the other tools here, a link, a folder or a pipe is never opened as an input."""
+    if not stat.S_ISREG(os.lstat(path).st_mode):
+        raise ValueError(f"{path} is not a regular file")
+    return path.read_bytes()
+
+
 def check(binary: Path, permit_path: Path, sha256: str) -> Path:
     """The run folder of a recorded permit. The program itself checks the rest of the permit."""
-    # As in the other tools here, a link, a folder or a pipe is never opened as an input.
-    if not stat.S_ISREG(os.lstat(permit_path).st_mode):
-        raise ValueError(f"{permit_path} is not a regular file")
-    data = permit_path.read_bytes()
+    data = read_regular(permit_path)
     actual = hashlib.sha256(data).hexdigest()
     if actual != sha256:
         raise ValueError(f"the permit's digest is {actual}, not {sha256}")
@@ -117,6 +121,17 @@ def launch(program: list[str], permit_path: Path, sha256: str) -> tuple[int, Pat
     return code, folder
 
 
+def is_finished(folder: Path) -> bool:
+    """Whether the program wrote its last file to the end. The reader checks what is in it."""
+    try:
+        # A full disk or a kill can cut the file, and no part of an object is JSON.
+        finished = json.loads(read_regular(folder / "finished.json"))
+    except (OSError, ValueError, RecursionError):
+        # The last one comes from too many nested brackets.
+        return False
+    return isinstance(finished, dict) and finished.get("schema") == "cube_survey_finished/v1"
+
+
 def main(arguments: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Start one run of the Cube survey program.")
     parser.add_argument("binary", type=Path)
@@ -129,7 +144,7 @@ def main(arguments: list[str] | None = None) -> int:
         print(f"refused: {error}", file=sys.stderr)
         return 2
     # A binary without this test runs nothing and passes. So the folder counts too.
-    finished = (folder / "finished.json").is_file()
+    finished = is_finished(folder)
     print(f"{folder}: exit code {code}, {'finished' if finished else 'not finished'}")
     return 0 if code == 0 and finished else 1
 
