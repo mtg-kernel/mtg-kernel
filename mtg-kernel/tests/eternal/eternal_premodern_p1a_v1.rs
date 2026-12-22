@@ -2855,6 +2855,118 @@ mod fire_ice {
         }
     }
 
+    #[test]
+    fn issue1485_hydra_bestow_can_need_the_x_that_herald_discounts() {
+        // Bestow {X}{G}{G} costs {1} more with Sphere of Resistance. Under
+        // Mycosynth Lattice, X = 6 makes the Hydra a colorless spell of mana
+        // value 7, which each It That Heralds the End makes {1} cheaper.
+        let scene = |caster: PlayerId, waiver: &str, heralds: i32, colorless: u8| {
+            let (mut state, hydra, strix) = bestow_scene(caster, waiver, "Nyxborn Hydra");
+            put(&mut state, caster, "Mycosynth Lattice", Zone::Battlefield);
+            put(
+                &mut state,
+                caster.opponent(),
+                "Sphere of Resistance",
+                Zone::Battlefield,
+            );
+            let mut hosts = vec![Object(strix)];
+            for _ in 0..heralds {
+                let herald = "It That Heralds the End";
+                hosts.push(Object(put(&mut state, caster, herald, Zone::Battlefield)));
+            }
+            pool(&mut state, caster, &[G, G], colorless);
+            check_hand_offer(&mut state, hydra, &[], true);
+            (state, hydra, strix, hosts)
+        };
+        for caster in [P0, P1] {
+            for waiver in WAIVERS {
+                // Seven Heralds and {G}{G} pay for X = 6 alone. Five Heralds
+                // and three mana pay for X = 0 alone.
+                for (heralds, colorless, x) in [(7, 0, 6u16), (5, 1, 0)] {
+                    let (mut state, hydra, strix, hosts) =
+                        scene(caster, waiver, heralds, colorless);
+                    choose_hand_form(&mut state, hydra, 1);
+                    let target = next(&mut state);
+                    assert_eq!(
+                        target,
+                        Decision::ChooseTargets {
+                            player: caster,
+                            spell: hydra,
+                            remaining: 1,
+                            legal_targets: hosts,
+                            can_finish: false,
+                        }
+                    );
+                    let finish = |game: &mut GameState| {
+                        // The only payable X needs no choice.
+                        assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+                        assert_eq!(game.stack.len(), 1);
+                        assert_eq!(game.stack[0].v4.x_value, x);
+                        let spent = (2 + u16::from(colorless), true);
+                        resolve_paid_spell(game, hydra, Bestow, spent);
+                        let x = i32::from(x);
+                        assert_eq!(game.objects.get(hydra).counters.plus1_plus1, x);
+                        // The Heralds also boost the colorless host.
+                        let size = 1 + heralds + x;
+                        check_attached(game, hydra, strix, (size, size));
+                    };
+                    // Finish live and from a save at the target choice.
+                    let mut played = state.clone();
+                    replay_decision(&mut played, target, |game| {
+                        act(game, Action::ChooseTarget(Object(strix)));
+                        finish(game);
+                    });
+
+                    // Finish from a save at the old waiver prompt.
+                    act(&mut state, Action::ChooseTarget(Object(strix)));
+                    let pending = state.engine.pending_cast.as_ref().unwrap();
+                    let undecided = Some(engine::HandFreeCastV1::Undecided);
+                    assert_eq!(pending.hand_free_cast_v1, undecided);
+                    let saved = serde_json::to_vec(&state).unwrap();
+                    let load = || -> GameState { serde_json::from_slice(&saved).unwrap() };
+                    for option in [0, 1] {
+                        let mut game = load();
+                        let answer = Action::ChooseEffectOption(option);
+                        assert!(engine::step(&mut game, answer).is_err());
+                        assert!(game.engine.halted.is_none());
+                    }
+                    finish(&mut load());
+
+                    // With one {G} less in that save, no X can be paid and
+                    // the card returns to hand.
+                    let mut short = load();
+                    let mana = &mut short.players[caster.index()].mana_pool;
+                    mana[G.pool_index()] -= 1;
+                    let mana = *mana;
+                    assert!(matches!(next(&mut short), Decision::CastSpellOrPass { .. }));
+                    assert!(short.engine.pending_cast.is_none());
+                    assert!(short.stack.is_empty());
+                    assert_eq!(zone(&short, hydra), Zone::Hand);
+                    let seat = &short.players[caster.index()];
+                    assert_eq!(seat.mana_pool, mana);
+                    assert_eq!(seat.spells_cast_this_turn, 0);
+                }
+
+                // With six Heralds, X = 0 and X = 6 both cost three. {G}{G}
+                // pays for neither, so only the creature is offered.
+                let (mut state, hydra, _, _) = scene(caster, waiver, 6, 0);
+                let decision = next(&mut state);
+                assert_eq!(
+                    decision,
+                    Decision::ChooseEffectOption {
+                        player: caster,
+                        source: hydra,
+                        option_count: 2,
+                    }
+                );
+                replay_decision(&mut state, decision, |game| {
+                    let pending = game.engine.pending_cast.as_ref().unwrap();
+                    assert_eq!(pending.mode_chosen, Some(0));
+                });
+            }
+        }
+    }
+
     const MAD_MAGE: u16 = 3;
 
     fn mad_wizards_lair(caster: PlayerId, creature: &str) -> (GameState, ObjectId, ObjectId) {

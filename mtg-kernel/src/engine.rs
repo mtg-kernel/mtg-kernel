@@ -26791,7 +26791,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         };
         let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
         let pay = if let Some(method) = alternative {
-            pending_cast_quote_metered_v1(def, &pending, method, kicked, 0, state, &meter).is_some()
+            pending_cast_offer_metered_v1(def, &pending, method, kicked, 0, state, &meter).is_some()
         } else {
             let mut paying = pending.clone();
             paying.hand_free_cast_v1 = Some(HandFreeCastV1::PayManaCost);
