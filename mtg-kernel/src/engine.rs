@@ -12100,7 +12100,8 @@ fn payable_activation_mana_x_v1(
     };
     let maximum = u16::from(u8::MAX);
     if mana::pool_may_fill(pending.controller, state) {
-        return payable_x_with_gaps(0, maximum, None, payable);
+        let offered = || mana::without_last_resort(|| payable(0));
+        return payable_x_with_gaps(0, maximum, None, offered, &payable);
     }
     payable_cast_x_runs(0, maximum, false, None, payable)
 }
@@ -19121,22 +19122,64 @@ fn payable_cast_x(
     // too many values to check each of them, so it still searches for the
     // highest one and offers every value below it.
     if !wide && mana::pool_may_fill(pending.controller, state) {
-        return payable_x_with_gaps(minimum, maximum, breakpoint, payable);
+        let breakpoint = breakpoint.filter(|&x| x <= maximum);
+        let offered = || usual_search_offers_cast(def, pending, method, breakpoint, state);
+        return payable_x_with_gaps(minimum, maximum, breakpoint, offered, payable);
     }
     payable_cast_x_runs(minimum, maximum, wide, breakpoint, payable)
+}
+
+/// Whether the usual search alone, without a last try, offers this cast and
+/// the targets it has now. The cast is offered for its lowest X, or for the
+/// one at the `breakpoint`, before it has a target. A card whose lowest X
+/// depends on its targets is checked again with them, except Kozilek's
+/// Command: it offers a target whether or not the X for it can be paid.
+fn usual_search_offers_cast(
+    def: &card_def::CardDef,
+    pending: &PendingCast,
+    method: CastMethodV4,
+    breakpoint: Option<u16>,
+    state: &GameState,
+) -> bool {
+    let mut asked = pending.clone();
+    // Permanents and cards for other costs were chosen after the offer.
+    asked.sacrifice_chosen.clear();
+    asked.optional_additional_cost_chosen.clear();
+    let targets = pending.targets_chosen.len();
+    let is_checked = |&count: &usize| {
+        count == 0
+            || (count == targets && def.name != crate::eternal_e5a_v1::KOZILEKS_COMMAND)
+            || crate::eternal_cube_c1b_v1::filters_cast_targets(def)
+    };
+    (0..=targets).rev().filter(is_checked).all(|count| {
+        asked.targets_chosen.truncate(count);
+        let Some(minimum) = minimum_payable_cast_x(def, &asked, state) else {
+            return false;
+        };
+        let kicked = pending.kicked == Some(true);
+        let payable = |x| {
+            mana::without_last_resort(|| {
+                pending_cast_quote_v1(def, &asked, method, kicked, x, state).is_some()
+            })
+        };
+        payable(minimum) || breakpoint.is_some_and(|x| x > minimum && payable(x))
+    })
 }
 
 /// The payable values, when some values below them may not be payable. The
 /// highest one that the usual search pays, on each side of a `breakpoint`, is
 /// found as `payable_cast_x_runs` finds it. Every other value is checked by
 /// itself. If that takes too long to tell, it is offered if it is below the
-/// highest one, as in any other menu.
+/// highest one, as in any other menu. But if only a last try could make the
+/// offer that led to this menu, so that `offered` is false, it is left out.
 fn payable_x_with_gaps(
     minimum: u16,
     maximum: u16,
     breakpoint: Option<u16>,
+    offered: impl FnOnce() -> bool,
     payable: impl Fn(u16) -> bool,
 ) -> Option<PayableCastX> {
+    let offered = std::cell::LazyCell::new(offered);
     let usual = payable_cast_x_runs(minimum, maximum, false, breakpoint, |x| {
         mana::without_last_resort(|| payable(x))
     });
@@ -19145,7 +19188,7 @@ fn payable_x_with_gaps(
         let x_wide = u32::from(x);
         runs.iter().any(|run| run.end - 1 == x_wide)
             || mana::limited_search(|| payable(x))
-                .unwrap_or_else(|| runs.iter().any(|run| run.contains(&x_wide)))
+                .unwrap_or_else(|| runs.iter().any(|run| run.contains(&x_wide)) && *offered)
     })
 }
 

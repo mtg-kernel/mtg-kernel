@@ -408,6 +408,22 @@ mod full_pool_tests {
                 // Down to the highest, and then each of the other counts.
                 assert_eq!(checks, 256 - u32::from(highest) + 255);
                 assert!(usual >= 16_384, "{usual}");
+                // If only a last try had offered the cast, the menu would
+                // leave eight out. The other counts can all be paid.
+                let method =
+                    finalized_cast_method(pending, pending.source_contract.cast_method, def);
+                assert!(usual_search_offers_cast(def, pending, method, None, state));
+                let rescued = payable_x_with_gaps(
+                    0,
+                    255,
+                    None,
+                    || false,
+                    |x| pending_cast_quote_v1(def, pending, method, false, x, state).is_some(),
+                );
+                assert_eq!(
+                    rescued.unwrap().values().collect::<Vec<_>>(),
+                    (0..=highest).filter(|&x| x != 8).collect::<Vec<_>>()
+                );
                 if highest > 8 {
                     // Eight stops at the limit, without a last try. If it is
                     // above the highest, the way down searches it to the end.
@@ -416,8 +432,6 @@ mod full_pool_tests {
                 }
                 // A quote for eight alone searches to the end, as it always
                 // did. After such a long search it makes no last try either.
-                let method =
-                    finalized_cast_method(pending, pending.source_contract.cast_method, def);
                 let (paid, [usual, payer_sets, symbol_steps]) = crate::mana::count_work(|| {
                     pending_cast_quote_v1(def, pending, method, false, 8, state).is_some()
                 });
@@ -438,6 +452,74 @@ mod full_pool_tests {
                     assert!(paid.engine.pending_cast.is_none());
                     assert!(paid.stack.iter().any(|item| item.source == stream));
                 }
+            }
+        }
+    }
+
+    /// With 253 green, only the second and third Island leave room for all the
+    /// green, and only a last try finds them. With 252 the first two do.
+    #[test]
+    fn issue1413_a_menu_knows_if_only_a_last_try_offered_its_cast() {
+        for player in [PlayerId::P0, PlayerId::P1] {
+            for (green, usual) in [(252, true), (253, false)] {
+                let mut live = ready_state_for(player);
+                for growths in [2, 1, 1] {
+                    let island = put(&mut live, player, "Island", Zone::Battlefield);
+                    for _ in 0..growths {
+                        enchant(&mut live, island, "Wild Growth", G);
+                    }
+                }
+                let opponent = player.opponent();
+                let arbor = put(&mut live, opponent, "Dryad Arbor", Zone::Battlefield);
+                let twilight = put(&mut live, player, "Blue Sun's Twilight", Zone::Hand);
+                live.players[player.index()].mana_pool[G.pool_index()] = green;
+                for action in [
+                    Action::CastSpell(twilight),
+                    Action::ChooseTarget(Target::Object(arbor)),
+                ] {
+                    issue_and_step_for_test(&mut live, action).unwrap();
+                }
+                for state in [&live, &reloaded(&live)] {
+                    let pending = state.engine.pending_cast.as_ref().unwrap();
+                    let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
+                    let method = CastMethodV4::Normal;
+                    assert!(pending_cast_quote_v1(def, pending, method, false, 0, state).is_some());
+                    assert_eq!(
+                        usual_search_offers_cast(def, pending, method, None, state),
+                        usual,
+                        "{green} green"
+                    );
+                }
+            }
+        }
+    }
+
+    /// Kozilek's Command offers a creature although the X that it needs can't
+    /// be paid. So a menu for it doesn't ask if that X is payable.
+    #[test]
+    fn issue1413_kozileks_command_is_offered_for_x_zero_whatever_it_targets() {
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let mut live = ready_state_for(player);
+            let opponent = player.opponent();
+            let enforcer = put(&mut live, opponent, "Myr Enforcer", Zone::Battlefield);
+            let command = put(&mut live, player, "Kozilek's Command", Zone::Hand);
+            live.players[player.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+            for action in [
+                Action::CastSpell(command),
+                // Make Spawn tokens and exile a creature.
+                Action::ChooseSpellMode(1),
+                Action::ChooseTarget(Target::Player(player)),
+                Action::ChooseTarget(Target::Object(enforcer)),
+            ] {
+                issue_and_step_for_test(&mut live, action).unwrap();
+            }
+            for state in [&live, &reloaded(&live)] {
+                let pending = state.engine.pending_cast.as_ref().unwrap();
+                let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
+                let method = CastMethodV4::Normal;
+                assert_eq!(minimum_payable_cast_x(def, pending, state), Some(7));
+                assert!(pending_cast_quote_v1(def, pending, method, false, 7, state).is_none());
+                assert!(usual_search_offers_cast(def, pending, method, None, state));
             }
         }
     }
