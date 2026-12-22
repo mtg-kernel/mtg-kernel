@@ -4118,18 +4118,29 @@ pub(crate) fn validate_completed_copy(
     let saheeli_covered = saheeli_at_entry.is_some();
 
     if let Some((saheeli_at, applied)) = saheeli_at_entry {
-        if copy.copied.card_def != applied.card_def
-            || face_after_transforms_between(
+        // A newer copy without a receipt can cover hers. It adds nothing.
+        let newer_copy_possible =
+            mods == &default_mods && !prototyped && unrecorded_copy_possible(state, donor_link);
+        let shown = if copy.copied.card_def == applied.card_def {
+            face_after_transforms_between(
                 state,
                 copy.copied.source,
                 applied.face_index,
                 saheeli_at + 1,
                 entry,
-            ) != Some(face_index)
-            || ((mods != &applied.mods || prototyped != applied.prototyped)
-                && (mods != &default_mods
-                    || prototyped
-                    || !unrecorded_copy_possible(state, donor_link)))
+            ) == Some(face_index)
+                && ((mods == &applied.mods && prototyped == applied.prototyped)
+                    || newer_copy_possible)
+        } else {
+            newer_copy_possible
+                && crate::standard_cards_v1::had_card_def(
+                    state,
+                    donor_link.object,
+                    donor_link.zone_change_count,
+                    copy.copied.card_def,
+                )
+        };
+        if !shown
             || sacrifices != applied.copied_end_step_sacrifices_v1
             || nightmare != applied.copied_nightmare_v1
         {
