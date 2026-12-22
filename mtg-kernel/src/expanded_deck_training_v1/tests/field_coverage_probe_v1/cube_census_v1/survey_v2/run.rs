@@ -220,7 +220,9 @@ impl Drop for Alarm<'_> {
     }
 }
 
-/// One worker: takes the next free game until there is none.
+/// One worker: takes the next free game until there is none. The play loop
+/// catches the panics of a game. Any other one, such as a panic of the ledger
+/// function, ends the worker and so the run, like a row that cannot be written.
 fn work(
     shared: &Shared<'_>,
     base: &FrozenPlayPolicyV1,
@@ -688,6 +690,45 @@ mod tests {
             refused.starts_with("a row could not be written: "),
             "{refused}"
         );
+    }
+
+    /// If the real play loop took this for a panic of the game, the run would
+    /// end well, with one more stopped game.
+    #[test]
+    fn issue1342_survey_run_ends_when_the_ledger_panics() {
+        /// In game 1 the third row panics.
+        fn panics(
+            base: &FrozenPlayPolicyV1,
+            game: &Game,
+            sink: &mut LedgerSink<'_>,
+        ) -> Result<Played, String> {
+            let mut calls = 0;
+            play::play_game(base, game, &mut |row: &[u8]| {
+                calls += 1;
+                assert!(game.index != 1 || calls < 3, "the ledger broke");
+                sink(row)
+            })
+        }
+        let base = flat_v9_policy();
+        let case = case_with(&base, 1);
+        let refused = run(&base, &case, &panics).unwrap_err();
+        assert_eq!(refused, "worker 0: panic: the ledger broke");
+        assert_eq!(names_in(&case.run), BROKEN_OFF);
+        let indexes = |kind: &str| -> Vec<u64> {
+            let part = case.run.join("parts").join(part_name(kind, 0));
+            fs::read(part)
+                .unwrap()
+                .split_inclusive(|byte| *byte == b'\n')
+                .map(|row| serde_json::from_slice::<Value>(row).unwrap()["index"].as_u64())
+                .collect::<Option<_>>()
+                .unwrap()
+        };
+        // Game 0 is whole. Game 1 left the rows that were written before.
+        assert_eq!(indexes("games"), [0]);
+        assert!(!indexes("stops").contains(&1));
+        let ledger = indexes("ledger");
+        assert_eq!(ledger.iter().filter(|index| **index == 1).count(), 2);
+        assert!(ledger.is_sorted() && ledger[0] == 0);
     }
 
     #[test]
