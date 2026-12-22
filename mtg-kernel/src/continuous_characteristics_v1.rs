@@ -51,7 +51,7 @@ pub(crate) fn removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64
 /// Elk, still stop it here, although 613.6 covers them too (#1540).
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(crate) fn adds_land_type(state: &GameState, source: ObjectId) -> bool {
-    removal_timestamp_with(state, source, true, false).is_none()
+    !loses_abilities_without_dress_down(state, source)
 }
 
 /// Whether `host` currently has a creature ability-removal effect other than
@@ -67,6 +67,12 @@ pub(crate) fn has_non_dress_down_ability_removal(state: &GameState, host: Object
         || crate::standard_creatures_v1::removal_timestamp(state, host).is_some()
         || (cfg!(feature = "eternal-fixtures")
             && crate::eternal_e5a_v1::statics::removal_timestamp(state, host).is_some())
+}
+
+/// Whether an effect other than Dress Down took the abilities of `host`.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn loses_abilities_without_dress_down(state: &GameState, host: ObjectId) -> bool {
+    removal_timestamp_with(state, host, true, false).is_some()
 }
 
 /// The latest effect that also removes abilities other effects granted

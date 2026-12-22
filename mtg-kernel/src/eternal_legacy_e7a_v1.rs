@@ -3002,7 +3002,26 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
     if live.zone != Zone::Battlefield {
         return None;
     }
-    let dress_down = active_dress_down_timestamp(state, Some(object))?;
+    let mut dress_down = active_dress_down_timestamp(state, Some(object))?;
+    let settled_land = live.v4.face_down_v1.is_none()
+        && CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
+            def.types_for_face(live.v4.face_index)
+                .contains(&CardType::Land)
+                && (def.name != crate::eternal_legacy_e8a_v1::VALGAVOTHS_LAIR
+                    || live.v4.chosen_color.is_some())
+        });
+    // A Dress Down that lost its own ability, for example as Oko's Elk, takes
+    // none (613.8a). Everything but such a land still loses them here (#1603).
+    if settled_land {
+        dress_down = dress_downs(state, Some(object))
+            .filter(|&(dress, _)| {
+                !crate::continuous_characteristics_v1::loses_abilities_without_dress_down(
+                    state, dress,
+                )
+            })
+            .map(|(_, timestamp)| timestamp)
+            .max()?;
+    }
     let is_creature = match crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
         state,
         object,
@@ -3014,10 +3033,7 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
                 let types = def.types_for_face(live.v4.face_index);
                 types.contains(&CardType::Creature)
                     || (live.v4.animation_timestamp.is_some() && def.animation.is_some())
-                    || (types.contains(&CardType::Land)
-                        && live.v4.face_down_v1.is_none()
-                        && (def.name != crate::eternal_legacy_e8a_v1::VALGAVOTHS_LAIR
-                            || live.v4.chosen_color.is_some())
+                    || (settled_land
                         && crate::engine::object_has_type(state, object, CardType::Creature)
                         && crate::eternal_premodern_p1b_v1::statics::has_type_override(
                             state,
@@ -3040,10 +3056,21 @@ pub(crate) fn active_dress_down_timestamp(
     state: &GameState,
     except: Option<ObjectId>,
 ) -> Option<u64> {
-    read_state(state)?
-        .dress_downs
-        .iter()
-        .filter(|(link, _)| {
+    dress_downs(state, except)
+        .map(|(_, timestamp)| timestamp)
+        .max()
+}
+
+/// The recorded Dress Downs on the battlefield other than `except`, with their
+/// timestamps. One of them can have lost its own ability.
+fn dress_downs(
+    state: &GameState,
+    except: Option<ObjectId>,
+) -> impl Iterator<Item = (ObjectId, u64)> + '_ {
+    read_state(state)
+        .into_iter()
+        .flat_map(|e7a| e7a.dress_downs.iter())
+        .filter(move |(link, _)| {
             Some(link.object) != except
                 && state.objects.try_get(link.object).is_some_and(|dress| {
                     dress.zone == Zone::Battlefield
@@ -3054,8 +3081,7 @@ pub(crate) fn active_dress_down_timestamp(
                             .is_some_and(|def| def.name == DRESS_DOWN)
                 })
         })
-        .map(|(_, timestamp)| *timestamp)
-        .max()
+        .map(|(link, timestamp)| (link.object, *timestamp))
 }
 
 /// Yavimaya, Cradle of Growth: "Each land is a Forest in addition to its

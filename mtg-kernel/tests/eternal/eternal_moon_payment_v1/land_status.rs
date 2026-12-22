@@ -357,6 +357,103 @@ fn issue1540_a_land_animated_by_zoetic_glyph_has_no_mana_under_dress_down() {
     }
 }
 
+/// `player`'s Liquimetal Coating makes `target` an artifact this turn, and
+/// their Oko makes it an Elk, which has no abilities.
+fn coat_and_make_elk(state: &mut GameState, player: PlayerId, target: ObjectId) {
+    let coating = put(state, player, "Liquimetal Coating", Zone::Battlefield);
+    act(state, Action::ActivateAbility(coating, 0));
+    match next(state) {
+        Decision::ChooseTargets { legal_targets, .. } => {
+            assert!(legal_targets.contains(&Target::Object(target)));
+            act(state, Action::ChooseTarget(Target::Object(target)));
+        }
+        other => panic!("expected the Coating's target, got {other:?}"),
+    }
+    settled(state);
+    let oko = cast_oko(state, player);
+    make_elk(state, oko, target);
+}
+
+/// A Dress Down that is Oko's Elk has lost the ability its effect comes from,
+/// so it takes nothing from a land (613.8a), whichever came first: Life or the
+/// +1. A second Dress Down that still has its ability does.
+#[test]
+fn issue1540_a_dress_down_without_its_ability_leaves_lands_alone() {
+    use ManaColor::{G, U};
+    let dual = [Subtype::Forest, Subtype::Island];
+    let arbor_island = [Subtype::Dryad, Subtype::Island];
+    for actor in [P0, P1] {
+        for elk_first in [false, true] {
+            let what = format!("Tropical Island, the Elk first: {elk_first}");
+            let mut state = game(actor);
+            let land = put(&mut state, actor, "Tropical Island", Zone::Battlefield);
+            let dress = cast_dress_down(&mut state, actor);
+            if elk_first {
+                coat_and_make_elk(&mut state, actor, dress);
+                cast_life(&mut state, actor);
+            } else {
+                cast_life(&mut state, actor);
+                check_land(&mut state, land, &dual, &[], &what);
+                coat_and_make_elk(&mut state, actor, dress);
+            }
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                assert!(engine::object_has_type(&branch, land, CardType::Creature));
+                check_land(&mut branch, land, &dual, &[U, G], &what);
+                check_payment(&branch, land, U, true, &what);
+                let second = cast_dress_down(&mut branch, actor);
+                check_dressed_down(&branch, actor, (land, second), (&dual, &[U, G]), &what);
+            }
+
+            let what = format!("Spreading Seas, the Elk first: {elk_first}");
+            let mut state = game(actor);
+            let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
+            let dress = cast_dress_down(&mut state, actor);
+            if elk_first {
+                coat_and_make_elk(&mut state, actor, dress);
+            }
+            let targets = [Target::Object(arbor)];
+            cast_from_pool(&mut state, actor, "Spreading Seas", &[U], 1, &targets);
+            if !elk_first {
+                check_land(&mut state, arbor, &arbor_island, &[], &what);
+                coat_and_make_elk(&mut state, actor, dress);
+            }
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                check_land(&mut branch, arbor, &arbor_island, &[U], &what);
+                check_payment(&branch, arbor, U, true, &what);
+            }
+        }
+    }
+}
+
+/// Opalescence makes two Dress Downs creatures. Neither counts as one that
+/// lost its ability: an animated land still has no mana.
+#[test]
+fn issue1540_dress_downs_that_are_creatures_still_take_a_lands_mana() {
+    use ManaColor::{G, U, W};
+    let dual = [Subtype::Forest, Subtype::Island];
+    for actor in [P0, P1] {
+        for second in [false, true] {
+            let what = format!("Opalescence, two Dress Downs: {second}");
+            let mut state = game(actor);
+            let land = put(&mut state, actor, "Tropical Island", Zone::Battlefield);
+            cast_from_pool(&mut state, actor, "Opalescence", &[W, W], 2, &[]);
+            let dress = cast_dress_down(&mut state, actor);
+            if second {
+                cast_dress_down(&mut state, actor);
+            }
+            cast_life(&mut state, actor);
+            assert!(engine::object_has_type(&state, dress, CardType::Creature));
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                check_land(&mut branch, land, &dual, &[], &what);
+                for color in [U, G] {
+                    reject_tap(&branch, Action::ActivateManaAbilityChoice(land, color));
+                }
+                check_payment(&branch, land, U, false, &what);
+            }
+        }
+    }
+}
+
 /// Lands that their own ability or Badgermole Cub made creatures already lost
 /// their mana under Dress Down, and a land that is no creature kept it.
 #[test]
