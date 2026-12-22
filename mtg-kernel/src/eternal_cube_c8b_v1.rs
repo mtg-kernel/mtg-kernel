@@ -657,14 +657,13 @@ pub(crate) fn apply_copied_characteristics(
         is_creature_face
             || !Subtype::from_stable_id(id).is_some_and(Subtype::is_native_creature_type)
     }));
-    #[cfg(feature = "popular-202612-fixtures")]
-    if !mods.creature_grant_v1.is_empty() {
-        if face_index == 0 && def.changeling {
-            subtypes.extend(Subtype::CREATURE_TYPES.iter().map(|ty| ty.stable_id()));
-        }
-        if state.objects.get(host).v4.copied_nightmare_v1 {
-            subtypes.push(Subtype::Nightmare.stable_id());
-        }
+    // A changeling's types are not in its printed list. Neither is the Nightmare
+    // type that a token copy can have.
+    if face_index == 0 && def.changeling {
+        subtypes.extend(Subtype::CREATURE_TYPES.iter().map(|ty| ty.stable_id()));
+    }
+    if state.objects.get(host).v4.copied_nightmare_v1 {
+        subtypes.push(Subtype::Nightmare.stable_id());
     }
     subtypes.sort_unstable();
     subtypes.dedup();
@@ -1723,6 +1722,8 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
     }
     let mut mods = values.mods;
     mods.added_artifact = true;
+    // First, so that a Nightmare type from beneath doesn't stay.
+    crate::copy_entry_v1::set_covered_by_saheeli(state, target_artifact, true);
     apply_copied_characteristics(
         state,
         target_artifact,
@@ -1730,7 +1731,6 @@ fn resolve_saheeli_copy(ctx: &ExecCtx, state: &mut GameState) {
         values.face_index,
         mods,
     );
-    crate::copy_entry_v1::set_covered_by_saheeli(state, target_artifact, true);
     if values.prototyped {
         crate::eternal_pauper_pf2c_v1::note_prototyped_entry(state, target_artifact);
     } else {

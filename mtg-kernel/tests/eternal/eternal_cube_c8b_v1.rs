@@ -4105,6 +4105,16 @@ fn stifle_top(state: &mut GameState, actor: PlayerId) {
     cast(state, stifle, &[Target::StackItem(ability)]);
 }
 
+/// Whether `object` has what Phantasmal Image's copy adds. A changeling is an
+/// Illusion without that.
+fn is_sacrificed_as_a_target(state: &GameState, object: ObjectId) -> bool {
+    has_subtype(state, object, Subtype::Illusion)
+        && state.eternal_v1.as_ref().is_some_and(|eternal| {
+            let mut rows = eternal.c8b.copy_mods.iter();
+            rows.any(|(host, mods)| host.object == object && mods.illusion_sacrifice)
+        })
+}
+
 /// Reflection of Kiki-Jiki (the back of Fable of the Mirror-Breaker) copies
 /// `model`, and `count` hasty tokens of it are created.
 fn reflection_copies(
@@ -4120,7 +4130,7 @@ fn reflection_copies(
     let before = state.players[actor.index()].battlefield.clone();
     pool(state, actor, &[], 1);
     activate(state, fable, 0, &[Target::Object(model)]);
-    if has_subtype(state, model, Subtype::Illusion) {
+    if is_sacrificed_as_a_target(state, model) {
         // Phantasmal Image would be sacrificed before the token is created.
         stifle_top(state, actor);
     }
@@ -7038,7 +7048,7 @@ fn fractured_copies(
     let spell = put(state, actor, "Fractured Identity", Zone::Hand);
     pool(state, actor, &[ManaColor::W, ManaColor::U], 3);
     cast(state, spell, &[Target::Object(target)]);
-    if has_subtype(state, target, Subtype::Illusion) {
+    if is_sacrificed_as_a_target(state, target) {
         // Phantasmal Image would be sacrificed before the spell resolves.
         stifle_top(state, actor);
     }
@@ -7167,6 +7177,71 @@ fn cube_copies_fractured_identity_copies_absorbing_mans_exceptions() {
             to_main_of(state, actor);
             is_man(state, token);
             is_man(state, copy);
+            next(&mut reload(state));
+        });
+    }
+}
+
+/// `object` is a Masked Vandal with every creature type.
+fn has_every_type(state: &GameState, object: ObjectId) {
+    let vandal = id("Masked Vandal");
+    shows_card(state, object, vandal);
+    let shown = engine::effective_subtype_ids(state, object);
+    let printed = ObjectStateV4::from_card_def(vandal).effective_subtype_ids;
+    assert!(printed.len() >= Subtype::CREATURE_TYPES.len());
+    assert!(printed.iter().all(|ty| shown.contains(ty)), "{shown:?}");
+}
+
+/// A copy of a changeling is one too, also if the copy effect adds something.
+/// Reflection of Kiki-Jiki's token of such a copy has every creature type as well,
+/// and so has the Metamorph that Reanimate returns as a copy of the token.
+#[test]
+fn cube_copies_copy_of_a_changeling_has_every_creature_type() {
+    let copiers = [
+        "Phantasmal Image",
+        "Phyrexian Metamorph",
+        "Reanimate",
+        "Saheeli",
+    ];
+    for (actor, copier) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| copiers.map(|copier| (actor, copier)))
+    {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let vandal = put(&mut state, actor, "Masked Vandal", Zone::Battlefield);
+        let copy = copy_with(&mut state, actor, saheeli, copier, vandal);
+        has_every_type(&state, copy);
+        let token = reflection_copies(&mut state, actor, copy, 1)[0];
+        live_and_reloaded(state, |state| {
+            has_every_type(state, token);
+            let returned = metamorph_returns_as(state, actor, token);
+            has_every_type(state, returned);
+            next(&mut reload(state));
+            to_main_of(state, actor.opponent());
+            assert!(!on_battlefield(state, token), "{actor:?} {copier}");
+            has_every_type(state, returned);
+            next(&mut reload(state));
+        });
+    }
+}
+
+/// A save from before that repair lists only the types that are printed on the
+/// changeling. It loads and keeps them, and a new copy has every type.
+#[test]
+fn cube_copies_older_save_of_a_changelings_copy_plays_on() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let vandal = put(&mut state, actor, "Masked Vandal", Zone::Battlefield);
+        let image = copy_with(&mut state, actor, saheeli, "Phantasmal Image", vandal);
+        let mut old = [Subtype::Shapeshifter, Subtype::Illusion].map(|ty| ty.stable_id());
+        old.sort_unstable();
+        state.objects.get_mut(image).v4.effective_subtype_ids = old.to_vec();
+        live_and_reloaded(state, |state| {
+            next(state);
+            let returned = metamorph_returns_as(state, actor, image);
+            to_main_of(state, actor.opponent());
+            assert_eq!(engine::effective_subtype_ids(state, image), old);
+            has_every_type(state, returned);
             next(&mut reload(state));
         });
     }
