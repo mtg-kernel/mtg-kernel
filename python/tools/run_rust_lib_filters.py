@@ -1,4 +1,4 @@
-"""Run checked test filters on one release library or example through Cargo."""
+"""Run checked test filters on one release library, example or integration test target through Cargo."""
 
 from __future__ import annotations
 
@@ -105,7 +105,7 @@ def workflow_limited_filters(path: Path) -> list[str]:
             continue
         if "run_rust_lib_filters.py" in line:
             words = shlex.split(line.split("run_rust_lib_filters.py", 1)[1])
-            if "--example" in words:
+            if any(word.split("=", 1)[0] in ("--example", "--test") for word in words):
                 continue
             if "--windows-only" in words and sys.platform != "win32":
                 words = words[:words.index("--windows-only")]
@@ -436,14 +436,14 @@ def run_isolated_cases(executable: str, selected: list[str], timeout: int | None
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "--run":
         if len(sys.argv) != 3:
-            raise ValueError("Cargo runner expects exactly one library test executable")
+            raise ValueError("Cargo runner expects exactly one test executable")
         limited_only = os.environ.get(LIMITED_ONLY_ENV, "")
         filters = [] if limited_only else valid_filters(json.loads(os.environ[FILTERS_ENV]))
         raw_timeout = os.environ.get(FILTER_TIMEOUT_ENV)
         explicit_timeout = int(raw_timeout) if raw_timeout is not None else None
         filter_timeout = DEFAULT_FILTER_TIMEOUT_SECONDS if explicit_timeout is None else explicit_timeout
         if filter_timeout <= 0:
-            raise ValueError("Library filter timeout must be positive")
+            raise ValueError("Filter timeout must be positive")
         nocapture = os.environ.get(NOCAPTURE_ENV, "0") == "1"
         skip_ignored = os.environ.get(SKIP_IGNORED_ENV, "0") == "1"
         isolated_cases = os.environ.get(ISOLATED_CASES_ENV, "0") == "1"
@@ -525,19 +525,19 @@ def main() -> int:
         for test_filter, command in commands:
             if nocapture:
                 command.append("--nocapture")
-            print(f"Running compiled library filter: {test_filter}", flush=True)
+            print(f"Running compiled test filter: {test_filter}", flush=True)
             try:
                 result = subprocess.run(command, check=False, timeout=filter_timeout)
                 returncode = result.returncode
             except subprocess.TimeoutExpired:
-                print(f"Compiled library filter timed out after {filter_timeout}s: {test_filter}", flush=True)
+                print(f"Compiled test filter timed out after {filter_timeout}s: {test_filter}", flush=True)
                 returncode = 124
             if returncode:
                 failed_filters.append(test_filter)
                 if not first_failure:
                     first_failure = returncode
         if failed_filters:
-            print("Failed compiled library filters: " + json.dumps(failed_filters), flush=True)
+            print("Failed compiled test filters: " + json.dumps(failed_filters), flush=True)
         return first_failure
 
     parser = argparse.ArgumentParser(description=__doc__)
@@ -545,6 +545,7 @@ def main() -> int:
     target = parser.add_mutually_exclusive_group()
     target.add_argument("--lib", action="store_true", help="Test the library (default)")
     target.add_argument("--example", help="Test this example instead of the library")
+    target.add_argument("--test", help="Test this integration suite instead of the library")
     parser.add_argument("--windows-only", nargs="+", default=[], help="Additional filters for Windows builds")
     parser.add_argument("--filter-timeout-seconds", type=int,
                         help="Seconds per filter or case (default 1800, or the named isolated case limit)")
@@ -573,10 +574,15 @@ def main() -> int:
             parser.error("--windows-only requires common filters")
         if sys.platform == "win32":
             args.filters.extend(args.windows_only)
-    if args.example and (args.limited_only_workflow or args.limited_shared_workflow):
-        parser.error("Limited library selection cannot run an example")
+    cargo_target = None
+    if args.example is not None:
+        cargo_target = ["--example", args.example]
+    elif args.test is not None:
+        cargo_target = ["--test", args.test]
+    if cargo_target is not None and (args.limited_only_workflow or args.limited_shared_workflow):
+        parser.error("Limited library selection requires the library target")
     if args.write_default_library_list is not None:
-        if (args.lib or args.example or args.features is not None or args.filters
+        if (args.lib or cargo_target is not None or args.features is not None or args.filters
                 or args.limited_only_workflow is not None or args.limited_shared_workflow is not None
                 or args.default_library_list is not None or args.shard_index is not None
                 or args.shard_count is not None or args.filter_timeout_seconds is not None
@@ -635,7 +641,7 @@ def main() -> int:
     command = [
         "cargo", "test", "--release", "--locked", "--config", configuration,
         "-p", "mtg-kernel", "--features", args.features,
-        *(["--example", args.example] if args.example else ["--lib"]),
+        *(cargo_target or ["--lib"]),
     ]
     # Cargo supplies its normal package cwd and runtime environment to the
     # runner. Each filter still gets a fresh test process and its exit code.

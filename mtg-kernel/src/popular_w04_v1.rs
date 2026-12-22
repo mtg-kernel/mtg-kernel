@@ -606,11 +606,11 @@ impl TargetV1 {
                         || crate::engine::object_has_type(state, object, CardType::Artifact))
             }
             Self::ArtifactCreatureOrPlaneswalkerSpell => {
-                !state
+                state
                     .engine
                     .pending_cast
                     .as_ref()
-                    .is_some_and(|p| p.spell == object)
+                    .is_none_or(|p| p.spell != object)
                     && state.stack.iter().any(|item| {
                         item.kind == StackItemKind::Spell
                             && item.source == object
