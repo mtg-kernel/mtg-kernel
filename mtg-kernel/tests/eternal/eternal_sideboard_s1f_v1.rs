@@ -1407,29 +1407,120 @@ fn issue1654_every_other_payment_in_a_library_is_refused() {
 #[test]
 fn issue1655_a_bargained_spell_can_be_commandeered() {
     for player in [P0, P1] {
-        let mut state = main_phase_of(player);
-        let furnace = put(&mut state, player, "Great Furnace", Zone::Battlefield);
-        let beseech = bargained_beseech(&mut state, player, furnace);
-        commandeered(&mut state, player, beseech);
-        resolves(&state, beseech);
+        for stolen in [false, true] {
+            let mut state = main_phase_of(player);
+            let owner = if stolen { player.opponent() } else { player };
+            let furnace = put(&mut state, owner, "Great Furnace", Zone::Battlefield);
+            if stolen {
+                give_control(&mut state, furnace, player);
+            }
+            let beseech = bargained_beseech(&mut state, player, furnace);
+            commandeered(&mut state, player, beseech);
+            resolves(&state, beseech);
 
-        // The new controller of the spell paid nothing.
-        let mut other = restored(&state);
-        other.stack[0].v4.paid_cost_refs[0].controller = player.opponent();
-        assert!(halts(other));
+            // The new controller of the spell paid nothing, even if the
+            // permanent was theirs.
+            let mut other = restored(&state);
+            other.stack[0].v4.paid_cost_refs[0].controller = owner.opponent();
+            assert!(halts(other));
+            if !stolen {
+                let mut other = restored(&state);
+                let paid = &mut other.stack[0].v4.paid_cost_refs[0];
+                (paid.owner, paid.controller) = (player.opponent(), player.opponent());
+                assert!(halts(other));
+            }
+            let mut other = restored(&state);
+            *sacrificed_by(&mut other, furnace)[0] = player.opponent();
+            assert_eq!(halts(other), stolen);
+        }
     }
 }
 
-/// The casualty trigger waits above the spell and keeps its own controller.
+/// Commandeer takes the original while the copy that casualty made waits
+/// above it. The copy keeps its own controller.
 #[test]
 fn issue1655_a_spell_with_casualty_can_be_commandeered() {
     for player in [P0, P1] {
         let mut state = main_phase_of(player);
         let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
         let counter = casualty_spell(&mut state, player, elves);
+        act(&mut state, Action::Pass);
+        act(&mut state, Action::Pass);
+        assert!(matches!(
+            next(&mut state),
+            Decision::ChooseEffectTargets { .. }
+        ));
+        act(&mut state, Action::FinishEffectSelection);
+        next(&mut state);
+        assert!(state.stack.last().unwrap().is_copy);
         commandeered(&mut state, player, counter);
         assert_eq!(state.stack.last().unwrap().controller, player);
         resolves(&state, counter);
+    }
+}
+
+/// The caster also exiled the cards for an escape cost.
+#[test]
+fn issue1655_a_bargained_spell_that_escaped_can_be_commandeered() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        entered(&mut state, player, "Underworld Breach");
+        let furnace = put(&mut state, player, "Great Furnace", Zone::Battlefield);
+        let beseech = put(&mut state, player, "Beseech the Mirror", Zone::Graveyard);
+        for _ in 0..3 {
+            put(&mut state, player, "Island", Zone::Graveyard);
+        }
+        pool(&mut state, player, &[ManaColor::B; 3], 1);
+        assert!(castable(&mut state, beseech));
+        act(&mut state, Action::CastSpell(beseech));
+        for _ in 0..8 {
+            let action = match next(&mut state) {
+                Decision::CastSpellOrPass { .. } => break,
+                // Bargain, and the exiles before the sacrifice.
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    let furnace = candidates.iter().find(|&&card| card == furnace);
+                    Action::ChooseCostTarget(*furnace.unwrap_or(&candidates[0]))
+                }
+                other => panic!("unexpected choice: {other:?}"),
+            };
+            act(&mut state, action);
+        }
+        assert_eq!(zone(&state, furnace), Zone::Graveyard);
+        assert_eq!(state.stack[0].v4.paid_cost_refs.len(), 4);
+        commandeered(&mut state, player, beseech);
+        resolves(&state, beseech);
+    }
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1655_a_spell_with_evidence_can_be_commandeered() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let evidence = put(&mut state, player, "Gurmag Angler", Zone::Graveyard);
+        put(&mut state, player, "Island", Zone::Graveyard);
+        let spell = put(&mut state, player, "Deadly Cover-Up", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::B; 2], 3);
+        cast(&mut state, spell, &[]);
+        for _ in 0..5 {
+            let evidence = Target::Object(evidence);
+            let action = match next(&mut state) {
+                Decision::CastSpellOrPass { .. } => break,
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&evidence) =>
+                {
+                    Action::ChooseEffectTarget(evidence)
+                }
+                Decision::ChooseEffectTargets { .. } => Action::FinishEffectSelection,
+                other => panic!("unexpected choice: {other:?}"),
+            };
+            act(&mut state, action);
+        }
+        assert_eq!(zone(&state, evidence), Zone::Exile);
+        commandeered(&mut state, player, spell);
+        resolves(&state, spell);
     }
 }
 

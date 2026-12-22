@@ -15176,6 +15176,9 @@ fn optional_additional_cost_selection_is_complete(
 }
 
 /// Escape receipts precede the optional sacrifice receipt regardless of payment order.
+///
+/// The player who cast the spell paid for it, also after Commandeer gave the
+/// spell to the opponent (#1655).
 fn spell_optional_paid_refs<'a>(
     state: &GameState,
     item: &'a StackItem,
@@ -15183,6 +15186,7 @@ fn spell_optional_paid_refs<'a>(
     kind: OptionalAdditionalCostDef,
 ) -> Result<&'a [PaidCostRefV4], String> {
     let refs = &item.v4.paid_cost_refs;
+    let payer = crate::eternal_vintage_e7b_v1::spell_caster(state, item).unwrap_or(item.controller);
     #[cfg(feature = "popular-202612-fixtures")]
     if kind == OptionalAdditionalCostDef::BlightOneV1 {
         // A graveyard permission can also require exiling cards. The
@@ -15192,7 +15196,7 @@ fn spell_optional_paid_refs<'a>(
             return Err("duplicate blight payment".into());
         }
         let paid = std::slice::from_ref(blight);
-        validate_optional_additional_paid_refs(state, kind, item.controller, paid)?;
+        validate_optional_additional_paid_refs(state, kind, payer, paid)?;
         return Ok(paid);
     }
     if let Some(costs) = item.v4.cast_method.and_then(|method| {
@@ -15210,7 +15214,7 @@ fn spell_optional_paid_refs<'a>(
         if exiles.iter().enumerate().any(|(i, exile)| {
             exile.object == item.source
                 || exile.zone != Zone::Exile
-                || exile.owner != item.controller
+                || exile.owner != payer
                 || exile.visible_to_mask != 0b11
                 || card_def::CARD_DEFS
                     .get(usize::from(exile.card_def))
@@ -15225,10 +15229,10 @@ fn spell_optional_paid_refs<'a>(
         {
             return Err("optional escape carries invalid exile or sacrifice provenance".into());
         }
-        validate_optional_additional_paid_refs(state, kind, item.controller, sacrifice)?;
+        validate_optional_additional_paid_refs(state, kind, payer, sacrifice)?;
         return Ok(sacrifice);
     }
-    validate_optional_additional_paid_refs(state, kind, item.controller, refs)?;
+    validate_optional_additional_paid_refs(state, kind, payer, refs)?;
     Ok(refs)
 }
 
