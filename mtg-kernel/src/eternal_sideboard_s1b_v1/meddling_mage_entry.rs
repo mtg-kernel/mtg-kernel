@@ -783,9 +783,10 @@ impl MetamorphCopyV1 {
                 to: Zone::Graveyard | Zone::Exile,
                 ..
             } if welder_sacrificed == Some(*object) => true,
+            // The other player's card, which Containment Priest may exile instead (CR 614.6).
             CommittedEvent::ZoneChange {
                 from,
-                to: Zone::Battlefield,
+                to: Zone::Battlefield | Zone::Exile,
                 controller_before,
                 ..
             } if sibling_from == Some(*from) && *controller_before != controller => true,
