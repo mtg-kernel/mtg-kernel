@@ -67,18 +67,21 @@ def workflow_filters(workflow: Path, system: str) -> set[str]:
     return filters
 
 
-def selection(runnable: set[str], other: set[str], filters: set[str], known: dict) -> list[str]:
+def selection(runnable: set[str], other: set[str], filters: set[str], known: dict) -> tuple[list[str], set[str]]:
     remaining = {name for name in runnable - other if not any(f in name for f in filters)}
     if not isinstance(known, dict) or not all(name and isinstance(reason, str) and reason.strip()
                                               for name, reason in known.items()):
         raise ValueError("Each known Eternal failure needs a name and reason")
-    stale = sorted(set(known) - remaining)
-    if stale:
-        raise ValueError(f"Stale Eternal failures, remove these lines from {KNOWN.name}: {stale}")
-    selected = sorted(remaining - known.keys())
+    return sorted(remaining - known.keys()), known.keys() - remaining
+
+
+def selection_errors(selected: list[str], stale: set[str]) -> list[str]:
+    errors = []
     if not selected:
-        raise ValueError("Empty Eternal-only selection")
-    return selected
+        errors.append("Empty Eternal-only selection")
+    if stale:
+        errors.append(f"Stale Eternal failures, remove these lines from {KNOWN.name}: {sorted(stale)}")
+    return errors
 
 
 def batches(selected: list[str]):
@@ -96,10 +99,10 @@ def batches(selected: list[str]):
         yield command
 
 
-def run_selected(selected: list[str], known: dict) -> None:
+def run_selected(selected: list[str], known: dict, stale: set[str]) -> None:
     # Every batch and every expected failure gets its own deadline. Never
     # print a CalledProcessError containing the full command line.
-    failures = []
+    failures = selection_errors(selected, stale)
 
     def attempt(command, label):
         try:
@@ -115,11 +118,13 @@ def run_selected(selected: list[str], known: dict) -> None:
         if result is not None and result.returncode:
             failed = [match[1] for line in result.stdout.decode("utf-8", "replace").splitlines()
                       if (match := TEST_LINE.match(line)) and match[2] == "FAILED"]
-            failures.append(f"{label} exited {result.returncode}, failed tests: {failed[:20]}")
+            failures.append(f"{label} exited {result.returncode}, failed tests ({len(failed)}): {failed[:20]}")
 
     # Only an explicit single-case libtest failure can satisfy an exception.
     passed = []
     for name, reason in known.items():
+        if name in stale:
+            continue
         print(f"Checking known failure {name}: {reason}", flush=True)
         result = attempt([str(BINARY), "--exact", name], name)
         if result is None:
@@ -153,16 +158,18 @@ def run_remaining(default: Path, limited: Path) -> None:
                       for value in (False, True))
     runnable = set(names) - set(ignored)
     known = json.loads(KNOWN.read_text(encoding="utf-8"))
-    selected = selection(runnable, other, workflow_filters(WORKFLOW, os.environ["RUNNER_OS"]), known)
-    print(f"Eternal-only: {len(selected)} selected, {len(known)} known failures", flush=True)
-    run_selected(selected, known)
+    selected, stale = selection(runnable, other, workflow_filters(WORKFLOW, os.environ["RUNNER_OS"]), known)
+    print(f"Eternal-only: {len(selected)} selected, {len(known) - len(stale)} known failures", flush=True)
+    run_selected(selected, known, stale)
     Path("other.json").write_text(json.dumps(sorted(other & runnable)))
 
 
 def check(listed: dict, other: set[str], named: set[str], extra: list[str], known: dict, system: str) -> None:
     runnable = set(listed["listed"]) - set(listed["ignored"])
     filters = workflow_filters(WORKFLOW, system)
-    expected = set(selection(runnable, other, filters, known))
+    selected, stale = selection(runnable, other, filters, known)
+    errors = selection_errors(selected, stale)
+    expected = set(selected)
     expected_named = {name for name in runnable if any(f in name for f in filters)}
     counts = Counter(extra)
     actual = set(counts)
@@ -176,9 +183,10 @@ def check(listed: dict, other: set[str], named: set[str], extra: list[str], know
         "unexpected extra": actual - expected,
         "duplicate": (actual & named) | {name for name, count in counts.items() if count > 1},
     }
-    if any(problems.values()):
-        raise ValueError("\n".join(f"{label} ({len(names)}): {sorted(names)[:20]}"
-                                   for label, names in problems.items() if names))
+    errors.extend(f"{label} ({len(names)}): {sorted(names)[:20]}"
+                  for label, names in problems.items() if names)
+    if errors:
+        raise ValueError("\n".join(errors))
     print(f"Eternal library: {len(runnable)} runnable, {len(named)} named, {len(extra)} additional, "
           f"{len(known)} known failures, {len(listed['ignored'])} ignored")
 

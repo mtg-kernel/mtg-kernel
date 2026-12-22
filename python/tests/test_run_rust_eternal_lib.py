@@ -7,6 +7,7 @@ from subprocess import CompletedProcess, TimeoutExpired
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -25,18 +26,20 @@ class EternalLibraryTests(unittest.TestCase):
 
     def test_unknown_case_runs_once_outside_other_builds_and_overlapping_filters(self):
         self.assertEqual(eternal.selection(self.names, self.other, self.filters | {"named"}, self.known),
-                         ["new::case"])
+                         (["new::case"], set()))
 
     def test_stale_even_if_now_covered_elsewhere(self):
         for stale in ("removed", "common", "card_def::named"):
             with self.subTest(name=stale), self.assertRaisesRegex(ValueError, "Stale"):
-                eternal.selection(self.names, self.other, self.filters, {stale: "was broken"})
+                eternal.check(self.listed, self.other, {"card_def::named"}, ["new::case"],
+                              {**self.known, stale: "was broken"}, "Linux")
 
     def test_no_blank_reasons_or_empty_selection(self):
         with self.assertRaisesRegex(ValueError, "reason"):
             eternal.selection(self.names, self.other, self.filters, {"broken": "  "})
         with self.assertRaisesRegex(ValueError, "Empty"):
-            eternal.selection(self.names - {"new::case"}, self.other, self.filters, self.known)
+            eternal.check({"listed": sorted(self.names - {"new::case"}), "ignored": []},
+                          self.other, {"card_def::named"}, [], self.known, "Linux")
 
     def test_workflow_respects_system_and_multiline_calls(self):
         windows = eternal.workflow_filters(eternal.WORKFLOW, "Windows")
@@ -85,8 +88,8 @@ class EternalLibraryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(runner, "REPO_ROOT", Path(directory)), \
                 patch.object(runner.subprocess, "Popen") as spawn, \
                 patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO())) as out:
-            child = spawn.return_value.__enter__.return_value
-            child.stdout, child.returncode = lines(), 0
+            child = spawn.return_value
+            child.stdout.__enter__.return_value, child.returncode = lines(), 0
             runner.run_recorded_filter(["binary", "test"], 37)
             self.assertEqual(spawn.call_args.kwargs["cwd"], Path(directory) / "mtg-kernel")
             self.assertEqual((Path(directory) / "executed.txt").read_text().splitlines(), ["good", "expected"])
@@ -101,13 +104,62 @@ class EternalLibraryTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory, patch.object(runner, "REPO_ROOT", Path(directory)), \
                 patch.object(runner.subprocess, "Popen") as spawn, \
                 patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO())) as out:
-            child = spawn.return_value.__enter__.return_value
-            child.stdout, child.poll.return_value, child.kill.side_effect = stalled(), None, killed.set
+            child = spawn.return_value
+            child.stdout.__enter__.return_value = stalled()
+            child.kill.side_effect = killed.set
+            child.wait.side_effect = [TimeoutExpired(["binary"], 0.01), 0]
             with self.assertRaises(TimeoutExpired):
                 runner.run_recorded_filter(["binary"], 0.01)
             self.assertEqual(out.buffer.getvalue(), b"test one ... ok\n")
             child.kill.assert_called_once()
-            child.wait.assert_called_once()
+            self.assertEqual(child.wait.call_args_list[0].kwargs, {"timeout": 0.01})
+            self.assertFalse((Path(directory) / "executed.txt").exists())
+
+    def run_with_helper(self, hang):
+        # Keep stdout open well beyond both the child deadline and the drain
+        # grace period. The helper must not keep the temp directory in use.
+        program = """
+import subprocess, sys, time
+print("test observed ... ok", flush=True)
+subprocess.Popen([sys.executable, "-B", "-c", "import time; time.sleep(6)"],
+                 cwd=sys.argv[1], stdout=sys.stdout, stderr=subprocess.DEVNULL)
+if sys.argv[2] == "hang":
+    time.sleep(7)
+"""
+        command = [sys.executable, "-B", "-c", program, str(Path.cwd()), "hang" if hang else "exit"]
+        with tempfile.TemporaryDirectory() as directory, patch.object(runner, "REPO_ROOT", Path(directory)), \
+                patch.object(runner, "OUTPUT_DRAIN_SECONDS", 0.25), \
+                patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO())) as out:
+            (Path(directory) / "mtg-kernel").mkdir()
+            record = Path(directory) / "executed.txt"
+            start = time.monotonic()
+            if hang:
+                with self.assertRaises(TimeoutExpired):
+                    runner.run_recorded_filter(command, 2)
+                self.assertFalse(record.exists())
+            else:
+                result = runner.run_recorded_filter(command, 2)
+                self.assertEqual(result.returncode, 0)
+                self.assertEqual(record.read_text().splitlines(), ["observed"])
+            self.assertLess(time.monotonic() - start, 5)
+            self.assertIn(b"test observed ... ok", out.buffer.getvalue())
+
+    def test_hung_program_with_helper_holding_stdout_times_out(self):
+        self.run_with_helper(hang=True)
+
+    def test_finished_program_does_not_wait_for_helpers_stdout(self):
+        self.run_with_helper(hang=False)
+
+    def test_log_write_failure_kills_the_program_without_publishing(self):
+        command = [sys.executable, "-B", "-c", "import time; print('test a ... ok', flush=True); time.sleep(7)"]
+        with tempfile.TemporaryDirectory() as directory, patch.object(runner, "REPO_ROOT", Path(directory)), \
+                patch.object(sys, "stdout") as log:
+            (Path(directory) / "mtg-kernel").mkdir()
+            log.buffer.write.side_effect = OSError("log unavailable")
+            start = time.monotonic()
+            with self.assertRaisesRegex(OSError, "log unavailable"):
+                runner.run_recorded_filter(command, 2)
+            self.assertLess(time.monotonic() - start, 5)
             self.assertFalse((Path(directory) / "executed.txt").exists())
 
     def test_limited_exceptions_must_run_under_eternal(self):
@@ -119,7 +171,7 @@ class EternalLibraryTests(unittest.TestCase):
             eternal.KNOWN_FAILURES_PATH.write_text(json.dumps({"cases": ["new::case"]}))
             other = eternal.covered_elsewhere(Path(directory) / "default", limited)
             self.assertEqual(other, self.other)
-            self.assertEqual(eternal.selection(self.names, other, self.filters, self.known), ["new::case"])
+            self.assertEqual(eternal.selection(self.names, other, self.filters, self.known), (["new::case"], set()))
             with self.assertRaisesRegex(ValueError, "ran nowhere.*new::case"):
                 eternal.check(self.listed, other, {"card_def::named"}, [], self.known, "Linux")
 
@@ -131,12 +183,26 @@ class EternalLibraryTests(unittest.TestCase):
         with patch.object(eternal, "MAX_COMMAND", limit), \
                 patch.object(eternal, "run_recorded_filter", side_effect=results) as run, \
                 self.assertRaises(ValueError) as error:
-            eternal.run_selected(["first", "second", "third"], {**self.known, "repaired": "was broken"})
+            eternal.run_selected(["first", "second", "third"], {**self.known, "repaired": "was broken"}, set())
         self.assertEqual([call.args[0][2:] for call in run.call_args_list],
                          [["first"], ["second"], ["third"], ["broken"], ["repaired"]])
         for marker in ("first", "second", "timed out", "broken", "repaired", "pass now"):
             self.assertIn(marker, str(error.exception))
         self.assertNotIn("third", str(error.exception))
+
+    def test_stale_entry_does_not_hide_batch_failures_or_other_known_failures(self):
+        known = {"removed": "old", **self.known}
+        cases = {f"case{i:02}" for i in range(25)}
+        failed = "".join(f"test {name} ... FAILED\n" for name in sorted(cases)).encode()
+        results = [CompletedProcess([], 101, failed), CompletedProcess([], 0, b"test broken ... ok\n")]
+        selected, stale = eternal.selection(cases | {"broken"}, set(), self.filters, known)
+        with patch.object(eternal, "run_recorded_filter", side_effect=results) as run, \
+                self.assertRaises(ValueError) as error:
+            eternal.run_selected(selected, known, stale)
+        self.assertEqual([call.args[0][2:] for call in run.call_args_list], [sorted(cases), ["broken"]])
+        for marker in ("Stale", "removed", "failed tests (25)", "case19", "pass now", "broken"):
+            self.assertIn(marker, str(error.exception))
+        self.assertNotIn("case20", str(error.exception))
 
     def test_inventory_names_and_limits_each_discrepancy(self):
         extras = ["new::case"] * 2 + [f"wrong{i:02}" for i in range(25)]
@@ -163,20 +229,21 @@ class EternalLibraryTests(unittest.TestCase):
 
     def test_known_failure_must_actually_fail_not_crash_or_disappear(self):
         failed = b"test broken ... FAILED\n" + b"test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured"
-        with patch.object(eternal, "run_recorded_filter", return_value=CompletedProcess([], 101, failed)) as run:
-            eternal.run_selected([], self.known)
-            run.assert_called_once_with([str(eternal.BINARY), "--exact", "broken"], 1800)
+        regular = CompletedProcess([], 0, b"test regular ... ok\n")
+        with patch.object(eternal, "run_recorded_filter", side_effect=[regular, CompletedProcess([], 101, failed)]) as run:
+            eternal.run_selected(["regular"], self.known, set())
+            run.assert_called_with([str(eternal.BINARY), "--exact", "broken"], 1800)
         for code, output in [(101, b""), (1, failed), (0, b"running 0 tests"), (101, failed.replace(b"broken", b"x"))]:
             with self.subTest(code=code), patch.object(eternal, "run_recorded_filter",
-                                                       return_value=CompletedProcess([], code, output)), \
+                                                       side_effect=[regular, CompletedProcess([], code, output)]), \
                     self.assertRaisesRegex(ValueError, "one reported test failure"):
-                eternal.run_selected([], self.known)
+                eternal.run_selected(["regular"], self.known, set())
 
     def test_passing_known_failure_requests_removal(self):
         result = CompletedProcess([], 0, b"test broken ... ok\n")
-        with patch.object(eternal, "run_recorded_filter", return_value=result), \
+        with patch.object(eternal, "run_recorded_filter", side_effect=[CompletedProcess([], 0, b""), result]), \
                 self.assertRaisesRegex(ValueError, r"pass now.*Remove.*rust_eternal_only_known_failures.json.*broken"):
-            eternal.run_selected([], self.known)
+            eternal.run_selected(["regular"], self.known, set())
 
     def test_partial_retry_takes_each_parts_latest_attempt(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(eternal, "KNOWN", Path(directory) / "known"):
