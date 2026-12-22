@@ -3096,7 +3096,8 @@ first, as for a single event, so it gets no void counter. A Rest in Peace or Dau
 Voidwalker destroyed in the batch still exiles the other members (Pest Infestation, every
 sweeper, Pestilence). Containment Priest's entry replacement is decided at the same point (614.12):
 only a Priest already on the battlefield exiles an entering nontoken creature, not one that enters
-in the same batch (Exhume, a copied Show and Tell, Parallax Wave).
+in the same batch (Exhume, a copied Show and Tell, Parallax Wave). One that leaves in the batch
+still does (Goblin Welder).
 
 Granted abilities follow the timestamps of the effects that remove abilities (613.7), with the
 check `continuous_characteristics_v1::granted_ability_survives`, which leaves out a land-type

@@ -249,3 +249,32 @@ fn parallax_wave_returns_a_creature_beside_a_containment_priest() {
         }
     }
 }
+
+/// Goblin Welder sacrifices one card and returns another at the same time. A Priest that was there
+/// until then still exiles the creature.
+#[test]
+fn goblin_welder_returns_a_creature_for_a_sacrificed_containment_priest() {
+    for (player, owner) in SEATS {
+        for (sacrificed, to) in [(PRIEST, Zone::Exile), ("Llanowar Elves", Zone::Battlefield)] {
+            let mut state = turn_of(player);
+            let welder = put(&mut state, player, "Goblin Welder", Zone::Battlefield);
+            let coating = put(&mut state, player, "Liquimetal Coating", Zone::Battlefield);
+            let leaving = put(&mut state, owner, sacrificed, Zone::Battlefield);
+            let enforcer = put(&mut state, owner, "Myr Enforcer", Zone::Graveyard);
+            activate(&mut state, coating, 0, &[Target::Object(leaving)]);
+            settled(&mut state);
+            activate(
+                &mut state,
+                welder,
+                0,
+                &[Target::Object(leaving), Target::Object(enforcer)],
+            );
+            both(&mut state, settled);
+            assert_eq!(
+                [leaving, enforcer].map(|card| zone(&state, card)),
+                [Zone::Graveyard, to],
+                "the Welder of {player:?}, {sacrificed} of {owner:?}"
+            );
+        }
+    }
+}
