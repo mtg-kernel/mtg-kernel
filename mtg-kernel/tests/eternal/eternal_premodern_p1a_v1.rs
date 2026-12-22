@@ -905,7 +905,7 @@ fn a_split_card_half_on_the_stack_has_its_own_color_and_mana_value() {
 
 mod fire_ice {
     use super::*;
-    use mtg_kernel::card_def::mana_colors_mask;
+    use mtg_kernel::card_def::{mana_colors_mask, CardType};
     use mtg_kernel::engine::object_color_mask;
     use mtg_kernel::event::CommittedEvent::{
         Damage, Draw, SpellCopyCeasedV1, SpellCopyCreatedV1, Tap,
@@ -2093,7 +2093,9 @@ mod fire_ice {
                 .event_history
                 .iter()
                 .filter_map(|event| match event {
-                    event::CommittedEvent::SpellCast { spell, controller } => {
+                    event::CommittedEvent::SpellCast { spell, controller }
+                        if *controller == caster =>
+                    {
                         Some((*spell, *controller))
                     }
                     _ => None,
@@ -2231,10 +2233,23 @@ mod fire_ice {
         (state, giant)
     }
 
+    /// Every creature on the battlefield, then both players.
+    fn any_target_menu(state: &GameState) -> Vec<Target> {
+        state
+            .players
+            .iter()
+            .flat_map(|seat| seat.battlefield.iter().copied())
+            .filter(|&object| engine::object_has_type(state, object, CardType::Creature))
+            .map(Object)
+            .chain([Player(P0), Player(P1)])
+            .collect()
+    }
+
     fn resolve_hand_stomp(state: &mut GameState, giant: ObjectId, choice: Option<u16>, paid: bool) {
         let opponent = state.objects.get(giant).owner.opponent();
         let target = Player(opponent);
-        choose_second_target(state, giant, R, vec![Player(P0), Player(P1)], target);
+        let menu = any_target_menu(state);
+        choose_second_target(state, giant, R, menu, target);
         let spent = if paid { (2, true) } else { (0, false) };
         finish_hand_cast(state, giant, Omen, R, &[target], choice, spent);
         assert_eq!(state.players[opponent.index()].life, 18);
@@ -2307,6 +2322,290 @@ mod fire_ice {
                 assert!(seat.graveyard.is_empty());
                 assert_eq!(zone(&branch, feral), Zone::Library);
                 assert!(seat.library.contains(&feral));
+            }
+        }
+    }
+
+    /// Resolves a fully paid spell cast this turn. A free cast leaves the
+    /// pool alone. A paid one spends all of it in these fixtures.
+    fn resolve_paid_spell(
+        state: &mut GameState,
+        spell: ObjectId,
+        method: CastMethodV4,
+        spent: (u16, bool),
+    ) {
+        let caster = state.objects.get(spell).owner;
+        let mana = state.players[caster.index()].mana_pool;
+        replay_paid(state, |game| {
+            assert_eq!(game.stack.len(), 1);
+            assert_eq!(game.stack[0].source, spell);
+            assert_eq!(game.stack[0].v4.cast_method, Some(method));
+            assert_eq!(cast_payment(game, spell), spent);
+            let left = game.players[caster.index()].mana_pool;
+            assert_eq!(left, if spent.0 == 0 { mana } else { [0; 6] });
+            settled(game);
+        });
+    }
+
+    /// Each card that taxes spells with a chosen name, and the extra mana it
+    /// charges its controller's opponent.
+    const NAMERS: [(&str, u8); 2] = [("Disruptor Flute", 3), ("Anointed Peacekeeper", 2)];
+
+    /// `player` casts `namer` in their main phase and chooses `named`.
+    fn resolve_namer(state: &mut GameState, player: PlayerId, namer: &str, named: &str) {
+        let source = put(state, player, namer, Zone::Hand);
+        pool(state, player, &[], 2);
+        if namer == "Anointed Peacekeeper" {
+            pool(state, player, &[W], 0);
+        }
+        cast(state, source, &[]);
+        let (group, index) = mtg_kernel::eternal_vintage_v1::nameable_definitions()
+            .iter()
+            .enumerate()
+            .find_map(|(group, ids)| {
+                ids.iter()
+                    .position(|&id| CARD_DEFS[usize::from(id)].object_name == named)
+                    .map(|index| (group, index))
+            })
+            .unwrap();
+        // The name is chosen by its first letter, then within that letter.
+        for option in [group, index] {
+            let option = u16::try_from(option).unwrap();
+            let Some(Decision::ChooseEffectOption {
+                player: chooser,
+                option_count,
+                ..
+            }) = settle(state)
+            else {
+                panic!("{namer} did not ask for a name");
+            };
+            assert_eq!(chooser, player);
+            assert!(option < option_count);
+            act(state, Action::ChooseEffectOption(option));
+        }
+        settled(state);
+        assert_eq!(zone(state, source), Zone::Battlefield);
+        assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+    }
+
+    /// The opponent named Bonecrusher Giant and passed priority in their own
+    /// main phase, so the caster can cast Stomp but not the creature.
+    fn named_giant_on_opponents_turn(caster: PlayerId, namer: &str) -> (GameState, ObjectId) {
+        let (mut state, giant) = giant_on_opponents_turn(caster);
+        let opponent = caster.opponent();
+        state.priority_player = opponent;
+        resolve_namer(&mut state, opponent, namer, "Bonecrusher Giant");
+        pass_to(&mut state, caster);
+        (state, giant)
+    }
+
+    /// The opponent chose `named` before the caster's main phase.
+    fn named_on_casters_turn(caster: PlayerId, namer: &str, named: &str) -> GameState {
+        let opponent = caster.opponent();
+        let mut state = islands();
+        state.active_player = opponent;
+        state.priority_player = opponent;
+        resolve_namer(&mut state, opponent, namer, named);
+        state.active_player = caster;
+        state.priority_player = caster;
+        state
+    }
+
+    #[test]
+    fn issue1484_stomp_costs_two_mana_when_the_giant_is_named() {
+        for caster in [P0, P1] {
+            for (namer, _) in NAMERS {
+                let (mut state, giant) = named_giant_on_opponents_turn(caster, namer);
+                pool(&mut state, caster, &[R], 0);
+                check_hand_offer(&mut state, giant, &[R], false);
+                pool(&mut state, caster, &[], 1);
+                check_hand_offer(&mut state, giant, &[R], true);
+                resolve_hand_stomp(&mut state, giant, None, true);
+            }
+        }
+    }
+
+    /// Casts Stomp at the opponent with {R} and four colorless mana.
+    fn cast_stomp_with_surplus(state: &mut GameState, giant: ObjectId) {
+        let caster = state.objects.get(giant).owner;
+        pool(state, caster, &[R], 4);
+        check_hand_offer(state, giant, &[R], true);
+        let menu = any_target_menu(state);
+        choose_second_target(state, giant, R, menu, Player(caster.opponent()));
+    }
+
+    #[test]
+    fn issue1484_stomp_spends_only_two_of_five_mana_when_the_giant_is_named() {
+        for caster in [P0, P1] {
+            for (namer, _) in NAMERS {
+                let (mut state, giant) = named_giant_on_opponents_turn(caster, namer);
+                cast_stomp_with_surplus(&mut state, giant);
+                let mut left = [0; 6];
+                left[ManaColor::C.pool_index()] = 3;
+                replay_paid(&mut state, |game| {
+                    assert_eq!(game.players[caster.index()].mana_pool, left);
+                    assert_eq!(cast_payment(game, giant), (2, true));
+                    settled(game);
+                });
+                assert_eq!(state.players[caster.opponent().index()].life, 18);
+                assert_eq!(state.exile, [giant]);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1484_the_named_giant_still_pays_the_tax_from_its_adventure() {
+        for caster in [P0, P1] {
+            for (namer, tax) in NAMERS {
+                let (mut state, giant) = named_giant_on_opponents_turn(caster, namer);
+                cast_stomp_with_surplus(&mut state, giant);
+                replay_paid(&mut state, settled);
+                assert!(state.objects.get(giant).v4.on_adventure);
+                pass_until(&mut state, |s| {
+                    s.active_player == caster && s.step == Step::Main1
+                });
+                assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+                pool(&mut state, caster, &[R], 1 + tax);
+                assert!(!castable(&mut state, giant), "{namer}: one mana short");
+                pool(&mut state, caster, &[], 1);
+                cast(&mut state, giant, &[]);
+                resolve_paid_spell(&mut state, giant, Normal, (3 + u16::from(tax), true));
+                assert_eq!(zone(&state, giant), Zone::Battlefield);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1484_peacekeeper_never_taxes_its_own_controller() {
+        for caster in [P0, P1] {
+            // Flute taxes every player, including the one who chose the name.
+            for (namer, tax) in [("Disruptor Flute", 3), ("Anointed Peacekeeper", 0)] {
+                let mut state = islands();
+                state.active_player = caster;
+                state.priority_player = caster;
+                resolve_namer(&mut state, caster, namer, "Bonecrusher Giant");
+                let giant = put(&mut state, caster, "Bonecrusher Giant", Zone::Hand);
+                let mut short = state.clone();
+                pool(&mut short, caster, &[R], 1 + tax);
+                check_hand_offer(&mut short, giant, &[R], true);
+                // One mana short of the creature, only Stomp is left.
+                assert!(matches!(next(&mut short), Decision::ChooseTargets { .. }));
+                let pending = short.engine.pending_cast.as_ref().unwrap();
+                assert_eq!(pending.mode_chosen, Some(1));
+
+                pool(&mut state, caster, &[R], 2 + tax);
+                check_hand_offer(&mut state, giant, &[R], true);
+                choose_hand_form(&mut state, giant, 0);
+                resolve_paid_spell(&mut state, giant, Normal, (3 + u16::from(tax), true));
+                assert_eq!(zone(&state, giant), Zone::Battlefield);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1484_flush_out_costs_two_mana_when_stormshriek_feral_is_named() {
+        for caster in [P0, P1] {
+            for (namer, tax) in NAMERS {
+                let mut state = named_on_casters_turn(caster, namer, "Stormshriek Feral");
+                let feral = put(&mut state, caster, "Stormshriek Feral", Zone::Hand);
+                let mut creature = state.clone();
+                pool(&mut state, caster, &[R], 0);
+                check_hand_offer(&mut state, feral, &[R], false);
+                pool(&mut state, caster, &[], 1);
+                check_hand_offer(&mut state, feral, &[R], true);
+                finish_hand_cast(&mut state, feral, Omen, R, &[], None, (2, true));
+                assert_eq!(zone(&state, feral), Zone::Library);
+
+                // The named creature still pays the tax.
+                pool(&mut creature, caster, &[R], 3 + tax);
+                let mut short = creature.clone();
+                cast(&mut short, feral, &[]);
+                assert!(matches!(next(&mut short), Decision::CastSpellOrPass { .. }));
+                assert_eq!(short.stack[0].v4.cast_method, Some(Omen));
+                pool(&mut creature, caster, &[], 1);
+                check_hand_offer(&mut creature, feral, &[R], true);
+                choose_hand_form(&mut creature, feral, 0);
+                resolve_paid_spell(&mut creature, feral, Normal, (5 + u16::from(tax), true));
+                assert_eq!(zone(&creature, feral), Zone::Battlefield);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1484_a_full_split_name_still_taxes_both_halves() {
+        for caster in [P0, P1] {
+            for (namer, tax) in NAMERS {
+                let mut state = named_on_casters_turn(caster, namer, "Fire // Ice");
+                let opponent = caster.opponent();
+                let island = put(&mut state, opponent, "Island", Zone::Battlefield);
+                let spell = put(&mut state, caster, "Fire // Ice", Zone::Hand);
+                let spent = (2 + u16::from(tax), true);
+
+                let mut ice = state.clone();
+                pool(&mut ice, caster, &[U], tax);
+                check_offer(&mut ice, spell, false);
+                pool(&mut ice, caster, &[], 1);
+                check_offer(&mut ice, spell, true);
+                resolve_hand_ice(&mut ice, spell, island, None, spent);
+
+                pool(&mut state, caster, &[R], tax);
+                check_offer(&mut state, spell, false);
+                pool(&mut state, caster, &[], 1);
+                check_offer(&mut state, spell, true);
+                let menu = any_target_menu(&state);
+                let target = Player(opponent);
+                resolve_offer(&mut state, spell, Normal, R, &menu, &[target; 2]);
+                check_result(&state, spell, &[U, R], &[(target, 2)]);
+                assert_eq!(cast_payment(&state, spell), spent);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1484_overload_keeps_the_named_cards_tax() {
+        for caster in [P0, P1] {
+            for (namer, tax) in NAMERS {
+                let mut state = named_on_casters_turn(caster, namer, "Vandalblast");
+                let ring = put(&mut state, caster.opponent(), "Sol Ring", Zone::Battlefield);
+                let blast = put(&mut state, caster, "Vandalblast", Zone::Hand);
+                pool(&mut state, caster, &[R], 3 + tax);
+                // One mana short of overload, only the targeted form is left.
+                let mut short = state.clone();
+                check_hand_offer(&mut short, blast, &[R], true);
+                assert!(matches!(next(&mut short), Decision::ChooseTargets { .. }));
+                let pending = short.engine.pending_cast.as_ref().unwrap();
+                assert_eq!(pending.mode_chosen, Some(0));
+
+                pool(&mut state, caster, &[], 1);
+                check_hand_offer(&mut state, blast, &[R], true);
+                choose_hand_form(&mut state, blast, 1);
+                resolve_paid_spell(&mut state, blast, Omen, (5 + u16::from(tax), true));
+                assert_eq!(zone(&state, ring), Zone::Graveyard);
+                assert_eq!(zone(&state, blast), Zone::Graveyard);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1484_a_face_down_or_transformed_spell_lacks_the_named_front() {
+        for caster in [P0, P1] {
+            for (namer, _) in NAMERS {
+                // A morph cast face down has no name. Lunarch Veteran cast
+                // with disturb has the name of its back face.
+                for (name, from, white, generic) in [
+                    ("Exalted Angel", Zone::Hand, 0, 3),
+                    ("Lunarch Veteran", Zone::Graveyard, 1, 1),
+                ] {
+                    let mut state = named_on_casters_turn(caster, namer, name);
+                    let spell = put(&mut state, caster, name, from);
+                    pool(&mut state, caster, &[W][..white], generic - 1);
+                    assert!(!castable(&mut state, spell), "{namer}: {name} is short");
+                    pool(&mut state, caster, &[], 1);
+                    cast(&mut state, spell, &[]);
+                    let spent = (white as u16 + u16::from(generic), white == 1);
+                    resolve_paid_spell(&mut state, spell, CastMethodV4::Alternative, spent);
+                    assert_eq!(zone(&state, spell), Zone::Battlefield);
+                }
             }
         }
     }
