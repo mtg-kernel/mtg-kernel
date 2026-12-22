@@ -375,7 +375,7 @@ mod positions {
     use mtg_kernel::event::{propose_and_commit, ProposedEvent};
     use mtg_kernel::ids::{ObjectId, PlayerId, StackItemId};
     use mtg_kernel::mana::ManaColor;
-    use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
+    use mtg_kernel::policy_surface_v5::{PolicyDecisionV5, PolicySurfaceV5};
     use mtg_kernel::state::{
         GameObject, GameState, ObjectStateV4, StackItem, StackItemKind, StackTargetContractV4,
         Step, Target, Zone,
@@ -428,6 +428,7 @@ mod positions {
         match zone {
             Zone::Hand => seat.hand.push(object),
             Zone::Battlefield => seat.battlefield.push(object),
+            Zone::Graveyard => seat.graveyard.push(object),
             _ => panic!("helper zone"),
         }
         object
@@ -787,6 +788,7 @@ mod positions {
     /// `payer`'s Lightning Bolt targets Llanowar Elves, which has ward from
     /// Hexing Squelcher. The ward triggers wait above the Bolt, and `payer`
     /// has priority.
+    #[derive(Clone)]
     struct SquelcherWard {
         state: GameState,
         payer: PlayerId,
@@ -925,6 +927,61 @@ mod positions {
             ward
         }
 
+        /// `player` casts `name` at their next priority, and it resolves with
+        /// `picks` as its targets and choices, in order.
+        fn resolve(&mut self, player: PlayerId, name: &str, colorless: u8, picks: &[ObjectId]) {
+            run_until(&mut self.state, priority_for(player));
+            let spell = put(&mut self.state, player, name, Zone::Hand);
+            pool(&mut self.state, player, &[ManaColor::U], colorless);
+            act_and_reload(&mut self.state, Action::CastSpell(spell));
+            let mut picks = picks.iter().map(|&pick| Target::Object(pick));
+            for _ in 0..20 {
+                let decision = next(&mut self.state);
+                let resolved = self.state.objects.get(spell).zone != Zone::Stack;
+                let action = match decision {
+                    Decision::CastSpellOrPass { .. } if resolved => {
+                        assert_eq!(picks.next(), None, "{name} never asked");
+                        return;
+                    }
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::ChooseTargets { .. } => Action::ChooseTarget(picks.next().unwrap()),
+                    Decision::ChooseEffectTargets { .. } => {
+                        Action::ChooseEffectTarget(picks.next().unwrap())
+                    }
+                    other => panic!("{name}: {other:?}"),
+                };
+                act_and_reload(&mut self.state, action);
+            }
+            panic!("{name} never resolved");
+        }
+
+        /// The ward payment, after the creature's owner answered with Snap on
+        /// it and then Brainstorm. They put back an Island and, as only they
+        /// know, either the creature or another Island.
+        fn after_brainstorm(&self, creature_put_back: bool) -> GameState {
+            let mut ward = self.clone();
+            let owner = ward.payer.opponent();
+            let zone = |ward: &Self| ward.state.objects.get(ward.elves).zone;
+            ward.resolve(owner, "Snap", 1, &[self.elves]);
+            assert_eq!(zone(&ward), Zone::Hand);
+            let library = &ward.state.players[owner.index()].library;
+            let (first, second) = (library[0], library[1]);
+            let (last, expected) = if creature_put_back {
+                (self.elves, Zone::Library)
+            } else {
+                (second, Zone::Hand)
+            };
+            ward.resolve(owner, "Brainstorm", 0, &[first, last]);
+            assert_eq!(zone(&ward), expected);
+            run_until(&mut ward.state, |_, decision| {
+                matches!(
+                    decision,
+                    Decision::ChooseEffectBoolean { .. } | Decision::ChooseEffectTargets { .. }
+                )
+            });
+            ward.state
+        }
+
         fn life(&self) -> i32 {
             self.state.players[self.payer.index()].life
         }
@@ -1026,6 +1083,58 @@ mod positions {
             for pay in [true, false] {
                 let at = format!("{grantor:?}, {payer:?}, pay {pay}");
                 check_payments(SquelcherWard::after(payer, grantor), pay, &at);
+            }
+        }
+    }
+
+    /// `payer`'s answers as each public function records them, with their
+    /// stable IDs.
+    fn payment_records(state: &GameState, payer: PlayerId) -> Vec<Value> {
+        let mut state = state.clone();
+        let mut surface = PolicySurfaceV5::new_with_engine_priority_v1();
+        let decision = surface.next_decision(&mut state).unwrap();
+        assert_eq!(decision.actor(&state), Some(payer));
+        let PolicyDecisionV5::Surface(shown) = &decision else {
+            panic!("expected the ward payment, got {decision:?}");
+        };
+        let offered =
+            mtg_kernel::rl::policy_legal_action_candidates_v5(&decision, &surface, &state).unwrap();
+        let original = mtg_kernel::rl::legal_action_candidates_v5(&decision, &state).unwrap();
+        let oldest = mtg_kernel::rl::legal_action_candidates_v1(shown, &state).unwrap();
+        let mut records: Vec<Value> = offered
+            .iter()
+            .chain(&original)
+            .map(|candidate| serde_json::to_value(&candidate.record).unwrap())
+            .collect();
+        records.extend(
+            oldest
+                .iter()
+                .map(|candidate| serde_json::to_value(&candidate.record).unwrap()),
+        );
+        records
+    }
+
+    /// The payer can't learn from their own answers where the creature is.
+    /// Each answer names it as it was when the ward triggered.
+    fn check_answers_hide_the_creature(mut ward: SquelcherWard, name: &str) {
+        let shown = card_stable(&ward.state, ward.elves);
+        assert_eq!(shown["zone"], "battlefield");
+        for public_shroud in [false, true] {
+            let at = format!("{name}, {:?}, public shroud {public_shroud}", ward.payer);
+            ward.state.public_shroud_v1 = public_shroud;
+            let [put_back, kept] = [true, false].map(|creature_put_back| {
+                let state = ward.after_brainstorm(creature_put_back);
+                let reloaded: GameState =
+                    serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+                let records = payment_records(&state, ward.payer);
+                assert_eq!(payment_records(&reloaded, ward.payer), records, "{at}");
+                records
+            });
+            assert_eq!(put_back, kept, "{at}");
+            // Two answers or more, from each of the three functions.
+            assert!(put_back.len() >= 6, "{at}: {put_back:?}");
+            for record in &put_back {
+                assert_eq!(record["semantic"]["source"], shown, "{at}");
             }
         }
     }
@@ -1215,6 +1324,38 @@ mod positions {
             );
             assert_eq!(ward.life(), life);
             assert_eq!(ward.state.objects.get(ward.bolt).zone, Zone::Graveyard);
+        }
+    }
+
+    #[test]
+    fn issue1604_payment_after_the_squelcher_died_hides_where_the_creature_went() {
+        for payer in [P0, P1] {
+            let ward = SquelcherWard::after(payer, Grantor::Dies);
+            check_answers_hide_the_creature(ward, "Llanowar Elves");
+        }
+    }
+
+    /// The same for printed wards that cost mana, life, a discarded card or
+    /// evidence.
+    #[test]
+    fn issue1604_every_ward_payment_hides_where_the_creature_went() {
+        for name in [
+            "Kappa Cannoneer",
+            "Sedgemoor Witch",
+            "Graveyard Trespasser",
+            "Axebane Ferox",
+        ] {
+            for payer in [P0, P1] {
+                let mut state = game();
+                state.active_player = payer;
+                state.priority_player = payer;
+                let creature = put(&mut state, payer.opponent(), name, Zone::Battlefield);
+                pool(&mut state, payer, &[], 4);
+                put(&mut state, payer, "Island", Zone::Hand);
+                put(&mut state, payer, "Myr Enforcer", Zone::Graveyard);
+                let ward = SquelcherWard::bolt_elves(state, payer, creature, creature, 1);
+                check_answers_hide_the_creature(ward, name);
+            }
         }
     }
 
