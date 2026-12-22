@@ -33,6 +33,10 @@ pub(super) const SHORT: (u64, u64) = (16, 16);
 struct Natural;
 
 impl GamePilot for Natural {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
         AttemptOutcome {
             decisions: 4,

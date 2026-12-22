@@ -4569,6 +4569,10 @@ fn controller_end_step(
         && crate::continuous_characteristics_v1::printed_abilities_active(state, source)
 }
 
+#[cfg(all(test, feature = "standard-magezero-fixtures"))]
+#[path = "controlled_boost_tests.rs"]
+mod controlled_boost_tests;
+
 /// Power and toughness this module's static abilities give `object`:
 /// Warleader's Call's and a solved Case of the Gateway Express's anthems,
 /// and the Construct token's "+1/+1 for each artifact you control".
@@ -4581,17 +4585,20 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
         return (0, 0);
     }
     let controller = live.controller;
-    let emblem_boost = if crate::engine::has_effective_subtype(state, object, Subtype::Ninja)
-        || crate::engine::has_effective_subtype(state, object, Subtype::NinjaAllCaps)
+    let emblems = ninja_emblems(state).map_or(0, |counts| counts[controller.index()]);
+    let emblem_boost = if emblems != 0
+        && (crate::engine::has_effective_subtype(state, object, Subtype::Ninja)
+            || crate::engine::has_effective_subtype(state, object, Subtype::NinjaAllCaps))
     {
-        i128::from(ninja_emblems(state).map_or(0, |counts| counts[controller.index()]))
+        i128::from(emblems)
     } else {
         0
     };
+    let construct = CARD_DEFS[live.card_def as usize].name == KARN_CONSTRUCT_TOKEN;
     let mut boost = (emblem_boost, emblem_boost);
     let mut artifacts = 0_i128;
     for &id in &state.players[controller.index()].battlefield {
-        if crate::engine::object_has_type(state, id, CardType::Artifact) {
+        if construct && crate::engine::object_has_type(state, id, CardType::Artifact) {
             artifacts += 1;
         }
         let name = CARD_DEFS[state.objects.get(id).card_def as usize].name;
@@ -4615,9 +4622,7 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
             boost.0 += 1;
         }
     }
-    if CARD_DEFS[live.card_def as usize].name == KARN_CONSTRUCT_TOKEN
-        && crate::continuous_characteristics_v1::printed_abilities_active(state, object)
-    {
+    if construct && crate::continuous_characteristics_v1::printed_abilities_active(state, object) {
         boost.0 += artifacts;
         boost.1 += artifacts;
     }
