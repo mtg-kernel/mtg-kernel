@@ -4017,7 +4017,9 @@ mod x_spells {
                 assert_eq!(state.objects.get(waiting).zone, Zone::Graveyard);
                 assert_eq!(phased_out(&state, elves), phases);
                 if phases {
-                    to_main_of(&mut state, owner);
+                    // Checked before Ephemerate rebounds and can blink them
+                    // again.
+                    run_until(&mut state, |state, _| !phased_out(state, elves));
                 }
                 if zone == Zone::Battlefield {
                     assert_in_play(&state, elves, owner, count);
