@@ -11,19 +11,26 @@ const files = [
   "./cards.json", "./assets.json", "./play.wasm.gz", "./basilisk-4.bin",
 ].map(path => new URL(path, self.registration.scope).href);
 
+// A failed update can leave its cache behind. The lock keeps the version in
+// charge from deleting that cache while a second try is filling it.
 self.addEventListener("install", event => {
-  event.waitUntil((async () => {
+  event.waitUntil(navigator.locks.request(prefix, async () => {
     const cache = await caches.open(key);
     await cache.addAll(files.map(url => new Request(url, { cache: "reload" })));
-  })());
+  }));
 });
 
 // Only the version in charge calls this. A newer version that is installing or
-// waiting has files here too, so leave everything until it takes over.
+// waiting has files here too, so leave everything until it takes over. A copy
+// of Play in a folder below this one can share the prefix, but its folder name
+// puts a slash in the rest of the name.
 async function removeOldFiles() {
-  const keys = await caches.keys();
-  if (self.registration.installing || self.registration.waiting) return;
-  await Promise.all(keys.filter(name => name.startsWith(prefix) && name !== key).map(name => caches.delete(name)));
+  await navigator.locks.request(prefix, { ifAvailable: true }, async lock => {
+    if (!lock || self.registration.installing || self.registration.waiting) return;
+    const old = (await caches.keys()).filter(name =>
+      name.startsWith(prefix) && name !== key && !name.slice(prefix.length).includes("/"));
+    await Promise.all(old.map(name => caches.delete(name)));
+  });
 }
 
 self.addEventListener("activate", event => {
@@ -35,9 +42,9 @@ self.addEventListener("activate", event => {
 
 self.addEventListener("fetch", event => {
   const request = event.request;
-  if (request.method !== "GET" || !files.includes(request.url)) return;
   // WebKit can put a waiting version in charge after a full browser restart
   // without an activate event, so check again whenever Play opens.
   if (request.mode === "navigate") event.waitUntil(removeOldFiles());
+  if (request.method !== "GET" || !files.includes(request.url)) return;
   event.respondWith((async () => (await (await caches.open(key)).match(request)) || fetch(request))());
 });

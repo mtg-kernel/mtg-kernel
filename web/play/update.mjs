@@ -27,8 +27,10 @@ const server = await serve(process.argv[2], (path, body) => {
 });
 const site = "http://127.0.0.1:" + server.address().port + "/mtg-kernel/";
 const play = site + "play/";
-const cache = number => "mtgk-play-" + play + "-release-" + number;
-const unrelated = { "someone-elses-cache": 1, ["mtgk-play-" + play + "beta/-release-1"]: 1 };
+const prefix = "mtgk-play-" + play + "-";
+const cache = number => prefix + "release-" + number;
+// The second name belongs to a copy of Play in the folder "-beta".
+const unrelated = { "someone-elses-cache": 1, [prefix + "beta/-release-1"]: 1 };
 
 const profile = await mkdtemp(join(tmpdir(), "play-update-"));
 const launch = () => engine.launchPersistentContext(profile, {
@@ -59,7 +61,7 @@ const holding = (...numbers) => ({ ...unrelated, ...Object.fromEntries(numbers.m
 async function settles(tab, expected, message) {
   const names = Object.keys(expected).sort();
   const current = () => tab.evaluate(async () => (await caches.keys()).sort());
-  for (let tries = 0; tries < 50 && !isDeepStrictEqual(await current(), names); tries++) {
+  for (let tries = 0; tries < 150 && !isDeepStrictEqual(await current(), names); tries++) {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
   assert.deepEqual(await current(), names, message);
@@ -81,19 +83,32 @@ async function resumesOffline(number) {
   await context.setOffline(false);
 }
 
-// Install the next release while the open tab keeps the current one in use.
+// Install the next release while the open tab keeps the current one in use. A
+// failed first try has left its cache behind. This tab stands in for another
+// one that is just removing that cache, so the install has to wait for it.
 async function publish(number) {
   release = number;
-  await page.evaluate(async () => {
+  await page.evaluate(async ({ lock, leftover }) => {
     const registration = await navigator.serviceWorker.getRegistration();
-    await registration.update();
-    const next = registration.installing || registration.waiting;
-    await new Promise(resolve => {
-      const check = () => { if (next.state === "installed") resolve(); };
+    await caches.open(leftover);
+    const next = await navigator.locks.request(lock, async () => {
+      await registration.update();
+      const worker = registration.installing || registration.waiting;
+      if (!worker) throw new Error("no update was found");
+      await new Promise(resolve => setTimeout(resolve, 2000));
+      await caches.delete(leftover);
+      return worker;
+    });
+    await new Promise((resolve, reject) => {
+      const check = () => {
+        if (next.state === "installed") resolve();
+        if (next.state === "redundant") reject(new Error("the update could not be installed"));
+      };
       next.addEventListener("statechange", check);
       check();
+      setTimeout(() => reject(new Error("the update is still " + next.state)), 60000);
     });
-  });
+  }, { lock: prefix, leftover: cache(number) });
   // The running game reloads on its own release. The waiting files stay.
   await page.reload();
   await resumes(number - 1);
@@ -134,10 +149,18 @@ try {
   await settles(page, holding(3), "the second release should go after a browser restart");
   await resumesOffline(3);
   assert.deepEqual(await stored(page), holding(3));
+
+  // Files that were left behind go whenever Play opens, also from a bookmark.
+  await page.evaluate(name => caches.open(name), cache(2));
+  await page.goto(play + "?from=bookmark");
+  await settles(page, holding(3), "files left behind should go when Play opens");
   assert.deepEqual(errors, []);
-  console.log(engine.name(), "update handover, browser restart, waiting update, saved game and offline files passed.");
+  console.log(engine.name(), "update handover, second try, browser restart, waiting update, saved game and offline files passed.");
 } finally {
-  await context?.close();
-  server.close();
-  await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  try {
+    await context?.close();
+  } finally {
+    server.close();
+    await rm(profile, { recursive: true, force: true, maxRetries: 5 });
+  }
 }
