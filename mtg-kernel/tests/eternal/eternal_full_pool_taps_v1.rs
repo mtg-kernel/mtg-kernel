@@ -8,11 +8,14 @@
 #![cfg(feature = "eternal-fixtures")]
 
 use mtg_kernel::card_def::{card_id_by_name, ManaSpendRestrictionDef, CARD_DEFS};
+use mtg_kernel::effect::{self, EffectOp, ExecCtx};
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor::{self, B, C, G, R, U, W};
 use mtg_kernel::rl::legal_action_candidates_v1;
-use mtg_kernel::state::{GameObject, GameState, ObjectLinkV4, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::state::{
+    AbilitySourceContractV4, GameObject, GameState, ObjectLinkV4, ObjectStateV4, Step, Target, Zone,
+};
 use mtg_kernel::surface_v2::{SurfaceAction, SurfaceDecision};
 
 const CUB: &str = "Badgermole Cub";
@@ -130,6 +133,15 @@ impl Game {
         eternal.vintage.robots.push(link);
     }
 
+    /// Turns a transforming permanent to its other face.
+    fn transform(&mut self, permanent: ObjectId) {
+        let mut ctx = ExecCtx::no_targets(permanent, self.player);
+        let contract = AbilitySourceContractV4::capture(&self.state, permanent);
+        ctx.ability_source_contract = Some(contract);
+        effect::execute(&EffectOp::TransformSourceInPlace, &ctx, &mut self.state);
+        assert_eq!(self.state.objects.get(permanent).v4.face_index, 1);
+    }
+
     /// Casts a permanent spell with exactly `mana`, and lets it resolve.
     fn cast(&mut self, name: &str, mana: &[(ManaColor, u8)]) {
         let spell = self.put_for(self.player, name, Zone::Hand);
@@ -166,6 +178,20 @@ impl Game {
             .iter()
             .map(|unit| {
                 assert_eq!(unit.restriction, ManaSpendRestrictionDef::LegendarySpell);
+                unit.color
+            })
+            .collect()
+    }
+
+    /// The colors of the mana outside the ordinary pool, all from `source`.
+    fn moved(&self, source: ObjectId) -> Vec<ManaColor> {
+        let units = &self.state.players[self.player.index()]
+            .restricted_mana_pool
+            .0;
+        units
+            .iter()
+            .map(|unit| {
+                assert_eq!(unit.source.object, source);
                 unit.color
             })
             .collect()
@@ -590,7 +616,8 @@ fn issue1683_a_larger_amount_needs_room_for_the_added_green_too() {
 }
 
 /// Fanatic of Rhonas makes {G}, or {G}{G}{G}{G} beside a creature with power
-/// 4. The action for the four names {C}.
+/// 4. The action for the four names {C}. At 253 green the four have no room by
+/// themselves, so then, as without a Cub, the action for {G} names no color.
 #[test]
 fn issue1683_an_additional_ability_with_a_fixed_amount_counts_the_cub() {
     for mut game in games() {
@@ -600,10 +627,15 @@ fn issue1683_an_additional_ability_with_a_fixed_amount_counts_the_cub() {
         let one = (G, vec![(G, 2)]);
         let four = (C, vec![(G, 5)]);
         check_colors(&game, fanatic, &[(G, 250)], &[one.clone(), four]);
-        for green in [251, 253] {
-            check_colors(&game, fanatic, &[(G, green)], std::slice::from_ref(&one));
-        }
+        check_colors(&game, fanatic, &[(G, 251)], &[one]);
         check_colors(&game, fanatic, &[(G, 254)], &[]);
+
+        game.set_mana(&[(G, 253)]);
+        let only = Action::ActivateManaAbility(fanatic);
+        assert_eq!(game.taps(fanatic), [only.clone()]);
+        game.act(only);
+        assert_eq!(game.mana(), pool(&[(G, 255)]));
+        game.next();
     }
 }
 
@@ -724,6 +756,106 @@ fn issue1683_restricted_mana_needs_room_only_for_the_added_green() {
         game.put(CUB);
         restricted(game.check(halfling, &[(G, 254)], &rows(1)));
         game.check(halfling, &[(G, 255)], &[]);
+    }
+}
+
+/// The mana of these sources moves from the ordinary pool to the restricted one
+/// before other permanents add theirs. So the two need room one after the
+/// other: first the source's own mana, then the added mana. They make {C}, and
+/// what is added is {G}.
+#[test]
+fn issue1683_colorless_mana_that_moves_out_needs_its_own_room() {
+    for mut game in games() {
+        let workshop = game.put("Mishra's Workshop");
+        game.enchant(GROWTH, workshop);
+        let stone = game.put("The Mightstone and Weakstone");
+        let token = game.put("Powerstone Token");
+        game.make_robot(stone);
+        game.make_robot(token);
+        game.put(CUB);
+        for (source, own) in [(workshop, 3), (stone, 2), (token, 1)] {
+            let fits = [(C, 255 - own), (G, 254)];
+            let action = Action::ActivateManaAbility(source);
+            let played = game.check(source, &fits, &[(action, vec![(G, 1)])]);
+            assert_eq!(played[0].moved(source), vec![C; usize::from(own)]);
+            check_single(&game, source, &[(C, 255 - own + 1)], None);
+            check_single(&game, source, &[(G, 255)], None);
+        }
+    }
+}
+
+/// Barracks of the Thousand's {W} moves out in the same way, so that casting
+/// with it can be seen. Yavimaya makes the Barracks a Forest for Utopia
+/// Sprawl, and gives it a {G} tap whose mana stays.
+#[test]
+fn issue1683_barracks_of_the_thousand_makes_room_for_the_added_white() {
+    for mut game in games() {
+        game.put("Yavimaya, Cradle of Growth");
+        let barracks = game.put("Thousand Moons Smithy");
+        game.transform(barracks);
+        let try_all = |game: &Game, white: u8, colors: &[ManaColor], added: u8| {
+            let rows: Vec<(Action, Mana)> = colors
+                .iter()
+                .map(|&color| {
+                    let action = Action::ActivateManaAbilityChoice(barracks, color);
+                    (action, vec![(G, u8::from(color == G)), (W, added)])
+                })
+                .collect();
+            let played = game.check(barracks, &[(W, white)], &rows);
+            for (&color, played) in colors.iter().zip(played) {
+                let own = if color == W { vec![W] } else { vec![] };
+                assert_eq!(played.moved(barracks), own, "{white}, {color:?}");
+            }
+        };
+        // Its own {W} needs room for a moment. With no room, the action
+        // for the last color left names no color.
+        try_all(&game, 254, &[W, G], 0);
+        game.set_mana(&[(W, 255)]);
+        assert_eq!(game.taps(barracks), [Action::ActivateManaAbility(barracks)]);
+        // Then only the added {W} does.
+        game.sprawl(barracks, W);
+        try_all(&game, 254, &[W, G], 1);
+        try_all(&game, 255, &[], 1);
+        game.sprawl(barracks, W);
+        try_all(&game, 253, &[W, G], 2);
+        try_all(&game, 254, &[], 2);
+    }
+}
+
+/// Great Hall of the Biblioplex pays 1 life for a color, and that mana moves
+/// out too. Its {C} stays.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1683_popular_great_hall_makes_room_for_the_added_green() {
+    for mut game in games() {
+        let hall = game.put("Great Hall of the Biblioplex");
+        let try_all = |game: &Game, green: u8, colors: &[ManaColor], added: u8| {
+            let rows: Vec<(Action, Mana)> = colors
+                .iter()
+                .map(|&color| {
+                    let action = Action::ActivateManaAbilityChoice(hall, color);
+                    (action, vec![(C, u8::from(color == C)), (G, added)])
+                })
+                .collect();
+            let played = game.check(hall, &[(G, green)], &rows);
+            for (&color, played) in colors.iter().zip(played) {
+                let own = if color == C { vec![] } else { vec![color] };
+                assert_eq!(played.moved(hall), own, "{green}, {color:?}");
+                let paid = i32::from(color != C);
+                assert_eq!(played.life(), game.life() - paid, "{green}, {color:?}");
+            }
+        };
+        let all = [C, W, U, B, R, G];
+        // Its own {G} needs room for a moment.
+        try_all(&game, 254, &all, 0);
+        try_all(&game, 255, &[C, W, U, B, R], 0);
+        // Then only the added {G} does.
+        game.enchant(GROWTH, hall);
+        try_all(&game, 254, &all, 1);
+        try_all(&game, 255, &[], 1);
+        game.enchant(GROWTH, hall);
+        try_all(&game, 253, &all, 2);
+        try_all(&game, 254, &[], 2);
     }
 }
 
