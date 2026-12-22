@@ -647,16 +647,6 @@ fn active_cubs(state: &GameState, player: PlayerId) -> impl Iterator<Item = Obje
         .filter(move |&id| active_named(state, id, BADGERMOLE_CUB))
 }
 
-/// Every Cub on the battlefield or in exile, with or without its ability. No
-/// others can add {G} during a payment, even if a payer brings some back.
-pub(crate) fn possible_cubs(state: &GameState) -> usize {
-    let battlefields = state.players.iter().flat_map(|seat| &seat.battlefield);
-    battlefields
-        .chain(&state.exile)
-        .filter(|&&id| definition_name(state, id) == Some(BADGERMOLE_CUB))
-        .count()
-}
-
 pub(crate) fn badgermole_mana(state: &GameState, source: ObjectId) -> usize {
     if !cfg!(feature = "eternal-fixtures") {
         return 0;

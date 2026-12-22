@@ -1,6 +1,11 @@
 //! Mana replacements change production, but the player still chooses the
 //! ability whose cost, restrictions and tap observers apply.
 use super::*;
+use crate::eternal_cube_c9a_v1::BADGERMOLE_CUB;
+use crate::eternal_cube_c9c_v1::NISSA;
+use crate::eternal_e9b_v1::WILD_GROWTH;
+use crate::eternal_pauper_e6b_v1::UTOPIA_SPRAWL;
+use crate::state::GameObject;
 use card_def::ManaSpendRestrictionDef as Restriction;
 use ReplacedManaAbilityV1::{Printed, Restricted};
 
@@ -167,17 +172,21 @@ fn projected_creature_cost(
     })
 }
 
-fn can_return_cards(state: &GameState, victim: ObjectId) -> bool {
+/// How many cards can return from exile when `victim` leaves.
+fn returnable_cards(state: &GameState, victim: ObjectId) -> usize {
     let generation = state.objects.get(victim).zone_change_count;
-    state.engine.linked_exile_records.iter().any(|record| {
+    let linked = state.engine.linked_exile_records.iter().filter(|record| {
         record.source.source == victim && record.source.zone_change_count == generation
-    }) || crate::eternal_legacy_e8a_v1::read_state(state).is_some_and(|e8a| {
-        e8a.cloak_exiles.iter().any(|record| {
+    });
+    let cloaked = crate::eternal_legacy_e8a_v1::read_state(state).map_or(0, |e8a| {
+        let records = e8a.cloak_exiles.iter().filter(|record| {
             record.to_battlefield
                 && record.source.object == victim
                 && record.source.zone_change_count == generation
-        })
-    })
+        });
+        records.count()
+    });
+    linked.count() + cloaked
 }
 
 // Run the same payment on a disposable world. Merely removing the victim
@@ -211,7 +220,7 @@ fn sacrifices(
         .into_iter()
         .filter_map(|victim| {
             let mut selectors = ManaColorSetV1::new();
-            if !cost.preview_all && !can_return_cards(state, victim) {
+            if !cost.preview_all && returnable_cards(state, victim) == 0 {
                 for &color in cost.colors {
                     selectors.push(color);
                 }
@@ -492,44 +501,80 @@ pub(super) fn sacrificed_tap_bonus(
     player: PlayerId,
     source: ObjectId,
 ) -> [usize; 6] {
-    if crate::eternal_cube_c9a_v1::possible_cubs(state) == 0
+    let no_cubs = face_up(state, BADGERMOLE_CUB).next().is_none();
+    if (no_cubs && returnable_cards(state, source) == 0)
         || !object_has_type(state, source, CardType::Creature)
     {
         return [0; 6];
     }
-    let mut bonus = [0; 6];
-    bonus[ManaColor::G.pool_index()] = cubs_after_sacrifice(state, player, source);
-    bonus
-}
-
-/// How many of `player`'s Cubs have their ability once `source` is
-/// sacrificed for its own mana.
-pub(super) fn cubs_after_sacrifice(state: &GameState, player: PlayerId, source: ObjectId) -> usize {
     let after = preview_sacrifice(state, source, source);
-    let after = after.as_ref().unwrap_or(state);
-    crate::eternal_cube_c9a_v1::badgermole_sacrifice_mana(after, player, source)
+    departed_tap_bonus(state, after.as_ref().unwrap_or(state), player, source)
 }
 
-/// Whether green mana might not fit during a payment with at most `taps`
-/// taps, if every Cub that could be there adds {G} to each. `sources` are the
-/// ones that are only tapped.
-pub(super) fn cubs_may_overflow(
+/// Whether the green pool surely has room for the {G} of Badgermole Cubs for
+/// each of `treasures`, with all the other mana this payment adds (#1619).
+///
+/// It uses only what every player can see. A payer that leaves can bring back
+/// the cards it exiled and end the loss of abilities it caused, which can make
+/// another payer a creature. So every payer counts as a creature, every
+/// face-up Cub adds {G}, and so does every card that can come back. Those
+/// cards are only counted, never read.
+pub(super) fn cub_mana_surely_fits(
     state: &GameState,
     player: PlayerId,
-    sources: &[mana::ManaSource],
-    taps: usize,
+    ordinary: &mana::PaymentPlan,
+    treasures: &[(ObjectId, ManaColor)],
 ) -> bool {
-    let cubs = crate::eternal_cube_c9a_v1::possible_cubs(state);
+    let payers = treasures.iter().chain(&ordinary.taps);
+    let returning = payers.map(|&(id, _)| returnable_cards(state, id));
+    let cubs = face_up(state, BADGERMOLE_CUB).count() + returning.sum::<usize>();
     if cubs == 0 {
-        return false;
+        // No {G} to make room for. This is the same payment either way.
+        return true;
     }
-    let green = ManaColor::G.pool_index();
-    let own = sources.iter().map(|source| {
-        let bonus = crate::eternal_pauper_e6b_v1::tap_bonus(state, source.id, true);
-        usize::from(source.yield_per_tap) + bonus[green]
+    let cap = usize::from(u8::MAX);
+    let green = ManaColor::G;
+    let mut pool = usize::from(state.players[player.index()].mana_pool[green.pool_index()]);
+    for &(_, color) in treasures {
+        // The Treasure's own mana is spent after the Cubs' {G} is added.
+        if pool + usize::from(color == green) + cubs > cap {
+            return false;
+        }
+        pool += cubs;
+    }
+    let nissas = face_up(state, NISSA).count();
+    for &(id, color) in &ordinary.taps {
+        if color == green {
+            pool += usize::from(ordinary.tap_amount(id));
+        }
+        pool += cubs + nissas + green_auras(state, id);
+    }
+    pool + usize::from(ordinary.surplus[green.pool_index()]) <= cap
+}
+
+/// The face-up permanents named `name`, with or without their abilities.
+fn face_up<'a>(state: &'a GameState, name: &'a str) -> impl Iterator<Item = &'a GameObject> {
+    let battlefields = state.players.iter().flat_map(|seat| &seat.battlefield);
+    battlefields
+        .map(move |&id| state.objects.get(id))
+        .filter(move |live| {
+            live.v4.face_down_v1.is_none()
+                && card_def::CARD_DEFS[usize::from(live.card_def)].name == name
+        })
+}
+
+/// The Auras on `land` that add {G} when it is tapped for mana.
+fn green_auras(state: &GameState, land: ObjectId) -> usize {
+    let host = Some(ObjectLinkV4 {
+        object: land,
+        zone_change_count: state.objects.get(land).zone_change_count,
     });
-    let floating = state.players[player.index()].mana_pool[green];
-    usize::from(floating) + own.sum::<usize>() + taps * cubs > usize::from(u8::MAX)
+    let sprawls =
+        face_up(state, UTOPIA_SPRAWL).filter(|sprawl| sprawl.v4.chosen_color == Some(ManaColor::G));
+    face_up(state, WILD_GROWTH)
+        .chain(sprawls)
+        .filter(|aura| aura.v4.attached_to == host)
+        .count()
 }
 
 impl Tap {

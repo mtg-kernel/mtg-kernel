@@ -13036,11 +13036,7 @@ fn payable_activation_cost_object_candidates(
 /// Deterministic mana-solver bridge for resolution-time optional payments.
 /// The owned color list lives in serializable `EffectOp` state; this helper
 /// materializes the borrowed `Cost` shape used by the ordinary cast payer.
-#[derive(Clone)]
 struct EffectManaPlan {
-    /// Floating mana that this cost spends before the first Treasure, to make
-    /// room for the mana that Treasures leave. `ordinary` no longer has it.
-    first: [u8; 6],
     ordinary: mana::PaymentPlan,
     treasures: Vec<(ObjectId, mana::ManaColor)>,
 }
@@ -13065,17 +13061,10 @@ fn effect_mana_plan(
         mana::can_pay_owned_from_sources(&pips, generic, player, state, &sources, nonartifact_cast)
     {
         return Some(EffectManaPlan {
-            first: [0; 6],
             ordinary,
             treasures: vec![],
         });
     }
-    #[cfg(feature = "eternal-fixtures")]
-    let (crowded, first_treasure) = {
-        let taps = pips.len() + usize::from(generic);
-        let crowded = replaced_mana_v1::cubs_may_overflow(state, player, &sources, taps);
-        (crowded, sources.len())
-    };
     let mut treasure_ids = Vec::new();
     for &id in &state.players[player.index()].battlefield {
         if sources.iter().any(|source| source.id == id) {
@@ -13102,7 +13091,8 @@ fn effect_mana_plan(
         {
             continue;
         }
-        // Whether Badgermole Cub's {G} fits too depends on the whole payment.
+        // Badgermole Cub's {G} is no reason to leave a color out. Whether it
+        // surely fits is decided when the plan is paid (#1619).
         let mut choices = ManaColorSetV1::new();
         mana_ability_choices_into(player, id, state, &mut choices, OutputRoomV1::Ignored);
         if choices.is_empty() {
@@ -13117,14 +13107,6 @@ fn effect_mana_plan(
             granted_colors: 0,
             #[cfg(feature = "popular-202612-fixtures")]
             tablet_double: false,
-        });
-    }
-    // A Treasure that brings a Cub back makes each one after it add {G} too.
-    // Where that might not fit, such Treasures go last (#1619).
-    #[cfg(feature = "eternal-fixtures")]
-    if crowded {
-        sources[first_treasure..].sort_by_cached_key(|treasure| {
-            replaced_mana_v1::cubs_after_sacrifice(state, player, treasure.id)
         });
     }
     let plan = mana::can_pay_owned_from_sources(
@@ -13145,44 +13127,10 @@ fn effect_mana_plan(
             ordinary.taps.push((id, color));
         }
     }
-    #[cfg_attr(not(feature = "eternal-fixtures"), allow(unused_mut))]
-    let mut plan = EffectManaPlan {
-        first: [0; 6],
+    Some(EffectManaPlan {
         ordinary,
         treasures,
-    };
-    // The planner sets its flag when everything fits only after the floating
-    // mana is spent. If the Treasures need that room, spend it before them.
-    // It is part of this cost either way (#1619).
-    #[cfg(feature = "eternal-fixtures")]
-    if (crowded || plan.ordinary.tap_bonus_needs_wide_commit)
-        && !payment_completes(state, player, &plan)
-    {
-        let pool = state.players[player.index()].mana_pool;
-        for (index, used) in plan.ordinary.pool_used.iter_mut().enumerate() {
-            plan.first[index] = pool[index].min(*used);
-            *used -= plan.first[index];
-        }
-        if !payment_completes(state, player, &plan) {
-            return None;
-        }
-    }
-    Some(plan)
-}
-
-/// Whether `plan` can be paid to its end. This pays it on a copy, because
-/// each sacrificed Treasure can change what the next one adds.
-#[cfg(feature = "eternal-fixtures")]
-fn payment_completes(state: &GameState, player: PlayerId, plan: &EffectManaPlan) -> bool {
-    let mut copy = state.clone();
-    let paid = crate::step_bound_v1::PreviewMeterV1::detached().run(&mut copy, |copy| {
-        commit_effect_mana_plan(player, plan.clone(), copy)
-    });
-    match paid {
-        Ok(paid) => paid && copy.engine.halted.is_none(),
-        // The real payment reports its own crossing.
-        Err(_) => true,
-    }
+    })
 }
 
 pub(crate) fn can_pay_effect_mana(
@@ -13236,9 +13184,8 @@ pub(crate) fn pay_effect_cast_mana(
 
 /// A crossing in a Treasure's activation (its tap, sacrifice or mana) ends
 /// the payment there: the unit that activation would have added is not
-/// consumed, and no later Treasure or pool mana is spent. Only floating mana
-/// that had to make room for the Treasures is already gone (#1619). A
-/// crossing in the pool payment is returned too, never reported as paid.
+/// consumed, and no later Treasure or pool mana is spent. A crossing in the
+/// pool payment is returned too, never reported as paid.
 fn pay_effect_mana_v1(
     player: PlayerId,
     colored: &[mana::ManaColor],
@@ -13249,26 +13196,32 @@ fn pay_effect_mana_v1(
     let Some(plan) = effect_mana_plan(player, colored, generic, state, nonartifact_cast) else {
         return Ok(false);
     };
-    commit_effect_mana_plan(player, plan, state)
-}
-
-/// Commits `plan` on the state it was made for, as `pay_effect_mana_v1`
-/// documents.
-fn commit_effect_mana_plan(
-    player: PlayerId,
-    plan: EffectManaPlan,
-    state: &mut GameState,
-) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
-    // Spending floating mana writes no event, here as in `pay_plan`.
-    let floating = &mut state.players[player.index()].mana_pool;
-    for (amount, spent) in floating.iter_mut().zip(plan.first) {
-        *amount -= spent;
-    }
+    // Decided once, before anything changes. The offer doesn't depend on it.
+    #[cfg(feature = "eternal-fixtures")]
+    let cubs_fit =
+        replaced_mana_v1::cub_mana_surely_fits(state, player, &plan.ordinary, &plan.treasures);
     for (id, color) in plan.treasures {
         // Use the real printed tap/sacrifice activation and committed events.
         // Resolution remains atomic: queued triggers/SBAs wait for completion.
-        let activated =
-            activate_mana_ability_for_with_checkpoint(state, player, id, color, &[], false);
+        #[cfg(feature = "eternal-fixtures")]
+        let activation = if cubs_fit {
+            ManaActivationV1::Ordinary
+        } else {
+            ManaActivationV1::WithoutCubs
+        };
+        #[cfg(not(feature = "eternal-fixtures"))]
+        let activation = ManaActivationV1::Ordinary;
+        let activated = crate::step_bound_v1::with_processing_object_v1(state, id, |state| {
+            activate_mana_ability_for_with_checkpoint_scoped(
+                state,
+                player,
+                id,
+                color,
+                &[],
+                false,
+                activation,
+            )
+        });
         crate::step_bound_v1::crossed_v1(state)?;
         if activated.is_err() {
             return Ok(false);
@@ -21505,6 +21458,10 @@ fn activate_granted_tap_v1(
 enum ManaActivationV1 {
     Ordinary,
     Replaced(ReplacedManaAbilityV1),
+    /// Pays for an effect that has no sure room for the {G} of Badgermole
+    /// Cubs, so they add none for this source (#1619).
+    #[cfg(feature = "eternal-fixtures")]
+    WithoutCubs,
     #[cfg(feature = "popular-202612-fixtures")]
     TabletDouble,
 }
@@ -21519,7 +21476,15 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     activation: ManaActivationV1,
 ) -> Result<(), String> {
     let mut raw = ManaColorSetV1::new();
-    let room = OutputRoomV1::Required;
+    #[cfg(feature = "eternal-fixtures")]
+    let without_cubs = matches!(activation, ManaActivationV1::WithoutCubs);
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let without_cubs = false;
+    let room = if without_cubs {
+        OutputRoomV1::Ignored
+    } else {
+        OutputRoomV1::Required
+    };
     available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw, room);
     // Preserve the chosen ability for costs, restrictions and use counts.
     // Replace only its production, before any independent mana triggers.
@@ -21885,7 +21850,8 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
 
         #[cfg(feature = "eternal-fixtures")]
         if amount > 0 || bundle.as_ref().is_some_and(|colors| !colors.is_empty()) {
-            creature_tapped = mana_ability_taps_source(definition, rich.cost)
+            creature_tapped = !without_cubs
+                && mana_ability_taps_source(definition, rich.cost)
                 && object_has_type(state, source, CardType::Creature);
         }
 
