@@ -1066,7 +1066,7 @@ fn become_absorbing_copy(
     let copied_card = &CARD_DEFS[usize::from(copied_def)];
     let copied_color_mask = mana_colors_mask(copied_card.colors_for_face(copied_face));
     let copied_adds_artifact = crate::eternal_cube_c8b_v1::adds_artifact(state, target)
-        || crate::eternal_vintage_v1::active_copy(state, target)
+        || crate::eternal_vintage_v1::adds_artifact(state, target)
         || absorbing_copy_adds_artifact(state, target);
     let mut copied_subtypes: Vec<u16> = copied_card
         .subtypes_for_face(copied_face)

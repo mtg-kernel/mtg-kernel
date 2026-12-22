@@ -1072,17 +1072,8 @@ pub(crate) fn active_copy_mods(state: &GameState, object: ObjectId) -> Option<C8
         zone_change_count: live.zone_change_count,
     };
     // Only the newest copy's exceptions apply.
-    let covered = match crate::copy_order_v1::top(state, object) {
-        Some(top) => top != CopyKindV1::Saheeli,
-        None => {
-            !has_saheeli_copy_link(state, link)
-                && crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object)
-        }
-    };
-    if covered {
-        return None;
-    }
     current_copy_mods(state, link)
+        .filter(|_| !crate::copy_order_v1::covers_entry_copy(state, object))
 }
 
 /// Whether `object` has `CardType::Artifact` added in Layer 1 by a C8b copy
@@ -1468,10 +1459,7 @@ pub(crate) fn unattach_illegal_bestow(state: &mut GameState) -> bool {
                 .attachments
                 .retain(|attachment| *attachment != id);
         }
-        let aura_link = live_link(state, id);
-        let extra = current_copy_mods(state, aura_link)
-            .map(|mods| mods.added_subtypes)
-            .unwrap_or_default();
+        let extra = copy_added_subtypes(state, id);
         let live = state.objects.get_mut(id);
         live.v4.attached_to = None;
         let def = &CARD_DEFS[usize::from(live.card_def)];

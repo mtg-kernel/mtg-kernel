@@ -1459,6 +1459,12 @@ pub(crate) fn active_copy(state: &GameState, object: ObjectId) -> bool {
     active_copy_index(state, object).is_some()
 }
 
+/// Whether `object` is an artifact because it entered as Phyrexian
+/// Metamorph's copy, and no newer copy covers that.
+pub(crate) fn adds_artifact(state: &GameState, object: ObjectId) -> bool {
+    active_copy(state, object) && !crate::copy_order_v1::covers_entry_copy(state, object)
+}
+
 /// A copy leaving the battlefield stops being a copy first, so it arrives
 /// in its new zone as its own card.
 pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId) {
@@ -1550,9 +1556,7 @@ pub(crate) fn has_type_override(
         || vintage.robots.contains(&link);
     match card_type {
         CardType::Creature if animated => Some(true),
-        CardType::Artifact if animated || vintage.copies.iter().any(|copy| copy.host == link) => {
-            Some(true)
-        }
+        CardType::Artifact if animated || adds_artifact(state, object) => Some(true),
         _ => None,
     }
 }

@@ -191,6 +191,19 @@ pub(crate) fn curie_copy_is_newest(state: &GameState, object: ObjectId) -> Optio
     Some(copies(state, object)?.last() == Some(&CopyKindV1::Curie))
 }
 
+/// Whether a newer copy hides that `object` entered the battlefield as a copy.
+/// Saheeli's copy doesn't count: what she adds is saved in the same place.
+pub(crate) fn covers_entry_copy(state: &GameState, object: ObjectId) -> bool {
+    match copies(state, object) {
+        Some(copies) => copies
+            .last()
+            .is_some_and(|&newest| newest != CopyKindV1::Saheeli),
+        // An older save without the order: only Absorbing Man's copy hides it,
+        // as before.
+        None => crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object),
+    }
+}
+
 /// The definition beneath every copy in `host`'s row, if it has one.
 pub(crate) fn lowest_printing(state: &GameState, host: ObjectLinkV4) -> Option<u16> {
     let lowest = *row(state, host)?.copies.first()?;

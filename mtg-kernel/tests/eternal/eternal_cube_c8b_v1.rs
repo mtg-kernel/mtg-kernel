@@ -4616,3 +4616,264 @@ fn cube_copies_planeswalker_uses_stages_and_an_equipments_ability() {
         });
     }
 }
+
+// ---- A newer copy over a permanent that entered as a copy -------------------------------
+
+/// `actor`'s main phase. Nissa, Who Shakes the World has made their `land` a
+/// 3/3 creature. Returns Nissa and the land.
+fn with_animated_land(actor: PlayerId, land: &str) -> (GameState, ObjectId, ObjectId) {
+    let mut state = main_phase_of(actor);
+    let nissa = put(&mut state, actor, "Nissa, Who Shakes the World", Zone::Hand);
+    pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 3);
+    cast(&mut state, nissa, &[]);
+    settled(&mut state);
+    let land = put(&mut state, actor, land, Zone::Battlefield);
+    nissa_animates(&mut state, nissa, land);
+    (state, nissa, land)
+}
+
+/// Nissa's +1 on `land`, which has no counters yet.
+fn nissa_animates(state: &mut GameState, nissa: ObjectId, land: ObjectId) {
+    activate(state, nissa, 0, &[Target::Object(land)]);
+    settled(state);
+    assert_eq!(zone(state, land), Zone::Battlefield);
+    assert_eq!(state.objects.get(land).counters.plus1_plus1, 3);
+    assert_eq!(power_toughness(state, land), (3, 3));
+    assert!(has_type(state, land, CardType::Creature));
+    assert!(has_subtype(state, land, Subtype::Elemental));
+}
+
+/// `actor`'s new Liquimetal Coating targets `object`.
+fn coating_targets(state: &mut GameState, actor: PlayerId, object: ObjectId) {
+    let coating = put(state, actor, "Liquimetal Coating", Zone::Battlefield);
+    activate(state, coating, 0, &[Target::Object(object)]);
+    settled(state);
+}
+
+/// `host` shows Thespian's Stage or Shifting Woodland, and its ability makes
+/// it a Volcanic Island.
+fn becomes_volcanic_island(state: &mut GameState, actor: PlayerId, host: ObjectId) {
+    let island = "Volcanic Island";
+    if state.objects.get(host).card_def == id("Thespian's Stage") {
+        let island = put(state, actor.opponent(), island, Zone::Battlefield);
+        pool(state, actor, &[], 2);
+        activate(state, host, 0, &[Target::Object(island)]);
+        settled(state);
+    } else {
+        for card in ["Lightning Bolt", "Baleful Strix"] {
+            put(state, actor, card, Zone::Graveyard);
+        }
+        let island = put(state, actor, island, Zone::Graveyard);
+        woodland_becomes(state, actor, host, island);
+    }
+    is_plain_volcanic_island(state, host);
+}
+
+fn is_plain_volcanic_island(state: &GameState, object: ObjectId) {
+    assert_eq!(zone(state, object), Zone::Battlefield);
+    assert_eq!(state.objects.get(object).card_def, id("Volcanic Island"));
+    assert_eq!(engine::effective_name(state, object), "Volcanic Island");
+    assert!(!has_type(state, object, CardType::Artifact));
+    assert!(!has_type(state, object, CardType::Creature));
+}
+
+/// The games of #1576. Phantasmal Image copies a land that Nissa animated and
+/// uses its ability to become a Volcanic Island. That copy doesn't have
+/// Image's sacrifice ability, and neither has a copy of it. Stage's copy has
+/// no end. After Woodland's copy ends, Image's ability is back.
+#[test]
+fn cube_copies_newer_copy_hides_phantasmal_images_sacrifice() {
+    for (actor, model) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| ["Thespian's Stage", "Shifting Woodland"].map(|model| (actor, model)))
+    {
+        let (mut state, nissa, land) = with_animated_land(actor, model);
+        let image = put(&mut state, actor, "Phantasmal Image", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        cast(&mut state, image, &[]);
+        settle_option(&mut state, 1);
+        assert_eq!(state.objects.get(image).card_def, id(model));
+        assert!(!has_type(&state, image, CardType::Creature));
+        let is_sacrificed = |state: &mut GameState| {
+            coating_targets(state, actor, image);
+            assert_eq!(zone(state, image), Zone::Graveyard, "{actor:?} {model}");
+            assert_eq!(state.objects.get(image).card_def, id("Phantasmal Image"));
+        };
+        // Only Image's own copy.
+        is_sacrificed(&mut state.clone());
+
+        becomes_volcanic_island(&mut state, actor, image);
+        live_and_reloaded(state, |state| {
+            coating_targets(state, actor, image);
+            assert_eq!(zone(state, image), Zone::Battlefield, "{actor:?} {model}");
+            to_next_main(state, actor);
+            if model == "Shifting Woodland" {
+                assert_eq!(state.objects.get(image).card_def, id(model));
+                is_sacrificed(state);
+                return;
+            }
+            is_plain_volcanic_island(state, image);
+            state.objects.get_mut(image).tapped = true;
+            nissa_animates(state, nissa, image);
+            assert!(!state.objects.get(image).tapped);
+            assert!(!has_subtype(state, image, Subtype::Illusion));
+
+            // Saheeli's copy of the land has only what the land has now.
+            let saheeli = put(state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+            pool(state, actor, &[ManaColor::U, ManaColor::R], 1);
+            cast(state, saheeli, &[]);
+            settled(state);
+            let stone = put(state, actor, "Mind Stone", Zone::Battlefield);
+            saheeli_copies(state, saheeli, stone, image);
+            coating_targets(state, actor, stone);
+            assert_eq!(zone(state, stone), Zone::Battlefield, "{actor:?}");
+
+            event::propose_and_commit(state, ProposedEvent::zone_change(image, Zone::Graveyard));
+            assert_eq!(state.objects.get(image).card_def, id("Phantasmal Image"));
+            assert_eq!(state.objects.get(land).card_def, id(model));
+        });
+    }
+}
+
+/// Phyrexian Metamorph is an artifact while it shows the land it entered as.
+/// Once that land's ability makes it a Volcanic Island, it is no artifact,
+/// until Woodland's copy ends.
+#[test]
+fn cube_copies_newer_copy_hides_that_metamorph_is_an_artifact() {
+    for (actor, model) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| ["Thespian's Stage", "Shifting Woodland"].map(|model| (actor, model)))
+    {
+        let (mut state, _, land) = with_animated_land(actor, model);
+        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 3);
+        cast(&mut state, metamorph, &[]);
+        settle_choosing(&mut state, land);
+        shows(&state, actor, metamorph, model);
+        becomes_volcanic_island(&mut state, actor, metamorph);
+        live_and_reloaded(state, |state| {
+            is_plain_volcanic_island(state, metamorph);
+            to_next_main(state, actor);
+            if model == "Shifting Woodland" {
+                shows(state, actor, metamorph, model);
+            } else {
+                is_plain_volcanic_island(state, metamorph);
+            }
+            let dies = ProposedEvent::zone_change(metamorph, Zone::Graveyard);
+            event::propose_and_commit(state, dies);
+            assert_eq!(
+                state.objects.get(metamorph).card_def,
+                id("Phyrexian Metamorph")
+            );
+        });
+    }
+}
+
+/// `actor` casts Superior Spider-Man, who enters as a copy of the Baleful
+/// Strix in their graveyard.
+fn spider_man_as_strix(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    put(state, actor, "Baleful Strix", Zone::Graveyard);
+    let spider_man = put(state, actor, "Superior Spider-Man", Zone::Hand);
+    pool(state, actor, &[ManaColor::U, ManaColor::B], 2);
+    cast(state, spider_man, &[]);
+    settle_option(state, 1);
+    is_spider_man(state, spider_man);
+    spider_man
+}
+
+fn is_spider_man(state: &GameState, object: ObjectId) {
+    assert_eq!(state.objects.get(object).card_def, id("Baleful Strix"));
+    let name = engine::effective_name(state, object);
+    assert_eq!(name, "Superior Spider-Man");
+    assert_eq!(power_toughness(state, object), (4, 4));
+    assert!(has_subtype(state, object, Subtype::Hero));
+}
+
+/// Superior Spider-Man entered as Baleful Strix. Saheeli makes him the Stage
+/// that Nissa animated, and he uses its ability. He stays that land, and when
+/// Nissa animates it, it is a 0/0 and not his 4/4.
+#[test]
+fn cube_copies_stage_copy_hides_spider_mans_size_and_name() {
+    for actor in [P0, P1] {
+        let (mut state, nissa, stage) = with_animated_land(actor, "Thespian's Stage");
+        let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+        cast(&mut state, saheeli, &[]);
+        settled(&mut state);
+        let spider_man = spider_man_as_strix(&mut state, actor);
+        saheeli_copies(&mut state, saheeli, spider_man, stage);
+        shows(&state, actor, spider_man, "Thespian's Stage");
+        becomes_volcanic_island(&mut state, actor, spider_man);
+        live_and_reloaded(state, |state| {
+            to_next_main(state, actor);
+            is_plain_volcanic_island(state, spider_man);
+            nissa_animates(state, nissa, spider_man);
+            assert_eq!(engine::effective_name(state, spider_man), "Volcanic Island");
+            assert!(!has_subtype(state, spider_man, Subtype::Hero));
+            let dies = ProposedEvent::zone_change(spider_man, Zone::Graveyard);
+            event::propose_and_commit(state, dies);
+            assert_eq!(
+                state.objects.get(spider_man).card_def,
+                id("Superior Spider-Man")
+            );
+        });
+    }
+}
+
+/// Superior Spider-Man is Gurmag Angler through Saheeli and then Llanowar
+/// Elves through Assimilation Aegis. A Metamorph that copies him then is the
+/// Elves too. He stays the 1/1 Elves after Saheeli's copy ends beneath, and is
+/// himself again without the Aegis.
+#[test]
+fn cube_copies_aegis_copy_hides_spider_mans_size_after_cleanup() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let spider_man = spider_man_as_strix(&mut state, actor);
+        let angler = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, spider_man, angler);
+        let opponent = actor.opponent();
+        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, elves);
+        equip_aegis(&mut state, actor, aegis, spider_man, elves);
+        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 3);
+        cast(&mut state, metamorph, &[]);
+        settle_choosing(&mut state, spider_man);
+        let is_elves = |state: &GameState, object: ObjectId| {
+            assert_eq!(state.objects.get(object).card_def, id("Llanowar Elves"));
+            assert_eq!(engine::effective_name(state, object), "Llanowar Elves");
+            assert_eq!(power_toughness(state, object), (1, 1), "{actor:?}");
+            assert!(!has_subtype(state, object, Subtype::Hero));
+        };
+        live_and_reloaded(state, |state| {
+            is_elves(state, metamorph);
+            is_elves(state, spider_man);
+            to_next_main(state, actor);
+            is_elves(state, spider_man);
+            assert!(!has_type(state, spider_man, CardType::Artifact));
+            disenchant_by(state, actor, aegis);
+            is_spider_man(state, spider_man);
+        });
+    }
+}
+
+/// The token that Vaultborn Tyrant leaves is an artifact. As a copy of
+/// Llanowar Elves through Assimilation Aegis it is not.
+#[test]
+fn cube_copies_aegis_copy_hides_that_the_tyrants_token_is_an_artifact() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let (token, own) = copy_host(&mut state, actor, true);
+        let opponent = actor.opponent();
+        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, elves);
+        equip_aegis(&mut state, actor, aegis, token, elves);
+        live_and_reloaded(state, |state| {
+            next(state);
+            assert!(has_type(state, token, CardType::Creature));
+            assert!(!has_type(state, token, CardType::Artifact), "{actor:?}");
+            disenchant_by(state, actor, aegis);
+            shows(state, actor, token, own);
+        });
+    }
+}
