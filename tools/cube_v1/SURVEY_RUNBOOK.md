@@ -70,7 +70,15 @@ The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY
 
 ## The committed sample run
 
-`tests/fixtures/survey_run_v1` is one finished run with made-up cards. The test `issue1342_survey_rehearsal_remakes_the_committed_run` makes it again. If a change to the cards, the engine or the policy's input is meant to alter these games, that test fails and prints the new files. If it names `SAMPLE_DEAL` instead, its games no longer end in both ways: change that constant in `rehearsal.rs` until one game ends by itself and another reaches the limit. Save the log of a CI job on x86-64 Linux as `job.log`, and replace the whole folder:
+`tests/fixtures/survey_run_v1` is one finished run with made-up cards. The test `issue1342_survey_rehearsal_remakes_the_committed_run` makes it again. If a file differs, it fails and prints the new files. Three kinds of change do that:
+
+- **Any change to the Eternal card table,** also a new card at its end, because the files hold the table's hash. Whoever changes `EXPECTED_ETERNAL` in `card_def.rs` renews the sample too.
+- **A changed value in `survey_rules_draft.json`,** except `final_count`, which the test sets itself. Give that pull request the label `ci:full`, because files under `tools/` alone start no Rust test before the merge.
+- **A change to the engine, the policy or its input that alters one of the four games.** A new engine rules number alone does not.
+
+If the test names neither `run/ledger.jsonl` nor `run/games.jsonl`, the games are the same as before. If it shows `broken_check`, renew nothing: the program found a fault. If it names `SAMPLE_DEAL`, the games no longer end in both ways. Change that constant in `rehearsal.rs` until one game ends by itself and another reaches the limit, and run the test again.
+
+Save the log of a CI job on x86-64 Linux as `job.log`, and replace the whole folder:
 
 ```bash
 S=tools/cube_v1/tests/fixtures/survey_run_v1
