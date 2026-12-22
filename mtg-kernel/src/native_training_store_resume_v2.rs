@@ -1608,7 +1608,9 @@ pub(crate) fn test_execution_config_v2(
         worker_count: usize::try_from(run.record().topology.worker_count).unwrap(),
         sessions_per_worker: usize::try_from(run.record().topology.sessions_per_worker).unwrap(),
         broker_batch_target: usize::try_from(run.record().topology.broker_batch_target).unwrap(),
-        scheduler_timeout: std::time::Duration::from_secs(30),
+        scheduler_timeout: std::time::Duration::from_millis(
+            run.record().topology.scheduler_timeout_ms,
+        ),
         measure_broker_service_time: false,
         value_coefficient_bits: 0.5_f32.to_bits(),
         learning_rate_bits: 0.001_f32.to_bits(),

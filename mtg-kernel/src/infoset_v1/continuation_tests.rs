@@ -548,7 +548,7 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 
 /// The next choice a checked position offers, and how to answer it. `Settle`
 /// passes until the stack is empty, and `Ward` also answers each payment on
-/// the way. Only Eternal builds have the cards for the last four.
+/// the way. Only Eternal builds have the cards for the last five.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -559,6 +559,7 @@ pub(super) enum Next {
     Settle,
     KeepTargets,
     BoltToken,
+    UntapLand,
     Ward { pay: bool },
 }
 
@@ -624,6 +625,23 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
             );
             let top = session.game_state().stack.last().unwrap();
             assert_eq!((top.source, &top.targets), (source, &targets), "{at}");
+        }
+        Next::UntapLand => {
+            answer(
+                session,
+                |a| matches!(a, Semantic::ChooseEffectTarget { .. }),
+                at,
+            );
+            let done = |a: &Semantic| matches!(a, Semantic::FinishEffectSelection { .. });
+            let menu = session.diagnostic_current_action_semantics().unwrap();
+            if menu.iter().any(done) {
+                answer(session, done, at);
+            }
+            let state = session.game_state();
+            assert!(state.stack.iter().all(|row| !row.is_copy), "{at}");
+            let mut cards = state.players.iter().flat_map(|p| &p.battlefield);
+            assert!(cards.all(|&id| !state.objects.get(id).tapped), "{at}");
+            play(session, Next::Settle, at);
         }
         Next::Retarget | Next::Target => {
             let copy = session
@@ -938,6 +956,7 @@ fn producer_copies_export_through_damage() {
 mod departed {
     use super::*;
     use crate::infoset_v1::projection::ceased_copy_v1;
+    use crate::state::{StackItemKind, Step};
     use crate::trigger::sba_fixed_point;
 
     const SAGE: &str = "Sage of the Skies";
@@ -1064,6 +1083,22 @@ mod departed {
             check(&state, &lists, "Storm retarget", Next::KeepTargets);
             let copy = keep_target(&mut state, shot);
             check(&state, &lists, "the Storm copy waits", Next::Settle);
+            // Only a token needs the receipt of its original's cast, so this
+            // export holds none.
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("{mode}, {me:?}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists));
+                    let out = out.unwrap_or_else(|e| panic!("{at}: {e:?}")).state;
+                    let waiting = out.stack.last().unwrap().source;
+                    let origin = out.objects.get(waiting).spell_copy_origin.unwrap();
+                    let kept = |event: &CommittedEvent| {
+                        matches!(event, CommittedEvent::PublishedCastIdentityV1 { receipt }
+                            if receipt.spell == origin.parent)
+                    };
+                    assert!(!out.engine.event_history.iter().any(kept), "{at}");
+                }
+            }
             let mut moved = state.clone();
             put(&mut moved, shot, Zone::Exile);
             check(&moved, &lists, "its original was exiled", Next::Settle);
@@ -1229,6 +1264,7 @@ mod departed {
                 &["Lightning Bolt", "Island", "Island"],
             );
             put(&mut state, token, zone);
+            assert!(!ceased_copy_v1(&state, token), "{zone:?}");
             sba_fixed_point(&mut state);
             assert!(ceased_copy_v1(&state, token), "{zone:?}");
             put(&mut state, sage, Zone::Hand);
@@ -1427,4 +1463,702 @@ mod departed {
             }
         }
     }
+
+    /// `me` has Chandra in play and casts `name`, and she copies it. Stops at
+    /// the choice the copy asks for while it resolves, and returns the
+    /// original spell. The other player holds a Lightning Bolt and its mana.
+    fn resolving_copy(
+        state: &mut GameState,
+        me: PlayerId,
+        name: &str,
+        mana: &[(ManaColor, u8)],
+        target: Option<Target>,
+    ) -> ObjectId {
+        let card = |state: &GameState, name| hand_card(state, me, card_id_by_name(name).unwrap());
+        float(state, me.opponent(), &[(ManaColor::R, 1)]);
+        float(state, me, &[(ManaColor::R, 2), (ManaColor::C, 4)]);
+        let chandra = card(state, "Chandra, Hope's Beacon");
+        act(state, Action::CastSpell(chandra)).unwrap();
+        pass_until_stack_empty(state);
+        float(state, me, mana);
+        let spell = card(state, name);
+        act(state, Action::CastSpell(spell)).unwrap();
+        if let Some(target) = target {
+            act(state, Action::ChooseTarget(target)).unwrap();
+        }
+        loop {
+            let decision = advance_until_decision(state);
+            let engine = &state.engine;
+            let effect = engine.pending_effect.as_ref();
+            if engine.pending_optional_cost.is_some()
+                || effect.is_some_and(|effect| effect.resolving_item.is_copy)
+            {
+                return spell;
+            }
+            let action = match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(0),
+                Decision::ChooseEffectTargets {
+                    can_finish: true, ..
+                } => Action::FinishEffectSelection,
+                other => panic!("{name}: {other:?}"),
+            };
+            act(state, action).unwrap();
+        }
+    }
+
+    /// The copy waits on the stack during its own choice, above `original`.
+    /// Every export keeps the link between the two.
+    fn check_resolving_copy(
+        state: &GameState,
+        lists: &[Vec<u16>; 2],
+        original: ObjectId,
+        label: &str,
+        next: Next,
+    ) {
+        assert_eq!(state.stack.len(), 2, "{label}");
+        assert_eq!(state.stack[0].source, original, "{label}");
+        assert!(state.stack[1].is_copy, "{label}");
+        assert!(!ceased_copy_v1(state, state.stack[1].source), "{label}");
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let at = format!("{label}, {mode}, {viewer:?}");
+                let out = export(&token_input(state, viewer, lists))
+                    .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                let [spell, copy] = out.state.stack.as_slice() else {
+                    panic!("{at}: {:?}", out.state.stack);
+                };
+                assert!(copy.is_copy, "{at}");
+                let object = out.state.objects.get(copy.source);
+                let origin = object.spell_copy_origin.unwrap();
+                assert_eq!(origin.parent, spell.source, "{at}");
+                let native = state.objects.get(state.stack[1].source);
+                assert_eq!(object.owner, native.owner, "{at}");
+                let parent_owner = native.spell_copy_origin.unwrap().parent_owner;
+                assert_eq!(origin.parent_owner, parent_owner, "{at}");
+            }
+        }
+        check(state, lists, label, next);
+    }
+
+    /// A copy of Snap has returned a token and asks which lands to untap. It
+    /// is back on the stack for that choice, so it hasn't ceased.
+    #[test]
+    fn issue1585_a_resolving_snap_copy_keeps_its_original() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = game(
+                me,
+                &["Chandra, Hope's Beacon", "Snap", "Island"],
+                &["Lightning Bolt", "Island", "Island"],
+            );
+            let land = hand_card(&state, me, card_id_by_name("Island").unwrap());
+            propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change_to_battlefield_tapped(land),
+            );
+            let token = create_token(&mut state, me.opponent());
+            let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
+            let aim = Some(Target::Object(token));
+            let snap = resolving_copy(&mut state, me, "Snap", &mana, aim);
+            assert_eq!(state.objects.get(token).zone, Zone::Hand);
+            let label = format!("{me:?}, a copy of Snap");
+            check_resolving_copy(&state, &lists, snap, &label, Next::UntapLand);
+        }
+    }
+
+    /// The engine can't finish a copy that waits at an optional cost, so it
+    /// halts the game there. Once it can, this position needs
+    /// `check_resolving_copy` too.
+    #[test]
+    fn issue1585_a_copy_with_an_optional_cost_halts_the_game() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, _) = game(
+                me,
+                &["Chandra, Hope's Beacon", "Highway Robbery", "Mountain"],
+                &["Lightning Bolt", "Island", "Island"],
+            );
+            let mana = [(ManaColor::R, 1), (ManaColor::C, 1)];
+            assert!(state.engine.halted.is_none());
+            resolving_copy(&mut state, me, "Highway Robbery", &mana, None);
+            assert!(state.engine.halted.is_some());
+        }
+    }
+
+    /// Talon Gates of Madara phases the Sage token out. It is on no list
+    /// while it is away, but it still exists and still names its original.
+    #[test]
+    fn issue1585_a_phased_out_sage_token_exports_and_resumes() {
+        const GATES: &str = "Talon Gates of Madara";
+        let (mut state, lists, [_, token]) = sage_game(
+            &["Lightning Bolt", SAGE, GATES],
+            &["Lightning Bolt", "Island", "Island"],
+        );
+        let gates = hand_card(&state, PlayerId::P0, card_id_by_name(GATES).unwrap());
+        act(&mut state, Action::PlayLand(gates)).unwrap();
+        advance_until_decision(&mut state);
+        act(&mut state, Action::ChooseTarget(Target::Object(token))).unwrap();
+        pass_until_stack_empty(&mut state);
+        assert_eq!(state.objects.get(token).zone, Zone::Command);
+        assert!(!ceased_copy_v1(&state, token));
+        check(&state, &lists, "the token phased out", Next::Priority);
+        // Its creation and its original's cast went along: the engine still
+        // knows the token once it is back.
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let at = format!("{mode}, {viewer:?}");
+                let out = export(&token_input(&state, viewer, &lists));
+                let mut back = out.unwrap_or_else(|e| panic!("{at}: {e:?}")).state;
+                crate::eternal_e5a_v1::phasing::phase_in(&mut back, PlayerId::P0);
+                let token = sage_token(&back);
+                assert_eq!(back.objects.get(token).zone, Zone::Battlefield, "{at}");
+                engine::validate_resolved_permanent_copies_v1(&back)
+                    .unwrap_or_else(|e| panic!("{at}: {e}"));
+            }
+        }
+    }
+
+    /// Snap returns the Sage token and asks which lands to untap. The token
+    /// is in its owner's hand, in plain sight, until that choice is made.
+    #[test]
+    fn issue1585_a_returned_sage_token_exports_before_it_ceases() {
+        for caster in [PlayerId::P0, PlayerId::P1] {
+            let mine = ["Lightning Bolt", SAGE, "Snap", "Island"];
+            let theirs = ["Snap", "Lightning Bolt", "Island"];
+            let (mut state, lists, [_, token]) = sage_game(&mine, &theirs);
+            let land = hand_card(&state, caster, card_id_by_name("Island").unwrap());
+            propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change_to_battlefield_tapped(land),
+            );
+            pass(&mut state, caster.index());
+            let blue = [(ManaColor::U, 1), (ManaColor::C, 1)];
+            cast(&mut state, caster, "Snap", &blue, Target::Object(token));
+            float(&mut state, PlayerId::P1, &[(ManaColor::R, 1)]);
+            pass(&mut state, 2);
+            assert!(state.players[0].hand.contains(&token));
+            assert!(!ceased_copy_v1(&state, token));
+            let label = format!("{caster:?} returned the token");
+            check(&state, &lists, &label, Next::UntapLand);
+        }
+    }
+
+    /// A shorter `check`, for these viewers only and with their decisions at
+    /// `marks`, that passes priority once.
+    fn check_viewers(
+        state: &GameState,
+        lists: &[Vec<u16>; 2],
+        viewers: &[PlayerId],
+        marks: Option<&[(usize, usize)]>,
+        label: &str,
+    ) {
+        let template = import_template();
+        let mut original =
+            FastActorSessionV1::import_infoset_with_surface_v1(&template, state.clone(), 0, None);
+        play(&mut original, Next::Priority, label);
+        for (mode, export) in EXPORT_MODES {
+            for &viewer in viewers {
+                let at = format!("{label}, {mode}, {viewer:?}");
+                let mut input = token_input(state, viewer, lists);
+                input.marks = marks;
+                let out = export(&input).unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                let payload = PayloadV1::new(&out, &template, viewer, 0).expect("fresh surface");
+                let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
+                let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
+                play(&mut imported, Next::Priority, &at);
+                assert_eq!(
+                    public_outcome(imported.game_state()),
+                    public_outcome(original.game_state()),
+                    "{at}"
+                );
+            }
+        }
+    }
+
+    /// The original Sage dies, and Yawgmoth's Will lets its owner cast it
+    /// again while the first token lives on. Everyone saw the card all the
+    /// time. If it was in a hand in between, nothing is exported.
+    #[test]
+    fn issue1585_a_sage_token_outlives_a_second_cast_of_its_original() {
+        let (mut state, lists, [sage, token]) = sage_game(
+            &["Lightning Bolt", SAGE, "Yawgmoth's Will"],
+            &["Lightning Bolt", "Lightning Bolt", "Island"],
+        );
+        let cast_again = |state: &mut GameState| {
+            float(state, PlayerId::P0, &[(ManaColor::W, 1), (ManaColor::C, 2)]);
+            act(state, Action::CastSpell(sage)).unwrap();
+            advance_until_decision(state);
+            assert_eq!(state.stack.len(), 2, "Sage and its trigger");
+            let first = state.objects.get(token).spell_copy_origin.unwrap();
+            let now = state.objects.get(sage).zone_change_count;
+            assert!(first.parent == sage && first.parent_stack_zone_change_count < now);
+        };
+        pass(&mut state, 1);
+        let red = [(ManaColor::R, 1)];
+        let aim = Target::Object(sage);
+        cast(&mut state, PlayerId::P1, "Lightning Bolt", &red, aim);
+        pass_until_stack_empty(&mut state);
+        float(&mut state, PlayerId::P1, &red);
+        let mut hidden = state.clone();
+        put(&mut hidden, sage, Zone::Hand);
+        cast_again(&mut hidden);
+        refused(&hidden, &lists, "the second cast was from a hand");
+
+        float(
+            &mut state,
+            PlayerId::P0,
+            &[(ManaColor::B, 1), (ManaColor::C, 2)],
+        );
+        let will = card_id_by_name("Yawgmoth's Will").unwrap();
+        let will = hand_card(&state, PlayerId::P0, will);
+        act(&mut state, Action::CastSpell(will)).unwrap();
+        pass_until_stack_empty(&mut state);
+        cast_again(&mut state);
+        check(&state, &lists, "the Sage was cast again", Next::Settle);
+        pass_until_stack_empty(&mut state);
+        assert_eq!(state.objects.get(sage).zone, Zone::Battlefield);
+        // Two casts of one card and two copies left the stack. Only a viewer
+        // who made a decision in between can tell their moves apart.
+        let marks = every_event_marks(&state, state.observation_journal.notes());
+        let both = [PlayerId::P0, PlayerId::P1];
+        let label = "the Sage resolved again";
+        check_viewers(&state, &lists, &both, Some(&marks), label);
+    }
+
+    /// Snapcaster Mage lets a countered Brain Freeze be cast again while a
+    /// Storm copy of the first cast still waits below it.
+    #[test]
+    fn issue1585_a_storm_copy_outlives_a_second_cast_of_its_original() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(
+                me,
+                &["Lotus Petal", "Brain Freeze", "Snapcaster Mage"],
+                &["Counterspell", "Lightning Bolt", "Island"],
+            );
+            let card =
+                |state: &GameState, name| hand_card(state, me, card_id_by_name(name).unwrap());
+            let petal = card(&state, "Lotus Petal");
+            act(&mut state, Action::CastSpell(petal)).unwrap();
+            pass_until_stack_empty(&mut state);
+            let face = Target::Player(opponent);
+            let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
+            let freeze = cast(&mut state, me, "Brain Freeze", &mana, face);
+            pass(&mut state, 1);
+            let blue = [(ManaColor::U, 2)];
+            let aim = Target::Object(freeze);
+            cast(&mut state, opponent, "Counterspell", &blue, aim);
+            float(&mut state, opponent, &[(ManaColor::R, 1)]);
+            // Brain Freeze is countered, then Storm makes its one copy.
+            pass(&mut state, 4);
+            let copy = keep_target(&mut state, freeze);
+            float(&mut state, me, &mana);
+            let mage = card(&state, "Snapcaster Mage");
+            act(&mut state, Action::CastSpell(mage)).unwrap();
+            pass(&mut state, 2);
+            act(&mut state, Action::ChooseTarget(aim)).unwrap();
+            pass(&mut state, 2);
+            float(&mut state, me, &mana);
+            act(&mut state, Action::CastSpell(freeze)).unwrap();
+            act(&mut state, Action::ChooseTarget(face)).unwrap();
+            advance_until_decision(&mut state);
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [copy, freeze, freeze], "the copy is at the bottom");
+            check(&state, &lists, "the spell was cast again", Next::Priority);
+        }
+    }
+
+    /// Ragavan exiles the opponent's Grapeshot, and `me` casts it. The Storm
+    /// copy belongs to `me`, and the card it was made of to the opponent.
+    #[test]
+    fn issue1585_a_storm_copy_of_an_opponents_card_exports_and_resumes() {
+        const RAGAVAN: &str = "Ragavan, Nimble Pilferer";
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(
+                me,
+                &[RAGAVAN, "Mountain", "Island"],
+                &["Lightning Bolt", "Island", "Island", "Grapeshot"],
+            );
+            let mana = [(ManaColor::R, 1), (ManaColor::C, 1)];
+            float(&mut state, me, &mana);
+            let ragavan = hand_card(&state, me, card_id_by_name(RAGAVAN).unwrap());
+            act(&mut state, Action::CastSpell(ragavan)).unwrap();
+            // Dash gives it haste.
+            act(
+                &mut state,
+                Action::ChooseCastMode(engine::CastMode::Alternative),
+            )
+            .unwrap();
+            pass_until_stack_empty(&mut state);
+            loop {
+                let decision = advance_until_decision(&mut state);
+                if state.step == Step::Main2 {
+                    break;
+                }
+                let action = match decision {
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![ragavan]),
+                    Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+                    other => panic!("{other:?}"),
+                };
+                act(&mut state, action).unwrap();
+            }
+            let [shot] = state.exile[..] else {
+                panic!("{:?}", state.exile);
+            };
+            assert_eq!(state.objects.get(shot).owner, opponent);
+            float(&mut state, me, &mana);
+            float(&mut state, opponent, &[(ManaColor::R, 1)]);
+            act(&mut state, Action::CastSpell(shot)).unwrap();
+            act(&mut state, Action::ChooseTarget(Target::Player(opponent))).unwrap();
+            pass(&mut state, 2);
+            check(&state, &lists, "Storm retarget", Next::KeepTargets);
+            let copy = keep_target(&mut state, shot);
+            let object = state.objects.get(copy);
+            let parent_owner = object.spell_copy_origin.unwrap().parent_owner;
+            assert_eq!((object.owner, parent_owner), (me, opponent));
+            check_resolving_copy(&state, &lists, shot, "the Storm copy waits", Next::Settle);
+            pass(&mut state, 2);
+            assert!(ceased_copy_v1(&state, copy));
+            check(&state, &lists, "the Storm copy is gone", Next::Settle);
+            copies_are_gone(&state, &lists, &[copy], "the Storm copy is gone");
+            pass_until_stack_empty(&mut state);
+            assert_eq!(state.players[opponent.index()].life, 16);
+            assert!(state.players[opponent.index()].graveyard.contains(&shot));
+            check(&state, &lists, "Grapeshot resolved", Next::Priority);
+        }
+    }
+
+    /// One Sage makes two tokens, and Snap returns one of them. Once that one
+    /// is gone, no Sage is in the hand, so nothing there can be mistaken for
+    /// the original that the other token names.
+    #[test]
+    fn issue1585_a_returned_token_reveals_no_card_in_hand() {
+        let lists = [
+            ids(&["Lightning Bolt", SAGE, "Lightning Bolt"]),
+            ids(&["Snap", "Lightning Bolt", "Island"]),
+        ];
+        let mut state = response_game(&lists, &ALTERNATE_THREE);
+        let sage = hand_card(&state, PlayerId::P0, card_id_by_name(SAGE).unwrap());
+        cast_sage_until_its_token_enters(&mut state, PlayerId::P0, sage);
+        let token = sage_token(&state);
+        let (_, row) = engine::copy_spell_for(&mut state, sage, PlayerId::P0).unwrap();
+        engine::finish_spell_copy_targets(&mut state, row, None).unwrap();
+        pass_until_stack_empty(&mut state);
+        assert_eq!(state.players[0].battlefield.len(), 3);
+        pass(&mut state, 1);
+        let blue = [(ManaColor::U, 1), (ManaColor::C, 1)];
+        let aim = Target::Object(token);
+        cast(&mut state, PlayerId::P1, "Snap", &blue, aim);
+        pass_until_stack_empty(&mut state);
+        assert_eq!(state.objects.get(token).zone, Zone::Hand);
+        assert!(ceased_copy_v1(&state, token));
+        for player in [PlayerId::P0, PlayerId::P1] {
+            float(&mut state, player, &[(ManaColor::R, 1)]);
+        }
+        check(&state, &lists, "one token was returned", Next::BoltToken);
+    }
+
+    /// `me` starts and has cast Lightning Bolt and Sage of the Skies: the
+    /// game with an empty stack, the decklists, the original Sage and its
+    /// token, both in play. The opponent holds `theirs` and has priority.
+    fn sage_answered(me: PlayerId, theirs: &[&str]) -> (GameState, [Vec<u16>; 2], [ObjectId; 2]) {
+        let mine = ["Lightning Bolt", SAGE, "Island", "Mountain", "Island"];
+        let (mut state, lists) = game(me, &mine, theirs);
+        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+        let sage = hand_card(&state, me, card_id_by_name(SAGE).unwrap());
+        cast_sage_until_its_token_enters(&mut state, me, sage);
+        pass_until_stack_empty(&mut state);
+        let token = sage_token(&state);
+        pass(&mut state, 1);
+        (state, lists, [sage, token])
+    }
+
+    /// The opponent aims Lightning Bolt at the Sage token and then answers it
+    /// with `response`, which puts the token into `zone`. It ceases there,
+    /// and the Bolt still names it until it finds its target gone.
+    fn check_departed_target(response: &str, mana: &[(ManaColor, u8)], zone: Zone) {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let theirs = ["Lightning Bolt", response, "Counterspell"];
+            let (mut state, lists, [sage, token]) = sage_answered(me, &theirs);
+            let aim = Target::Object(token);
+            let red = [(ManaColor::R, 1)];
+            let bolt = cast(&mut state, opponent, "Lightning Bolt", &red, aim);
+            cast(&mut state, opponent, response, mana, aim);
+            if state.engine.pending_cast.is_some() {
+                // Unexpectedly Absent asks for X.
+                act(&mut state, Action::ChooseEffectOption(0)).unwrap();
+                advance_until_decision(&mut state);
+            }
+            assert_eq!(state.stack.len(), 2, "{response}");
+            // The opponent keeps a response, so that no pass is forced later.
+            float(&mut state, opponent, &[(ManaColor::U, 2)]);
+            pass(&mut state, 2);
+            assert_eq!(state.objects.get(token).zone, zone);
+            assert!(ceased_copy_v1(&state, token));
+            assert_eq!(state.stack.len(), 1);
+            assert_eq!(state.stack[0].source, bolt);
+            assert_eq!(state.stack[0].targets, [aim]);
+            let label = format!("{response}, {me:?}");
+            check(&state, &lists, &label, Next::Settle);
+            let mut hidden = state.clone();
+            put(&mut hidden, sage, Zone::Hand);
+            refused(&hidden, &lists, &label);
+            pass_until_stack_empty(&mut state);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+            check(&state, &lists, &label, Next::Priority);
+            copies_are_gone(&state, &lists, &[], &label);
+        }
+    }
+
+    #[test]
+    fn issue1585_a_waiting_spell_still_names_a_token_that_ceased_in_a_hand() {
+        let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
+        check_departed_target("Snap", &mana, Zone::Hand);
+    }
+
+    #[test]
+    fn issue1585_a_waiting_spell_still_names_a_token_that_ceased_in_a_library() {
+        let mana = [(ManaColor::W, 2)];
+        check_departed_target("Unexpectedly Absent", &mana, Zone::Library);
+    }
+
+    /// Snap returns a Sage of the Skies token: the one the copied spell
+    /// became, or one that was never a spell. Once it is gone, an export
+    /// counts no Sage in that hand. The other readers of the same game still
+    /// count it as a revealed card, as before.
+    #[test]
+    fn issue1585_only_an_export_forgets_a_returned_token_that_is_gone() {
+        use crate::infoset_v1::projection::{project_for_export, project_v1, project_v2};
+        let sage_def = card_id_by_name(SAGE).unwrap();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for was_a_spell in [true, false] {
+                let opponent = me.opponent();
+                let theirs = ["Snap", "Lightning Bolt", "Island"];
+                let (mut state, lists, [_, copied]) = sage_answered(me, &theirs);
+                let token = if was_a_spell {
+                    copied
+                } else {
+                    propose_and_commit(&mut state, ProposedEvent::create_token(sage_def, me));
+                    *state.players[me.index()].battlefield.last().unwrap()
+                };
+                let object = state.objects.get(token);
+                assert!(object.v4.is_token);
+                assert_eq!(object.spell_copy_origin.is_some(), was_a_spell);
+                let blue = [(ManaColor::U, 1), (ManaColor::C, 1)];
+                cast(&mut state, opponent, "Snap", &blue, Target::Object(token));
+                pass_until_stack_empty(&mut state);
+                float(&mut state, opponent, &[(ManaColor::R, 1)]);
+                assert_eq!(state.objects.get(token).zone, Zone::Hand);
+                assert!(!state.players[me.index()].hand.contains(&token));
+                let notes = state.observation_journal.notes();
+                let at = format!("{me:?}, was a spell: {was_a_spell}");
+                for read in [
+                    project_v1(&state, notes, opponent),
+                    project_v2(&state, notes, opponent),
+                ] {
+                    assert_eq!(read.revealed, [sage_def], "{at}");
+                    assert!(!read.hand_facts.is_empty(), "{at}");
+                }
+                for visibility_v2 in [false, true] {
+                    let read = project_for_export(&state, notes, opponent, visibility_v2);
+                    assert!(read.revealed.is_empty(), "{at}");
+                    assert!(read.hand_facts.is_empty(), "{at}");
+                }
+                check(&state, &lists, &at, Next::Priority);
+            }
+        }
+    }
+
+    /// A copy of Prismatic Strands resolved and is gone, but its shield lasts
+    /// for the turn and still names it as its source. That record holds no
+    /// generation, so the opponent, who saw a card of this name leave the
+    /// hand, gets no export, as with the shield of a card.
+    #[test]
+    fn issue1585_a_ceased_copy_whose_shield_lasts_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = game(
+                me,
+                &["Prismatic Strands", "Island", "Island"],
+                &["Lightning Bolt", "Island", "Island"],
+            );
+            float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+            float(&mut state, me, &[(ManaColor::W, 1), (ManaColor::C, 2)]);
+            let strands = card_id_by_name("Prismatic Strands").unwrap();
+            let strands = hand_card(&state, me, strands);
+            act(&mut state, Action::CastSpell(strands)).unwrap();
+            advance_until_decision(&mut state);
+            let (copy, row) = engine::copy_spell_for(&mut state, strands, me).unwrap();
+            engine::finish_spell_copy_targets(&mut state, row, None).unwrap();
+            pass(&mut state, 2);
+            act(&mut state, Action::ChooseEffectOption(3)).unwrap();
+            advance_until_decision(&mut state);
+            assert!(ceased_copy_v1(&state, copy));
+            assert_eq!(state.stack.len(), 1);
+            let shields = &state.engine.active_replacements;
+            assert!(shields.len() == 1 && shields[0].source == copy);
+            check_viewers(&state, &lists, &[me], None, "the copy's shield lasts");
+            for (mode, export) in EXPORT_MODES {
+                assert_export_refused(
+                    export(&token_input(&state, me.opponent(), &lists)),
+                    RefusalCodeV1::R1,
+                    crate::infoset_v1::export::R1_SAME_NAME_HAND_DETAIL,
+                    mode,
+                );
+            }
+        }
+    }
+
+    /// A copy of a copy is countered while Remand still targets it. The copy
+    /// it was made of is gone too, and stays readable as its parent.
+    #[test]
+    fn issue1585_a_ceased_copy_of_a_ceased_copy_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let theirs = ["Counterspell", "Counterspell", "Remand", "Lightning Bolt"];
+            let (mut state, lists) = game(me, &["Lightning Bolt", "Mountain", "Island"], &theirs);
+            let opponent = me.opponent();
+            propose_and_commit(&mut state, ProposedEvent::draw(opponent));
+            let red = [(ManaColor::R, 1)];
+            let blue = [(ManaColor::U, 2)];
+            let bolt = cast(
+                &mut state,
+                me,
+                "Lightning Bolt",
+                &red,
+                Target::Player(opponent),
+            );
+            let mut copies = Vec::new();
+            for _ in 0..2 {
+                let of = copies.last().copied().unwrap_or(bolt);
+                let (copy, row) = engine::copy_spell_for(&mut state, of, me).unwrap();
+                engine::finish_spell_copy_targets(&mut state, row, None).unwrap();
+                copies.push(copy);
+            }
+            let [parent, child] = [copies[0], copies[1]].map(Target::Object);
+            pass(&mut state, 1);
+            cast(&mut state, opponent, "Counterspell", &blue, parent);
+            pass(&mut state, 3);
+            let remand = cast(&mut state, opponent, "Remand", &blue, child);
+            cast(&mut state, opponent, "Counterspell", &blue, child);
+            pass(&mut state, 3);
+            let face = Target::Player(me);
+            let response = cast(&mut state, opponent, "Lightning Bolt", &red, face);
+            assert!(copies.iter().all(|&copy| ceased_copy_v1(&state, copy)));
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [bolt, remand, response]);
+            assert_eq!(state.stack[1].targets, [child]);
+            check(&state, &lists, "both copies are gone", Next::Settle);
+        }
+    }
+
+    /// What the export's reading of a game says about copies, and what the
+    /// other readers of the same game still see.
+    #[test]
+    fn issue1585_only_an_export_follows_a_copy_of_a_departed_spell() {
+        use crate::infoset_v1::projection::{project_for_export, project_v1};
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for response in ["Counterspell", "Remand"] {
+                let (mut state, _, shot) = storm_without_its_original(me, response);
+                let copy = keep_target(&mut state, shot);
+                let notes = state.observation_journal.notes();
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("{response}, {me:?}, {viewer:?}");
+                    let read = project_for_export(&state, notes, viewer, true);
+                    assert!(read.tracked(copy), "{at}");
+                    assert!(!project_v1(&state, notes, viewer).tracked(copy), "{at}");
+                }
+                // An ability of the same object is not the copy itself.
+                assert!(!ceased_copy_v1(&state, copy));
+                let mut other = state.clone();
+                other.stack.last_mut().unwrap().kind = StackItemKind::TriggeredAbility;
+                assert!(ceased_copy_v1(&other, copy));
+            }
+            // Only a copy that is gone has to be kept for a spell that aims
+            // at it.
+            let theirs = ["Counterspell", "Lightning Bolt", "Island"];
+            let (mut state, _, [_, copy]) = copied_bolt(me, &theirs);
+            let (blue, aim) = ([(ManaColor::U, 2)], Target::Object(copy));
+            cast(&mut state, me.opponent(), "Counterspell", &blue, aim);
+            let notes = state.observation_journal.notes();
+            let read = project_for_export(&state, notes, me, true);
+            assert!(read.kept_copies.is_empty());
+        }
+    }
+
+    /// The path of an original away from the stack is followed only while
+    /// everyone sees every step of it.
+    #[test]
+    fn issue1585_a_path_with_an_unseen_step_is_not_followed() {
+        use crate::infoset_v1::projection::project_for_export;
+        let (mut state, _, [sage, token]) = sage_game(
+            &["Lightning Bolt", SAGE, "Lightning Bolt"],
+            &["Lightning Bolt", "Island", "Island"],
+        );
+        let first = state.objects.get(token).spell_copy_origin.unwrap();
+        let followed = |state: &GameState| {
+            [PlayerId::P0, PlayerId::P1].map(|viewer| {
+                let notes = state.observation_journal.notes();
+                let read = project_for_export(state, notes, viewer, true);
+                let span = read.tracked_at(sage, first.parent_stack_zone_change_count);
+                span.is_some_and(|span| read.public_path_from_stack(state, sage, span).is_some())
+            })
+        };
+        put(&mut state, sage, Zone::Graveyard);
+        assert_eq!(followed(&state), [true; 2]);
+        // An aborted cast from the graveyard moves the card there and back
+        // without a record.
+        let mut aborted = state.clone();
+        aborted.objects.get_mut(sage).zone_change_count += 2;
+        assert_eq!(followed(&aborted), [false; 2]);
+        for hidden_then_public in [Zone::Hand, Zone::Graveyard] {
+            put(&mut state, sage, hidden_then_public);
+            assert_eq!(followed(&state), [false; 2]);
+        }
+    }
+}
+
+/// An entry in a map with objects as keys lends its generation to its key
+/// only if it names that same object.
+#[test]
+fn issue1585_a_map_key_takes_no_generation_from_another_object() {
+    use crate::infoset_v1::rewrite::{tagged_value, ClassV1, RefV1, ResolvedV1, WalkerV1};
+    use crate::state::ObjectLinkV4;
+    #[derive(serde::Serialize)]
+    struct Entry {
+        permanent: ObjectLinkV4,
+    }
+    let entry = |id| Entry {
+        permanent: ObjectLinkV4 {
+            object: ObjectId(id),
+            zone_change_count: 3,
+        },
+    };
+    let entries =
+        std::collections::BTreeMap::from([(ObjectId(7), entry(7)), (ObjectId(8), entry(9))]);
+    let mut seen = Vec::new();
+    let mut resolve = |r: RefV1| -> Result<ResolvedV1, ExportErrorV1> {
+        seen.push((r.object.0, r.generations));
+        Ok(None)
+    };
+    let mut walker = WalkerV1 {
+        resolve: &mut resolve,
+        timestamp: &mut |_| None,
+        slot: 0,
+        check_pairs: true,
+        self_object: None,
+        item_self_paid: None,
+        container: None,
+        container_seq: None,
+        seq_next: 0,
+        membership: false,
+        turn_scoped: false,
+        announcing: false,
+        in_cast_origin_route: false,
+    };
+    let mut value = tagged_value(&entries);
+    walker.walk(&mut value, ClassV1::Live, "loyalty").unwrap();
+    seen.sort_unstable();
+    let expected = [(7, vec![3]), (7, vec![3]), (8, vec![]), (9, vec![3])];
+    assert_eq!(seen, expected);
 }

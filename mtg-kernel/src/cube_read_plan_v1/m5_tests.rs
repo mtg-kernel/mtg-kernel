@@ -271,6 +271,10 @@ impl FixturePilot {
 }
 
 impl GamePilot for FixturePilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
         self.outcome(spec, false)
     }
@@ -297,6 +301,10 @@ pub(super) struct JournalWorker<'a> {
 }
 
 impl PodWorkerLauncher for JournalWorker<'_> {
+    fn hand_rule(&self) -> HandRule {
+        self.pilot.hand_rule()
+    }
+
     fn run_pod(
         &self,
         plan: &ReadPlanV1,
@@ -892,6 +900,10 @@ struct DamagingWorker<'a> {
 }
 
 impl PodWorkerLauncher for DamagingWorker<'_> {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn run_pod(
         &self,
         plan: &ReadPlanV1,
@@ -979,6 +991,10 @@ struct ExclusiveJournalWorker<'a> {
 }
 
 impl PodWorkerLauncher for ExclusiveJournalWorker<'_> {
+    fn hand_rule(&self) -> HandRule {
+        self.pilot.hand_rule()
+    }
+
     fn run_pod(
         &self,
         plan: &ReadPlanV1,
@@ -1075,6 +1091,10 @@ struct PairCrashWorker<'a> {
 }
 
 impl PodWorkerLauncher for PairCrashWorker<'_> {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn run_pod(
         &self,
         plan: &ReadPlanV1,
@@ -1380,6 +1400,10 @@ struct RogueWorker<'a> {
 }
 
 impl PodWorkerLauncher for RogueWorker<'_> {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn run_pod(
         &self,
         plan: &ReadPlanV1,
