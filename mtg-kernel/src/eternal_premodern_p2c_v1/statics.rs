@@ -129,14 +129,17 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
 }
 
 /// Untap step: "as you untap your permanents, return Undiscovered Paradise
-/// to its owner's hand". Whether `object` was returned instead of untapped. A
-/// permanent that merely does not untap still returns. Not called for an untap
-/// step that is skipped (Stasis): the return waits for the next that happens.
+/// to its owner's hand". Whether `object` was returned instead of untapped.
 pub(crate) fn return_at_untap(state: &mut GameState, object: ObjectId) -> bool {
     let Some(p2c) = read_state(state) else {
         return false;
     };
     if p2c.paradise_returns.is_empty() {
+        return false;
+    }
+    // A skipped untap step (Stasis) returns nothing; the next one that
+    // happens does. A permanent that merely does not untap still returns.
+    if crate::eternal_premodern_p2a_v1::statics::untap_step_skipped(state) {
         return false;
     }
     let link = live_link(state, object);

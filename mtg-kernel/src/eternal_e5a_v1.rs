@@ -82,13 +82,6 @@ pub struct E5aStateV1 {
     /// Phased-out permanents (Talon Gates of Madara).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub phased_out: Vec<phasing::PhasedOutV1>,
-    /// Tishana's Tidebinder's effects that ended when it phased out, for as
-    /// long as it is phased out. They no longer change anything in the game.
-    #[serde(
-        default,
-        skip_serializing_if = "phasing::EndedSuppressionsV1::is_empty"
-    )]
-    pub ended_suppressions: phasing::EndedSuppressionsV1,
     /// The Fantasticars that are artifact creatures until end of turn.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub animated: Vec<(ObjectLinkV4, TurnEffectV1)>,

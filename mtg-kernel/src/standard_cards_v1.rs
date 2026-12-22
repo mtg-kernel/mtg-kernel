@@ -2710,10 +2710,7 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
             {
                 return Ok(());
             }
-            // A tapped permanent can't become tapped again (Eternal builds).
-            if !(cfg!(feature = "eternal-fixtures") && state.objects.get(object).tapped) {
-                event::propose_and_commit(state, ProposedEvent::tap(object));
-            }
+            event::propose_and_commit(state, ProposedEvent::tap(object));
             let live = state.objects.get(object);
             if live.tapped && live.zone == Zone::Battlefield {
                 let incarnation = (object, live.zone_change_count);

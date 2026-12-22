@@ -370,59 +370,6 @@ pub(crate) fn removal_timestamp(state: &GameState, target: ObjectId) -> Option<u
         .max()
 }
 
-/// Retires the links that name `source`, the exact incarnation of a
-/// permanent that is phasing out, directly or indirectly. It keeps that
-/// incarnation (702.26d), so those links would apply again once it phases
-/// in, but their duration, "for as long as Tishana's Tidebinder remains on
-/// the battlefield", ended for good when it phased out (702.26f, 611.2b).
-/// Every host is reached, one that is itself phased out included, and its
-/// links from other sources keep their order and timestamps. A source that
-/// leaves the battlefield needs no call: its links stop matching.
-///
-/// Returns what ended: each permanent that had lost its abilities to
-/// `source`, and that effect's timestamp.
-#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
-pub(crate) fn retire_suppression_by(
-    state: &mut GameState,
-    source: crate::state::ObjectLinkV4,
-) -> Vec<(crate::state::ObjectLinkV4, u64)> {
-    // The search only reads: a host is written only if it names `source`.
-    let hosts = state
-        .objects
-        .iter()
-        .filter(|(_, object)| {
-            object.v4.creature_upgrade.as_ref().is_some_and(|upgrade| {
-                upgrade
-                    .suppressed_by
-                    .iter()
-                    .any(|effect| effect.source == source)
-            })
-        })
-        .map(|(id, _)| id)
-        .collect::<Vec<_>>();
-    let mut ended = Vec::new();
-    for host in hosts {
-        let object = state.objects.get_mut(host);
-        let link = crate::state::ObjectLinkV4 {
-            object: host,
-            zone_change_count: object.zone_change_count,
-        };
-        if let Some(upgrade) = &mut object.v4.creature_upgrade {
-            upgrade.suppressed_by.retain(|effect| {
-                if effect.source == source {
-                    ended.push((link, effect.timestamp));
-                }
-                effect.source != source
-            });
-            // As at cleanup: an upgrade with nothing left is no upgrade.
-            if *upgrade == CreatureUpgradeV1::default() {
-                object.v4.creature_upgrade = None;
-            }
-        }
-    }
-    ended
-}
-
 fn upgrade(state: &GameState, id: ObjectId) -> Option<&CreatureUpgradeV1> {
     let object = state.objects.try_get(id)?;
     (object.zone == Zone::Battlefield)
@@ -844,14 +791,7 @@ pub(crate) fn execute(effect: CreatureEffectV1, ctx: &ExecCtx, state: &mut GameS
             return;
         }
         if effect == CreatureEffectV1::FloodpitsTapStun {
-            // A tapped creature can't become tapped again (Eternal builds).
-            let already_tapped =
-                cfg!(feature = "eternal-fixtures") && state.objects.get(target).tapped;
-            if !already_tapped
-                && crate::event::try_propose_and_commit(
-                    state,
-                    crate::event::ProposedEvent::tap(target),
-                )
+            if crate::event::try_propose_and_commit(state, crate::event::ProposedEvent::tap(target))
                 .is_err()
             {
                 return;

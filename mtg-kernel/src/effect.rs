@@ -23962,10 +23962,7 @@ fn execute_in_departure_scope_v1(
                 return Ok(());
             }
             let attached = link.object;
-            // As in `TapObject`, a tapped creature can't become tapped again.
-            if !(cfg!(feature = "eternal-fixtures") && state.objects.get(attached).tapped) {
-                event::try_propose_and_commit(state, event::ProposedEvent::tap(attached))?;
-            }
+            event::try_propose_and_commit(state, event::ProposedEvent::tap(attached))?;
             #[cfg(test)]
             crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Bind the Monster power");
             let amount = crate::engine::effective_power(state, attached).max(0);

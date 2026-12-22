@@ -1248,12 +1248,11 @@ pub(crate) fn initial_hand_len(state: &GameState, player: PlayerId, start: usize
 
 fn validate_native_progress(
     state: &GameState,
-    pending: &EffectContinuation,
+    ctx: &ExecCtx,
     progress: ProgressV1,
     started: StartedV1,
     attempts: u32,
 ) -> Result<(), String> {
-    let ctx = &pending.ctx;
     if matches!(
         started.instruction,
         InstructionV1::Room {
@@ -1324,14 +1323,12 @@ fn validate_native_progress(
     if total != Some(started.total) {
         return Err("Eternal draw changed its original count".into());
     }
-    let activated = matches!(started.instruction, InstructionV1::FixedRoot { .. })
-        && pending.resolving_item.kind == StackItemKind::ActivatedAbility;
     let reconstruct_starting_hand = match started.instruction {
         InstructionV1::JewelCombat
         | InstructionV1::Outcome { .. }
         | InstructionV1::StagedRootV1 { .. } => true,
         InstructionV1::FixedRoot { player, count, .. } => {
-            activated || eternal_vintage_v1::is_coveted_jewel_entry_draw(ctx, player, count)
+            eternal_vintage_v1::is_coveted_jewel_entry_draw(ctx, player, count)
         }
         _ => false,
     };
@@ -1354,14 +1351,6 @@ fn validate_native_progress(
         );
         if attempts - started.total != extra {
             return Err("Eternal draw changed its original Riddler adjustment".into());
-        }
-        // Each attempt puts at most one card into the drawer's hand.
-        let gained = state.players[drawer.index()]
-            .hand
-            .len()
-            .saturating_sub(hand_len);
-        if activated && gained > progress.completed as usize {
-            return Err("Eternal draw lost a completed attempt".into());
         }
     }
     let completed = completed_attempts(&state.engine.event_history[tail..], progress.started_at);
@@ -1550,7 +1539,7 @@ pub(crate) fn validate(state: &GameState, pending: &EffectContinuation) -> Resul
     }
     let (progress, started, attempts) =
         progress(state, pending).ok_or("Eternal draw lost its native start")?;
-    validate_native_progress(state, pending, progress, started, attempts)?;
+    validate_native_progress(state, &pending.ctx, progress, started, attempts)?;
     let (path, remaining) = match dredge::draw_stage(pending) {
         Some(stage) => stage,
         // The staged next attempt waits for a miracle reveal.

@@ -23,9 +23,7 @@ pub(super) fn selected(
             }
             SourceV1::Spell(source)
         }
-        // The stack item check has already matched an activated ability's
-        // program with its printed or granted ability.
-        StackItemKind::TriggeredAbility | StackItemKind::ActivatedAbility
+        StackItemKind::TriggeredAbility
             if matches!(
                 item.inline_effect.as_ref(),
                 Some(EffectOp::DrawCards { .. })
@@ -98,14 +96,9 @@ pub(crate) fn begin(
     {
         return Err("Eternal fixed draw already started its original instruction".into());
     }
-    let activated = pending.resolving_item.kind == StackItemKind::ActivatedAbility;
-    // An activated draw always records its attempts, as its older path did.
-    if dredge::owned_draw_needs_stage(state, drawer, count) || (activated && count > 1) {
+    if dredge::owned_draw_needs_stage(state, drawer, count) {
         start_instruction(state, pending, instruction, source, count, extra)
             .map_err(crate::step_bound_v1::BoundCrossedV1::into_native_v1)?;
-    } else if activated {
-        // The older path counts Riddler correctly for one printed draw.
-        return Ok(false);
     } else {
         event::draw_instruction(state, drawer, count);
     }
