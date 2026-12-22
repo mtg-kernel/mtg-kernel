@@ -148,6 +148,10 @@ def call(name, arguments):
     raise ValueError(f"{name} of a {type(arguments[0]).__name__}")
 
 
+# Tests that run a step's own commands need the tools of a hosted Linux machine.
+STEP_TOOLS = sys.platform.startswith("linux") and all(map(shutil.which, ("bash", "tar", "zstd")))
+
+
 def evaluate(expression, **context):
     evaluator = Evaluator(expression, context)
     value = evaluator.either()
@@ -238,11 +242,14 @@ class RoutingTests(unittest.TestCase):
         return evaluate(self.groups, **{"matrix.os": system, "matrix.group": group, **context})
 
     def test_every_expression_that_reads_a_setting_is_found(self):
-        self.assertEqual(sorted(self.expressions), ["detect-changes", "eternal-integration-build", "limited-build",
-                                                    "python-env-build", "python-tests",
-                                                    "rust-eternal-integration-parts", "rust-limited-groups",
+        self.assertEqual(sorted(self.expressions), ["detect-changes", "eternal-integration-build", "eternal-lib-build", "limited-build",
+                                                    "python-env-build", "python-env-build-linux",
+                                                    "python-tests", "python-tests-linux",
+                                                    "rust-eternal-integration-parts", "rust-eternal-lib-parts",
+                                                    "rust-eternal-lib-rest", "rust-limited-groups",
                                                     "rust-test-groups", "rust-tests", "rust-workspace-lib-parts",
-                                                    "workspace-lib-build"])
+                                                    "rust-workspace-lib-parts-linux", "workspace-lib-build",
+                                                    "workspace-lib-build-linux"])
 
     def test_a_fork_pull_request_always_runs_on_hosted_runners(self):
         fork = event(head="someone/fork", **EVERY_POOL)
@@ -539,6 +546,9 @@ def shared_build_settings(block):
                 command.append(word)
                 continue
             args, command = command[:command.index("--")] if "--" in command else command, []
+            # The Eternal helper packages, runs and checks a prebuilt executable only.
+            if "python/tools/run_rust_eternal_lib.py" in args:
+                continue
             runner = any(re.search(r"run_rust_\w+\.py$", item) for item in args)
             after_cargo = args[args.index("cargo") + 1:] if "cargo" in args else []
             if not runner and not {"build", "test", "run", "check", "clippy", "bench", "rustc"} & set(after_cargo):
@@ -563,13 +573,57 @@ def matrix_groups(block):
 
 # A use of an artifact action, quoted or not.
 ARTIFACT_USE = re.compile(r"""uses:\s*["']?(actions/(?:upload|download)-artifact@[^\s"']+)""")
-# The Eternal groups in rust-test-groups. The integration suites and examples use the shared build.
-ETERNAL_GROUPS = {"eternal", "eternal-clippy"}
+# Only Clippy remains in rust-test-groups. The library and integration suites have separate builds.
+ETERNAL_GROUPS = {"eternal-clippy"}
 ETERNAL_PARTS = 8
 ETERNAL_JOBS = ("eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory")
 # The workspace library tests (the workspace-lib group of the matrix until 2026-11-24): each job and the job after it.
 LIBRARY_JOBS = ("workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory")
-LIBRARY_BLOCKS = tuple(zip(LIBRARY_JOBS, LIBRARY_JOBS[1:] + ("python-env-build",)))
+LINUX_LIBRARY_JOBS = tuple(job + "-linux" for job in LIBRARY_JOBS)
+LIBRARY_BLOCKS = tuple(zip(LIBRARY_JOBS, LIBRARY_JOBS[1:] + (LINUX_LIBRARY_JOBS[0],)))
+LINUX_LIBRARY_BLOCKS = tuple(zip(LINUX_LIBRARY_JOBS, LINUX_LIBRARY_JOBS[1:] + ("python-env-build",)))
+
+
+# The steps of rust-limited-groups that also run in the groups without the servers. A step belongs here only if it
+# needs no server and builds none. (On a self-hosted runner, which gets no shared build, the validation steps
+# compile the library's tests themselves.)
+WITHOUT_SERVERS = {
+    "Use Git Bash for bash steps on Windows", "Point Windows TEMP and TMP at runner.temp",
+    "Point hosted Windows TEMP and TMP at a local fixed NTFS folder", "Check out repository",
+    "Add swap space for Limited-only default-library builds", "Guard the hosted Linux runner's memory",
+    "Prepare the self-hosted runner", "Give the Windows compiler a faster heap",
+    "Install pinned Rust in a fresh toolchain directory", "Set up Python for grouped Rust filters",
+    "Use the runner's persistent target directory", "Cache cargo registry", "Download the shared Limited build",
+    "Unpack the shared Limited build as current output", "Check that a London session snapshot restores",
+    "Report generated Limited catalog", "Retain generated Limited catalog source",
+    "Validate Limited library families and catalog separation", "Check the bridge lockstep copy in the Limited build",
+    "Validate new FDN family cores and owned consumers", "Check Limited rules-vector trigger context and event classes",
+    "Check staged trigger order Rust to Python parity", "Validate complete current mixed model and Human subtrees",
+    "Validate Drakuseth attack and retain its actual event sample", "Retain actual Drakuseth event sample",
+    "Download the default-feature library case list", "Validate every other Limited-only library case",
+    "Validate the shared library cases under Limited", "Report the hosted Linux runner's memory use"}
+STARTS_SERVERS = re.compile(r"\bcargo(?:\.exe)?\s+(?!\s|>|--version\b|metadata\b)|/release\b(?!/build/)|\bkernel_limited_| --bin | --test "
+                            r"| --example |run_rust_integration_tests")
+
+
+# One link of a plain condition: always(), !cancelled(), or a name compared with a word.
+LINK = re.compile(r"!?\w+\(\)|[\w.]+ [!=]= '[\w.-]+'")
+
+
+def servers_missing(step, groups):
+    """What is wrong with a step, given the groups that have the servers, or None. Its condition can require one of
+    them: plain links joined by && on one line, one of them matrix.group == '...'. Otherwise it must do without
+    servers."""
+    condition = re.search(r"^(?:        )?if: (?:\$\{\{ )?(.+?)(?: \}\})?$(?!\s*\n {9})", step, re.MULTILINE)
+    links = condition[1].split(" && ") if condition else []
+    if all(map(LINK.fullmatch, links)) and {f"matrix.group == '{group}'" for group in groups} & set(links):
+        return None
+    name = re.search(r"^(?:        )?name: (.+)$", step, re.MULTILINE)
+    if not name or name[1] not in WITHOUT_SERVERS:
+        return "runs in groups without the servers and is not in WITHOUT_SERVERS"
+    if STARTS_SERVERS.search(re.sub(r"^(?:\s*#|(?:        )?name: ).*$", "", step, flags=re.MULTILINE)):
+        return "is in WITHOUT_SERVERS and starts a server or a build"
+    return None
 
 
 class MatrixTests(unittest.TestCase):
@@ -628,12 +682,10 @@ class MatrixTests(unittest.TestCase):
         # smaller one would fail the extra parts. Parts are named <group>, <group>-1, ..., <group>-(n-1).
         limited = job_block("rust-limited-groups", "rust-tests")
         eternal = job_block("rust-eternal-integration-parts", "eternal-integration-inventory")
-        library = job_block("rust-workspace-lib-parts", "workspace-lib-inventory")
         cases = [(limited, "limited-only", "--limited-only-workflow"),
-                 (limited, "limited-only", "--limited-shared-workflow"),
+                 (limited, "limited-shared", "--limited-shared-workflow"),
                  (limited, "limited-model", "current_mixed_policy_v1::"),
-                 (eternal, "eternal-integration", "--executed-list"),
-                 (library, "workspace-lib", "--executed-list")]
+                 (eternal, "eternal-integration", "--executed-list")]  # Workspace counts checked per OS below.
         for block, family, marker in cases:
             with self.subTest(family=family):
                 (line,) = [line for line in block.splitlines() if marker in line and "--shard-count" in line]
@@ -698,7 +750,7 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("eternal_registry_follows_the_pauper_and_standard_ids", integration.split())
 
     def test_popular_and_the_split_eternal_groups_are_required(self):
-        gate = job_block("rust-tests", "eternal-integration-build")
+        gate = job_block("rust-tests", "eternal-lib-build")
         report = WORKFLOW.read_text(encoding="utf-8").split("\n  post-merge-report:\n", 1)[1]
         for group, job, following in (("popular", "rust-test-groups", "limited-build"),
                                       ("popular-clippy", "rust-test-groups", "limited-build"),
@@ -754,10 +806,9 @@ class MatrixTests(unittest.TestCase):
         unpack = steps["Unpack the shared Eternal integration build as current output"]
         self.assertIn('if [ -z "$archive" ]; then', unpack)
         # The build names its commit, and a part stamps the files as current only for its own checkout.
-        self.assertIn("git rev-parse HEAD > target/release/mtg-ci-build-commit\n          tar -cf eternal-integration.tar",
-                      build)
+        self.assertIn("git rev-parse HEAD > target/release/mtg-ci-build-commit\n          tar -cf - ", build)
         check = unpack.index('if [ "$built" != "$(git rev-parse HEAD)" ]; then')
-        self.assertLess(unpack.index('tar -xf "$archive" -C target'), check)
+        self.assertLess(unpack.index('"$archive" | tar -xf - -C target'), check)
         self.assertLess(check, unpack.index("rm -rf -- target\n            exit 0"))
         self.assertLess(unpack.index("rm -rf -- target\n            exit 0"), unpack.index("find target -exec touch"))
         # The inventory job compares the build job's list with every part's executed names.
@@ -770,6 +821,59 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("pattern: eternal-integration-executed-${{ matrix.os }}-*", inventory)
         self.assertIn("name: eternal-integration-build-${{ matrix.os }}-${{ github.run_attempt }}", build)
         self.assertIn("pattern: eternal-integration-build-${{ matrix.os }}-*", parts)
+
+    def test_eternal_library_uses_the_integration_systems_and_gates_the_merge(self):
+        jobs = ("eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest", "eternal-lib-inventory")
+        build, parts, rest, inventory = [job_block(job, following) for job, following in
+                                         zip(jobs, jobs[1:] + ("eternal-integration-build",))]
+        integration = job_block("eternal-integration-build", "rust-eternal-integration-parts")
+        for key in ("    if:", "        os:"):
+            expected = next(line for line in integration.splitlines() if line.startswith(key))
+            for block in (build, parts, rest, inventory):
+                self.assertIn(expected, block)
+        self.assertEqual(matrix_groups(parts), ["eternal", "eternal-cube"])
+        self.assertEqual(matrix_groups(rest), ["eternal-rest"])
+        self.assertIn("steps: &eternal-steps", parts)
+        self.assertIn("steps: *eternal-steps", rest)
+        self.assertNotIn("        exclude:", parts)
+        self.assertIn("Use the newest build of this commit\n        id: eternal_binary", parts)
+        self.assertIn("mv executed.txt extra.txt", parts)
+        self.assertLess(parts.index("mv executed.txt extra.txt"), parts.index("Check infoset exports"))
+        self.assertIn("Check infoset exports with the Eternal catalog\n"
+                      "        if: ${{ !cancelled() && steps.eternal_binary.outcome == 'success' && "
+                      "matrix.group == 'eternal-rest' && runner.os == 'Linux' }}", parts)
+        # The parity check reads files that only the catalog step of its own job writes.
+        (parity,) = [step for step in parts.split("\n      - name: ") if "test_features_v12.RustParityTests" in step]
+        (catalog,) = [step for step in parts.split("\n      - name: ") if "issue1342_ issue567_ " in step]
+        self.assertIn("        if: matrix.group == 'eternal' && runner.os == 'Linux'\n", parity)
+        self.assertIn("        if: matrix.group == 'eternal'\n", catalog)
+        read = set(re.findall(r'_OUT="\$PWD/(\S+)"', parity)) - {"flat-v9-cube-parity.json"}
+        self.assertEqual(len(read), 4)
+        self.assertLessEqual(read, set(re.findall(r'_OUT="\$PWD/(\S+)"', catalog)))
+        self.assertLess(parts.index(catalog), parts.index(parity))
+        (cube,) = [step for step in parts.split("\n      - name: ") if " cube_training_driver_v1::" in step]
+        self.assertIn("        if: matrix.group == 'eternal-cube'\n", cube)
+        # The inventory misses a filter dropped here: eternal-rest takes over what no step names, but not the cases
+        # that the default library also runs, there with another card catalog.
+        self.assertEqual(re.findall(r"^            (\S+)(?: \\)?$", cube, re.MULTILINE), [
+            "human_bo3_v1::visible::cube::", "cube_pilot_adapter_v1::", "cube_d9_collector_tests::",
+            "cube_training_driver_v1::", "cube_read_plan_v1::m5_tests::", "cube_read_plan_v1::m5_a2_api_tests::",
+            "cube_read_plan_v1::m5_a3_api_tests::", "cube_read_plan_v1::m5_a3_tests::", "cube_client_session_tests::"])
+        self.assertIn("            executed.txt\n            extra.txt\n            other.json", parts)
+        self.assertIn("The Eternal test archive is missing or expired. Re-run all jobs.", parts)
+        self.assertIn("needs: [detect-changes, eternal-lib-build]", parts)
+        self.assertIn("needs: [detect-changes, eternal-lib-build, limited-build]", rest)
+        self.assertIn("needs: [detect-changes, eternal-lib-build, rust-eternal-lib-parts, rust-eternal-lib-rest]", inventory)
+        self.assertEqual(build.count("cargo test --release --locked -p mtg-kernel --features eternal-fixtures --lib"), 1)
+        self.assertNotIn("cargo test ", parts)
+        self.assertIn("MTG_CI_ETERNAL_BINARY=", parts)
+        self.assertEqual(build.count("scope: tests-eternal\n"), 2)
+        gate = job_block("rust-tests", "eternal-lib-build")
+        report = WORKFLOW.read_text(encoding="utf-8").split("\n  post-merge-report:\n")[1]
+        for job in jobs:
+            for block in (gate, report):
+                self.assertIn(job, re.search(r"^    needs: \[(.+)\]$", block, re.MULTILINE)[1].split(", "))
+            self.assertIn(f'test "${{{{ needs.{job}.result }}}}" = success', gate)
 
     def test_shared_build_settings_read_every_spelling(self):
         # Quoted lists, repeated and short flags, continued lines and a second command on a line all count.
@@ -798,7 +902,7 @@ class MatrixTests(unittest.TestCase):
         # A different setting makes Cargo rebuild the downloaded output. The job setting also
         # applies when a self-hosted runner builds its own copy, including on Linux arm64.
         def lto(block, system, group="", part=""):
-            self.assertNotIn("CARGO_PROFILE_RELEASE_LTO", block.split("\n    steps:\n", 1)[1])
+            self.assertNotIn("CARGO_PROFILE_RELEASE_LTO", block.split("\n    steps:", 1)[1])
             (value,) = re.findall(r"^      CARGO_PROFILE_RELEASE_LTO: (.+)$", block, re.MULTILINE)
             if value.startswith("${{"):
                 return evaluate(value[3:-2], **{"matrix.os": system, "matrix.group": group, "matrix.part": part})
@@ -808,7 +912,8 @@ class MatrixTests(unittest.TestCase):
         for system in ("ubuntu-24.04", "windows-2025"):
             for build, users, after in (
                     ("limited-build", "rust-limited-groups", "rust-tests"),
-                    ETERNAL_JOBS, LIBRARY_JOBS):
+                    ("eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest"),
+                    ETERNAL_JOBS, LINUX_LIBRARY_JOBS if system == "ubuntu-24.04" else LIBRARY_JOBS):
                 builder = job_block(build, users)
                 shards = job_block(users, after)
                 # Both Limited archives go into target. Only default-list sends JSON alone.
@@ -818,17 +923,17 @@ class MatrixTests(unittest.TestCase):
                     for group in matrix_groups(shards):
                         with self.subTest(system=system, build=build, part=part, group=group):
                             self.assertEqual(lto(shards, system, group), shared)
-                    windows_lib = build == "workspace-lib-build" and system == "windows-2025"
-                    self.assertEqual(shared, "off" if windows_lib else "false")
+                    self.assertEqual(shared, "false" if build == LINUX_LIBRARY_JOBS[0] else "off")
+            self.assertEqual(lto(job_block("rust-eternal-lib-rest", "eternal-lib-inventory"), system), "off")
             limited = job_block("limited-build", "rust-limited-groups")
             self.assertEqual(lto(limited, system, part="default-list"), "off")
             groups = job_block("rust-test-groups", "limited-build")
             for group in matrix_groups(groups):
-                self.assertEqual(lto(groups, system, group), "false" if group == "eternal" else "off")
+                self.assertEqual(lto(groups, system, group), "off")
         # The trainer shards restore the Linux workspace library's build cache, and its key includes the setting.
         trainer = job_block("trainer-tests", "python-tools-tests")
         self.assertIn("scope: tests-workspace-lib", trainer)
-        self.assertEqual(lto(trainer, "ubuntu-24.04"), lto(job_block(*LIBRARY_JOBS[:2]), "ubuntu-24.04"))
+        self.assertEqual(lto(trainer, "ubuntu-24.04"), lto(job_block(*LINUX_LIBRARY_JOBS[:2]), "ubuntu-24.04"))
 
     def test_jobs_on_a_shared_build_use_its_features(self):
         # Other features or another profile make Cargo compile the whole library again. The job still passes, only
@@ -836,6 +941,7 @@ class MatrixTests(unittest.TestCase):
         # minutes instead of about 5.
         for build, users, after in (
                 ("eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory"),
+                ("eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest"),
                 ("limited-build", "rust-limited-groups", "rust-tests")):
             with self.subTest(build=build):
                 # The default-feature case list is compiled in a part of its own, which shares only the list.
@@ -869,7 +975,7 @@ class MatrixTests(unittest.TestCase):
         # Both commands must run outside the Linux-only limit, including on Windows.
         script = step.split("        run: |\n", 1)[1].splitlines()
         self.assertEqual([line.strip() for line in script if line.strip()],
-                         ['if [ "$RUNNER_OS" = Linux ]; then', "export CARGO_BUILD_JOBS=2", "fi", command, census])
+                         ['if [ "$RUNNER_OS" = Linux ]; then', "export CARGO_BUILD_JOBS=4", "fi", command, census])
         for example_command in (command, census):
             self.assertEqual(WORKFLOW.read_text(encoding="utf-8").count(example_command), 1)
         features = command.split("--features ", 1)[1].split()[0].split(",")
@@ -878,6 +984,36 @@ class MatrixTests(unittest.TestCase):
         names = list(steps)
         self.assertLess(names.index("Check that Cargo reuses the shared build"),
                         names.index(step.splitlines()[0]))
+
+    def test_python_comes_from_the_image_where_it_only_drives_cargo(self):
+        # Installing the exact version took 32 to 88 seconds in every Windows job. Python tests keep it: the two
+        # Python jobs, the one Rust group that runs some, and those run by uv, which reads .python-version itself.
+        root = WORKFLOW.parents[2]
+        minor = ".".join((root / ".python-version").read_text(encoding="utf-8").strip().split(".")[:2])
+        text = WORKFLOW.read_text(encoding="utf-8")
+        found = {}
+        for block in re.split(r"^(?=  [a-z][a-z0-9-]*:\n)", text.split("\njobs:\n", 1)[1], flags=re.MULTILINE):
+            for settings in re.findall(r"uses: actions/setup-python@\S+ # v6\n {8}with:\n((?: {10}.+\n)+)", block):
+                found[block.split(":", 1)[0].strip()] = [line.strip() for line in settings.splitlines()]
+        self.assertEqual(text.count("uses: actions/setup-python@"), len(found))
+        exact = sorted(job for job, settings in found.items() if settings == ["python-version-file: .python-version"])
+        self.assertEqual(exact, ["python-tests", "python-tools-tests"])
+        version, file = found.pop("rust-test-groups")
+        self.assertEqual([settings for job, settings in found.items() if job not in exact and
+                          settings != [f"python-version: '{minor}'"]], [])
+        version = re.fullmatch(r"python-version: \$\{\{ (.+) \}\}", version)[1]
+        file = re.fullmatch(r"python-version-file: \$\{\{ (.+) \}\}", file)[1]
+        groups = matrix_groups(job_block("rust-test-groups", "limited-build"))
+        self.assertIn("saved-input", groups)
+        for group in groups:
+            with self.subTest(group=group):
+                self.assertEqual([evaluate(setting, **{"matrix.group": group}) for setting in (version, file)],
+                                 ["", ".python-version"] if group == "saved-input" else [minor, ""])
+        plain = [step for step in re.split(r"\n      - (?:name|uses): ", text)
+                 if re.search(r"^ +(?:run: )?python3? -m (?:unittest|pytest)", step, re.MULTILINE)]
+        self.assertEqual([step.split("\n", 1)[0] for step in plain],
+                         ["Check fixture coverage in CI", "Saved input, checkpoint and S learner diagnostic guards"])
+        self.assertIn("        if: matrix.group == 'saved-input'\n", plain[1])
 
     def test_artifact_actions_are_pinned_by_commit(self):
         # Every workflow and composite action, either file suffix, quoted or not.
@@ -899,8 +1035,7 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(ARTIFACT_USE.findall(text), ["actions/upload-artifact@v4", "actions/download-artifact@v4",
                                                       "actions/upload-artifact@main"])
 
-    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("bash") and shutil.which("tar"),
-                         "runs the step's own bash on Linux")
+    @unittest.skipUnless(STEP_TOOLS, "runs the step's own bash on Linux")
     def test_a_part_trusts_only_a_build_of_its_own_commit(self):
         # The unpack step itself, run on three archives: a build of this checkout's commit is stamped as
         # current; a build of another commit, or one that names no commit, is thrown away with a warning.
@@ -933,8 +1068,10 @@ class MatrixTests(unittest.TestCase):
                     (built / "mtg-ci-build-commit").write_text(marker + "\n", encoding="utf-8")
                 staging = root / "temp" / f"shared-{name}-build" / f"{name}-build-ubuntu-24.04-1"
                 staging.mkdir(parents=True)
-                subprocess.run(["tar", "-cf", str(staging / f"{name}.tar"), "-C", str(root / "built"),
-                                "release"], check=True)
+                archive = staging / f"{name}.tar"
+                subprocess.run(["tar", "-cf", str(archive), "-C", str(root / "built"), "release"], check=True)
+                if f"/{name}.tar.zst" in script:
+                    subprocess.run(["zstd", "-q", "--rm", "--long=31", str(archive)], check=True)
                 work = root / "work"
                 work.mkdir()
                 environment = {**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
@@ -949,6 +1086,63 @@ class MatrixTests(unittest.TestCase):
                 else:
                     self.assertIn(f"::warning::The shared {title} build is of commit", result.stdout)
                     self.assertFalse((work / "target").exists())
+
+    def test_the_two_large_builds_are_packed_with_the_window_they_are_unpacked_with(self):
+        # zstd refuses an archive whose window is larger than the one it was told to allow.
+        packages = [(job_block("limited-build", "rust-limited-groups"), job_block("rust-limited-groups", "rust-tests"),
+                     "limited-${{ matrix.part }}"),
+                    (job_block("eternal-integration-build", "rust-eternal-integration-parts"),
+                     job_block("rust-eternal-integration-parts", "eternal-integration-inventory"),
+                     "eternal-integration")]
+        for build, parts, name in packages:
+            with self.subTest(package=name):
+                self.assertIn("          tar -cf - --exclude=release/incremental -C target release | "
+                              f"zstd -q -T0 -3 --long=31 -o {name}.tar.zst\n", build)
+                # Packed already: the upload must not spend a minute on it again.
+                (upload,) = [step for step in build.split("\n      - name: ") if f"path: {name}.tar.zst\n" in step]
+                self.assertIn("          if-no-files-found: error\n", upload)
+                self.assertIn("          compression-level: 0\n", upload)
+                self.assertEqual(parts.count('zstd -dc --long=31 "$archive" | tar -xf - -C target\n'), 1)
+
+    @unittest.skipUnless(STEP_TOOLS, "runs the steps' own bash on Linux")
+    def test_limited_groups_unpack_what_the_build_packed(self):
+        # Both steps themselves: pack the two parts, unpack those a group asks for, stop if one is missing.
+        def script(block, name):
+            (step,) = [step for step in block.split("\n      - name: ") if step.startswith(name)]
+            return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+        pack = script(job_block("limited-build", "rust-limited-groups"), "Package the shared Limited")
+        unpack = script(job_block("rust-limited-groups", "rust-tests"), "Unpack the shared Limited build")
+        self.assertNotIn("${{", unpack)
+
+        def run(command, directory, **environment):
+            return subprocess.run(["bash", "-eo", "pipefail", "-c", command], cwd=directory, text=True,
+                                  env={**os.environ, "RUNNER_OS": "Linux", **environment}, capture_output=True)
+
+        for built, wanted in (("tests", "tests"), ("binaries tests", "binaries tests"), ("tests", "binaries tests")):
+            with self.subTest(built=built, wanted=wanted), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for part in built.split():
+                    release = root / part / "target" / "release"
+                    (release / "incremental").mkdir(parents=True)
+                    (release / part).write_text(part, encoding="utf-8")
+                    os.utime(release / part, (1, 1))
+                    packed = run(pack.replace("${{ matrix.part }}", part), root / part)
+                    self.assertEqual(packed.returncode, 0, packed.stderr)
+                    staging = root / "temp" / "shared-limited-build" / f"limited-build-ubuntu-24.04-{part}-1"
+                    staging.mkdir(parents=True)
+                    (root / part / f"limited-{part}.tar.zst").rename(staging / f"limited-{part}.tar.zst")
+                work = root / "work"
+                work.mkdir()
+                result = run(unpack, work, RUNNER_TEMP=str(root / "temp"), PARTS=wanted)
+                if built != wanted:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Missing shared Limited binaries artifact", result.stderr)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                files = {path.name: path.stat().st_mtime for path in (work / "target" / "release").iterdir()}
+                self.assertEqual(sorted(files), wanted.split())
+                self.assertGreater(min(files.values()), 1_000_000)
 
     def test_the_eternal_integration_jobs_run_where_the_group_ran_and_gate_the_merge(self):
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -978,7 +1172,7 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual([re.search(r"^    runs-on: (.+)$", block, re.MULTILINE).group(1) for block in blocks],
                          ["${{ matrix.os }}", "${{ matrix.os }}", "ubuntu-24.04"])
         # The Rust gate needs all three and requires each result; the post-merge report sees them.
-        gate = job_block("rust-tests", "eternal-integration-build")
+        gate = job_block("rust-tests", "eternal-lib-build")
         (needs,) = re.findall(r"^    needs: \[(.+)\]$", gate, re.MULTILINE)
         # Without always() a failed part would skip the gate, and a skipped check does not block a merge.
         self.assertTrue(re.search(r"^    if: (.+)$", gate, re.MULTILINE).group(1).startswith("always() && "))
@@ -1003,56 +1197,48 @@ class MatrixTests(unittest.TestCase):
 
     def test_the_workspace_library_jobs_run_where_the_group_ran_and_gate_the_merge(self):
         text = WORKFLOW.read_text(encoding="utf-8")
-        blocks = [job_block(*pair) for pair in LIBRARY_BLOCKS]
-        conditions = {re.search(r"^    if: (.+)$", block, re.MULTILINE).group(1) for block in blocks}
-        systems = {re.search(r"^        os: \$\{\{ (.+) \}\}$", block, re.MULTILINE).group(1) for block in blocks}
-        (condition,), (system,) = conditions, systems
         scope = "needs.detect-changes.outputs.scope"
         relevant = {"needs.detect-changes.outputs.rust_relevant": "true", "needs.detect-changes.outputs.checks": "all"}
-        # The rows workspace-lib had in rust-test-groups until 2026-11-24: that job's systems (both for the
-        # pr and full sets, Windows for the others) without its excluded rows (Windows in the
-        # windows-complement set), under the same job condition (none for a draft).
-        expected = {"pr": ["ubuntu-24.04", "windows-2025"], "full": ["ubuntu-24.04", "windows-2025"],
-                    "windows-pr": ["windows-2025"], "windows-full": ["windows-2025"],
-                    "windows-complement": None, "draft": None}
-        for name, rows in expected.items():
-            with self.subTest(scope=name):
-                runs = evaluate(condition, **relevant, **{scope: name})
-                self.assertEqual(bool(runs), rows is not None)
-                if rows is not None:
-                    self.assertEqual(evaluate(system, **{scope: name}), rows)
-        self.assertFalse(evaluate(condition, **{**relevant, "needs.detect-changes.outputs.checks": "trainer", scope: "pr"}))
-        self.assertFalse(evaluate(condition, **{**relevant, "needs.detect-changes.outputs.rust_relevant": "false",
-                                                scope: "pr"}))
+        scopes = ("pr", "full", "windows-pr", "windows-full", "windows-complement", "draft")
+        for pairs, system, enabled in ((LIBRARY_BLOCKS, "windows-2025", scopes[:4]),
+                                       (LINUX_LIBRARY_BLOCKS, "ubuntu-24.04", scopes[:2])):
+            build, parts, inventory = (job_block(*pair) for pair in pairs)
+            self.assertIn(f"    needs: [detect-changes, {pairs[0][0]}]\n", parts)
+            self.assertIn(f"    needs: [detect-changes, {pairs[0][0]}, {pairs[1][0]}]\n", inventory)
+            runners = ("${{ matrix.os }}", "${{ matrix.os }}", "ubuntu-24.04")
+            for block, runner in zip((build, parts, inventory), runners):
+                self.assertIn(f"    runs-on: {runner}\n", block)
+                self.assertIn(f"        os: [{system}]\n", block)
+                condition, = re.findall(r"^    if: (.+)$", block, re.MULTILINE)
+                for name in scopes:
+                    with self.subTest(system=system, scope=name):
+                        self.assertEqual(bool(evaluate(condition, **relevant, **{scope: name})), name in enabled)
+                for key, value in (("checks", "trainer"), ("rust_relevant", "false")):
+                    self.assertFalse(evaluate(condition, **{**relevant, f"needs.detect-changes.outputs.{key}": value,
+                                                           scope: "pr"}))
         # The group matrix no longer has the group, so nothing runs the library tests twice.
         groups = job_block("rust-test-groups", "limited-build")
         self.assertNotIn("workspace-lib", matrix_groups(groups))
         self.assertNotIn('"workspace-lib"', groups[groups.index("        exclude:"):].splitlines()[0])
         self.assertNotIn("--part lib", groups)
         self.assertIn("python python/tools/run_rust_workspace_tests.py --part targets --no-fail-fast", groups)
-        # The build and the parts never leave hosted runners; the inventory check has a fixed one.
-        self.assertEqual([re.search(r"^    runs-on: (.+)$", block, re.MULTILINE).group(1) for block in blocks],
-                         ["${{ matrix.os }}", "${{ matrix.os }}", "ubuntu-24.04"])
-        # The Rust gate needs all three and requires each result wherever they run; the post-merge report
-        # sees them.
-        gate = job_block("rust-tests", "eternal-integration-build")
+        gate = job_block("rust-tests", "eternal-lib-build")
         (needs,) = re.findall(r"^    needs: \[(.+)\]$", gate, re.MULTILINE)
         gate_condition = re.search(r"^    if: (.+)$", gate, re.MULTILINE).group(1)
         self.assertTrue(gate_condition.startswith("always() && "))
-        (skipped, required) = re.findall(
-            r'if \[ "\$\{\{ needs\.detect-changes\.outputs\.scope \}\}" != ([a-z-]+) \]; then\n((?:\s+(?:#|test ).*\n)+)'
-            r'\s+fi\n', gate)[-1]
-        # The gate runs in every set but a draft; in each of them it requires the jobs exactly where they ran.
-        for name, rows in expected.items():
-            if name != "draft":
-                self.assertTrue(evaluate(gate_condition.removeprefix("always() && "), **relevant, **{scope: name}))
-                self.assertEqual(rows is None, name == skipped)
-        for job in LIBRARY_JOBS:
-            with self.subTest(job=job):
-                self.assertIn(job, needs.split(", "))
-                self.assertIn(f'test "${{{{ needs.{job}.result }}}}" = success', required)
-                self.assertIn(job, re.search(r"^  post-merge-report:\n.*\n    needs: \[(.+)\]$", text,
-                                             re.MULTILINE).group(1).split(", "))
+        for name in scopes:
+            self.assertEqual(bool(evaluate(gate_condition.removeprefix("always() && "), **relevant, **{scope: name})),
+                             name != "draft")
+        for jobs, condition in ((LIBRARY_JOBS, 'if [ "${{ needs.detect-changes.outputs.scope }}" != windows-complement ]; then'),
+                                (LINUX_LIBRARY_JOBS, 'if [ "${{ needs.detect-changes.outputs.scope }}" = pr ] || '
+                                                     '[ "${{ needs.detect-changes.outputs.scope }}" = full ]; then')):
+            required = gate.split(condition, 1)[1].split("\n          fi", 1)[0]
+            for job in jobs:
+                with self.subTest(job=job):
+                    self.assertIn(job, needs.split(", "))
+                    self.assertIn(f'test "${{{{ needs.{job}.result }}}}" = success', required)
+                    self.assertIn(job, re.search(r"^  post-merge-report:\n.*\n    needs: \[(.+)\]$", text,
+                                                 re.MULTILINE).group(1).split(", "))
         # A change to the tools the parts use must itself run them: the classify step asks ci_scope.py, whose
         # rule list is the only copy of the Rust-relevant tool paths.
         sys.path.insert(0, str(WORKFLOW.parents[2] / "tools" / "ci"))
@@ -1062,9 +1248,6 @@ class MatrixTests(unittest.TestCase):
         for tool in ("run_rust_workspace_tests.py", "rust_workspace_lib_plan.py", "rust_workspace_lib_seconds.json",
                      "run_rust_integration_tests.py", "check_rust_integration_parts.py"):
             self.assertEqual(ci_scope.relevance([f"python/tools/{tool}"]), (True, True))
-        # Parts wait only for the build, and the inventory for both.
-        self.assertIn("    needs: [detect-changes, workspace-lib-build]\n", blocks[1])
-        self.assertIn("    needs: [detect-changes, workspace-lib-build, rust-workspace-lib-parts]\n", blocks[2])
 
     def test_the_workspace_library_is_built_once_and_run_in_parts(self):
         def calls(block):
@@ -1079,15 +1262,20 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(check, "CARGO_TERM_COLOR=never python python/tools/run_rust_workspace_tests.py --part lib "
                                 "--no-run 2>&1 | tee workspace-lib-build.log")
         self.assertNotIn("        if:", steps["Check that Cargo reuses the shared build"])
-        count = int(re.search(r"--shard-count (\d+)", run).group(1))
         self.assertEqual(run, 'python python/tools/run_rust_workspace_tests.py --part lib --shard-index "$part" '
-                              f'--shard-count {count} --executed-list workspace-lib-executed.json')
+                              '--shard-count ${{ matrix.count }} --executed-list workspace-lib-executed.json')
         self.assertNotIn("        if:", steps["Run this part of the workspace library tests"])
         self.assertNotIn("        if:", steps["Upload the names of the tests this part executed"])
-        groups = matrix_groups(parts)
-        self.assertEqual(groups, ["workspace-lib"] + [f"workspace-lib-{index}" for index in range(1, count)])
-        self.assertIn(f"check_rust_integration_parts.py --listed workspace-lib-lists --parts workspace-lib-parts "
-                      f"--count {count}", inventory)
+        self.assertIn("check_rust_integration_parts.py --listed workspace-lib-lists --parts workspace-lib-parts "
+                      "--count ${{ matrix.count }}", inventory)
+        linux = [job_block(*pair) for pair in LINUX_LIBRARY_BLOCKS]
+        for windows, other, anchor in zip((build, parts, inventory), linux, ("build", "parts", "inventory")):
+            self.assertIn(f"    steps: &workspace-{anchor}\n", windows)
+            self.assertIn(f"    steps: *workspace-{anchor}\n", other)
+        for shards, check, count in ((parts, inventory, 6), (linux[1], linux[2], 4)):
+            for block in (shards, check):
+                self.assertIn(f"        count: [{count}]\n", block)
+            self.assertEqual(matrix_groups(shards), ["workspace-lib"] + [f"workspace-lib-{i}" for i in range(1, count)])
         # A part without a downloadable build compiles the library tests itself instead of failing, and stamps
         # an unpacked build as current only for its own checkout.
         self.assertIn("        continue-on-error: true\n", steps["Download the shared workspace library build"])
@@ -1113,8 +1301,7 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("scope: tests-workspace-lib\n", build)
         self.assertNotIn("mode: save", build)
         save = steps["Save compiled test output"]
-        self.assertIn(f"        if: success() && matrix.group == '{groups[-1]}'\n", save)
-        self.assertNotEqual(groups[-1], groups[0])
+        self.assertIn("        if: success() && matrix.group == 'workspace-lib-1'\n", save)
         self.assertIn("scope: tests-workspace-lib\n          mode: save", save)
         text = WORKFLOW.read_text(encoding="utf-8")
         self.assertEqual(text.count("scope: tests-workspace-lib\n          mode: save"), 1)
@@ -1133,7 +1320,113 @@ class MatrixTests(unittest.TestCase):
             (line,) = [line for line in limited.splitlines() if marker in line]
             self.assertIn('--default-library-list "$list"', line)
         # The shared Limited build's own download pattern does not pick up the list.
-        self.assertIn("pattern: limited-build-${{ matrix.os }}-*", limited)
+        self.assertIn("pattern: limited-build-${{ matrix.os }}-", limited)
+
+    def test_every_step_of_the_limited_jobs_runs_in_its_groups(self):
+        # A wrong condition skips its step in some or all jobs, and every job stays green.
+        limited = job_block("rust-limited-groups", "rust-tests")
+        every = set(matrix_groups(limited))
+        machines = [(system, machine) for system in ("Linux", "Windows") for machine in ("github-hosted", "self-hosted")]
+        # Steps for one system or one kind of machine. Every other step runs on all of them in its groups.
+        special = {"Use Git Bash for bash steps on Windows": "Windows", "Point Windows TEMP and TMP at runner.temp": "Windows",
+                   "Point hosted Windows TEMP and TMP at a local fixed NTFS folder": "Windows github-hosted",
+                   "Prepare the self-hosted runner": "self-hosted", "Cache cargo registry": "github-hosted",
+                   "Download the shared Limited build": "github-hosted",
+                   "Unpack the shared Limited build as current output": "github-hosted",
+                   "Report generated Limited catalog": "Linux", "Retain generated Limited catalog source": "Linux",
+                   "Check staged trigger order Rust to Python parity": "Linux"}
+        runs = {}
+        for step in limited.split("\n      - name: ")[1:]:
+            name = step.split("\n", 1)[0]
+            written = re.search(r"^        if: (?:\$\{\{ )?(.+?)(?: \}\})?$", step, re.MULTILINE)
+            condition = re.sub(r"(?:!cancelled|always)\(\) && ", "", written[1]) if written else "true"
+            where = {group: {(system, machine) for system, machine in machines if truthy(evaluate(condition, **{
+                "true": True, "matrix.group": group, "runner.os": system, "runner.environment": machine,
+                "matrix.os": {"Linux": "ubuntu-24.04", "Windows": "windows-2025"}[system],
+                "steps.memory_guard.outcome": "success"}))} for group in every}
+            runs[name] = {group for group in every if where[group]}
+            right = {both for both in machines if set(special.get(name, "").split()) <= set(both)}
+            for group in runs[name]:
+                self.assertEqual(where[group], right, (name, group))
+        self.assertLessEqual(set(special), set(runs))
+        self.assertEqual([name for name, groups in runs.items() if not groups], [])
+        # Every step that only some groups run, in order. A self-hosted machine downloads no build, so the catalog that
+        # `limited` reports comes from its first step.
+        swap, listed = "Add swap space for Limited-only default-library builds", "Download the default-feature library case list"
+        own = {
+            "limited": [
+                "Check that a London session snapshot restores", "Report generated Limited catalog",
+                "Retain generated Limited catalog source", "Validate Limited library families and catalog separation",
+                "Check the bridge lockstep copy in the Limited build", "Validate new FDN family cores and owned consumers",
+                "Check Limited rules-vector trigger context and event classes",
+                "Check staged trigger order Rust to Python parity"],
+            "limited-integration": ["Validate London mulligans and original fixture games", "Validate FDN Limited gameplay"],
+            "limited-protocols": [
+                "Validate Limited common server and Python client",
+                "Validate current Limited V2 server and complete Fake consumers",
+                "Validate Ravenous V51 consumers and Limited V3 process", "Validate Limited V4 Elenda process",
+                *(f"Validate successor Limited V{version} process plumbing" for version in (6, 7, 8))],
+            "limited-v5": ["Validate Prepared V57 consumers and Limited V5 process"],
+            "limited-match": ["Validate the Limited match process"],
+            "limited-shared": [swap, listed, "Validate the shared library cases under Limited"],
+            "limited-only": [
+                swap, "Validate Drakuseth attack and retain its actual event sample", "Retain actual Drakuseth event sample",
+                listed, "Validate every other Limited-only library case"],
+            **{f"limited-only-{part}": [swap, listed, "Validate every other Limited-only library case"] for part in (1, 2, 3)},
+            **{group: ["Validate complete current mixed model and Human subtrees"]
+               for group in ("limited-model", *(f"limited-model-{part}" for part in range(1, 10)))}}
+        self.assertEqual({group: [name for name, groups in runs.items() if group in groups and groups != every]
+                          for group in every}, own)
+
+    def test_only_limited_groups_that_start_servers_download_them(self):
+        # The servers are 6 GB unpacked, the library's test program is 0.5 GB.
+        limited = job_block("rust-limited-groups", "rust-tests")
+        steps = limited[limited.index("\n    steps:"):].split("\n      - ")[1:]
+        first_lines = [step.split("\n", 1)[0] for step in steps]
+        fetch = steps[first_lines.index("name: Download the shared Limited build")]
+        unpack = steps[first_lines.index("name: Unpack the shared Limited build as current output")]
+        (pattern,) = re.findall(r"^          pattern: (.+)$", fetch, re.MULTILINE)
+        (parts,) = re.findall(r"^          PARTS: (.+)$", unpack, re.MULTILINE)
+        self.assertIn("          for part in $PARTS; do\n", unpack)
+
+        def filled(value, group):
+            return re.sub(r"\$\{\{ (.+?) \}\}", lambda found: str(evaluate(
+                found[1], **{"matrix.os": "ubuntu-24.04", "matrix.group": group})), value)
+
+        with_servers = ["limited-integration", "limited-v5", "limited-match", "limited-protocols"]
+        self.assertLessEqual(set(with_servers), set(matrix_groups(limited)))
+        for group in matrix_groups(limited):
+            with self.subTest(group=group):
+                one = "tests" if group not in with_servers else "binaries" if group == "limited-match" else ""
+                self.assertEqual(filled(pattern, group), f"limited-build-ubuntu-24.04-{one and one + '-'}*")
+                self.assertEqual(filled(parts, group), one or "binaries tests")
+        # The match process uses one program and none of the library's tests.
+        (match,) = [step for step in steps if "matrix.group == 'limited-match'" in step and "run: |" in step
+                    and "Unpack" not in step]
+        self.assertNotIn("run_rust_", match)
+        self.assertEqual(re.findall(r"cargo \w+", match), ["cargo build"])
+        for step, first_line in zip(steps, first_lines):
+            with self.subTest(step=first_line):
+                self.assertIsNone(servers_missing(step, with_servers))
+        names = re.findall(r"^      - name: (.+)$", limited, re.MULTILINE)
+        self.assertEqual(WITHOUT_SERVERS - set(names), set())
+        for step, right in (
+                ("run: python python/tools/new_check.py", False), ("name: New\n        run: cargo --version", False),
+                ("name: New\n        if: matrix.group != 'limited-v5'", False),
+                ("name: New\n        if: matrix.group == 'limited-v5' || vars.MORE", False),
+                ("name: New\n        if: ${{ !(always() && matrix.group == 'limited-v5' && vars.MORE) }}", False),
+                ("name: New\n        if: ${{ !contains(')', 'x' && matrix.group == 'limited-v5' && '(') }}", False),
+                ("name: New\n        if: runner.os == 'Linux' # && matrix.group == 'limited-v5' && always()", False),
+                ("name: New\n        if: matrix.group == 'limited-v5'\n          || always()\n        run: cargo build", False),
+                ("if: matrix.group == 'limited-v5'\n\n          || always()", False),
+                ("name: New\n        if: matrix.group == 'limited-model'", False),
+                ("name: New\n        if: matrix.group == 'limited'", False),
+                ("name: Check out repository\n        run: cd target/release && ./server", False),
+                ("name: Check out repository\n        run: cargo +stable build", False),
+                ("name: Check out repository\n        run: cargo metadata --no-deps", True),
+                ("name: New\n        if: ${{ !cancelled() && matrix.group == 'limited-v5' }}\n        run: cargo build", True)):
+            with self.subTest(step=step):
+                self.assertEqual(servers_missing(step, with_servers) is None, right)
 
     def test_the_budget_step_knows_exactly_the_pull_request_windows_groups(self):
         block = job_block("rust-test-groups", "limited-build")
@@ -1154,7 +1447,7 @@ class MatrixTests(unittest.TestCase):
 
 
 MAC_POOL = ["self-hosted", "Linux", "ARM64", "fleet-mac-linux"]
-MAC_JOBS = ("rust-test-groups", "rust-limited-groups", "python-tests")
+MAC_JOBS = ("rust-test-groups", "rust-limited-groups", "python-tests-linux")
 
 
 class MacRoutingTests(unittest.TestCase):
@@ -1169,7 +1462,7 @@ class MacRoutingTests(unittest.TestCase):
         chosen = {"needs.detect-changes.outputs.mac_groups": '["limited-only", "standard", "python-shard-0"]',
                   "vars.MTG_CI_MAC_GROUPS": '["limited-only", "standard", "python-shard-0"]'}
         for job, group in (("rust-test-groups", "standard"), ("rust-limited-groups", "limited-only"),
-                           ("python-tests", "python-shard-0")):
+                           ("python-tests-linux", "python-shard-0")):
             with self.subTest(job=job):
                 for trusted in (event(), event("push"), event("workflow_dispatch")):
                     self.assertEqual(self.route(job, "ubuntu-24.04", group, **trusted, **chosen), MAC_POOL)
@@ -1231,10 +1524,24 @@ class MacRoutingTests(unittest.TestCase):
         # No Eternal or workspace library row has been cleared for arm64.
         self.assertFalse([group for group in eligible if group.startswith(("eternal", "workspace-lib"))])
 
-    def test_python_shards_carry_their_group_names(self):
-        block = job_block("python-tests", "hosted-fallback")
-        for shard in (0, 1, 2):
-            self.assertIn(f"- {{shard: {shard}, group: python-shard-{shard}}}", block)
+    def test_python_shards_wait_for_their_own_build_and_cover_each_index(self):
+        block = job_block("python-tests", "python-env-build-linux")
+        linux = job_block("python-tests-linux", "trainer-tests")
+        for suffix, shards, count in (("", block, 5), ("-linux", linux, 2)):
+            build = job_block("python-env-build" + suffix, "python-tests" + suffix)
+            self.assertIn(f"    needs: [detect-changes, python-env-build{suffix}]\n", shards)
+            self.assertIn(f"        shard: {list(range(count))}\n", shards)
+            self.assertIn(f"        count: [{count}]\n", shards)
+            alias = "*" if suffix else "&"
+            self.assertIn(f"    steps: {alias}python-build\n", build)
+            self.assertIn(f"    steps: {alias}python-shards\n", shards)
+            self.assertIn(f"    env: {alias}python-binaries\n", shards)
+            self.assertIn("    needs: detect-changes\n", build)
+            self.assertIn("        suffix: ['']" if suffix else "        suffix: [.exe]", build)
+        for shard in (0, 1):
+            self.assertIn(f"- {{shard: {shard}, group: python-shard-{shard}}}", linux)
+        self.assertIn("--shard-index ${{ matrix.shard }} --shard-count ${{ matrix.count }} "
+                      "${{ matrix.os == 'windows-2025' && '--windows-tools' || '' }}", block)
         # An arm64 runner builds its own binaries instead of the shared x86-64 ones.
         self.assertIn("if: runner.arch == 'ARM64'", block)
         self.assertEqual(block.count("if: runner.arch != 'ARM64'"), 2)

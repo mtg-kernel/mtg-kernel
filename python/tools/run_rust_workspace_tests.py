@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+import time
 
 from run_rust_integration_tests import (MAX_COMMAND, SUITES, command_length, listed_tests, run_recorded,
                                         run_suite, suite_modules)
@@ -133,7 +134,7 @@ def library_plan(executable: str, count: int) -> tuple[list[str], list[list[str]
         raise ValueError(f"Tests the timing gate's --skip would hide: {hidden}")
     tests = [test for test in listed if test != TIMING_TEST]
     weight = lib_plan.load_weights()
-    plan, walls = lib_plan.plan_parts(tests, count, weight)
+    plan, walls = lib_plan.plan_parts(tests, count, weight, locked=lib_plan.locked_tests())
     selections = []
     for part, filters in enumerate(plan):
         if not filters or any(item.startswith("-") for item in filters):
@@ -158,6 +159,7 @@ def run_library_part(executable: str, index: int, count: int, executed_path: str
     selected = selections[index]
     command = [executable, "--skip", TIMING_TEST, *plan[index]]
     print(f"Running workspace library part {index}/{count}: {len(selected)} tests", flush=True)
+    started = time.monotonic()
     returncode, reported = run_recorded(command)
     # A passing process must have reported each of its tests (more than once
     # is a replayed line) and no test of another part. An ignored test reports
@@ -186,6 +188,7 @@ def run_library_part(executable: str, index: int, count: int, executed_path: str
                 print(f"The timing gate's output does not show {TIMING_TEST} alone passing", flush=True)
             failed += int(bool(gate) or not ran)
     record = {"shard": [index, count], "attempt": int(os.environ.get("GITHUB_RUN_ATTEMPT") or 0),
+              "workspace_lib_seconds": round(time.monotonic() - started, 2),
               "listed": sorted(listed), "executed": sorted(executed), "failed": failed}
     Path(executed_path).write_text(json.dumps(record, indent=1) + "\n", encoding="utf-8")
     print(f"Workspace library part {index}/{count}: executed {len(executed)} of {len(listed)} tests, "

@@ -7,7 +7,7 @@ use crate::cube_pod_runner_v1::{
     PodPilotSample, PodRecordVersion, SeatRule,
 };
 use crate::cube_seat_v1::{
-    attempt_outcome, AttemptOutcome, AttemptSpec, ByNamePilot, ByNameReset, GamePilot,
+    attempt_outcome, AttemptOutcome, AttemptSpec, ByNamePilot, ByNameReset, GamePilot, HandRule,
     PilotSampleCounts, TypedUniformPilot, UniformPilot,
 };
 use std::sync::Mutex;
@@ -77,6 +77,10 @@ impl Explicit<'_> {
 }
 
 impl GamePilot for Explicit<'_> {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::ByNameV2
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         self.drive(spec, caps, false)
     }
@@ -113,6 +117,7 @@ fn check_cap(a: &AttemptRecord, task: &GameTask) {
     );
 }
 
+/// The old rule's records of `version` against the by-name ones, which are v4.
 fn compare(typed: bool, order: [u32; 2], version: PodRecordVersion, sampled: bool) {
     let decks = basics();
     let chairs = order.map(|id| [2u8, 6][id as usize]);
@@ -129,7 +134,7 @@ fn compare(typed: bool, order: [u32; 2], version: PodRecordVersion, sampled: boo
         game_seed: SEED,
         episode: 47,
     };
-    let options = ExecOptions {
+    let options = |record_version| ExecOptions {
         namespace: "test",
         run: "opening",
         pod_index: 5,
@@ -138,18 +143,18 @@ fn compare(typed: bool, order: [u32; 2], version: PodRecordVersion, sampled: boo
         workers: 1,
         host: "local",
         stop_on_watchdog: true,
-        record_version: version,
+        record_version,
         pilot_sample_denom: u64::from(sampled),
         on_game_complete: None,
     };
     let tasks = std::slice::from_ref(&task);
-    let run = |pilot: &(dyn GamePilot + Sync)| {
-        execute_game_tasks_with_options(tasks, &decks, pilot, &options).unwrap()
+    let run = |pilot: &(dyn GamePilot + Sync), record_version| {
+        execute_game_tasks_with_options(tasks, &decks, pilot, &options(record_version)).unwrap()
     };
     let ordinary = if typed {
-        run(&TypedUniformPilot)
+        run(&TypedUniformPilot, version)
     } else {
-        run(&UniformPilot)
+        run(&UniformPilot, version)
     };
     let pilot = Explicit {
         task: &task,
@@ -158,18 +163,25 @@ fn compare(typed: bool, order: [u32; 2], version: PodRecordVersion, sampled: boo
         sampled,
         receipts: Mutex::new(Vec::new()),
     };
-    let explicit = run(&pilot);
+    let mut explicit = run(&pilot, PodRecordVersion::V4);
     let receipts = pilot.receipts.into_inner().unwrap();
-    assert_eq!(ordinary.games.len(), 1);
-    assert_eq!(
-        ordinary.games, explicit.games,
-        "{order:?} {version:?} typed={typed} sampled={sampled}"
-    );
-    let game = &ordinary.games[0];
+    assert_eq!((ordinary.games.len(), explicit.games.len()), (1, 1));
+    let (game, by_name) = (&ordinary.games[0], &mut explicit.games[0]);
+    assert_eq!(game.hand_rule, HandRule::Legacy);
+    assert_eq!(by_name.hand_rule, HandRule::ByNameV2);
+    assert!(by_name.attempts.iter().all(|a| a.v3));
+    if version == PodRecordVersion::V2 {
+        // Its layout has fewer fields: write the by-name game in it too.
+        by_name.attempts.iter_mut().for_each(|a| a.v3 = false);
+    }
     assert_eq!(
         serde_json::to_vec(game).unwrap(),
-        serde_json::to_vec(&explicit.games[0]).unwrap()
+        serde_json::to_vec(by_name).unwrap(),
+        "{order:?} {version:?} typed={typed} sampled={sampled}"
     );
+    // In memory, only the rule differs.
+    by_name.hand_rule = HandRule::Legacy;
+    assert_eq!(game, by_name);
     assert_eq!(ordinary.pilot_sample, explicit.pilot_sample);
     let expected = sampled.then(|| PodPilotSample {
         total_games: 1,

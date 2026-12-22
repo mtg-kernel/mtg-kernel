@@ -13,13 +13,30 @@ use super::ledger::SurvivorTreeV1;
 use crate::event::CommittedEvent;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{
-    GameState, ObservationNoteKindV1, ObservationNoteV1, StackItemKind, StackTargetContractV4,
-    Target, Zone,
+    GameState, ObjectLinkV4, ObservationNoteKindV1, ObservationNoteV1, StackItemKind,
+    StackTargetContractV4, Target, Zone,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn is_public(zone: Zone) -> bool {
     !matches!(zone, Zone::Hand | Zone::Library)
+}
+
+/// The card that `id` is. A permanent that became a copy shows another card,
+/// but it uses up its own card in the decklist and is that card in every
+/// other zone. `None` if several copies on one permanent leave this open.
+pub(super) fn known_own_card_v1(state: &GameState, id: ObjectId) -> Option<u16> {
+    let object = state.objects.get(id);
+    let now = ObjectLinkV4 {
+        object: id,
+        zone_change_count: object.zone_change_count,
+    };
+    crate::standard_cards_v1::archived_copy_printing(state, now, object.card_def)
+}
+
+/// As [`known_own_card_v1`]. The export refuses a game where that is open.
+pub(super) fn own_card_v1(state: &GameState, id: ObjectId) -> u16 {
+    known_own_card_v1(state, id).unwrap_or(state.objects.get(id).card_def)
 }
 
 /// One maximal interval in which an object stays tracked (6.1). Items are
@@ -273,9 +290,16 @@ impl ProjectionV1 {
         })
     }
     /// The spans of `id` from `span`, its time on the stack, to its current
-    /// one, if V followed it the whole way through public zones. A card that
-    /// went back to the stack has a later life there, and is not followed.
-    pub(crate) fn public_path_from_stack(&self, id: ObjectId, span: &SpanV1) -> Option<&[SpanV1]> {
+    /// one, if V followed it the whole way through public zones. That
+    /// includes a later cast from one of them. A token may also end in a hand
+    /// or library, where everyone still sees it until it ceases, and after
+    /// that as long as something live names it.
+    pub(crate) fn public_path_from_stack(
+        &self,
+        state: &GameState,
+        id: ObjectId,
+        span: &SpanV1,
+    ) -> Option<&[SpanV1]> {
         let o = self.objects.get(id.0 as usize).filter(|o| o.tracked)?;
         let from = o.spans.iter().position(|s| std::ptr::eq(s, span))?;
         let path = &o.spans[from..];
@@ -283,14 +307,16 @@ impl ProjectionV1 {
             pair[0].end.is_some_and(|end| {
                 end.split
                     && is_public(end.from)
-                    && (end.from == Zone::Stack) == (i == 0)
+                    && (i != 0 || end.from == Zone::Stack)
                     && pair[1].start_item == end.item
                     && pair[1].start_gen == end.last_gen + 1
             })
         });
+        let kept = self.kept_copies.contains(&id);
+        let in_sight = |zone| is_public(zone) || kept || live_outside_pool_v1(state, id, zone);
         let still_there = path.last().is_some_and(|s| s.end.is_none())
-            && o.zone.is_some_and(is_public)
-            && (o.zone == Some(Zone::Stack)) == (path.len() == 1);
+            && o.zone.is_some_and(in_sight)
+            && (path.len() > 1 || o.zone == Some(Zone::Stack));
         (followed && still_there).then_some(path)
     }
     pub(crate) fn last_span(&self, id: ObjectId) -> Option<&SpanV1> {
@@ -351,6 +377,11 @@ impl ProjectionV1 {
                 .iter()
                 .any(|s| s.start_item <= item && s.end.is_none_or(|e| item < e.item))
         })
+    }
+    /// Whether V tracked `id` right before and right after event `event`.
+    pub(crate) fn tracked_across(&self, id: ObjectId, event: usize) -> bool {
+        let item = self.event_items[event];
+        item > 0 && self.tracked_after(id, item - 1) && self.tracked_after(id, item)
     }
 }
 
@@ -454,24 +485,15 @@ pub(crate) fn project_for_export(
     viewer: PlayerId,
     visibility_v2: bool,
 ) -> ProjectionV1 {
-    let mut projection = project_versioned(state, journal, viewer, visibility_v2, true);
-    // A copy that is no token and ceased in a hand, a graveyard or exile
-    // (after Remand, for example) has no row in the payload: without its
-    // origin it would look like a card.
-    for (id, object) in state.objects.iter() {
-        if !object.v4.is_token && object.zone != Zone::Stack && ceased_copy_v1(state, id) {
-            let track = &mut projection.objects[id.0 as usize];
-            track.exists = false;
-            track.tracked = false;
-        }
-    }
-    projection
+    project_versioned(state, journal, viewer, visibility_v2, true)
 }
 
 /// Whether `id` is a spell copy, or the token one became, that no longer
 /// exists. The engine leaves its last zone on the object and only drops it
 /// from that zone's list, or its row from the stack. Everyone sees a copy or
-/// token cease, in a hand or library too.
+/// token cease, in a hand or library too. A copy that is no token ceases on
+/// the stack. Only Time Stop exiles it, and that card is in Limited builds
+/// alone, which refuse every export.
 pub(crate) fn ceased_copy_v1(state: &GameState, id: ObjectId) -> bool {
     let object = state.objects.get(id);
     if object.spell_copy_origin.is_none() {
@@ -840,12 +862,15 @@ impl WalkV1<'_> {
             .expect("arena objects have owners")
     }
     fn card_def(&self, id: ObjectId) -> u16 {
-        self.state.objects.get(id).card_def
+        own_card_v1(self.state, id)
     }
 
     fn is_tracked_now(&self, id: ObjectId) -> bool {
         let o = &self.objs[id.0 as usize];
-        if !o.exists || (o.hidden_v2 && o.zone.is_some_and(is_public)) {
+        // Everyone saw a kept token cease, so it stays in sight where it was
+        // last, though it no longer counts as part of that hand or library.
+        let kept = self.kept_copies.contains(&id);
+        if !(o.exists || kept) || (o.hidden_v2 && o.zone.is_some_and(is_public)) {
             return false;
         }
         match o.zone {
@@ -862,11 +887,14 @@ impl WalkV1<'_> {
             // next state-based sweep removes it without an event). It is not
             // part of the card pool, so it stays tracked there (issue 713).
             Some(Zone::Hand) => {
-                o.owner == Some(self.viewer) || live_outside_pool_v1(self.state, id, Zone::Hand)
+                o.owner == Some(self.viewer)
+                    || kept
+                    || live_outside_pool_v1(self.state, id, Zone::Hand)
             }
             Some(Zone::Library) => {
                 let owner = self.owner(id);
                 self.library[owner.index()].values().any(|&x| x == id)
+                    || kept
                     || live_outside_pool_v1(self.state, id, Zone::Library)
             }
             Some(_) => true,
@@ -905,7 +933,7 @@ impl WalkV1<'_> {
                     .map_or(o.zone, |(_, z)| *z);
                 if let (Some(before), Some(owner)) = (before, o.owner) {
                     if !is_public(before) {
-                        let card_def = self.state.objects.get(id).card_def;
+                        let card_def = self.card_def(id);
                         self.arrivals.push(ArrivalV1 {
                             item,
                             owner,
@@ -1058,7 +1086,8 @@ impl WalkV1<'_> {
     /// library side (issue 744), the test reads only public facts: a token or
     /// copy, its generation, and whether the native hand still holds it. It
     /// was already untracked (`live_outside_pool_v1` reads the same hand
-    /// list), so tracking does not change. V's own hand is left as it is:
+    /// list) or is a kept copy that stays tracked, so tracking does not
+    /// change. V's own hand is left as it is:
     /// nothing counts it, and its objects stay tracked there. Only a token or
     /// spell copy that entered the opponent's hand through an event can
     /// match, so a walk in which none did is unchanged.
@@ -1684,14 +1713,17 @@ impl WalkV1<'_> {
                     return;
                 }
                 let id = *object;
-                if live_outside_pool_v1(self.state, id, Zone::Hand) {
+                let native = self.state.objects.get(id);
+                let token = native.v4.is_token || native.spell_copy_origin.is_some();
+                if live_outside_pool_v1(self.state, id, Zone::Hand) || (self.for_export && token) {
                     // A token or spell copy in the hand is public and tracked
                     // (issue 713): the engine's reveal note names no hidden
                     // card, so it is no hand fact and no reveal-triggered
                     // refusal of a reference to an earlier incarnation. The
                     // search mark is cleared as the ordinary path clears it
                     // for a reveal outside a search run (the token's own zone
-                    // move already cleared it).
+                    // move already cleared it). For an export the same holds
+                    // once the token has ceased.
                     self.search_mark = None;
                     self.settle(&[]);
                     return;

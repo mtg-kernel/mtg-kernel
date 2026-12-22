@@ -252,12 +252,9 @@ fn is_bloodletter(state: &GameState, object: ObjectId) -> bool {
 
 /// Whether a spell whose life payment is among the first `history_len` events
 /// is on the stack and has not left it since. A waiting spell is found by its
-/// number on the stack, which nothing else ever gets. An exported game has
-/// that number too, while its record of the payment no longer names the card:
-/// the export follows a card anew from its cast on, and the life is paid just
-/// before that. A spell that is resolving counts until it has finished, also
-/// while a player makes a choice for it: it has no place in `state.stack` by
-/// then, but the card is still in that zone.
+/// number on the stack, which nothing else ever gets. A spell that is resolving
+/// counts until it has finished, also while a player makes a choice for it: it
+/// has no place in `state.stack` by then, but the card is still in that zone.
 fn paid_spell_on_the_stack(state: &GameState, history_len: u64) -> bool {
     let history = &state.engine.event_history;
     history
@@ -550,6 +547,11 @@ pub(crate) fn phase_in(state: &mut GameState, player: PlayerId) {
         state,
         crate::full_text_v1::DonorCheckSiteV1::PhaseIn,
     );
+    // Day or night may have changed while a daybound permanent was away. It
+    // turns over at once (702.145c, 702.145f), before this step looks at day
+    // and night again.
+    #[cfg(feature = "standard-magezero-fixtures")]
+    crate::standard_keywords_v1::sync_day_night(state);
 }
 
 /// Returns `phased` to `controller`'s battlefield if it still holds its
@@ -860,10 +862,9 @@ mod tests {
         }
     }
 
-    /// In an exported game the record of a life payment names a stand-in for
-    /// the card. The paid spell is still found by its number on the stack, and
-    /// a spell with another number, such as a second Fire Covenant or a copy,
-    /// does not take its place.
+    /// A paid spell is found by its number on the stack, even if the record of
+    /// its life payment names a stand-in for the card. A spell with another
+    /// number, such as a second Fire Covenant or a copy, does not take its place.
     #[test]
     fn a_waiting_paid_spell_is_found_by_its_number_on_the_stack() {
         use crate::ids::StackItemId;

@@ -2,6 +2,13 @@
 // Removes its directory on normal drop (`!std::thread::panicking()`) while
 // preserving it when a test unwinds from a panic so failure artifacts remain
 // inspectable for diagnosis.
+//
+// The library's own test program also gets its allocator here, the one the
+// programs use. Tests that play whole games took about a quarter less processor
+// time with it (24% and 29% on Linux, 2026-12-22), long single computations
+// about the same. The line is not in `lib.rs` because many model identities
+// contain that file's text.
+crate::fast_global_allocator!();
 
 use std::ffi::OsStr;
 use std::fs;

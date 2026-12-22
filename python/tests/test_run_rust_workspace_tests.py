@@ -83,7 +83,7 @@ TIMING = workspace.TIMING_TEST
 # Module names that are substrings of each other, a name inside another name, and the timing gate.
 LIBRARY = sorted(["alpha::one", "alpha::two", "beta_alpha::one", "gamma::slow", "gamma::slow_more", "delta::one",
                   "delta::two", "epsilon::one", "zeta::x::one", "zeta::y::one", "snapshot::tests::fast", TIMING])
-TIMES = {"gamma::slow": 300, "zeta::x::one": 40, "alpha::two": 30}
+TIMES = {"gamma::slow": 300, "zeta::x::one": 40, "alpha::two": 30, "delta::one": 12}
 
 
 def libtest(tests, swap=None):
@@ -142,14 +142,14 @@ class LibraryPlanTests(unittest.TestCase):
     def test_a_plan_that_gives_a_test_to_two_parts_stops_every_part(self):
         overlapping = ([["alpha::", "beta_alpha::", "delta::", "epsilon::", "gamma::", "snapshot::", "zeta::"],
                         ["delta::two"]], [1.0, 1.0])
-        with patch.object(workspace.lib_plan, "plan_parts", lambda *_args: overlapping):
+        with patch.object(workspace.lib_plan, "plan_parts", lambda *_args, **_options: overlapping):
             with self.assertRaisesRegex(ValueError, "not in exactly one part: \\['delta::two'\\]"):
                 self.plan(count=2)
 
     def test_a_part_without_filters_or_with_an_option_stops_every_part(self):
         for broken in ([[], ["alpha::"]], [["--include-ignored"], ["alpha::"]]):
             with self.subTest(plan=broken), patch.object(workspace.lib_plan, "plan_parts",
-                                                         lambda *_args, plan=broken: (plan, [1.0, 1.0])):
+                                                         lambda *_args, plan=broken, **_: (plan, [1.0, 1.0])):
                 with self.assertRaisesRegex(ValueError, "no filters or an option"):
                     self.plan(count=2)
 
@@ -195,16 +195,21 @@ class LibraryPartTests(unittest.TestCase):
             return code, json.loads(path.read_text(encoding="utf-8")), gates
 
     def test_the_parts_together_execute_every_listed_test_once(self):
-        records = []
-        for index in range(4):
-            code, record, gates = self.run_part(index)
-            self.assertEqual(code, 0)
-            self.assertEqual(record["failed"], 0)
-            # Only part 0 runs the timing gate, after its tests.
-            self.assertEqual(gates, [len(LIBRARY)] if index == 0 else [])
-            self.assertEqual(TIMING in record["executed"], index == 0)
-            records.append(record)
-        self.assertEqual(inventory.check(LIBRARY, records, 4), [])
+        for count in (2, 4, 6):
+            records = []
+            for index in range(count):
+                code, record, gates = self.run_part(index, count)
+                self.assertEqual(code, 0)
+                self.assertEqual(record["failed"], 0)
+                self.assertGreaterEqual(record["workspace_lib_seconds"], 0)
+                # Only part 0 runs the timing gate, after its tests.
+                self.assertEqual(gates, [len(LIBRARY)] if index == 0 else [])
+                self.assertEqual(TIMING in record["executed"], index == 0)
+                records.append(record)
+            self.assertEqual(inventory.check(LIBRARY, records, count), [])
+            self.assertTrue(any("no report" in error for error in inventory.check(LIBRARY, records[:-1], count)))
+            records[0]["executed"].remove(TIMING)
+            self.assertTrue(any("ran in no part" in error for error in inventory.check(LIBRARY, records, count)))
 
     def test_a_part_runs_its_filters_without_ignored_bodies(self):
         # --include-ignored (or --ignored) would run ignored bodies while the selected names, and so the
