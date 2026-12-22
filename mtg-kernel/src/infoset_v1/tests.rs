@@ -326,6 +326,8 @@ fn limited_refuses_every_export_before_reading_history_or_reveal_evidence() {
 /// builds refuse every export. The engine knows three of them by name. The
 /// others show in their effects, or in the fields that make each departure
 /// store the object that left. No other build may load that file.
+/// Involuntary Employment beside Eternal cards also makes #1588 (phasing) and
+/// #1642 (echo and suspend) real.
 #[test]
 fn issue1624_no_card_in_an_exporting_build_stores_an_object_as_text() {
     use crate::card_def::CARD_DEFS;
@@ -374,7 +376,8 @@ fn issue1624_no_card_in_an_exporting_build_stores_an_object_as_text() {
         assert!(
             writers.is_empty(),
             "#1624: {writers:?} can store an object as text in the history. First make the \
-             export renumber that text, or refuse it, and show it in a test."
+             export renumber that text, or refuse it, and show it in a test. Involuntary \
+             Employment also needs #1588 and #1642."
         );
     }
 }
