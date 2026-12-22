@@ -3,12 +3,16 @@
 //!
 //! Each test plays the same game several times. Only one hidden card differs.
 //! At each kept decision, a player who may not look has to get the same menu
-//! and the same graph every time. A player who may look has to see the card.
+//! and the same graph every time, with a face-down card in it. A player who
+//! may look has to see the card.
 //! Both seats are checked, live and after a reload, with and without names.
+//! Attacks and blocks are asked in both combat styles. The paper run uses
+//! `CombatDecisionsV1::Xmage`.
 
 use super::*;
 use crate::engine::CastMode;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
+use crate::policy_surface_v5::CombatDecisionsV1;
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 
@@ -17,6 +21,8 @@ struct Moment {
     what: &'static str,
     player: PlayerId,
     may_look: bool,
+    /// Whether it asks for attackers or blockers.
+    combat: bool,
     state: GameState,
 }
 
@@ -129,6 +135,10 @@ impl Play {
     /// Keeps the open decision, which has to be `player`'s.
     fn look(&mut self, what: &'static str, player: PlayerId, may_look: bool) {
         let decision = self.next();
+        let combat = matches!(
+            decision,
+            Decision::DeclareAttackers { .. } | Decision::DeclareBlockers { .. }
+        );
         let decider =
             PolicyDecisionV5::Surface(SurfaceDecision::Decision(decision)).actor(&self.state);
         assert_eq!(decider, Some(player), "{what}");
@@ -141,6 +151,7 @@ impl Play {
             what,
             player,
             may_look,
+            combat,
             state: self.state.clone(),
         });
     }
@@ -158,13 +169,19 @@ fn has_priority(decision: &Decision, wanted: PlayerId) -> bool {
 }
 
 /// The player's menu, and the graph with its candidates in the same order.
-fn view(moment: &Moment, reload: bool, debug: bool) -> (Vec<String>, Option<XmageGraphV1>) {
+fn view(
+    moment: &Moment,
+    style: CombatDecisionsV1,
+    reload: bool,
+    debug: bool,
+) -> (Vec<String>, Option<XmageGraphV1>) {
     let mut state = if reload {
         serde_json::from_slice(&serde_json::to_vec(&moment.state).unwrap()).unwrap()
     } else {
         moment.state.clone()
     };
     let mut surface = PolicySurfaceV5::new();
+    surface.set_combat_decisions_v1(style).unwrap();
     let decision = match engine::advance_until_decision(&mut state) {
         // Attacks and blocks are asked creature by creature.
         Decision::DeclareAttackers { .. } | Decision::DeclareBlockers { .. } => {
@@ -231,14 +248,21 @@ fn check(cards: &[&str], play: impl Fn(PlayerId, &str) -> Play) {
                     (first.what, first.player, first.may_look),
                     (second.what, second.player, second.may_look)
                 );
-                for (reload, debug) in [(false, false), (false, true), (true, false), (true, true)]
-                {
+                let styles: &[CombatDecisionsV1] = if first.combat {
+                    &[CombatDecisionsV1::Legacy, CombatDecisionsV1::Xmage]
+                } else {
+                    &[CombatDecisionsV1::Legacy]
+                };
+                for (&style, reload, debug) in styles.iter().flat_map(|style| {
+                    [(false, false), (false, true), (true, false), (true, true)]
+                        .map(|(reload, debug)| (style, reload, debug))
+                }) {
                     let place = format!(
-                        "{}, {:?}, may look: {}, {} or {card}, reload: {reload}, names: {debug}",
+                        "{}, {:?}, may look: {}, {} or {card}, {style:?}, reload: {reload}, names: {debug}",
                         first.what, first.player, first.may_look, cards[0]
                     );
-                    let (left_menu, left) = view(first, reload, debug);
-                    let (right_menu, right) = view(second, reload, debug);
+                    let (left_menu, left) = view(first, style, reload, debug);
+                    let (right_menu, right) = view(second, style, reload, debug);
                     let (Some(left), Some(right)) = (left, right) else {
                         wrong.push(format!("{place}: no graph"));
                         continue;
@@ -246,6 +270,10 @@ fn check(cards: &[&str], play: impl Fn(PlayerId, &str) -> Play) {
                     for (menu, graph) in [(&left_menu, &left), (&right_menu, &right)] {
                         if menu.len() != graph.candidates.len() {
                             wrong.push(format!("{place}: the graph has other actions"));
+                        }
+                        let named = graph.debug.as_ref().map(|names| &names.actions);
+                        if named.is_some_and(|actions| actions != menu) {
+                            wrong.push(format!("{place}: the actions have another order"));
                         }
                     }
                     let parts = differences(&left, &right);
@@ -255,6 +283,12 @@ fn check(cards: &[&str], play: impl Fn(PlayerId, &str) -> Play) {
                         }
                         if !parts.is_empty() {
                             wrong.push(format!("{place}: {parts:?} differ"));
+                        }
+                        let seen = left.debug.as_ref().is_none_or(|names| {
+                            names.node_names.iter().any(|n| n.contains("Face-down"))
+                        });
+                        if !seen {
+                            wrong.push(format!("{place}: no face-down card is shown"));
                         }
                         continue;
                     }
