@@ -570,8 +570,14 @@ impl ByNameReset {
         };
         // Whatever the reset selected, someone acted last exactly if there
         // were decisions, and only the attempt's two seats can act or win.
+        // Only a panic can lose who acted last.
+        let panicked = matches!(outcome.end, GameEnd::Panic { .. });
+        let attributed = match last {
+            Some(_) => !undecided,
+            None => undecided || panicked,
+        };
         let seated = |seat: Option<usize>| seat.is_none_or(|seat| seats.contains(&seat));
-        let played = last.is_none() == undecided && seated(last) && seated(winner);
+        let played = attributed && seated(last) && seated(winner);
         let bound = matches!(&outcome.end, GameEnd::Terminal { code, classification, reason }
             if code == "fail_closed" && classification == "halted"
                 && reason.starts_with("engine_halted:StepBoundExceeded:source:"));
@@ -600,13 +606,15 @@ impl ByNameReset {
 pub trait ByNamePilot {
     /// Plays one attempt, with the pilot-path counts of
     /// [`GamePilot::play_sampled`] if `sample_pilot_path`, and returns what
-    /// its own reset selected.
+    /// its own reset selected. An error means that the reset's own evidence
+    /// contradicts by-name play or the outcome. No [`ByNameReset`] describes
+    /// such an attempt, so it has no result.
     fn play_by_name(
         &self,
         spec: &AttemptSpec<'_>,
         caps: &GameCaps,
         sample_pilot_path: bool,
-    ) -> (AttemptOutcome, ByNameReset);
+    ) -> Result<(AttemptOutcome, ByNameReset), String>;
 }
 
 /// Test fixture and reference baseline only: plays uniform-random legal
@@ -630,9 +638,9 @@ impl ByNamePilot for UniformPilot {
         spec: &AttemptSpec<'_>,
         caps: &GameCaps,
         sample_pilot_path: bool,
-    ) -> (AttemptOutcome, ByNameReset) {
+    ) -> Result<(AttemptOutcome, ByNameReset), String> {
         let (outcome, reset) = drive_by_name_attempt_v2(spec, caps, false, sample_pilot_path);
-        (outcome, reset.into())
+        Ok((outcome, reset.into()))
     }
 }
 
@@ -656,9 +664,9 @@ impl ByNamePilot for TypedUniformPilot {
         spec: &AttemptSpec<'_>,
         caps: &GameCaps,
         sample_pilot_path: bool,
-    ) -> (AttemptOutcome, ByNameReset) {
+    ) -> Result<(AttemptOutcome, ByNameReset), String> {
         let (outcome, reset) = drive_by_name_attempt_v2(spec, caps, true, sample_pilot_path);
-        (outcome, reset.into())
+        Ok((outcome, reset.into()))
     }
 }
 

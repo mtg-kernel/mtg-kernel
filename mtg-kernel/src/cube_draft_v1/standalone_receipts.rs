@@ -288,7 +288,7 @@ fn by_name<P: GamePilot + ByNamePilot>(
     } else {
         pilot.play(&spec, caps)
     };
-    let (outcome, reset) = pilot.play_by_name(&spec, caps, sampled);
+    let (outcome, reset) = pilot.play_by_name(&spec, caps, sampled).unwrap();
     assert_eq!(outcome, legacy, "sampled={sampled}");
     assert_eq!(outcome.pilot_sample.is_some(), sampled);
     (outcome, reset)
@@ -453,10 +453,22 @@ fn issue1342_a_reset_status_fits_only_its_own_outcomes() {
         (0, None, None, &won, vec![]),
         (1, Some(2), Some(6), &won, vec![Confirmed]),
         (1, Some(2), Some(6), &drawn, vec![Confirmed]),
+        // Only a panic can lose who acted last.
+        (0, Some(2), None, &panic, vec![Confirmed]),
+        (1, Some(2), Some(6), &panic, vec![Confirmed]),
+        (1, Some(2), None, &panic, vec![Confirmed]),
         // No attempt ends like this, whatever its reset selected.
+        (1, None, None, &panic, vec![]),
+        (1, Some(6), None, &panic, vec![]),
+        (1, Some(2), Some(5), &panic, vec![]),
+        (0, Some(2), Some(2), &panic, vec![]),
         (1, Some(2), Some(6), &won_elsewhere, vec![]),
         (1, Some(2), Some(5), &won, vec![]),
         (1, Some(2), None, &won, vec![]),
+        (1, Some(2), None, &drawn, vec![]),
+        (1, Some(2), None, &bound, vec![]),
+        (1, Some(2), None, &error, vec![]),
+        (1, Some(2), None, &GameEnd::DecisionCap, vec![]),
         (0, Some(2), Some(2), &bound, vec![]),
         (0, None, Some(6), &error, vec![]),
     ];

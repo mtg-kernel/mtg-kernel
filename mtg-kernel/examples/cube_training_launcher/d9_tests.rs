@@ -8,19 +8,28 @@ use super::{
     m5_set_host, m5_write_manifest, pinned, write_pin, Fixture, Scratch,
 };
 use crate::d9::{self, D9Binding, SupervisedD9Pilot};
-use crate::worker::{failure_exit_code, failure_pid, gone_within, BOUND_SLACK};
+use crate::worker::tests::{
+    fixture_decks, fixture_spec, refuse_each_change, supervise_kind, CAPS, LAUNCH, REQUEST,
+    SAMPLED_REQUEST,
+};
+use crate::worker::{
+    failure_exit_code, failure_pid, gone_within, on_worker_stack, play_on_worker, AttemptWorker,
+    BOUND_SLACK,
+};
 use crate::{execute, m5, Args, Fallible, Inputs, ResultBox};
 use mtg_kernel::cube_draft_v1::{basic_land_ids, CubePool, GameCaps, GameEnd};
 use mtg_kernel::cube_pilot_adapter_v1::{
-    D9DecodingMode, D9ExportV1, D9PilotConfig, D9PilotRegistry, FastSessionCollector,
-    M2FastSessionCollectorV1, M3_SAMPLE_TEMP1_WIDE_V1,
+    load_certified_pilot, D9DecodingMode, D9ExportV1, D9PilotConfig, D9PilotRegistry,
+    FastSessionCollector, M2FastSessionCollectorV1, M3_SAMPLE_TEMP1_WIDE_V1,
 };
 use mtg_kernel::cube_pod_runner_v1::{
     run_read_plan, BuilderRef, DeckSource, GameRole, PilotInfo, PilotKind, PodCaps, PodSeeds,
     PodUse, ReadDeckSpec, ReadGameSpec, ReadPlan, ATTEMPT_PROCESS_DEATH, ATTEMPT_WORKER_IO,
 };
 use mtg_kernel::cube_read_plan_v1::to_canonical_compact_json;
-use mtg_kernel::cube_seat_v1::{canonical_deck, AttemptSpec, GamePilot};
+use mtg_kernel::cube_seat_v1::{
+    canonical_deck, AttemptSpec, ByNamePilot, ByNameReset, GamePilot, HandRule,
+};
 use mtg_kernel::cube_training_driver_v1::{
     OpenIntent, PilotPin, PilotProvider, PilotRole, PilotSelection, PilotSwitch, RunConfig,
     TrainingDriverError,
@@ -32,6 +41,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -69,25 +79,34 @@ fn caps(max_decisions: u64) -> GameCaps {
     }
 }
 
-/// The real worker body on an engine-sized stack, with `lines` as its input.
+/// The real worker body of the old rule, with `lines` as its input.
 fn serve(root: &Path, lines: Vec<String>) -> (Fallible<()>, Vec<Value>) {
-    let progress = root.join("progress");
+    let (result, output) = serve_text(root, HandRule::Legacy, lines);
+    let replies = output
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    (result, replies)
+}
+
+/// The real worker body of `rule` on an engine-sized stack, with `lines` as its
+/// input, and all that it writes. By name its launch has the name of
+/// `directory`.
+fn serve_text(directory: &Path, rule: HandRule, lines: Vec<String>) -> (Fallible<()>, String) {
+    fs::create_dir_all(directory).unwrap();
+    let progress = directory.join("progress");
     std::thread::Builder::new()
         .stack_size(64 << 20)
         .spawn(move || {
             let (send, receive) = std::sync::mpsc::channel();
             for line in lines {
-                send.send(Ok(line)).unwrap();
+                send.send(Ok(line.trim_end().to_owned())).unwrap();
             }
             drop(send);
             let mut output = Vec::new();
-            let result = d9::serve_d9(&progress, Duration::from_millis(20), receive, &mut output);
-            let replies = String::from_utf8(output)
-                .unwrap()
-                .lines()
-                .map(|line| serde_json::from_str(line).unwrap())
-                .collect();
-            (result, replies)
+            let interval = Duration::from_millis(20);
+            let result = d9::serve_d9(&progress, interval, rule, receive, &mut output);
+            (result, String::from_utf8(output).unwrap())
         })
         .unwrap()
         .join()
@@ -312,7 +331,8 @@ fn supervised_d9_pilot_accepts_only_its_certified_worker_and_reports_child_death
         let command = scripted(&config.pin, &digest, mode);
         // Each case has its own thread, so its own worker slot.
         let outcomes = std::thread::spawn(move || {
-            let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(30), binding);
+            let mut pilot =
+                SupervisedD9Pilot::new(Duration::from_secs(30), binding, HandRule::Legacy);
             pilot.worker_command = Some(command);
             let decks = cube_decks().map(|cards| canonical_deck(&cards));
             let spec = AttemptSpec {
@@ -384,7 +404,11 @@ impl PilotProvider for DyingD9 {
         config: &D9PilotConfig,
     ) -> Result<Arc<dyn GamePilot + Sync>, TrainingDriverError> {
         self.binding.check_load(pin, config)?;
-        let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(600), self.binding.clone());
+        let mut pilot = SupervisedD9Pilot::new(
+            Duration::from_secs(600),
+            self.binding.clone(),
+            HandRule::Legacy,
+        );
         pilot.worker_command = Some(scripted(&self.pin, &self.digest, "die-in-game"));
         Ok(Arc::new(pilot))
     }
@@ -707,7 +731,7 @@ fn d9_native_worker_matches_the_in_thread_worker() {
     let (result, replies) = serve(&root.0, lines);
     result.unwrap();
     let outcomes = std::thread::spawn(move || {
-        let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(600), binding);
+        let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(600), binding, HandRule::Legacy);
         pilot.worker_command = Some(Box::new(move || Command::new(&exe)));
         let decks = decks.map(|cards| canonical_deck(&cards));
         attempts
@@ -829,7 +853,7 @@ fn a_slow_d9_worker_start_keeps_a_decision_zero_refusal() {
     let binding = D9Binding::certify(config.clone(), export).unwrap();
     // Startup takes 2 s and the refusal comes 2 s into the game, each under
     // the 3 s game watchdog and together over it.
-    let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(3), binding);
+    let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(3), binding, HandRule::Legacy);
     pilot.startup_limit = Duration::from_secs(60);
     pilot.worker_command = Some(scripted(
         &config.pin,
@@ -871,7 +895,7 @@ fn timed_startup(
 ) -> (String, String, Duration) {
     let (done, startup) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
-        let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(30), binding);
+        let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(30), binding, HandRule::Legacy);
         pilot.startup_limit = startup_limit;
         pilot.worker_command = Some(command);
         let started = Instant::now();
@@ -1041,4 +1065,369 @@ fn m5_shared_initial_and_gate_pin_checks_each_role_digest() {
         gate: None,
     });
     assert!(gate(&plan).is_err());
+}
+
+/// #1342: a by-name line that holds `attempt`. `binding` is the launch of a
+/// request or the reset of a reply.
+fn by_name_line(binding: &str, attempt: &str) -> String {
+    format!(
+        r#"{{"cube_hand_profile":"cube-hand/v2","hand_knowledge_by_name_v2":true,{binding},"schema":"cube-attempt/v2","attempt":{attempt}}}"#
+    )
+}
+
+/// The resets of by-name replies. [`filled`] and [`PEER`] put in the attempt's
+/// ID and its launch.
+const CONFIRMED: &str = r#""reset":{"hand_departures_by_name_v1":false,"hand_knowledge_by_name_v2":true,"id":<ID>,"launch":"<LAUNCH>","status":"confirmed_by_name_v2"}"#;
+const BOUND: &str = r#""reset":{"hand_departures_by_name_v1":false,"hand_knowledge_by_name_v2":false,"id":<ID>,"launch":"<LAUNCH>","status":"opening_work_bound"}"#;
+const UNCONFIRMED: &str = r#""reset":{"id":<ID>,"launch":"<LAUNCH>","status":"unconfirmed"}"#;
+/// A game that its first seat won.
+const WON: &str = r#"{"id":<ID>,"decisions":1,"physical_decisions":null,"policy_steps":null,"end":{"kind":"natural","winner_seat":2,"reason":"<ECHO>"},"last_action_source":null,"first_player_seat":2,"last_acting_seat":2,"pilot_sample":null}"#;
+
+fn filled(text: &str, id: u64) -> String {
+    text.replace("<ID>", &id.to_string())
+        .replace("<LAUNCH>", LAUNCH)
+}
+
+/// A scripted worker of either rule. It answers its binding with `D9_HELLO` and
+/// each attempt with `D9_REPLY`, whose `<ECHO>` becomes its flag, its launch
+/// and the two lines that it was sent.
+const PEER: &str = r#"
+import json, os, pathlib, sys
+flag, progress = sys.argv[1:3]
+launch = pathlib.Path(progress).parent.name
+binding = sys.stdin.readline()
+print(os.environ["D9_HELLO"], flush=True)
+for attempt, line in enumerate(sys.stdin):
+    echo = json.dumps(f"{flag} {launch}\n{binding}{line}")
+    reply = os.environ["D9_REPLY"].replace('"<ECHO>"', echo)
+    print(reply.replace("<ID>", str(attempt)).replace("<LAUNCH>", launch), flush=True)
+"#;
+
+fn peer(hello: &str, reply: &str) -> Command {
+    let mut command = Command::new(if cfg!(windows) { "python" } else { "python3" });
+    command
+        .args(["-u", "-c", PEER])
+        .env("D9_HELLO", hello)
+        .env("D9_REPLY", reply);
+    command
+}
+
+/// A D9 worker's answer to the binding of the pilot with this pin and digest.
+fn hello(pin: &str, config_sha256: &str) -> String {
+    format!(r#"{{"ready":{{"pin":{pin},"config_sha256":"{config_sha256}"}}}}"#)
+}
+
+/// A made-up binding, the line that sends it to a worker, and the answer that
+/// accepts it.
+fn made_up_binding() -> (D9Binding, String, String) {
+    const PIN: &str = r#"{"checkpoint_sha256":"a","after_state_sha256":"b","card_database_sha256":"c","table_sha256":"d","training_math":"e","source_binary_sha256":"f","decoding":"g"}"#;
+    let config = format!(
+        r#"{{"pin":{PIN},"decoding_mode":"sample_temp1_wide","london_keep_offset_bits":0,"expected_card_database_sha256":"h"}}"#
+    );
+    let export = r#"{"schema":"i","source":{"play_import":{"path":"j","sha256":"k"},"feature_transfer":{"expected_feature_contract_digest":"l","expected_feature_encoding_digest":"m"},"checkpoint":{"path":"n","sha256":"o"}},"source_binary_sha256":"p"}"#;
+    let line = format!(r#"{{"config":{config},"export":{export}}}"#);
+    let config: D9PilotConfig = serde_json::from_str(&config).unwrap();
+    let answer = hello(PIN, &config.canonical_sha256().unwrap());
+    let export = serde_json::from_str(export).unwrap();
+    (D9Binding::unchecked_for_test(config, export), line, answer)
+}
+
+/// Under the old rule a D9 supervisor sends the bytes that it always sent. By
+/// name only the flag differs, and the unchanged request sits in its envelope.
+/// A worker of one rule never plays for the other, whether `prepare_attempt`
+/// or the attempt itself starts the next one.
+#[test]
+fn issue1342_d9_supervisor_keeps_its_bytes_and_each_worker_its_rule() {
+    let (binding, binding_line, answer) = made_up_binding();
+    let decks = fixture_decks();
+    let spec = fixture_spec(&decks);
+    let second = SAMPLED_REQUEST.replacen(r#""id":0"#, r#""id":1"#, 1);
+    let launches = Arc::new(AtomicU64::new(0));
+    for (started, (prepare, rule, flag)) in (1..).zip([
+        (false, HandRule::Legacy, "--d9-attempt-worker"),
+        (false, HandRule::ByNameV2, "--d9-by-name-attempt-worker"),
+        (true, HandRule::Legacy, "--d9-attempt-worker"),
+        (true, HandRule::ByNameV2, "--d9-by-name-attempt-worker"),
+    ]) {
+        let mut pilot = SupervisedD9Pilot::new(Duration::from_secs(60), binding.clone(), rule);
+        let reply = match rule {
+            HandRule::Legacy => WON.to_owned(),
+            HandRule::ByNameV2 => by_name_line(CONFIRMED, WON),
+        };
+        let (answer, count) = (answer.clone(), launches.clone());
+        pilot.worker_command = Some(Box::new(move || {
+            count.fetch_add(1, Ordering::Relaxed);
+            peer(&answer, &reply)
+        }));
+        if prepare {
+            assert_eq!(pilot.prepare_attempt(), None);
+            assert_eq!(launches.load(Ordering::Relaxed), started);
+        }
+        for (sampled, request) in [(false, REQUEST), (true, second.as_str())] {
+            let outcome = if sampled {
+                pilot.play_sampled(&spec, &CAPS)
+            } else {
+                pilot.play(&spec, &CAPS)
+            };
+            let GameEnd::Natural { reason, .. } = &outcome.end else {
+                panic!("{rule:?}: {outcome:?}");
+            };
+            let (worker, sent) = reason.split_once('\n').unwrap();
+            let (worker_flag, launch) = worker.split_once(' ').unwrap();
+            assert_eq!(worker_flag, flag);
+            let request = match rule {
+                HandRule::Legacy => request.to_owned(),
+                HandRule::ByNameV2 => by_name_line(&format!(r#""launch":"{launch}""#), request),
+            };
+            assert_eq!(sent, format!("{binding_line}\n{request}\n"));
+            assert_eq!(launches.load(Ordering::Relaxed), started, "{rule:?}");
+        }
+    }
+}
+
+/// The real worker body answers its binding and the old rule's requests with
+/// the bytes that it always sent. By name the same replies sit in their
+/// envelope, beside what the attempt's own reset proved. A line of the other
+/// rule ends the worker without a reply.
+#[test]
+fn issue1342_d9_worker_replies_keep_their_bytes() {
+    const CAPPED: &str = r#"{"id":0,"decisions":0,"physical_decisions":null,"policy_steps":null,"end":{"kind":"decision_cap"},"last_action_source":null,"first_player_seat":2,"last_acting_seat":null,"pilot_sample":null}"#;
+    const REFUSED: &str = r#"{"id":1,"decisions":0,"physical_decisions":null,"policy_steps":null,"end":{"kind":"session_error","code":"d9_request_refused","message":"a D9 attempt needs two distinct seats"},"last_action_source":null,"first_player_seat":null,"last_acting_seat":null,"pilot_sample":null}"#;
+    const SAMPLED: &str = r#"{"id":2,"decisions":0,"physical_decisions":null,"policy_steps":null,"end":{"kind":"decision_cap"},"last_action_source":null,"first_player_seat":2,"last_acting_seat":null,"pilot_sample":{"decisions":0,"refused_decisions":0,"offered_decisions_null":0,"offered_actions_null":0,"chosen_null":0,"offered_decisions_by_card":{},"offered_actions_by_card":{},"chosen_by_card":{}}}"#;
+    let root = Scratch::new();
+    let (export, config) = d9_export(&root.0);
+    let pin = serde_json::to_string(&config.pin).unwrap();
+    let answer = hello(&pin, &config.canonical_sha256().unwrap());
+    let decks = basic_land_ids()
+        .unwrap()
+        .map(|land| canonical_deck(&[land; 40]));
+    let request = |rule, id, seats, sampled| {
+        let spec = AttemptSpec {
+            decks: [&decks[0], &decks[1]],
+            seats,
+            episode: 47,
+            env_seed: 11,
+            action_seed: 13,
+        };
+        supervise_kind(d9::D9_RESETS, rule, id, &spec, &caps(0), sampled, "").0
+    };
+    let by_name = [
+        by_name_line(&filled(CONFIRMED, 0), CAPPED),
+        by_name_line(&filled(UNCONFIRMED, 1), REFUSED),
+        by_name_line(&filled(CONFIRMED, 2), SAMPLED),
+    ];
+    for (rule, replies, other, error) in [
+        (
+            HandRule::Legacy,
+            [CAPPED, REFUSED, SAMPLED].map(str::to_owned),
+            HandRule::ByNameV2,
+            "unknown field",
+        ),
+        (
+            HandRule::ByNameV2,
+            by_name,
+            HandRule::Legacy,
+            "missing field `attempt`",
+        ),
+    ] {
+        let lines = vec![
+            json!({"config":config,"export":export}).to_string(),
+            request(rule, 0, [2, 6], false),
+            request(rule, 1, [2, 2], false),
+            request(rule, 2, [2, 6], true),
+            request(other, 3, [2, 6], false),
+        ];
+        let (ended, output) = serve_text(&root.0.join(LAUNCH), rule, lines);
+        assert_eq!(output, format!("{answer}\n{}\n", replies.join("\n")));
+        let ended = ended.unwrap_err();
+        assert!(ended.contains(error), "{rule:?}: {ended}");
+    }
+}
+
+/// The real worker body of either rule plays Cube decks for both seat orders
+/// as its pilot does in process, and the supervisor accepts its replies. By
+/// name it refuses each change to one, as for a uniform worker.
+#[test]
+fn issue1342_d9_replies_need_the_evidence_of_their_own_attempt() {
+    on_worker_stack(|| {
+        let root = Scratch::new();
+        let (export, config) = d9_export(&root.0);
+        let binding = json!({"config":config,"export":export}).to_string();
+        let pilot = load_certified_pilot(config, &export).unwrap();
+        let decks = cube_decks().map(|cards| canonical_deck(&cards));
+        let caps = caps(30);
+        let specs = [[6, 2], [2, 6]].map(|seats| AttemptSpec {
+            seats,
+            ..fixture_spec(&decks)
+        });
+        for (rule, sampled) in [
+            (HandRule::Legacy, false),
+            (HandRule::Legacy, true),
+            (HandRule::ByNameV2, false),
+            (HandRule::ByNameV2, true),
+        ] {
+            let supervise = |id: usize, reply: &str| {
+                supervise_kind(
+                    d9::D9_RESETS,
+                    rule,
+                    id as u64,
+                    &specs[id],
+                    &caps,
+                    sampled,
+                    reply,
+                )
+            };
+            let lines = vec![binding.clone(), supervise(0, "").0, supervise(1, "").0];
+            let (ended, output) = serve_text(&root.0.join(LAUNCH), rule, lines);
+            ended.unwrap();
+            let replies: Vec<&str> = output.lines().skip(1).collect();
+            assert_eq!(replies.len(), 2, "{output}");
+            for (id, reply) in replies.iter().enumerate() {
+                let expected = match rule {
+                    HandRule::Legacy if sampled => pilot.play_sampled(&specs[id], &caps),
+                    HandRule::Legacy => pilot.play(&specs[id], &caps),
+                    HandRule::ByNameV2 => {
+                        let played = pilot.play_by_name(&specs[id], &caps, sampled);
+                        let (outcome, status) = played.unwrap();
+                        assert_eq!(status, ByNameReset::ConfirmedByNameV2);
+                        outcome
+                    }
+                };
+                assert_eq!(supervise(id, reply).1.unwrap(), expected, "{rule:?}");
+            }
+            if rule == HandRule::ByNameV2 {
+                let outcome = supervise(1, replies[1]).1.unwrap();
+                refuse_each_change(
+                    d9::D9_RESETS,
+                    &specs[1],
+                    &caps,
+                    sampled,
+                    replies[1],
+                    &outcome,
+                );
+            }
+        }
+        Ok(())
+    })
+    .unwrap();
+}
+
+/// A by-name D9 worker may lose who acted last in a panic. It cannot report an
+/// opening work bound, though the same reply is valid from a worker that can,
+/// and it cannot repeat an earlier attempt's reset. Then it is killed, and the
+/// attempt has no result.
+#[test]
+fn issue1342_d9_supervisor_accepts_only_what_a_d9_reset_can_prove() {
+    const PANICKED: &str = r#"{"id":<ID>,"decisions":1,"physical_decisions":null,"policy_steps":null,"end":{"kind":"panic","message":"fixture"},"last_action_source":null,"first_player_seat":2,"last_acting_seat":null,"pilot_sample":null}"#;
+    const HALTED: &str = r#"{"id":<ID>,"decisions":0,"physical_decisions":0,"policy_steps":0,"end":{"kind":"terminal","code":"fail_closed","classification":"halted","reason":"engine_halted:StepBoundExceeded:source:0"},"last_action_source":null,"first_player_seat":2,"last_acting_seat":null,"pilot_sample":null}"#;
+    let halted = filled(&by_name_line(BOUND, HALTED), 1);
+    let accept = |resets: &'static [ByNameReset]| {
+        let decks = fixture_decks();
+        let spec = fixture_spec(&decks);
+        supervise_kind(resets, HandRule::ByNameV2, 1, &spec, &CAPS, false, &halted).1
+    };
+    assert!(accept(&[ByNameReset::OpeningWorkBound]).is_ok());
+    let error = accept(d9::D9_RESETS).unwrap_err().to_string();
+    assert!(
+        error.contains("is no reset evidence of attempt 1 of cube-pod-7-3"),
+        "{error}"
+    );
+
+    let (binding, _, answer) = made_up_binding();
+    let first_reset = CONFIRMED.replace("<ID>", "0");
+    for (reply, refused) in [
+        (by_name_line(CONFIRMED, PANICKED), None),
+        (by_name_line(BOUND, HALTED), Some(0)),
+        (by_name_line(&first_reset, WON), Some(1)),
+    ] {
+        let (binding, answer) = (binding.clone(), answer.clone());
+        // Each case has its own thread, so its own worker slot.
+        let outcomes = std::thread::spawn(move || {
+            let limit = Duration::from_secs(60);
+            let mut pilot = SupervisedD9Pilot::new(limit, binding, HandRule::ByNameV2);
+            pilot.worker_command = Some(Box::new(move || peer(&answer, &reply)));
+            let decks = fixture_decks();
+            [0, 1].map(|_| pilot.play(&fixture_spec(&decks), &CAPS))
+        })
+        .join()
+        .unwrap();
+        let Some(id) = refused else {
+            for outcome in &outcomes {
+                assert!(matches!(outcome.end, GameEnd::Panic { .. }), "{outcome:?}");
+                assert_eq!(outcome.decisions, 1);
+                assert_eq!(outcome.first_player_seat, Some(2));
+                assert_eq!(outcome.last_acting_seat, None);
+            }
+            continue;
+        };
+        for outcome in &outcomes[..id] {
+            assert!(
+                matches!(outcome.end, GameEnd::Natural { .. }),
+                "{outcome:?}"
+            );
+        }
+        let GameEnd::SessionError { code, message } = &outcomes[id].end else {
+            panic!("{:?}", outcomes[id]);
+        };
+        assert_eq!(code, ATTEMPT_WORKER_IO, "{message}");
+        let reason = format!("is no reset evidence of attempt {id} of cube-pod-");
+        assert!(message.contains(&reason), "{message}");
+        assert!(message.contains("it was killed"), "{message}");
+        assert!(
+            gone_within(failure_pid(message), Duration::from_secs(10)),
+            "{message}"
+        );
+    }
+}
+
+/// [`d9::run_d9_worker`] in a real process, once for each flag: this test
+/// starts its own binary again with the worker's arguments, which the test
+/// harness takes for the names of more tests.
+#[test]
+fn issue1342_d9_worker_process_plays_the_rule_of_its_flag() {
+    const TEST: &str = "tests::d9_tests::issue1342_d9_worker_process_plays_the_rule_of_its_flag";
+    let args: Vec<String> = std::env::args().collect();
+    if let [.., flag, progress, interval] = args.as_slice() {
+        if let Some(rule) = d9::d9_worker(flag) {
+            let interval = Duration::from_millis(interval.parse().unwrap());
+            d9::run_d9_worker(progress.into(), interval, rule).unwrap();
+            return;
+        }
+    }
+    assert_eq!(d9::d9_worker("--d9-worker"), None);
+    on_worker_stack(|| {
+        let root = Scratch::new();
+        let (export, config) = d9_export(&root.0);
+        let binding = json!({"config":config,"export":export});
+        let pilot = load_certified_pilot(config, &export).unwrap();
+        let decks = cube_decks().map(|cards| canonical_deck(&cards));
+        let (spec, caps) = (fixture_spec(&decks), caps(30));
+        let limit = Duration::from_secs(600);
+        for (flag, rule) in [
+            ("--d9-attempt-worker", HandRule::Legacy),
+            ("--d9-by-name-attempt-worker", HandRule::ByNameV2),
+        ] {
+            assert_eq!(d9::d9_worker(flag), Some(rule));
+            let mut command = Command::new(std::env::current_exe().unwrap());
+            // With one thread, the harness would put the test's name in front
+            // of the first answer.
+            command.args(["--exact", TEST, "--test-threads=2", "--"]);
+            let mut worker =
+                AttemptWorker::launch(limit, command, flag, rule, d9::D9_RESETS).unwrap();
+            worker.send_by(&binding, Instant::now() + limit).unwrap();
+            // The harness is the first to write to the worker's output.
+            let answer = |worker: &AttemptWorker| worker.replies.recv_timeout(limit).unwrap();
+            while !answer(&worker).unwrap().starts_with("running") {}
+            let ready = answer(&worker).unwrap();
+            assert!(ready.starts_with(r#"{"ready":"#), "{flag}: {ready}");
+            let played = play_on_worker(&mut Some(worker), &spec, &caps, limit, false);
+            let expected = match rule {
+                HandRule::Legacy => pilot.play(&spec, &caps),
+                HandRule::ByNameV2 => pilot.play_by_name(&spec, &caps, false).unwrap().0,
+            };
+            assert_eq!(played, expected, "{flag}");
+        }
+        Ok(())
+    })
+    .unwrap();
 }
