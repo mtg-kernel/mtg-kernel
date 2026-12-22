@@ -590,13 +590,13 @@ mod last_resort {
     }
 
     /// Whether `payable` finds a payment with a limit on its usual search
-    /// too. If that runs out, the answer is no, because the payment itself
-    /// would repeat the search without a limit.
-    pub(crate) fn limited_search(payable: impl FnOnce() -> bool) -> bool {
+    /// too, or `None` if that ran out before it found one.
+    pub(crate) fn limited_search(payable: impl FnOnce() -> bool) -> Option<bool> {
         let _end = EndLimit;
         LIMITED.set(true);
         USUAL_STEPS.set(0);
-        payable() && !usual_was_long()
+        let paid = payable();
+        (paid || !usual_was_long()).then_some(paid)
     }
 
     fn usual_was_long() -> bool {
@@ -692,8 +692,8 @@ mod last_resort {
         quote()
     }
 
-    pub(crate) fn limited_search(payable: impl FnOnce() -> bool) -> bool {
-        payable()
+    pub(crate) fn limited_search(payable: impl FnOnce() -> bool) -> Option<bool> {
+        Some(payable())
     }
 
     #[must_use]

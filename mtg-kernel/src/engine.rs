@@ -19129,7 +19129,8 @@ fn payable_cast_x(
 /// The payable values, when some values below them may not be payable. The
 /// highest one that the usual search pays, on each side of a `breakpoint`, is
 /// found as `payable_cast_x_runs` finds it. Every other value is checked by
-/// itself, and left out if its search takes too long.
+/// itself. If that takes too long to tell, it is offered if it is below the
+/// highest one, as in any other menu.
 fn payable_x_with_gaps(
     minimum: u16,
     maximum: u16,
@@ -19139,13 +19140,12 @@ fn payable_x_with_gaps(
     let usual = payable_cast_x_runs(minimum, maximum, false, breakpoint, |x| {
         mana::without_last_resort(|| payable(x))
     });
-    let highest = usual
-        .iter()
-        .flat_map(|options| &options.runs)
-        .map(|run| run.end - 1)
-        .collect::<Vec<_>>();
+    let runs = usual.map_or_else(Vec::new, |options| options.runs);
     PayableCastX::checked(minimum, maximum, |x| {
-        highest.contains(&u32::from(x)) || mana::limited_search(|| payable(x))
+        let x_wide = u32::from(x);
+        runs.iter().any(|run| run.end - 1 == x_wide)
+            || mana::limited_search(|| payable(x))
+                .unwrap_or_else(|| runs.iter().any(|run| run.contains(&x_wide)))
     })
 }
 

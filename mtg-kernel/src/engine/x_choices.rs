@@ -371,19 +371,28 @@ mod full_pool_tests {
     /// other lands are one mana short. To find that out, the search would try
     /// the ten floating blue and six of the nine Towers in every order. Only
     /// the seventh Tower that makes one blue instead of three mana shows it.
+    /// The menu gives up before that. Then it offers eight if a higher count
+    /// can be paid, as in any other menu, although eight can't.
     #[test]
-    fn issue1413_replicate_menu_leaves_out_a_count_whose_search_is_too_long() {
-        let mut lands = vec![("Tolarian Academy", "Utopia Sprawl", 254)];
+    fn issue1413_replicate_menu_keeps_a_count_whose_search_is_too_long() {
+        let mut lands = vec![("Tolarian Academy", "Utopia Sprawl", 0)];
         lands.extend([("Urza's Tower", "Abundant Growth", 1); 9]);
         lands.extend([("Urza's Mine", "Abundant Growth", 0); 3]);
         lands.push(("Urza's Power Plant", "Abundant Growth", 0));
-        let counts = (0..=17).filter(|&count| count != 8).collect::<Vec<u16>>();
-        for player in [PlayerId::P0, PlayerId::P1] {
+        // From nine on, Academy has to pay. With 256 Sprawls it never can.
+        for (player, sprawls, highest) in [
+            (PlayerId::P0, 254, 17),
+            (PlayerId::P1, 254, 17),
+            (PlayerId::P0, 256, 7),
+            (PlayerId::P1, 256, 7),
+        ] {
+            lands[0].2 = sprawls;
+            let counts = (0..=highest).collect::<Vec<u16>>();
             let (mut live, stream) = replicating_stream(player, (U, 10), 26, &lands);
             let decision = Decision::ChooseEffectOption {
                 player,
                 source: stream,
-                option_count: 17,
+                option_count: highest + 1,
             };
             assert_eq!(advance_until_decision(&mut live), decision);
             let mut loaded = reloaded(&live);
@@ -396,11 +405,15 @@ mod full_pool_tests {
                         offered(|| staged_x_options_v1(Stage::Cast(state, def, pending)))
                     });
                 assert_eq!(found, counts);
-                // Down to seventeen, and then each of the other counts.
-                assert_eq!(checks, 239 + 255);
-                // Eight stops at the limit, without a last try.
-                assert!((16_384..20_000).contains(&usual), "{usual}");
-                assert_eq!((payer_sets, symbol_steps), (0, 0));
+                // Down to the highest, and then each of the other counts.
+                assert_eq!(checks, 256 - u32::from(highest) + 255);
+                assert!(usual >= 16_384, "{usual}");
+                if highest > 8 {
+                    // Eight stops at the limit, without a last try. If it is
+                    // above the highest, the way down searches it to the end.
+                    assert!(usual < 20_000, "{usual}");
+                    assert_eq!((payer_sets, symbol_steps), (0, 0));
+                }
                 // A quote for eight alone searches to the end, as it always
                 // did. After such a long search it makes no last try either.
                 let method =
@@ -415,9 +428,9 @@ mod full_pool_tests {
                 chosen.set_selected_x_v59(8);
                 assert!(validate_pending_cast(state, &chosen).is_err());
                 // The counts around it, and the highest one, can be paid.
-                for (option, count) in [(7, 7), (8, 9), (16, 17)] {
+                for count in [7, 9, 17].into_iter().filter(|&count| count <= highest) {
                     let mut paid = state.clone();
-                    issue_and_step_for_test(&mut paid, Action::ChooseEffectOption(option)).unwrap();
+                    issue_and_step_for_test(&mut paid, Action::ChooseEffectOption(count)).unwrap();
                     let pending = paid.engine.pending_cast.as_ref().unwrap();
                     assert_eq!(pending.selected_x_v59(), Some(count));
                     let next = advance_until_decision(&mut paid);
