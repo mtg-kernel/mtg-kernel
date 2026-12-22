@@ -2802,7 +2802,7 @@ mod copied_permanent {
             "explosives is history",
         ];
 
-        const TESTS: [(&str, fn()); 18] = [
+        const TESTS: [(&str, fn()); 19] = [
             (
                 "woodland",
                 issue1560_shifting_woodland_as_baleful_strix_exports_and_resumes,
@@ -2825,6 +2825,10 @@ mod copied_permanent {
             (
                 "metamorph",
                 issue1560_a_copy_by_phyrexian_metamorph_exports_and_resumes,
+            ),
+            (
+                "spider_man",
+                issue1560_a_copy_by_superior_spider_man_exports_and_resumes,
             ),
             (
                 "ended_copy",
@@ -2892,7 +2896,7 @@ mod copied_permanent {
                     let text = text.replace('\n', " | ");
                     rows.push(format!("ROW without [{name}] {test} fails: {text}"));
                 }
-                rows.push(format!("ROW without [{name}] {failed} of 18 fail"));
+                rows.push(format!("ROW without [{name}] {failed} of 19 fail"));
             }
             panic!("\n{}", rows.join("\n"));
         }
@@ -3163,6 +3167,7 @@ mod copied_permanent {
             By::AbsorbingMan,
             By::Aegis,
             By::Image,
+            By::SpiderMan,
             By::Metamorph,
         ] {
             for me in BOTH {
@@ -3236,6 +3241,7 @@ mod copied_permanent {
             ("Shifting Woodland", 3),
             ("Phantasmal Image", 4),
             ("Phyrexian Metamorph", 4),
+            ("Superior Spider-Man", 2),
             ("Curie, Emergent Intelligence", 2),
             ("Saheeli, Sublime Artificer", 2),
             ("Assimilation Aegis", 2),
