@@ -475,7 +475,10 @@ fn issue1711_elks_and_rancor_keep_their_order_in_exports() {
                     cast(&mut state, me, "Rancor", &[G], Some(last));
                 }
                 for host in hosts {
-                    let oko = cast(&mut state, me, OKO, &[G, U, C], None);
+                    // Not cast. Eternal builds keep the mana spent on the last spell
+                    // until the next cast. If that spell was one of several Okos,
+                    // an export can't tell which one is meant, and refuses.
+                    let oko = put(&mut state, me, OKO);
                     act(&mut state, Action::ActivateAbility(oko, 1)).unwrap();
                     act(&mut state, Action::ChooseTarget(Target::Object(host))).unwrap();
                     pass_until_stack_empty(&mut state);
