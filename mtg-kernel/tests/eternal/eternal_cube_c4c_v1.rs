@@ -2115,6 +2115,165 @@ fn issue1574_an_old_factory_animation_gives_the_armor_no_bonus() {
     });
 }
 
+/// Lets only the top item of the stack resolve. The active player then has
+/// priority again.
+fn issue1574_resolve_top(state: &mut GameState) {
+    let below = state.stack.len() - 1;
+    for _ in 0..10 {
+        assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+        if state.stack.len() == below {
+            return;
+        }
+        act(state, Action::Pass);
+    }
+    panic!("the top item did not resolve");
+}
+
+/// The Thespian's Stage `stage` becomes a copy of `land`. As a copy, its own
+/// ability follows the printed ones of the copied card.
+fn issue1574_stage_copy(state: &mut GameState, actor: PlayerId, stage: ObjectId, land: ObjectId) {
+    let own = match engine::effective_name(state, stage) {
+        "Thespian's Stage" => 0,
+        shown => def(shown).activated_abilities.len() as u8,
+    };
+    pool(state, actor, &[], 2);
+    activate(state, stage, own, &[Target::Object(land)]);
+    on_the_stack(state);
+    issue1574_resolve_top(state);
+    assert_eq!(
+        state.objects.get(stage).card_def,
+        state.objects.get(land).card_def
+    );
+}
+
+/// `actor` controls Warleader's Call, Shifting Woodland and an untapped
+/// Thespian's Stage that is a copy of `first`. Dress Down has resolved, and an
+/// Iron Man Armor is one of the four card types in the graveyard. Returns the
+/// Stage, the Woodland and the Armor card.
+fn issue1574_stage_board(
+    actor: PlayerId,
+    first: &str,
+) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let mut state = issue1574_main_phase(actor);
+    put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+    let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+    let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+    let card = put(&mut state, actor, "Iron Man Armor", Zone::Graveyard);
+    for name in ["Gurmag Angler", "Lightning Bolt", "Island"] {
+        put(&mut state, actor, name, Zone::Graveyard);
+    }
+    let land = if first == "Shifting Woodland" {
+        woodland
+    } else {
+        put(&mut state, actor, first, Zone::Battlefield)
+    };
+    issue1574_stage_copy(&mut state, actor, stage, land);
+    // As on a later turn.
+    state.objects.get_mut(stage).tapped = false;
+    issue1574_cast_dress_down(&mut state, actor);
+    (state, stage, woodland, card)
+}
+
+/// The Stage's Shifting Woodland ability makes it a copy of the Armor `card`.
+fn issue1574_woodland_copy(
+    state: &mut GameState,
+    actor: PlayerId,
+    stage: ObjectId,
+    card: ObjectId,
+) {
+    assert_eq!(engine::effective_name(state, stage), "Shifting Woodland");
+    pool(state, actor, &[ManaColor::G; 2], 2);
+    activate(state, stage, 0, &[Target::Object(card)]);
+    on_the_stack(state);
+    issue1574_resolve_top(state);
+    assert_eq!(engine::effective_name(state, stage), "Iron Man Armor");
+}
+
+/// Lets the held animation resolve and checks the size with Warleader's Call,
+/// then also with a Zoetic Glyph. `bonus` is the Armor's own.
+fn issue1574_check_stage_bonus(
+    mut state: GameState,
+    actor: PlayerId,
+    reloaded: bool,
+    stage: ObjectId,
+    bonus: i32,
+) {
+    issue1574_checkpoint(&mut state, reloaded);
+    assert_eq!(state.stack.len(), 1);
+    settled(&mut state);
+    issue1574_checkpoint(&mut state, reloaded);
+    settled(&mut state);
+    issue1574_assert_flier(&state, stage, 1 + bonus);
+    let glyph = put(&mut state, actor, "Zoetic Glyph", Zone::Hand);
+    pool(&mut state, actor, &[ManaColor::U], 2);
+    cast(&mut state, glyph, &[Target::Object(stage)]);
+    settled(&mut state);
+    issue1574_checkpoint(&mut state, reloaded);
+    settled(&mut state);
+    assert_eq!(attached_to(&state, glyph), Some(stage));
+    assert_eq!(power_toughness(&state, stage), (6 + bonus, 5 + bonus));
+}
+
+/// The ability on the stack is the Factory's (113.7a), although the permanent
+/// is the Armor when it resolves. That it becomes the Armor's 0/0 flier then,
+/// and not a 2/2, is #1663.
+#[test]
+fn issue1574_a_factory_ability_that_resolves_on_the_armor_gives_no_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, stage, woodland, card) = issue1574_stage_board(actor, "Mishra's Factory");
+        pool(&mut state, actor, &[], 1);
+        activate(&mut state, stage, 0, &[]);
+        on_the_stack(&mut state);
+        issue1574_checkpoint(&mut state, reloaded);
+        issue1574_stage_copy(&mut state, actor, stage, woodland);
+        issue1574_checkpoint(&mut state, reloaded);
+        issue1574_woodland_copy(&mut state, actor, stage, card);
+        issue1574_checkpoint(&mut state, reloaded);
+
+        // The save still knows the card whose ability is on the stack.
+        let save = serde_json::to_value(&state).unwrap();
+        let was_factory = serde_json::json!([
+            stage,
+            state.objects.get(stage).zone_change_count,
+            id("Mishra's Factory")
+        ]);
+        assert!(save["standard_v1"]["copied_card_defs"]
+            .as_array()
+            .unwrap()
+            .contains(&was_factory));
+        issue1574_check_stage_bonus(state, actor, reloaded, stage, 0);
+    });
+}
+
+/// The same copies follow while the ability is on the stack, but it is the
+/// Armor's.
+#[test]
+fn issue1574_an_armor_ability_keeps_its_bonus_through_the_same_copies() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, stage, woodland, card) = issue1574_stage_board(actor, "Shifting Woodland");
+        issue1574_woodland_copy(&mut state, actor, stage, card);
+        issue1574_activate(&mut state, actor, stage);
+        issue1574_checkpoint(&mut state, reloaded);
+        issue1574_stage_copy(&mut state, actor, stage, woodland);
+        issue1574_checkpoint(&mut state, reloaded);
+        issue1574_woodland_copy(&mut state, actor, stage, card);
+        issue1574_check_stage_bonus(state, actor, reloaded, stage, 1);
+    });
+}
+
+/// A known gap, as before #1574: the bonus is missing, although the animation
+/// is the Armor's own. The game can't rule out that it was the Factory's.
+#[test]
+fn issue1574_an_armor_that_was_a_factory_gets_no_bonus_after_a_removal() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, stage, woodland, card) = issue1574_stage_board(actor, "Mishra's Factory");
+        issue1574_stage_copy(&mut state, actor, stage, woodland);
+        issue1574_woodland_copy(&mut state, actor, stage, card);
+        issue1574_activate(&mut state, actor, stage);
+        issue1574_check_stage_bonus(state, actor, reloaded, stage, 0);
+    });
+}
+
 // ---- Astrologian's Planisphere -------------------------------------------------------
 
 /// A Planisphere equipped to a Llanowar Elves.

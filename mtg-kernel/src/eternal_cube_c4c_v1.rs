@@ -565,8 +565,11 @@ pub(crate) fn observes_attacks(state: &GameState) -> bool {
 /// abilities keeps the bonus of its animation: the animation is newer than
 /// the removal (613.7) and was the Armor's own. Its timestamp alone doesn't
 /// say whose animation it was, because a copy effect can change the card
-/// afterwards. The animation's record in the history does. Without a record
-/// there is no bonus.
+/// afterwards. The animation's record in the history names the card the
+/// permanent was when the ability resolved. The ability can be another
+/// card's (113.7a) if a copy effect came in between, and nothing saved says
+/// whether one did. So there is no bonus without a record, nor if this
+/// permanent was ever another card with an animation of its own.
 fn armor_bonus_outlasts_removal(state: &GameState, object: ObjectId) -> bool {
     if def_name(state, object) != Some(IRON_MAN_ARMOR) {
         return false;
@@ -578,6 +581,17 @@ fn armor_bonus_outlasts_removal(state: &GameState, object: ObjectId) -> bool {
     let armor = link_of(state, object);
     live.v4.face_down_v1.is_none()
         && crate::continuous_characteristics_v1::granted_ability_survives(state, object, timestamp)
+        && !crate::standard_cards_v1::had_card_def_matching(
+            state,
+            object,
+            armor.zone_change_count,
+            |card| {
+                card != live.card_def
+                    && CARD_DEFS
+                        .get(usize::from(card))
+                        .is_some_and(|def| def.animation.is_some())
+            },
+        )
         && state
             .engine
             .event_history
