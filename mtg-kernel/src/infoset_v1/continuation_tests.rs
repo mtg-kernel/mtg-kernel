@@ -1621,4 +1621,50 @@ mod life_payment {
             check_payments(&state, &lists, "resolved again", &[me]);
         }
     }
+
+    /// Two games differ only in which creature the caster has face down. The
+    /// opponent may not look at it. Every export after v1 refuses both games
+    /// in the same words, before the life payment, while the spell waits and
+    /// after it has resolved.
+    #[test]
+    fn issue1532_a_face_down_creature_keeps_the_newer_exports_closed() {
+        let morphs = ["Exalted Angel", "Birchlore Rangers"];
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let lists = decks(
+                me,
+                &[DELUGE, morphs[0], morphs[1], "Swamp", "Swamp", "Swamp"],
+                &THEIRS,
+            );
+            let mut worlds = morphs.map(|name| {
+                let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+                let creature = in_hand(&state, me, name);
+                // Three colorless mana pay for no other way to cast it.
+                float(&mut state, me, &[(ManaColor::C, 3)]);
+                act(&mut state, Action::CastSpell(creature)).unwrap();
+                pass_until_stack_empty(&mut state);
+                let creature = state.objects.get(creature);
+                assert_eq!(creature.zone, Zone::Battlefield, "{name}");
+                assert!(creature.v4.face_down_v1.is_some(), "{name}");
+                state
+            });
+            for when in ["before the cast", "waiting", "resolved"] {
+                for state in &mut worlds {
+                    if when == "waiting" {
+                        let spell = in_hand(state, me, DELUGE);
+                        pay_life(state, me, spell, &DELUGE_MANA, 0);
+                    } else {
+                        pass_until_stack_empty(state);
+                    }
+                    for (mode, export) in &EXPORT_MODES[1..] {
+                        assert_export_refused(
+                            export(&token_input(state, me.opponent(), &lists)),
+                            RefusalCodeV1::R2,
+                            "active face-down object is not representable in infoset v2",
+                            &format!("{when}, {mode}, caster {me:?}"),
+                        );
+                    }
+                }
+            }
+        }
+    }
 }
