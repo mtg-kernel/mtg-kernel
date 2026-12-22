@@ -53,6 +53,7 @@ def validate_rules(rules):
         hex_digits(rules["approval_sha256"])
     keys(rules["classes"], " ".join(STAGES))
     check(all(v in ("stop", "void") for v in rules["classes"].values()))
+    check(rules["classes"]["broken_check"] == "void", "format", "broken_check must void")
     for field, options in (("name_fields", FIELDS), ("name_phases", ("screen", "final"))):
         values = array(rules[field])
         check(values and values == [v for v in options if v in values], "format", field)
@@ -63,12 +64,10 @@ def validate_rules(rules):
         number(rules[key], 1, 100000)
 
 
-def run_inputs(path, sha):
-    permit = c.read(path, sha)
+def run_inputs(path, permit, folder):
     keys(permit, "deal pool decks rules phase workers source_commit executable_sha256 policy "
          "approvals out_dir", "permit")
     paths = {k: c.reference(path.parent, permit[k]) for k in ("deal", "pool", "decks", "rules")}
-    folder = c.relative(path.parent, permit["out_dir"])
     data = c.inputs(paths["deal"], permit["deal"]["sha256"], rebuild=False)
     rehearsal = data.deal["purpose"] == "rehearsal"
     c.approvals(permit["approvals"], rehearsal)
@@ -84,6 +83,7 @@ def run_inputs(path, sha):
     number(permit["workers"], 1, 1 if phase == "repeat" else 64)
     rules = c.read(paths["rules"], permit["rules"]["sha256"])
     validate_rules(rules)
+    check(rehearsal or rules["status"] == "signed", "mismatch", "draft outside rehearsal")
     count = rules["final_count" if phase == "final" else "screen_count"]
     check(data.deal["count"] == count, "count", "deal size")
     pool = c.read(paths["pool"], permit["pool"]["sha256"])
@@ -144,17 +144,31 @@ def take(rows, index, kind):
 def ending(game, deal):
     kind = game["class"]
     obj = game["ending"]
-    if kind not in (*TERMINAL, "terminal_before_menu"):
+    if kind not in (*TERMINAL, "terminal_before_menu", "step_error", *UNCERTAIN):
         check(obj is None, "class", "unexpected ending")
+        return
+    if obj is None and kind in ("step_error", *UNCERTAIN):
         return
     check(obj is not None, "class", "missing ending")
     keys(obj, "classification outcome code winner reward reason")
     reason = text(obj["reason"])
     category = obj["classification"]
-    if kind != "terminal_before_menu":
-        expected = {"natural": "natural", "terminal_halted": "halted", "terminal_limit": "truncated"}
+    if kind == "broken_check":
+        for field in ("classification", "outcome", "code"):
+            text(obj[field])
+        if obj["winner"] is not None:
+            text(obj["winner"])
+        check(len(array(obj["reward"])) == 2)
+        for value in obj["reward"]:
+            number(value, -(1 << 63))
+        return
+    if kind not in ("terminal_before_menu", "panic"):
+        expected = {"natural": "natural", "terminal_halted": "halted",
+                    "terminal_limit": "truncated", "step_error": "halted"}
         check(category == expected[kind], "class", "ending classification")
     if category == "natural":
+        check(not reason.startswith(("physical_decision_cap_reached:", "policy_step_cap_reached:",
+                                     "engine_halted:", "fail_closed:")), "class", "natural reason")
         results = {"p0_win": ("p0", [1, -1]), "p1_win": ("p1", [-1, 1]), "draw": (None, [0, 0])}
         outcome = text(obj["outcome"])
         check(outcome in results, "class", "natural outcome")
@@ -191,21 +205,29 @@ def opening(game, episode, stage):
     check(all(type(obj[f]) is bool for f in flags))
     modes = array(obj["mulligan_modes"])
     check(len(modes) == 2 and all(type(v) is str for v in modes))
-    hex_digits(obj["library_sha256"])
+    text(obj["library_sha256"])
     counts = obj["pregame_decisions"]
     if counts is not None:
         check(len(array(counts)) == 2)
         for value in counts:
             number(value)
-    check(obj["first_turn"] in (None, "p0", "p1"))
+    check(obj["first_turn"] is None or type(obj["first_turn"]) is str)
     if kind == "broken_check":
         return None
     check([obj[f] for f in flags] == [True, True, False] and modes == ["learned"] * 2
           and obj["library_sha256"] == c.library(episode), "game", "opening")
+    check(kind != "natural" if counts is None else min(counts) >= 1, "game", "unfinished opening")
     expected = None if counts is None else f"p{episode['starting_player']}"
     check(obj["first_turn"] == expected and (counts is None or sum(counts) <= game["ledger_rows"]),
           "game", "pregame")
     return counts
+
+
+def check_opening_menu(menu, expected):
+    if menu is not None:
+        london = all(action["action_kind"] in ("choose_london_mulligan", "choose_london_bottom")
+                     for action in menu)
+        check(london == expected, "game", "opening menu")
 
 
 def validate_action(value):
@@ -234,23 +256,33 @@ def source(action):
     return None
 
 
-def menus(row, width):
+def menus(row, width, *, broken=False):
     for k in ("menu", "shown"):
         items = row[k]
         if items is None:
             continue
-        check(len(array(items)) == width and width, "ledger", "menu width")
+        array(items)
+        if not broken:
+            check(len(items) == width and width, "ledger", "menu width")
         for action in items:
             text(action["action_kind"])
             validate_action(action)
-            source(action)
-    if row["shown"] is not None and row["menu"] is not None:
+            if not broken:
+                source(action)
+    if not broken and row["shown"] is not None and row["menu"] is not None:
         check(encode(row["shown"]) != encode(row["menu"]), "ledger", "identical shown")
 
 
-def decision(row, step, physical, deal, last):
+def decision(row, step, physical, deal, last, *, broken=False):
     d = row["decision"]
     keys(d, "step revision physical_decision substep substeps actor kind width")
+    if broken:
+        for field in ("step", "revision", "physical_decision", "substep", "substeps", "width"):
+            number(d[field])
+        text(d["actor"])
+        text(d["kind"])
+        menus(row, d["width"], broken=True)
+        return None, d["width"], physical
     check(number(d["step"]) == step == number(d["revision"])
           and number(d["physical_decision"]) == physical, "ledger", "decision counters")
     sub = number(d["substep"])
@@ -295,19 +327,24 @@ def names_for(record, ident, lookup, code):
     name, live = record["name"], record["live_name"]
     check(name is None or type(name) is str, code, "name type")
     check(live is None or type(live) is str, code, "live_name type")
-    check(ident not in lookup or name == lookup[ident], code, "ID name")
+    if name is not None or code != "last_action":
+        check(ident not in lookup or name == lookup[ident], code, "ID name")
     return name, live
 
 
 def cards(stop, lookup):
     refs = iter(array(stop["refs"]))
+    sentinel = object()
+    check(type(stop["cards_complete"]) is bool, "cards", "completeness flag")
     found = set()
     complete = stop["menu"] is not None
     for field in ("menu", "shown"):
         for action, item in enumerate(stop[field] or []):
             for occurrence, (role, obj) in enumerate(references(item, [])):
-                row = next(refs, None)
-                check(row is not None, "cards", "missing reference")
+                row = next(refs, sentinel)
+                if row is sentinel:
+                    check(not stop["cards_complete"], "cards", "missing reference")
+                    continue
                 keys(row, "in action role occurrence id arena_id zone_change_count zone owner "
                      "controller name live_name")
                 ident = obj["card_db_id"]
@@ -318,10 +355,9 @@ def cards(stop, lookup):
                 same(row, expected, "cards", "reference")
                 found.update(names)
                 complete &= None not in names
-    sentinel = object()
     check(next(refs, sentinel) is sentinel, "cards", "extra reference")
     found.discard(None)
-    check(stop["cards"] == sorted(found) and stop["cards_complete"] is complete, "cards", "card list")
+    check(stop["cards"] == sorted(found) and (not stop["cards_complete"] or complete), "cards", "card list")
 
 
 def last_action(value, expected, lookup):
@@ -368,6 +404,10 @@ def check_stop(game, stop, last, physical, uniform, policy, deal):
         return False
     drawn, submitted = choices["drawn"], choices["submitted"]
     check(choices["confirmed"] is None, "class", "unconfirmed decision")
+    if last and last["reply"] == "terminal":
+        check(all(stop[k] is None for k in fields) and drawn is None and submitted is None,
+              "class", "decision after terminal reply")
+        return False
     if kind in NO_DECISION or stage in ("configure", "reset"):
         check(last is None and all(stop[k] is None for k in fields)
               and drawn is None and submitted is None, "class", "unexpected decision")
@@ -375,16 +415,19 @@ def check_stop(game, stop, last, physical, uniform, policy, deal):
 
     if stop["input_digest"] is not None:
         hex_digits(stop["input_digest"])
+    broken = kind == "broken_check"
     if stop["decision"] is None:
         check(kind in UNCERTAIN and drawn is None and submitted is None, "class", "missing decision")
         items = stop["menu"] if stop["menu"] is not None else stop["shown"]
         if items is not None:
-            menus(stop, len(array(items)))
+            menus(stop, len(array(items)), broken=broken)
         return False
 
-    actor, width, _ = decision(stop, game["ledger_rows"], physical, deal, last)
+    actor, width, _ = decision(stop, game["ledger_rows"], physical, deal, last, broken=broken)
     if kind in ("refusal_encoding", "refusal_other"):
         check(drawn is None and submitted is None, "class", "policy refusal choices")
+        if kind == "refusal_other" and game["streams"]["policy"][actor]["draws"] == policy[actor].draws + 1:
+            policy[actor].word()
         return False
     if kind == "step_error":
         check(drawn is not None and submitted is not None, "class", "step error choices")
@@ -397,12 +440,15 @@ def check_stop(game, stop, last, physical, uniform, policy, deal):
               "class", "submission")
     if drawn is not None:
         check(stage in ("draw", "step", "terminal", "check"), "class", "unexpected draw")
-        check(number(drawn) == uniform.word() % width, "stream", "open uniform choice")
-        policy[actor].word()
-    elif kind in UNCERTAIN and stage != "menu":
-        # A failed check or panic may intervene between scoring and drawing.
+        check(width and number(drawn) == uniform.word() % width, "stream", "open uniform choice")
+        if not broken:
+            policy[actor].word()
+    elif kind == "panic" and stage != "menu":
+        # A panic can fall between taking a word and recording its choice.
         if game["streams"]["policy"][actor]["draws"] == policy[actor].draws + 1:
             policy[actor].word()
+            if stage in ("draw", "check", "terminal") and game["streams"]["uniform"]["draws"] == uniform.draws + 1:
+                uniform.word()
     return kind in UNCERTAIN and submitted is not None
 
 
@@ -410,7 +456,6 @@ def check_game(game, stop, episode, rows, deal, lookup):
     keys(game, "index seed class counters episode starting_player ending opening streams ledger_rows "
          "ledger_sha256")
     kind = game["class"]
-    check(kind == "natural" or text(kind) in STAGES, "class", "unknown class")
     n = number(game["ledger_rows"])
     seed = number(game["seed"])
     check(seed == episode["seed"] and game["episode"] == episode["id"]
@@ -440,6 +485,8 @@ def check_game(game, stop, episode, rows, deal, lookup):
              "policy_choice uniform_word choices source reply after")
         check(row["menu"] is not None, "ledger", "missing menu")
         actor, width, physical = decision(row, step, physical, deal, last)
+        if kind != "broken_check":
+            check_opening_menu(row["menu"], pregame is None or step < sum(pregame))
         if pregame is not None and step < sum(pregame):
             actor_counts[actor] += 1
         check(len(array(row["pairs"])) % 2 == 0, "ledger", "pairs")
@@ -467,7 +514,8 @@ def check_game(game, stop, episode, rows, deal, lookup):
         if ident is not None:
             sourced = applied
         reply = "terminal" if step + 1 == n and kind in TERMINAL else "decision"
-        check(row["reply"] == reply, "ledger", "reply")
+        check(row["reply"] == reply or
+              (step + 1 == n and kind in UNCERTAIN and row["reply"] == "terminal"), "ledger", "reply")
         after = row["after"]
         keys(after, "policy_steps physical_decisions")
         check(number(after["policy_steps"]) == step + 1
@@ -481,11 +529,24 @@ def check_game(game, stop, episode, rows, deal, lookup):
     if stop is not None:
         if check_stop(game, stop, last, physical, uniform, policy, deal):
             applied = sourced = UNKNOWN
+        if kind not in (*TERMINAL, "broken_check"):
+            check_opening_menu(stop["menu"], pregame is None)
         cards(stop, lookup)
         last_action(stop["last_applied"], applied, lookup)
         last_action(stop["last_sourced"], sourced, lookup)
         if applied == sourced:
             same(stop["last_applied"], stop["last_sourced"], "last_action", "same action")
+    if kind == "broken_check":
+        streams = game["streams"]
+        keys(streams, "uniform policy")
+        seats = array(streams["policy"])
+        check(len(seats) == 2)
+        for record, rng in zip([streams["uniform"], *seats], [uniform, *policy]):
+            keys(record, "start end draws")
+            check(number(record["start"]) == rng.start, "stream", "stream start")
+            number(record["end"])
+            number(record["draws"])
+        return
     same(game["streams"], dict(uniform=stream_record(uniform), policy=list(map(stream_record, policy))),
          "stream", "stream states or draws")
 
@@ -499,6 +560,7 @@ class Run:
         self.collect = False
         self.purpose = self.rules_info = None
         self.ready = False
+        self.run_folder = None
 
     def reason(self, code, detail):
         self.reasons.append(dict(run=self.index, code=code, detail=detail))
@@ -511,7 +573,8 @@ class Run:
         kind, seed = stop["class"], stop["seed"]
         if self.rules["classes"][kind] == "void":
             self.reason("void_class", f"{kind} at index {stop['index']}")
-        if not stop["cards_complete"]:
+        sources = (stop[field].get("source") for field in ("last_applied", "last_sourced"))
+        if not stop["cards_complete"] or any(src and None in (src["name"], src["live_name"]) for src in sources):
             self.reason("cards_incomplete", f"index {stop['index']}")
         if stop["last_applied"] == UNKNOWN:
             self.reason("last_unknown", f"index {stop['index']}")
@@ -527,7 +590,15 @@ class Run:
                         self.names[field][name].add(seed)
 
     def read(self, path, sha, collect_phases):
-        permit, paths, folder, data, self.rules = run_inputs(path, sha)
+        permit = c.read(path, sha)
+        if isinstance(permit, dict):
+            if permit.get("phase") in ("screen", "repeat", "final"):
+                self.summary["phase"] = permit["phase"]
+            workers = permit.get("workers")
+            if type(workers) is int and 1 <= workers <= 64:
+                self.summary["workers"] = workers
+            self.run_folder = c.relative(path.parent, permit["out_dir"])
+        permit, paths, folder, data, self.rules = run_inputs(path, permit, self.run_folder)
         self.phase = permit["phase"]
         if self.phase in collect_phases:
             self.collect = True
@@ -574,6 +645,8 @@ class Run:
         timing = payload("timing.json")
         keys(timing, "elapsed_ns games workers", "timing")
         self.elapsed = number(timing["elapsed_ns"])
+        if type(timing["games"]) is int and 0 <= timing["games"] <= c.MAX:
+            self.summary["games"] = timing["games"]
         self.require(number(checks["games"]) == deal["count"] and number(timing["games"]) == self.count
                      and number(timing["workers"]) == self.workers, "count", "games or workers")
         self.identity = (self.purpose, digests["rules"], permit["policy"], permit["source_commit"],
@@ -585,25 +658,37 @@ class Run:
                 return lines(stack.enter_context(c.input_stream(folder / name)), entry["sha256"], entry["bytes"])
             decks = lines(stack.enter_context(c.input_stream(paths["decks"])), digests["decks"])
             self.rows(data, decks, stream("games.jsonl"), stream("stops.jsonl"), stream("ledger.jsonl"))
-        self.ready = self.summary["games"] is not None
+        self.ready = True
+
+    def recover_counts(self):
+        # A failed file check must not erase readable game counts or make a run ready.
+        folder = self.run_folder
+        try:
+            if folder is None or not stat.S_ISDIR(folder.lstat().st_mode):
+                return
+            counts = dict.fromkeys(["natural", *STAGES], 0)
+            with c.input_stream(folder / "games.jsonl") as file:
+                for raw in file:
+                    row = c.parse(raw.removesuffix(b"\n"))
+                    counts[row["class"]] += 1
+            self.summary.update(games=sum(counts.values()), classes=counts)
+        except (OSError, ValueError, TypeError, KeyError, RecursionError):
+            return
 
     def rows(self, data, decks, games, stops, ledger):
         counts = dict.fromkeys(["natural", *STAGES], 0)
-        lookup = {}
-        for name, row in data.ids.items():
-            ident = row["card_id"]
-            if ident is not None:
-                check(ident not in lookup, "cards", "ambiguous card ID")
-                lookup[ident] = name
+        lookup = {row["card_id"]: name for name, row in data.ids.items() if row["card_id"] is not None}
         dealer = c.Dealer(data)
         groups = groupby(ledger, key=lambda item: number(item[1]["index"]))
-        failed = False
         for index in range(self.deal["count"]):
             raw, deck = take(decks, index, "deck")
             check(raw == encode(dealer.row(index)), "game", f"deck {index}")
             if index >= self.count:
                 continue
             game_raw, game = take(games, index, "game")
+            kind = text(game["class"])
+            check(kind in counts, "class", "unknown class")
+            counts[kind] += 1
             stop_raw = stop = None
             if game["class"] != "natural":
                 stop_raw, stop = take(stops, index, "stop")
@@ -611,23 +696,19 @@ class Run:
             if number(game["ledger_rows"]):
                 group_index, rows = next(groups, (None, None))
                 check(group_index == index, "row_order", f"ledger index {index}")
+            if index == 0:
+                self.first = (self.payload[0], c.digest(game_raw), stop_raw and c.digest(stop_raw),
+                              game["ledger_sha256"])
             try:
                 check_game(game, stop, deck["episode"], rows, self.deal, lookup)
             except Refusal as exc:
                 self.reason(exc.code, f"game {index}: {exc}")
-                failed = True
                 continue
-            counts[game["class"]] += 1
-            if index == 0:
-                self.first = (self.payload[0], c.digest(game_raw), stop_raw and c.digest(stop_raw),
-                              game["ledger_sha256"])
             if stop is not None:
                 self.record(stop)
         for stream in (games, stops, groups, decks):
             check(next(stream, None) is None, "row_order", "extra row")
-        if failed:
-            return
-        self.summary.update(phase=self.phase, workers=self.workers, games=self.count, classes=counts)
+        self.summary.update(games=self.count, classes=counts)
 
 
 def together(mode, runs, reasons):
@@ -640,7 +721,8 @@ def together(mode, runs, reasons):
     expected = "confirmation" if mode == "confirmation" else "survey"
     require(base.purpose in ("rehearsal", expected) and all(r.identity == base.identity for r in runs),
             "mismatch", "run inputs or purpose")
-    require(len({r.folder for r in runs}) == len(runs), "mismatch", "reused run")
+    require(len({r.folder for r in runs}) == len(runs)
+            and len({r.summary["permit_sha256"] for r in runs}) == len(runs), "mismatch", "reused run")
     screens = [r for r in runs if r.phase == "screen"]
     repeats = [r for r in runs if r.phase == "repeat"]
     finals = [r for r in runs if r.phase == "final"]
@@ -694,6 +776,8 @@ def verdict(mode, specs):
             run.reason("file_set", type(exc).__name__)
         except (TypeError, KeyError, ValueError, IndexError, RecursionError, OverflowError) as exc:
             run.reason("format", type(exc).__name__)
+        if not run.ready:
+            run.recover_counts()
         if not run.ready and all(r["code"] in VOIDS for r in run.reasons):
             run.reason("format", "incomplete verification")
         reasons.extend(run.reasons)

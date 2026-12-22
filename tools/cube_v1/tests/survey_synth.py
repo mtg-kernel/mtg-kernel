@@ -73,7 +73,7 @@ def reference(where, index, role, ident, name, live, occurrence=0):
 
 class Run:
     def __init__(self, root, label="r", phase="final", workers=1, kinds=("natural",),
-                 offset=0, purpose="rehearsal", signed=False, elapsed=10, steps=2):
+                 offset=0, purpose="rehearsal", signed=False, elapsed=10, steps=4):
         self.root = root / label
         self.root.mkdir()
         self.files = {p.name: p.read_bytes() for p in SAMPLES.glob("*.json")}
@@ -118,7 +118,15 @@ class Run:
                 reference("shown", 0, "target.object", self.b, self.names[self.b], "Shown")]
         return menu, shown, refs
 
+    @staticmethod
+    def opening_menu(step):
+        return [dict(action_kind="choose_london_mulligan", keep=keep)
+                for keep in ([True, False] if not step else [True])], None, []
+
     def game(self, index, ep, kind, steps):
+        variant = kind
+        kind = {"step_halted": "step_error", "other_scored": "refusal_other",
+                "panic_draw": "panic", "broken_width": "broken_check"}.get(kind, kind)
         seed = ep["seed"]
         seats = stream(seed ^ 0x50414952504F4C31)
         uniform = stream(seed ^ 0x756E69666F726D00)
@@ -127,7 +135,7 @@ class Run:
         terminal = kind in ("terminal_limit", "terminal_halted", "natural")
         n = 0 if kind in NO_ROWS else steps
         ending = None
-        if kind in ("terminal_halted", "terminal_before_menu"):
+        if kind in ("terminal_halted", "terminal_before_menu") or variant == "step_halted":
             ending = dict(classification="halted", outcome="halted", code="fail_closed",
                           reward=[0, 0], winner=None, reason="engine_halted:test")
         if kind == "terminal_limit":
@@ -148,12 +156,17 @@ class Run:
         self.games.append(game)
         applied = sourced = dict(state="none")
         for step in range(n):
-            menu, shown, refs = self.menu() if step % 2 == 0 else ([dict(action_kind="Pass")], None, [])
+            if step < 2:
+                menu, shown, refs = self.opening_menu(step)
+            elif step % 2 == 0:
+                menu, shown, refs = self.menu()
+            else:
+                menu, shown, refs = [dict(action_kind="Pass")], None, []
             d = decision(step, len(menu))
             word = draw(uniform)
             pick = word % len(menu)
             choices = dict(drawn=pick, confirmed=pick, submitted=pick)
-            src = self.a if step % 2 == 0 else None
+            src = self.a if step >= 2 and step % 2 == 0 else None
             self.ledger.append(dict(index=index, decision=d, menu=menu, shown=shown, pairs=[1, -1],
                                     input_digest=DUMMY, logit_bits=[0] * len(menu), value_bits=0,
                                     policy_word=draw(policy[step % 2]), policy_choice=0,
@@ -172,17 +185,20 @@ class Run:
                 d = menu = shown = None
                 refs = []
             else:
-                menu, shown, refs = self.menu()
-                d = decision(n, 2)
+                menu, shown, refs = self.menu() if n >= 2 else self.opening_menu(n)
+                d = decision(n, len(menu) + (variant == "broken_width"))
+                if variant == "other_scored":
+                    draw(policy[n % 2])
                 if kind in ("step_error", "panic"):
                     draw(policy[n % 2])
-                    pick = draw(uniform) % 2
-                    choices.update(drawn=pick, submitted=pick)
-                if kind == "panic":
-                    applied = sourced = dict(state="unknown")
+                    pick = draw(uniform) % len(menu)
+                    if variant != "panic_draw":
+                        choices.update(drawn=pick, submitted=pick)
+                        if kind == "panic":
+                            applied = sourced = dict(state="unknown")
         self.stops.append({
             **{k: game[k] for k in ("index", "seed", "class", "streams", "ending", "counters")},
-            "stage": STAGES[kind], "error": ending["reason"] if ending else "stopped",
+            "stage": "draw" if variant == "panic_draw" else STAGES[kind], "error": ending["reason"] if ending else "stopped",
             "refusal_kind": "Encoding" if kind == "refusal_encoding" else None,
             "decision": d, "menu": menu, "shown": shown, "input_digest": DUMMY if terminal else None,
             "refs": refs, "cards": sorted({r[k] for r in refs for k in ("name", "live_name")}),
@@ -190,7 +206,7 @@ class Run:
             "last_applied": applied, "last_sourced": sourced,
         })
 
-    def write(self, edit=None):
+    def write(self, edit=None, *, damage=None):
         for k in ("cube_list", "card_ids", "removals", "gaps"):
             ref = self.deal[k]
             ref["sha256"] = sha(self.files[ref["path"]])
@@ -208,10 +224,15 @@ class Run:
         digest = sha(permit.read_bytes())
         self.started.update(permit_sha256=digest, inputs=inputs)
         self.checks.update(pool_sha256=inputs["pool"], decks_sha256=inputs["decks"])
+        if damage:
+            damage("started", self.started)
+            damage("checks", self.checks)
         log = b"test log"
-        (self.root / "run.log").write_bytes(log)
+        Path(str(self.folder) + ".log").write_bytes(log)
         self.exit.update(log_sha256=sha(log), permit_sha256=digest)
-        (self.root / "run.exit.json").write_bytes(dump(self.exit))
+        if damage:
+            damage("exit", self.exit)
+        Path(str(self.folder) + ".exit.json").write_bytes(dump(self.exit))
         payload = {"ledger.jsonl": lines(self.ledger), "stops.jsonl": lines(self.stops),
                    "started.json": dump(self.started), "timing.json": dump(self.timing),
                    "start_checks.json": dump(self.checks)}
@@ -223,10 +244,15 @@ class Run:
                 groups.setdefault(json.loads(line)["index"], []).append(line)
         for game in self.games:
             game["ledger_sha256"] = sha(b"\n".join(groups.get(game["index"], [])))
+        if damage:
+            damage("games", self.games)
         payload["games.jsonl"] = lines(self.games)
         files = []
         for name, buf in sorted(payload.items()):
             (self.folder / name).write_bytes(buf)
             files.append(dict(name=name, bytes=len(buf), sha256=sha(buf)))
-        (self.folder / "finished.json").write_bytes(dump(dict(schema="cube_survey_finished/v1", files=files)))
+        finished = dict(schema="cube_survey_finished/v1", files=files)
+        if damage:
+            damage("finished", finished)
+        (self.folder / "finished.json").write_bytes(dump(finished))
         return str(permit), digest

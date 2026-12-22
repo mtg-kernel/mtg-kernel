@@ -98,10 +98,10 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(self.check_runs(runs, mode="survey")["names"], {"last_applied": []})
         for run in runs:
             run.rules.update(status="draft", approval_sha256=None)
-        self.assertFalse(self.check_runs(runs, mode="survey")["eligible"])
+        self.check_runs(runs, ["mismatch"] * 4, "survey")
 
     def test_applied_names_and_repeat_exclusion(self):
-        runs = self.batch(kinds=("terminal_halted",), steps=1)
+        runs = self.batch(kinds=("terminal_halted",), steps=3)
         survey = self.check_runs(runs, mode="survey")
         expected = [dict(name=k, games=[1004], on_list=k != "Live")
                     for k in sorted(["Live", runs[0].names[runs[0].a]])]
@@ -229,7 +229,7 @@ class ReaderTests(unittest.TestCase):
             ("ledger", lambda r: r.ledger[0].update(logit_bits=[0, 0x7F800000])),
             ("ledger", lambda r: r.ledger[0].update(value_bits=0xFFC00000)),
             ("ledger", lambda r: r.ledger[0].update(policy_choice=2)),
-            ("ledger", lambda r: r.ledger[0].update(source=None)),
+            ("ledger", lambda r: r.ledger[2].update(source=None)),
             ("ledger", lambda r: r.ledger[0]["choices"].update(confirmed=3)),
             ("ledger", lambda r: r.ledger[0]["after"].update(policy_steps=2)),
             ("stream", lambda r: r.ledger[0].update(uniform_word=0)),
@@ -253,7 +253,7 @@ class ReaderTests(unittest.TestCase):
                 self.check_runs([damaged], [code])
 
     def test_substep_group_and_physical_limit(self):
-        run = synth.Run(self.root, kinds=("terminal_limit",))
+        run = synth.Run(self.root, kinds=("terminal_limit",), steps=2)
         run.deal["max_physical_decisions"] = 1
         run.decks[0]["episode"]["max_physical_decisions"] = 1
         for i, row in enumerate(run.ledger):
@@ -263,13 +263,13 @@ class ReaderTests(unittest.TestCase):
         reason = "physical_decision_cap_reached:1"
         run.games[0]["ending"]["reason"] = run.stops[0]["error"] = reason
         self.check_runs([run])
-        run.ledger[1]["decision"].update(substep=0, substeps=1)
+        run.ledger[1]["decision"].update(substep=0, substeps=3)
         self.check_runs([run], ["ledger"])
 
     def test_multiple_failures_and_bad_types(self):
         run = synth.Run(self.root, kinds=("natural", "natural"))
         run.ledger[0]["decision"]["step"] = 1
-        run.ledger[2]["policy_word"] = 0
+        run.ledger[4]["policy_word"] = 0
         run.timing["games"] = 1
         run.checks["difference"] = "decks"
         self.check_runs([run], ["game", "count", "ledger", "stream"])
@@ -295,3 +295,107 @@ class ReaderTests(unittest.TestCase):
         self.check_runs([run], ["void_class"])
         run.stops[0]["last_applied"] = {"state": "unknown"}
         self.check_runs([run], ["last_action"])
+
+    def test_opening_by_menu(self):
+        for kind in ("natural", "terminal_halted", "refusal_other"):
+            run = synth.Run(self.root, kind, kinds=(kind,))
+            opening = run.games[0]["opening"]
+            opening.update(pregame_decisions=None, first_turn=None)
+            self.check_runs([run], ["game"])
+            opening.update(pregame_decisions=[0, 0], first_turn="p0")
+            self.check_runs([run], ["game"])
+        run = synth.Run(self.root, "early", kinds=("refusal_encoding",), steps=1)
+        self.check_runs([run])
+        run.stops[0]["menu"][0]["action_kind"] = "Pass"
+        self.check_runs([run], ["game"])
+        run = synth.Run(self.root, "late", kinds=("refusal_encoding",))
+        run.ledger[0]["menu"][0]["action_kind"] = "choose_london_bottom"
+        self.check_runs([run])
+        for action in run.stops[0]["menu"]:
+            action["action_kind"] = "choose_london_bottom"
+        self.check_runs([run], ["game"])
+
+    def test_endings_and_optional_words(self):
+        for kind in ("step_halted", "refusal_other", "other_scored", "panic_draw"):
+            run = synth.Run(self.root, kind, kinds=(kind,))
+            run.rules["classes"][run.games[0]["class"]] = "stop"
+            self.check_runs([run])
+            synth.draw(run.games[0]["streams"]["uniform"])
+            self.check_runs([run], ["stream"])
+        run = synth.Run(self.root, "encoding", kinds=("refusal_encoding",))
+        synth.draw(run.games[0]["streams"]["policy"][0])
+        self.check_runs([run], ["stream"])
+        run = synth.Run(self.root, "natural")
+        for prefix in ("engine_halted:", "fail_closed:", "physical_decision_cap_reached:",
+                       "policy_step_cap_reached:"):
+            run.games[0]["ending"]["reason"] = prefix + "1"
+            self.check_runs([run], ["class"])
+
+    def test_after_terminal(self):
+        for kind in ("panic", "broken_check"):
+            run = synth.Run(self.root, kind, kinds=("terminal_halted",))
+            game, stop = run.games[0], run.stops[0]
+            game["class"] = stop["class"] = kind
+            stop.update(stage="terminal" if kind == "panic" else "check", refs=[], cards=[],
+                        cards_complete=False, choices=synth.NO_CHOICE.copy(), menu=None,
+                        decision=None, shown=None, input_digest=None)
+            self.check_runs([run], ["void_class", "cards_incomplete"])
+            stop["decision"] = synth.decision(4, 1)
+            self.check_runs([run], ["class"])
+
+    def test_broken_values(self):
+        run = synth.Run(self.root, kinds=("broken_width",))
+        self.check_runs([run], ["void_class"])
+        game, stop = run.games[0], run.stops[0]
+        stop["decision"].update(width=0, substeps=0, actor="bad", kind="bad", revision=70)
+        game["opening"].update(first_turn="bad", pregame_decisions=[0, 0], library_sha256="bad")
+        game["ending"] = stop["ending"] = dict(classification="bad", outcome="bad", code="bad",
+                                               winner="bad", reward=[2, -2], reason="bad")
+        game["streams"]["uniform"].update(end=1, draws=55)
+        self.check_runs([run], ["void_class"])
+        stop["refs"][0]["role"] = "wrong"
+        self.check_runs([run], ["cards"])
+        stop.update(menu=[], shown=[], refs=[], cards=[])
+        self.check_runs([run], ["void_class"])
+        game["streams"]["uniform"]["end"] = False
+        self.check_runs([run], ["format"])
+        game["streams"]["uniform"].update(start=1, end=1)
+        self.check_runs([run], ["stream"])
+
+    def test_incomplete_prefix_and_source(self):
+        run = synth.Run(self.root, kinds=("refusal_encoding",))
+        stop = run.stops[0]
+        src = stop["last_sourced"]["source"]
+        for key in ("name", "live_name"):
+            saved, src[key] = src[key], None
+            self.check_runs([run], ["cards_incomplete"])
+            src[key] = saved
+        stop["cards_complete"] = False
+        self.check_runs([run], ["cards_incomplete"])
+        stop["refs"].pop()
+        stop["cards"] = sorted({r[k] for r in stop["refs"] for k in ("name", "live_name")})
+        self.check_runs([run], ["cards_incomplete"])
+        stop["refs"].pop(0)
+        self.check_runs([run], ["cards"])
+
+    def test_reused_permit_and_readable_summary(self):
+        runs = self.batch()
+        runs.insert(3, synth.Run(self.root, "copy", "repeat"))
+        for r in runs:
+            r.rules["repeats"] = 2
+        self.assertEqual(self.check_runs(runs, ["mismatch"], "survey")["width"], 1)
+        copy_run = runs[3]
+        copy_run.permit["out_dir"] = "second"
+        copy_run.folder = copy_run.folder.rename(copy_run.root / "second")
+        self.check_runs(runs, mode="survey")
+        runs[-1].ledger[0]["policy_word"] = 0
+        obj = self.check_runs(runs, ["stream"], "survey")
+        self.assertEqual(obj["width"], 1)
+        summary = obj["runs"][-1]
+        self.assertEqual((summary["phase"], summary["workers"], summary["games"]), ("final", 1, 1))
+        self.assertEqual(summary["classes"]["natural"], 1)
+        specs = [r.write() for r in runs]
+        (runs[-1].folder / "ledger.jsonl").unlink()
+        obj = self.check_specs(specs, ["file_set"], "survey")
+        self.assertIsNone(obj["width"])
+        self.assertEqual(obj["runs"][-1], summary)
