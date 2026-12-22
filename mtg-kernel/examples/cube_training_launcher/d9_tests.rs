@@ -1364,6 +1364,7 @@ fn issue1342_d9_supervisor_accepts_only_what_a_d9_reset_can_prove() {
         let outcomes = std::thread::spawn(move || {
             let limit = Duration::from_secs(60);
             let mut pilot = SupervisedD9Pilot::new(limit, binding, HandRule::ByNameV2);
+            assert_eq!(pilot.hand_rule(), HandRule::ByNameV2);
             pilot.worker_command = Some(Box::new(move || peer(&answer, &reply)));
             let decks = fixture_decks();
             [0, 1].map(|_| pilot.play(&fixture_spec(&decks), &CAPS))
