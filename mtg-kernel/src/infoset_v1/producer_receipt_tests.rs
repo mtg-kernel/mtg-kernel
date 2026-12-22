@@ -23,6 +23,9 @@ const BLACK: [(ManaColor, u8); 2] = [(ManaColor::B, 1), (ManaColor::C, 1)];
 
 type Game = (&'static str, GameState);
 
+#[path = "sacrifice_payment_tests.rs"]
+mod sacrifice_payment;
+
 /// As [`reply`], and pays a cost with the first of `picks` that can pay it.
 fn choose(decision: &Decision, picks: &[ObjectId]) -> Action {
     if let Decision::ChooseCostTargets { candidates, .. } = decision {
@@ -136,6 +139,10 @@ fn check_stand_ins(out: &InfosetV1) -> Result<(), String> {
     for event in history.iter() {
         if let CommittedEvent::CopyProducerAbilityPublishedV1 { publication } = event {
             check_mention(out, publication.source)?;
+        }
+        if let Some(record) = sacrifice_payment::minsc_record(event) {
+            check_mention(out, record.source)?;
+            check_mention(out, record.creature)?;
         }
     }
     Ok(())
