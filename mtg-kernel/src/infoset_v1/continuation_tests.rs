@@ -3136,6 +3136,18 @@ mod copied_permanent {
             pass_turns(&mut state, 1, &[]);
             note(rows, "the same, one turn later", &state, &lists);
         });
+        add_rows(&mut rows, "Urza's Saga", |rows| {
+            let (mut state, lists) = deal(me, &["Urza's Saga"], &["Lightning Bolt"]);
+            let saga = in_hand(&state, me, "Urza's Saga");
+            act(&mut state, Action::PlayLand(saga)).unwrap();
+            advance_until_decision(&mut state);
+            note(rows, "Urza's Saga, chapter I waits", &state, &lists);
+            settle(&mut state, &[]);
+            note(rows, "Urza's Saga, chapter I has resolved", &state, &lists);
+            put(&mut state, saga, Zone::Graveyard);
+            pass_turns(&mut state, 2, &[]);
+            note(rows, "the same, two turns after it left", &state, &lists);
+        });
         add_rows(&mut rows, "Six", |rows| {
             let (mut state, lists) = deal(me, &["Six", elves], &["Lightning Bolt"]);
             let [six, card, land] = ["Six", elves, "Forest"].map(|name| in_hand(&state, me, name));
@@ -4279,7 +4291,7 @@ mod legal_refusals {
     fn cast_once(card: u16, seed: u64) -> Option<Option<String>> {
         let mut rng = SplitMix64::seed(seed);
         let mut some = |names: &[&str]| -> Vec<u16> {
-            let picked = names.iter().filter(|_| rng.next_u64() % 2 == 0);
+            let picked = names.iter().filter(|_| rng.next_u64().is_multiple_of(2));
             picked.map(|name| card_id_by_name(name).unwrap()).collect()
         };
         let groups = [some(&HELD), some(&IN_PLAY), some(&IN_GRAVEYARD)];
@@ -4309,14 +4321,14 @@ mod legal_refusals {
             &mut state,
             ProposedEvent::zone_change(blocker, Zone::Battlefield),
         );
-        if rng.next_u64() % 4 == 0 {
+        if rng.next_u64().is_multiple_of(4) {
             propose_and_commit(
                 &mut state,
                 ProposedEvent::zone_change(spell, Zone::Graveyard),
             );
         }
         // Something to answer on the stack.
-        if rng.next_u64() % 3 == 0 {
+        if rng.next_u64().is_multiple_of(3) {
             float(&mut state, PlayerId::P0, &[(ManaColor::R, 1)]);
             act(&mut state, Action::CastSpell(hand[1])).ok()?;
             let face = Target::Player(PlayerId::P1);
