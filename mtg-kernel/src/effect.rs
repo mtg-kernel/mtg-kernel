@@ -12173,10 +12173,11 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
                 EffectTargetSelectionPurpose::CopyTarget { choice } => {
                     let view = standard_copy::staging_view(state, pending)?;
                     standard_copy::validate(&view, pending, choice)?;
-                    let mut all = selected.clone();
-                    all.extend(legal.iter().cloned());
                     let expected = standard_copy::candidates(&view, pending, choice)?;
-                    if !standard_copy::same_candidates(&all, &expected)
+                    // The first answer completes this prompt, so a waiting one
+                    // has nothing selected.
+                    if !selected.is_empty()
+                        || !standard_copy::same_candidates(legal, &expected)
                         || *chooser != pending.ctx.controller
                         || *path != choice.path
                         || *ordered
