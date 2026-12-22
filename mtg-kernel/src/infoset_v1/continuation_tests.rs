@@ -548,7 +548,8 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 
 /// The next choice a checked position offers, and how to answer it. `Settle`
 /// passes until the stack is empty, and `Turns` until the main phase that many
-/// turns later. Only Eternal builds have the cards for the last four.
+/// turns later. `Copy` takes the first copy offered and stops at the next
+/// priority. Only Eternal builds have the cards for the last five.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -558,6 +559,7 @@ pub(super) enum Next {
     Target,
     Settle,
     Turns(u32),
+    Copy,
     KeepTargets,
     BoltToken,
 }
@@ -618,6 +620,18 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 );
             }
             panic!("{at}: turn {goal} never came");
+        }
+        Next::Copy => {
+            let first = |a: &Semantic| match a {
+                Semantic::ChooseEffectOption { option_index, .. } => *option_index == 1,
+                Semantic::OrderTriggers { order, .. } => order.is_sorted(),
+                _ => false,
+            };
+            answer(session, first, at);
+            let menu = session.diagnostic_current_action_semantics().unwrap();
+            if !menu.iter().any(|a| matches!(a, Semantic::Pass { .. })) {
+                answer(session, first, at);
+            }
         }
         Next::Payment => {
             answer(
@@ -764,12 +778,23 @@ fn refuse_altered(
 /// after a payload round trip, and in Eternal builds from renumbered exports.
 /// Each time both players must see the same result.
 pub(super) fn check(native: &GameState, lists: &[Vec<u16>; 2], label: &str, next: Next) {
+    check_in(&EXPORT_MODES, native, lists, label, next);
+}
+
+/// As [`check`], for some of the exports.
+fn check_in(
+    modes: &[(&str, ExportModeV1)],
+    native: &GameState,
+    lists: &[Vec<u16>; 2],
+    label: &str,
+    next: Next,
+) {
     let template = import_template();
     let mut original =
         FastActorSessionV1::import_infoset_with_surface_v1(&template, native.clone(), 0, None);
     play(&mut original, next, label);
     let expected = public_outcome(original.game_state());
-    for (mode, export) in EXPORT_MODES {
+    for &(mode, export) in modes {
         for viewer in [PlayerId::P0, PlayerId::P1] {
             let at = format!("{label}, {mode}, {viewer:?}");
             let out = export(&token_input(native, viewer, lists))
@@ -2550,6 +2575,101 @@ mod copied_permanent {
                 assert_eq!(clues, 1, "{label}");
             }
         }
+    }
+
+    /// `own` has entered as the first copy of the game, and `me` has to choose
+    /// what it copies. The first choice is `donor`: their own card in `from`,
+    /// or a creature that the opponent puts in with it by Show and Tell. Their
+    /// `others` were in play before.
+    fn first_copy_choice(
+        me: PlayerId,
+        own: &str,
+        donor: &str,
+        from: Zone,
+        others: &[&str],
+    ) -> (GameState, [Vec<u16>; 2]) {
+        let show = "Show and Tell";
+        let together = from == Zone::Hand;
+        let mut hands = [[&[own, show][..], others].concat(), vec!["Lightning Bolt"]];
+        hands[usize::from(together)].push(donor);
+        let (mut state, lists) = deal(me, &hands[0], &hands[1]);
+        let holder = if together { me.opponent() } else { me };
+        let donor = in_hand(&state, holder, donor);
+        if !together {
+            put(&mut state, donor, from);
+        }
+        for name in others {
+            let other = in_hand(&state, me, name);
+            put(&mut state, other, Zone::Battlefield);
+        }
+        settle(&mut state, &[]);
+        let copy = in_hand(&state, me, own);
+        if own == "Echoing Deeps" {
+            act(&mut state, Action::PlayLand(copy)).unwrap();
+            let decision = advance_until_decision(&mut state);
+            assert!(matches!(decision, Decision::ChooseEffectOption { .. }));
+            return (state, lists);
+        }
+        let four: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
+        let (spell, mana) = if together {
+            (in_hand(&state, me, show), &THREE[..])
+        } else if own == "Phantasmal Image" {
+            (copy, &BLUE[..])
+        } else {
+            (copy, four)
+        };
+        cast_to_copy_choice(&mut state, me, spell, mana, &[copy, donor]);
+        (state, lists)
+    }
+
+    /// The engine finds that choice, and what `triggers` on the entry, in the
+    /// events it hasn't read yet. The newer exports have to keep both.
+    fn check_first_copy(own: &str, donor: &str, from: Zone, others: &[&str], triggers: &[&str]) {
+        for me in BOTH {
+            let (state, lists) = first_copy_choice(me, own, donor, from, others);
+            let label = format!("{own} waits for its choice, {me:?}");
+            let mut played = state.clone();
+            act(&mut played, Action::ChooseEffectOption(1)).unwrap();
+            reply_until(&mut played, &[], |_| true);
+            let stack = played.stack.iter();
+            let mut stack: Vec<&str> = stack.map(|row| shown(&played, row.source)).collect();
+            stack.sort_unstable();
+            assert_eq!(stack, triggers, "{label}");
+            for next in [Next::Copy, Next::Turns(1)] {
+                check_in(&EXPORT_MODES[1..], &state, &lists, &label, next);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1560_a_first_phantasmal_image_still_chooses_and_triggers() {
+        let strix = "Baleful Strix";
+        check_first_copy("Phantasmal Image", strix, Zone::Battlefield, &[], &[strix]);
+    }
+
+    /// The other trigger exiles the card that was copied.
+    #[test]
+    fn issue1560_a_first_superior_spider_man_still_chooses_and_triggers() {
+        let [man, strix] = ["Superior Spider-Man", "Baleful Strix"];
+        check_first_copy(man, strix, Zone::Graveyard, &[], &[strix, strix]);
+    }
+
+    #[test]
+    fn issue1560_a_first_echoing_deeps_still_chooses_and_triggers() {
+        let fountain = "Radiant Fountain";
+        check_first_copy("Echoing Deeps", fountain, Zone::Graveyard, &[], &[fountain]);
+    }
+
+    #[test]
+    fn issue1560_a_creature_in_play_still_triggers_on_a_first_copy() {
+        let [image, strix, guide] = ["Phantasmal Image", "Baleful Strix", "Guide of Souls"];
+        check_first_copy(image, strix, Zone::Battlefield, &[guide], &[strix, guide]);
+    }
+
+    #[test]
+    fn issue1560_a_creature_that_enters_with_a_first_copy_still_triggers() {
+        let [image, inspector] = ["Phantasmal Image", "Thraben Inspector"];
+        check_first_copy(image, inspector, Zone::Hand, &[], &[inspector, inspector]);
     }
 
     /// Two games that look the same to a viewer export the same bytes. The
