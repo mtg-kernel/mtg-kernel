@@ -8259,13 +8259,36 @@ fn name_damage_source_v1<'a>(
     Ok(())
 }
 
-/// `link` as the resolving ability captured it, which is the uppermost one on
-/// the stack with that source. Another Lhurgoyf that Pyrogoyf lets deal damage
-/// isn't the source of an ability. Its record is kept when it leaves.
+/// `link` as it dealt the damage. A Lhurgoyf that Pyrogoyf lets deal damage has
+/// a record of what it was when it left, and that record comes first. An
+/// ability of the same creature can wait on the stack too, but it captured the
+/// creature earlier, perhaps under another player's control. The record needs
+/// no mask, because a face-down creature has no subtypes (708.2a).
+///
+/// Any other source is named as the resolving ability captured it, which is
+/// the uppermost one on the stack with that source.
 fn captured_damage_source_v1(
     state: &GameState,
     link: crate::state::ObjectLinkV4,
 ) -> Result<Option<CardStableRefV1>> {
+    let departed = state.eternal_v1.as_ref().and_then(|eternal| {
+        eternal
+            .c8c
+            .departed_lhurgoyfs
+            .iter()
+            .find(|departed| departed.link == link)
+    });
+    if let Some(departed) = departed {
+        let source = departed.facts.source;
+        return Ok(Some(CardStableRefV1 {
+            arena_id: link.object.0,
+            card_db_id: source.card_def,
+            owner: source.owner.into(),
+            controller: source.controller.into(),
+            zone: source.zone,
+            zone_change_count: link.zone_change_count,
+        }));
+    }
     for item in state.stack.iter().rev() {
         if item.kind == StackItemKind::Spell || item.source != link.object {
             continue;
@@ -8275,24 +8298,7 @@ fn captured_damage_source_v1(
             return Ok(Some(captured));
         }
     }
-    let departed = state.eternal_v1.as_ref().and_then(|eternal| {
-        eternal
-            .c8c
-            .departed_lhurgoyfs
-            .iter()
-            .find(|departed| departed.link == link)
-    });
-    Ok(departed.map(|departed| {
-        let source = departed.facts.source;
-        CardStableRefV1 {
-            arena_id: link.object.0,
-            card_db_id: projected_card_def(state, link.object, link.zone_change_count),
-            owner: source.owner.into(),
-            controller: source.controller.into(),
-            zone: source.zone,
-            zone_change_count: link.zone_change_count,
-        }
-    }))
+    Ok(None)
 }
 
 /// Whether the open question comes from what happens to `card` now, and not

@@ -497,57 +497,77 @@ fn waiting_goyf(active: PlayerId) -> (GameState, ObjectId, CardStableRefV1) {
         "Forest",
     ];
     let mut state = board_with(active, deck);
-    state.players[active.index()].mana_pool[ManaColor::R.pool_index()] = 1;
-    state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 3;
-    cast(&mut state, active, "Pyrogoyf", None);
-    // Its own arrival deals no damage, because every graveyard is empty.
-    aim_pyrogoyf(&mut state, active.opponent());
-    settle(&mut state, |_, decision| {
-        panic!("unexpected choice {decision:?}")
-    });
+    first_pyrogoyf(&mut state, active);
 
     state.players[active.index()].mana_pool[ManaColor::B.pool_index()] = 1;
     let goyf = cast(&mut state, active, "Nethergoyf", None);
     shields(&mut state, goyf, &[active, active.opponent()]);
-    aim_pyrogoyf(&mut state, active.opponent());
-    let on_battlefield = state.objects.get(goyf);
-    assert_eq!(on_battlefield.zone, Zone::Battlefield);
-    let permanent = CardStableRefV1 {
-        arena_id: goyf.0,
-        card_db_id: on_battlefield.card_def,
-        owner: active.into(),
-        controller: active.into(),
-        zone: Zone::Battlefield,
-        zone_change_count: on_battlefield.zone_change_count,
-    };
+    aim_pyrogoyf(&mut state, active.opponent(), 1);
+    let permanent = permanent(&state, goyf);
     (state, goyf, permanent)
 }
 
-/// Resolves the stack until Pyrogoyf triggers, and targets `player`.
-fn aim_pyrogoyf(state: &mut GameState, player: PlayerId) {
+/// The reference to `object` on the battlefield, as it is now.
+fn permanent(state: &GameState, object: ObjectId) -> CardStableRefV1 {
+    let live = state.objects.get(object);
+    assert_eq!(live.zone, Zone::Battlefield);
+    CardStableRefV1 {
+        arena_id: object.0,
+        card_db_id: live.card_def,
+        owner: live.owner.into(),
+        controller: live.controller.into(),
+        zone: Zone::Battlefield,
+        zone_change_count: live.zone_change_count,
+    }
+}
+
+/// `active` casts their first Pyrogoyf. Its own arrival deals no damage,
+/// because every graveyard is empty.
+fn first_pyrogoyf(state: &mut GameState, active: PlayerId) {
+    state.players[active.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+    state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+    cast(state, active, "Pyrogoyf", None);
+    aim_pyrogoyf(state, active.opponent(), 1);
+    settle(state, |_, decision| {
+        panic!("unexpected choice {decision:?}")
+    });
+}
+
+/// Resolves the stack until `count` abilities of Pyrogoyf wait there, and
+/// targets `player` with each.
+fn aim_pyrogoyf(state: &mut GameState, player: PlayerId, count: usize) {
     let target = Target::Player(player);
-    for _ in 0..10 {
-        match engine::advance_until_decision(state) {
+    let mut aimed = 0;
+    for _ in 0..20 {
+        let action = match engine::advance_until_decision(state) {
             Decision::ChooseTargets { legal_targets, .. } => {
                 assert!(legal_targets.contains(&target));
-                act(state, Action::ChooseTarget(target));
-                engine::advance_until_decision(state);
-                assert_eq!(state.stack.len(), 1);
+                aimed += 1;
+                Action::ChooseTarget(target)
+            }
+            Decision::OrderTriggers { pending, .. } => {
+                Action::OrderTriggers((0..pending.len()).collect())
+            }
+            Decision::CastSpellOrPass { .. } if aimed > 0 => {
+                assert_eq!((aimed, state.stack.len()), (count, count));
                 return;
             }
-            Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+            Decision::CastSpellOrPass { .. } => Action::Pass,
             other => panic!("unexpected decision {other:?}"),
-        }
+        };
+        act(state, action);
     }
     panic!("Pyrogoyf never triggered");
 }
 
-/// Resolves the spell above the waiting ability. `pick` chooses a card when
+/// Resolves the spell above the waiting abilities. `pick` chooses a card when
 /// one is needed.
 fn resolve_spell(state: &mut GameState, pick: impl Fn(&[Target]) -> Target) {
+    engine::advance_until_decision(state);
+    let waiting = state.stack.len() - 1;
     for _ in 0..40 {
         let action = match engine::advance_until_decision(state) {
-            Decision::CastSpellOrPass { .. } if state.stack.len() == 1 => return,
+            Decision::CastSpellOrPass { .. } if state.stack.len() == waiting => return,
             Decision::CastSpellOrPass { .. } => Action::Pass,
             Decision::ChooseEffectTargets {
                 can_finish: true, ..
@@ -640,7 +660,7 @@ fn issue1777_hallow_answers_do_not_tell_where_the_source_went() {
 }
 
 /// Pyrogoyf's ability lets another creature deal the damage. That creature
-/// isn't the source of any ability, and the answers name it the same way.
+/// isn't the source of the ability, and the answers name it the same way.
 #[test]
 fn issue1777_hallow_answers_do_not_tell_where_another_lhurgoyf_went() {
     for active in SEATS {
@@ -653,6 +673,120 @@ fn issue1777_hallow_answers_do_not_tell_where_another_lhurgoyf_went() {
             };
             assert_eq!(*player, active.opponent(), "{zone:?}");
             assert_eq!(sources(answers), [&permanent, &permanent], "{zone:?}");
+            asked
+        });
+        assert_eq!(in_hand, in_library, "{active:?}");
+    }
+}
+
+/// A second Pyrogoyf arrives, and both trigger, so its own ability waits too.
+/// Then the opponent takes it with Dominate, and it goes back to its owner. It
+/// deals the damage of both abilities as the opponent's creature, which it was
+/// when it left. Its own ability still knows it as `active`'s.
+#[test]
+fn issue1777_hallow_answers_name_the_last_controller_of_a_lhurgoyf() {
+    let deck = [
+        "Pyrogoyf",
+        "Pyrogoyf",
+        "Hallow",
+        "Dominate",
+        "Snap",
+        "Brainstorm",
+        "Plains",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Forest",
+    ];
+    for active in SEATS {
+        let thief = active.opponent();
+        let [in_hand, in_library] = [Zone::Hand, Zone::Library].map(|zone| {
+            let mut state = board_with(active, deck);
+            first_pyrogoyf(&mut state, active);
+            state.players[active.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+            state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+            let goyf = cast(&mut state, active, "Pyrogoyf", None);
+            shields(&mut state, goyf, &[active, thief]);
+            aim_pyrogoyf(&mut state, thief, 2);
+
+            // Exactly enough mana for X = 4, Pyrogoyf's mana value.
+            pass(&mut state, active);
+            state.players[thief.index()].mana_pool[ManaColor::U.pool_index()] = 2;
+            state.players[thief.index()].mana_pool[ManaColor::C.pool_index()] = 5;
+            cast(&mut state, thief, "Dominate", Some(Target::Object(goyf)));
+            resolve_spell(&mut state, |cards| panic!("unexpected choice {cards:?}"));
+            let stolen = permanent(&state, goyf);
+            assert_eq!(stolen.owner, active.into());
+            assert_eq!(stolen.controller, thief.into());
+
+            creature_goes_to(&mut state, active, goyf, zone);
+            let asked = prevention_choices(&mut state, active);
+            assert_eq!(asked.len(), 2, "{zone:?}");
+            for (player, answers) in &asked {
+                assert_eq!(*player, thief, "{zone:?}");
+                assert_eq!(sources(answers), [&stolen, &stolen], "{zone:?}");
+            }
+            asked
+        });
+        assert_eq!(in_hand, in_library, "{active:?}");
+    }
+}
+
+/// Phyrexian Metamorph arrives as a copy of Nethergoyf and leaves again. Its
+/// card is a Metamorph then, but the answers name the Nethergoyf that it was.
+#[test]
+fn issue1777_hallow_answers_name_a_copied_lhurgoyf_as_the_copy() {
+    let deck = [
+        "Pyrogoyf",
+        "Nethergoyf",
+        "Phyrexian Metamorph",
+        "Hallow",
+        "Snap",
+        "Brainstorm",
+        "Plains",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Forest",
+    ];
+    for active in SEATS {
+        let [in_hand, in_library] = [Zone::Hand, Zone::Library].map(|zone| {
+            let mut state = board_with(active, deck);
+            first_pyrogoyf(&mut state, active);
+            state.players[active.index()].mana_pool[ManaColor::B.pool_index()] = 1;
+            let goyf = cast(&mut state, active, "Nethergoyf", None);
+            aim_pyrogoyf(&mut state, active.opponent(), 1);
+            settle(&mut state, |_, decision| {
+                panic!("unexpected choice {decision:?}")
+            });
+
+            state.players[active.index()].mana_pool[ManaColor::U.pool_index()] = 1;
+            state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+            let copy = cast(&mut state, active, "Phyrexian Metamorph", None);
+            shields(&mut state, copy, &[active, active.opponent()]);
+            loop {
+                match engine::advance_until_decision(&mut state) {
+                    Decision::CastSpellOrPass { .. } => act(&mut state, Action::Pass),
+                    Decision::ChooseEffectTargets { source, .. } => {
+                        assert_eq!(source, copy);
+                        break;
+                    }
+                    other => panic!("unexpected decision {other:?}"),
+                }
+            }
+            act(&mut state, Action::ChooseEffectTarget(Target::Object(goyf)));
+            aim_pyrogoyf(&mut state, active.opponent(), 1);
+            let copied = permanent(&state, copy);
+            assert_eq!(copied.card_db_id, state.objects.get(goyf).card_def);
+
+            creature_goes_to(&mut state, active, copy, zone);
+            assert_ne!(state.objects.get(copy).card_def, copied.card_db_id);
+            let asked = prevention_choices(&mut state, active);
+            let [(player, answers)] = &asked[..] else {
+                panic!("only one player is dealt damage: {asked:?}")
+            };
+            assert_eq!(*player, active.opponent(), "{zone:?}");
+            assert_eq!(sources(answers), [&copied, &copied], "{zone:?}");
             asked
         });
         assert_eq!(in_hand, in_library, "{active:?}");
