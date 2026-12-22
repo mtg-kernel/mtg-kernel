@@ -53,8 +53,8 @@ use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::ManaColor;
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1, StandardTriggerV1};
 use crate::state::{
-    AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItemKind, Step, Target,
-    Zone,
+    AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, StackItem, StackItemKind, Step,
+    Target, Zone,
 };
 use crate::step_bound_v1::{self, ChargeV1, StopV1};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
@@ -2234,8 +2234,8 @@ fn empower(state: &mut GameState, token: ObjectId, amount: u8) {
 /// player could be shown it. Otherwise the current target stays
 /// a candidate while it is still legal, so keeping it is a choice too. If it
 /// was already illegal or has come back as a new object, the player may finish
-/// instead, which keeps it. `kept` lists the earlier slots that kept a target
-/// that came back.
+/// instead, which keeps it. Commandeer itself is a candidate (#1346). `kept`
+/// lists the earlier slots that kept a target that came back.
 fn stage_retarget_slot(
     state: &mut GameState,
     continuation: &mut EffectContinuation,
@@ -2245,9 +2245,9 @@ fn stage_retarget_slot(
     kept: Vec<u8>,
     path: Vec<u16>,
 ) -> Result<bool, String> {
-    let resolving = continuation.ctx.source;
+    let resolving = &continuation.resolving_item;
     let (candidates, min) = loop {
-        match crate::engine::spell_slot_menu_v1(state, spell, &chosen, resolving) {
+        match slot_menu(state, resolving, spell, &chosen) {
             Some(SpellSlotMenuV1::Keep(current)) => {
                 chosen.push(current);
                 slot = slot.saturating_add(1);
@@ -2255,7 +2255,7 @@ fn stage_retarget_slot(
             Some(menu) => break slot_prompt(menu),
             None => {
                 // The spell left the stack or has no more slots.
-                retarget_answered_slots(state, spell, &chosen, &kept, resolving)?;
+                retarget_answered_slots(state, resolving, spell, &chosen, &kept)?;
                 return Ok(false);
             }
         }
@@ -2298,6 +2298,19 @@ fn stage_retarget_slot(
     Ok(true)
 }
 
+/// The menu for the next slot after `chosen`, with Commandeer's own row
+/// `resolving` on the stack.
+fn slot_menu(
+    state: &mut GameState,
+    resolving: &StackItem,
+    spell: StackItemId,
+    chosen: &[Target],
+) -> Option<SpellSlotMenuV1> {
+    crate::engine::with_resolving_row_v1(state, resolving, |state| {
+        crate::engine::spell_slot_menu_v1(state, spell, chosen)
+    })
+}
+
 /// The candidates of a slot's prompt and the least number to choose.
 fn slot_prompt(menu: SpellSlotMenuV1) -> (Vec<Target>, u16) {
     match menu {
@@ -2319,17 +2332,18 @@ fn finish_retarget_slot(
     mut kept: Vec<u8>,
     selected: &[Target],
 ) -> Result<bool, String> {
-    validate_kept_slots(state, continuation, choice)?;
+    let resolving = &continuation.resolving_item;
+    crate::engine::with_resolving_row_v1(state, resolving, |state| {
+        validate_kept_slots(state, continuation, choice)
+    })?;
     let target = if let Some(&target) = selected.first() {
         target
     } else {
-        let resolving = continuation.ctx.source;
-        let menu = crate::engine::spell_slot_menu_v1(state, spell, &chosen, resolving);
         let Some(SpellSlotMenuV1::Choose {
             current,
             legal,
             may_finish: true,
-        }) = menu
+        }) = slot_menu(state, resolving, spell, &chosen)
         else {
             return Err("Commandeer can't leave this target".into());
         };
@@ -2367,9 +2381,17 @@ pub(crate) fn validate_kept_slots(
     else {
         return Ok(());
     };
-    let resolving = pending.ctx.source;
-    let menu =
-        |slot: usize| crate::engine::spell_slot_menu_v1(state, *spell, &chosen[..slot], resolving);
+    // The menus were made with Commandeer's own row on the stack.
+    let resolving = &pending.resolving_item;
+    let id = resolving.v4.stack_item_id;
+    let state = if state.stack.iter().any(|item| item.v4.stack_item_id == id) {
+        std::borrow::Cow::Borrowed(state)
+    } else {
+        let mut state = state.clone();
+        state.stack.push(resolving.clone());
+        std::borrow::Cow::Owned(state)
+    };
+    let menu = |slot: usize| crate::engine::spell_slot_menu_v1(&state, *spell, &chosen[..slot]);
     let answer_is_possible = |(slot, target): (usize, &Target)| {
         let kept = kept.iter().any(|&kept| usize::from(kept) == slot);
         match menu(slot) {
@@ -2389,7 +2411,7 @@ pub(crate) fn validate_kept_slots(
             None => false,
         }
     };
-    let is_commandeer = state.objects.try_get(resolving).is_some_and(|live| {
+    let is_commandeer = state.objects.try_get(resolving.source).is_some_and(|live| {
         CARD_DEFS
             .get(usize::from(live.card_def))
             .is_some_and(|def| def.name == COMMANDEER)
@@ -2428,10 +2450,10 @@ pub(crate) fn validate_kept_slots(
 /// menus can't change in between.
 fn retarget_answered_slots(
     state: &mut GameState,
+    resolving: &StackItem,
     spell: StackItemId,
     chosen: &[Target],
     kept: &[u8],
-    resolving: ObjectId,
 ) -> Result<(), String> {
     if chosen.is_empty() {
         return Ok(());
@@ -2440,16 +2462,15 @@ fn retarget_answered_slots(
         .iter()
         .enumerate()
         .map(|(slot, &target)| {
-            let menu = crate::engine::spell_slot_menu_v1(state, spell, &chosen[..slot], resolving);
             let offered = matches!(
-                menu,
+                slot_menu(state, resolving, spell, &chosen[..slot]),
                 Some(SpellSlotMenuV1::Choose { legal, .. }) if legal.contains(&target)
             );
             let kept = kept.iter().any(|&kept| usize::from(kept) == slot);
             (offered && !kept).then_some(target)
         })
         .collect::<Vec<_>>();
-    crate::engine::retarget_spell_targets_v1(state, spell, &choices)
+    crate::engine::retarget_spell_targets_v1(state, spell, &choices, Some(resolving))
 }
 
 /// Applies an answered choice of this module.
