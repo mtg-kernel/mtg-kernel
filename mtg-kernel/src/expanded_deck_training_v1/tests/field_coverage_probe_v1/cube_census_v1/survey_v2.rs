@@ -5,6 +5,7 @@
 //! `tools/cube_v1/` are written from the same text and share no code with it.
 
 mod inputs;
+mod lengths;
 mod play;
 mod rehearsal;
 mod run;
