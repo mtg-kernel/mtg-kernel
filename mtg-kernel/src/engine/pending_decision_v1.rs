@@ -379,6 +379,10 @@ pub(crate) fn owner(state: &GameState) -> Option<ObjectId> {
             .filter(|(staged, _)| *staged == opening)
             .map(|(_, source)| source);
     }
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(question) = crate::eternal_vintage_v1::turn_question(state) {
+        return Some(question.vault.object);
+    }
     if state.pending_legend_rule_v1.is_some() {
         return None;
     }

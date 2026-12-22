@@ -3155,19 +3155,19 @@ mod day_and_night_as_a_turn_begins {
     use mtg_kernel::state::DayNightV1::{self, Day, Night};
 
     /// It is `time`, and every daybound permanent shows the face for it.
-    fn make_it(state: &mut GameState, time: DayNightV1) {
+    pub(super) fn make_it(state: &mut GameState, time: DayNightV1) {
         state.day_night_v1 = Some(time);
         mtg_kernel::trigger::sba_fixed_point(state);
     }
 
-    fn shows(state: &GameState, werewolf: ObjectId, time: DayNightV1) {
+    pub(super) fn shows(state: &GameState, werewolf: ObjectId, time: DayNightV1) {
         assert_eq!(state.day_night_v1, Some(time));
         let face = u8::from(time == Night);
         assert_eq!(state.objects.get(werewolf).v4.face_index, face, "{time:?}");
     }
 
     /// How often `werewolf` has turned over in this game.
-    fn transforms(state: &GameState, werewolf: ObjectId) -> usize {
+    pub(super) fn transforms(state: &GameState, werewolf: ObjectId) -> usize {
         state
             .engine
             .event_history
@@ -3179,7 +3179,7 @@ mod day_and_night_as_a_turn_begins {
     }
 
     /// `player` casts `spells` Sol Rings, one after the other.
-    fn cast_rings(state: &mut GameState, player: PlayerId, spells: u16) {
+    pub(super) fn cast_rings(state: &mut GameState, player: PlayerId, spells: u16) {
         for _ in 0..spells {
             let ring = put(state, player, "Sol Ring", Zone::Hand);
             run_until(state, priority_for(player));
@@ -3191,7 +3191,7 @@ mod day_and_night_as_a_turn_begins {
 
     /// `player` casts `spells` Lightning Bolts at their opponent, whose turn
     /// it is.
-    fn cast_bolts(state: &mut GameState, player: PlayerId, spells: u16) {
+    pub(super) fn cast_bolts(state: &mut GameState, player: PlayerId, spells: u16) {
         let target = Target::Player(player.opponent());
         for _ in 0..spells {
             let bolt = put(state, player, "Lightning Bolt", Zone::Hand);
@@ -3210,7 +3210,7 @@ mod day_and_night_as_a_turn_begins {
     }
 
     /// `player` takes an extra turn after this one with Time Vault.
-    fn takes_an_extra_turn(state: &mut GameState, player: PlayerId, vault: ObjectId) {
+    pub(super) fn takes_an_extra_turn(state: &mut GameState, player: PlayerId, vault: ObjectId) {
         run_until(state, priority_for(player));
         act(state, Action::ActivateAbility(vault, 0));
         settle(state);
@@ -3271,14 +3271,6 @@ mod day_and_night_as_a_turn_begins {
                 }
                 cast_rings(&mut state, owner, own);
                 cast_bolts(&mut state, other, theirs);
-                if order == After::Extra {
-                    // Time Vault asks about the extra turn as well: take it.
-                    run_until(&mut state, |_, decision| {
-                        matches!(decision, Decision::ChooseEffectOption { .. })
-                    });
-                    act(&mut state, Action::ChooseEffectOption(1));
-                }
-                // Otherwise the routine answer is to skip the turn.
                 to_end_step(&mut state, owner);
                 let cast = |player: PlayerId| state.players[player.index()].spells_cast_this_turn;
                 assert_eq!((cast(owner), cast(other)), (own, theirs), "{case:?}");
@@ -3292,6 +3284,14 @@ mod day_and_night_as_a_turn_begins {
                 let after = if stasis { before } else { after };
 
                 in_step(&mut state, |game| {
+                    if order == After::Extra {
+                        // Time Vault asks about the extra turn as well: take it.
+                        run_until(game, |_, decision| {
+                            matches!(decision, Decision::ChooseEffectOption { .. })
+                        });
+                        act(game, Action::ChooseEffectOption(1));
+                    }
+                    // Otherwise the routine answer is to skip the turn.
                     run_until(game, upkeep_of(next_player));
                     for player in SEATS {
                         let expected = begun[player.index()] + usize::from(player == next_player);
@@ -3365,13 +3365,23 @@ mod day_and_night_as_a_turn_begins {
                 make_it(&mut state, before);
                 cast_rings(&mut state, owner, own);
                 cast_bolts(&mut state, other, theirs);
-                // The routine answer is to skip the turn.
                 to_end_step(&mut state, owner);
                 let cast = |player: PlayerId| state.players[player.index()].spells_cast_this_turn;
                 assert_eq!((cast(owner), cast(other)), (own, theirs), "{case:?}");
                 let turned = transforms(&state, liberator);
 
                 in_step(&mut state, |game| {
+                    // The opponent skips their turn, and `owner` takes the next.
+                    for (player, answer) in [(other, 0), (owner, 1)] {
+                        let decision = run_until(game, |_, decision| {
+                            matches!(decision, Decision::ChooseEffectOption { .. })
+                        });
+                        let Decision::ChooseEffectOption { player: asked, .. } = decision else {
+                            unreachable!()
+                        };
+                        assert_eq!(asked, player, "{case:?}");
+                        act(game, Action::ChooseEffectOption(answer));
+                    }
                     run_until(game, upkeep_of(owner));
                     assert!(!game.objects.get(skipped).tapped, "a turn was skipped");
                     assert_eq!(upkeeps(game, owner), begun[owner.index()] + 2, "{case:?}");
@@ -3803,6 +3813,958 @@ mod day_and_night_as_a_turn_begins {
                 "{decision:?}"
             );
             assert!(state.stack.is_empty());
+        }
+    }
+}
+
+/// #1583. "If you would begin your turn while this artifact is tapped, you may
+/// skip that turn instead. If you do, untap this artifact." The question comes
+/// when the turn would begin, after the last priority of the turn before. So
+/// it is always about the turn that really comes next, and nothing can change
+/// between the question and the answer.
+mod time_vault_asks_as_a_turn_would_begin {
+    use super::day_and_night_as_a_turn_begins::{
+        cast_bolts, cast_rings, make_it, shows, takes_an_extra_turn, transforms,
+    };
+    use super::skipped_untap_steps::{in_step, to_end_step, turn_of, upkeep_of, upkeeps, SEATS};
+    use super::*;
+    use mtg_kernel::effect::{EffectOp, PendingEffectChoice, PlayerRef};
+    use mtg_kernel::eternal_cards_v1::EternalOpV1;
+    use mtg_kernel::eternal_vintage_v1::{TurnQuestionV1, TurnSkipV1, VintageOpV1};
+    use mtg_kernel::event::CommittedEvent;
+    use mtg_kernel::standard_cards_v1::StandardOpV1;
+    use mtg_kernel::state::DayNightV1::{Day, Night};
+    use mtg_kernel::state::{AbilitySourceContractV4, StackItemKind};
+    use mtg_kernel::trigger::PendingTrigger;
+
+    /// Time Vault's two answers.
+    const SKIP: u16 = 0;
+    const TAKE: u16 = 1;
+
+    fn untapped_vault(state: &mut GameState, player: PlayerId) -> ObjectId {
+        put(state, player, "Time Vault", Zone::Battlefield)
+    }
+
+    fn tapped_vault(state: &mut GameState, player: PlayerId) -> ObjectId {
+        let vault = untapped_vault(state, player);
+        state.objects.get_mut(vault).tapped = true;
+        vault
+    }
+
+    fn is_tapped(state: &GameState, vault: ObjectId) -> bool {
+        state.objects.get(vault).tapped
+    }
+
+    /// The saved question, if one is open.
+    fn open_question(state: &GameState) -> Option<&TurnQuestionV1> {
+        let eternal = state.eternal_v1.as_ref()?;
+        eternal.vintage.turn_question.0.as_ref()
+    }
+
+    /// Goes on to the next question, or to the first priority in an upkeep if
+    /// that comes first.
+    fn goes_on(state: &mut GameState) -> Decision {
+        run_until(state, |state, decision| match decision {
+            Decision::ChooseEffectOption { .. } => true,
+            Decision::CastSpellOrPass { .. } => state.step == Step::Upkeep,
+            _ => false,
+        })
+    }
+
+    /// The next thing that happens is that `player` is asked about `vault`, as
+    /// their turn would begin. Nothing is on the stack.
+    fn is_asked(state: &mut GameState, player: PlayerId, vault: ObjectId) {
+        let decision = goes_on(state);
+        let expected = Decision::ChooseEffectOption {
+            player,
+            source: vault,
+            option_count: 2,
+        };
+        assert_eq!(
+            decision, expected,
+            "{:?}'s {:?}",
+            state.active_player, state.step
+        );
+        assert_eq!((state.active_player, state.step), (player, Step::Cleanup));
+        assert!(state.stack.is_empty());
+        assert!(state.engine.pending_effect.is_none());
+        assert!(is_tapped(state, vault));
+        let question = open_question(state).expect("the question is saved");
+        assert_eq!(
+            (question.player, question.vault),
+            (player, tidebinder_incarnation(state, vault))
+        );
+        assert!(!question.declined.contains(&question.vault));
+    }
+
+    /// These questions come next, in this order, and are answered. The game is
+    /// reloaded at each one. A Vault untaps when it skips a turn, and only
+    /// then.
+    fn answers(state: &mut GameState, expected: &[(PlayerId, ObjectId, u16)]) {
+        for &(player, vault, answer) in expected {
+            is_asked(state, player, vault);
+            in_step(state, |game| {
+                act(game, Action::ChooseEffectOption(answer));
+                assert_eq!(is_tapped(game, vault), answer == TAKE);
+            });
+        }
+    }
+
+    /// Nobody is asked anything more, and `player` has the next turn. It may
+    /// have begun with the last answer. Every turn has an upkeep, so none is
+    /// missed. Stops after this one.
+    fn next_turn_is(state: &mut GameState, player: PlayerId) {
+        in_step(state, |game| {
+            let decision = goes_on(game);
+            assert!(
+                upkeep_of(player)(game, &decision),
+                "{:?}'s {:?}: {decision:?}",
+                game.active_player,
+                game.step
+            );
+            assert!(open_question(game).is_none());
+            run_until(game, |state, _| state.step != Step::Upkeep);
+        });
+    }
+
+    /// Goes to `owner`'s end step, where `player` gets priority.
+    fn end_step_priority(state: &mut GameState, owner: PlayerId, player: PlayerId) {
+        run_until(state, |state, decision| {
+            state.step == Step::End && priority_for(player)(state, decision)
+        });
+        assert_eq!(state.active_player, owner);
+        assert!(state.stack.is_empty(), "Time Vault doesn't trigger");
+    }
+
+    /// `player` activates `vault` for an extra turn. The ability is on the
+    /// stack then.
+    fn activates(state: &mut GameState, player: PlayerId, vault: ObjectId) -> StackItemId {
+        run_until(state, priority_for(player));
+        act(state, Action::ActivateAbility(vault, 0));
+        next(state);
+        let ability = state.stack.last().unwrap();
+        assert_eq!((ability.source, ability.controller), (vault, player));
+        ability.v4.stack_item_id
+    }
+
+    /// `player` makes an extra turn with `vault`. Returns the ability that made
+    /// it.
+    fn makes_a_turn(state: &mut GameState, player: PlayerId, vault: ObjectId) -> StackItemId {
+        let ability = activates(state, player, vault);
+        settle(state);
+        let queued = &state.extra_turn_v1.as_ref().unwrap().queued;
+        assert_eq!(queued.last().unwrap().item.v4.stack_item_id, ability);
+        ability
+    }
+
+    /// `player` casts `name` at `target`, and it resolves.
+    fn casts_at(
+        state: &mut GameState,
+        player: PlayerId,
+        name: &str,
+        colored: &[ManaColor],
+        colorless: u8,
+        target: Target,
+    ) {
+        let spell = put(state, player, name, Zone::Hand);
+        run_until(state, priority_for(player));
+        pool(state, player, colored, colorless);
+        act(state, Action::CastSpell(spell));
+        match next(state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&target), "{legal_targets:?}");
+                act(state, Action::ChooseTarget(target));
+            }
+            other => panic!("expected {name}'s target, got {other:?}"),
+        }
+        run_until(state, |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && state.objects.get(spell).zone == Zone::Graveyard
+        });
+    }
+
+    fn disenchants(state: &mut GameState, player: PlayerId, vault: ObjectId) {
+        casts_at(
+            state,
+            player,
+            "Disenchant",
+            &[ManaColor::W],
+            1,
+            Target::Object(vault),
+        );
+        assert_eq!(state.objects.get(vault).zone, Zone::Graveyard);
+    }
+
+    /// The ability that made the extra turn it is now, if it is one.
+    fn extra_turn(state: &GameState) -> Option<StackItemId> {
+        state.extra_turn_v1.as_ref().unwrap().current_extra
+    }
+
+    /// Skipping a turn isn't recorded as an extra turn.
+    fn no_extra_turns(state: &GameState) {
+        assert!(state.extra_turn_v1.is_none());
+        assert!(!state
+            .engine
+            .event_history
+            .iter()
+            .any(|event| matches!(event, CommittedEvent::ExtraTurnBeganV1 { .. })));
+    }
+
+    /// A game saved at the question goes on from there. Asking again changes
+    /// nothing, and only the two answers are taken.
+    #[test]
+    fn a_game_saved_at_the_question_goes_on() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for (answer, next_player) in [(SKIP, owner), (TAKE, other)] {
+                let mut state = turn_of(owner);
+                let vault = tapped_vault(&mut state, other);
+                is_asked(&mut state, other, vault);
+                let saved = serde_json::to_vec(&state).unwrap();
+                let mut reloaded: GameState = serde_json::from_slice(&saved).unwrap();
+                assert_eq!(state, reloaded);
+                for _ in 0..2 {
+                    is_asked(&mut reloaded, other, vault);
+                    assert_eq!(serde_json::to_vec(&reloaded).unwrap(), saved);
+                    assert_eq!(reloaded.state_hash(), state.state_hash());
+                }
+                for wrong in [Action::Pass, Action::ChooseEffectOption(2)] {
+                    let mut game = reloaded.clone();
+                    assert!(engine::step(&mut game, wrong).is_err());
+                }
+
+                let begun = SEATS.map(|seat| upkeeps(&state, seat));
+                for game in [&mut state, &mut reloaded] {
+                    act(game, Action::ChooseEffectOption(answer));
+                    assert!(open_question(game).is_none());
+                    let decision = goes_on(game);
+                    assert!(upkeep_of(next_player)(game, &decision), "{decision:?}");
+                    assert_eq!(is_tapped(game, vault), answer == TAKE);
+                    for seat in SEATS {
+                        let expected = begun[seat.index()] + usize::from(seat == next_player);
+                        assert_eq!(upkeeps(game, seat), expected);
+                    }
+                    no_extra_turns(game);
+                }
+                assert_eq!(state, reloaded);
+                assert_eq!(state.state_hash(), reloaded.state_hash());
+            }
+        }
+    }
+
+    /// The same with an extra turn. It leaves the schedule once, before the
+    /// question, and not again after a reload.
+    #[test]
+    fn an_extra_turn_is_scheduled_once_across_a_reload() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for (answer, next_player) in [(SKIP, other), (TAKE, owner)] {
+                let mut state = turn_of(owner);
+                let vault = untapped_vault(&mut state, owner);
+                let ability = makes_a_turn(&mut state, owner, vault);
+                is_asked(&mut state, owner, vault);
+                let schedule = state.extra_turn_v1.clone().unwrap();
+                assert_eq!(schedule.current_extra, Some(ability));
+                assert!(schedule.queued.is_empty());
+                in_step(&mut state, |game| {
+                    is_asked(game, owner, vault);
+                    assert_eq!(game.extra_turn_v1.as_ref(), Some(&schedule));
+                });
+                answers(&mut state, &[(owner, vault, answer)]);
+                next_turn_is(&mut state, next_player);
+                let now = state.extra_turn_v1.as_ref().unwrap();
+                let turns = u32::from(answer == SKIP);
+                assert_eq!(now.occurrence, schedule.occurrence + turns);
+                assert_eq!(extra_turn(&state), (answer == TAKE).then_some(ability));
+            }
+        }
+    }
+
+    /// The player who is asked can see the game, with the Vault and without
+    /// anything on the stack.
+    #[test]
+    fn the_question_can_be_seen_without_a_stack() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(owner);
+            let vault = tapped_vault(&mut state, other);
+            is_asked(&mut state, other, vault);
+            let before = state.clone();
+            let view = public_view(&state);
+            let sides = view["projection"]["battlefield"].as_array().unwrap();
+            assert!(sides
+                .iter()
+                .flat_map(|side| side.as_array().unwrap())
+                .any(|card| card["stable"]["arena_id"] == vault.0));
+            assert_eq!(state, before);
+        }
+    }
+
+    /// Without a tapped Vault nobody is asked, and nothing is saved about it.
+    #[test]
+    fn nobody_is_asked_without_a_tapped_vault() {
+        for owner in SEATS {
+            let mut state = turn_of(owner);
+            for player in SEATS {
+                untapped_vault(&mut state, player);
+            }
+            next_turn_is(&mut state, owner.opponent());
+            next_turn_is(&mut state, owner);
+            let saved = serde_json::to_string(&state).unwrap();
+            assert!(!saved.contains("turn_question"));
+            no_extra_turns(&state);
+        }
+    }
+
+    /// Each player has one Vault. The opponent skips their turn, and `owner` is
+    /// asked about the one after it.
+    #[test]
+    fn a_skipped_turn_is_followed_by_the_other_players_question() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for (answer, next_player) in [(SKIP, other), (TAKE, owner)] {
+                let mut state = turn_of(owner);
+                let mine = tapped_vault(&mut state, owner);
+                let theirs = tapped_vault(&mut state, other);
+                // Without the fix `owner` isn't asked here.
+                answers(&mut state, &[(other, theirs, SKIP), (owner, mine, answer)]);
+                next_turn_is(&mut state, next_player);
+                no_extra_turns(&state);
+            }
+        }
+    }
+
+    /// The opponent takes their turn, so `owner` is asked only at its end.
+    #[test]
+    fn nobody_else_is_asked_when_the_turn_is_taken() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(owner);
+            let mine = tapped_vault(&mut state, owner);
+            let theirs = tapped_vault(&mut state, other);
+            answers(&mut state, &[(other, theirs, TAKE)]);
+            next_turn_is(&mut state, other);
+            answers(&mut state, &[(owner, mine, TAKE)]);
+            next_turn_is(&mut state, owner);
+            no_extra_turns(&state);
+        }
+    }
+
+    /// A player with two Vaults is asked about one after the other, until they
+    /// skip the turn or have said no to both. In their next turn both count
+    /// again.
+    #[test]
+    fn each_vault_is_asked_about_once_for_a_turn() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for order in [&[SKIP][..], &[TAKE, SKIP], &[TAKE, TAKE]] {
+                let mut state = turn_of(owner);
+                let vaults = [(); 2].map(|()| tapped_vault(&mut state, other));
+                let expected = vaults
+                    .into_iter()
+                    .zip(order)
+                    .map(|(vault, &answer)| (other, vault, answer))
+                    .collect::<Vec<_>>();
+                answers(&mut state, &expected);
+                if order.ends_with(&[SKIP]) {
+                    next_turn_is(&mut state, owner);
+                    let left = vaults.into_iter().find(|vault| is_tapped(&state, *vault));
+                    answers(&mut state, &[(other, left.unwrap(), TAKE)]);
+                    next_turn_is(&mut state, other);
+                } else {
+                    next_turn_is(&mut state, other);
+                    next_turn_is(&mut state, owner);
+                    answers(&mut state, &expected);
+                    next_turn_is(&mut state, other);
+                }
+                no_extra_turns(&state);
+            }
+        }
+    }
+
+    /// Every skip uses up a Vault, so the questions come to an end. Both
+    /// players have two and skip with all of them.
+    #[test]
+    fn four_turns_in_a_row_are_skipped() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(owner);
+            let mine = [(); 2].map(|()| tapped_vault(&mut state, owner));
+            let theirs = [(); 2].map(|()| tapped_vault(&mut state, other));
+            answers(
+                &mut state,
+                &[
+                    (other, theirs[0], SKIP),
+                    (owner, mine[0], SKIP),
+                    (other, theirs[1], SKIP),
+                    (owner, mine[1], SKIP),
+                ],
+            );
+            next_turn_is(&mut state, other);
+            no_extra_turns(&state);
+        }
+    }
+
+    /// If a permanent with a stun counter would untap, remove one from it
+    /// instead. The turn is skipped all the same, and the Vault can skip the
+    /// next one as well.
+    #[test]
+    fn a_stun_counter_is_removed_once() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(owner);
+            let mine = tapped_vault(&mut state, owner);
+            let theirs = tapped_vault(&mut state, other);
+            state.objects.get_mut(theirs).counters.stun = 2;
+            for left in [1, 0] {
+                is_asked(&mut state, other, theirs);
+                in_step(&mut state, |game| {
+                    act(game, Action::ChooseEffectOption(SKIP));
+                    let vault = game.objects.get(theirs);
+                    assert_eq!((vault.counters.stun, vault.tapped), (left, true));
+                });
+                answers(&mut state, &[(owner, mine, TAKE)]);
+                next_turn_is(&mut state, owner);
+            }
+            answers(&mut state, &[(other, theirs, SKIP), (owner, mine, TAKE)]);
+            next_turn_is(&mut state, owner);
+            no_extra_turns(&state);
+        }
+    }
+
+    /// `owner` makes two extra turns with two Vaults. Each of the turns is asked
+    /// about with both, and an answer for one isn't used for the other.
+    #[test]
+    fn extra_turns_of_the_same_player_are_asked_about_one_by_one() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for skipped in [None, Some(0), Some(1)] {
+                let mut state = turn_of(owner);
+                let [first, second] = [(); 2].map(|()| untapped_vault(&mut state, owner));
+                let made = [first, second].map(|vault| makes_a_turn(&mut state, owner, vault));
+                // The newest turn comes first.
+                for (number, ability) in made.into_iter().rev().enumerate() {
+                    if skipped == Some(number) {
+                        answers(&mut state, &[(owner, first, SKIP)]);
+                        continue;
+                    }
+                    let mut expected = vec![(owner, first, TAKE), (owner, second, TAKE)];
+                    expected.retain(|(_, vault, _)| is_tapped(&state, *vault));
+                    answers(&mut state, &expected);
+                    next_turn_is(&mut state, owner);
+                    assert_eq!(extra_turn(&state), Some(ability));
+                }
+                next_turn_is(&mut state, other);
+                assert_eq!(extra_turn(&state), None);
+            }
+        }
+    }
+
+    /// In `owner`'s turn both players make an extra turn with their only Vault.
+    /// The newest comes first. When its player skips it, the other one is asked
+    /// about theirs.
+    #[test]
+    fn the_questions_follow_the_order_of_the_extra_turns() {
+        for owner in SEATS {
+            for newest in SEATS {
+                let older = newest.opponent();
+                for answer in [TAKE, SKIP] {
+                    let mut state = turn_of(owner);
+                    let [old, new] = [older, newest].map(|player| {
+                        let vault = untapped_vault(&mut state, player);
+                        (vault, makes_a_turn(&mut state, player, vault))
+                    });
+                    assert_eq!(state.active_player, owner);
+                    answers(&mut state, &[(newest, new.0, SKIP), (older, old.0, answer)]);
+                    if answer == TAKE {
+                        next_turn_is(&mut state, older);
+                        assert_eq!(extra_turn(&state), Some(old.1));
+                    } else {
+                        // Both have untapped, so nobody is asked again.
+                        next_turn_is(&mut state, owner.opponent());
+                        assert_eq!(extra_turn(&state), None);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The opponent makes an extra turn in `owner`'s end step, and they can skip
+    /// it. If they take it, they are asked again about their regular turn.
+    #[test]
+    fn an_extra_turn_made_in_the_end_step_can_be_skipped() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for answer in [TAKE, SKIP] {
+                let mut state = turn_of(owner);
+                let mine = tapped_vault(&mut state, owner);
+                let theirs = untapped_vault(&mut state, other);
+                end_step_priority(&mut state, owner, other);
+                let ability = makes_a_turn(&mut state, other, theirs);
+                assert_eq!((state.active_player, state.step), (owner, Step::End));
+                // Without the fix nobody asks about this turn.
+                answers(&mut state, &[(other, theirs, answer)]);
+                next_turn_is(&mut state, other);
+                if answer == TAKE {
+                    assert_eq!(extra_turn(&state), Some(ability));
+                    answers(&mut state, &[(other, theirs, TAKE)]);
+                    next_turn_is(&mut state, other);
+                }
+                assert_eq!(extra_turn(&state), None);
+                answers(&mut state, &[(owner, mine, TAKE)]);
+                next_turn_is(&mut state, owner);
+            }
+        }
+    }
+
+    /// What happens to a Vault in the end step counts, because the question
+    /// comes after it. The Vault leaves, or it leaves and comes back tapped, or
+    /// it loses its abilities to Tishana's Tidebinder, or the extra turn it
+    /// would make is countered.
+    #[test]
+    fn the_end_step_can_still_change_who_is_asked() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Then {
+            Leaves,
+            ComesBack,
+            LosesItsAbilities,
+            Countered,
+        }
+        for owner in SEATS {
+            let other = owner.opponent();
+            for then in [
+                Then::Leaves,
+                Then::ComesBack,
+                Then::LosesItsAbilities,
+                Then::Countered,
+            ] {
+                let mut state = turn_of(owner);
+                let mine = tapped_vault(&mut state, owner);
+                let theirs = untapped_vault(&mut state, other);
+                end_step_priority(&mut state, owner, other);
+                match then {
+                    Then::Leaves => disenchants(&mut state, other, theirs),
+                    Then::ComesBack => {
+                        for zone in [Zone::Hand, Zone::Battlefield] {
+                            propose_and_commit(
+                                &mut state,
+                                ProposedEvent::zone_change(theirs, zone),
+                            );
+                        }
+                        state.objects.get_mut(theirs).tapped = true;
+                    }
+                    Then::LosesItsAbilities => {
+                        let ability = activates(&mut state, other, theirs);
+                        tidebinder_counters(&mut state, owner, ability);
+                    }
+                    Then::Countered => {
+                        let ability = activates(&mut state, other, theirs);
+                        casts_at(
+                            &mut state,
+                            owner,
+                            "Stifle",
+                            &[ManaColor::U],
+                            0,
+                            Target::StackItem(ability),
+                        );
+                        assert!(!tidebinder_waits(&state, ability));
+                    }
+                }
+                assert_eq!((state.active_player, state.step), (owner, Step::End));
+                if matches!(then, Then::ComesBack | Then::Countered) {
+                    answers(&mut state, &[(other, theirs, SKIP), (owner, mine, SKIP)]);
+                }
+                next_turn_is(&mut state, other);
+                no_extra_turns(&state);
+            }
+        }
+    }
+
+    /// Saheeli makes `owner`'s tapped Sol Ring a copy of their untapped Vault
+    /// until end of turn. That ends in the cleanup step, before their next turn
+    /// would begin, so they aren't asked about it.
+    #[test]
+    fn a_copy_that_ends_in_cleanup_is_not_asked_about() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(owner);
+            let saheeli = put(&mut state, owner, "Saheeli, Sublime Artificer", Zone::Hand);
+            run_until(&mut state, priority_for(owner));
+            pool(&mut state, owner, &[ManaColor::U, ManaColor::R], 1);
+            act(&mut state, Action::CastSpell(saheeli));
+            settle(&mut state);
+            let mine = untapped_vault(&mut state, owner);
+            let ring = put(&mut state, owner, "Sol Ring", Zone::Battlefield);
+            state.objects.get_mut(ring).tapped = true;
+            let theirs = tapped_vault(&mut state, other);
+            act(&mut state, Action::ActivateAbility(saheeli, 0));
+            for target in [ring, mine].map(Target::Object) {
+                match next(&mut state) {
+                    Decision::ChooseTargets { legal_targets, .. } => {
+                        assert!(legal_targets.contains(&target), "{legal_targets:?}");
+                        act(&mut state, Action::ChooseTarget(target));
+                    }
+                    other => panic!("expected Saheeli's target, got {other:?}"),
+                }
+            }
+            settle(&mut state);
+            assert_eq!(state.objects.get(ring).card_def, id("Time Vault"));
+            answers(&mut state, &[(other, theirs, SKIP)]);
+            next_turn_is(&mut state, owner);
+            assert_eq!(state.objects.get(ring).card_def, id("Sol Ring"));
+            no_extra_turns(&state);
+        }
+    }
+
+    /// `owner` discards Fiery Temper in their cleanup step. Its madness ability
+    /// gives both players priority there, and the opponent makes an extra turn.
+    /// The question comes after that, and after another cleanup step.
+    #[test]
+    fn the_question_comes_after_priority_in_cleanup() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for answer in [TAKE, SKIP] {
+                let mut state = turn_of(owner);
+                let theirs = untapped_vault(&mut state, other);
+                to_end_step(&mut state, owner);
+                let temper = put(&mut state, owner, "Fiery Temper", Zone::Hand);
+                while state.players[owner.index()].hand.len() < 8 {
+                    put(&mut state, owner, "Island", Zone::Hand);
+                }
+                let decision = run_until(&mut state, |_, decision| {
+                    matches!(decision, Decision::Discard { .. })
+                });
+                assert!(matches!(
+                    decision,
+                    Decision::Discard { player, count: 1, .. } if player == owner
+                ));
+                act(&mut state, Action::Discard(vec![temper]));
+                let ability = activates(&mut state, other, theirs);
+                assert_eq!((state.active_player, state.step), (owner, Step::Cleanup));
+                in_step(&mut state, |game| {
+                    let decision = run_until(game, |_, decision| {
+                        matches!(decision, Decision::ChooseMadnessCast { .. })
+                    });
+                    assert!(matches!(
+                        decision,
+                        Decision::ChooseMadnessCast { card, .. } if card == temper
+                    ));
+                    act(game, Action::ChooseMadnessCast(false));
+                });
+                assert_eq!((state.active_player, state.step), (owner, Step::Cleanup));
+                assert_eq!(state.objects.get(temper).zone, Zone::Graveyard);
+
+                answers(&mut state, &[(other, theirs, answer)]);
+                next_turn_is(&mut state, other);
+                let made_by = (answer == TAKE).then_some(ability);
+                assert_eq!(extra_turn(&state), made_by);
+            }
+        }
+    }
+
+    /// Ultima destroys all artifacts and ends `owner`'s turn, without an end
+    /// step. Welding Jar regenerates the opponent's Vault, which taps it. So
+    /// they are asked, and it is the first question of this game.
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn popular_the_question_comes_when_ultima_ends_the_turn() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for (answer, next_player) in [(SKIP, owner), (TAKE, other)] {
+                let mut state = turn_of(owner);
+                let vault = untapped_vault(&mut state, other);
+                let jar = put(&mut state, other, "Welding Jar", Zone::Battlefield);
+                run_until(&mut state, priority_for(other));
+                act(&mut state, Action::ActivateAbility(jar, 0));
+                assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+                act(&mut state, Action::ChooseTarget(Target::Object(vault)));
+                settle(&mut state);
+                let ultima = put(&mut state, owner, "Ultima", Zone::Hand);
+                run_until(&mut state, priority_for(owner));
+                assert_eq!((state.active_player, state.step), (owner, Step::Main1));
+                pool(&mut state, owner, &[ManaColor::W, ManaColor::W], 3);
+                act(&mut state, Action::CastSpell(ultima));
+
+                // Without the fix there is no end step to ask in.
+                answers(&mut state, &[(other, vault, answer)]);
+                assert_eq!(state.objects.get(ultima).zone, Zone::Exile);
+                next_turn_is(&mut state, next_player);
+                no_extra_turns(&state);
+            }
+        }
+    }
+
+    /// Both players skip a turn. Whether it is day or night then depends on
+    /// the spells `owner` cast in the last turn there was. Outland Liberator
+    /// turns over once, and not before a turn begins.
+    #[test]
+    fn day_and_night_look_at_the_last_turn_that_was_taken() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for (before, own, theirs, after) in [(Day, 0, 2, Night), (Night, 2, 0, Day)] {
+                for second in [SKIP, TAKE] {
+                    let mut state = turn_of(owner);
+                    let vaults = [owner, other].map(|player| tapped_vault(&mut state, player));
+                    let liberator = put(&mut state, owner, "Outland Liberator", Zone::Battlefield);
+                    make_it(&mut state, before);
+                    cast_rings(&mut state, owner, own);
+                    cast_bolts(&mut state, other, theirs);
+                    let turned = transforms(&state, liberator);
+                    answers(&mut state, &[(other, vaults[1], SKIP)]);
+                    is_asked(&mut state, owner, vaults[0]);
+                    shows(&state, liberator, before);
+                    let question = open_question(&state).unwrap();
+                    assert_eq!(question.last_active, owner);
+                    answers(&mut state, &[(owner, vaults[0], second)]);
+                    next_turn_is(&mut state, if second == SKIP { other } else { owner });
+                    shows(&state, liberator, after);
+                    assert_eq!(transforms(&state, liberator), turned + 1);
+                    no_extra_turns(&state);
+                }
+            }
+        }
+    }
+
+    /// The two answers as an older version put them into the ability of its
+    /// trigger in the end step.
+    fn early_answers() -> Vec<EffectOp> {
+        vec![
+            EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::VintageV1(
+                VintageOpV1::ScheduleTurnSkipV1,
+            ))),
+            EffectOp::Sequence(Vec::new()),
+        ]
+    }
+
+    /// `player`'s Time Vault has triggered in the end step, as it did in an
+    /// older version. The ability waits on the stack.
+    fn triggers_early(state: &mut GameState, player: PlayerId, vault: ObjectId) -> StackItemId {
+        end_step_priority(state, player.opponent(), player.opponent());
+        let source_contract = Some(AbilitySourceContractV4::capture(state, vault));
+        state.engine.pending_triggers.push(PendingTrigger {
+            controller: player,
+            source: vault,
+            effect: EffectOp::Choice {
+                controller: PlayerRef::Controller,
+                options: early_answers(),
+            },
+            is_madness_offer: false,
+            kicked: false,
+            target_spec: Default::default(),
+            targets: Vec::new(),
+            target_contracts: Vec::new(),
+            placement_ordered: false,
+            source_contract,
+            granted_by: None,
+            optional_additional_cost_paid: None,
+            paid_cost_refs: Vec::new(),
+        });
+        next(state);
+        let ability = state.stack.last().unwrap();
+        assert_eq!(
+            (ability.kind, ability.source),
+            (StackItemKind::TriggeredAbility, vault)
+        );
+        ability.v4.stack_item_id
+    }
+
+    /// In an older save Time Vault's ability can wait on the stack. It resolves
+    /// without a question, or is countered, and the player is asked once, when
+    /// the turn would begin.
+    #[test]
+    fn an_ability_waiting_in_an_older_save_asks_later() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for countered in [false, true] {
+                let mut state = turn_of(owner);
+                let vault = tapped_vault(&mut state, other);
+                let ability = triggers_early(&mut state, other, vault);
+                in_step(&mut state, |game| {
+                    if countered {
+                        let target = Target::StackItem(ability);
+                        casts_at(game, owner, "Stifle", &[ManaColor::U], 0, target);
+                    } else {
+                        // This would answer the early question with a skip.
+                        settle(game);
+                    }
+                    assert!(!tidebinder_waits(game, ability));
+                    assert_eq!((game.active_player, game.step), (owner, Step::End));
+                    assert!(open_question(game).is_none());
+                });
+                answers(&mut state, &[(other, vault, TAKE)]);
+                next_turn_is(&mut state, other);
+                no_extra_turns(&state);
+            }
+        }
+    }
+
+    /// An older save made at the question in the end step can't go on. It says
+    /// so before anybody answers. The question is put into the place of another
+    /// one here, because Time Vault doesn't ask it any more.
+    #[test]
+    fn an_older_save_at_the_early_question_is_refused() {
+        for owner in SEATS {
+            let mut state = turn_of(owner.opponent());
+            put(&mut state, owner, "Stasis", Zone::Battlefield);
+            put(&mut state, owner, "Island", Zone::Battlefield);
+            run_until(&mut state, |_, decision| {
+                matches!(decision, Decision::ChooseEffectOption { .. })
+            });
+            let pending = state.engine.pending_effect.as_mut().unwrap();
+            let Some(PendingEffectChoice::ChooseOption { options, .. }) = &mut pending.choice
+            else {
+                panic!("expected Stasis's question");
+            };
+            *options = early_answers();
+            let saved = serde_json::to_vec(&state).unwrap();
+            for answer in [SKIP, TAKE] {
+                let mut game: GameState = serde_json::from_slice(&saved).unwrap();
+                let error = engine::step(&mut game, Action::ChooseEffectOption(answer))
+                    .expect_err("the save is refused");
+                assert!(error.contains("Time Vault's question"), "{error}");
+            }
+            let mut game: GameState = serde_json::from_slice(&saved).unwrap();
+            assert!(matches!(
+                engine::advance_until_decision(&mut game),
+                Decision::Halted { .. }
+            ));
+        }
+    }
+
+    /// Puts a skip into the game that `vault`'s controller accepted in an older
+    /// version.
+    fn accepted_early(state: &mut GameState, vault: ObjectId) {
+        let skip = TurnSkipV1 {
+            player: state.objects.get(vault).controller,
+            vault: tidebinder_incarnation(state, vault),
+        };
+        let eternal = state.eternal_v1.get_or_insert_with(Default::default);
+        eternal.vintage.turn_skips.push(skip);
+    }
+
+    fn accepted_skips(state: &GameState) -> usize {
+        let eternal = state.eternal_v1.as_ref().unwrap();
+        eternal.vintage.turn_skips.len()
+    }
+
+    /// An older save can hold a skip that was accepted in the end step. It
+    /// counts for the turn that would begin next, and nobody is asked about
+    /// that one. The turn after it is asked about as usual.
+    #[test]
+    fn a_skip_accepted_in_an_older_save_counts_once() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for stun in [0, 1] {
+                let mut state = turn_of(owner);
+                let mine = tapped_vault(&mut state, owner);
+                let theirs = [(); 2].map(|()| tapped_vault(&mut state, other));
+                state.objects.get_mut(theirs[0]).counters.stun = stun;
+                to_end_step(&mut state, owner);
+                for vault in theirs {
+                    accepted_early(&mut state, vault);
+                }
+                in_step(&mut state, |game| {
+                    is_asked(game, owner, mine);
+                    assert_eq!(accepted_skips(game), 0);
+                    assert_eq!(is_tapped(game, theirs[0]), stun == 1);
+                    assert_eq!(game.objects.get(theirs[0]).counters.stun, 0);
+                    assert!(is_tapped(game, theirs[1]), "one turn, one Vault");
+                });
+                answers(&mut state, &[(owner, mine, TAKE)]);
+                next_turn_is(&mut state, owner);
+                no_extra_turns(&state);
+            }
+        }
+    }
+
+    /// That skip ends if its Vault can't skip the turn any more, if it is for
+    /// the other player's turn, or if extra turns are scheduled. Then it isn't
+    /// clear which turn it was for, and the player is asked. A later "no"
+    /// counts, and the old skip never does.
+    #[test]
+    fn a_skip_accepted_in_an_older_save_can_end() {
+        #[derive(Clone, Copy, PartialEq)]
+        enum Why {
+            Untapped,
+            ComesBack,
+            OtherPlayer,
+            ExtraTurn,
+        }
+        for owner in SEATS {
+            let other = owner.opponent();
+            for why in [
+                Why::Untapped,
+                Why::ComesBack,
+                Why::OtherPlayer,
+                Why::ExtraTurn,
+            ] {
+                let mut state = turn_of(owner);
+                let theirs = tapped_vault(&mut state, other);
+                let mine = tapped_vault(&mut state, owner);
+                let extra = untapped_vault(&mut state, other);
+                to_end_step(&mut state, owner);
+                accepted_early(
+                    &mut state,
+                    if why == Why::OtherPlayer {
+                        mine
+                    } else {
+                        theirs
+                    },
+                );
+                let mut expected = vec![(other, theirs, TAKE)];
+                match why {
+                    Why::Untapped => {
+                        state.objects.get_mut(theirs).tapped = false;
+                        expected.clear();
+                    }
+                    Why::ComesBack => {
+                        for zone in [Zone::Hand, Zone::Battlefield] {
+                            propose_and_commit(
+                                &mut state,
+                                ProposedEvent::zone_change(theirs, zone),
+                            );
+                        }
+                        state.objects.get_mut(theirs).tapped = true;
+                    }
+                    Why::OtherPlayer => {}
+                    Why::ExtraTurn => {
+                        makes_a_turn(&mut state, other, extra);
+                        expected.push((other, extra, TAKE));
+                    }
+                }
+                answers(&mut state, &expected);
+                next_turn_is(&mut state, other);
+                assert_eq!(accepted_skips(&state), 0);
+                if why == Why::ExtraTurn {
+                    // Their regular turn. The old skip doesn't come back.
+                    answers(&mut state, &expected);
+                    next_turn_is(&mut state, other);
+                }
+                answers(&mut state, &[(owner, mine, TAKE)]);
+                next_turn_is(&mut state, owner);
+            }
+        }
+    }
+
+    /// A Vault that has made an extra turn before leaves the schedule in place,
+    /// with nothing queued. An old skip is unclear then as well.
+    #[test]
+    fn an_empty_schedule_ends_an_older_skip_too() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(owner);
+            let theirs = untapped_vault(&mut state, other);
+            takes_an_extra_turn(&mut state, other, theirs);
+            answers(&mut state, &[(other, theirs, SKIP)]);
+            next_turn_is(&mut state, other);
+            next_turn_is(&mut state, owner);
+            assert!(state.extra_turn_v1.as_ref().unwrap().queued.is_empty());
+            state.objects.get_mut(theirs).tapped = true;
+            to_end_step(&mut state, owner);
+            accepted_early(&mut state, theirs);
+            answers(&mut state, &[(other, theirs, TAKE)]);
+            assert_eq!(accepted_skips(&state), 0);
+            next_turn_is(&mut state, other);
         }
     }
 }

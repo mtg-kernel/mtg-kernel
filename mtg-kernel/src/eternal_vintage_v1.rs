@@ -16,7 +16,7 @@ use crate::mana::ManaColor;
 use crate::standard_cards_v1::{
     StandardChosenActionV1, StandardOpV1, StandardPermanentFilterV1, StandardTargetV1,
 };
-use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
+use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Step, Target, Zone};
 use crate::trigger::{PendingTrigger, TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 
@@ -33,10 +33,13 @@ pub struct VintageStateV1 {
     /// trigger collection.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub queued_triggers: Vec<QueuedTriggerV1>,
-    /// Turns their players chose to skip with a tapped Time Vault, applied
-    /// when the turn would begin.
+    /// Only in older saves: turns their players chose to skip with a tapped
+    /// Time Vault in the end step before, applied when the turn would begin.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub turn_skips: Vec<TurnSkipV1>,
+    /// Time Vault's question about the turn that would begin, while it is open.
+    #[serde(default, skip_serializing_if = "TurnQuestionSlotV1::is_empty")]
+    pub turn_question: TurnQuestionSlotV1,
     /// Permanents with protection from creatures until the end of the turn
     /// with this turn key (Seasoned Dungeoneer).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -166,6 +169,43 @@ pub struct TurnSkipV1 {
     pub vault: ObjectLinkV4,
 }
 
+/// A turn would begin, and its player is asked whether to skip it with a tapped
+/// Time Vault instead.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TurnQuestionV1 {
+    /// Whose turn would begin.
+    pub player: PlayerId,
+    /// Whose turn was the last one that wasn't skipped.
+    pub last_active: PlayerId,
+    /// The Vault the question is about.
+    pub vault: ObjectLinkV4,
+    /// The player's other Vaults they don't skip this turn with.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub declined: Vec<ObjectLinkV4>,
+}
+
+/// The open question, if there is one. Without one it adds nothing to the state
+/// hash.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct TurnQuestionSlotV1(pub Option<TurnQuestionV1>);
+
+impl TurnQuestionSlotV1 {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl std::hash::Hash for TurnQuestionSlotV1 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        if let Some(question) = &self.0 {
+            std::hash::Hash::hash(&"time-vault-turn-question/v1", state);
+            std::hash::Hash::hash(question, state);
+        }
+    }
+}
+
 /// The mana spent to cast one spell.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -188,9 +228,9 @@ pub enum VintageTriggerV1 {
     /// "At the beginning of each opponent's upkeep" (White Plume
     /// Adventurer).
     OpponentUpkeepV1,
-    /// The beginning of the end step of the turn before one of the source's
-    /// controller's turns, while the source is tapped: the window in which
-    /// Time Vault's controller chooses whether to skip that turn.
+    /// The beginning of the end step before a turn of the source's controller,
+    /// while the source is tapped: where Time Vault asked in older saves. It
+    /// doesn't trigger any more. Its definition stays for those saves.
     EndStepBeforeYourTurnWhileTappedV1,
     /// "Whenever an artifact you control enters" (Tezzeret, Cruel Captain).
     ControlledArtifactEntersV1,
@@ -218,7 +258,8 @@ pub enum VintageOpV1 {
     UntapSourceV1,
     /// Mana Vault: "if this artifact is tapped, it deals 1 damage to you."
     SourceDamagesControllerIfTappedV1 { damage: u8 },
-    /// Time Vault's chosen skip: record it for the controller's next turn.
+    /// Time Vault's chosen skip in an older save: record it for the
+    /// controller's next turn.
     ScheduleTurnSkipV1,
     /// White Plume Adventurer: untap all creatures the controller controls
     /// if they have completed a dungeon.
@@ -356,7 +397,9 @@ fn mana_vault_draw_step() -> EffectOp {
     vintage(VintageOpV1::SourceDamagesControllerIfTappedV1 { damage: 1 })
 }
 
-/// Time Vault: whether to skip the controller's next turn and untap it then.
+/// Time Vault in an older save: whether to skip the controller's next turn and
+/// untap it then. Now the question comes when that turn would begin
+/// (`turn_would_begin`).
 fn time_vault_skip_choice() -> EffectOp {
     EffectOp::Choice {
         controller: PlayerRef::Controller,
@@ -1958,17 +2001,6 @@ pub fn urzas_saga_three() -> EffectOp {
     }
 }
 
-/// The player whose turn begins next, after the current one.
-fn next_turn_player(state: &GameState) -> PlayerId {
-    match state.extra_turn_v1.as_ref() {
-        Some(turns) => turns
-            .queued
-            .last()
-            .map_or(turns.next_regular_player, |turn| turn.item.controller),
-        None => state.active_player.opponent(),
-    }
-}
-
 fn cast_mana(state: &GameState, spell: ObjectId) -> Option<CastManaV1> {
     let live = state.objects.try_get(spell)?;
     state.eternal_v1.as_ref().and_then(|eternal| {
@@ -2002,11 +2034,7 @@ pub(crate) fn trigger_matches(
         VintageTriggerV1::OpponentUpkeepV1 => {
             matches!(events[index], CommittedEvent::UpkeepBegan { player } if player != controller)
         }
-        VintageTriggerV1::EndStepBeforeYourTurnWhileTappedV1 => {
-            matches!(events[index], CommittedEvent::BeginningEndStep { .. })
-                && state.objects.get(source).tapped
-                && next_turn_player(state) == controller
-        }
+        VintageTriggerV1::EndStepBeforeYourTurnWhileTappedV1 => false,
         VintageTriggerV1::ControlledArtifactEntersV1 => {
             let entered = match events[index] {
                 CommittedEvent::ZoneChange {
@@ -2315,26 +2343,46 @@ pub(crate) fn prevents_untap_step(state: &GameState, object: ObjectId) -> bool {
         || crate::eternal_cube_c2c_v1::prevents_untap_step(state, object)
 }
 
-/// Applies a Time Vault skip to the turn about to begin for the now-active
-/// player: true when that turn is skipped (and the Vault untapped).
-pub(crate) fn take_turn_skip(state: &mut GameState) -> bool {
+/// What happens to a turn that would begin.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TurnStartV1 {
+    Begins,
+    /// Skipped with a Time Vault, which has untapped.
+    Skipped,
+    /// Its player is asked about a Time Vault first.
+    Asked,
+}
+
+/// A turn of the active player would begin. If they have a tapped Time Vault,
+/// they are asked now whether to skip it. `last_active` is the player whose
+/// turn was the last one that wasn't skipped.
+pub(crate) fn turn_would_begin(state: &mut GameState, last_active: PlayerId) -> TurnStartV1 {
+    if skip_accepted_earlier(state) {
+        return TurnStartV1::Skipped;
+    }
+    ask_about_the_turn(state, last_active, Vec::new())
+}
+
+/// In an older save the player may have chosen to skip this turn already, in
+/// the end step before it. The first Vault that is still the same, theirs and
+/// tapped then counts, once. Where extra turns are scheduled it isn't clear
+/// which turn the answer was for, so it ends and the player is asked now.
+fn skip_accepted_earlier(state: &mut GameState) -> bool {
     let player = state.active_player;
     let Some(eternal) = state.eternal_v1.as_mut() else {
         return false;
     };
-    if eternal.vintage.turn_skips.is_empty() {
+    let accepted = std::mem::take(&mut eternal.vintage.turn_skips);
+    if state.extra_turn_v1.is_some() {
         return false;
     }
-    let (mine, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut eternal.vintage.turn_skips)
-        .into_iter()
-        .partition(|skip| skip.player == player);
-    eternal.vintage.turn_skips = rest;
-    let Some(vault) = mine.into_iter().find_map(|skip| {
+    let Some(vault) = accepted.into_iter().find_map(|skip| {
         state
             .objects
             .try_get(skip.vault.object)
             .is_some_and(|live| {
-                live.zone == Zone::Battlefield
+                skip.player == player
+                    && live.zone == Zone::Battlefield
                     && live.zone_change_count == skip.vault.zone_change_count
                     && live.controller == player
                     && live.tapped
@@ -2345,6 +2393,114 @@ pub(crate) fn take_turn_skip(state: &mut GameState) -> bool {
     };
     crate::engine::attempt_untap(state, vault);
     true
+}
+
+/// Asks the active player about the first of their tapped Time Vaults that
+/// isn't among the `declined` ones. Without one, the turn begins.
+fn ask_about_the_turn(
+    state: &mut GameState,
+    last_active: PlayerId,
+    declined: Vec<ObjectLinkV4>,
+) -> TurnStartV1 {
+    let player = state.active_player;
+    let vault = active_permanents(state, TIME_VAULT, Some(player))
+        .filter(|&vault| state.objects.get(vault).tapped)
+        .map(|vault| live_link(state, vault))
+        .find(|vault| !declined.contains(vault));
+    let Some(vault) = vault else {
+        return TurnStartV1::Begins;
+    };
+    vintage_state(state).turn_question = TurnQuestionSlotV1(Some(TurnQuestionV1 {
+        player,
+        last_active,
+        vault,
+        declined,
+    }));
+    TurnStartV1::Asked
+}
+
+/// Time Vault's question about the turn that would begin, while it is open.
+pub(crate) fn turn_question(state: &GameState) -> Option<&TurnQuestionV1> {
+    state.eternal_v1.as_ref()?.vintage.turn_question.0.as_ref()
+}
+
+/// The open question. `None` if the game isn't where it was asked.
+pub(crate) fn turn_question_decision(state: &GameState) -> Option<crate::engine::Decision> {
+    let question = turn_question(state)?;
+    let vault = state.objects.try_get(question.vault.object)?;
+    (state.step == Step::Cleanup
+        && state.stack.is_empty()
+        && state.active_player == question.player
+        && vault.zone == Zone::Battlefield
+        && vault.zone_change_count == question.vault.zone_change_count
+        && vault.controller == question.player
+        && vault.tapped)
+        .then_some(crate::engine::Decision::ChooseEffectOption {
+            player: question.player,
+            source: question.vault.object,
+            option_count: 2,
+        })
+}
+
+/// Closes the question. Option 0 skips the turn and untaps the Vault. Option 1
+/// doesn't, and then the player is asked about their next tapped Vault. Also
+/// returns the player whose turn was the last one that wasn't skipped.
+pub(crate) fn answer_turn_question(
+    state: &mut GameState,
+    option: u16,
+) -> Result<(TurnStartV1, PlayerId), String> {
+    if option > 1 {
+        return Err("Time Vault's question has two answers".into());
+    }
+    if turn_question_decision(state).is_none() {
+        return Err("Time Vault's question isn't about this turn".into());
+    }
+    let TurnQuestionV1 {
+        last_active,
+        vault,
+        mut declined,
+        ..
+    } = vintage_state(state)
+        .turn_question
+        .0
+        .take()
+        .ok_or("no turn is waiting for Time Vault")?;
+    let start = if option == 0 {
+        crate::engine::attempt_untap(state, vault.object);
+        TurnStartV1::Skipped
+    } else {
+        declined.push(vault);
+        ask_about_the_turn(state, last_active, declined)
+    };
+    Ok((start, last_active))
+}
+
+/// Whether these are the answers of the question Time Vault asked in the end
+/// step before the turn. Only an older save has an ability with it.
+pub(crate) fn is_early_turn_question(options: &[EffectOp]) -> bool {
+    matches!(options, [skip, EffectOp::Sequence(take)]
+        if take.is_empty() && *skip == vintage(VintageOpV1::ScheduleTurnSkipV1))
+}
+
+/// An older save that was made while Time Vault asked in the end step can't go
+/// on: the question comes later now. It is refused before anybody answers.
+pub(crate) fn refuse_early_turn_question(state: &GameState) -> Result<(), (ObjectId, String)> {
+    let Some(pending) = &state.engine.pending_effect else {
+        return Ok(());
+    };
+    match &pending.choice {
+        Some(crate::effect::PendingEffectChoice::ChooseOption { options, .. })
+            if is_early_turn_question(options) =>
+        {
+            Err((
+                pending.resolving_item.source,
+                "this game was saved at Time Vault's question in the end step, which is asked \
+                 as the turn would begin now"
+                    .into(),
+            ))
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Trinisphere: "As long as this artifact is untapped, each spell that

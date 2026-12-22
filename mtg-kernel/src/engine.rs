@@ -9827,6 +9827,8 @@ pub(crate) fn check_restored_world_v1(state: &GameState) -> Result<(), (ObjectId
 
 /// The read-only body of [`validate_restored_cast_receipts_v1`].
 fn check_restored_cast_receipts_v1(state: &GameState) -> Result<(), (ObjectId, String)> {
+    #[cfg(feature = "eternal-fixtures")]
+    crate::eternal_vintage_v1::refuse_early_turn_question(state)?;
     if let Some(source) = misplaced_storm_program_v1(state) {
         return Err((source, STORM_PROGRAM_MISPLACED.to_string()));
     }
@@ -23356,6 +23358,17 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
                 };
             }
         }
+        // Time Vault asks as a turn would begin. Nothing else can wait then,
+        // and nobody gets priority.
+        #[cfg(feature = "eternal-fixtures")]
+        if let Some(question) = crate::eternal_vintage_v1::turn_question(state) {
+            let vault = question.vault.object;
+            if let Some(decision) = crate::eternal_vintage_v1::turn_question_decision(state) {
+                return decision;
+            }
+            state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, vault));
+            continue;
+        }
         if state.pending_legend_rule_v1.is_some() {
             match crate::legend_rule_v1::drain_or_decide(state) {
                 Ok(Some(decision)) => return decision,
@@ -34238,38 +34251,9 @@ fn advance_step(state: &mut GameState) {
     let last_active = state.active_player;
 
     if next_idx >= STEP_ORDER.len() {
-        loop {
-            match crate::extra_turn_v1::begin_next_turn(state) {
-                Ok(true) => {}
-                Ok(false) => {
-                    state.active_player = state.active_player.opponent();
-                    if state.active_player == state.starting_player {
-                        state.turn += 1;
-                    }
-                }
-                Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
-                    crossed.settle(state);
-                    return;
-                }
-                Err(crate::step_bound_v1::StopV1::Refused(_)) => {
-                    state.engine.halted =
-                        Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
-                    return;
-                }
-            }
-            // Time Vault: a player who chose to skip this turn skips it and
-            // untaps the Vault; the next turn begins instead.
-            if !cfg!(feature = "eternal-fixtures")
-                || !crate::eternal_vintage_v1::take_turn_skip(state)
-            {
-                break;
-            }
+        if !next_turn_begins_v1(state, last_active) {
+            return;
         }
-        // Landfall survives every cleanup priority window (CR 514.3a).
-        // Clear both players' entries even for consecutive turns of one player.
-        state.set_land_entries_this_turn_v1([false; 2]);
-        // FlatV9 history: the turn now beginning (a skipped turn is not).
-        crate::flat_v9_history_v1::on_turn_begin_v1(state);
         next_idx = 0;
     }
 
@@ -34332,6 +34316,11 @@ fn advance_step(state: &mut GameState) {
         next = Step::Main1;
     }
 
+    enter_step_v1(state, next, last_active);
+}
+
+/// The step before is over, and `next` begins.
+fn enter_step_v1(state: &mut GameState, next: Step, last_active: PlayerId) {
     state.step = next;
     state.players[0].mana_pool = [0; 6];
     state.players[0].restricted_mana_pool.0.clear();
@@ -34341,6 +34330,91 @@ fn advance_step(state: &mut GameState) {
     crate::popular_w03_v1::after_pool_clear(state, next);
     run_step_entry_action_after(state, next, last_active);
     reset_priority(state);
+}
+
+/// The turn of `last_active` is over. Finds the player who takes the next turn
+/// and lets it begin, up to its first step. False if no turn begins now: Time
+/// Vault asks about it first, or the game stops.
+fn next_turn_begins_v1(state: &mut GameState, last_active: PlayerId) -> bool {
+    use crate::eternal_vintage_v1::{turn_would_begin, TurnStartV1};
+    loop {
+        match crate::extra_turn_v1::begin_next_turn(state) {
+            Ok(true) => {}
+            Ok(false) => {
+                state.active_player = state.active_player.opponent();
+                if state.active_player == state.starting_player {
+                    state.turn += 1;
+                }
+            }
+            Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
+                crossed.settle(state);
+                return false;
+            }
+            Err(crate::step_bound_v1::StopV1::Refused(_)) => {
+                state.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, ObjectId(0)));
+                return false;
+            }
+        }
+        let start = if cfg!(feature = "eternal-fixtures") {
+            turn_would_begin(state, last_active)
+        } else {
+            TurnStartV1::Begins
+        };
+        match start {
+            TurnStartV1::Begins => {
+                turn_begins_v1(state);
+                return true;
+            }
+            // The turn after the skipped one comes instead.
+            TurnStartV1::Skipped => {}
+            TurnStartV1::Asked => {
+                reset_priority(state);
+                return false;
+            }
+        }
+    }
+}
+
+/// A turn of the active player begins now.
+fn turn_begins_v1(state: &mut GameState) {
+    // Landfall survives every cleanup priority window (CR 514.3a).
+    // Clear both players' entries even for consecutive turns of one player.
+    state.set_land_entries_this_turn_v1([false; 2]);
+    // FlatV9 history: the turn now beginning (a skipped turn is not, and
+    // neither is one that Time Vault still asks about).
+    crate::flat_v9_history_v1::on_turn_begin_v1(state);
+}
+
+/// Time Vault's question is answered. The turn is skipped or begins, unless
+/// the player has another tapped Vault to ask about.
+#[cfg(feature = "eternal-fixtures")]
+fn answer_turn_question_v1(
+    state: &mut GameState,
+    vault: ObjectId,
+    option: u16,
+) -> Result<(), String> {
+    use crate::eternal_vintage_v1::{answer_turn_question, TurnStartV1};
+    step_bound_v1::with_processing_object_v1(state, vault, |state| {
+        let (start, last_active) = answer_turn_question(state, option)?;
+        if stop_crossed_at_v1(state, vault) {
+            return Ok(());
+        }
+        let begins = match start {
+            TurnStartV1::Asked => return Ok(()),
+            TurnStartV1::Skipped => next_turn_begins_v1(state, last_active),
+            TurnStartV1::Begins => {
+                turn_begins_v1(state);
+                true
+            }
+        };
+        if begins {
+            enter_step_v1(state, Step::Untap, last_active);
+        }
+        refresh_staged_eternal_entry_v1(state);
+        stop_crossed_at_v1(state, vault);
+        Ok(())
+    })
 }
 
 /// Attempts to untap a permanent, applying the stun-counter replacement.
@@ -39245,6 +39319,14 @@ pub(crate) fn step_without_linked_aura_v1(
         return match action {
             Action::ChooseLegendPermanent(keep) => crate::legend_rule_v1::answer(state, keep),
             _ => Err("only a legend-rule answer may be taken during its SBA pass".into()),
+        };
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(question) = crate::eternal_vintage_v1::turn_question(state) {
+        let vault = question.vault.object;
+        return match action {
+            Action::ChooseEffectOption(option) => answer_turn_question_v1(state, vault, option),
+            _ => Err("only Time Vault's question may be answered as a turn would begin".into()),
         };
     }
     if crate::attack_target_v1::has_pending(state) {

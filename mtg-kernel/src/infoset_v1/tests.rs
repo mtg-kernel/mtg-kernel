@@ -5413,3 +5413,83 @@ fn the_open_item_leaves_every_other_batch_alone() {
     let now: Vec<usize> = (0..=5).map(|i| p.batch_of(&bounds, i)).collect();
     assert_eq!(now, vec![0, 1, usize::MAX, 1, 2, 2]);
 }
+
+/// #1583: Time Vault asks between two turns, with nothing on the stack. Both
+/// players can export the game at the question in every mode from v2 on. The
+/// export names the same Vault, and the imported game takes both answers.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn time_vaults_question_exports_and_imports_for_both_viewers() {
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::event::{propose_and_commit, ProposedEvent};
+    use crate::state::Zone;
+
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    let lists = [
+        vec![id("Island"); 8],
+        [vec![id("Time Vault")], vec![id("Island"); 7]].concat(),
+    ];
+    let mut state = copy_game(&lists, &ALTERNATE_THREE);
+    let vault = hand_card(&state, PlayerId::P1, id("Time Vault"));
+    propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(vault, Zone::Battlefield),
+    );
+    state.objects.get_mut(vault).tapped = true;
+    let question = loop {
+        let decision = advance_until_decision(&mut state);
+        let action = match decision {
+            Decision::ChooseEffectOption { .. } => break decision,
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+            Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+            other => panic!("unexpected decision before the question: {other:?}"),
+        };
+        issue_and_step_for_test(&mut state, action).unwrap();
+    };
+    assert_eq!(
+        question,
+        Decision::ChooseEffectOption {
+            player: PlayerId::P1,
+            source: vault,
+            option_count: 2,
+        }
+    );
+    assert!(state.stack.is_empty());
+    let live = FastActorSessionV1::import_infoset_with_surface_v1(
+        &import_template(),
+        state.clone(),
+        0,
+        None,
+    );
+    for (mode, export) in &EXPORT_MODES[1..] {
+        for viewer in [PlayerId::P0, PlayerId::P1] {
+            let at = format!("{mode}, viewer {viewer:?}");
+            let exported = export(&token_input(&state, viewer, &lists))
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let saved = crate::eternal_vintage_v1::turn_question(&exported.state)
+                .unwrap_or_else(|| panic!("{at}: the question is exported"));
+            assert_eq!(saved.player, PlayerId::P1, "{at}");
+            assert_eq!(saved.last_active, PlayerId::P0, "{at}");
+            let named = exported.state.objects.get(saved.vault.object);
+            assert_eq!(named.card_def, id("Time Vault"), "{at}");
+            assert_eq!(
+                named.zone_change_count, saved.vault.zone_change_count,
+                "{at}"
+            );
+            let payload = PayloadV1::new(&exported, &live, viewer, 0)
+                .unwrap_or_else(|| panic!("{at}: the position makes a payload"));
+            let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
+            for (index, next_player) in [(0, PlayerId::P0), (1, PlayerId::P1)] {
+                let mut imported = payload
+                    .import()
+                    .unwrap_or_else(|error| panic!("{at}: {error}"));
+                resume_with(&mut imported, index).unwrap_or_else(|error| panic!("{at}: {error}"));
+                let game = imported.game_state();
+                assert!(crate::eternal_vintage_v1::turn_question(game).is_none());
+                assert_eq!(game.active_player, next_player, "{at}, answer {index}");
+            }
+        }
+    }
+}

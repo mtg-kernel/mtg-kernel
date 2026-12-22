@@ -514,3 +514,78 @@ fn tutor_marker_sees_partial_randomizations() {
     let facts = history_v1(&state).facts_v1(&state).tutor[0];
     assert_eq!((facts.status, facts.depth), (TutorStatusV1::Invalidated, 0));
 }
+
+/// #1583. Time Vault asks between two turns. The record counts a turn only
+/// once it begins: not at the question, not after a skip, and once after the
+/// player takes it. A land from the turn before keeps that turn's stamp.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_turn_counts_once_time_vault_lets_it_begin() {
+    use crate::engine::Decision;
+    fn asks(state: &mut GameState, player: PlayerId) {
+        for _ in 0..64 {
+            let action = match engine::advance_until_decision(state) {
+                Decision::ChooseEffectOption { player: asked, .. } => {
+                    assert_eq!(asked, player);
+                    return;
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+                other => panic!("unexpected decision {other:?}"),
+            };
+            engine::issue_and_step_for_test(state, action).unwrap();
+        }
+        panic!("Time Vault never asked");
+    }
+    const SKIP: u16 = 0;
+    const TAKE: u16 = 1;
+    for starter in [P0, P1] {
+        let other = starter.opponent();
+        for answers in [&[TAKE][..], &[SKIP, TAKE]] {
+            let mut state = game_v1(starter);
+            for player in [starter, other] {
+                let vault = put(&mut state, player, "Time Vault", Zone::Battlefield);
+                state.objects.get_mut(vault).tapped = true;
+            }
+            let land = play_land_v1(&mut state, starter);
+            let before = history_v1(&state).clone();
+            assert_eq!((before.turn_sequence, entered_v1(&state, land)), (1, 0));
+            let mut player = other;
+            for &answer in answers {
+                asks(&mut state, player);
+                assert_eq!(*history_v1(&state), before, "a question begins no turn");
+                assert_eq!(entered_v1(&state, land), 0);
+                let mut reloaded: GameState =
+                    serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+                for game in [&mut state, &mut reloaded] {
+                    engine::issue_and_step_for_test(game, Action::ChooseEffectOption(answer))
+                        .unwrap();
+                }
+                assert_eq!(history_v1(&state), history_v1(&reloaded));
+                if answer == SKIP {
+                    assert_eq!(*history_v1(&state), before, "a skipped turn never begins");
+                    player = player.opponent();
+                }
+            }
+            let mut begun = before.turns_begun;
+            begun[player.index()] += 1;
+            let now = history_v1(&state);
+            assert_eq!((now.turn_sequence, now.turns_begun), (2, begun));
+            assert_eq!(now.current_active, Some(player));
+            assert_eq!(now.previous_active, Some(starter));
+            assert_eq!(entered_v1(&state, land), 1);
+            // Playing on doesn't count it again.
+            for _ in 0..8 {
+                engine::advance_until_decision(&mut state);
+                if state.step == crate::state::Step::Main1 {
+                    break;
+                }
+                engine::issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+            }
+            assert_eq!(state.step, crate::state::Step::Main1);
+            assert_eq!(state.active_player, player);
+            assert_eq!(history_v1(&state).turn_sequence, 2);
+        }
+    }
+}
