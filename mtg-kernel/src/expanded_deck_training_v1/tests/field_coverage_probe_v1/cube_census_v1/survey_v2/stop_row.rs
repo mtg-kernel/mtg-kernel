@@ -3,6 +3,8 @@
 //! `Open` copies a decision while it is open, because its answer changes the
 //! objects that the menu points to. `stop_row` only puts copies together.
 
+mod tests;
+
 use super::*;
 use crate::card_def::CARD_DEFS;
 use crate::ids::ObjectId;
