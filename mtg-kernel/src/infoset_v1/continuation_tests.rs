@@ -5137,6 +5137,183 @@ mod copied_permanent {
             }
         }
 
+        /// Mana, and cards picked at random from the Cube list.
+        fn cube_cards(seed: u64) -> Vec<(&'static str, usize)> {
+            static POOL: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
+            let pool = POOL.get_or_init(|| {
+                let list = include_str!("../../../data/cube_v1/mtgo_vintage_cube_20261007.json");
+                let list: serde_json::Value = serde_json::from_str(list).unwrap();
+                let cards = list["cards"].as_array().unwrap();
+                let names: BTreeSet<&str> = cards
+                    .iter()
+                    .filter_map(|card| card["name"].as_str())
+                    .collect();
+                CARD_DEFS
+                    .iter()
+                    .filter(|card| card.is_castable() || card.is_playable_land())
+                    .map(|card| card.name)
+                    .filter(|name| names.contains(name))
+                    .collect()
+            });
+            let mut rng = SplitMix64::seed(seed ^ 0x3560);
+            let mut deck = any_cards(seed);
+            deck.truncate(12);
+            while deck.len() < 44 {
+                deck.push((pool[(rng.next_u64() % pool.len() as u64) as usize], 1));
+            }
+            deck
+        }
+
+        /// Plays to the next priority: ends a selection, keeps triggers in
+        /// their order, or takes the first row. Returns what both players see.
+        fn next_priority(game: &mut FastActorSessionV1) -> Result<Vec<Vec<String>>, String> {
+            for _ in 0..40 {
+                let FastActorResponseV1::Decision(decision) = game.current_response() else {
+                    return Err("the game ends".into());
+                };
+                let [episode, step] = [decision.episode_id, decision.step];
+                let rows = game
+                    .diagnostic_current_action_semantics()
+                    .unwrap_or_default();
+                if rows.iter().any(|row| matches!(row, Semantic::Pass { .. })) {
+                    return Ok(public_outcome(game.game_state()));
+                }
+                let row = rows.iter().position(|row| match row {
+                    Semantic::FinishEffectSelection { .. } => true,
+                    Semantic::OrderTriggers { order, .. } => order.is_sorted(),
+                    _ => false,
+                });
+                game.step(episode, step, row.unwrap_or(0) as u32)
+                    .map_err(|error| format!("{error:?}"))?;
+            }
+            Err("no priority in 40 choices".into())
+        }
+
+        /// Cube cards: at each choice while the log holds events that the
+        /// engine hasn't read yet, does the chooser's loaded game reach the
+        /// next priority like the original? As the export is, and with the
+        /// events from the end of its own history.
+        fn other_choices(tally: &mut Tally, seed: u64) {
+            crate::infoset_v1::projection::off1560::set(0);
+            let (mut game, lists) = begin(&cube_cards(seed), seed);
+            let mut rng = SplitMix64::seed(seed ^ 0x51ed);
+            tally.add("games");
+            for at in 0..DECISIONS {
+                let FastActorResponseV1::Decision(decision) = game.current_response() else {
+                    tally.add("games that ended");
+                    return;
+                };
+                tally.add("decisions");
+                let state = game.game_state();
+                let rows = game
+                    .diagnostic_current_action_semantics()
+                    .unwrap_or_default();
+                let moves: BTreeSet<String> = state
+                    .engine
+                    .event_log
+                    .iter()
+                    .filter_map(|event| match event {
+                        CommittedEvent::ZoneChange { from, to, .. } => {
+                            Some(format!("{from:?} to {to:?}"))
+                        }
+                        other => {
+                            let other = serde_json::to_value(other).unwrap();
+                            other.as_object().and_then(|row| row.keys().next().cloned())
+                        }
+                    })
+                    .collect();
+                let priority = rows.iter().any(|row| matches!(row, Semantic::Pass { .. }));
+                if !moves.is_empty() && !priority {
+                    let row = serde_json::to_value(rows.first()).unwrap();
+                    let source = row["source"]["arena_id"].as_u64().map(|id| {
+                        let card = own_card_v1(state, ObjectId(id as u32));
+                        CARD_DEFS[usize::from(card)].name
+                    });
+                    let what = format!("{source:?}, {}", row["action_kind"]);
+                    tally.add(format!("choice of {what}: {moves:?}"));
+                    let viewer = seat(decision.acting_player);
+                    let expected = next_priority(&mut game.clone());
+                    let context = game.surface_context_v1();
+                    let out = export_now(&game, viewer, &lists, EXPORT_MODES[2].1);
+                    let out = match out {
+                        Ok(out) => out,
+                        refused => {
+                            let words = told(&refused, &game, viewer, &lists);
+                            tally.add(format!("choice of {what}: {words}"));
+                            continue_game(tally, &mut game, &rows, &mut rng);
+                            continue;
+                        }
+                    };
+                    let copied_rows = export_now(&game, viewer, &lists, EXPORT_MODES[2].1)
+                        .map_err(|error| format!("{error:?}"))
+                        .and_then(|out| from_history(state, out));
+                    for (how, out) in [("as it is", Ok(out)), ("history", copied_rows)] {
+                        let words = match (out, context.clone()) {
+                            (Err(words), _) => words,
+                            (_, None) => "no context".into(),
+                            (Ok(out), Some(context)) => {
+                                let mut loaded = FastActorSessionV1::import_infoset_with_surface_v1(
+                                    &game,
+                                    out.state,
+                                    0,
+                                    Some(context),
+                                );
+                                let result = next_priority(&mut loaded);
+                                if result == expected {
+                                    "same".into()
+                                } else {
+                                    let pair = result.as_ref().ok().zip(expected.as_ref().ok());
+                                    let parts = pair.map(|(x, y)| {
+                                        let parts = x.iter().zip(y).enumerate();
+                                        let parts = parts.filter(|(_, (x, y))| x != y);
+                                        parts
+                                            .map(|(part, pair)| format!("{part}: {pair:?}"))
+                                            .collect::<Vec<_>>()
+                                    });
+                                    tally.note(format!(
+                                        "seed {seed}, decision {at}, {what}, {how}, {moves:?}: {parts:?}"
+                                    ));
+                                    "differs".into()
+                                }
+                            }
+                        };
+                        tally.add(format!("choice of {what}, {how}: {words}"));
+                    }
+                }
+                continue_game(tally, &mut game, &rows, &mut rng);
+            }
+        }
+
+        fn continue_game(
+            tally: &mut Tally,
+            game: &mut FastActorSessionV1,
+            rows: &[Semantic],
+            rng: &mut SplitMix64,
+        ) {
+            let FastActorResponseV1::Decision(decision) = game.current_response() else {
+                return;
+            };
+            let [episode, step] = [decision.episode_id, decision.step];
+            if let Err(error) = game.step(episode, step, choose(rows, rng) as u32) {
+                tally.note(format!("{error:?}"));
+            }
+        }
+
+        #[test]
+        fn random1560_other_choices_part_0() {
+            run(80, other_choices);
+        }
+
+        #[test]
+        fn random1560_other_choices_part_1() {
+            run(81, other_choices);
+        }
+
+        #[test]
+        fn random1560_other_choices_part_2() {
+            run(82, other_choices);
+        }
+
         #[test]
         fn random1560_waiting_part_0() {
             run(70, waiting);
