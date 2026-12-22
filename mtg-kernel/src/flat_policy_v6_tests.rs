@@ -268,10 +268,29 @@ fn cube_phasing_is_raw_only_and_search_rejects_a_phased_sample() {
     }
 }
 
+/// In a Cube session the V4 pass of a V9 encode reads a copy of the encoder's
+/// own observation. It must be exactly the one that pass would build itself.
+pub(crate) fn assert_shared_observation_v1(session: &FastActorSessionV1) {
+    if !session.is_cube_v1() {
+        return;
+    }
+    let expected = decision_v1(session);
+    let _scope = v9_scope_v1();
+    let shared = session
+        .flat_policy_observation_raw_v4(expected)
+        .and_then(|raw| crate::rl_session::check_flat_scoring_v1(&raw).map(|()| raw));
+    let _relaxed = relaxed_scope_v1();
+    assert_eq!(
+        shared.map(|raw| sanitized_observation_for_encode_v1(session.game_state(), &raw)),
+        session.flat_policy_observation_v4(expected)
+    );
+}
+
 /// The FlatV9 decision, tensors and pairing of the session's decision.
 pub(crate) fn v9_tensors_v1(
     session: &FastActorSessionV1,
 ) -> Result<(FlatDecisionV9, NativeFlatDecisionTensorV2, Vec<i64>), FlatDecisionErrorV2> {
+    assert_shared_observation_v1(session);
     let mut owned = OwnedV1::default();
     let decision = session.encode_current_flat_scoring_decision_owned_v9(
         decision_v1(session),
@@ -384,6 +403,50 @@ fn flat_v9_relaxes_charge_counters_and_keeps_the_relaxed_v8_tensors() {
         // Outside the FlatV9 scope nothing is relaxed.
         assert!(!relaxed_v1());
         assert!(v8_tensors_v1(&charged).is_err());
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_cube_score_builds_its_observation_once() {
+    use crate::flat_policy_v4::take_observations_built_v1 as built;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state_with_turn_authority(actor);
+        put(&mut state, actor, "Mountain", Zone::Battlefield);
+        put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        for owner in [actor, actor.opponent()] {
+            put(&mut state, owner, "Forest", Zone::Library);
+        }
+        crate::flat_v9_history_v1::enable_v1(&mut state);
+        let cube = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state.clone());
+        let plain = FastActorSessionV1::from_v3_fixture_state(state);
+        built();
+        // The V9 encoder's own observation is not counted here.
+        v9_tensors_v1(&cube).unwrap();
+        assert_eq!(built(), 0);
+        v8_tensors_v1(&cube).unwrap();
+        assert_eq!(built(), 1);
+        // Outside Cube the V4 pass may score another board, so it builds one.
+        v9_tensors_v1(&plain).unwrap();
+        assert_eq!(built(), 1);
+        v8_tensors_v1(&plain).unwrap();
+        assert_eq!(built(), 1);
+        // The given observation is the one that is read.
+        for session in [&cube, &plain] {
+            let expected = decision_v1(session);
+            let mut later = session.flat_policy_observation_v4(expected).unwrap();
+            later.step_index += 1;
+            assert_eq!(
+                session.encode_observed_flat_scoring_decision_owned_v4(
+                    expected,
+                    Some(later),
+                    &mut FlatDecisionEncoderV4::default(),
+                    &mut OwnedV1::default().buffers(),
+                ),
+                Err(FlatDecisionErrorV2::ObservationContract)
+            );
+        }
+        assert_eq!(built(), 0);
     }
 }
 
