@@ -1262,7 +1262,7 @@ jobs:
         with:
           # A partial retry keeps successful producer artifacts from the prior
           # attempt. Every match belongs to this run and its immutable head.
-          pattern: limited-build-${{ matrix.os }}-${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only') || matrix.group == 'limited-shared') && 'tests-' || '' }}*
+          pattern: limited-build-${{ matrix.os }}-${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only') || matrix.group == 'limited-shared') && 'tests-' || matrix.group == 'limited-match' && 'binaries-' || '' }}*
           merge-multiple: false
           path: ${{ runner.temp }}/shared-limited-build
 
@@ -1273,7 +1273,7 @@ jobs:
       - name: Unpack the shared Limited build as current output
         if: runner.environment == 'github-hosted'
         env:
-          PARTS: ${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only') || matrix.group == 'limited-shared') && 'tests' || 'binaries tests' }}
+          PARTS: ${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only') || matrix.group == 'limited-shared') && 'tests' || matrix.group == 'limited-match' && 'binaries' || 'binaries tests' }}
         run: |
           staging="${RUNNER_TEMP:?}/shared-limited-build"
           if [ "$RUNNER_OS" = Windows ]; then

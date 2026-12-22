@@ -846,6 +846,7 @@ class MatrixTests(unittest.TestCase):
         read = set(re.findall(r'_OUT="\$PWD/(\S+)"', parity)) - {"flat-v9-cube-parity.json"}
         self.assertEqual(len(read), 4)
         self.assertLessEqual(read, set(re.findall(r'_OUT="\$PWD/(\S+)"', catalog)))
+        self.assertLess(parts.index(catalog), parts.index(parity))
         self.assertIn("            executed.txt\n            extra.txt\n            other.json", parts)
         self.assertIn("The Eternal test archive is missing or expired. Re-run all jobs.", parts)
         self.assertIn("needs: [detect-changes, eternal-lib-build]", parts)
@@ -1294,19 +1295,32 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("pattern: limited-build-${{ matrix.os }}-", limited)
 
     def test_every_step_of_the_limited_jobs_runs_in_its_groups(self):
-        # A wrong group name in a condition skips its step in every job, and every job stays green.
+        # A wrong condition skips its step in some or all jobs, and every job stays green.
         limited = job_block("rust-limited-groups", "rust-tests")
         every = set(matrix_groups(limited))
+        machines = [(system, machine) for system in ("Linux", "Windows") for machine in ("github-hosted", "self-hosted")]
+        # Steps for one system or one kind of machine. Every other step runs on all of them in its groups.
+        special = {"Use Git Bash for bash steps on Windows": "Windows", "Point Windows TEMP and TMP at runner.temp": "Windows",
+                   "Point hosted Windows TEMP and TMP at a local fixed NTFS folder": "Windows github-hosted",
+                   "Prepare the self-hosted runner": "self-hosted", "Cache cargo registry": "github-hosted",
+                   "Download the shared Limited build": "github-hosted",
+                   "Unpack the shared Limited build as current output": "github-hosted",
+                   "Report generated Limited catalog": "Linux", "Retain generated Limited catalog source": "Linux",
+                   "Check staged trigger order Rust to Python parity": "Linux"}
         runs = {}
         for step in limited.split("\n      - name: ")[1:]:
+            name = step.split("\n", 1)[0]
             written = re.search(r"^        if: (?:\$\{\{ )?(.+?)(?: \}\})?$", step, re.MULTILINE)
             condition = re.sub(r"(?:!cancelled|always)\(\) && ", "", written[1]) if written else "true"
-            runs[step.split("\n", 1)[0]] = {
-                group for group in every for os, system in (("ubuntu-24.04", "Linux"), ("windows-2025", "Windows"))
-                for machine in ("github-hosted", "self-hosted")
-                if truthy(evaluate(condition, **{
-                    "true": True, "matrix.group": group, "matrix.os": os, "runner.os": system,
-                    "runner.environment": machine, "steps.memory_guard.outcome": "success"}))}
+            where = {group: {(system, machine) for system, machine in machines if truthy(evaluate(condition, **{
+                "true": True, "matrix.group": group, "runner.os": system, "runner.environment": machine,
+                "matrix.os": {"Linux": "ubuntu-24.04", "Windows": "windows-2025"}[system],
+                "steps.memory_guard.outcome": "success"}))} for group in every}
+            runs[name] = {group for group in every if where[group]}
+            right = {both for both in machines if set(special.get(name, "").split()) <= set(both)}
+            for group in runs[name]:
+                self.assertEqual(where[group], right, (name, group))
+        self.assertLessEqual(set(special), set(runs))
         self.assertEqual([name for name, groups in runs.items() if not groups], [])
         for group in every:
             self.assertTrue(any(group in groups and groups != every for groups in runs.values()), group)
@@ -1338,9 +1352,14 @@ class MatrixTests(unittest.TestCase):
         tests_only = ("limited-model", "limited-only", "limited-shared")
         for group in matrix_groups(limited):
             with self.subTest(group=group):
-                alone = group.startswith(tests_only)
-                self.assertEqual(filled(pattern, group), "limited-build-ubuntu-24.04-" + "tests-" * alone + "*")
-                self.assertEqual(filled(parts, group), "tests" if alone else "binaries tests")
+                one = "tests" if group.startswith(tests_only) else "binaries" if group == "limited-match" else ""
+                self.assertEqual(filled(pattern, group), f"limited-build-ubuntu-24.04-{one and one + '-'}*")
+                self.assertEqual(filled(parts, group), one or "binaries tests")
+        # The match process uses one program and none of the library's tests.
+        (match,) = [step for step in steps if "matrix.group == 'limited-match'" in step and "run: |" in step
+                    and "Unpack" not in step]
+        self.assertNotIn("run_rust_", match)
+        self.assertEqual(re.findall(r"cargo \w+", match), ["cargo build"])
         with_servers = [group for group in matrix_groups(limited) if not group.startswith(tests_only)]
         for step, first_line in zip(steps, first_lines):
             with self.subTest(step=first_line):
