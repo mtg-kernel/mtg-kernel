@@ -3494,7 +3494,17 @@ pub(crate) fn trigger_matches(
         }
         StandardTriggerV1::AegisAttached => false, // captured by attach_object_exact
         StandardTriggerV1::ControllerPrecombatMain => {
-            matches!(events[index],CommittedEvent::BeginningPrecombatMainV1{active_player} if active_player == state.objects.get(source).controller)
+            // The caller skips the zone, face and ability checks, because
+            // this kind of condition also covers departures. Both cards with
+            // this trigger print it on the front face of a permanent.
+            let live = state.objects.get(source);
+            matches!(
+                events[index],
+                CommittedEvent::BeginningPrecombatMainV1 { active_player }
+                    if active_player == live.controller
+            ) && live.zone == Zone::Battlefield
+                && live.v4.face_index == 0
+                && crate::continuous_characteristics_v1::printed_abilities_active(state, source)
         }
         StandardTriggerV1::CastArtifactOrCreatureUsingSourceMana => {
             let CommittedEvent::SpellCast { spell, controller } = events[index] else {
