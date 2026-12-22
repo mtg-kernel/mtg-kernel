@@ -3480,7 +3480,7 @@ mod day_and_night_as_a_turn_begins {
 
     #[cfg(feature = "popular-202612-fixtures")]
     #[test]
-    fn faces_agree_at_winter_moons_choice() {
+    fn popular_faces_agree_at_winter_moons_choice() {
         faces_agree_at_the_choice("Winter Moon");
     }
 
