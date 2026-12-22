@@ -563,7 +563,12 @@ pub(super) enum Next {
 }
 
 fn answer(session: &mut FastActorSessionV1, wanted: impl Fn(&Semantic) -> bool, at: &str) {
-    let menu = session.diagnostic_current_action_semantics().unwrap();
+    let menu = session.diagnostic_current_action_semantics();
+    let menu = menu.unwrap_or_else(|| {
+        let state = session.game_state();
+        let (halted, step, rows) = (&state.engine.halted, state.step, state.stack.len());
+        panic!("{at}: no decision in {step:?}, {rows} on the stack, halted: {halted:?}")
+    });
     let index = menu
         .iter()
         .position(wanted)
@@ -1849,14 +1854,17 @@ mod departed {
     /// that ability: the token goes to `zone` and ceases there while its
     /// ability waits. A second Sage is still in its owner's library. Returns
     /// the game and the decklists.
-    fn monarch_token_left(me: PlayerId, zone: Zone) -> (GameState, [Vec<u16>; 2]) {
+    /// With `draw`, the owner then draws a card with Union of the Third Path
+    /// while the ability still waits.
+    fn monarch_token_left(me: PlayerId, zone: Zone, draw: bool) -> (GameState, [Vec<u16>; 2]) {
+        const UNION: &str = "Union of the Third Path";
         const THORN: &str = "Thorn of the Black Rose";
         let (response, mana) = match zone {
             Zone::Hand => ("Snap", vec![(ManaColor::U, 1), (ManaColor::C, 1)]),
             _ => ("Unexpectedly Absent", vec![(ManaColor::W, 2)]),
         };
         let opponent = me.opponent();
-        let mut mine = vec!["Lightning Bolt", SAGE, "Island"];
+        let mut mine = vec!["Lightning Bolt", SAGE, UNION];
         mine.extend(["Mountain", "Island", "Mountain", SAGE]);
         let mut theirs = vec![THORN, response, "Lightning Bolt"];
         theirs.extend(["Mountain"; 4]);
@@ -1900,6 +1908,14 @@ mod departed {
         assert_eq!(state.stack[0].source, token);
         assert_eq!(state.objects.get(token).zone, zone);
         assert!(ceased_copy_v1(&state, token));
+        if draw {
+            float(&mut state, me, &[(ManaColor::W, 1), (ManaColor::C, 2)]);
+            let union = hand_card(&state, me, card_id_by_name(UNION).unwrap());
+            act(&mut state, Action::CastSpell(union)).unwrap();
+            pass(&mut state, 2);
+            assert_eq!(state.stack.len(), 1);
+            assert_eq!(state.stack[0].source, token);
+        }
         (state, lists)
     }
 
@@ -1956,6 +1972,13 @@ mod departed {
     fn check_gone_source(left: fn(PlayerId) -> (GameState, [Vec<u16>; 2])) {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (state, lists) = left(me);
+            let mut native = state.clone();
+            pass_until_stack_empty(&mut native);
+            assert_eq!(native.engine.halted, None, "{me:?}");
+            assert_eq!(
+                native.players[me.index()].library.len() + 1,
+                state.players[me.index()].library.len()
+            );
             for (mode, export) in EXPORT_MODES {
                 for viewer in [PlayerId::P0, PlayerId::P1] {
                     let at = format!("{me:?}, {mode}, {viewer:?}");
@@ -1978,12 +2001,17 @@ mod departed {
 
     #[test]
     fn a_token_that_ceased_in_a_hand_is_no_card_there_while_its_ability_waits() {
-        check_gone_source(|me| monarch_token_left(me, Zone::Hand));
+        check_gone_source(|me| monarch_token_left(me, Zone::Hand, false));
     }
 
     #[test]
     fn a_token_that_ceased_in_a_library_is_no_card_there_while_its_ability_waits() {
-        check_gone_source(|me| monarch_token_left(me, Zone::Library));
+        check_gone_source(|me| monarch_token_left(me, Zone::Library, false));
+    }
+
+    #[test]
+    fn a_token_that_ceased_in_a_library_is_no_card_there_after_a_draw_while_its_ability_waits() {
+        check_gone_source(|me| monarch_token_left(me, Zone::Library, true));
     }
 
     #[test]
