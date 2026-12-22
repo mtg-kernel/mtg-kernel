@@ -553,7 +553,7 @@ class ReaderTests(unittest.TestCase):
             ("refusal_other", "stops.0.input_digest", 0, "format"),
             ("panic", "stops.0.last_applied", dict(state="none"), "last_action"),
             ("terminal_limit", "stops.0.last_applied.source", 0, "last_action"),
-            ("sourced", "stops.0.last_applied.source.live_name", "", "last_action"),
+            ("sourced", "stops.0.last_sourced.source.live_name", "", "last_action"),
             ("step_error", "stops.0.last_applied.step", 2, "last_action"),
             ("terminal_limit", "stops.0.last_sourced.source", extra, "format"),
             ("terminal_limit", "stops.0.last_sourced.source.id", 0, "last_action"),
@@ -657,3 +657,20 @@ class ReaderTests(unittest.TestCase):
         for count in (0, 64):
             run.rules["repeats"] = count
             self.check_runs([run])
+
+    def test_terminal_source_names(self):
+        for kind in ("terminal_limit", "terminal_halted"):
+            run = synth.Run(self.root, kind, kinds=(kind,), steps=3)
+            stop = run.stops[0]
+            self.assertEqual(stop["last_applied"]["action"], 0)
+            # The other action references the same card. Only the chosen source binds.
+            stop["refs"][2]["live_name"] = "Other"
+            stop["cards"] = sorted(stop["cards"] + ["Other"])
+            self.check_runs([run])
+            for key, value in (("live_name", "Other"), ("name", None)):
+                wrong = copy.deepcopy(run)
+                for field in ("last_applied", "last_sourced"):
+                    wrong.stops[0][field]["source"][key] = value
+                self.check_runs([wrong], ["last_action"])
+            stop.update(refs=[], cards=[], cards_complete=False)
+            self.check_runs([run], ["cards_incomplete"])

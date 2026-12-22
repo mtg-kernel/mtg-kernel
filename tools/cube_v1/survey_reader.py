@@ -526,6 +526,15 @@ def check_game(game, stop, episode, rows, deal, lookup):
         last_action(stop["last_sourced"], sourced, lookup)
         if applied == sourced:
             same(stop["last_applied"], stop["last_sourced"], "last_action", "same action")
+        if kind in ("terminal_limit", "terminal_halted"):
+            choice = stop["last_applied"]
+            src = choice["source"]
+            if src is not None:
+                for ref in stop["refs"]:
+                    if ref["in"] == "menu" and ref["action"] == choice["action"] and ref["role"] == "source":
+                        check(src["name"] == ref["name"] and src["live_name"] == ref["live_name"],
+                              "last_action", "terminal source names")
+                        break
     if kind in UNCERTAIN:
         streams = game["streams"]
         keys(streams, "uniform policy")
