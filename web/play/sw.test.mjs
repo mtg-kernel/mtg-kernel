@@ -42,8 +42,9 @@ function browser() {
       return text === undefined ? undefined : new Response(text);
     },
     async keys() {
-      const names = [...stored.keys()];
       await pause("keys");
+      const names = [...stored.keys()];
+      await pause("names found");
       return names;
     },
     async delete(name) { return stored.delete(name); },
@@ -119,7 +120,7 @@ test("a version keeps a waiting update that left no note", async () => {
 });
 
 test("a version keeps an update that starts while the cleanup runs", async () => {
-  for (const moment of ["match", "keys"]) {
+  for (const moment of ["match", "keys", "names found"]) {
     const { world, a } = await running();
     let finishDownload, installed;
     const download = new Promise(resolve => { finishDownload = resolve; });
@@ -159,6 +160,7 @@ test("a cleanup leaves a download alone, and a download waits for a cleanup", as
   const { world, a } = await running();
   const b = world.worker("b");
   world.meanwhile.addAll = async () => {
+    await a.activate();
     await a.opens();
     throw new Error("offline");
   };
@@ -166,7 +168,7 @@ test("a cleanup leaves a download alone, and a download waits for a cleanup", as
   assert.deepEqual(world.versions(), ["a", "b"], "the failed try leaves its cache behind");
 
   let secondTry;
-  world.meanwhile.keys = () => { secondTry = b.install(); };
+  world.meanwhile["names found"] = () => { secondTry = b.install(); };
   await a.opens();
   await secondTry;
   assert(world.complete("b"));
