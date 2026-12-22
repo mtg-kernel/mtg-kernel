@@ -20,7 +20,7 @@ On iPhone, open the page in Safari and use Share and Add to Home Screen. On Andr
 - A destination only passes quiet priority windows. It stops for a spell or ability on the stack, a battlefield or life change, combat decisions, other required choices, or the first decision at or after the destination. The engine skips a phase if you have no choice there. Tap **Stop** to cancel. The game menu also offers optional mana-only auto-pass. Turn it off to float mana.
 - The game menu lets you exit or concede. An interrupted game can be resumed from the same browser, which keeps one active game and the 100 latest results. Clear history preserves the active game. Clearing site data removes both. If storage is unavailable the page warns that progress only lasts in the tab.
 
-The service worker caches static files under the Play scope. It waits for older tabs to close before replacing a version. A changed engine may no longer be able to replay an older save. If replay fails, the game remains saved until you explicitly end it.
+The service worker caches static files under the Play scope. It waits for older tabs to close before replacing a version, then removes the older files. If the whole browser closed first, they go when Play next opens. A changed engine may no longer be able to replay an older save. If replay fails, the game remains saved until you explicitly end it.
 
 ## Runtime
 

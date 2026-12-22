@@ -18,10 +18,17 @@ self.addEventListener("install", event => {
   })());
 });
 
+// Only the version in charge calls this. A newer version that is installing or
+// waiting has files here too, so leave everything until it takes over.
+async function removeOldFiles() {
+  const keys = await caches.keys();
+  if (self.registration.installing || self.registration.waiting) return;
+  await Promise.all(keys.filter(name => name.startsWith(prefix) && name !== key).map(name => caches.delete(name)));
+}
+
 self.addEventListener("activate", event => {
   event.waitUntil((async () => {
-    const keys = await caches.keys();
-    await Promise.all(keys.filter(name => name.startsWith(prefix) && name !== key).map(name => caches.delete(name)));
+    await removeOldFiles();
     await self.clients.claim();
   })());
 });
@@ -29,5 +36,8 @@ self.addEventListener("activate", event => {
 self.addEventListener("fetch", event => {
   const request = event.request;
   if (request.method !== "GET" || !files.includes(request.url)) return;
+  // WebKit can put a waiting version in charge after a full browser restart
+  // without an activate event, so check again whenever Play opens.
+  if (request.mode === "navigate") event.waitUntil(removeOldFiles());
   event.respondWith((async () => (await (await caches.open(key)).match(request)) || fetch(request))());
 });
