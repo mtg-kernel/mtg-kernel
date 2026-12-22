@@ -379,6 +379,32 @@ fn issue1724_a_morph_spell_and_its_creature_look_the_same_to_the_opponent() {
     });
 }
 
+/// An ability or a target can refer to an object that is gone. The creature is
+/// hidden as itself and as the spell that it was, but not as an earlier
+/// permanent with the same card, which was revealed when it left (708.9).
+#[test]
+fn issue1724_an_earlier_permanent_of_a_hidden_card_keeps_its_name() {
+    for blind in SEATS {
+        let looker = blind.opponent();
+        let mut play = morph_spell(blind, "Exalted Angel");
+        play.settle(looker);
+        let count = play.state.objects.get(play.card).zone_change_count;
+        for (viewer, zone, count, hidden) in [
+            (blind, Zone::Battlefield, count, true),
+            (blind, Zone::Stack, count - 1, true),
+            (blind, Zone::Battlefield, count - 1, false),
+            (looker, Zone::Battlefield, count, false),
+            (looker, Zone::Stack, count - 1, false),
+        ] {
+            assert_eq!(
+                hidden_name_at(&play.state, viewer, play.card, zone, count),
+                hidden.then_some("Face-down creature"),
+                "{viewer:?}, {zone:?}, {count}"
+            );
+        }
+    }
+}
+
 #[test]
 fn issue1724_countering_a_morph_spell_does_not_name_it() {
     check(&["Exalted Angel", "Birchlore Rangers"], |blind, card| {
