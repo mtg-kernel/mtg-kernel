@@ -124,10 +124,12 @@ pub(crate) const R1_SAME_NAME_HAND_DETAIL: &str =
 pub(crate) const R1_SAME_NAME_HAND_REVEAL_DETAIL: &str =
     "a live reference names an earlier incarnation of a revealed name in the opponent's hand (reveal rule only)";
 
-/// R2's detail when an export of a game with a copy on a permanent could tell
-/// two equal cards apart ([`lost_equal_card_v1`]).
+/// R2's detail when an export of a game with a copy on a permanent, or with
+/// life paid for a spell ([`unseen_or_waiting_payment_v1`]), could tell two
+/// equal cards apart ([`lost_equal_card_v1`]).
 pub(crate) const R2_LOST_EQUAL_CARD_DETAIL: &str =
-    "one of two equal cards has left the viewer's sight in a game with a copy on a permanent";
+    "one of two equal cards has left the viewer's sight in a game with a copy on a permanent \
+     or with life paid for a spell";
 
 fn refuse(code: RefusalCodeV1, detail: impl Into<String>) -> ExportErrorV1 {
     ExportErrorV1::refuse(code, detail)
@@ -946,6 +948,17 @@ fn live_life_payments_v1(
     links
 }
 
+/// Whether X life was paid for a spell that still waits, or that the viewer
+/// had not seen before its cast.
+fn unseen_or_waiting_payment_v1(state: &GameState, projection: &ProjectionV1) -> bool {
+    use crate::event::CommittedEvent as E;
+    let kinds = [crate::event_history_v1::EventKindV1::CastLifeXPaidV1];
+    let mut payments = state.engine.event_history.of_kinds_v2(&kinds);
+    payments.any(|(at, event)| {
+        matches!(event, E::CastLifeXPaidV1 { spell, .. } if !projection.tracked_across(*spell, at))
+    }) || !live_life_payments_v1(state, projection).is_empty()
+}
+
 /// The exported state of one viewer at one decision.
 pub(crate) fn export_v1(
     input: &ExportInputV1<'_>,
@@ -1325,7 +1338,10 @@ fn export_versioned(
             .revealed
             .clone_from(&evidence.possible_eventless_moves);
     }
-    if copy_record_field_v1(state).is_some()
+    // Version 1 refuses all these games, with or without equal cards.
+    if visibility_v2
+        && (copy_record_field_v1(state).is_some()
+            || unseen_or_waiting_payment_v1(state, &projection))
         && lost_equal_card_v1(state, &projection, input.decklists)
     {
         return Err(refuse(RefusalCodeV1::R2, R2_LOST_EQUAL_CARD_DETAIL));
@@ -2294,10 +2310,7 @@ fn export_versioned(
                 )),
                 ClassV1::Event(e) | ClassV1::Record(e) => {
                     if let ClassV1::Event(e) = r.class {
-                        let item = projection.event_items[e];
-                        let seen = projection.tracked_after(o, item)
-                            && item > 0
-                            && projection.tracked_after(o, item - 1);
+                        let seen = projection.tracked_across(o, e);
                         // The cast makes a spell that cost X life public right
                         // after its payment. As in the cast receipt, a viewer
                         // who had not seen the card gets an unnamed tombstone.
@@ -3158,24 +3171,33 @@ fn copy_record_field_v1(state: &GameState) -> Option<&'static str> {
 /// Whether the viewer has lost sight of a card that has an equal one in its
 /// owner's decklist. For some cards the game keeps an entry after they have
 /// left, such as the name chosen for Pithing Needle, but replaces it when the
-/// same card is played again. In a game with a copy, an export would then tell
-/// the viewer which of the two cards was played. No basic land has such an
-/// entry.
+/// same card is played again. An export would then tell the viewer which of
+/// the two cards was played. A basic land has no such entry, unless it has
+/// been a copy. Then all lands of its name count, because a refusal for just
+/// that one land would tell it apart from the others.
 fn lost_equal_card_v1(
     state: &GameState,
     projection: &ProjectionV1,
     decklists: [&[u16]; 2],
 ) -> bool {
     use crate::card_def::{Supertype, CARD_DEFS};
+    let saved = state.standard_v1.iter();
+    let copies = saved.flat_map(|saved| saved.saved_copy_printings_v1());
+    let were_copies: BTreeSet<&str> = copies
+        .map(|(host, ..)| card_name(own_card_v1(state, host)))
+        .collect();
     state.objects.iter().any(|(id, object)| {
         let spans = &projection.objects[id.0 as usize].spans;
         if !spans.iter().any(|s| s.end.is_some_and(|end| !end.split)) {
             return false;
         }
         let card = &CARD_DEFS[usize::from(own_card_v1(state, id))];
+        if card.supertypes.contains(&Supertype::Basic) && !were_copies.contains(card.name) {
+            return false;
+        }
         let deck = decklists[object.owner.index()];
         let equal = deck.iter().filter(|&&other| card_name(other) == card.name);
-        !card.supertypes.contains(&Supertype::Basic) && equal.count() > 1
+        equal.count() > 1
     })
 }
 
