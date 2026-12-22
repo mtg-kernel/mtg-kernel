@@ -1008,3 +1008,347 @@ fn a_later_ability_and_type_change_overrides_a_ghost_vacuum_spirit() {
     assert!(has_subtype(&state, angler, Subtype::Elk));
     assert!(!has_subtype(&state, angler, Subtype::Spirit));
 }
+
+// ---- Records about a permanent that phases out ----------------------------------
+
+/// #1542. A permanent that phases out and back in is the same permanent
+/// (702.26d): Alpine Moon keeps its name and its timestamp. While it is away
+/// it has no effect (702.26b).
+mod phasing {
+    use super::*;
+    use mtg_kernel::state::object_is_phased_out;
+
+    const SEATS: [PlayerId; 2] = [P0, P1];
+    const TAR_PIT: &str = "Creeping Tar Pit";
+    const VOLCANIC: &str = "Volcanic Island";
+
+    /// `player`'s first main phase.
+    fn main_of(player: PlayerId) -> GameState {
+        let mut state = islands();
+        state.active_player = player;
+        state.priority_player = player;
+        state
+    }
+
+    /// Plays on to the first main phase of `player`, whose turn it isn't.
+    /// Nobody may be asked for anything on the way.
+    fn next_main(state: &mut GameState, player: PlayerId) {
+        assert_ne!(state.active_player, player);
+        run_until(
+            state,
+            |state| state.active_player == player && state.step == Step::Main1,
+            |_, decision| match decision {
+                Decision::CastSpellOrPass { .. }
+                | Decision::DeclareAttackers { .. }
+                | Decision::DeclareBlockers { .. } => None,
+                other => panic!("unexpected choice: {other:?}"),
+            },
+        );
+        settled(state);
+    }
+
+    /// Gives `player` priority on the empty stack.
+    fn priority_of(state: &mut GameState, player: PlayerId) {
+        next(state);
+        if state.priority_player != player {
+            act(state, Action::Pass);
+            next(state);
+        }
+        assert_eq!(state.priority_player, player);
+        assert!(state.stack.is_empty());
+    }
+
+    /// `player`'s Liquimetal Coating makes `object` an artifact this turn.
+    fn make_artifact(state: &mut GameState, player: PlayerId, object: ObjectId) {
+        let coating = put(state, player, "Liquimetal Coating", Zone::Battlefield);
+        priority_of(state, player);
+        activate(state, coating, 0, &[Target::Object(object)]);
+        settled(state);
+        assert!(has_type(state, object, CardType::Artifact));
+    }
+
+    /// `player` phases `object` out with Vision Charm, once Liquimetal Coating
+    /// has made it an artifact if it isn't one.
+    fn phase_out(state: &mut GameState, player: PlayerId, object: ObjectId) {
+        if !has_type(state, object, CardType::Artifact) {
+            make_artifact(state, player, object);
+        }
+        let charm = put(state, player, "Vision Charm", Zone::Hand);
+        priority_of(state, player);
+        pool(state, player, &[ManaColor::U], 0);
+        cast_mode(state, charm, 2, &[Target::Object(object)]);
+        settled(state);
+        assert!(object_is_phased_out(state, object));
+    }
+
+    /// `object` phases in as `owner`'s next turn begins.
+    fn phases_in(state: &mut GameState, owner: PlayerId, object: ObjectId) {
+        next_main(state, owner);
+        assert!(!object_is_phased_out(state, object));
+        assert_eq!(zone(state, object), Zone::Battlefield);
+    }
+
+    /// `owner` returns `object` to their hand with Boomerang Basics.
+    fn bounce(state: &mut GameState, owner: PlayerId, object: ObjectId) {
+        let basics = put(state, owner, "Boomerang Basics", Zone::Hand);
+        pool(state, owner, &[ManaColor::U], 0);
+        cast(state, basics, &[Target::Object(object)]);
+        settled(state);
+        assert_eq!(zone(state, object), Zone::Hand);
+    }
+
+    /// Answers the pending question for `moon`'s name with `land`.
+    fn name(state: &mut GameState, owner: PlayerId, moon: ObjectId, land: &str) {
+        match settle(state) {
+            Some(Decision::ChooseEffectOption { player, source, .. }) => {
+                assert_eq!((player, source), (owner, moon));
+                act(state, Action::ChooseEffectOption(alpine_option(land)));
+            }
+            other => panic!("expected the name choice, got {other:?}"),
+        }
+        settled(state);
+        assert_eq!(alpine_chosen_name(state, moon), Some(land));
+    }
+
+    /// `owner` casts `moon` from the hand and names `land`.
+    fn cast_moon(state: &mut GameState, owner: PlayerId, moon: ObjectId, land: &str) {
+        pool(state, owner, &[ManaColor::R], 0);
+        cast(state, moon, &[]);
+        name(state, owner, moon, land);
+    }
+
+    /// In `owner`'s main phase, the other player's untapped Tar Pit or
+    /// Volcanic Island and `owner`'s Alpine Moon that names it.
+    fn moon_and_land(owner: PlayerId, land: &str) -> (GameState, ObjectId, ObjectId) {
+        let mut state = main_of(owner);
+        let named = put(&mut state, owner.opponent(), land, Zone::Battlefield);
+        let moon = put(&mut state, owner, ALPINE, Zone::Hand);
+        cast_moon(&mut state, owner, moon, land);
+        check_land(&state, named, true);
+        (state, moon, named)
+    }
+
+    /// Whether Alpine Moon affects `land`: it then has no land type and no
+    /// ability of its own, and taps for any color, green for example.
+    fn check_land(state: &GameState, land: ObjectId, affected: bool) {
+        let mut state = state.clone();
+        let player = state.objects.get(land).controller;
+        priority_of(&mut state, player);
+        let taps_for = |color| {
+            let tap = Action::ActivateManaAbilityChoice(land, color);
+            engine::step(&mut state.clone(), tap).is_ok()
+        };
+        assert!(taps_for(ManaColor::U));
+        assert_eq!(taps_for(ManaColor::G), affected);
+        assert!(has_type(&state, land, CardType::Land));
+        if state.objects.get(land).card_def == id(VOLCANIC) {
+            for land_type in [Subtype::Island, Subtype::Mountain] {
+                assert_eq!(has_subtype(&state, land, land_type), !affected);
+            }
+        } else {
+            pool(&mut state, player, &[ManaColor::U, ManaColor::B], 1);
+            assert_eq!(activatable(&mut state, land, 0), !affected);
+        }
+    }
+
+    fn names(state: &GameState) -> usize {
+        read_state(state).map_or(0, |s1g| s1g.alpine_names.len())
+    }
+
+    /// The name stays and no question comes, whichever player's turn the Moon
+    /// phased out in, live and saved while it is away and after it returned.
+    #[test]
+    fn issue1542_alpine_moon_keeps_its_name_while_it_is_phased_out() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for land in [TAR_PIT, VOLCANIC] {
+                let (start, moon, named) = moon_and_land(owner, land);
+                let timestamp = start.objects.get(moon).v4.layer_timestamp;
+                assert!(timestamp.is_some());
+                for turn in SEATS {
+                    let mut state = start.clone();
+                    if turn == other {
+                        next_main(&mut state, other);
+                    }
+                    phase_out(&mut state, other, moon);
+                    for mut game in [state.clone(), restored(&state)] {
+                        check_land(&game, named, false);
+                        if turn == owner {
+                            next_main(&mut game, other);
+                            assert!(object_is_phased_out(&game, moon));
+                            check_land(&game, named, false);
+                        }
+                        // Without the fix this asks for a name again.
+                        phases_in(&mut game, owner, moon);
+                        for game in [restored(&game), game] {
+                            assert_eq!(alpine_chosen_name(&game, moon), Some(land));
+                            assert_eq!(names(&game), 1);
+                            assert_eq!(game.objects.get(moon).v4.layer_timestamp, timestamp);
+                            check_land(&game, named, true);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// A Blood Moon that entered while Alpine Moon was away stays the later
+    /// effect: the land is a Mountain and still taps for any color (613.7). If
+    /// Alpine Moon were the later one, the land would have no land type.
+    #[test]
+    fn issue1542_alpine_moon_returns_older_than_what_entered_meanwhile() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let (mut state, moon, volcanic) = moon_and_land(owner, VOLCANIC);
+            phase_out(&mut state, other, moon);
+            let blood_moon = put(&mut state, owner, "Blood Moon", Zone::Hand);
+            pool(&mut state, owner, &[ManaColor::R], 2);
+            cast(&mut state, blood_moon, &[]);
+            settled(&mut state);
+            assert_eq!(zone(&state, blood_moon), Zone::Battlefield);
+            for mut game in [state.clone(), restored(&state)] {
+                next_main(&mut game, other);
+                phases_in(&mut game, owner, moon);
+                assert!(has_subtype(&game, volcanic, Subtype::Mountain));
+                assert!(!has_subtype(&game, volcanic, Subtype::Island));
+                priority_of(&mut game, other);
+                let green = Action::ActivateManaAbilityChoice(volcanic, ManaColor::G);
+                act(&mut game, green);
+                assert_eq!(mana(&game, other, ManaColor::G), 1);
+            }
+        }
+    }
+
+    /// An Alpine Moon that really leaves and is cast again asks for a new name
+    /// and forgets the old one, also if it was phased out before.
+    #[test]
+    fn issue1542_alpine_moon_that_enters_again_chooses_again() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            for phased in [false, true] {
+                let (mut state, moon, volcanic) = moon_and_land(owner, VOLCANIC);
+                let tar_pit = put(&mut state, other, TAR_PIT, Zone::Battlefield);
+                if phased {
+                    phase_out(&mut state, other, moon);
+                    next_main(&mut state, other);
+                    phases_in(&mut state, owner, moon);
+                }
+                bounce(&mut state, owner, moon);
+                check_land(&state, volcanic, false);
+                cast_moon(&mut state, owner, moon, TAR_PIT);
+                next_main(&mut state, other);
+                for game in [state.clone(), restored(&state)] {
+                    assert_eq!(names(&game), 1);
+                    check_land(&game, volcanic, false);
+                    check_land(&game, tar_pit, true);
+                }
+            }
+        }
+    }
+
+    /// A game saved after the name was already lost can't bring it back. It
+    /// asks once Alpine Moon is there again, as before.
+    #[test]
+    fn issue1542_an_old_save_that_lost_the_name_asks_again() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let (mut state, moon, named) = moon_and_land(owner, TAR_PIT);
+            phase_out(&mut state, other, moon);
+            next_main(&mut state, other);
+            let eternal = state.eternal_v1.as_mut().unwrap();
+            eternal.s1g.alpine_names.clear();
+            let mut game = restored(&state);
+            run_until(
+                &mut game,
+                |game| game.active_player == owner,
+                |_, decision| match decision {
+                    Decision::ChooseEffectOption { .. } => panic!("asked too early"),
+                    _ => None,
+                },
+            );
+            assert!(!object_is_phased_out(&game, moon));
+            name(&mut game, owner, moon, TAR_PIT);
+            check_land(&game, named, true);
+        }
+    }
+
+    /// Sol Ring becomes a copy of Alpine Moon until end of turn and phases out.
+    /// It returns as Sol Ring. A later copy is another ability with a name of
+    /// its own (607.5), so the game asks for that name as before.
+    #[test]
+    fn issue1542_a_later_copy_of_alpine_moon_does_not_take_the_old_name() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = main_of(owner);
+            let saheeli = entered(&mut state, owner, "Saheeli, Sublime Artificer");
+            let ring = put(&mut state, owner, "Sol Ring", Zone::Battlefield);
+            let moon = put(&mut state, owner, ALPINE, Zone::Hand);
+            cast_moon(&mut state, owner, moon, VOLCANIC);
+            let copy_moon = |state: &mut GameState, land| {
+                make_artifact(state, owner, moon);
+                priority_of(state, owner);
+                activate(
+                    state,
+                    saheeli,
+                    0,
+                    &[Target::Object(ring), Target::Object(moon)],
+                );
+                name(state, owner, ring, land);
+            };
+            copy_moon(&mut state, TAR_PIT);
+            phase_out(&mut state, other, ring);
+            for mut game in [state.clone(), restored(&state)] {
+                next_main(&mut game, other);
+                phases_in(&mut game, owner, ring);
+                assert_eq!(game.objects.get(ring).card_def, id("Sol Ring"));
+                assert_eq!(alpine_chosen_name(&game, moon), Some(VOLCANIC));
+                assert_eq!(alpine_chosen_name(&game, ring), None);
+                copy_moon(&mut game, VOLCANIC);
+            }
+        }
+    }
+
+    /// Absorbing Man copies Alpine Moon until its controller's next turn and
+    /// phases out as that copy. It returns as itself and copies Alpine Moon
+    /// again. As before, the game asks for that copy's name, and the land the
+    /// first copy named is free.
+    #[test]
+    fn issue1542_absorbing_man_asks_again_after_it_was_phased_out() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let (mut state, moon, volcanic) = moon_and_land(owner, VOLCANIC);
+            let tar_pit = put(&mut state, other, TAR_PIT, Zone::Battlefield);
+            let man = put(&mut state, owner, "Absorbing Man", Zone::Battlefield);
+            // On to `owner`'s next precombat main phase, where Absorbing Man
+            // becomes a copy that names `land`.
+            let copy_moon = |state: &mut GameState, land| {
+                next_main(state, other);
+                run_until(
+                    state,
+                    |state| {
+                        state.active_player == owner
+                            && state.objects.get(man).card_def == id(ALPINE)
+                    },
+                    |_, decision| match decision {
+                        Decision::ChooseTargets { .. } => {
+                            Some(Action::ChooseTarget(Target::Object(moon)))
+                        }
+                        _ => None,
+                    },
+                );
+                assert_eq!(state.step, Step::Main1);
+                name(state, owner, man, land);
+            };
+            copy_moon(&mut state, TAR_PIT);
+            check_land(&state, tar_pit, true);
+            phase_out(&mut state, other, man);
+            for mut game in [state.clone(), restored(&state)] {
+                check_land(&game, tar_pit, false);
+                copy_moon(&mut game, VOLCANIC);
+                assert_eq!(alpine_chosen_name(&game, moon), Some(VOLCANIC));
+                check_land(&game, tar_pit, false);
+                check_land(&game, volcanic, true);
+            }
+        }
+    }
+}
