@@ -3918,12 +3918,12 @@ pub(crate) fn mana_abilities_active(state: &GameState, object: ObjectId, def: &C
     }
     // A land that Swift Reconfiguration made a Vehicle lost its land types
     // (205.1a) and with them their mana (305.6). The card is asked first,
-    // because that is cheap and enough for every other permanent. If the game
-    // takes the permanent for a card that it isn't, its types prove nothing.
+    // because that is cheap and enough for every other permanent. A copy keeps
+    // its mana for now, see `shows_its_own_front`.
     #[cfg(feature = "eternal-fixtures")]
     if has_basic_land_type(def)
         && !crate::engine::object_has_type(state, object, CardType::Land)
-        && !copies_left_the_wrong_card(state, object)
+        && crate::eternal_legacy_e8a_v1::statics::shows_its_own_front(state, object)
     {
         return false;
     }
@@ -5893,8 +5893,8 @@ pub(crate) fn is_a_copy(state: &GameState, object: ObjectId) -> bool {
         || crate::eternal_cube_c8c_v1::active_copy(state, object)
 }
 
-/// Whether `object` is no copy and still has the definition of a card that it
-/// isn't. When two copies overlap and the earlier one ends first, the later one
+/// Whether `object`, which is no copy now, still has the definition of a card that
+/// it isn't. When two copies overlap and the earlier one ends first, the later one
 /// puts back what the earlier one had made of the permanent (#1211). The game
 /// doesn't correct that, also not when the permanent leaves and comes back. The
 /// first definition recorded for `object`, in this stay or an earlier one, is its
@@ -5913,7 +5913,7 @@ pub(crate) fn copies_left_the_wrong_card(state: &GameState, object: ObjectId) ->
             .objects
             .try_get(object)
             .is_some_and(|live| live.card_def != own)
-    }) && !is_a_copy(state, object)
+    })
 }
 
 /// Recover the physical definition in older, noncast saves without an exile-departure receipt.
