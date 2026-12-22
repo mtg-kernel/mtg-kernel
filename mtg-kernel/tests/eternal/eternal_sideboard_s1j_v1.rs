@@ -6,7 +6,7 @@ use mtg_kernel::card_def::{
     card_id_by_name, CardCapability, CardDef, CardType, Keywords, Subtype, CARD_DEFS,
 };
 use mtg_kernel::engine::{self, Action, Decision};
-use mtg_kernel::event::{self, ProposedEvent};
+use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::policy_surface_v5::{PolicyActionV5, PolicyDecisionV5, PolicySurfaceV5};
@@ -453,7 +453,7 @@ fn walk_scan(
             .apply(
                 &mut next_state,
                 PolicyActionV5::ChooseAttackerInclusion {
-                    actor: P0,
+                    actor: state.active_player,
                     attacker,
                     include,
                 },
@@ -510,4 +510,270 @@ fn the_attacker_scan_offers_exactly_the_answers_that_keep_a_payable_declaration(
     );
     committed.sort();
     assert_eq!(committed, expected, "every payable declaration, once");
+}
+
+// ---- Issue 1521: an Aura's mana pays the cost to attack ------------------------------
+
+const GROWTH: &str = "Wild Growth";
+
+/// `player`'s first declaration of attackers, with `anglers` Gurmag Anglers
+/// that can attack into one Archon of Absolution. The player's lands are a
+/// Forest, which carries Wild Growth if `growth`, and then `bare` more
+/// Forests. Returns the first Forest and the Anglers.
+fn growth_attack(
+    player: PlayerId,
+    growth: bool,
+    bare: usize,
+    anglers: usize,
+) -> (GameState, ObjectId, Vec<ObjectId>) {
+    let mut state = islands();
+    state.active_player = player;
+    state.priority_player = player;
+    let forest = put(&mut state, player, "Forest", Zone::Battlefield);
+    if growth {
+        // The Aura is cast, so its attachment is the engine's own.
+        let aura = put(&mut state, player, GROWTH, Zone::Hand);
+        pool(&mut state, player, &[ManaColor::G], 0);
+        act(&mut state, Action::CastSpell(aura));
+        match next(&mut state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(forest)));
+            }
+            other => panic!("expected targets, got {other:?}"),
+        }
+        act(&mut state, Action::ChooseTarget(Target::Object(forest)));
+        settled(&mut state);
+        let link = state.objects.get(aura).v4.attached_to;
+        assert_eq!(link.map(|link| link.object), Some(forest));
+    }
+    for _ in 0..bare {
+        put(&mut state, player, "Forest", Zone::Battlefield);
+    }
+    let anglers: Vec<ObjectId> = (0..anglers)
+        .map(|_| put(&mut state, player, ANGLER, Zone::Battlefield))
+        .collect();
+    put(&mut state, player.opponent(), ARCHON, Zone::Battlefield);
+    assert_eq!(attackers_of(&mut state, player), anglers);
+    assert_eq!(tapped(&state, player, "Forest"), 0);
+    assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+    (state, forest, anglers)
+}
+
+/// `state` as it is and as it reloads from a save.
+fn live_and_reloaded(state: &GameState) -> [GameState; 2] {
+    let copy = restored(state);
+    assert_eq!(copy.state_hash(), state.state_hash());
+    [state.clone(), copy]
+}
+
+/// Checks a declaration of `attackers` committed from `before`: exactly
+/// those creatures attack, then each of `lands` is tapped once for {G} with
+/// Wild Growth's {G} after `forest`'s, and `left` green mana remains.
+fn check_attack(
+    before: &GameState,
+    paid: &GameState,
+    attackers: &[ObjectId],
+    lands: &[ObjectId],
+    forest: ObjectId,
+    left: u8,
+) {
+    let player = before.active_player;
+    assert!(paid.engine.halted.is_none());
+    assert!(paid.engine.combat.attackers_declared);
+    assert_eq!(paid.engine.combat.attackers, attackers);
+    let green = || CommittedEvent::ManaAdded {
+        player,
+        colors: vec![ManaColor::G],
+    };
+    let mut expected: Vec<CommittedEvent> = attackers
+        .iter()
+        .map(|&object| CommittedEvent::Tap { object })
+        .collect();
+    for &object in lands {
+        expected.extend([CommittedEvent::Tap { object }, green()]);
+        if object == forest {
+            expected.push(green());
+        }
+    }
+    let start = before.engine.event_history.len();
+    let events: Vec<CommittedEvent> = paid
+        .engine
+        .event_history
+        .range_v2(start..)
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                CommittedEvent::Tap { .. } | CommittedEvent::ManaAdded { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    assert_eq!(events, expected, "attackers {attackers:?}");
+    for &object in &paid.players[player.index()].battlefield {
+        assert_eq!(
+            paid.objects.get(object).tapped,
+            attackers.contains(&object) || lands.contains(&object),
+            "attackers {attackers:?}, at {object:?}"
+        );
+    }
+    let mut pool = [0; 6];
+    pool[ManaColor::G.pool_index()] = left;
+    assert_eq!(paid.players[player.index()].mana_pool, pool);
+    assert_eq!(restored(paid).state_hash(), paid.state_hash());
+}
+
+/// Declares `attackers` by answering the policy surface's attacker scan,
+/// each answer taken from the menu that step offers.
+fn declare_by_scan(state: &GameState, attackers: &[ObjectId]) -> GameState {
+    let mut state = state.clone();
+    let mut surface = PolicySurfaceV5::new();
+    while !state.engine.combat.attackers_declared {
+        let decision = surface.next_decision(&mut state).unwrap();
+        let PolicyDecisionV5::AttackerInclusion {
+            player, attacker, ..
+        } = decision
+        else {
+            panic!("the scan ended without a declaration: {decision:?}");
+        };
+        assert_eq!(player, state.active_player);
+        let answer = PolicyActionV5::ChooseAttackerInclusion {
+            actor: player,
+            attacker,
+            include: attackers.contains(&attacker),
+        };
+        let offered = policy_legal_action_candidates_v5(&decision, &surface, &state)
+            .unwrap()
+            .into_iter()
+            .any(|candidate| candidate.policy_action == answer);
+        assert!(offered, "the menu leaves out {answer:?}");
+        surface.apply(&mut state, answer).unwrap();
+    }
+    state
+}
+
+/// The engine accepts exactly the declarations in `legal`, each step of the
+/// scan offers exactly the answers one of them keeps, and the scan commits
+/// each of them once.
+fn check_scan(state: &GameState, creatures: &[ObjectId], mut legal: Vec<Vec<ObjectId>>) {
+    legal.sort();
+    let mut accepted: Vec<Vec<ObjectId>> = subsets(creatures)
+        .filter(|declaration| declare(state, declaration).is_ok())
+        .collect();
+    accepted.sort();
+    assert_eq!(accepted, legal);
+    let mut committed = Vec::new();
+    walk_scan(
+        state,
+        &PolicySurfaceV5::new(),
+        &legal,
+        Vec::new(),
+        creatures,
+        &mut committed,
+    );
+    committed.sort();
+    assert_eq!(committed, legal, "every payable declaration, once");
+}
+
+#[test]
+fn issue1521_no_attacker_or_one_attacker_leaves_the_mana_it_does_not_owe() {
+    for player in [P0, P1] {
+        let (state, forest, anglers) = growth_attack(player, true, 0, 2);
+        for state in live_and_reloaded(&state) {
+            // No attacker costs nothing: the Forest stays untapped.
+            for paid in [declare(&state, &[]).unwrap(), declare_by_scan(&state, &[])] {
+                check_attack(&state, &paid, &[], &[], forest, 0);
+            }
+            // One attacker costs {1} of the two mana the Forest's tap makes.
+            for &angler in &anglers {
+                let alone = [angler];
+                for paid in [
+                    declare(&state, &alone).unwrap(),
+                    declare_by_scan(&state, &alone),
+                ] {
+                    check_attack(&state, &paid, &alone, &[forest], forest, 1);
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1521_one_forest_with_wild_growth_pays_for_both_attackers() {
+    for player in [P0, P1] {
+        let (state, forest, anglers) = growth_attack(player, true, 0, 2);
+        for state in live_and_reloaded(&state) {
+            let paid = declare(&state, &anglers).unwrap();
+            check_attack(&state, &paid, &anglers, &[forest], forest, 0);
+        }
+    }
+}
+
+#[test]
+fn issue1521_the_attacker_scan_offers_all_four_attacks() {
+    for player in [P0, P1] {
+        let (state, forest, anglers) = growth_attack(player, true, 0, 2);
+        let [first, second] = anglers[..] else {
+            unreachable!()
+        };
+        for state in live_and_reloaded(&state) {
+            let paid = declare_by_scan(&state, &anglers);
+            check_attack(&state, &paid, &anglers, &[forest], forest, 0);
+            let legal = vec![vec![], vec![first], vec![second], vec![first, second]];
+            check_scan(&state, &anglers, legal);
+        }
+    }
+}
+
+#[test]
+fn issue1521_wild_growth_adds_only_one_mana_to_the_payment() {
+    // Three attackers cost {3}, and the one Forest's tap makes two mana.
+    for player in [P0, P1] {
+        let (state, _, anglers) = growth_attack(player, true, 0, 3);
+        for state in live_and_reloaded(&state) {
+            assert!(declare(&state, &anglers).is_err());
+            let legal = subsets(&anglers)
+                .filter(|declaration| declaration.len() <= 2)
+                .collect();
+            check_scan(&state, &anglers, legal);
+        }
+    }
+}
+
+#[test]
+fn issue1521_a_bare_forest_still_refuses_the_pair() {
+    for player in [P0, P1] {
+        let (state, _, anglers) = growth_attack(player, false, 0, 2);
+        let [first, second] = anglers[..] else {
+            unreachable!()
+        };
+        for state in live_and_reloaded(&state) {
+            assert!(declare(&state, &anglers).is_err());
+            check_scan(&state, &anglers, vec![vec![], vec![first], vec![second]]);
+        }
+    }
+}
+
+#[test]
+fn issue1521_two_forests_keep_the_payment_they_had() {
+    // The ordinary plan already pays {2} with both Forests, so it stays,
+    // and Wild Growth's mana is left over.
+    for player in [P0, P1] {
+        let (state, forest, anglers) = growth_attack(player, true, 1, 2);
+        let lands: Vec<ObjectId> = state.players[player.index()]
+            .battlefield
+            .iter()
+            .copied()
+            .filter(|&object| state.objects.get(object).card_def == id("Forest"))
+            .collect();
+        assert_eq!((lands.len(), lands[0]), (2, forest));
+        for state in live_and_reloaded(&state) {
+            for paid in [
+                declare(&state, &anglers).unwrap(),
+                declare_by_scan(&state, &anglers),
+            ] {
+                check_attack(&state, &paid, &anglers, &lands, forest, 1);
+            }
+        }
+    }
 }
