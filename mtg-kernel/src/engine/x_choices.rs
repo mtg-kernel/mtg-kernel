@@ -210,9 +210,10 @@ mod full_pool_tests {
     use super::*;
     use crate::policy_observation_v6::tests::{put, ready_state_for};
     use crate::rl::{ActionSemanticV1, PlayerSeatV1};
-    use ManaColor::G;
+    use ManaColor::{G, U};
 
-    fn enchant(state: &mut GameState, land: ObjectId, name: &str) {
+    /// A Utopia Sprawl adds `color`, a Wild Growth always adds green.
+    fn enchant(state: &mut GameState, land: ObjectId, name: &str, color: ManaColor) {
         let controller = state.objects.get(land).controller;
         let aura = put(state, controller, name, Zone::Battlefield);
         let link = &mut state.objects.get_mut(aura).v4;
@@ -220,7 +221,7 @@ mod full_pool_tests {
             object: land,
             zone_change_count: 0,
         });
-        link.chosen_color = (name == "Utopia Sprawl").then_some(G);
+        link.chosen_color = (name == "Utopia Sprawl").then_some(color);
         state.objects.get_mut(land).attachments.push(aura);
     }
 
@@ -233,12 +234,13 @@ mod full_pool_tests {
         (values, CHECKED.get())
     }
 
-    /// `player` chooses how often to replicate a Stream of Thought, with
-    /// `green` floating. Each of the `lands` has some copies of an Aura that
-    /// adds green, and Academy makes three blue.
+    /// `player` chooses how often to replicate a Stream of Thought, with some
+    /// mana of one color floating. Each of the `lands` has some copies of an
+    /// Aura, and Academy makes a blue for each of the `artifacts`.
     fn replicating_stream(
         player: PlayerId,
-        green: u8,
+        (color, floating): (ManaColor, u8),
+        artifacts: usize,
         lands: &[(&str, &str, usize)],
     ) -> (GameState, ObjectId) {
         let mut state = ready_state_for(player);
@@ -252,14 +254,14 @@ mod full_pool_tests {
         for &(name, aura, count) in lands {
             let land = put(&mut state, player, name, Zone::Battlefield);
             for _ in 0..count {
-                enchant(&mut state, land, aura);
+                enchant(&mut state, land, aura, color);
             }
         }
-        for _ in 0..3 {
+        for _ in 0..artifacts {
             put(&mut state, player, "Myr Enforcer", Zone::Battlefield);
         }
         let stream = put(&mut state, player, "Stream of Thought", Zone::Hand);
-        state.players[player.index()].mana_pool[G.pool_index()] = green;
+        state.players[player.index()].mana_pool[color.pool_index()] = floating;
         issue_and_step_for_test(&mut state, Action::CastSpell(stream)).unwrap();
         issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Player(opponent)))
             .unwrap();
@@ -275,10 +277,14 @@ mod full_pool_tests {
             ("Tolarian Academy", "Wild Growth", 3),
         ];
         for player in [PlayerId::P0, PlayerId::P1] {
-            // With 100 green there is room for every trigger, and the menu
-            // checks from the top down to the first count that can be paid.
-            for (green, counts, checks) in [(255, &[0, 2][..], 256), (100, &[0, 1, 2][..], 254)] {
-                let (mut state, stream) = replicating_stream(player, green, &lands);
+            // The menu checks from the top down to the first count that the
+            // usual search can pay. With 100 green there is room for every
+            // trigger, and that is all. With 255 it goes down to zero, and
+            // then checks each of the other counts by itself.
+            for (green, counts, checks) in
+                [(255, &[0, 2][..], 256 + 255), (100, &[0, 1, 2][..], 254)]
+            {
+                let (mut state, stream) = replicating_stream(player, (G, green), 3, &lands);
                 let option_count = u16::try_from(counts.len()).unwrap();
                 assert_eq!(
                     advance_until_decision(&mut state),
@@ -331,7 +337,7 @@ mod full_pool_tests {
         for player in [PlayerId::P0, PlayerId::P1] {
             let mut lands = vec![("Island", "Wild Growth", 0); 18];
             lands.push(("Tolarian Academy", "Wild Growth", 254));
-            let (mut state, stream) = replicating_stream(player, 20, &lands);
+            let (mut state, stream) = replicating_stream(player, (G, 20), 3, &lands);
             assert_eq!(
                 advance_until_decision(&mut state),
                 Decision::ChooseEffectOption {
@@ -346,8 +352,65 @@ mod full_pool_tests {
                 offered(|| staged_x_options_v1(Stage::Cast(&state, def, pending)))
             });
             assert_eq!(counts, [0, 1, 2, 3, 4, 5, 6, 7, 8, 10]);
-            assert_eq!(checks, 256);
+            // Down to ten, and then each of the other counts.
+            assert_eq!(checks, 246 + 255);
             assert!(usual < 1_000, "{usual}");
+        }
+    }
+
+    /// Six or seven replicates leave too much blue for Academy's Sprawls, and
+    /// can't be paid without Academy. To find that out, the search would try
+    /// the eight floating blue and the seven Towers in every order.
+    #[test]
+    fn issue1413_replicate_menu_leaves_out_a_count_whose_search_is_too_long() {
+        let mut lands = vec![("Tolarian Academy", "Utopia Sprawl", 254)];
+        lands.extend([("Urza's Tower", "Abundant Growth", 1); 7]);
+        lands.extend([
+            ("Urza's Mine", "Abundant Growth", 0),
+            ("Urza's Power Plant", "Abundant Growth", 0),
+        ]);
+        let counts = [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13];
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let (mut live, stream) = replicating_stream(player, (U, 8), 23, &lands);
+            let decision = Decision::ChooseEffectOption {
+                player,
+                source: stream,
+                option_count: 12,
+            };
+            assert_eq!(advance_until_decision(&mut live), decision);
+            let mut loaded: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&live).unwrap()).unwrap();
+            assert_eq!(advance_until_decision(&mut loaded), decision);
+            for state in [&live, &loaded] {
+                let pending = state.engine.pending_cast.as_ref().unwrap();
+                let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
+                let ((found, checks), [usual, payer_sets, symbol_steps]) =
+                    crate::mana::count_work(|| {
+                        offered(|| staged_x_options_v1(Stage::Cast(state, def, pending)))
+                    });
+                assert_eq!(found, counts);
+                // Down to thirteen, and then each of the other counts.
+                assert_eq!(checks, 243 + 255);
+                // Six and seven each stop at the limit, without a last try.
+                assert!((2 * 16_384..40_000).contains(&usual), "{usual}");
+                assert_eq!((payer_sets, symbol_steps), (0, 0));
+                for count in [6, 7] {
+                    let mut chosen = pending.clone();
+                    chosen.set_selected_x_v59(count);
+                    assert!(validate_pending_cast(state, &chosen).is_err(), "{count}");
+                }
+                // The counts around them, and the highest one, can be paid.
+                for (option, count) in [(5, 5), (6, 8), (11, 13)] {
+                    let mut paid = state.clone();
+                    issue_and_step_for_test(&mut paid, Action::ChooseEffectOption(option)).unwrap();
+                    let pending = paid.engine.pending_cast.as_ref().unwrap();
+                    assert_eq!(pending.selected_x_v59(), Some(count));
+                    let next = advance_until_decision(&mut paid);
+                    assert!(!matches!(next, Decision::Halted { .. }), "{next:?}");
+                    assert!(paid.engine.pending_cast.is_none());
+                    assert!(paid.stack.iter().any(|item| item.source == stream));
+                }
+            }
         }
     }
 
@@ -365,7 +428,7 @@ mod full_pool_tests {
             for growths in 8..=15 {
                 let land = put(&mut state, player, "Island", Zone::Battlefield);
                 for _ in 0..growths {
-                    enchant(&mut state, land, "Wild Growth");
+                    enchant(&mut state, land, "Wild Growth", G);
                 }
                 lands.push(land);
             }

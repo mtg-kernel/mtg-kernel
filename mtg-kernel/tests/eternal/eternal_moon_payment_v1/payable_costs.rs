@@ -1219,6 +1219,66 @@ fn issue1411_companion_never_counts_a_treasure_that_already_left() {
     }
 }
 
+/// Puts a Wild Growth on `land` without casting it.
+fn attach_growth(state: &mut GameState, actor: PlayerId, land: ObjectId) {
+    let growth = put(state, actor, "Wild Growth", Zone::Battlefield);
+    state.objects.get_mut(growth).v4.attached_to = Some(mtg_kernel::state::ObjectLinkV4 {
+        object: land,
+        zone_change_count: 0,
+    });
+    state.objects.get_mut(land).attachments.push(growth);
+}
+
+/// Ramosian Rally taps a creature instead of paying its mana cost, and
+/// Trinisphere still asks for three mana. The creature is chosen after the
+/// offer, and nothing checks that the other permanents can pay without it.
+#[test]
+fn issue1413_rally_offers_no_creature_whose_mana_it_needs() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let rally = put(&mut state, actor, "Ramosian Rally", Zone::Hand);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Trinisphere",
+            Zone::Battlefield,
+        );
+        let plains = [254, 2, 2].map(|growths| {
+            let land = put(&mut state, actor, "Plains", Zone::Battlefield);
+            for _ in 0..growths {
+                attach_growth(&mut state, actor, land);
+            }
+            land
+        });
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        // Only the last two Plains and the Elves leave room for all the
+        // green, so a player who taps the Elves could not pay any more.
+        from_priority(state.clone(), actor, |game, _| {
+            assert!(!castable(game, rally));
+            reject_tap(game, Action::CastSpell(rally));
+        });
+        // The usual search finds those three once the first Plains is tapped.
+        // Then Rally is offered as before, and tapping the Enforcer works.
+        state.objects.get_mut(plains[0]).tapped = true;
+        from_priority(state, actor, |game, _| {
+            act(game, Action::CastSpell(rally));
+            match next(game) {
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert!(candidates.contains(&enforcer));
+                }
+                other => panic!("expected a creature to tap, got {other:?}"),
+            }
+            act(game, Action::ChooseCostTarget(enforcer));
+            assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+            assert_eq!(game.stack.last().unwrap().source, rally);
+            for paid in [plains[1], plains[2], elves, enforcer] {
+                assert!(game.objects.get(paid).tapped);
+            }
+        });
+    }
+}
+
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
 fn issue1413_known_limitation_march_never_skips_a_land_that_fills_the_pool() {
@@ -1234,13 +1294,7 @@ fn issue1413_known_limitation_march_never_skips_a_land_that_fills_the_pool() {
         let plains = [128, 64, 64, 64].map(|growths| {
             let land = put(&mut state, actor, "Plains", Zone::Battlefield);
             for _ in 0..growths {
-                let growth = put(&mut state, actor, "Wild Growth", Zone::Battlefield);
-                state.objects.get_mut(growth).v4.attached_to =
-                    Some(mtg_kernel::state::ObjectLinkV4 {
-                        object: land,
-                        zone_change_count: 0,
-                    });
-                state.objects.get_mut(land).attachments.push(growth);
+                attach_growth(&mut state, actor, land);
             }
             land
         });
