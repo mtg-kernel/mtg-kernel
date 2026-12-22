@@ -2404,6 +2404,16 @@ fn donor_def_and_face_match(
     }
     let same_incarnation = live.zone == crate::state::Zone::Battlefield
         && live.zone_change_count == donor.zone_change_count;
+    // Whether `donor` can have been `card_def` at `at`, if it is `shows` now. It
+    // had that definition once (`link_could_have_card_def`). If it is another
+    // one now, a copy without a receipt gave it that, and has ended since.
+    let shown_before = |shows: u16, shows_face: u8| {
+        if shows == card_def {
+            reconstruct_face_at_entry(state, donor.object, shows_face, at) == Some(face_index)
+        } else {
+            unrecorded_copy_possible(state, donor)
+        }
+    };
     if same_incarnation
         && !crate::standard_cards_v1::active_aegis_copy(state, donor.object)
         && !crate::eternal_legacy_e7a_v1::active_copy(state, donor.object)
@@ -2415,16 +2425,10 @@ fn donor_def_and_face_match(
             else {
                 return false;
             };
-            if saved.card_def != card_def
-                || reconstruct_face_at_entry(state, donor.object, saved.face_index, at)
-                    != Some(face_index)
-            {
+            if !shown_before(saved.card_def, saved.face_index) {
                 return false;
             }
-        } else if live.card_def != card_def
-            || reconstruct_face_at_entry(state, donor.object, live.v4.face_index, at)
-                != Some(face_index)
-        {
+        } else if !shown_before(live.card_def, live.v4.face_index) {
             return false;
         }
     }
@@ -4216,21 +4220,13 @@ pub(crate) fn validate_completed_copy(
                 if !crate::eternal_cube_c8c_v1::active_copy(state, copy.copied.source)
                     && !has_unexpired_absorbing_before(state, donor_link, entry)
                 {
-                    if saved.card_def != copy.copied.card_def {
-                        return false;
-                    }
                     let mut saved_mods = saved.prev_mods.clone().unwrap_or_default();
                     if crate::eternal_vintage_v1::active_copy(state, copy.copied.source) {
                         saved_mods.added_artifact = true;
                     }
-                    if (mods != &saved_mods && !maybe_covered)
-                        || reconstruct_face_at_entry(
-                            state,
-                            copy.copied.source,
-                            saved.face_index,
-                            entry,
-                        ) != Some(face_index)
-                    {
+                    // `donor_def_and_face_match` has compared the card and its
+                    // face.
+                    if mods != &saved_mods && !maybe_covered {
                         return false;
                     }
                 }
