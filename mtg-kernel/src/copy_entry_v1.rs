@@ -2043,18 +2043,25 @@ fn link_could_have_card_def(state: &GameState, link: ObjectLinkV4, card_def: u16
 }
 
 /// Whether a copy effect without a receipt can have covered Saheeli's copy on
-/// `link`: Assimilation Aegis's, or that of an ability `link` had itself. Such
-/// a copy of a card of the same name shows none of the values Saheeli's has.
+/// `link`: that of an ability `link` had itself, Assimilation Aegis's, or that
+/// of Curie, whose ability Agatha's Soul Cauldron can lend. An Aegis or a Curie
+/// counts anywhere in the game, also if it is a copy of something else now.
+/// Such a copy of a card of the same name shows none of the values Saheeli's
+/// has.
 fn unrecorded_copy_possible(state: &GameState, link: ObjectLinkV4) -> bool {
-    [
-        "Thespian's Stage",
-        "Shifting Woodland",
-        "Curie, Emergent Intelligence",
-    ]
-    .iter()
-    .any(|name| link_had_name(state, link, name))
-        || card_id_by_name("Assimilation Aegis")
-            .is_some_and(|aegis| state.objects.iter().any(|(_, live)| live.card_def == aegis))
+    let in_game = |name: &str| {
+        card_id_by_name(name).is_some_and(|card| {
+            state.objects.iter().any(|(object, live)| {
+                live.card_def == card
+                    || crate::standard_cards_v1::printing_beneath_copies(state, object) == card
+            })
+        })
+    };
+    ["Thespian's Stage", "Shifting Woodland"]
+        .iter()
+        .any(|name| link_had_name(state, link, name))
+        || in_game("Assimilation Aegis")
+        || in_game("Curie, Emergent Intelligence")
 }
 
 #[allow(clippy::too_many_arguments)]

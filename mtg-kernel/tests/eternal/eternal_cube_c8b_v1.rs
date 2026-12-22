@@ -3581,6 +3581,207 @@ fn cube_copies_metamorph_copies_a_covered_saheeli_copy() {
     }
 }
 
+/// Reanimate returns `actor`'s Phyrexian Metamorph as a copy of `model`.
+fn metamorph_returns_as(state: &mut GameState, actor: PlayerId, model: ObjectId) -> ObjectId {
+    let metamorph = put(state, actor, "Phyrexian Metamorph", Zone::Graveyard);
+    let reanimate = put(state, actor, "Reanimate", Zone::Hand);
+    pool(state, actor, &[ManaColor::B], 0);
+    cast(state, reanimate, &[Target::Object(metamorph)]);
+    settle_choosing(state, model);
+    assert_eq!(zone(state, metamorph), Zone::Battlefield);
+    assert_eq!(
+        state.objects.get(metamorph).card_def,
+        state.objects.get(model).card_def
+    );
+    metamorph
+}
+
+/// `actor`'s main phase. Saheeli made their Myr Enforcer a copy of a prototyped
+/// Golem. Returns Saheeli, the Enforcer and the Golem.
+fn enforcer_as_prototyped_golem(actor: PlayerId) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let (mut state, saheeli) = with_saheeli(actor);
+    let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+    let golem = cast_prototyped_golem(&mut state, actor);
+    saheeli_copies(&mut state, saheeli, enforcer, golem);
+    is_prototyped_golem(&state, enforcer);
+    (state, saheeli, enforcer, golem)
+}
+
+/// An Assimilation Aegis covers Saheeli's copy with a full Golem, and Metamorph
+/// copies that. On the next turn Saheeli makes the Aegis itself a Myr Enforcer,
+/// so no permanent shows an Aegis. The save still loads.
+#[test]
+fn cube_copies_metamorph_stays_a_golem_after_the_aegis_became_a_copy() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli, enforcer, _) = enforcer_as_prototyped_golem(actor);
+        let full = "Boulderbranch Golem";
+        let full = put(&mut state, actor.opponent(), full, Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, full);
+        equip_aegis(&mut state, actor, aegis, enforcer, full);
+        is_full_golem(&state, enforcer);
+        let metamorph = metamorph_returns_as(&mut state, actor, enforcer);
+        to_next_main(&mut state, actor);
+        let model = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, aegis, model);
+        live_and_reloaded(state, |state| {
+            next(state);
+            assert_eq!(state.objects.get(aegis).card_def, id("Myr Enforcer"));
+            assert_eq!(state.objects.get(enforcer).card_def, id("Myr Enforcer"));
+            is_full_golem(state, metamorph);
+        });
+    }
+}
+
+/// Agatha's Soul Cauldron exiled a Curie and lends her ability to the Myr
+/// Enforcer that Saheeli made a prototyped Golem. With it the Enforcer exiles
+/// that Golem and becomes a full one, which Metamorph copies. The Enforcer
+/// itself was never Curie. The save loads.
+#[test]
+fn cube_copies_metamorph_copies_what_curies_lent_ability_made() {
+    for actor in [P0, P1] {
+        let (mut state, _, enforcer, golem) = enforcer_as_prototyped_golem(actor);
+        let cauldron = "Agatha's Soul Cauldron";
+        let cauldron = put(&mut state, actor, cauldron, Zone::Battlefield);
+        let curie = "Curie, Emergent Intelligence";
+        let curie = put(&mut state, actor.opponent(), curie, Zone::Graveyard);
+        activate(&mut state, cauldron, 0, &[Target::Object(curie)]);
+        settle_choosing(&mut state, enforcer);
+        assert_eq!(zone(&state, curie), Zone::Exile);
+        assert_eq!(state.objects.get(enforcer).counters.plus1_plus1, 1);
+
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        let mut lent = priority(&mut state).1;
+        lent.retain(|&(object, _)| object == enforcer);
+        assert_eq!(lent.len(), 1, "{lent:?}");
+        act(&mut state, Action::ActivateAbility(enforcer, lent[0].1));
+        settle_choosing(&mut state, golem);
+        assert_eq!(zone(&state, golem), Zone::Exile);
+        is_golem(&state, enforcer, (7, 6), 7, 0);
+        let metamorph = metamorph_returns_as(&mut state, actor, enforcer);
+        live_and_reloaded(state, |state| {
+            next(state);
+            is_full_golem(state, metamorph);
+            to_next_main(state, actor);
+            is_golem(state, enforcer, (7, 6), 7, 0);
+            is_full_golem(state, metamorph);
+        });
+    }
+}
+
+/// Saheeli makes Mind Stone a copy of a Thespian's Stage that is an artifact
+/// this turn. The Stone uses the Stage's ability on another Stage, so it is one
+/// without Saheeli's exception, and Metamorph copies it. The save loads, also
+/// after the turn.
+#[test]
+fn cube_copies_metamorph_copies_a_stage_copy_over_saheelis() {
+    for actor in [P0, P1] {
+        let stage = "Thespian's Stage";
+        let (mut state, saheeli) = with_saheeli(actor);
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        let model = put(&mut state, actor, stage, Zone::Battlefield);
+        coating_targets(&mut state, actor, model);
+        saheeli_copies(&mut state, saheeli, stone, model);
+        assert!(has_type(&state, stone, CardType::Artifact));
+        let other = put(&mut state, actor.opponent(), stage, Zone::Battlefield);
+        pool(&mut state, actor, &[], 2);
+        activate(&mut state, stone, 0, &[Target::Object(other)]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(stone).card_def, id(stage));
+        assert!(!has_type(&state, stone, CardType::Artifact));
+        coating_targets(&mut state, actor, stone);
+        let metamorph = metamorph_returns_as(&mut state, actor, stone);
+        live_and_reloaded(state, |state| {
+            next(state);
+            shows(state, actor, metamorph, stage);
+            to_next_main(state, actor);
+            shows(state, actor, metamorph, stage);
+            assert_eq!(state.objects.get(stone).card_def, id(stage));
+            assert!(!has_type(state, stone, CardType::Artifact));
+        });
+    }
+}
+
+/// The same with Shifting Woodland, whose ability makes the Stone a copy of a
+/// Woodland card in the graveyard. After the turn the Stone is itself again.
+#[test]
+fn cube_copies_metamorph_copies_a_woodland_copy_over_saheelis() {
+    for actor in [P0, P1] {
+        let woodland = "Shifting Woodland";
+        let (mut state, saheeli) = with_saheeli(actor);
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        let model = put(&mut state, actor, woodland, Zone::Battlefield);
+        coating_targets(&mut state, actor, model);
+        saheeli_copies(&mut state, saheeli, stone, model);
+        assert!(has_type(&state, stone, CardType::Artifact));
+        let card = put(&mut state, actor, woodland, Zone::Graveyard);
+        put(&mut state, actor, "Baleful Strix", Zone::Graveyard);
+        put(&mut state, actor, "Lightning Bolt", Zone::Graveyard);
+        woodland_becomes(&mut state, actor, stone, card);
+        assert!(!has_type(&state, stone, CardType::Artifact));
+        coating_targets(&mut state, actor, stone);
+        let metamorph = metamorph_returns_as(&mut state, actor, stone);
+        live_and_reloaded(state, |state| {
+            next(state);
+            shows(state, actor, metamorph, woodland);
+            to_next_main(state, actor);
+            shows(state, actor, metamorph, woodland);
+            shows(state, actor, stone, "Mind Stone");
+        });
+    }
+}
+
+/// Metamorph copies the Enforcer that Saheeli made Llanowar Elves, with her
+/// exception. A save changed to say that it had none is refused if no copy
+/// effect can have covered hers. With an Aegis anywhere in the game it loads.
+#[test]
+fn cube_copies_load_refuses_a_metamorph_without_saheelis_exception() {
+    for (actor, aegis) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| [false, true].map(|aegis| (actor, aegis)))
+    {
+        let (mut state, saheeli) = with_saheeli(actor);
+        if aegis {
+            put(&mut state, actor, "Assimilation Aegis", Zone::Library);
+        }
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, enforcer, elves);
+        let metamorph = metamorph_returns_as(&mut state, actor, enforcer);
+        next(&mut state);
+        let mut save = serde_json::to_value(&state).unwrap();
+        let load = |save: &Value| {
+            let mut loaded: GameState = serde_json::from_value(save.clone()).unwrap();
+            engine::advance_until_decision(&mut loaded)
+        };
+        assert!(matches!(load(&save), Decision::CastSpellOrPass { .. }));
+
+        let mut receipts = 0;
+        for event in save["engine"]["event_history"].as_array_mut().unwrap() {
+            let Some(entry) = event.get_mut("MeddlingMageEntryV1") else {
+                continue;
+            };
+            for row in ["NoncastCopyPrepared", "MetamorphCopied"] {
+                if let Some(row) = entry["journal"].get_mut(row) {
+                    let copy = row["copy"].as_object_mut().unwrap();
+                    let values = copy.remove("values").unwrap();
+                    assert_eq!(values["mods"]["added_artifact"], true);
+                    receipts += 1;
+                }
+            }
+        }
+        assert_eq!(receipts, 2);
+        let mods = &mut save["eternal_v1"]["c8b"]["copy_mods"];
+        let mods = mods.as_array_mut().unwrap();
+        let rows = mods.len();
+        mods.retain(|row| row[0]["object"] != metamorph.0);
+        assert_eq!(mods.len() + 1, rows);
+        let decision = load(&save);
+        let loads = matches!(decision, Decision::CastSpellOrPass { .. });
+        let refused = matches!(decision, Decision::Halted { .. });
+        assert_eq!((loads, refused), (aegis, !aegis), "{actor:?}: {decision:?}");
+    }
+}
+
 /// A prototyped Golem that was phased out for a turn is still prototyped, also
 /// if Saheeli's copy ended while it was away.
 #[test]
