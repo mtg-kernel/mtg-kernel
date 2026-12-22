@@ -3091,7 +3091,7 @@ fn decision_source(d: &Decision) -> Option<ObjectId> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// An effect purpose's leaf is its kind plus stable fields: the same for
@@ -3296,6 +3296,119 @@ mod tests {
                 let (row, graph) = encode(&mut state);
                 assert_eq!(row, None, "{actor:?}, {name}: paid once");
                 assert!(!graph.debug.unwrap().node_names.contains(&ability));
+            }
+        }
+    }
+
+    /// Urza's Saga after its first chapter, as a copy of `original` until the
+    /// end of the turn: Liquimetal Coating makes it an artifact, Saheeli makes
+    /// the copy, and Tuktuk Rubblefort gives it haste. It can still use the
+    /// chapter's "{T}: Add {C}" (#1651).
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) fn saga_as_copy_of(
+        state: &mut GameState,
+        actor: PlayerId,
+        original: ObjectId,
+    ) -> ObjectId {
+        use crate::policy_observation_v6::tests::put;
+        use crate::state::Target;
+        let saga = put(state, actor, "Urza's Saga", Zone::Hand);
+        let coating = put(state, actor, "Liquimetal Coating", Zone::Battlefield);
+        put(state, actor, "Tuktuk Rubblefort", Zone::Battlefield);
+        let saheeli = put(state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        for color in [ManaColor::C, ManaColor::U, ManaColor::R] {
+            state.players[actor.index()].mana_pool[color.pool_index()] = 1;
+        }
+        for (action, targets) in [
+            (Action::PlayLand(saga), vec![]),
+            (Action::ActivateAbility(coating, 0), vec![saga]),
+            (Action::CastSpell(saheeli), vec![]),
+            (Action::ActivateAbility(saheeli, 0), vec![saga, original]),
+        ] {
+            let mut targets = targets.into_iter().map(Target::Object);
+            engine::issue_and_step_for_test(state, action).unwrap();
+            loop {
+                let next = match engine::advance_until_decision(state) {
+                    Decision::ChooseTargets { .. } => Action::ChooseTarget(targets.next().unwrap()),
+                    Decision::ChooseEffectTargets { .. } => {
+                        Action::ChooseEffectTarget(targets.next().unwrap())
+                    }
+                    Decision::CastSpellOrPass { .. }
+                        if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
+                    {
+                        break;
+                    }
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    other => panic!("{actor:?}: {other:?}"),
+                };
+                engine::issue_and_step_for_test(state, next).unwrap();
+            }
+            assert_eq!(targets.next(), None);
+        }
+        let live = state.objects.get(saga);
+        assert_eq!(live.card_def, state.objects.get(original).card_def);
+        assert!(!live.tapped);
+        assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+        saga
+    }
+
+    /// Urza's Saga keeps its first chapter's tap as a copy of a Scion or
+    /// Spawn. Its mana action names that tap while it can be tapped, and the
+    /// copied sacrifice afterwards (#1651).
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1651_a_kept_tap_has_its_own_ability_node() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for name in ["Eldrazi Scion Token", "Eldrazi Spawn Token"] {
+                let mut state = ready_state_for(actor);
+                let token = put(&mut state, actor, name, Zone::Battlefield);
+                let saga = saga_as_copy_of(&mut state, actor, token);
+                let label = format!("{actor:?}, {name}");
+                // The leaves of the ability that `source`'s mana action names.
+                let leaves = |state: &mut GameState, source: ObjectId| {
+                    let decision = PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+                        engine::advance_until_decision(state),
+                    ));
+                    let candidates =
+                        crate::rl::core_policy_action_candidates_v5(&decision, state).unwrap();
+                    let row = candidates
+                        .iter()
+                        .position(|candidate| {
+                            matches!(
+                                &candidate.semantic,
+                                ActionSemanticV1::ActivateManaAbility { source: card, .. }
+                                    if card.arena_id == source.0
+                            )
+                        })
+                        .unwrap_or_else(|| panic!("{label}: not offered"));
+                    let surface = PolicySurfaceV5::new();
+                    let graph =
+                        encode_decision_v1(state, &surface, actor, &decision, &candidates, true)
+                            .unwrap_or_else(|| panic!("{label}: no graph"));
+                    let CandidateV1::Node(node) = graph.candidates[row] else {
+                        panic!("{label}: {:?}", graph.candidates[row]);
+                    };
+                    let names = &graph.debug.as_ref().unwrap().node_names;
+                    let edges = graph.edge_parent.iter().zip(&graph.edge_child);
+                    edges
+                        .filter(|(&parent, _)| parent == node as i32)
+                        .map(|(_, &child)| names[child as usize].clone())
+                        .collect::<Vec<_>>()
+                };
+                let tap = String::from("{T}: Add {C}.");
+                let sacrifice = format!("{name}#mana:C");
+                for (source, uses, not) in [(saga, &tap, &sacrifice), (token, &sacrifice, &tap)] {
+                    let found = leaves(&mut state, source);
+                    assert!(found.contains(uses), "{label}: {found:?}");
+                    assert!(!found.contains(not), "{label}: {found:?}");
+                }
+                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(saga))
+                    .unwrap();
+                assert!(state.objects.get(saga).tapped, "{label}");
+                let found = leaves(&mut state, saga);
+                assert!(found.contains(&sacrifice), "{label}: {found:?}");
+                assert!(!found.contains(&tap), "{label}: {found:?}");
             }
         }
     }

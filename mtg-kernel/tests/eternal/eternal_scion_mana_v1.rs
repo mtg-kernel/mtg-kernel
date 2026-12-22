@@ -10,9 +10,10 @@ use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
+use mtg_kernel::priority_action_windows_v1::SeatPriorityWindowsV1;
 use mtg_kernel::rl::legal_action_candidates_v1;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
-use mtg_kernel::surface_v2::{SurfaceAction, SurfaceDecision};
+use mtg_kernel::surface_v2::{HarnessSurfaceV2, SurfaceAction, SurfaceDecision};
 
 const SCION: &str = "Eldrazi Scion Token";
 const SPAWN: &str = "Eldrazi Spawn Token";
@@ -385,6 +386,61 @@ fn issue1651_a_tapped_saga_that_copies_a_scion_is_sacrificed() {
                 assert_eq!(game.battlefield(name), [token], "{label}");
                 assert_eq!(game.state.objects.get(saga).zone, Zone::Graveyard);
                 game.refuse(action);
+            }
+        }
+    }
+}
+
+/// With 254 colorless mana, only the Saga's tap beside Badgermole Cub makes
+/// the {G} for Llanowar Elves: after the token's sacrifice the pool is full
+/// and the tap doesn't fit. A player who is asked only when mana helps is
+/// asked, whichever of the two is older. Without the Cub nothing helps, and
+/// the window is passed.
+#[test]
+fn issue1651_a_window_opens_for_a_sagas_tap_beside_a_scion() {
+    let green = ManaColor::G.pool_index();
+    for name in [SCION, SPAWN] {
+        for (saga_first, cub) in [(false, true), (true, true), (false, false), (true, false)] {
+            for mut game in games() {
+                let older = (!saga_first).then(|| game.put(name, Zone::Battlefield));
+                let saga = game.put("Urza's Saga", Zone::Hand);
+                let token = older.unwrap_or_else(|| game.put(name, Zone::Battlefield));
+                game.put("Tuktuk Rubblefort", Zone::Battlefield);
+                game.act(Action::PlayLand(saga));
+                game.resolve(saga);
+                game.coat(saga);
+                game.copy_with_saheeli(saga, token);
+                if cub {
+                    game.put("Badgermole Cub", Zone::Battlefield);
+                }
+                let elves = game.put("Llanowar Elves", Zone::Hand);
+                game.set_colorless(254);
+                let label = format!(
+                    "{name}, Saga first {saga_first}, Cub {cub}, {}",
+                    game.label()
+                );
+                assert_eq!(saga.0 < token.0, saga_first, "{label}");
+                let action = Action::ActivateManaAbility(saga);
+                assert_eq!(game.taps(saga), [action.clone()], "{label}");
+                assert!(!game.castable(elves), "{label}");
+
+                let mut surface = HarnessSurfaceV2::new();
+                let rules = [SeatPriorityWindowsV1::ActionWindowsV1; 2];
+                surface.set_action_window_seats_v1(rules).unwrap();
+                let mut later = game.state.clone();
+                let decision = surface.next_decision(&mut later);
+                let asked = later.step == Step::Main1
+                    && matches!(
+                        &decision,
+                        SurfaceDecision::Decision(Decision::CastSpellOrPass { player, .. })
+                            if *player == game.player
+                    );
+                assert_eq!(asked, cub, "{label}: {decision:?}");
+                if cub {
+                    game.act(action);
+                    assert_eq!(game.mana()[green], 1, "{label}");
+                    assert!(game.castable(elves), "{label}");
+                }
             }
         }
     }
