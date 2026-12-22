@@ -570,3 +570,708 @@ fn phyrexian_processor_that_paid_nothing_makes_minions_that_die() {
         "a 0/0 Minion dies"
     );
 }
+
+// ---- Records about a permanent that phases out ----------------------------------
+
+/// #1573. A permanent that phases out and back in is the same permanent: its
+/// counters stay, and the choices made for it as it entered are not made again
+/// (702.26d). While it is phased out it is treated as though it does not exist
+/// (702.26b).
+mod records_survive_phasing {
+    use super::*;
+    use mtg_kernel::state::ObjectLinkV4;
+    use mtg_kernel::{
+        eternal_pauper_e8b_v1 as e8b, eternal_premodern_p2a_v1 as p2a,
+        eternal_premodern_p2b_v1 as p2b, eternal_premodern_p2d_v1 as p2d,
+        eternal_premodern_p3b_v1 as p3b,
+    };
+
+    const SEATS: [PlayerId; 2] = [P0, P1];
+    /// The first option of "unless you pay": paying.
+    const PAY: Action = Action::ChooseEffectOption(0);
+
+    /// `player`'s first main phase.
+    fn main_of(player: PlayerId) -> GameState {
+        let mut state = islands();
+        state.active_player = player;
+        state.priority_player = player;
+        state
+    }
+
+    fn phased_out(state: &GameState, object: ObjectId) -> bool {
+        mtg_kernel::state::object_is_phased_out(state, object)
+    }
+
+    /// Plays on to `player`'s next first main phase. `answer` replies to the
+    /// choices it knows. Priority is passed, nobody attacks or blocks, and any
+    /// other choice fails the test.
+    fn play_to_main(
+        state: &mut GameState,
+        player: PlayerId,
+        mut answer: impl FnMut(&GameState, &Decision) -> Option<Action>,
+    ) {
+        let mut turn_ended = state.active_player != player;
+        for _ in 0..1000 {
+            let decision = next(state);
+            turn_ended |= state.active_player != player;
+            if turn_ended
+                && state.active_player == player
+                && state.step == Step::Main1
+                && matches!(decision, Decision::CastSpellOrPass { .. })
+                && state.stack.is_empty()
+                && state.engine.pending_triggers.is_empty()
+            {
+                return;
+            }
+            let action = answer(state, &decision).unwrap_or_else(|| match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+                Decision::OrderTriggers { pending, .. } => {
+                    Action::OrderTriggers((0..pending.len()).collect())
+                }
+                other => panic!("unexpected choice: {other:?}"),
+            });
+            act(state, action);
+        }
+        panic!("{player:?} never reached their main phase");
+    }
+
+    /// The same, when nobody may be asked for anything.
+    fn to_main_of(state: &mut GameState, player: PlayerId) {
+        play_to_main(state, player, |_, _| None);
+    }
+
+    /// Passes until `player` has priority.
+    fn priority_of(state: &mut GameState, player: PlayerId) {
+        for _ in 0..4 {
+            match next(state) {
+                Decision::CastSpellOrPass { player: holder, .. } if holder == player => return,
+                Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+                other => panic!("expected priority, got {other:?}"),
+            }
+        }
+        panic!("{player:?} never had priority");
+    }
+
+    /// `player` phases `object` out: a creature with Talon Gates of Madara, an
+    /// artifact with Vision Charm, and anything else with Vision Charm once
+    /// Liquimetal Coating has made it an artifact.
+    fn phase_out(state: &mut GameState, player: PlayerId, object: ObjectId) {
+        if has_type(state, object, CardType::Artifact) {
+            phase_out_with_charm(state, player, object);
+        } else if has_type(state, object, CardType::Creature) {
+            phase_out_with_gates(state, player, object);
+        } else {
+            let coating = put(state, player, "Liquimetal Coating", Zone::Battlefield);
+            priority_of(state, player);
+            act(state, Action::ActivateAbility(coating, 0));
+            choose_target(state, Target::Object(object));
+            settled(state);
+            phase_out_with_charm(state, player, object);
+        }
+        settled(state);
+        assert!(phased_out(state, object));
+    }
+
+    /// "Target artifact phases out."
+    fn phase_out_with_charm(state: &mut GameState, player: PlayerId, artifact: ObjectId) {
+        let charm = put(state, player, "Vision Charm", Zone::Hand);
+        priority_of(state, player);
+        pool(state, player, &[ManaColor::U], 0);
+        act(state, Action::CastSpell(charm));
+        match next(state) {
+            Decision::ChooseSpellMode { legal_modes, .. } => {
+                assert!(legal_modes.contains(&2));
+                act(state, Action::ChooseSpellMode(2));
+            }
+            other => panic!("expected Vision Charm's modes, got {other:?}"),
+        }
+        choose_target(state, Target::Object(artifact));
+    }
+
+    /// Talon Gates enters from the hand for {4}, and its trigger phases the
+    /// creature out.
+    fn phase_out_with_gates(state: &mut GameState, player: PlayerId, creature: ObjectId) {
+        let gates = put(state, player, "Talon Gates of Madara", Zone::Hand);
+        priority_of(state, player);
+        pool(state, player, &[], 4);
+        act(state, Action::ActivateAbility(gates, 0));
+        for _ in 0..60 {
+            match next(state) {
+                Decision::ChooseTargets { .. } => choose_target(state, Target::Object(creature)),
+                _ if phased_out(state, creature) => return,
+                Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+                other => panic!("unexpected choice: {other:?}"),
+            }
+        }
+        panic!("the creature never phased out");
+    }
+
+    /// Saves and reloads the game, plays the same stretch in both copies, and
+    /// checks that they are still the same game.
+    fn live_and_reloaded(mut live: GameState, play: impl Fn(&mut GameState)) {
+        next(&mut live);
+        let mut reloaded = restored(&live);
+        assert!(live == reloaded, "the reload changed the game");
+        play(&mut live);
+        play(&mut reloaded);
+        assert_eq!(next(&mut live), next(&mut reloaded));
+        assert!(live == reloaded, "the reloaded game went another way");
+        assert_eq!(live.state_hash(), reloaded.state_hash());
+    }
+
+    /// `owner`'s opponent phases `object` out in `owner`'s turn, so that it is
+    /// away during the opponent's whole turn, or in their own. `check` starts
+    /// in the opponent's main phase, before the untap step it returns in.
+    fn phased_out_in_each_turn(
+        start: &GameState,
+        owner: PlayerId,
+        object: ObjectId,
+        check: impl Fn(&mut GameState),
+    ) {
+        let other = owner.opponent();
+        for turn in [owner, other] {
+            let mut state = start.clone();
+            if state.active_player != turn {
+                to_main_of(&mut state, turn);
+            }
+            phase_out(&mut state, other, object);
+            live_and_reloaded(state, |game| {
+                if turn == owner {
+                    to_main_of(game, other);
+                }
+                assert!(phased_out(game, object));
+                check(game);
+            });
+        }
+    }
+
+    /// `object` phases in as `owner`'s next turn begins, and nobody is asked
+    /// for anything on the way to the main phase.
+    fn phases_in(state: &mut GameState, owner: PlayerId, object: ObjectId) {
+        to_main_of(state, owner);
+        assert!(!phased_out(state, object));
+        assert_eq!(zone(state, object), Zone::Battlefield);
+    }
+
+    /// `owner` returns `object` to their hand with Boomerang Basics. That is a
+    /// real departure, unlike phasing out.
+    fn bounce(state: &mut GameState, owner: PlayerId, object: ObjectId) {
+        let basics = put(state, owner, "Boomerang Basics", Zone::Hand);
+        pool(state, owner, &[ManaColor::U], 0);
+        cast(state, basics, &[Target::Object(object)]);
+        settled(state);
+        assert_eq!(zone(state, object), Zone::Hand);
+    }
+
+    /// Fills `player`'s hand up to six cards or more, and returns how many.
+    fn six_cards(state: &mut GameState, player: PlayerId) -> i32 {
+        while state.players[player.index()].hand.len() < 6 {
+            put(state, player, "Forest", Zone::Hand);
+        }
+        i32::try_from(state.players[player.index()].hand.len()).unwrap()
+    }
+
+    // ---- Black Vise ----
+
+    fn cast_vise(state: &mut GameState, owner: PlayerId, vise: ObjectId) {
+        pool(state, owner, &[], 1);
+        cast(state, vise, &[]);
+        settled(state);
+        assert_eq!(zone(state, vise), Zone::Battlefield);
+    }
+
+    /// Position 1. The Vise still knows its chosen player after it phased in.
+    #[test]
+    fn black_vise_still_damages_its_chosen_player_after_phasing_in() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = main_of(owner);
+            let vise = put(&mut state, owner, "Black Vise", Zone::Hand);
+            cast_vise(&mut state, owner, vise);
+            phased_out_in_each_turn(&state, owner, vise, |game| {
+                phases_in(game, owner, vise);
+                assert_eq!(life(game, other), 20);
+                let cards = six_cards(game, other);
+                to_main_of(game, other);
+                // Without the fix it deals no damage, now or later.
+                assert_eq!(life(game, other), 20 - (cards - 4), "{owner:?}");
+                assert_eq!(life(game, owner), 20);
+            });
+        }
+    }
+
+    /// While the Vise is phased out, its chosen player's upkeep passes without
+    /// damage. The next one, with the Vise back, deals it.
+    #[test]
+    fn black_vise_does_nothing_in_an_upkeep_it_is_phased_out_for() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = main_of(owner);
+            let vise = put(&mut state, owner, "Black Vise", Zone::Hand);
+            cast_vise(&mut state, owner, vise);
+            phase_out(&mut state, other, vise);
+            six_cards(&mut state, other);
+            live_and_reloaded(state, |game| {
+                to_main_of(game, other);
+                assert!(phased_out(game, vise));
+                assert_eq!(life(game, other), 20, "phased out");
+                phases_in(game, owner, vise);
+                let cards = six_cards(game, other);
+                to_main_of(game, other);
+                assert_eq!(life(game, other), 20 - (cards - 4), "{owner:?}");
+            });
+        }
+    }
+
+    /// A Vise that phased in, went to its owner's hand and was cast again is a
+    /// new object with one choice, not two.
+    #[test]
+    fn black_vise_cast_again_after_phasing_deals_its_damage_once() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = main_of(owner);
+            let vise = put(&mut state, owner, "Black Vise", Zone::Hand);
+            cast_vise(&mut state, owner, vise);
+            phased_out_in_each_turn(&state, owner, vise, |game| {
+                phases_in(game, owner, vise);
+                bounce(game, owner, vise);
+                cast_vise(game, owner, vise);
+                assert_eq!(p2a::read_state(game).unwrap().vises.len(), 1);
+                let cards = six_cards(game, other);
+                to_main_of(game, other);
+                assert_eq!(life(game, other), 20 - (cards - 4), "{owner:?}");
+            });
+        }
+    }
+
+    // ---- Phyrexian Processor ----
+
+    /// `owner` casts Phyrexian Processor, is asked for `life + 1` amounts and
+    /// pays `amount`.
+    fn cast_processor(state: &mut GameState, owner: PlayerId, processor: ObjectId, amount: u16) {
+        let options = u16::try_from(life(state, owner) + 1).unwrap();
+        pool(state, owner, &[], 4);
+        cast(state, processor, &[]);
+        match settle(state) {
+            Some(Decision::ChooseEffectOption {
+                player,
+                source,
+                option_count,
+            }) => assert_eq!((player, source, option_count), (owner, processor, options)),
+            other => panic!("expected the life payment, got {other:?}"),
+        }
+        act(state, Action::ChooseEffectOption(amount));
+        settled(state);
+        assert_eq!(processor_payment(state, processor), Some(i32::from(amount)));
+    }
+
+    /// The Minion token the Processor's ability makes.
+    fn make_minion(state: &mut GameState, owner: PlayerId, processor: ObjectId) -> ObjectId {
+        pool(state, owner, &[], 4);
+        act(state, Action::ActivateAbility(processor, 0));
+        settled(state);
+        let minion = *state.players[owner.index()].battlefield.last().unwrap();
+        assert_eq!(
+            CARD_DEFS[state.objects.get(minion).card_def as usize].name,
+            "Phyrexian Minion Token"
+        );
+        minion
+    }
+
+    /// Position 2. The payment is not asked again, and the Minions are as big
+    /// as before.
+    #[test]
+    fn phyrexian_processor_keeps_its_payment_through_phasing() {
+        for owner in SEATS {
+            let mut state = main_of(owner);
+            let processor = put(&mut state, owner, "Phyrexian Processor", Zone::Hand);
+            cast_processor(&mut state, owner, processor, 5);
+            phased_out_in_each_turn(&state, owner, processor, |game| {
+                // Without the fix this asks for the payment again.
+                phases_in(game, owner, processor);
+                assert_eq!(processor_payment(game, processor), Some(5), "{owner:?}");
+                assert_eq!(life(game, owner), 15);
+                let minion = make_minion(game, owner, processor);
+                assert_eq!(power_toughness(game, minion), (5, 5));
+            });
+        }
+    }
+
+    /// The Processor that then goes to its owner's hand and is cast again is
+    /// new: it asks again, and its Minions have the new size. The Minion made
+    /// before keeps its own.
+    #[test]
+    fn phyrexian_processor_cast_again_after_phasing_asks_again() {
+        for owner in SEATS {
+            let mut state = main_of(owner);
+            let processor = put(&mut state, owner, "Phyrexian Processor", Zone::Hand);
+            cast_processor(&mut state, owner, processor, 5);
+            phased_out_in_each_turn(&state, owner, processor, |game| {
+                phases_in(game, owner, processor);
+                let old = make_minion(game, owner, processor);
+                bounce(game, owner, processor);
+                cast_processor(game, owner, processor, 2);
+                assert_eq!(life(game, owner), 13, "{owner:?}");
+                let new = make_minion(game, owner, processor);
+                assert_eq!(power_toughness(game, new), (2, 2));
+                assert_eq!(power_toughness(game, old), (5, 5));
+                // The old payment goes with the next turn.
+                to_main_of(game, owner.opponent());
+                assert_eq!(read_state(game).unwrap().payments.len(), 1);
+            });
+        }
+    }
+
+    /// A Minion token's size is recorded for it alone. Without it the token
+    /// is a 0/0 and dies.
+    #[test]
+    fn a_phyrexian_minion_keeps_its_size_through_phasing() {
+        for owner in SEATS {
+            let mut state = main_of(owner);
+            let processor = put(&mut state, owner, "Phyrexian Processor", Zone::Hand);
+            cast_processor(&mut state, owner, processor, 5);
+            let minion = make_minion(&mut state, owner, processor);
+            phased_out_in_each_turn(&state, owner, minion, |game| {
+                phases_in(game, owner, minion);
+                assert_eq!(power_toughness(game, minion), (5, 5), "{owner:?}");
+            });
+        }
+    }
+
+    // ---- Contagion ----
+
+    /// `owner`'s Phyrexian Dreadnought with two -2/-1 counters, in the main
+    /// phase of the opponent who cast Contagion.
+    fn dreadnought_with_counters(owner: PlayerId) -> (GameState, ObjectId) {
+        let other = owner.opponent();
+        let mut state = main_of(other);
+        let dreadnought = put(
+            &mut state,
+            owner,
+            "Phyrexian Dreadnought",
+            Zone::Battlefield,
+        );
+        let contagion = put(&mut state, other, "Contagion", Zone::Hand);
+        pool(&mut state, other, &[ManaColor::B, ManaColor::B], 3);
+        let target = Target::Object(dreadnought);
+        cast(&mut state, contagion, &[target, target]);
+        settled(&mut state);
+        assert_eq!(minus_two_minus_one_counters(&state, dreadnought), 2);
+        assert_eq!(power_toughness(&state, dreadnought), (8, 10));
+        (state, dreadnought)
+    }
+
+    /// Position 3. The counters stay on the Dreadnought.
+    #[test]
+    fn contagions_counters_stay_through_phasing() {
+        for owner in SEATS {
+            let (state, dreadnought) = dreadnought_with_counters(owner);
+            phased_out_in_each_turn(&state, owner, dreadnought, |game| {
+                assert_eq!(minus_two_minus_one_counters(game, dreadnought), 0);
+                phases_in(game, owner, dreadnought);
+                // Without the fix it is a 12/12 again.
+                assert_eq!(
+                    minus_two_minus_one_counters(game, dreadnought),
+                    2,
+                    "{owner:?}"
+                );
+                assert_eq!(power_toughness(game, dreadnought), (8, 10));
+            });
+        }
+    }
+
+    /// A Dreadnought that then goes to its owner's hand and is cast again has
+    /// no counters.
+    #[test]
+    fn contagions_counters_are_gone_once_the_creature_really_leaves() {
+        for owner in SEATS {
+            let (state, dreadnought) = dreadnought_with_counters(owner);
+            phased_out_in_each_turn(&state, owner, dreadnought, |game| {
+                phases_in(game, owner, dreadnought);
+                bounce(game, owner, dreadnought);
+                pool(game, owner, &[], 1);
+                cast(game, dreadnought, &[]);
+                // Its own trigger has yet to resolve here.
+                pass_until(game, |state| zone(state, dreadnought) == Zone::Battlefield);
+                assert_eq!(minus_two_minus_one_counters(game, dreadnought), 0);
+                assert_eq!(power_toughness(game, dreadnought), (12, 12), "{owner:?}");
+            });
+        }
+    }
+
+    // ---- The same check on other cards ----
+
+    /// Lurking Skirge's change has no duration, so it goes on (702.26f).
+    #[test]
+    fn a_lurking_skirge_that_became_a_creature_stays_one_through_phasing() {
+        for owner in SEATS {
+            let mut state = main_of(owner);
+            let skirge = put(&mut state, owner, "Lurking Skirge", Zone::Battlefield);
+            let elves = put(
+                &mut state,
+                owner.opponent(),
+                "Llanowar Elves",
+                Zone::Battlefield,
+            );
+            let bolt = put(&mut state, owner, "Lightning Bolt", Zone::Hand);
+            pool(&mut state, owner, &[ManaColor::R], 0);
+            cast(&mut state, bolt, &[Target::Object(elves)]);
+            settled(&mut state);
+            assert_eq!(power_toughness(&state, skirge), (3, 2));
+            phased_out_in_each_turn(&state, owner, skirge, |game| {
+                phases_in(game, owner, skirge);
+                assert!(has_type(game, skirge, CardType::Creature), "{owner:?}");
+                assert!(!has_type(game, skirge, CardType::Enchantment));
+                assert_eq!(power_toughness(game, skirge), (3, 2));
+            });
+        }
+    }
+
+    /// One card for each of the two modules that keep echo, and the lands that
+    /// pay for it.
+    const ECHO: [(&str, &[ManaColor], u8, &str); 2] = [
+        (
+            "Multani's Acolyte",
+            &[ManaColor::G, ManaColor::G],
+            0,
+            "Forest",
+        ),
+        ("Avalanche Riders", &[ManaColor::R], 3, "Mountain"),
+    ];
+
+    /// `owner` casts a creature with echo that they will be able to pay for.
+    /// Avalanche Riders destroys a Swamp.
+    fn cast_with_echo(
+        owner: PlayerId,
+        (name, colored, colorless, land): (&str, &[ManaColor], u8, &str),
+    ) -> (GameState, ObjectId) {
+        let mut state = main_of(owner);
+        let swamp = put(&mut state, owner.opponent(), "Swamp", Zone::Battlefield);
+        for _ in 0..colored.len() + usize::from(colorless) {
+            put(&mut state, owner, land, Zone::Battlefield);
+        }
+        let creature = put(&mut state, owner, name, Zone::Hand);
+        pool(&mut state, owner, colored, colorless);
+        cast(&mut state, creature, &[]);
+        while let Some(decision) = settle(&mut state) {
+            assert!(matches!(decision, Decision::ChooseTargets { .. }));
+            choose_target(&mut state, Target::Object(swamp));
+        }
+        assert_eq!(zone(&state, creature), Zone::Battlefield);
+        (state, creature)
+    }
+
+    /// The creature came under its controller's control since their last upkeep
+    /// (702.30a), phased out or not: echo is owed at the next one, and once.
+    #[test]
+    fn echo_is_still_owed_once_after_phasing_in() {
+        for card in ECHO {
+            for owner in SEATS {
+                let (state, creature) = cast_with_echo(owner, card);
+                phased_out_in_each_turn(&state, owner, creature, |game| {
+                    let mut asked = 0;
+                    play_to_main(game, owner, |state, decision| match decision {
+                        Decision::ChooseEffectOption { player, .. } => {
+                            assert_eq!(*player, owner);
+                            assert_eq!(state.step, Step::Upkeep);
+                            asked += 1;
+                            Some(PAY)
+                        }
+                        _ => None,
+                    });
+                    // Without the fix nobody asks for it.
+                    assert_eq!(asked, 1, "{} {owner:?}", card.0);
+                    assert_eq!(zone(game, creature), Zone::Battlefield);
+                    to_main_of(game, owner.opponent());
+                    phases_in(game, owner, creature);
+                });
+            }
+        }
+    }
+
+    /// Stasis skips the untap step the creature would phase in during, so it
+    /// is phased out for its controller's upkeep (702.26m). It came under their
+    /// control before that upkeep, so when it is back they owe nothing
+    /// (702.30a). This holds without the fix, and has to go on holding.
+    #[test]
+    fn echo_is_not_owed_after_an_upkeep_the_creature_was_phased_out_for() {
+        for card in ECHO {
+            for owner in SEATS {
+                let other = owner.opponent();
+                let (mut state, creature) = cast_with_echo(owner, card);
+                let stasis = put(&mut state, other, "Stasis", Zone::Battlefield);
+                // This pays for Stasis the first time.
+                put(&mut state, other, "Island", Zone::Battlefield);
+                phase_out(&mut state, other, creature);
+                live_and_reloaded(state, |game| {
+                    play_to_main(game, other, |_, decision| match decision {
+                        Decision::ChooseEffectOption { player, source, .. } => {
+                            assert_eq!((*player, *source), (other, stasis));
+                            Some(PAY)
+                        }
+                        _ => None,
+                    });
+                    to_main_of(game, owner);
+                    assert!(phased_out(game, creature), "the untap step was skipped");
+                    // They decline, or can't pay.
+                    play_to_main(game, other, |_, decision| match decision {
+                        Decision::ChooseEffectOption { player, source, .. } => {
+                            assert_eq!((*player, *source), (other, stasis));
+                            Some(Action::ChooseEffectOption(1))
+                        }
+                        _ => None,
+                    });
+                    assert_ne!(zone(game, stasis), Zone::Battlefield);
+                    phases_in(game, owner, creature);
+                });
+            }
+        }
+    }
+
+    /// Dress Down takes Blastoderm's shroud away, so it can be phased out.
+    #[test]
+    fn fade_counters_stay_through_phasing() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = main_of(owner);
+            let blastoderm = put(&mut state, owner, "Blastoderm", Zone::Hand);
+            pool(&mut state, owner, &[ManaColor::G, ManaColor::G], 2);
+            cast(&mut state, blastoderm, &[]);
+            settled(&mut state);
+            assert_eq!(p2b::statics::fade_counters(&state, blastoderm), 3);
+            let dress = put(&mut state, owner, "Dress Down", Zone::Hand);
+            pool(&mut state, owner, &[ManaColor::U], 1);
+            cast(&mut state, dress, &[]);
+            settled(&mut state);
+            phase_out(&mut state, other, blastoderm);
+            live_and_reloaded(state, |game| {
+                to_main_of(game, other);
+                assert!(phased_out(game, blastoderm));
+                assert_ne!(zone(game, dress), Zone::Battlefield);
+                // Without the fix it has no counter to remove, and is
+                // sacrificed in this upkeep.
+                phases_in(game, owner, blastoderm);
+                assert_eq!(
+                    p2b::statics::fade_counters(game, blastoderm),
+                    2,
+                    "{owner:?}"
+                );
+            });
+        }
+    }
+
+    /// Dystopia's second upkeep adds a second age counter and asks for 2 life.
+    #[test]
+    fn age_counters_stay_through_phasing() {
+        for owner in SEATS {
+            let pay = |_: &GameState, decision: &Decision| match decision {
+                Decision::ChooseEffectOption { player, .. } => {
+                    assert_eq!(*player, owner);
+                    Some(PAY)
+                }
+                _ => None,
+            };
+            let mut state = main_of(owner);
+            let dystopia = put(&mut state, owner, "Dystopia", Zone::Battlefield);
+            to_main_of(&mut state, owner.opponent());
+            play_to_main(&mut state, owner, pay);
+            assert_eq!(life(&state, owner), 19);
+            phased_out_in_each_turn(&state, owner, dystopia, |game| {
+                play_to_main(game, owner, pay);
+                assert_eq!(zone(game, dystopia), Zone::Battlefield);
+                // Without the fix this costs 1 life again.
+                assert_eq!(life(game, owner), 17, "{owner:?}");
+            });
+        }
+    }
+
+    /// The creature types Engineered Plague and Shared Triumph chose as they
+    /// entered. Without the fix the choice is asked for again.
+    #[test]
+    fn a_chosen_creature_type_stays_through_phasing() {
+        for owner in SEATS {
+            for (name, color, colorless, size) in [
+                ("Engineered Plague", ManaColor::B, 2, (4, 4)),
+                ("Shared Triumph", ManaColor::W, 1, (6, 6)),
+            ] {
+                let mut state = main_of(owner);
+                let angler = put(&mut state, owner, "Gurmag Angler", Zone::Battlefield);
+                let enchantment = put(&mut state, owner, name, Zone::Hand);
+                let options = if name == "Shared Triumph" {
+                    p2d::statics::triumph_type_options(&state, owner)
+                } else {
+                    p3b::statics::plague_type_options().to_vec()
+                };
+                let zombie = options
+                    .iter()
+                    .position(|subtype| subtype.same_subtype_as(Subtype::Zombie))
+                    .expect("a Zombie option");
+                pool(&mut state, owner, &[color], colorless);
+                cast(&mut state, enchantment, &[]);
+                assert!(matches!(
+                    settle(&mut state),
+                    Some(Decision::ChooseEffectOption { player, source, .. })
+                        if (player, source) == (owner, enchantment)
+                ));
+                act(
+                    &mut state,
+                    Action::ChooseEffectOption(u16::try_from(zombie).unwrap()),
+                );
+                settled(&mut state);
+                assert_eq!(power_toughness(&state, angler), size, "{name}");
+                phased_out_in_each_turn(&state, owner, enchantment, |game| {
+                    assert_eq!(power_toughness(game, angler), (5, 5), "{name}");
+                    phases_in(game, owner, enchantment);
+                    assert_eq!(power_toughness(game, angler), size, "{name} {owner:?}");
+                });
+            }
+        }
+    }
+
+    /// A depletion land still has its counters, and still taps for mana.
+    #[test]
+    fn depletion_counters_stay_through_phasing() {
+        for owner in SEATS {
+            let mut state = main_of(owner);
+            let land = put(&mut state, owner, "Hickory Woodlot", Zone::Hand);
+            next(&mut state);
+            act(&mut state, Action::PlayLand(land));
+            settled(&mut state);
+            assert_eq!(e8b::depletion_counters(&state, land), 2);
+            phased_out_in_each_turn(&state, owner, land, |game| {
+                phases_in(game, owner, land);
+                // Without the fix it has none and can't be tapped.
+                assert_eq!(e8b::depletion_counters(game, land), 2, "{owner:?}");
+                act(game, Action::ActivateManaAbility(land));
+                assert_eq!(e8b::depletion_counters(game, land), 1);
+                assert_eq!(zone(game, land), Zone::Battlefield);
+            });
+        }
+    }
+
+    /// A Ring-bearer stays one until its player chooses another creature or
+    /// another player gains control of it (701.54a). Phasing out does neither
+    /// (702.26d).
+    #[test]
+    fn a_ring_bearer_is_still_one_after_phasing_in() {
+        for owner in SEATS {
+            let mut state = main_of(owner);
+            let bearer = put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
+            let link = ObjectLinkV4 {
+                object: bearer,
+                zone_change_count: state.objects.get(bearer).zone_change_count,
+            };
+            let ring = &mut state.eternal_v1.get_or_insert_with(Default::default).e8b;
+            ring.ring_levels[owner.index()] = 1;
+            ring.ring_bearers[owner.index()] = Some(link);
+            assert_eq!(e8b::ring_bearer(&state, owner), Some(bearer));
+            phased_out_in_each_turn(&state, owner, bearer, |game| {
+                assert_eq!(e8b::ring_bearer(game, owner), None, "phased out");
+                phases_in(game, owner, bearer);
+                assert_eq!(e8b::ring_bearer(game, owner), Some(bearer), "{owner:?}");
+            });
+        }
+    }
+}
