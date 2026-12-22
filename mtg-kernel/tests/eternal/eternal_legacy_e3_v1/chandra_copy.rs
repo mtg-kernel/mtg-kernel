@@ -1,6 +1,7 @@
 //! A waiting Chandra copies the spell as it was most recently on the stack.
 use super::*;
 use mtg_kernel::effect::EffectOp;
+use mtg_kernel::ids::StackItemId;
 use mtg_kernel::state::StackItem;
 
 fn with_chandra(caster: PlayerId) -> (GameState, ObjectId) {
@@ -145,6 +146,7 @@ fn counterspell_inherits_the_departed_bolt_or_changes_back_to_recall() {
         assert_eq!(trigger.source, chandra);
         assert_eq!(snapshot(trigger), original);
         let frozen = trigger.inline_effect.clone();
+        let at_cast = original.v4.target_contracts[0];
         let counter_id = original.v4.stack_item_id;
         let trigger_id = trigger.v4.stack_item_id;
         let recall_generation = game.objects.get(recall).zone_change_count;
@@ -200,11 +202,12 @@ fn counterspell_inherits_the_departed_bolt_or_changes_back_to_recall() {
                 assert_eq!(state.objects.get(counter).zone, Zone::Stack);
                 if countered {
                     counter_original(state, caster, counter);
-                    // The cast-time contract is well formed and Recall is
-                    // still legal. The last targeting event rules it out.
-                    let mut stale = state.clone();
-                    stale.stack.last_mut().unwrap().inline_effect = frozen.clone();
-                    refuses_copy(&stale);
+                    // An older save kept the target from the cast. It still
+                    // loads and copies that target, which counters Recall.
+                    let mut old = state.clone();
+                    old.stack.last_mut().unwrap().inline_effect = frozen.clone();
+                    copy_choice(&mut old, chandra, counter, at_cast, None, reload);
+                    assert_eq!(old.players[opponent.index()].library.len(), library);
                 }
                 checkpoint(state, reload);
                 copy_choice(
@@ -453,5 +456,270 @@ fn misdirection_cannot_repair_an_already_mismatched_snapshot() {
         );
         assert_eq!(snapshot(&state.stack[1]).v4.target_contracts, [different]);
         refuses_copy(&state);
+    }
+}
+
+/// The permanents that the targeting events of `spell` name, in order.
+fn targeting_rows(state: &GameState, spell: StackItemId) -> Vec<Target> {
+    state
+        .engine
+        .event_history
+        .iter()
+        .filter_map(|event| match event {
+            event::CommittedEvent::Targeted {
+                target,
+                targeting_stack_item,
+                ..
+            } if *targeting_stack_item == spell => Some(Target::Object(*target)),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `actor` takes `original` with Commandeer and answers each target slot.
+fn commandeer(
+    state: &mut GameState,
+    actor: PlayerId,
+    original: ObjectId,
+    targets: [Target; 2],
+    reload: bool,
+) {
+    let spell = put(state, actor, "Commandeer", Zone::Hand);
+    pool(state, actor, &[ManaColor::U; 2], 5);
+    cast(state, spell, &[Target::Object(original)]);
+    for target in targets {
+        let prompt = settle(state);
+        assert!(
+            matches!(
+                &prompt,
+                Some(Decision::ChooseEffectTargets {
+                    player,
+                    source,
+                    legal_targets,
+                    can_finish: false,
+                    ..
+                }) if *player == actor && *source == spell && legal_targets.contains(&target)
+            ),
+            "expected a slot that can take {target:?}, got {prompt:?}"
+        );
+        checkpoint(state, reload);
+        act(state, Action::ChooseEffectTarget(target));
+    }
+    priority(state);
+    assert_eq!(state.objects.get(spell).zone, Zone::Graveyard);
+    checkpoint(state, reload);
+}
+
+/// One change of a stolen spell's two targets.
+struct TwoTargets {
+    name: &'static str,
+    mode: Option<u8>,
+    first: [Target; 2],
+    last: [Target; 2],
+    /// What Commandeer adds to the spell's targeting events.
+    added: Vec<Target>,
+    /// Whether the events show that `first` are not the last targets.
+    first_refused: bool,
+    /// The permanents that the copy destroys.
+    destroyed: Vec<Target>,
+}
+
+#[test]
+fn issue1331_a_stolen_spell_with_two_targets_copies_its_last_targets() {
+    // Kolaghan's Command: discard and destroy, or destroy and deal 2 damage.
+    const DISCARD_DESTROY: Option<u8> = Some(3);
+    const DESTROY_DAMAGE: Option<u8> = Some(5);
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let (mut game, chandra) = with_chandra(caster);
+        let [x, y, z] = [(); 3]
+            .map(|()| Target::Object(put(&mut game, other, "Myr Enforcer", Zone::Battlefield)));
+        for player in [P0, P1] {
+            put(&mut game, player, "Island", Zone::Hand);
+        }
+        let [me, you] = [caster, other].map(Target::Player);
+        let force = |last, added, first_refused, destroyed| TwoTargets {
+            name: "Force of Vigor",
+            mode: None,
+            first: [x, y],
+            last,
+            added,
+            first_refused,
+            destroyed,
+        };
+        let command = |mode, first, last, added, first_refused, destroyed| TwoTargets {
+            name: "Kolaghan's Command",
+            mode,
+            first,
+            last,
+            added,
+            first_refused,
+            destroyed,
+        };
+        for case in [
+            force([y, z], vec![y, z], true, vec![y, z]),
+            // A kept slot is logged again with the changed one.
+            force([x, z], vec![x, z], true, vec![x, z]),
+            // Keeping every target logs nothing.
+            force([x, y], vec![], false, vec![x, y]),
+            // A player has no targeting event, so a change of that slot
+            // alone leaves nothing that rules out the first targets.
+            command(DISCARD_DESTROY, [you, x], [me, x], vec![x], false, vec![x]),
+            command(DISCARD_DESTROY, [you, x], [you, y], vec![y], true, vec![y]),
+            command(DESTROY_DAMAGE, [x, y], [x, you], vec![x], true, vec![x]),
+            // Two slots with one permanent share one event.
+            command(DESTROY_DAMAGE, [x, y], [z, z], vec![z], true, vec![z]),
+            command(DESTROY_DAMAGE, [x, x], [x, x], vec![], false, vec![x]),
+            command(DESTROY_DAMAGE, [x, x], [y, x], vec![y, x], true, vec![y]),
+        ] {
+            check_two_targets(&game, chandra, caster, &case);
+        }
+    }
+}
+
+fn check_two_targets(game: &GameState, chandra: ObjectId, caster: PlayerId, case: &TwoTargets) {
+    let other = caster.opponent();
+    let mut game = game.clone();
+    let original = put(&mut game, caster, case.name, Zone::Hand);
+    if case.mode.is_some() {
+        pool(&mut game, caster, &[ManaColor::B, ManaColor::R], 1);
+    } else {
+        pool(&mut game, caster, &[ManaColor::G; 2], 2);
+    }
+    cast(&mut game, original, &[]);
+    if let Some(mode) = case.mode {
+        assert!(matches!(
+            next(&mut game),
+            Decision::ChooseSpellMode { legal_modes, .. } if legal_modes.contains(&mode)
+        ));
+        act(&mut game, Action::ChooseSpellMode(mode));
+    }
+    for target in case.first {
+        choose_target(&mut game, target);
+    }
+    priority(&mut game);
+    let [row, trigger] = game.stack.as_slice() else {
+        panic!("expected {} and Chandra's trigger", case.name);
+    };
+    assert_eq!(snapshot(trigger), row);
+    assert_eq!(row.targets, case.first);
+    let id = row.v4.stack_item_id;
+    let at_cast = row.v4.target_contracts.clone();
+    let mut rows = targeting_rows(&game, id);
+    rows.extend_from_slice(&case.added);
+    act(&mut game, Action::Pass);
+    compare_replay(game, |state, reload| {
+        commandeer(state, other, original, case.last, reload);
+        assert_eq!(targeting_rows(state, id), rows);
+        let [row, trigger] = state.stack.as_slice() else {
+            panic!("expected {} and Chandra's trigger", case.name);
+        };
+        assert_eq!((row.controller, trigger.controller), (other, caster));
+        assert_eq!(row.targets, case.last);
+        assert_eq!(snapshot(trigger), row);
+        let inherited = row.v4.target_contracts.clone();
+        counter_original(state, caster, original);
+        if case.first_refused {
+            // Only the targets differ from the genuine stolen spell.
+            let mut stale = state.clone();
+            let Some(EffectOp::CopySpellSnapshot { spell }) = &mut stale.stack[0].inline_effect
+            else {
+                panic!("missing Chandra trigger");
+            };
+            spell.targets = case.first.to_vec();
+            spell.v4.target_contracts.clone_from(&at_cast);
+            refuses_copy(&stale);
+        }
+        for _ in case.last {
+            let prompt = settle(state);
+            assert!(
+                matches!(
+                    &prompt,
+                    Some(Decision::ChooseEffectTargets {
+                        player,
+                        source,
+                        selected_count: 0,
+                        min_targets: 0,
+                        max_targets: 1,
+                        can_finish: true,
+                        ..
+                    }) if (*player, *source) == (caster, chandra)
+                ),
+                "expected Chandra's choice for a slot, got {prompt:?}"
+            );
+            let saved = snapshot(state.stack.last().unwrap());
+            assert_eq!((saved.source, saved.controller), (original, other));
+            assert_eq!(saved.targets, case.last);
+            assert_eq!(saved.v4.target_contracts, inherited);
+            checkpoint(state, reload);
+            act(state, Action::FinishEffectSelection);
+        }
+        priority(state);
+        let [copy] = state.stack.as_slice() else {
+            panic!("expected only the copy");
+        };
+        assert!(copy.is_copy);
+        assert_eq!(copy.controller, caster);
+        assert_eq!(copy.targets, case.last);
+        assert_eq!(copy.v4.target_contracts, inherited);
+        let origin = state.objects.get(copy.source).spell_copy_origin.unwrap();
+        assert_eq!((origin.parent, origin.parent_controller), (original, other));
+        checkpoint(state, reload);
+        settled(state);
+        let destroyed: Vec<_> = state.players[other.index()]
+            .graveyard
+            .iter()
+            .filter(|&&card| state.objects.get(card).name == "Myr Enforcer")
+            .map(|&card| Target::Object(card))
+            .collect();
+        assert_eq!(destroyed, case.destroyed);
+        for player in [P0, P1] {
+            let aimed = case.last.contains(&Target::Player(player));
+            let expected = match case.mode {
+                Some(3) if aimed => (20, 0),
+                Some(_) if aimed => (18, 1),
+                _ => (20, 1),
+            };
+            let seat = &state.players[player.index()];
+            assert_eq!((seat.life, seat.hand.len()), expected, "{player:?}");
+        }
+    });
+}
+
+/// Older builds kept the cast-time targets and controller in Chandra's
+/// trigger. Such a save loads once the stolen spell has left the stack.
+#[test]
+fn issue1331_an_older_save_with_a_stolen_spell_still_loads() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let (mut game, chandra, bolt) = bolt_under_chandra(caster);
+        let at_cast = game.stack[1].inline_effect.clone();
+        act(&mut game, Action::Pass);
+        for last in [other, caster] {
+            compare_replay(game.clone(), |state, reload| {
+                redirect(
+                    state,
+                    other,
+                    "Commandeer",
+                    bolt,
+                    Target::Player(last),
+                    reload,
+                );
+                counter_original(state, caster, bolt);
+                state.stack[0].inline_effect.clone_from(&at_cast);
+                assert_eq!(snapshot(&state.stack[0]).controller, caster);
+                checkpoint(state, reload);
+                copy_choice(
+                    state,
+                    chandra,
+                    bolt,
+                    StackTargetContractV4::Player(other),
+                    None,
+                    reload,
+                );
+                assert_eq!(state.players[other.index()].life, 17);
+                assert_eq!(state.players[caster.index()].life, 20);
+            });
+        }
     }
 }
