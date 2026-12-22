@@ -972,7 +972,8 @@ fn try_finish_selection(
         }
         E3ChoiceKindV1::RetargetSpellV1 { spell } => {
             if let Some(&target) = selected.first() {
-                crate::engine::retarget_spell_v1(state, *spell, target)?;
+                let resolving = Some(&continuation.resolving_item);
+                crate::engine::retarget_spell_v1(state, *spell, target, resolving)?;
             }
             Ok(false)
         }
@@ -1394,7 +1395,12 @@ fn try_drive(
             else {
                 return Ok(false);
             };
-            let candidates = crate::engine::spell_retarget_candidates_v1(state, item);
+            // Misdirection itself can be the new target (#1346).
+            let candidates = crate::engine::with_resolving_row_v1(
+                state,
+                &continuation.resolving_item,
+                |state| crate::engine::spell_retarget_candidates_v1(state, item),
+            );
             if candidates.is_empty() {
                 // 115.7a: with no other legal target, the target is unchanged.
                 return Ok(false);

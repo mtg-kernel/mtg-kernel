@@ -1228,6 +1228,11 @@ pub struct EventHistoryV1 {
     /// copies it, deserialization marks the world restored (a legacy
     /// checkpoint without evidence) and a historical prefix has none.
     issuance_v1: crate::step_bound_v1::IssuanceV1,
+    /// The stack row of the resolving spell while the engine holds it off the
+    /// stack and another item there targets it (#1346). Transient like the
+    /// budget: not serialized, hashed, compared or printed, copied by a clone,
+    /// and gone when the resolution ends.
+    held_row_v1: Option<Arc<crate::state::StackItem>>,
 }
 
 /// Transient work budget of one decision-driver call (`step_bound_v1`).
@@ -1454,6 +1459,7 @@ impl EventHistoryV1 {
             metered_prefix: MeteredPrefixSlotV1::default(),
             step_budget_v1: StepBudgetV1::default(),
             issuance_v1: crate::step_bound_v1::IssuanceV1::Unissued,
+            held_row_v1: None,
         }
     }
 
@@ -1693,6 +1699,17 @@ impl EventHistoryV1 {
         std::mem::take(&mut self.step_budget_v1)
     }
 
+    /// The resolving spell's row, if it is held for its targeters.
+    #[inline]
+    pub(crate) fn held_row_v1(&self) -> Option<&Arc<crate::state::StackItem>> {
+        self.held_row_v1.as_ref()
+    }
+
+    #[inline]
+    pub(crate) fn set_held_row_v1(&mut self, row: Option<Arc<crate::state::StackItem>>) {
+        self.held_row_v1 = row;
+    }
+
     /// The issuance evidence of this world (`step_bound_v1`).
     #[inline]
     pub(crate) fn issuance_v1(&self) -> &crate::step_bound_v1::IssuanceV1 {
@@ -1811,6 +1828,7 @@ impl EventHistoryV1 {
             metered_prefix: MeteredPrefixSlotV1::default(),
             step_budget_v1: StepBudgetV1::default(),
             issuance_v1: crate::step_bound_v1::IssuanceV1::Unissued,
+            held_row_v1: None,
         };
         prefix.chain.keep(len);
         prefix.prefix.keep(len);
@@ -2003,6 +2021,7 @@ impl From<Vec<CommittedEvent>> for EventHistoryV1 {
             metered_prefix: MeteredPrefixSlotV1::default(),
             step_budget_v1: StepBudgetV1::default(),
             issuance_v1: crate::step_bound_v1::IssuanceV1::Unissued,
+            held_row_v1: None,
         }
     }
 }
