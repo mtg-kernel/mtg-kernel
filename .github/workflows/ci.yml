@@ -132,8 +132,9 @@ jobs:
       checks: ${{ steps.checks.outputs.checks || 'all' }}
       # The Windows workspace library build's compiled state: 'save' in a run
       # on main, which leaves it; in a pull request the run on main to take it
-      # from; empty when there is none, and then the build is an ordinary one.
-      compiled_state: save
+      # from; empty when there is none. The build itself decides how it
+      # compiles, after it has the state (workspace-lib-build).
+      compiled_state: "51124012370"
     steps:
       # Agents dispatch CI on pull request branches to get the Windows groups
       # that pull request runs skip. Running every group there repeated the
@@ -331,7 +332,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run=$(python3 tools/ci/shared_state.py compiled-state-workspace-lib-Windows-X64)
+          run=$(python3 tools/ci/shared_state.py compiled-state-workspace-lib-Windows-X64-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', '.cargo/**') }})
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "compiled state: ${run:-none, building everything}" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -2559,14 +2560,10 @@ jobs:
       contents: read
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
-      # mtg-kernel is one crate of about two million lines. From the state
-      # main left, rustc compiles only the pieces whose code changed. With 16
-      # pieces nearly every change is in all of them, with 4,096 each module
-      # has its own. The price: more time from nothing, and tests that take
-      # about a sixth longer (measured 2026-12-22, PR #1740). On Linux the
-      # tests lose more than the build gains, so its library has no state.
-      CARGO_PROFILE_RELEASE_INCREMENTAL: ${{ needs.detect-changes.outputs.compiled_state != '' }}
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.detect-changes.outputs.compiled_state != '' && '4096' || '16' }}
+    outputs:
+      # The number of pieces if this build used a compiled state or left one;
+      # empty for an ordinary build. The parts need the same settings.
+      small_pieces: ${{ steps.pieces.outputs.units }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 120
     defaults:
@@ -2641,6 +2638,29 @@ jobs:
           restore-keys: |
             cargo-registry-tests-${{ matrix.os }}-
 
+      - name: Start from the compiled state of main
+        id: state
+        if: runner.os == 'Windows' && needs.detect-changes.outputs.compiled_state != '' && vars.MTG_CI_COMPILED_STATE != 'off'
+        uses: ./.github/actions/compiled-state
+        with:
+          scope: workspace-lib
+          run: ${{ needs.detect-changes.outputs.compiled_state }}
+
+      # mtg-kernel is one crate of about two million lines. From a compiled
+      # state rustc compiles only the pieces whose code changed. With the
+      # usual 16 pieces nearly every change is in all of them, with 4,096 each
+      # module has its own. The price: more time from nothing, and tests that
+      # take about a sixth longer (measured 2026-12-22, PR #1740). So only a
+      # build that has a state does this, and the one on main that leaves it.
+      # On Linux the tests lose more than the build gains: no state there.
+      # Before the compiled output is restored: its key holds these settings.
+      - name: Compile in small pieces with a compiled state
+        id: pieces
+        if: runner.os == 'Windows' && (needs.detect-changes.outputs.compiled_state == 'save' && vars.MTG_CI_COMPILED_STATE != 'off' || steps.state.outputs.restored == 'true')
+        run: |
+          echo "units=4096" >> "$GITHUB_OUTPUT"
+          printf '%s\n' CARGO_PROFILE_RELEASE_INCREMENTAL=true CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4096 >> "$GITHUB_ENV"
+
       # The compiled output the workspace-lib group kept between runs: with
       # it only the mtg-kernel crate compiles. Part 1 saves it again,
       # after its tests, so the save never delays the parts' start.
@@ -2648,13 +2668,6 @@ jobs:
         uses: ./.github/actions/cargo-build-cache
         with:
           scope: tests-workspace-lib
-
-      - name: Start from the compiled state of main
-        if: runner.os == 'Windows' && github.event_name == 'pull_request' && needs.detect-changes.outputs.compiled_state != ''
-        uses: ./.github/actions/compiled-state
-        with:
-          scope: workspace-lib
-          run: ${{ needs.detect-changes.outputs.compiled_state }}
 
       # Builds the library test binary with the same Cargo command the parts
       # use, then writes the names of its tests and runs none: the inventory
@@ -2690,9 +2703,9 @@ jobs:
           # Small, and the inventory job of a later rerun needs it.
           retention-days: 14
 
-      # After the uploads: the parts don't wait for it.
+      # Only on main, where the parts start about half a minute later for it.
       - name: Leave the compiled state for pull requests
-        if: runner.os == 'Windows' && needs.detect-changes.outputs.compiled_state == 'save'
+        if: steps.pieces.outputs.units != '' && needs.detect-changes.outputs.compiled_state == 'save'
         uses: ./.github/actions/compiled-state
         with:
           scope: workspace-lib
@@ -2716,9 +2729,7 @@ jobs:
     needs: [detect-changes, workspace-lib-build]
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
-      # As in the build: with other settings Cargo compiles the library again.
-      CARGO_PROFILE_RELEASE_INCREMENTAL: ${{ needs.detect-changes.outputs.compiled_state != '' }}
-      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.detect-changes.outputs.compiled_state != '' && '4096' || '16' }}
+      SHARED_BUILD_SMALL_PIECES: ${{ needs.workspace-lib-build.outputs.small_pieces }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 90
     defaults:
@@ -2851,6 +2862,7 @@ jobs:
       # Cargo commands below reuse them; anything whose sources, settings or
       # toolchain differ is still rebuilt as usual.
       - name: Unpack the shared workspace library build as current output
+        id: shared_build
         run: |
           staging="${RUNNER_TEMP:?}/shared-workspace-lib-build"
           if [ "$RUNNER_OS" = Windows ]; then
@@ -2877,6 +2889,14 @@ jobs:
           fi
           stamp=$(date +%s)
           find target -exec touch -d "@$stamp" {} +
+          echo "in_place=true" >> "$GITHUB_OUTPUT"
+
+      # With other settings than the shared build's Cargo compiles it again.
+      # A part without that build compiles everything itself, in the usual
+      # pieces: small ones pay off only with a compiled state.
+      - name: Compile in small pieces if the shared build did
+        if: steps.shared_build.outputs.in_place == 'true' && env.SHARED_BUILD_SMALL_PIECES != ''
+        run: printf '%s\n' CARGO_PROFILE_RELEASE_INCREMENTAL=true "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$SHARED_BUILD_SMALL_PIECES" >> "$GITHUB_ENV"
 
       # A part that compiles the library tests again still tests the same
       # code, only later: say so in the run instead of failing. Cargo's status
