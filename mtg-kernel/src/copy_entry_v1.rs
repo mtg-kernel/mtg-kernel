@@ -2855,13 +2855,38 @@ fn spider_man_mods() -> C8bCopyModsV1 {
     mods
 }
 
+/// The cards whose token copies have the exceptions of the permanent they copy,
+/// but leave no receipt. A new card like this belongs here. Lazotep Quarry
+/// doesn't: it copies a card in exile, which has no exceptions.
+const UNRECORDED_TOKEN_COPIERS: [&str; 8] = [
+    "Blue Sun's Twilight",
+    "Council of Reeds",
+    "Esika's Chariot",
+    "Fable of the Mirror-Breaker",
+    "Fractured Identity",
+    "Ocelot Pride",
+    "Self-Reflection",
+    "Three Steps Ahead",
+];
+
 /// Every set of exceptions that a token whose creation left no receipt can have
-/// copied. The game must have a card that adds each of them. All sets have the
-/// haste of Reflection of Kiki-Jiki's token if she made one: `mods_match` also
-/// accepts a copy without it.
+/// copied. The game must have a card that copies such a token and a card that
+/// adds each exception. All sets have the haste of Reflection of Kiki-Jiki's
+/// token if she made one: `mods_match` also accepts a copy without it.
 fn unrecorded_token_mods(state: &GameState) -> Vec<C8bCopyModsV1> {
     use crate::eternal_cube_c8b_v1 as c8b;
-    let mut all = vec![C8bCopyModsV1::default()];
+    let haste = crate::standard_cards_v1::has_had_reflection_token(state);
+    let mut all = vec![C8bCopyModsV1 {
+        added_haste: haste,
+        ..Default::default()
+    }];
+    // Any other token was not made as a copy, or it has a receipt.
+    if !UNRECORDED_TOKEN_COPIERS
+        .iter()
+        .any(|name| card_in_game(state, name))
+    {
+        return all;
+    }
     if card_in_game(state, crate::eternal_cube_c8c_v1::ABSORBING_MAN) {
         all.push(absorbing_mods(false));
     }
@@ -2890,7 +2915,6 @@ fn unrecorded_token_mods(state: &GameState) -> Vec<C8bCopyModsV1> {
             all.push(mods);
         }
     }
-    let haste = crate::standard_cards_v1::has_had_reflection_token(state);
     for mods in &mut all {
         mods.added_haste = haste;
     }
