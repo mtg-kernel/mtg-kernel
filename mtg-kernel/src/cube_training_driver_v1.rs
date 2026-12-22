@@ -35,11 +35,12 @@ use crate::cube_learned_seat_v1::{
 };
 use crate::cube_pilot_adapter_v1::D9PilotConfig;
 use crate::cube_pod_runner_v1::{
-    is_watchdog_end, pod_league_seed, run_training_pod_with_options, training_roles_with_older,
-    AttemptTiming, PilotInfo, PilotKind, PodPilotSample, PodPins, PodRecord, PodRecordVersion,
-    PodRunnerError, PodStatus, PodUse, SeatKind, SeatRef, StopAttemptReport, TrainingChair,
-    TrainingPairSlots, TrainingPodConfig, TrainingPodOptions, TrainingPodOutput, TrainingPodSlot,
-    CLIENT_NAMESPACE, PILOT_PATH_SCHEMA_V1, TRAINING_TIMING_SCHEMA_V1,
+    is_watchdog_end, pod_league_seed, refuse_by_name_storage, run_training_pod_with_options,
+    training_roles_with_older, AttemptTiming, PilotInfo, PilotKind, PodPilotSample, PodPins,
+    PodRecord, PodRecordVersion, PodRunnerError, PodStatus, PodUse, SeatKind, SeatRef,
+    StopAttemptReport, TrainingChair, TrainingPairSlots, TrainingPodConfig, TrainingPodOptions,
+    TrainingPodOutput, TrainingPodSlot, CLIENT_NAMESPACE, PILOT_PATH_SCHEMA_V1,
+    TRAINING_TIMING_SCHEMA_V1,
 };
 use crate::cube_read_plan_v1::{sha256_hex, to_canonical_compact_json};
 use crate::cube_seat_v1::{
@@ -892,6 +893,7 @@ impl RunConfig {
     }
 
     fn validate(&self) -> Result<(), TrainingDriverError> {
+        refuse_by_name_storage([self.pod_record_version.hand_rule()])?;
         if self.schema != RUN_SCHEMA || self.interfaces != self.pod_record_version.interfaces_str()
         {
             return Err(invalid("run schema or interface version differs"));
@@ -6009,6 +6011,7 @@ impl TrainingDriver {
                 pilots.load_checkpoint(pin, self.config.checkpoint_pilot_config(pin, role)?)?
             }
         };
+        refuse_by_name_storage([pilot.hand_rule()])?;
         for entry in &self.league {
             if self.snapshots.contains_key(&entry.pin) {
                 continue;

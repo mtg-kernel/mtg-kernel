@@ -664,6 +664,10 @@ fn training_waits_for_its_own_manifest_entry() {
 }
 
 impl GamePilot for Fixture {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
         AttemptOutcome {
             decisions: 1,

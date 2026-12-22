@@ -35,6 +35,9 @@ ALLOWED = (
     ("survey_common.py", "input_stream", ".open", 1, "Binary survey inputs and streams after a regular-file lstat check"),
     ("survey_common.py", "output_stream", ".open", 1, "Exclusive binary creation of decks and verdict only"),
     ("survey_reader.py", "manifest", ".iterdir", 1, "List the run after directory lstat and require exactly seven regular files"),
+    ("survey_launch.py", "check", ".read_bytes", 1, "The permit, after a regular-file lstat check; its bytes must have the recorded digest"),
+    ("survey_launch.py", "file_sha256", ".open", 1, "Streamed digest of the pinned test binary and of the log that this tool wrote"),
+    ("survey_launch.py", "launch", ".open", 2, "Exclusive binary creation of the log and the exit record only"),
     # The read path itself.
     ("pod_record.py", "read_regular", ".read_bytes", 1,
      "read_regular itself: the bytes, after require_regular shows a regular file by its own metadata"),
