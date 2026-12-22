@@ -710,7 +710,8 @@ class ReaderTests(unittest.TestCase):
         def physical_limit(run, cap, reason):
             run.deal["max_physical_decisions"] = run.decks[0]["episode"]["max_physical_decisions"] = cap
             text = f"physical_decision_cap_reached:{reason}"
-            run.games[0]["ending"]["reason"] = run.stops[0]["error"] = text
+            run.games[0]["ending"]["reason"] = text
+            run.stops[0].update(ending=run.games[0]["ending"].copy(), error=text)
 
         def single_seat(run):
             game = run.games[0]
