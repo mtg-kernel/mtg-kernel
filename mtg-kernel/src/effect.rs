@@ -10652,9 +10652,43 @@ fn is_eternal_spell_copy(item: &StackItem) -> bool {
         && item.is_copy
 }
 
+// Only these two printed root sequences in FDN need the copy's terminal
+// discard checkpoint. Do not admit a standalone or nested discard here.
+fn fdn_copy_discard_index(item: &StackItem) -> Option<u16> {
+    if !cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) || !item.is_copy
+        || item.kind != StackItemKind::Spell
+        || item.inline_effect.is_some()
+    {
+        return None;
+    }
+    let source = item.v4.source_contract?;
+    let def = card_def::CARD_DEFS.get(usize::from(source.card_def))?;
+    match def.name {
+        "Refute" => Some(2),
+        "Macabre Waltz" => Some(1),
+        _ => None,
+    }
+}
+
 /// A physical spell can defer its zone change until the discard is paid.
 /// A copy must instead resume its resolution and cease exactly once.
 pub(crate) fn copy_ends_in_discard(item: &StackItem, program: &EffectOp) -> bool {
+    if let Some(index) = fdn_copy_discard_index(item) {
+        let EffectOp::Sequence(ops) = program else {
+            return false;
+        };
+        return ops.len() == usize::from(index) + 1
+            && matches!(
+                ops.last(),
+                Some(EffectOp::DiscardCards {
+                    player: PlayerRef::Controller,
+                    count: 1
+                })
+            );
+    }
     is_eternal_spell_copy(item)
         && match program {
             EffectOp::Sequence(ops) => matches!(ops.last(), Some(EffectOp::DiscardCards { .. })),
@@ -10663,8 +10697,9 @@ pub(crate) fn copy_ends_in_discard(item: &StackItem, program: &EffectOp) -> bool
         }
 }
 
-fn terminal_discard_waits(state: &GameState, pending: &EffectContinuation) -> bool {
+fn terminal_discard_waits(state: &GameState, pending: &EffectContinuation, path: &[u16]) -> bool {
     is_eternal_spell_copy(&pending.resolving_item)
+        || fdn_copy_discard_index(&pending.resolving_item).is_some_and(|i| path == [i])
         || (cfg!(feature = "eternal-fixtures")
             && crate::eternal_vintage_e7b_v1::dredge::deferring_captures(state))
 }
@@ -11781,8 +11816,8 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
     }
     // A draw can pause for Miracle with a discard still to run. Once the
     // actual wait has been published, erasing the frame cannot pay it.
-    #[cfg(feature = "eternal-fixtures")]
-    if is_eternal_spell_copy(&pending.resolving_item)
+    if (is_eternal_spell_copy(&pending.resolving_item)
+        || fdn_copy_discard_index(&pending.resolving_item).is_some())
         && (state.engine.pending_discard.is_some()
             || copy_has_unpaid_discard(state, pending.resolving_item.v4.stack_item_id))
     {
@@ -19189,7 +19224,7 @@ fn drive_resumable_in_departure_scope_v1(
                     // Keep a copy on the stack until its discard is paid.
                     // Deferred draw captures need the same checkpoint.
                     if !continuation.frames.is_empty()
-                        || (terminal_discard_waits(state, &continuation)
+                        || (terminal_discard_waits(state, &continuation, &path)
                             && resumable_discard_below(state, &continuation, &leaf, &path)
                                 .is_ok_and(|below| below.is_empty()))
                     {
@@ -19199,7 +19234,6 @@ fn drive_resumable_in_departure_scope_v1(
                         if original_hand.is_empty() || *count == 0 {
                             continue;
                         }
-                        #[cfg(feature = "eternal-fixtures")]
                         if discard_wait_needs_receipt(
                             state,
                             &continuation,
@@ -19256,7 +19290,6 @@ fn drive_resumable_in_departure_scope_v1(
     )))
 }
 
-#[cfg(feature = "eternal-fixtures")]
 fn copy_has_unpaid_discard(state: &GameState, id: crate::ids::StackItemId) -> bool {
     state
         .engine
@@ -19334,7 +19367,7 @@ fn validate_resumable_discard_details(
         return Err("resumable discard lost its definition-owned leaf".to_string());
     }
     let expected = resumable_discard_below(state, pending, leaf, path)?;
-    if (expected.is_empty() && !terminal_discard_waits(state, pending))
+    if (expected.is_empty() && !terminal_discard_waits(state, pending, path))
         || pending.ctx.resolve_player(*player, state) != discard.player
         || *count != discard.count
         || original_hand.is_empty()
@@ -19345,7 +19378,6 @@ fn validate_resumable_discard_details(
     if below != expected.as_slice() {
         return Err("resumable discard remaining instructions changed".to_string());
     }
-    #[cfg(feature = "eternal-fixtures")]
     if discard_wait_needs_receipt(state, pending, leaf, path, expected.is_empty()) {
         let hand = hand_links(original_hand);
         let reached = state
@@ -19370,7 +19402,7 @@ fn validate_resumable_discard_details(
     Ok(())
 }
 
-/// Whether a discard waiting at `path` inside an Eternal resolution must
+/// Whether a discard waiting at `path` inside a resolution must
 /// carry this resolution's receipt (`ResolutionDiscardWaitsV1`), committed
 /// when the interpreter reached it: a nested leaf (a chosen option, a
 /// condition's branch, an unpaid payment's branch, a loot's staged discard)
@@ -19380,7 +19412,6 @@ fn validate_resumable_discard_details(
 /// it keeps the shape-only rule that builds without Eternal programs share.
 /// The receipt binds the hand it waits on, so it is spent once that hand
 /// changes.
-#[cfg(feature = "eternal-fixtures")]
 fn discard_wait_needs_receipt(
     state: &GameState,
     pending: &EffectContinuation,
@@ -19388,6 +19419,10 @@ fn discard_wait_needs_receipt(
     path: &[u16],
     terminal: bool,
 ) -> bool {
+    if !cfg!(feature = "eternal-fixtures") {
+        return terminal
+            && fdn_copy_discard_index(&pending.resolving_item).is_some_and(|i| path == [i]);
+    }
     terminal
         || !validated_definition_owned_root_effect(state, pending).is_ok_and(|root| {
             matches!((root.as_ref(), path), (EffectOp::Sequence(ops), [index])
@@ -19395,7 +19430,6 @@ fn discard_wait_needs_receipt(
         })
 }
 
-#[cfg(feature = "eternal-fixtures")]
 fn hand_links(hand: &[EffectObjectBinding]) -> Vec<crate::state::ObjectLinkV4> {
     hand.iter()
         .map(|binding| crate::state::ObjectLinkV4 {

@@ -15307,13 +15307,23 @@ fn pending_discard_semantic_v2(
     })
 }
 
+// The engine retains the normal departure request for a copy. It
+// ceases on the stack and has no destination to show either player.
+fn optional_cost_resume_zone_v2(state: &GameState, source: ObjectId, zone: Zone) -> Option<Zone> {
+    state
+        .objects
+        .get(source)
+        .spell_copy_origin
+        .is_none()
+        .then_some(zone)
+}
+
 fn pending_optional_cost_semantic_v2(
     state: &GameState,
     acting_player: PlayerId,
     p: &engine::PendingOptionalCost,
 ) -> Result<PendingOptionalCostSemanticV2> {
-    // MayPayCostThen is staged from a resolving public stack item after the
-    // item was popped and before its deferred post-resolution zone move.
+    // MayPayCostThen keeps its public resolving source until departure.
     let (source, spell_resume_source, spell_resume_zone) = match p.spell_resume {
         Some((resume_source, zone)) => {
             if resume_source != p.source {
@@ -15322,7 +15332,11 @@ fn pending_optional_cost_semantic_v2(
                 ));
             }
             let source = detached_resolving_source_ref(state, p.source, "pending optional cost")?;
-            (Some(source.clone()), Some(source), Some(zone))
+            (
+                Some(source.clone()),
+                Some(source),
+                optional_cost_resume_zone_v2(state, p.source, zone),
+            )
         }
         None => (
             visible_card_ref(state, p.source, acting_player)?,
@@ -15358,7 +15372,11 @@ fn pending_optional_cost_sacrifice_semantic_v2(
             }
             let source =
                 detached_resolving_source_ref(state, p.source, "pending optional-cost sacrifice")?;
-            (Some(source.clone()), Some(source), Some(zone))
+            (
+                Some(source.clone()),
+                Some(source),
+                optional_cost_resume_zone_v2(state, p.source, zone),
+            )
         }
         None => (
             visible_card_ref(state, p.source, acting_player)?,

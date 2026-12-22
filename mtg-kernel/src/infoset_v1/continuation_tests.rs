@@ -547,8 +547,7 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 }
 
 /// The next choice a checked position offers, and how to answer it. `Settle`
-/// passes until the stack is empty. Only Eternal builds have the cards for the
-/// last four.
+/// passes until the stack is empty.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -560,6 +559,8 @@ pub(super) enum Next {
     KeepTargets,
     BoltToken,
     UntapLand,
+    #[cfg(feature = "eternal-fixtures")]
+    Robbery(engine::OptionalCostChoice),
 }
 
 fn answer(session: &mut FastActorSessionV1, wanted: impl Fn(&Semantic) -> bool, at: &str) {
@@ -576,6 +577,8 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
         Next::Priority => {
             answer(session, |a| matches!(a, Semantic::Pass { .. }), at);
         }
+        #[cfg(feature = "eternal-fixtures")]
+        Next::Robbery(cost) => departed::play_robbery(session, cost, at),
         Next::Settle => {
             for _ in 0..16 {
                 if session.game_state().stack.is_empty() {
@@ -1403,21 +1406,141 @@ mod departed {
         }
     }
 
-    /// The engine can't finish a copy that waits at an optional cost, so it
-    /// halts the game there. Once it can, this position needs
-    /// `check_resolving_copy` too.
-    #[test]
-    fn issue1585_a_copy_with_an_optional_cost_halts_the_game() {
-        for me in [PlayerId::P0, PlayerId::P1] {
-            let (mut state, _) = game(
-                me,
-                &["Chandra, Hope's Beacon", "Highway Robbery", "Mountain"],
-                &["Lightning Bolt", "Island", "Island"],
+    /// The copy offers both payments. Each has exactly one candidate, so
+    /// the engine commits it as soon as the player picks the payment type.
+    pub(super) fn play_robbery(
+        session: &mut FastActorSessionV1,
+        cost: engine::OptionalCostChoice,
+        at: &str,
+    ) {
+        use engine::OptionalCostChoice as Cost;
+        let state = session.game_state();
+        let [spell, copy] = state.stack.as_slice() else {
+            panic!("{at}: missing original or copy");
+        };
+        let (spell, copy) = (spell.clone(), copy.clone());
+        assert!(!spell.is_copy && copy.is_copy, "{at}");
+        let me = copy.controller;
+        let before = state.players[me.index()].library.len();
+        let offer = state.engine.pending_optional_cost.as_ref().unwrap();
+        assert_eq!(offer.source, copy.source, "{at}");
+        assert!(offer.discard_payable && offer.sacrifice_payable, "{at}");
+        let pay = cost != Cost::Decline;
+        answer(
+            session,
+            |a| matches!(a, Semantic::ChooseOptionalCostUse { use_cost, .. } if *use_cost == pay),
+            at,
+        );
+        if pay {
+            assert_eq!(session.game_state().stack.last(), Some(&copy), "{at}");
+            answer(
+                session,
+                |a| matches!(a, Semantic::ChooseOptionalCostWhich { choice, .. } if *choice == cost),
+                at,
             );
+        }
+        let state = session.game_state();
+        assert_eq!(state.stack.as_slice(), std::slice::from_ref(&spell), "{at}");
+        issue1595::ceased(state, &[&copy]);
+        let player = &state.players[me.index()];
+        let draws = if pay { 2 } else { 0 };
+        assert_eq!(player.library.len(), before - draws, "{at}");
+        assert_eq!(
+            player.hand.len(),
+            1 + draws - usize::from(cost == Cost::Discard),
+            "{at}"
+        );
+        assert_eq!(
+            player.battlefield.len(),
+            2 - usize::from(cost == Cost::SacrificeLand),
+            "{at}"
+        );
+
+        // The opponent still holds Bolt. Pass the response window, then
+        // decline the original's separate offer.
+        for _ in 0..2 {
+            if session.game_state().engine.pending_optional_cost.is_some() {
+                break;
+            }
+            answer(session, |a| matches!(a, Semantic::Pass { .. }), at);
+        }
+        let offer = session
+            .game_state()
+            .engine
+            .pending_optional_cost
+            .as_ref()
+            .unwrap();
+        assert_eq!(offer.source, spell.source, "{at}");
+        answer(
+            session,
+            |a| {
+                matches!(
+                    a,
+                    Semantic::ChooseOptionalCostUse {
+                        use_cost: false,
+                        ..
+                    }
+                )
+            },
+            at,
+        );
+        let state = session.game_state();
+        assert!(
+            state.stack.is_empty() && state.engine.halted.is_none(),
+            "{at}"
+        );
+        assert_eq!(
+            state.objects.get(spell.source).zone,
+            Zone::Graveyard,
+            "{at}"
+        );
+        issue1595::ceased(state, &[&copy]);
+    }
+
+    /// At 5b9f816f4e30 the offer was detached and the game halted before
+    /// either payment. Check the real offer, its saved game and the exports.
+    #[test]
+    fn issue1585_a_copy_with_an_optional_cost_exports_and_finishes() {
+        use engine::OptionalCostChoice as Cost;
+        let template = import_template();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let mut lists = [Vec::new(), Vec::new()];
+            lists[me.index()] = ids(&[
+                "Chandra, Hope's Beacon",
+                "Highway Robbery",
+                "Mountain",
+                "Forest",
+                "Forest",
+                "Forest",
+                "Forest",
+            ]);
+            lists[me.opponent().index()] = ids(&["Lightning Bolt", "Island", "Island"]);
+            let draws = [&ALTERNATE_THREE[..], &[me]].concat();
+            let mut state = copy_game_starting(&lists, &draws, me);
+            let land = hand_card(&state, me, card_id_by_name("Mountain").unwrap());
+            act(&mut state, Action::PlayLand(land)).unwrap();
             let mana = [(ManaColor::R, 1), (ManaColor::C, 1)];
+            let spell = resolving_copy(&mut state, me, "Highway Robbery", &mana, None);
+            let offer = Decision::ChooseOptionalCost {
+                player: me,
+                discard_payable: true,
+                sacrifice_payable: true,
+                return_permanent_payable: false,
+            };
+            assert_eq!(advance_until_decision(&mut state), offer);
             assert!(state.engine.halted.is_none());
-            resolving_copy(&mut state, me, "Highway Robbery", &mana, None);
-            assert!(state.engine.halted.is_some());
+            for cost in [Cost::Decline, Cost::Discard, Cost::SacrificeLand] {
+                let at = format!("Highway Robbery, {me:?}, {cost:?}");
+                let next = Next::Robbery(cost);
+                check_resolving_copy(&state, &lists, spell, &at, next);
+                let mut restored = issue1595::reload(&state);
+                assert_eq!(advance_until_decision(&mut restored), offer, "{at}");
+                assert_eq!(restored, state, "{at}");
+                let mut resumed = FastActorSessionV1::import_infoset_with_surface_v1(
+                    &template, restored, 0, None,
+                );
+                play(&mut resumed, next, &at);
+            }
         }
     }
 
