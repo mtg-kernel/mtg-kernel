@@ -1550,7 +1550,9 @@ pub struct PendingOptionalCost {
     /// has nothing waiting on it (no card in this pool triggers
     /// `MayPayCostThen` from anywhere but a spell resolving, but this
     /// isn't assumed -- `resolve_top_of_stack` is the only place that ever
-    /// sets it `Some`).
+    /// sets it `Some`). For a virtual spell copy the zone is the normal
+    /// departure request (Graveyard). Its retained row makes that request
+    /// a cease on the stack, never a move to a card zone.
     pub spell_resume: Option<(ObjectId, Zone)>,
 }
 
@@ -9289,20 +9291,31 @@ fn native_optional_cost_offers_v1(
 fn checked_optional_cost_offer_index_v1(
     state: &GameState,
     item: &StackItem,
-    cast_history_index: u64,
+    published_at: Option<u64>,
 ) -> Result<Option<usize>, String> {
     let id = item.v4.stack_item_id;
     let mut offers = native_optional_cost_offers_v1(state, id);
     let Some((at, offered_id, offered)) = offers.next() else {
         return Ok(None);
     };
-    if offered_id != id || at as u64 <= cast_history_index || offers.next().is_some() {
+    if offered_id != id
+        || published_at.is_some_and(|start| at as u64 <= start)
+        || offers.next().is_some()
+    {
         return Err("resolution cost offer does not follow its exact cast".into());
     }
     if item != offered {
         return Err("resolving spell row differs from the row its offer kept".into());
     }
     Ok(Some(at))
+}
+
+/// An older live copy can predate creation records. No copy could wait
+/// for a cost before offer records, so even that copy must have its own.
+fn checked_copy_cost_offer_index_v1(state: &GameState, item: &StackItem) -> Result<usize, String> {
+    let created_at = spell_copy_creation_v1(state, item.source)?.map(|(at, _, _)| at as u64);
+    checked_optional_cost_offer_index_v1(state, item, created_at)?
+        .ok_or_else(|| "resolving spell copy lost its cost offer".into())
 }
 
 /// The offer that still belongs to the resolving spell on top of the stack.
@@ -9316,16 +9329,45 @@ pub(crate) fn live_optional_cost_offer_index_v1(
     let Some(item) = state.stack.last().filter(|item| item.source == source) else {
         return Ok(None);
     };
+    if item.is_copy {
+        return checked_copy_cost_offer_index_v1(state, item).map(Some);
+    }
     let Some(cast_at) = current_spell_cast_marker(state, source) else {
         return Ok(None);
     };
-    checked_optional_cost_offer_index_v1(state, item, cast_at as u64)
+    checked_optional_cost_offer_index_v1(state, item, Some(cast_at as u64))
 }
 
-/// Authenticates the spell an optional-cost continuation will move once its
-/// resolution finishes. The resolver keeps the spell's own row on the stack.
-/// Older saves already have that row and the printed continuation. A saved
-/// offer, when present, must name that same row and follow the cast.
+/// Older physical spells can have the row and printed continuation
+/// without an offer record. Any recorded offer must follow this cast.
+fn physical_cost_offer_method_v1(
+    state: &GameState,
+    item: &StackItem,
+) -> Result<CastMethodV4, String> {
+    let method = state
+        .objects
+        .get(item.source)
+        .v4
+        .spell_cast_origin
+        .and_then(|origin| origin.finalized_method)
+        .ok_or("resolving spell lost its finalized cast origin")?;
+    let cast_at = current_spell_cast_marker(state, item.source)
+        .ok_or("resolving spell lost its current cast marker")?;
+    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = cast_at
+        .checked_sub(1)
+        .and_then(|at| state.engine.event_history.get(at))
+    else {
+        return Err("resolving spell lost its cast identity receipt".into());
+    };
+    let stack_item_id = receipt.stack_item_id;
+    if stack_item_id == StackItemId::default() || item.v4.stack_item_id != stack_item_id {
+        return Err("resolving spell row does not own its cast receipt".into());
+    }
+    checked_optional_cost_offer_index_v1(state, item, Some(receipt.spell_cast_history_index))?;
+    Ok(method)
+}
+
+/// Authenticates the resolving spell and the departure its cost will finish.
 fn validate_optional_cost_spell_resume_v1(
     state: &GameState,
     object: ObjectId,
@@ -9341,37 +9383,28 @@ fn validate_optional_cost_spell_resume_v1(
         return Err("optional-cost resolution lost its resolving spell row".into());
     };
     if source.zone != Zone::Stack
-        || source.spell_copy_origin.is_some()
+        || source.spell_copy_origin.is_some() != item.is_copy
         || item.kind != StackItemKind::Spell
-        || item.is_copy
     {
-        return Err("optional-cost resolution does not hold a physical spell".into());
+        return Err("optional-cost resolution does not hold its spell on the stack".into());
     }
     validate_spell_stack_source(state, item)?;
 
-    let method = source
-        .v4
-        .spell_cast_origin
-        .and_then(|origin| origin.finalized_method)
-        .ok_or("resolving spell lost its finalized cast origin")?;
-    let cast_at = current_spell_cast_marker(state, object)
-        .ok_or("resolving spell lost its current cast marker")?;
-    let Some(CommittedEvent::PublishedCastIdentityV1 { receipt }) = cast_at
-        .checked_sub(1)
-        .and_then(|at| state.engine.event_history.get(at))
-    else {
-        return Err("resolving spell lost its cast identity receipt".into());
-    };
-    let stack_item_id = receipt.stack_item_id;
-    if stack_item_id == StackItemId::default() || item.v4.stack_item_id != stack_item_id {
-        return Err("resolving spell row does not own its cast receipt".into());
-    }
     // The resolver keeps exactly the row it resolved, on top of the stack,
     // until the cost is answered.
     if state.stack.last() != Some(item) {
         return Err("resolving spell row is no longer the top of the stack".into());
     }
-    checked_optional_cost_offer_index_v1(state, item, receipt.spell_cast_history_index)?;
+    let method = if item.is_copy {
+        // The live-row pass already checked this copy's creation and
+        // departure records. Its parent may have been countered since.
+        checked_copy_cost_offer_index_v1(state, item)?;
+        item.v4
+            .cast_method
+            .ok_or("resolving spell copy lost its spell form")?
+    } else {
+        physical_cost_offer_method_v1(state, item)?
+    };
 
     let def = card_def::CARD_DEFS
         .get(usize::from(source.card_def))
@@ -9387,10 +9420,16 @@ fn validate_optional_cost_spell_resume_v1(
         .ok_or("resolving spell has no printed program")?;
     let instruction = final_printed_instruction_v1(&program);
     let caster = source.controller;
-    if !matches!(plan_spell_departure(state, item, Zone::Graveyard)?,
-        SpellDeparture::Move { to_zone: expected, .. } if expected == to_zone)
-    {
-        return Err("resolving spell continuation changed its departure".into());
+    match plan_spell_departure(state, item, Zone::Graveyard)? {
+        SpellDeparture::Move {
+            to_zone: expected, ..
+        } if expected == to_zone => {}
+        SpellDeparture::Cease {
+            prepare_cast: None,
+            spell_copy: Some(id),
+            ..
+        } if item.is_copy && item.v4.stack_item_id == id && to_zone == Zone::Graveyard => {}
+        _ => return Err("resolving spell continuation changed its departure".into()),
     }
 
     if !optional_cost_resume_matches_v1(state, object, caster, resume, instruction) {
@@ -24577,16 +24616,7 @@ fn apply_validated_discard(
             if crate::step_bound_v1::crossed_v1(state).is_err() {
                 return;
             }
-            // See `PendingOptionalCost::spell_resume`'s doc: only now is
-            // the spell this optional cost belongs to *actually* fully
-            // resolved -- perform the move `resolve_top_of_stack` deferred.
-            if let Some((spell, to_zone)) = spell_resume {
-                event::propose_and_commit(state, ProposedEvent::zone_change(spell, to_zone));
-            }
-            if crate::step_bound_v1::crossed_v1(state).is_err() {
-                return;
-            }
-            collect_and_queue_triggers(state);
+            finish_optional_cost_v1(state, spell_resume, OptionalCostChoice::Discard);
         }
     }
 }
@@ -25119,29 +25149,71 @@ fn finish_optional_cost_sacrifice(state: &mut GameState, pending: PendingOptiona
     if crate::step_bound_v1::crossed_v1(state).is_err() {
         return;
     }
-    // See `PendingOptionalCost::spell_resume`'s doc: only now is the spell
-    // this optional cost belongs to actually fully resolved.
-    if let Some((spell, to_zone)) = pending.spell_resume {
-        event::propose_and_commit(state, ProposedEvent::zone_change(spell, to_zone));
-    }
-    if crate::step_bound_v1::crossed_v1(state).is_err() {
+    finish_optional_cost_v1(
+        state,
+        pending.spell_resume,
+        OptionalCostChoice::SacrificeLand,
+    );
+}
+
+/// Finish only after the decline or the entire payment and its effect.
+fn finish_optional_cost_v1(
+    state: &mut GameState,
+    spell_resume: Option<(ObjectId, Zone)>,
+    choice: OptionalCostChoice,
+) {
+    let Some((spell, to_zone)) =
+        spell_resume.filter(|(source, _)| state.objects.get(*source).spell_copy_origin.is_some())
+    else {
+        if let Some((spell, to_zone)) = spell_resume {
+            event::propose_and_commit(state, ProposedEvent::zone_change(spell, to_zone));
+        }
+        // Keep the physical spell and ability checkpoints. Both payment
+        // branches can draw the third card of the turn for Sneaky Snacker.
+        if matches!(
+            choice,
+            OptionalCostChoice::Discard | OptionalCostChoice::SacrificeLand
+        ) && step_bound_v1::crossed_v1(state).is_ok()
+        {
+            collect_and_queue_triggers(state);
+        }
+        return;
+    };
+    if stop_crossed_at_v1(state, spell) || state.engine.halted.is_some() {
         return;
     }
-    // `DiscardResume::FinishOptionalCost` (the discard-branch sibling of
-    // this function, same "run `then`, then finish the spell's move"
-    // shape) calls this; this branch didn't, an asymmetry bug -- so any
-    // trigger condition on `pending.then`'s own effects (Sneaky Snacker's
-    // `DrawNth(3)`, home zone Graveyard) never got matched at all when the
-    // *sacrifice* sub-cost was the one paid, only ever when the *discard*
-    // sub-cost was. Root-caused against `game_20260713_002158_0017.txt`
-    // decision 225: Highway Robbery's sacrifice-a-Mountain branch draws the
-    // controller's 3rd card of the turn, which should return their own
-    // Sneaky Snacker from the graveyard to the battlefield (tapped) and
-    // leave it sitting on the stack, unresolved, blocking a land drop until
-    // it resolves -- the reference's very next record still withholds
-    // `Play Mountain`, but the kernel, having never even queued the
-    // trigger, offers it immediately.
-    collect_and_queue_triggers(state);
+    let Some(row) = state
+        .stack
+        .last()
+        .filter(|row| {
+            row.source == spell
+                && row.is_copy
+                && row.kind == StackItemKind::Spell
+                && to_zone == Zone::Graveyard
+        })
+        .cloned()
+    else {
+        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, spell));
+        return;
+    };
+    // Leave the exact row indexed. The normal Cease path removes it and
+    // records its stack id without moving a physical card.
+    if let Err(error) = finish_resolved_stack_item(state, &row) {
+        let _ = step_bound_v1::crossing_from_error_v1(&error, state);
+        if !stop_crossed_at_v1(state, spell) {
+            state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, spell));
+        }
+        return;
+    }
+    if stop_crossed_at_v1(state, spell) {
+        return;
+    }
+    // Even on decline there may be lethal damage and no zone change to
+    // prompt a later checkpoint. Finish before returning priority.
+    step_bound_v1::with_processing_object_v1(state, spell, collect_and_queue_triggers);
+    if !stop_crossed_at_v1(state, spell) {
+        reset_priority(state);
+    }
 }
 
 fn validate_single_cast_object_prefix(
@@ -32379,7 +32451,8 @@ fn keep_ability_on_stack_until_discarded(state: &mut GameState, item: &StackItem
 /// own discard, or a "you may pay" cost) is still resolving and stays on
 /// the stack until the deferred move to its post-resolution zone, which
 /// removes it from `state.stack` with the rest of the zone change
-/// (`event::remove_from_zone`). Putting the popped item back keeps the card
+/// (`event::remove_from_zone`). A virtual copy instead ceases on the
+/// stack when its decision is complete. Restoring the popped item keeps it
 /// in exactly one public zone throughout the choice, as the resumable
 /// `pending_effect` and `pending_spell_copy` paths already do.
 fn keep_spell_on_stack_until_resolved(state: &mut GameState, item: StackItem) {
@@ -33771,6 +33844,26 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
     } else if def.has_type(CardType::Instant) || def.has_type(CardType::Sorcery) {
         let to_zone = match plan_spell_departure(state, &item, Zone::Graveyard) {
             Ok(SpellDeparture::Move { to_zone, .. }) => to_zone,
+            Ok(SpellDeparture::Cease {
+                prepare_cast: None,
+                spell_copy: Some(id),
+                ..
+            }) if item.is_copy
+                && id == item.v4.stack_item_id
+                && state.engine.pending_discard.is_none()
+                && state
+                    .engine
+                    .pending_optional_cost
+                    .as_ref()
+                    .is_some_and(|cost| {
+                        cost.source == item.source
+                            && cost.player == item.controller
+                            && cost.spell_resume.is_none()
+                    }) =>
+            {
+                // Keep the normal request. The copy will cease on the stack.
+                Zone::Graveyard
+            }
             Ok(SpellDeparture::Cease { .. })
                 if state.engine.pending_discard.is_none()
                     && state.engine.pending_optional_cost.is_none() =>
@@ -33839,7 +33932,16 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
                 crossed.settle_at(state, item.source);
                 return ResolutionProgress::Suspended;
             }
+            let copy = item.is_copy;
+            let source = item.source;
             keep_spell_on_stack_until_resolved(state, item);
+            if copy {
+                // Capture preceding instructions (such as Blast's damage)
+                // while the cost is pending. No SBA or priority until the
+                // copy actually finishes.
+                step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
+                return ResolutionProgress::Suspended;
+            }
         } else {
             if finish_resolved_stack_item(state, &item).is_err() {
                 state.engine.halted =
@@ -40590,9 +40692,7 @@ fn apply_owned_optional_cost_choice(
             // still means the spell this cost belongs to is now fully
             // resolved (there's no `then` to run either way), so its
             // deferred move happens right here.
-            if let Some((spell, to_zone)) = poc.spell_resume {
-                event::propose_and_commit(state, ProposedEvent::zone_change(spell, to_zone));
-            }
+            finish_optional_cost_v1(state, poc.spell_resume, choice);
             Ok(())
         }
         OptionalCostChoice::Discard => {
@@ -40655,9 +40755,7 @@ fn apply_owned_optional_cost_choice(
             commit_return_to_hand(state, chosen);
             let ctx = ExecCtx::no_targets(poc.source, poc.player);
             effect::execute(&poc.then, &ctx, state);
-            if let Some((spell, to_zone)) = poc.spell_resume {
-                event::propose_and_commit(state, ProposedEvent::zone_change(spell, to_zone));
-            }
+            finish_optional_cost_v1(state, poc.spell_resume, choice);
             Ok(())
         }
     }
