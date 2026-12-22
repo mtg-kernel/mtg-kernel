@@ -2420,11 +2420,11 @@ pub fn controller_has_delirium(player: PlayerId, state: &GameState) -> bool {
 /// Everything since this turn's `UpkeepBegan` belongs to it. Before that come
 /// this turn's untap step and, with nothing between them, the end and cleanup
 /// steps of the turn before. What happened there is this turn's only if a
-/// witness that this turn has begun stands before it: `return_at_untap` records
-/// one before each Undiscovered Paradise that returns on time. The
-/// first-life-gain ledger records the same event later in the untap step, which
-/// proves nothing about what came earlier. In a game saved without the witness
-/// the turn begins at its upkeep.
+/// witness that this turn has begun stands before it: `begin_due_returns`
+/// records one before the first Undiscovered Paradise that returns because the
+/// active player tapped it. The first-life-gain ledger records the same event
+/// later in the untap step, which proves nothing about what came earlier. In a
+/// game saved without the witness the turn begins at its upkeep.
 pub(crate) fn this_turn_begins_at(state: &GameState) -> usize {
     let (this_turn, now_active) = state.turn_id_v1();
     let mut begins_at = None;

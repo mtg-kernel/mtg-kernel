@@ -10249,6 +10249,8 @@ fn materialize_zone_change_v1(
             id,
             from_zone,
         );
+        #[cfg(feature = "eternal-fixtures")]
+        crate::eternal_premodern_p2c_v1::statics::forget_returns(&mut state.eternal_v1, id);
         obj.card_def = entry_definition;
         obj.v4.reset_for_zone_change(obj.card_def, to_zone, turn);
         // CR 611.2e: this resolving entry effect belongs to the new incarnation

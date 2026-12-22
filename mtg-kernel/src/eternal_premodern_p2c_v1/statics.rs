@@ -6,7 +6,7 @@ use super::{
     UNDISCOVERED_PARADISE,
 };
 use crate::card_def::{mana_color_mask, CardType, CARD_DEFS};
-use crate::eternal_legacy_e9a_v1::{active_named, live_link, TurnV1};
+use crate::eternal_legacy_e9a_v1::{active_named, link_live_in, live_link, TurnV1};
 use crate::event::{self, CommittedEvent, DamageProposed, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
@@ -113,92 +113,114 @@ pub(crate) fn apply_entry_counters(
 
 // ---- Undiscovered Paradise ----------------------------------------------------------
 
-/// Called after `land` was tapped for mana: an Undiscovered Paradise owes
-/// its return to hand in its controller's next untap step.
+/// Called after `land`'s own ability tapped it for mana, by hand or in an
+/// automatic payment: an Undiscovered Paradise returns in the next untap step
+/// of the player who activated it. That is its controller now, because only
+/// they can. An earlier version's entry for the same land, which names no
+/// player, gives way to this one.
 pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
     if name_of(state, land) != Some(UNDISCOVERED_PARADISE)
         || !active_named(state, land, UNDISCOVERED_PARADISE)
     {
         return;
     }
-    let link = live_link(state, land);
-    let returns = &mut p2c_state(state).paradise_returns;
-    if !returns.contains(&link) {
-        returns.push(link);
+    let entry = (live_link(state, land), state.objects.get(land).controller);
+    let p2c = p2c_state(state);
+    p2c.paradise_returns.retain(|link| *link != entry.0);
+    if !p2c.paradise_return_players.contains(&entry) {
+        p2c.paradise_return_players.push(entry);
     }
 }
 
-/// Whether the history proves that this untap step is the one in which `land`
-/// should return: the active player tapped it for mana since their last untap
-/// step. An activation records the land's `Tap` and right after it the mana,
-/// which names the player. Other abilities look the same (Urza, Lord High
-/// Artificer), so every `Tap` of this incarnation must fit. After a change of
-/// control the land can return in the wrong step (#1616), and then one doesn't.
-fn tapped_since_last_untap_step(state: &GameState, land: ObjectId) -> bool {
-    let mut tapped = false;
-    let mut upkeep_since = false;
-    let mut following: Option<&CommittedEvent> = None;
-    for event in state.engine.event_history.iter().rev() {
-        match event {
-            CommittedEvent::ZoneChange { object, .. } if *object == land => break,
-            CommittedEvent::UpkeepBegan { player } if *player == state.active_player => {
-                upkeep_since = true;
-            }
-            CommittedEvent::Tap { object } if *object == land => {
-                let theirs = matches!(
-                    following,
-                    Some(CommittedEvent::ManaAdded { player, .. })
-                        if *player == state.active_player
-                );
-                if upkeep_since || !theirs {
-                    return false;
-                }
-                tapped = true;
-            }
-            _ => {}
-        }
-        following = Some(event);
+/// The active player's untap step has begun, and permanents have phased in.
+/// Settles which of the returns they are due in it happen, and gives the lands
+/// among them that their opponent controls. Their own return in the loop that
+/// untaps their permanents. Not called for an untap step that is skipped
+/// (Stasis): those returns wait for the next one that happens (614.10a).
+///
+/// - A land that is phased out isn't there to return (702.26b). This was the
+///   step it was due in, so it won't return later either.
+/// - If any land returns, a witness that this turn has begun is recorded
+///   before the first one, because `UpkeepBegan` comes only after the untap
+///   step. Revolt, Samwise the Stouthearted and Ravenous Trap read it
+///   (`eternal_cards_v1::this_turn_begins_at`). It is history only: no trigger
+///   sees it and it is no step.
+pub(crate) fn begin_due_returns(state: &mut GameState) -> Vec<ObjectId> {
+    let player = state.active_player;
+    let due = read_state(state).map_or_else(Vec::new, |p2c| {
+        p2c.paradise_return_players
+            .iter()
+            .filter(|(_, tapped_by)| *tapped_by == player)
+            .map(|(link, _)| *link)
+            .collect::<Vec<_>>()
+    });
+    let (present, absent): (Vec<_>, Vec<_>) = due
+        .into_iter()
+        .partition(|link| link_live_in(state, *link, Zone::Battlefield));
+    if !absent.is_empty() {
+        p2c_state(state)
+            .paradise_return_players
+            .retain(|(link, tapped_by)| *tapped_by != player || !absent.contains(link));
     }
-    tapped
+    if present.is_empty() {
+        return Vec::new();
+    }
+    let (turn, active_player) = state.turn_id_v1();
+    state
+        .engine
+        .event_history
+        .push_uncharged_v1(CommittedEvent::LifeGainTurnBeganV1 {
+            turn,
+            active_player,
+        });
+    present
+        .into_iter()
+        .map(|link| link.object)
+        .filter(|&land| state.objects.get(land).controller != player)
+        .collect()
 }
 
 /// Untap step: "as you untap your permanents, return Undiscovered Paradise
 /// to its owner's hand". Whether `object` was returned instead of untapped. A
-/// permanent that merely does not untap still returns. Not called for an untap
-/// step that is skipped (Stasis): the return waits for the next that happens.
+/// permanent that merely does not untap still returns.
 ///
-/// `UpkeepBegan` comes only after the untap step, so a witness that this turn
-/// has begun is recorded just before the land leaves, if it returns when it
-/// should. Revolt, Samwise the Stouthearted and Ravenous Trap read it
-/// (`eternal_cards_v1::this_turn_begins_at`). It is history only: no trigger
-/// sees it and it is no step.
+/// It returns if the active player tapped it. An earlier version's save has
+/// lands with no such player. One of those returns as it did there, in its
+/// controller's untap step, because the engine's loop asks only for the active
+/// player's permanents. It gets no witness of its own.
 pub(crate) fn return_at_untap(state: &mut GameState, object: ObjectId) -> bool {
     let Some(p2c) = read_state(state) else {
         return false;
     };
-    if p2c.paradise_returns.is_empty() {
+    if p2c.paradise_return_players.is_empty() && p2c.paradise_returns.is_empty() {
         return false;
     }
     let link = live_link(state, object);
-    if !p2c.paradise_returns.contains(&link) || state.objects.get(object).zone != Zone::Battlefield
-    {
+    let due = p2c
+        .paradise_return_players
+        .contains(&(link, state.active_player))
+        || p2c.paradise_returns.contains(&link);
+    if !due || state.objects.get(object).zone != Zone::Battlefield {
         return false;
     }
-    p2c_state(state)
-        .paradise_returns
-        .retain(|entry| *entry != link);
-    if tapped_since_last_untap_step(state, object) {
-        let (turn, active_player) = state.turn_id_v1();
-        state
-            .engine
-            .event_history
-            .push_uncharged_v1(CommittedEvent::LifeGainTurnBeganV1 {
-                turn,
-                active_player,
-            });
-    }
+    // One move, whoever else tapped it.
+    forget_returns(&mut state.eternal_v1, object);
     event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Hand));
     true
+}
+
+/// `moved` changes zones, so its earlier incarnation has nothing to return
+/// from any more. Called for every zone change. Phasing is none.
+pub(crate) fn forget_returns(
+    eternal: &mut Option<crate::eternal_cards_v1::EternalStateV1>,
+    moved: ObjectId,
+) {
+    if let Some(eternal) = eternal {
+        let p2c = &mut eternal.p2c;
+        p2c.paradise_returns.retain(|link| link.object != moved);
+        p2c.paradise_return_players
+            .retain(|(link, _)| link.object != moved);
+    }
 }
 
 // ---- Reflecting Pool ------------------------------------------------------------------
