@@ -35,6 +35,13 @@ fn observe(state: &GameState, player: PlayerId) -> Result<(), String> {
         .map_err(|error| format!("{error:?}"))
 }
 
+/// What the Cube policy sees beside the game itself.
+fn observe_cube(state: &GameState, player: PlayerId) -> Result<(), String> {
+    crate::rl::policy_observation_extensions_cube_v1(state, player)
+        .map(|_| ())
+        .map_err(|error| format!("{error:?}"))
+}
+
 /// Advances to a player's priority, where that player can read the game and a
 /// save of it, and the save plays on. Returns the player.
 fn priority(state: &mut GameState) -> PlayerId {
@@ -1083,6 +1090,56 @@ fn storm_copies_at_a_ceased_prepared_recall_resolve_with_an_illegal_target() {
         }
         assert!(state.players[1].graveyard.contains(&fluster));
         assert_eq!(state.players[0].hand.len(), hand);
+    }
+}
+
+/// Commandeer takes a Counterspell whose only target was Recall, which has left
+/// the stack. No other spell can be its target, so it stays and nobody is asked
+/// (#1353). A prompt that offered Recall alone could not be shown to a player.
+#[test]
+fn issue1353_commandeer_takes_a_counterspell_whose_target_left_the_stack() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let (mut state, recall) = prepared_recall_on_the_stack(caster);
+        let cards = ["Counterspell", "Counterspell"];
+        let [lower, upper] = give(&mut state, other, cards, &[ManaColor::U; 4], 0);
+        cast_at(&mut state, other, lower, recall);
+        cast_at(&mut state, other, upper, recall);
+        resolve_top(&mut state);
+        let [row] = state.stack.as_slice() else {
+            panic!("only one Counterspell is left: {:?}", state.stack);
+        };
+        assert_eq!(row.source, lower);
+        let id = row.v4.stack_item_id;
+        let contracts = row.v4.target_contracts.clone();
+
+        let blue = [ManaColor::U; 2];
+        let [commandeer] = give(&mut state, caster, ["Commandeer"], &blue, 5);
+        cast_at(&mut state, caster, commandeer, lower);
+        loop {
+            let decision = advance_until_decision(&mut state);
+            if !matches!(decision, Decision::CastSpellOrPass { .. }) {
+                for player in [P0, P1] {
+                    let shown = [observe(&state, player), observe_cube(&state, player)];
+                    assert_eq!(shown, [Ok(()), Ok(())], "{player:?} at {decision:?}");
+                }
+                panic!("nobody can change the target: {decision:?}");
+            }
+            if state.objects.get(commandeer).zone == Zone::Graveyard {
+                break;
+            }
+            pass(&mut state);
+        }
+        assert_eq!(priority(&mut state), caster);
+        let [row] = state.stack.as_slice() else {
+            panic!("only the Counterspell is left: {:?}", state.stack);
+        };
+        assert_eq!((row.v4.stack_item_id, row.controller), (id, caster));
+        assert_eq!(row.v4.target_contracts, contracts);
+        assert_eq!(named(&state, id, recall).len(), 1);
+        resolve_top(&mut state);
+        assert!(state.stack.is_empty());
+        assert!(state.players[other.index()].graveyard.contains(&lower));
     }
 }
 
