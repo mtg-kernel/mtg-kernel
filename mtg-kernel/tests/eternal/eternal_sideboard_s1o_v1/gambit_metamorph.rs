@@ -370,6 +370,64 @@ fn stronghold_gambit_voidwalker_exiles_a_mox_diamond_copy_only_if_it_was_there_b
     }
 }
 
+/// Painter's Servant makes every card black. So Dauthi Voidwalker and Sanctifier en-Vec both
+/// exile the copy of Mox Diamond without a discard, and its owner chooses how (CR 616.1). The land
+/// for the other Metamorph is already discarded then. A game saved at that question goes on. The
+/// caster controls both creatures. With the other player's Voidwalker, the Gambit itself would get
+/// the same question after the cards entered, and the game stops there (#1785).
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn stronghold_gambit_asks_how_a_mox_diamond_copy_is_exiled_after_the_other_one_paid() {
+    for caster in [P0, P1] {
+        for void in [false, true] {
+            let owner = caster.opponent();
+            let mut state = game(caster);
+            let voidwalker = put(&mut state, caster, VOIDWALKER, Zone::Battlefield);
+            let sanctifier = put(&mut state, caster, "Sanctifier en-Vec", Zone::Battlefield);
+            let mox = put(&mut state, caster, "Mox Diamond", Zone::Battlefield);
+            let painter = put(&mut state, caster, "Painter's Servant", Zone::Hand);
+            pool(&mut state, caster, &[], 2);
+            cast(&mut state, painter);
+            assert!(settle(&mut state).is_some());
+            // The order is W U B R G.
+            act(&mut state, Action::ChooseEffectOption(2));
+            settled(&mut state);
+            for player in [P0, P1] {
+                put(&mut state, player, "Taiga", Zone::Hand);
+            }
+            let (declined, paid) = reveal(&mut state, caster, owner, METAMORPH);
+            for (player, metamorph, discard) in [(caster, paid, 1), (owner, declined, 0)] {
+                let donors = [voidwalker, sanctifier, mox, painter];
+                asked(&mut state, player, metamorph, &donors);
+                answer(&mut state, copy(Some(mox)));
+                answer(&mut state, Action::ChooseEffectOption(discard));
+            }
+            let order = next(&mut state);
+            assert!(
+                matches!(order, Decision::ChooseEffectOption {
+                    player,
+                    source,
+                    option_count: 2,
+                    ..
+                } if (player, source) == (owner, voidwalker)),
+                "{order:?}"
+            );
+            assert_eq!(
+                [declined, paid].map(|card| zone(&state, card)),
+                [Zone::Hand; 2]
+            );
+            answer(&mut state, Action::ChooseEffectOption(u16::from(void)));
+            finish(&mut state);
+            assert_eq!(outcome(&state, declined), (Zone::Exile, METAMORPH, owner));
+            assert_eq!(has_void_counter(&state, declined), void);
+            assert_eq!(
+                outcome(&state, paid),
+                (Zone::Battlefield, "Mox Diamond", caster)
+            );
+        }
+    }
+}
+
 /// One Metamorph becomes Mox Diamond, the other one Meddling Mage. The land is discarded before
 /// the name is chosen, and a game saved in between goes on.
 #[test]

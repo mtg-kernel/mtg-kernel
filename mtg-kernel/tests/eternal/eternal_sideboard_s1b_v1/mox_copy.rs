@@ -219,6 +219,56 @@ fn goblin_welder_keeps_the_land_when_the_sacrificed_priest_exiles_a_mox_diamond_
     }
 }
 
+/// Goblin Welder sacrifices a red artifact, which Dauthi Voidwalker and Sanctifier en-Vec both
+/// exile. Its controller chooses how (CR 616.1). The land for the returning copy of Mox Diamond is
+/// already discarded then. A game saved at that question goes on.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn goblin_welder_asks_how_the_artifact_is_exiled_after_a_mox_diamond_copy_paid() {
+    for (player, owner) in SEATS {
+        for void in [false, true] {
+            let mut state = game(&["Lightning Bolt"; 20]);
+            state.active_player = player;
+            state.priority_player = player;
+            let mox = put(&mut state, owner.opponent(), MOX, Zone::Battlefield);
+            for name in ["Dauthi Voidwalker", "Sanctifier en-Vec"] {
+                put(&mut state, owner.opponent(), name, Zone::Battlefield);
+            }
+            let welder = put(&mut state, player, "Goblin Welder", Zone::Battlefield);
+            let red = put(
+                &mut state,
+                owner,
+                "Clockwork Percussionist",
+                Zone::Battlefield,
+            );
+            let metamorph = put(&mut state, owner, METAMORPH, Zone::Graveyard);
+            put(&mut state, owner, "Taiga", Zone::Hand);
+            let targets = [red, metamorph].map(Target::Object);
+            activate(&mut state, welder, 0, &targets);
+            choose(&mut state, owner, mox);
+            answer(&mut state, owner, Action::ChooseEffectOption(1));
+            assert_eq!(payments(&state), 1);
+            assert_eq!(
+                [red, metamorph].map(|card| zone(&state, card)),
+                [Zone::Battlefield, Zone::Graveyard]
+            );
+            answer(
+                &mut state,
+                owner,
+                Action::ChooseEffectOption(u16::from(void)),
+            );
+            both(&mut state, settled);
+            assert_eq!(
+                [red, metamorph].map(|card| zone(&state, card)),
+                [Zone::Exile, Zone::Battlefield],
+                "the Welder of {player:?}, the artifacts of {owner:?}"
+            );
+            assert_eq!(has_void_counter(&state, red), void);
+            assert_eq!(state.objects.get(metamorph).card_def, id(MOX));
+        }
+    }
+}
+
 /// Aether Vial puts the Metamorph in by itself, with the same questions.
 #[test]
 fn aether_vial_pays_for_a_mox_diamond_copy_only_if_it_enters() {

@@ -797,6 +797,21 @@ impl MetamorphCopyV1 {
                 ..
             } if sibling_from.is_some() && *controller_before != controller => true,
             CommittedEvent::MeddlingMageEntryV1 { .. } if sibling_from.is_some() => true,
+            // The other player's Mockingbird, which chose what it copies before the cards moved.
+            #[cfg(feature = "popular-202612-fixtures")]
+            CommittedEvent::CopyEntryProvenanceV1 { journal }
+                if sibling_from.is_some()
+                    && matches!(
+                        journal.as_ref(),
+                        crate::copy_entry_v1::ProvenanceV1::EntryCopyApplied { host, .. }
+                            if state
+                                .objects
+                                .try_get(host.object)
+                                .is_some_and(|live| live.owner != controller)
+                    ) =>
+            {
+                true
+            }
             CommittedEvent::CopyEntryProvenanceV1 { journal } if sibling_from.is_some() => {
                 matches!(
                     journal.as_ref(),
@@ -1525,6 +1540,32 @@ fn entry_matches(
     }
 }
 
+/// Whether the spell or ability `row` can still ask `choice` after a copy of Mox Diamond discarded
+/// its land and before the cards move. Exhume and Stronghold Gambit can ask for a name for the
+/// other player's Meddling Mage. The December cards add what the other player's Mockingbird
+/// copies and, for every batch, how a card is exiled (CR 616.1).
+fn asked_beside_a_paid_copy(row: &crate::state::StackItem, choice: &GeneralChoiceV36) -> bool {
+    let two_players = row.v4.source_contract.is_some_and(|src| {
+        CARD_DEFS
+            .get(usize::from(src.card_def))
+            .is_some_and(|def| matches!(def.name, "Exhume" | "Stronghold Gambit"))
+    });
+    match choice {
+        GeneralChoiceV36::MeddlingMageV1 { .. } => two_players,
+        #[cfg(feature = "popular-202612-fixtures")]
+        GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } => {
+            two_players
+                && matches!(
+                    choice.options.first(),
+                    Some(crate::copy_entry_v1::EntryAnswer::CreatureCopy(_))
+                )
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        GeneralChoiceV36::ExileOrderV1 { .. } => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_retained(state: &GameState) -> Result<(), String> {
     vial::validate_live_paid(state)?;
     crate::copy_entry_v1::validate_retained_abilities(state)?;
@@ -1797,16 +1838,13 @@ pub(crate) fn validate_retained(state: &GameState) -> Result<(), String> {
                     .last()
                     .is_some_and(|row| show_and_tell::printed(row) && row.v4.stack_item_id == item)
             });
-        let pending_sibling =
-            matches!(
-                state
-                    .engine
-                    .linked_aura_operation_v1
-                    .pending_meddling_mage_v1
-                    .as_ref()
-                    .map(|p| &p.choice),
-                Some(GeneralChoiceV36::MeddlingMageV1 { .. })
-            ) && owner::pending_original_operation(state).is_some_and(|(original, _)| {
+        let pending_sibling = state
+            .engine
+            .linked_aura_operation_v1
+            .pending_meddling_mage_v1
+            .as_ref()
+            .is_some_and(|pending| {
+                let original = &pending.original;
                 original
                     .stack
                     .last()
@@ -1819,11 +1857,7 @@ pub(crate) fn validate_retained(state: &GameState) -> Result<(), String> {
                     })
                     .is_some_and(|row| {
                         row.v4.stack_item_id == item
-                            && row.v4.source_contract.is_some_and(|src| {
-                                CARD_DEFS.get(usize::from(src.card_def)).is_some_and(|def| {
-                                    matches!(def.name, "Exhume" | "Stronghold Gambit")
-                                })
-                            })
+                            && asked_beside_a_paid_copy(row, &pending.choice)
                     })
             });
         if !pending_show && !pending_sibling {
