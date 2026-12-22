@@ -8,7 +8,7 @@ use mtg_kernel::card_def::{
     CARD_DEFS,
 };
 use mtg_kernel::engine::{self, Action, CastMode, Decision};
-use mtg_kernel::event::{self, ProposedEvent};
+use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, StackItemKind, Step, Target, Zone};
@@ -886,6 +886,456 @@ fn cryoshatter_shrinks_and_destroys_when_tapped_or_dealt_damage() {
         Zone::Graveyard,
         "destroyed when dealt damage"
     );
+}
+
+/// The effects whose tap used to reach a creature that was already tapped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Tapper {
+    /// Dispatch, cast while its controller has this many artifacts.
+    Dispatch { artifacts: usize },
+    /// Sewer-veillance Cam's entry trigger.
+    Cam,
+    /// Greatsword of Tyr's attack trigger.
+    Greatsword,
+}
+
+/// Takes `action` in the game and in a JSON reload of it. Both must offer the
+/// same decisions and reach the same state.
+fn act_and_reload(state: &mut GameState, action: Action) -> Decision {
+    let before = next(state);
+    let mut reloaded: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    assert_eq!(next(&mut reloaded), before);
+    act(state, action.clone());
+    act(&mut reloaded, action);
+    let after = next(state);
+    assert_eq!(next(&mut reloaded), after);
+    assert_eq!(*state, reloaded);
+    after
+}
+
+/// `player`'s first main phase, with their Cryoshatter on the opponent's
+/// Gurmag Angler. A tapped Angler attacked on the opponent's last turn.
+/// Returns the Angler and the Cryoshatter.
+fn shattered_angler(player: PlayerId, tapped: bool) -> (GameState, ObjectId, ObjectId) {
+    let opponent = player.opponent();
+    let mut state = islands();
+    let first = if tapped { opponent } else { player };
+    state.active_player = first;
+    state.priority_player = first;
+    let angler = put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
+    if tapped {
+        pass_until(&mut state, |state| state.step == Step::DeclareAttackers);
+        act(&mut state, Action::DeclareAttackers(vec![angler]));
+        pass_until(&mut state, |state| {
+            state.active_player == player && state.step == Step::Main1
+        });
+    }
+    let shatter = put(&mut state, player, "Cryoshatter", Zone::Hand);
+    pool(&mut state, player, &[ManaColor::U], 0);
+    cast(&mut state, shatter, &[Target::Object(angler)]);
+    settled(&mut state);
+    assert_eq!(state.objects.get(angler).tapped, tapped);
+    assert_eq!(power_toughness(&state, angler), (0, 5));
+    assert!(enchants(&state, shatter, angler));
+    (state, angler, shatter)
+}
+
+fn enchants(state: &GameState, aura: ObjectId, creature: ObjectId) -> bool {
+    zone(state, aura) == Zone::Battlefield
+        && state
+            .objects
+            .get(aura)
+            .v4
+            .attached_to
+            .is_some_and(|link| link.object == creature)
+}
+
+/// Plays on until an effect aimed at `creature` is on top of the stack and
+/// its controller has priority.
+fn aim_at(state: &mut GameState, creature: ObjectId) {
+    let target = Target::Object(creature);
+    for _ in 0..20 {
+        let action = match next(state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&target), "{legal_targets:?}");
+                Action::ChooseTarget(target)
+            }
+            Decision::CastSpellOrPass { .. } => {
+                let top = state.stack.last().expect("nothing aimed at the creature");
+                if top.targets == [target] {
+                    return;
+                }
+                Action::Pass
+            }
+            other => panic!("unexpected choice: {other:?}"),
+        };
+        act_and_reload(state, action);
+    }
+    panic!("nothing aimed at the creature");
+}
+
+/// `player` pays for `tapper` and aims it at `creature`. Returns Dispatch,
+/// the Cam or the creature equipped with the Greatsword.
+fn use_tapper(
+    state: &mut GameState,
+    player: PlayerId,
+    tapper: Tapper,
+    creature: ObjectId,
+) -> ObjectId {
+    let source = match tapper {
+        Tapper::Dispatch { artifacts } => {
+            for _ in 0..artifacts {
+                put(state, player, "Ancient Den", Zone::Battlefield);
+            }
+            let dispatch = put(state, player, "Dispatch", Zone::Hand);
+            pool(state, player, &[ManaColor::W], 0);
+            assert!(castable(state, dispatch));
+            act_and_reload(state, Action::CastSpell(dispatch));
+            dispatch
+        }
+        Tapper::Cam => {
+            let cam = put(state, player, "Sewer-veillance Cam", Zone::Hand);
+            pool(state, player, &[ManaColor::U], 0);
+            assert!(castable(state, cam));
+            act_and_reload(state, Action::CastSpell(cam));
+            cam
+        }
+        Tapper::Greatsword => {
+            let attacker = put(state, player, "Thraben Inspector", Zone::Battlefield);
+            let sword = put(state, player, "Greatsword of Tyr", Zone::Battlefield);
+            pool(state, player, &[ManaColor::W], 0);
+            activate(state, sword, 0, &[Target::Object(attacker)]);
+            settled(state);
+            pass_until(state, |state| state.step == Step::DeclareAttackers);
+            act_and_reload(state, Action::DeclareAttackers(vec![attacker]));
+            attacker
+        }
+    };
+    aim_at(state, creature);
+    source
+}
+
+/// Both players pass until the stack is empty, taking `option` of the tap,
+/// untap or neither choice. Returns how many of `shatter`'s triggers were on
+/// the stack.
+fn resolve_stack(state: &mut GameState, shatter: ObjectId, option: u16) -> usize {
+    let mut triggers = Vec::new();
+    for _ in 0..40 {
+        let decision = next(state);
+        for item in &state.stack {
+            if item.source == shatter && !triggers.contains(&item.v4.stack_item_id) {
+                assert_eq!(item.kind, StackItemKind::TriggeredAbility);
+                triggers.push(item.v4.stack_item_id);
+            }
+        }
+        let action = match decision {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => {
+                assert!(state.engine.pending_triggers.is_empty());
+                return triggers.len();
+            }
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::ChooseEffectOption { option_count, .. } => {
+                assert_eq!(option_count, 3, "tap, untap or neither");
+                Action::ChooseEffectOption(option)
+            }
+            other => panic!("unexpected choice: {other:?}"),
+        };
+        act_and_reload(state, action);
+    }
+    panic!("the stack never emptied");
+}
+
+/// The creature's taps, damage and zone changes since `start`, in order.
+fn creature_events(state: &GameState, start: usize, creature: ObjectId) -> Vec<CommittedEvent> {
+    state.engine.event_history[start..]
+        .iter()
+        .filter(|event| match event {
+            CommittedEvent::Tap { object } | CommittedEvent::ZoneChange { object, .. } => {
+                *object == creature
+            }
+            CommittedEvent::Damage { target, .. } => *target == Target::Object(creature),
+            _ => false,
+        })
+        .cloned()
+        .collect()
+}
+
+/// The Angler's move from `from` to `to`. `player`'s opponent controls it.
+fn moved(player: PlayerId, angler: ObjectId, from: Zone, to: Zone) -> CommittedEvent {
+    CommittedEvent::ZoneChange {
+        object: angler,
+        from,
+        to,
+        controller_before: player.opponent(),
+    }
+}
+
+/// The opponent answers the top of the stack by casting Ephemerate on their
+/// `creature`, which will return as a new, untapped object.
+fn respond_with_ephemerate(state: &mut GameState, creature: ObjectId) {
+    let opponent = state.objects.get(creature).controller;
+    act_and_reload(state, Action::Pass);
+    assert_eq!(state.priority_player, opponent);
+    let ephemerate = put(state, opponent, "Ephemerate", Zone::Hand);
+    pool(state, opponent, &[ManaColor::W], 0);
+    cast(state, ephemerate, &[Target::Object(creature)]);
+}
+
+/// The Angler was left alone: no event, and Cryoshatter still enchants it.
+fn assert_untouched(state: &GameState, start: usize, angler: ObjectId, shatter: ObjectId) {
+    let events = creature_events(state, start, angler);
+    assert!(events.is_empty(), "{events:?}");
+    assert_eq!(zone(state, angler), Zone::Battlefield);
+    assert_eq!(state.objects.get(angler).zone_change_count, 0);
+    assert!(enchants(state, shatter, angler));
+}
+
+#[test]
+fn issue1492_dispatch_does_not_tap_a_tapped_creature_again() {
+    for player in [P0, P1] {
+        let (mut state, angler, shatter) = shattered_angler(player, true);
+        let start = state.engine.event_history.len();
+        let tapper = Tapper::Dispatch { artifacts: 2 };
+        let dispatch = use_tapper(&mut state, player, tapper, angler);
+        assert_eq!(resolve_stack(&mut state, shatter, 0), 0);
+        assert_untouched(&state, start, angler, shatter);
+        assert!(state.objects.get(angler).tapped);
+        assert_eq!(zone(&state, dispatch), Zone::Graveyard);
+    }
+}
+
+#[test]
+fn issue1492_dispatch_with_metalcraft_exiles_a_tapped_creature_without_a_tap() {
+    for player in [P0, P1] {
+        let (mut state, angler, shatter) = shattered_angler(player, true);
+        let start = state.engine.event_history.len();
+        let tapper = Tapper::Dispatch { artifacts: 3 };
+        use_tapper(&mut state, player, tapper, angler);
+        assert_eq!(resolve_stack(&mut state, shatter, 0), 0);
+        assert_eq!(
+            creature_events(&state, start, angler),
+            [moved(player, angler, Zone::Battlefield, Zone::Exile)]
+        );
+        assert_eq!(zone(&state, angler), Zone::Exile);
+    }
+}
+
+#[test]
+fn issue1492_dispatch_with_metalcraft_still_taps_an_untapped_creature_first() {
+    for player in [P0, P1] {
+        let (mut state, angler, shatter) = shattered_angler(player, false);
+        let start = state.engine.event_history.len();
+        let tapper = Tapper::Dispatch { artifacts: 3 };
+        use_tapper(&mut state, player, tapper, angler);
+        resolve_stack(&mut state, shatter, 0);
+        assert_eq!(
+            creature_events(&state, start, angler),
+            [
+                CommittedEvent::Tap { object: angler },
+                moved(player, angler, Zone::Battlefield, Zone::Exile),
+            ]
+        );
+        assert_eq!(zone(&state, angler), Zone::Exile);
+    }
+}
+
+#[test]
+fn issue1492_cam_entry_choices_leave_a_tapped_creature_on_the_battlefield() {
+    for player in [P0, P1] {
+        for (option, tapped) in [(0, true), (1, false), (2, true)] {
+            let (mut state, angler, shatter) = shattered_angler(player, true);
+            let start = state.engine.event_history.len();
+            let cam = use_tapper(&mut state, player, Tapper::Cam, angler);
+            assert_eq!(
+                resolve_stack(&mut state, shatter, option),
+                0,
+                "option {option}"
+            );
+            assert_untouched(&state, start, angler, shatter);
+            assert_eq!(state.objects.get(angler).tapped, tapped, "option {option}");
+            assert_eq!(zone(&state, cam), Zone::Battlefield);
+        }
+    }
+}
+
+#[test]
+fn issue1492_cam_leave_choices_leave_a_tapped_creature_on_the_battlefield() {
+    for player in [P0, P1] {
+        for (option, tapped) in [(0, true), (1, false), (2, true)] {
+            let (mut state, angler, shatter) = shattered_angler(player, true);
+            let cam = put(&mut state, player, "Sewer-veillance Cam", Zone::Battlefield);
+            let hand = state.players[player.index()].hand.len();
+            let start = state.engine.event_history.len();
+            pool(&mut state, player, &[ManaColor::U], 3);
+            assert!(activatable(&mut state, cam, 0));
+            act_and_reload(&mut state, Action::ActivateAbility(cam, 0));
+            aim_at(&mut state, angler);
+            assert_eq!(zone(&state, cam), Zone::Graveyard, "sacrificed");
+            assert_eq!(
+                resolve_stack(&mut state, shatter, option),
+                0,
+                "option {option}"
+            );
+            assert_untouched(&state, start, angler, shatter);
+            assert_eq!(state.objects.get(angler).tapped, tapped, "option {option}");
+            assert_eq!(state.players[player.index()].hand.len(), hand + 2);
+        }
+    }
+}
+
+#[test]
+fn issue1492_rejoinder_choices_leave_a_tapped_creature_on_the_battlefield() {
+    for player in [P0, P1] {
+        for (option, tapped) in [(0, true), (1, false), (2, true)] {
+            let (mut state, angler, shatter) = shattered_angler(player, true);
+            let interceptor = put(&mut state, player, "Elite Interceptor", Zone::Hand);
+            pool(&mut state, player, &[ManaColor::W], 0);
+            cast(&mut state, interceptor, &[]);
+            settled(&mut state);
+            let rejoinder = state
+                .exile
+                .iter()
+                .copied()
+                .find(|&card| state.objects.get(card).card_def == id("Rejoinder"))
+                .expect("Elite Interceptor enters prepared");
+            let hand = state.players[player.index()].hand.len();
+            let start = state.engine.event_history.len();
+            pool(&mut state, player, &[ManaColor::W], 1);
+            assert!(castable(&mut state, rejoinder));
+            act_and_reload(&mut state, Action::CastSpell(rejoinder));
+            aim_at(&mut state, angler);
+            assert_eq!(
+                resolve_stack(&mut state, shatter, option),
+                0,
+                "option {option}"
+            );
+            assert_untouched(&state, start, angler, shatter);
+            assert_eq!(state.objects.get(angler).tapped, tapped, "option {option}");
+            assert_eq!(state.players[player.index()].hand.len(), hand + 1);
+        }
+    }
+}
+
+#[test]
+fn issue1492_greatsword_adds_its_counter_without_tapping_a_tapped_creature() {
+    for player in [P0, P1] {
+        let (mut state, angler, shatter) = shattered_angler(player, true);
+        let start = state.engine.event_history.len();
+        let attacker = use_tapper(&mut state, player, Tapper::Greatsword, angler);
+        assert_eq!(state.objects.get(attacker).counters.plus1_plus1, 0);
+        assert_eq!(resolve_stack(&mut state, shatter, 0), 0);
+        assert_eq!(state.step, Step::DeclareAttackers, "before combat damage");
+        assert_untouched(&state, start, angler, shatter);
+        assert!(state.objects.get(angler).tapped);
+        assert_eq!(state.objects.get(attacker).counters.plus1_plus1, 1);
+        assert_eq!(power_toughness(&state, attacker), (2, 3));
+    }
+}
+
+#[test]
+fn issue1492_tapping_an_untapped_creature_triggers_cryoshatter_once() {
+    for player in [P0, P1] {
+        for tapper in [
+            Tapper::Dispatch { artifacts: 2 },
+            Tapper::Cam,
+            Tapper::Greatsword,
+        ] {
+            let (mut state, angler, shatter) = shattered_angler(player, false);
+            let start = state.engine.event_history.len();
+            let source = use_tapper(&mut state, player, tapper, angler);
+            assert_eq!(resolve_stack(&mut state, shatter, 0), 1, "{tapper:?}");
+            assert_eq!(
+                creature_events(&state, start, angler),
+                [
+                    CommittedEvent::Tap { object: angler },
+                    moved(player, angler, Zone::Battlefield, Zone::Graveyard),
+                ],
+                "{tapper:?}"
+            );
+            if tapper == Tapper::Greatsword {
+                assert_eq!(state.objects.get(source).counters.plus1_plus1, 1);
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1492_damage_to_a_tapped_creature_triggers_cryoshatter_once() {
+    for player in [P0, P1] {
+        let (mut state, angler, shatter) = shattered_angler(player, true);
+        let start = state.engine.event_history.len();
+        let bolt = put(&mut state, player, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::R], 0);
+        assert!(castable(&mut state, bolt));
+        act_and_reload(&mut state, Action::CastSpell(bolt));
+        aim_at(&mut state, angler);
+        assert_eq!(resolve_stack(&mut state, shatter, 0), 1);
+        assert_eq!(
+            creature_events(&state, start, angler),
+            [
+                CommittedEvent::Damage {
+                    source: bolt,
+                    target: Target::Object(angler),
+                    amount: 3,
+                },
+                moved(player, angler, Zone::Battlefield, Zone::Graveyard),
+            ]
+        );
+    }
+}
+
+#[test]
+fn issue1492_a_creature_that_left_and_returned_is_not_tapped_or_exiled() {
+    for player in [P0, P1] {
+        for tapper in [
+            Tapper::Dispatch { artifacts: 3 },
+            Tapper::Cam,
+            Tapper::Greatsword,
+        ] {
+            let (mut state, angler, shatter) = shattered_angler(player, true);
+            let start = state.engine.event_history.len();
+            use_tapper(&mut state, player, tapper, angler);
+            respond_with_ephemerate(&mut state, angler);
+            assert_eq!(resolve_stack(&mut state, shatter, 0), 0, "{tapper:?}");
+            assert_eq!(
+                creature_events(&state, start, angler),
+                [
+                    moved(player, angler, Zone::Battlefield, Zone::Exile),
+                    moved(player, angler, Zone::Exile, Zone::Battlefield),
+                ],
+                "{tapper:?}"
+            );
+            assert!(!state.objects.get(angler).tapped, "{tapper:?}");
+            assert_eq!(zone(&state, shatter), Zone::Graveyard);
+        }
+    }
+}
+
+#[test]
+fn issue1492_cryoshatters_trigger_does_not_destroy_a_creature_that_returned() {
+    for player in [P0, P1] {
+        let (mut state, angler, shatter) = shattered_angler(player, false);
+        let start = state.engine.event_history.len();
+        let tapper = Tapper::Dispatch { artifacts: 2 };
+        use_tapper(&mut state, player, tapper, angler);
+        act_and_reload(&mut state, Action::Pass);
+        act_and_reload(&mut state, Action::Pass);
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, shatter, "the real tap triggered it");
+        respond_with_ephemerate(&mut state, angler);
+        assert_eq!(resolve_stack(&mut state, shatter, 0), 1);
+        assert_eq!(
+            creature_events(&state, start, angler),
+            [
+                CommittedEvent::Tap { object: angler },
+                moved(player, angler, Zone::Battlefield, Zone::Exile),
+                moved(player, angler, Zone::Exile, Zone::Battlefield),
+            ]
+        );
+        assert_eq!(zone(&state, angler), Zone::Battlefield);
+        assert!(!state.objects.get(angler).tapped);
+    }
 }
 
 // ---- Counterspells --------------------------------------------------------------
