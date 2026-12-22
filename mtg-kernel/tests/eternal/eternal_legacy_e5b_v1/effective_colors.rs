@@ -933,6 +933,11 @@ fn issue1454_each_replicate_copy_sees_the_original_below_earlier_copies() {
 /// The active player answers their own entry trigger with Consign to Memory
 /// while controlling Chandra, Hope's Beacon. Both abilities copy the same
 /// spell, but only its own Replicate trigger offers the original.
+///
+/// When Chandra's ability resolves first, the original is still on the stack
+/// and colorless, so by the rules her copy could target it. This test pins
+/// today's answer, a known gap (#1505). When the Replicate copy resolves
+/// first, the original is already gone and her menu is right.
 #[test]
 fn issue1454_original_keeps_its_stack_place_and_chandra_never_offers_it() {
     for player in [P0, P1] {
@@ -1140,8 +1145,12 @@ fn issue1454_recast_original_belongs_only_to_its_own_replicate_trigger() {
     }
 }
 
-/// Lutri copies an unreplicated Consign to Memory. The entry trigger stays
-/// the copy's only possible target, so no choice is offered.
+/// Lutri copies an unreplicated Consign to Memory. Today the entry trigger is
+/// the copy's only offered target, so there is no choice.
+///
+/// The original is still on the stack and colorless, so by the rules Lutri's
+/// copy could target it. This test pins today's answer, the same known gap
+/// as Chandra's (#1505).
 #[test]
 fn issue1454_lutri_copy_still_excludes_the_original() {
     for player in [P0, P1] {
