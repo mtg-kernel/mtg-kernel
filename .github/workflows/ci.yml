@@ -296,7 +296,8 @@ jobs:
           MAC_SLOTS: ${{ vars.MTG_CI_MAC_SLOTS || '3' }}
           # Same tests and outcomes on Linux arm64 as hosted at b36c5aefe
           # (PR #876). Not here: groups that run Clippy with -D warnings
-          # (x86-only code is dead on arm64: eternal, trace, saved-input),
+          # (eternal-clippy, trace, saved-input have x86-only code),
+          # Eternal tests and examples (no arm64 parity check),
           # the workspace library tests (x86 state-hash and MXCSR pins; hosted
           # jobs of their own, never routed), cuda (four x86-only
           # tests compile out), the Limited-only shards (the shared case list
@@ -478,10 +479,8 @@ jobs:
     needs: detect-changes
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     # The limit includes any wait in the self-hosted job-started hook; a
-    # cold Windows build has taken about 45 minutes. The Eternal groups
-    # build the largest catalog and replay every playable deck: as one job
-    # they needed more than 120 minutes on hosted Windows at 27b28ba2
-    # (2026-11-11) and 136 to 180 minutes by 2026-11-15.
+    # cold Windows build has taken about 45 minutes. Keep the longer
+    # limit for both Eternal groups, which build the largest catalog.
     timeout-minutes: ${{ startsWith(matrix.group, 'eternal') && 180 || 120 }}
     defaults:
       run:
@@ -498,6 +497,7 @@ jobs:
           - workspace-targets
           - standard
           - eternal
+          - eternal-clippy
           - cuda
           - native-store
           - native-store-1
@@ -512,7 +512,7 @@ jobs:
         # complement dispatch runs exactly the Windows groups excluded here.
         # native-store-1 is a Windows-only part (see its step), so every Linux
         # set excludes it.
-        exclude: ${{ fromJSON((needs.detect-changes.outputs.scope == 'pr' || needs.detect-changes.outputs.scope == 'windows-pr') && '[{"os":"windows-2025","group":"standard"},{"os":"windows-2025","group":"eternal"},{"os":"windows-2025","group":"cuda"},{"os":"windows-2025","group":"trace"},{"os":"windows-2025","group":"saved-input"},{"os":"windows-2025","group":"limited-store"},{"os":"ubuntu-24.04","group":"native-store-1"}]' || needs.detect-changes.outputs.scope == 'windows-complement' && '[{"os":"windows-2025","group":"workspace-targets"},{"os":"windows-2025","group":"native-store"},{"os":"windows-2025","group":"native-store-1"}]' || '[{"os":"ubuntu-24.04","group":"native-store-1"}]') }}
+        exclude: ${{ fromJSON((needs.detect-changes.outputs.scope == 'pr' || needs.detect-changes.outputs.scope == 'windows-pr') && '[{"os":"windows-2025","group":"standard"},{"os":"windows-2025","group":"eternal"},{"os":"windows-2025","group":"eternal-clippy"},{"os":"windows-2025","group":"cuda"},{"os":"windows-2025","group":"trace"},{"os":"windows-2025","group":"saved-input"},{"os":"windows-2025","group":"limited-store"},{"os":"ubuntu-24.04","group":"native-store-1"}]' || needs.detect-changes.outputs.scope == 'windows-complement' && '[{"os":"windows-2025","group":"workspace-targets"},{"os":"windows-2025","group":"native-store"},{"os":"windows-2025","group":"native-store-1"}]' || '[{"os":"ubuntu-24.04","group":"native-store-1"}]') }}
     # Linux groups use GitHub's hosted runners, which are free for this
     # public repository: the WSL runners can't be pinned to cores, so they
     # pause for any host reservation. Windows groups default to GitHub's
@@ -775,12 +775,18 @@ jobs:
             a_resumed_chain_copy_departure_crossing_settles_as_the_bound_halt \
             lutri_copy_carries_its_creation_crossing
 
-      # This group builds the Eternal catalog library's test binary (the
-      # samples above, the checks and the library filters). The integration
-      # suites build the plain library instead, in eternal-integration-build,
-      # and run in the parts of rust-eternal-integration-parts. The two builds
-      # share only the dependency builds, so separate jobs repeat almost no
-      # compile and each gets a runner's whole memory.
+      # Clippy does not use the library test binary. Check the library
+      # first to limit peak memory on hosted runners.
+      - name: Lint the Eternal catalog
+        if: matrix.group == 'eternal-clippy'
+        run: |
+          if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
+            export CARGO_BUILD_JOBS=2
+          fi
+          cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
+          cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
+
+      # Reuse the binary built for the native samples above.
       - name: Validate the eternal catalog
         if: matrix.group == 'eternal'
         run: |
@@ -845,13 +851,6 @@ jobs:
             engine::t17_event_adapter_tests::resolution::room_entry_stops_ \
             engine::t17_r15_c1_tests::token_standstill_crossings_ \
             engine::t17_event_adapter_tests::selections::beseech_stops_
-          # One whole-crate check at a time. --all-targets checks the library
-          # and its test build side by side; the test build holds about 11 GB
-          # before code generation and the library nearly as much, on a 16 GB
-          # runner. Checking the library first leaves the second command only
-          # the test build and the small targets.
-          cargo clippy --release --locked -p mtg-kernel --lib --features eternal-fixtures -- -D warnings
-          cargo clippy --release --locked -p mtg-kernel --all-targets --features eternal-fixtures,m5-driver-fixtures -- -D warnings
           # Reuse the Eternal library binary for Storm restore, replay,
           # controller changes, infoset export and identity renumbering.
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures engine::tests::storm_ a_flusterstorm_copy_aimed_at_its_own_spell_restores_and_plays_on redirected_storm:: storm_copy_finalizations_export_and_restore
@@ -978,7 +977,7 @@ jobs:
       - name: Check opt-in gameplay decision tracing
         if: matrix.group == 'trace'
         run: |
-          # One whole-crate check at a time, as in the Eternal group: this
+          # One whole-crate check at a time, as in eternal-clippy: this
           # group's runner was lost 38 minutes in on 2026-11-15.
           cargo clippy --release --locked -p mtg-kernel --lib --features gameplay-decision-trace-v1 -- -D warnings
           cargo clippy --release --locked -p mtg-kernel --all-targets --features gameplay-decision-trace-v1 -- -D warnings
@@ -1811,9 +1810,8 @@ jobs:
   # 2026-11-24: 27 minutes of compiling, then 90 modules one process after
   # another, 65 to 98 minutes on a hosted Linux runner, 90 to 134 in all. One
   # job per system now builds the test binary once and the parts below run it
-  # side by side. The Standard suite on this catalog (4 minutes to compile on
-  # top of this build, seconds to run) is a part of its own there: in this
-  # job it would hold every part back, since they start when this job ends.
+  # side by side. The Standard suite and Cube examples each get a separate
+  # job so their builds do not delay the shards or each other.
   eternal-integration-build:
     name: Build shared Eternal integration tests (${{ matrix.os }})
     needs: detect-changes
@@ -1980,14 +1978,14 @@ jobs:
           - eternal-integration-5
           - eternal-integration-6
           - eternal-integration-7
-          # Not a shard: the Standard suite on the Eternal catalog, which
-          # compiles its own test binary on top of the shared build.
+          # These build their own binaries and do not enter the shard inventory.
           - eternal-standard
+          - eternal-examples
     # Hosted runners only, on the system of the shared build: its freshness
     # records name hosted checkout paths and its binary is for that system.
     runs-on: ${{ matrix.os }}
     steps:
-      # A part compiles nothing when it reuses the shared build. If Cargo
+      # A shard compiles nothing when it reuses the shared build. If Cargo
       # finds that build stale the part compiles the suite itself, and then
       # needs the same swap space as the build job (compressed memory: see
       # the note at the first swap step of this workflow, job rust-quality).
@@ -2117,7 +2115,7 @@ jobs:
           fi
 
       - name: Run this part of the Eternal integration suite
-        if: matrix.group != 'eternal-standard'
+        if: startsWith(matrix.group, 'eternal-integration')
         run: |
           part=0
           if [ '${{ matrix.group }}' != eternal-integration ]; then
@@ -2133,8 +2131,7 @@ jobs:
       # eternal-fixtures alone Cargo compiled the whole library again, 20 to
       # 30 minutes. The test-only m5-driver-fixtures adds code for the Cube
       # trainer only. The suite also runs without it, on the Standard catalog
-      # (group standard), and Clippy checks the library without it (group
-      # eternal).
+      # (group standard). The eternal-clippy group checks the library without it.
       - name: Run the Standard integration suite on the eternal catalog
         if: matrix.group == 'eternal-standard'
         run: |
@@ -2143,13 +2140,10 @@ jobs:
           fi
           python python/tools/run_rust_integration_tests.py standard_integration --features eternal-fixtures,m5-driver-fixtures
 
-      # The Cube training launcher example needs eternal-fixtures (its
-      # required-features in mtg-kernel/Cargo.toml). Its tests also take the
-      # test-only m5-driver-fixtures feature (M5 PR5 round 2: the short trained
-      # lineage K2's launcher tests run on); no M5 build ever enables it.
-      # No other job runs an example's tests (#1155).
-      - name: Run the Cube training launcher example tests
-        if: matrix.group == 'eternal-standard'
+      # Use the shared features for both examples. The launcher tests
+      # need the short trained lineage from m5-driver-fixtures.
+      - name: Run the Cube launcher and census example tests
+        if: matrix.group == 'eternal-examples'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             export CARGO_BUILD_JOBS=2
@@ -2158,7 +2152,7 @@ jobs:
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures,m5-driver-fixtures --example cube_b_census_v1 issue1342_
 
       - name: Upload the names of the tests this part executed
-        if: matrix.group != 'eternal-standard'
+        if: startsWith(matrix.group, 'eternal-integration')
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: eternal-integration-executed-${{ matrix.os }}-${{ matrix.group }}-${{ github.run_attempt }}
@@ -2176,7 +2170,7 @@ jobs:
   # Second check on the parts, across jobs: the union of the test names the
   # parts executed must equal the list the build job wrote from the unsplit
   # binary, with no test in two parts and a report from every part. Runs only
-  # when every part passed; the Rust gate below requires it.
+  # when every part passed. The Rust gate requires it.
   eternal-integration-inventory:
     name: Eternal integration inventory (${{ matrix.os }})
     needs: [detect-changes, eternal-integration-build, rust-eternal-integration-parts]
