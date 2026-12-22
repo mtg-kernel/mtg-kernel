@@ -1253,16 +1253,16 @@ jobs:
             cargo-registry-tests-${{ matrix.os }}-
 
       # Self-hosted runners keep their own persistent target directories.
-      # The model and Limited-only groups start only the library's test
-      # program. They leave out the servers, 6 GB unpacked: that download
-      # alone took one to six minutes in each of these jobs (2026-12-22).
+      # Most groups start only the library's test program. They leave out the
+      # servers, 6 GB unpacked: that download alone took one to six minutes in
+      # each of these jobs (2026-12-22).
       - name: Download the shared Limited build
         if: runner.environment == 'github-hosted'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           # A partial retry keeps successful producer artifacts from the prior
           # attempt. Every match belongs to this run and its immutable head.
-          pattern: limited-build-${{ matrix.os }}-${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only') || matrix.group == 'limited-shared') && 'tests-' || matrix.group == 'limited-match' && 'binaries-' || '' }}*
+          pattern: limited-build-${{ matrix.os }}-${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only') || contains(fromJSON('["limited", "limited-shared"]'), matrix.group)) && 'tests-' || matrix.group == 'limited-match' && 'binaries-' || '' }}*
           merge-multiple: false
           path: ${{ runner.temp }}/shared-limited-build
 
@@ -1273,7 +1273,7 @@ jobs:
       - name: Unpack the shared Limited build as current output
         if: runner.environment == 'github-hosted'
         env:
-          PARTS: ${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only') || matrix.group == 'limited-shared') && 'tests' || matrix.group == 'limited-match' && 'binaries' || 'binaries tests' }}
+          PARTS: ${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only') || contains(fromJSON('["limited", "limited-shared"]'), matrix.group)) && 'tests' || matrix.group == 'limited-match' && 'binaries' || 'binaries tests' }}
         run: |
           staging="${RUNNER_TEMP:?}/shared-limited-build"
           if [ "$RUNNER_OS" = Windows ]; then
@@ -1774,6 +1774,7 @@ jobs:
         os: ${{ fromJSON(needs.detect-changes.outputs.scope == 'pr' && '["ubuntu-24.04"]' || needs.detect-changes.outputs.scope == 'full' && '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}
         group:
           - eternal
+          - eternal-cube
     runs-on: ${{ matrix.os }}
     steps: &eternal-steps
       # Windows can resolve `bash` to the WSL launcher in System32 first;
@@ -1978,8 +1979,7 @@ jobs:
           fi
           export MTG_KERNEL_FLAT_V9_PARITY_OUT="$PWD/flat-v9-parity.json"
           export MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT="$PWD/flat-v9-cube-coverage.json"
-          python python/tools/run_rust_lib_filters.py --features eternal-fixtures card_def:: issue1342_ issue567_ human_bo3_v1::labels:: human_bo3_v1::visible::cube:: full_text_v1::tests:: graveyard_order_v1::tests:: premodern_ordered_public_v1:: eternal_actor_ eternal_cost_choice_v1:: two_forty_card_cube_decks london_handoff cube_draft_build_v1:: flat_policy_v6:: flat_v9_history_v1:: native_flat_tensorizer_v9:: rl::cube_flat_observation_tests:: flat_v9_portable_arm_e_checkpoint_roundtrips fresh_flat_v9_portable_genesis_restores_with_zero_adam_state cube_pilot_adapter_v1:: cube_d9_collector_tests:: cube_training_driver_v1:: cube_read_plan_v1::m5_tests:: cube_read_plan_v1::m5_a2_api_tests:: cube_read_plan_v1::m5_a3_api_tests:: cube_read_plan_v1::m5_a3_tests:: \
-            cube_client_session_tests:: \
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures card_def:: issue1342_ issue567_ human_bo3_v1::labels:: full_text_v1::tests:: graveyard_order_v1::tests:: premodern_ordered_public_v1:: eternal_actor_ eternal_cost_choice_v1:: two_forty_card_cube_decks london_handoff cube_draft_build_v1:: flat_policy_v6:: flat_v9_history_v1:: native_flat_tensorizer_v9:: rl::cube_flat_observation_tests:: flat_v9_portable_arm_e_checkpoint_roundtrips fresh_flat_v9_portable_genesis_restores_with_zero_adam_state \
             engine::tests::activation_target_tests:: \
             standard_cards_v1::controlled_boost_tests:: \
             gloom_mana_tap_stops_at_its_payer_and_never_pays_for_free_during_resolution \
@@ -1995,6 +1995,22 @@ jobs:
             gwenna_mana_stops_at_the_tap_or_the_complete_restricted_pair cauldron_mana_stops_ \
             t17_r12_special_tests::arena_of_glory_ arena_exert_checkpoint_names_the_arena \
             a_free_forest_tap_keeps_the_response_window_without_filter_mana
+
+      # Half of the catalog step's eight minutes (2026-12-22). None of these
+      # tests writes a file that the parity step below reads.
+      - name: Validate the Cube drivers and sessions with the Eternal catalog
+        if: matrix.group == 'eternal-cube'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            human_bo3_v1::visible::cube:: \
+            cube_pilot_adapter_v1:: \
+            cube_d9_collector_tests:: \
+            cube_training_driver_v1:: \
+            cube_read_plan_v1::m5_tests:: \
+            cube_read_plan_v1::m5_a2_api_tests:: \
+            cube_read_plan_v1::m5_a3_api_tests:: \
+            cube_read_plan_v1::m5_a3_tests:: \
+            cube_client_session_tests::
 
       - name: Check frozen FlatV2 replays with the Eternal catalog
         if: matrix.group == 'eternal'

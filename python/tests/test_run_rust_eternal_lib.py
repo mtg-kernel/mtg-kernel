@@ -249,10 +249,12 @@ if sys.argv[2] == "hang":
         with tempfile.TemporaryDirectory() as directory, patch.object(eternal, "KNOWN", Path(directory) / "known"):
             root = Path(directory)
             eternal.KNOWN.write_text(json.dumps(self.known))
+            self.listed["listed"].append("cube_training_driver_v1::named")
             for name, contents in {
                 "build-1": {"listed.json": json.dumps(self.listed)},
                 "eternal-2": {"executed.txt": "stale\n"},
                 "eternal-10": {"executed.txt": "card_def::named\n"},
+                "eternal-cube-1": {"executed.txt": "cube_training_driver_v1::named\n"},
                 "eternal-rest-3": {"extra.txt": "new::case\n", "other.json": json.dumps(sorted(self.other))},
             }.items():
                 part = root / ("record-" + name)
@@ -260,6 +262,9 @@ if sys.argv[2] == "hang":
                 for file, data in contents.items():
                     (part / file).write_text(data)
             eternal.inventory(root, "Windows")
+            (root / "record-eternal-cube-1" / "executed.txt").write_text("")
+            with self.assertRaisesRegex(ValueError, "missing named.*cube_training_driver_v1::named"):
+                eternal.inventory(root, "Windows")
             (root / "record-eternal-rest-3" / "extra.txt").write_text("")
             with self.assertRaisesRegex(ValueError, "ran nowhere"):
                 eternal.inventory(root, "Windows")
@@ -268,9 +273,11 @@ if sys.argv[2] == "hang":
         with tempfile.TemporaryDirectory() as directory, patch.object(eternal, "KNOWN", Path(directory) / "known"):
             root = Path(directory)
             eternal.KNOWN.write_text(json.dumps(self.known))
-            build, catalog, rest = [root / f"record-{group}-1" for group in ("build", "eternal", "eternal-rest")]
-            for part in (build, catalog, rest):
+            build, catalog, cube, rest = [root / f"record-{group}-1"
+                                          for group in ("build", "eternal", "eternal-cube", "eternal-rest")]
+            for part in (build, catalog, cube, rest):
                 part.mkdir()
+            (cube / "executed.txt").write_text("")
             shared = "infoset_v1::tests::continuation_tests::overlap"
             self.listed["listed"].extend([shared, "infoset_v1::only"])
             (build / "listed.json").write_text(json.dumps(self.listed))
