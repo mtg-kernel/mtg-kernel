@@ -24759,8 +24759,10 @@ fn drain_pending_effect_or_decide(state: &mut GameState) -> Option<Decision> {
 fn resume_owned_pending_effect(state: &mut GameState) -> Option<Decision> {
     let pending = state.engine.pending_effect.as_ref().unwrap();
     let item = pending.resolving_item.clone();
-    step_bound_v1::with_resolving_source_v1(state, item.source, |state| {
-        resume_owned_pending_effect_in_scope(state, item)
+    dropping_held_row_v1(state, |state| {
+        step_bound_v1::with_resolving_source_v1(state, item.source, |state| {
+            resume_owned_pending_effect_in_scope(state, item)
+        })
     })
 }
 
@@ -24851,7 +24853,7 @@ fn resume_owned_pending_effect_in_scope(
         .filter(|&i| i < state.stack.len())
         .map(|i| state.stack.remove(i))
     {
-        Some(public_item) if public_item == item => {}
+        Some(public_item) if public_item == item => hold_resolving_row_v1(state, &item),
         Some(public_item) => {
             state.stack.push(public_item);
             state.engine.halted =
@@ -30942,7 +30944,8 @@ fn validated_stack_item_target_metadata_with_denial(
             if live.zone_change_count != zone_change_count {
                 continue;
             }
-            let members = state.stack.iter().chain(resolving_denial);
+            let resolving = resolving_denial.or_else(|| held_resolving_row_v1(state));
+            let members = state.stack.iter().chain(resolving);
             let mut matches = members.filter(|candidate| {
                 candidate.kind == StackItemKind::Spell
                     && candidate.source == object
@@ -30958,10 +30961,9 @@ fn validated_stack_item_target_metadata_with_denial(
                 if matches.next().is_some() {
                     return Err("stack target contract names duplicate stack items".to_string());
                 }
-                validate_spell_stack_source_inner(state, target_item, true, resolving_denial)
-                    .map_err(|error| {
-                        format!("targeted spell has invalid source provenance: {error}")
-                    })?;
+                validate_spell_stack_source_inner(state, target_item, true, resolving).map_err(
+                    |error| format!("targeted spell has invalid source provenance: {error}"),
+                )?;
             } else {
                 // A later incarnation is an ordinary stale target. A ceased
                 // virtual copy deliberately retains its final Stack marker
@@ -31480,6 +31482,15 @@ fn apply_spell_departure(state: &mut GameState, departure: SpellDeparture) -> Re
             prepare_cast,
             spell_copy,
         } => {
+            // The copy leaves the stack now. Nothing shows that in its object,
+            // so its held row has to go too.
+            let history = &mut state.engine.event_history;
+            if history
+                .held_row_v1()
+                .is_some_and(|row| row.source == source)
+            {
+                history.set_held_row_v1(None);
+            }
             // Resolution pops its item before applying the final
             // disposition; countering/copy-continuation paths apply while it
             // is still indexed. Both represent the same virtual cease.
@@ -32457,7 +32468,54 @@ fn resolve_top_of_stack(state: &mut GameState) -> ResolutionProgress {
         .last()
         .expect("resolve_top_of_stack called with an empty stack")
         .source;
-    step_bound_v1::with_resolving_source_v1(state, source, resolve_top_of_stack_in_scope)
+    dropping_held_row_v1(state, |state| {
+        step_bound_v1::with_resolving_source_v1(state, source, resolve_top_of_stack_in_scope)
+    })
+}
+
+/// Runs a resolution and drops the row it held, however it ended.
+fn dropping_held_row_v1<T>(state: &mut GameState, work: impl FnOnce(&mut GameState) -> T) -> T {
+    let outer = state.engine.event_history.held_row_v1().cloned();
+    let result = work(state);
+    state.engine.event_history.set_held_row_v1(outer);
+    result
+}
+
+/// A resolving spell stays on the stack until it has resolved (CR 608.2n), but
+/// its row is taken off to run it. If another item there targets the spell,
+/// keep the row for that item's target check (#1346).
+fn hold_resolving_row_v1(state: &mut GameState, row: &StackItem) {
+    let Some(source) = row.v4.source_contract else {
+        return;
+    };
+    let names_it = |contract: &StackTargetContractV4| {
+        matches!(
+            *contract,
+            StackTargetContractV4::Object { object, zone: Zone::Stack, zone_change_count, .. }
+                if (object, zone_change_count) == (source.source, source.zone_change_count)
+        )
+    };
+    let targeted = row.kind == StackItemKind::Spell
+        && state
+            .stack
+            .iter()
+            .any(|item| item.v4.target_contracts.iter().any(names_it));
+    if targeted {
+        let row = std::sync::Arc::new(row.clone());
+        state.engine.event_history.set_held_row_v1(Some(row));
+    }
+}
+
+/// The held row of the resolving spell, unless that very row is back on the
+/// stack. A different row for the same spell there doesn't replace it, so the
+/// target check still finds two.
+fn held_resolving_row_v1(state: &GameState) -> Option<&StackItem> {
+    state
+        .engine
+        .event_history
+        .held_row_v1()
+        .map(|row| &**row)
+        .filter(|row| !state.stack.contains(row))
 }
 
 fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
@@ -32970,6 +33028,7 @@ fn resolve_top_of_stack_in_scope(state: &mut GameState) -> ResolutionProgress {
         .stack
         .pop()
         .expect("resolve_top_of_stack called with an empty stack");
+    hold_resolving_row_v1(state, &item);
     if crate::ajani_full_v42::lifecycle::record_removed(state, ajani_owner.as_ref(), false).is_err()
     {
         state.engine.halted = Some((
