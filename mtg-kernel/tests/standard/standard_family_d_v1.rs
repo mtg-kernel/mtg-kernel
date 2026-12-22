@@ -3628,6 +3628,54 @@ fn issue1646_troublemaker_ouphe_beside_a_token_copy() {
     }
 }
 
+/// Only what the menu offers can pay: not the original, which is neither a
+/// token nor an artifact, not P1's permanent, and not a copy that has left or
+/// that a changed save no longer marks as a token.
+#[test]
+fn issue1646_only_an_offered_permanent_pays_beside_a_token_copy() {
+    let mut state = ready();
+    let elves = put(
+        &mut state,
+        PlayerId::P0,
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    let copy = copied_by_the_reflection(&mut state, elves);
+    let relic = put(&mut state, PlayerId::P0, "Great Furnace", Zone::Battlefield);
+    let theirs = put(&mut state, PlayerId::P1, "Great Furnace", Zone::Battlefield);
+    let ouphe = put(&mut state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
+    add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 1);
+    assert!(castable(&mut state, ouphe));
+    crate::issue_v1::step(&mut state, Action::CastSpell(ouphe)).unwrap();
+    assert!(matches!(
+        next(&mut state),
+        Decision::ChooseEffectOption { .. }
+    ));
+    crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) else {
+        panic!("the payment for bargain");
+    };
+    assert!(candidates.contains(&copy) && candidates.contains(&relic));
+    assert!(!candidates.contains(&elves) && !candidates.contains(&theirs));
+
+    let pays = |state: &GameState, paid: ObjectId| {
+        crate::issue_v1::step(&mut state.clone(), Action::ChooseCostTarget(paid)).is_ok()
+    };
+    for state in live_and_reloaded(state) {
+        assert!(pays(&state, copy) && pays(&state, relic));
+        assert!(!pays(&state, elves) && !pays(&state, theirs));
+        let mut unmarked = state.clone();
+        unmarked.objects.get_mut(copy).v4.is_token = false;
+        assert!(!pays(&unmarked, copy) && pays(&unmarked, relic));
+        let mut left = state;
+        mtg_kernel::event::propose_and_commit(
+            &mut left,
+            mtg_kernel::event::ProposedEvent::zone_change(copy, Zone::Graveyard),
+        );
+        assert!(!pays(&left, copy) && pays(&left, relic));
+    }
+}
+
 /// The Reflection copies an animated Mishra's Foundry. The token is only a
 /// land, so nothing but being a token makes it a payment for bargain. After the
 /// sacrifice its card shows none of that. A save that says a nontoken land was
