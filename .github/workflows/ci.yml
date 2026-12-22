@@ -71,13 +71,10 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  # CI builds keep opt-level 3 but skip LTO and use parallel codegen: each
-  # feature set is a full release build, and thin LTO with one codegen unit
-  # made those builds most of a multi-hour run. Neither setting changes
-  # program semantics (Rust never relaxes floating-point arithmetic).
-  # It must be "off". With "false", Cargo still runs thin LTO across the
-  # crate's own 16 units: 488 of the 1,167 seconds that the workspace library
-  # test build took on hosted Linux (2026-12-22).
+  # Use "off" to cut build time. With "false", thin LTO across the crate's
+  # 16 units took 488 of 1,167 seconds of compiler time for the Linux workspace
+  # library tests. Keep "false" where "off" slowed Linux shards by 20 to 34%
+  # or saved no time, and match each build to its shards so Cargo reuses it.
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
@@ -479,6 +476,8 @@ jobs:
   rust-test-groups:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: detect-changes
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.group == 'eternal' && 'false' || 'off' }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     # The limit includes any wait in the self-hosted job-started hook; a
     # cold Windows build has taken about 45 minutes. The Eternal groups
@@ -1058,6 +1057,8 @@ jobs:
   limited-build:
     name: Build shared Limited tests (${{ matrix.os }}, ${{ matrix.part }})
     needs: detect-changes
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.part == 'default-list' && 'off' || 'false' }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && contains(fromJSON('["all", "rules-limited"]'), needs.detect-changes.outputs.checks)
     timeout-minutes: 90
     defaults:
@@ -1152,11 +1153,10 @@ jobs:
         with:
           python-version-file: .python-version
 
-      # The workspace library jobs build the same default-feature library
-      # test binary, so their cache (restored here, never saved) holds the
-      # dependencies; Cargo still rebuilds what changed.
+      # Only Windows builds the workspace library with the same LTO setting.
+      # The default-list part shares just the case names with the shards.
       - name: Restore the workspace library build
-        if: matrix.part == 'default-list'
+        if: matrix.part == 'default-list' && matrix.os == 'windows-2025'
         uses: ./.github/actions/cargo-build-cache
         with:
           scope: tests-workspace-lib
@@ -1223,6 +1223,8 @@ jobs:
   rust-limited-groups:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, limited-build]
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && contains(fromJSON('["all", "rules-limited"]'), needs.detect-changes.outputs.checks)
     # The limit includes any wait in the self-hosted job-started hook.
     timeout-minutes: 120
@@ -1795,6 +1797,8 @@ jobs:
   eternal-integration-build:
     name: Build shared Eternal integration tests (${{ matrix.os }})
     needs: detect-changes
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 120
     defaults:
@@ -1939,6 +1943,8 @@ jobs:
   rust-eternal-integration-parts:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, eternal-integration-build]
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 90
     defaults:
@@ -2200,6 +2206,8 @@ jobs:
   workspace-lib-build:
     name: Build shared workspace library tests (${{ matrix.os }})
     needs: detect-changes
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.os == 'windows-2025' && 'off' || 'false' }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 120
     defaults:
@@ -2343,6 +2351,8 @@ jobs:
   rust-workspace-lib-parts:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, workspace-lib-build]
+    env:
+      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.os == 'windows-2025' && 'off' || 'false' }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 90
     defaults:
