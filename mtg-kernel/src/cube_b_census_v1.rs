@@ -756,7 +756,7 @@ mod tests {
             }})
         };
         // Only the last of the three games changes.
-        let parse = |last: u64| {
+        let schedule = |last: u64| {
             let schedule = json!({
                 "schema": "cube_deal_schedule/v1",
                 "kernel_carddb_hash": "made-up",
@@ -765,8 +765,9 @@ mod tests {
                     {"episodes": [game(last)]},
                 ],
             });
-            parse_locked_schedule(&lock, &schedule.to_string(), "made-up", &A2_CAPS)
+            schedule.to_string()
         };
+        let parse = |last: u64| parse_locked_schedule(&lock, &schedule(last), "made-up", &A2_CAPS);
         for last in [97, 104] {
             let schedule = parse(last).unwrap();
             let seeds: Vec<u64> = schedule.episodes.iter().map(|game| game.seed).collect();
@@ -777,5 +778,10 @@ mod tests {
             let start = format!("iteration 1 episode 0: game number {last} refused: ");
             assert!(error.starts_with(&start), "{error}");
         }
+        // The public entry uses the real lock.
+        let parse = |last: u64| parse_dealt_schedule(&schedule(last), "made-up", &A2_CAPS);
+        assert!(parse(CUBE_RESERVED_FROM_V1 - 1).is_ok());
+        let error = parse(CUBE_RESERVED_FROM_V1).unwrap_err();
+        assert!(error.starts_with("iteration 1 episode 0: "), "{error}");
     }
 }
