@@ -6,12 +6,13 @@ Prints the id of the newest run that uploaded an artifact of that name and was s
 main, or an empty line when there is none. detect-changes asks once per pull request run.
 
 A pull request, a fork's included, can upload an artifact of any name, and a fork's branch can be called main. A manual
-run on main can build another branch's code (focused-tests.yml does). So an artifact counts only if its run is one of
-ci.yml, started by a push, on main of this repository. Only such a run's own jobs can put an artifact into it, so the
-build downloads by name from that run.
+run on main can build another branch's code (focused-tests.yml does), and a pushed tag called main looks like the branch
+in the API. So an artifact counts only if its run is one of ci.yml, started by a push, at a commit in the history of
+this repository's main. Only such a run's own jobs can put an artifact into it, so the build downloads by name from that
+run.
 
-Reads GH_TOKEN (actions: read), GITHUB_API_URL and GITHUB_REPOSITORY. Any error exits non-zero, and the pull request
-then builds without a state.
+Reads GH_TOKEN (actions: read, contents: read), GITHUB_API_URL and GITHUB_REPOSITORY. Any error exits non-zero, and the
+pull request then builds without a state.
 """
 from __future__ import annotations
 
@@ -22,7 +23,7 @@ import urllib.parse
 import urllib.request
 
 WORKFLOW = ".github/workflows/ci.yml"
-# Every run on main leaves one, so the newest candidates are nearly always enough.
+# Nearly every artifact of this name comes from a push to main, so the newest few are enough.
 MOST_RUNS_ASKED = 5
 
 
@@ -44,21 +45,29 @@ def pushed_to_main(run: dict) -> bool:
             and run["head_repository"]["id"] == run["repository"]["id"])
 
 
+def in_history(comparison: dict) -> bool:
+    """The API's comparison of a commit with main: whether main is that commit or has moved on from it."""
+    return comparison["status"] in ("identical", "ahead")
+
+
 def ask(path: str) -> dict:
     request = urllib.request.Request(
-        f"{os.environ.get('GITHUB_API_URL', 'https://api.github.com')}/repos/{os.environ['GITHUB_REPOSITORY']}"
-        f"/actions/{path}")
+        f"{os.environ.get('GITHUB_API_URL', 'https://api.github.com')}/repos/{os.environ['GITHUB_REPOSITORY']}/{path}")
     request.add_header("Accept", "application/vnd.github+json")
     request.add_header("Authorization", f"Bearer {os.environ['GH_TOKEN']}")
     with urllib.request.urlopen(request, timeout=20) as response:
         return json.load(response)
 
 
+def left_by_main(number: int) -> bool:
+    run = ask(f"actions/runs/{number}")
+    return pushed_to_main(run) and in_history(ask(f"compare/{run['head_sha']}...refs/heads/main?per_page=1"))
+
+
 def main() -> int:
     name = sys.argv[1]
-    artifacts = ask(f"artifacts?per_page=30&name={urllib.parse.quote(name, safe='')}")["artifacts"]
-    runs = candidates(artifacts, name)[:MOST_RUNS_ASKED]
-    print(next((run for run in runs if pushed_to_main(ask(f"runs/{run}"))), ""))
+    artifacts = ask(f"actions/artifacts?per_page=30&name={urllib.parse.quote(name, safe='')}")["artifacts"]
+    print(next(filter(left_by_main, candidates(artifacts, name)[:MOST_RUNS_ASKED]), ""))
     return 0
 
 

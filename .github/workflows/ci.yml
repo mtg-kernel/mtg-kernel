@@ -332,7 +332,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run=$(python3 tools/ci/shared_state.py compiled-state-workspace-lib-Windows-X64)
+          run=$(python3 tools/ci/shared_state.py compiled-state-workspace-lib-Windows-X64-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', '.cargo/**') }})
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "compiled state: ${run:-none, building everything}" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -2656,7 +2656,7 @@ jobs:
       # Before the compiled output is restored: its key holds these settings.
       - name: Compile in small pieces with a compiled state
         id: pieces
-        if: runner.os == 'Windows' && (needs.detect-changes.outputs.compiled_state == 'save' || steps.state.outputs.restored == 'true')
+        if: runner.os == 'Windows' && (needs.detect-changes.outputs.compiled_state == 'save' && vars.MTG_CI_COMPILED_STATE != 'off' || steps.state.outputs.restored == 'true')
         run: |
           echo "units=4096" >> "$GITHUB_OUTPUT"
           printf '%s\n' CARGO_PROFILE_RELEASE_INCREMENTAL=true CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4096 >> "$GITHUB_ENV"
@@ -2705,7 +2705,7 @@ jobs:
 
       # Only on main, where the parts start about half a minute later for it.
       - name: Leave the compiled state for pull requests
-        if: runner.os == 'Windows' && needs.detect-changes.outputs.compiled_state == 'save'
+        if: steps.pieces.outputs.units != '' && needs.detect-changes.outputs.compiled_state == 'save'
         uses: ./.github/actions/compiled-state
         with:
           scope: workspace-lib
@@ -2828,11 +2828,6 @@ jobs:
           test -n "$fdn_rust_channel"
           rustup toolchain install "$fdn_rust_channel" --profile minimal --component clippy --component rustfmt --no-self-update
 
-      # With other settings than the shared build's Cargo compiles it again.
-      - name: Compile in small pieces if the shared build did
-        if: env.SHARED_BUILD_SMALL_PIECES != ''
-        run: printf '%s\n' CARGO_PROFILE_RELEASE_INCREMENTAL=true "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$SHARED_BUILD_SMALL_PIECES" >> "$GITHUB_ENV"
-
       - name: Set up pinned Python for the workspace runner
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
@@ -2867,6 +2862,7 @@ jobs:
       # Cargo commands below reuse them; anything whose sources, settings or
       # toolchain differ is still rebuilt as usual.
       - name: Unpack the shared workspace library build as current output
+        id: shared_build
         run: |
           staging="${RUNNER_TEMP:?}/shared-workspace-lib-build"
           if [ "$RUNNER_OS" = Windows ]; then
@@ -2893,6 +2889,14 @@ jobs:
           fi
           stamp=$(date +%s)
           find target -exec touch -d "@$stamp" {} +
+          echo "in_place=true" >> "$GITHUB_OUTPUT"
+
+      # With other settings than the shared build's Cargo compiles it again.
+      # A part without that build compiles everything itself, in the usual
+      # pieces: small ones pay off only with a compiled state.
+      - name: Compile in small pieces if the shared build did
+        if: steps.shared_build.outputs.in_place == 'true' && env.SHARED_BUILD_SMALL_PIECES != ''
+        run: printf '%s\n' CARGO_PROFILE_RELEASE_INCREMENTAL=true "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$SHARED_BUILD_SMALL_PIECES" >> "$GITHUB_ENV"
 
       # A part that compiles the library tests again still tests the same
       # code, only later: say so in the run instead of failing. Cargo's status

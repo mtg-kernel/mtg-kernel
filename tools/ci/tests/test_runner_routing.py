@@ -1024,11 +1024,15 @@ class MatrixTests(unittest.TestCase):
                     subprocess.run(["zstd", "-q", "--rm", "--long=31", str(archive)], check=True)
                 work = root / "work"
                 work.mkdir()
+                (root / "outputs").touch()
                 environment = {**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
-                               "RUNNER_TEMP": str(root / "temp"), "RUNNER_OS": "Linux"}
+                               "RUNNER_TEMP": str(root / "temp"), "RUNNER_OS": "Linux",
+                               "GITHUB_OUTPUT": str(root / "outputs")}
                 result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=work, env=environment,
                                         capture_output=True, text=True)
                 self.assertEqual(result.returncode, 0, result.stderr)
+                if "in_place" in script:  # What the workspace library parts choose their settings by.
+                    self.assertEqual((root / "outputs").read_text(encoding="utf-8"), "in_place=true\n" * kept)
                 if kept:
                     self.assertNotIn("::warning::", result.stdout)
                     # Stamped after the checkout: no longer the archive's old time.

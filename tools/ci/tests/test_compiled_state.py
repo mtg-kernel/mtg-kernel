@@ -23,6 +23,7 @@ ACTION = (ROOT / ".github" / "actions" / "compiled-state" / "action.yml").read_t
 OUTPUT = "needs.detect-changes.outputs.compiled_state"
 RESTORED = "steps.state.outputs.restored"
 SWITCH = "vars.MTG_CI_COMPILED_STATE"
+UNITS = "steps.pieces.outputs.units"
 USES = "uses: ./.github/actions/compiled-state\n"
 SMALL = "Compile in small pieces with a compiled state"
 SMALL_IN_PARTS = "Compile in small pieces if the shared build did"
@@ -38,7 +39,7 @@ def artifact(number=1, created="2026-12-22T10:00:00Z", **more):
 def run(number=1, **more):
     """The API's answer about a run of ci.yml that a push to main started."""
     return {"id": number, "event": "push", "path": ".github/workflows/ci.yml", "head_branch": "main",
-            "repository": {"id": 7}, "head_repository": {"id": 7}, **more}
+            "head_sha": f"commit{number}", "repository": {"id": 7}, "head_repository": {"id": 7}, **more}
 
 
 def job(name):
@@ -90,17 +91,25 @@ class NewestRunTests(unittest.TestCase):
                 self.assertFalse(shared_state.pushed_to_main(run(**more)))
         self.assertTrue((ROOT / shared_state.WORKFLOW).is_file())
 
-    def lookup(self, artifacts, runs):
-        """What the script prints, and the addresses it asked."""
+    def test_only_a_commit_in_the_history_of_main_counts(self):
+        # As main compares with it. A pushed tag called main has the event, the workflow and the name of the branch.
+        for status, right in (("identical", True), ("ahead", True), ("behind", False), ("diverged", False)):
+            self.assertIs(shared_state.in_history({"status": status}), right, status)
+
+    def lookup(self, artifacts, runs, elsewhere=()):
+        """What the script prints, and the addresses it asked. The commits of the runs `elsewhere` are not in main."""
         asked = []
 
         def urlopen(request, timeout):
             self.assertEqual((request.get_header("Authorization"), timeout), ("Bearer t", 20))
-            asked.append(request.full_url.removeprefix("https://api.example/repos/owner/project/actions/"))
+            address = request.full_url.removeprefix("https://api.example/repos/owner/project/")
+            asked.append(address)
+            compared = re.fullmatch(r"compare/commit(\d+)\.\.\.refs/heads/main\?per_page=1", address)
             answer = mock.MagicMock()
             answer.__enter__.return_value.read.return_value = json.dumps(
-                {"artifacts": artifacts} if asked[-1].startswith("artifacts?")
-                else runs[int(asked[-1].removeprefix("runs/"))]).encode()
+                {"artifacts": artifacts} if address.startswith("actions/artifacts?")
+                else {"status": "diverged" if int(compared[1]) in elsewhere else "ahead"} if compared
+                else runs[int(address.removeprefix("actions/runs/"))]).encode()
             return answer
 
         with mock.patch.object(shared_state.urllib.request, "urlopen", urlopen), \
@@ -112,14 +121,17 @@ class NewestRunTests(unittest.TestCase):
         return printed.args, asked
 
     def test_the_lookup_prints_the_newest_run_that_a_push_to_main_started(self):
-        listing = "artifacts?per_page=30&name=state"
+        listing = "actions/artifacts?per_page=30&name=state"
+        compared = "compare/commit{}...refs/heads/main?per_page=1".format
         rows = [artifact(5, "2026-12-22T10:00:00Z"), artifact(6, "2026-12-22T11:00:00Z"),
                 artifact(4, "2026-12-22T09:00:00Z")]
         runs = {4: run(4), 5: run(5), 6: run(6, event="workflow_dispatch")}
-        self.assertEqual(self.lookup(rows, runs), ((5,), [listing, "runs/6", "runs/5"]))
-        self.assertEqual(self.lookup(rows[1:2], runs), (("",), [listing, "runs/6"]))
+        self.assertEqual(self.lookup(rows, runs), ((5,), [listing, "actions/runs/6", "actions/runs/5", compared(5)]))
+        self.assertEqual(self.lookup(rows, runs, elsewhere=(5,)),
+                         ((4,), [listing, "actions/runs/6", "actions/runs/5", compared(5), "actions/runs/4", compared(4)]))
+        self.assertEqual(self.lookup(rows[1:2], runs), (("",), [listing, "actions/runs/6"]))
         self.assertEqual(self.lookup([], runs), (("",), [listing]))
-        # It gives up after a few: every push to main leaves a state.
+        # It gives up after a few.
         many = [artifact(number, f"2026-12-22T10:00:{number:02}Z") for number in range(20)]
         printed, asked = self.lookup(many, {number: run(number, event="workflow_dispatch") for number in range(20)})
         self.assertEqual((printed, len(asked)), (("",), 1 + shared_state.MOST_RUNS_ASKED))
@@ -129,8 +141,8 @@ class NewestRunTests(unittest.TestCase):
 class UnpackTests(unittest.TestCase):
     """The unpacking step's own script on good, damaged and missing archives."""
 
-    def unpack(self, prepare):
-        """(the step's outputs, the files under target/release) after `prepare(folder of the archive)`."""
+    def unpack(self, prepare, free=90_000):
+        """(the step's outputs, the files under target/release) after `prepare(folder of the archive)`, with `free` MB."""
         step = ACTION.split("    - name: Unpack the state\n", 1)[1].split("\n    - name: ", 1)[0]
         self.assertIn("      continue-on-error: true\n", step)
         script = "\n".join(text[8:] for text in step.split("      run: |\n", 1)[1].splitlines())
@@ -139,9 +151,13 @@ class UnpackTests(unittest.TestCase):
             (here / "work").mkdir()
             (here / "temp" / "compiled-state").mkdir(parents=True)
             (here / "outputs").touch()
+            (here / "bin").mkdir()
+            (here / "bin" / "df").write_text(f"#!/bin/sh\necho Filesystem\necho disk 150000 {150_000 - free} {free} 9% /\n")
+            (here / "bin" / "df").chmod(0o755)
             prepare(here / "temp" / "compiled-state")
             done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=here / "work",
                                   env={**os.environ, "RUNNER_TEMP": str(here / "temp"), "RUNNER_OS": "Linux",
+                                       "PATH": f"{here / 'bin'}{os.pathsep}{os.environ['PATH']}",
                                        "GITHUB_OUTPUT": str(here / "outputs")}, capture_output=True, text=True)
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertFalse((here / "temp" / "compiled-state").exists(), "the archive is gone afterwards")
@@ -174,6 +190,8 @@ class UnpackTests(unittest.TestCase):
                               ("another archive", self.archive("deps/libother.rlib"))):
             with self.subTest(what=what):
                 self.assertEqual(self.unpack(prepare), ("", []))
+        # A build that runs out of space would fail.
+        self.assertEqual(self.unpack(self.archive("incremental/a/x.bin"), free=19_999), ("", []))
 
 
 class WorkflowTests(unittest.TestCase):
@@ -201,12 +219,14 @@ class WorkflowTests(unittest.TestCase):
         for event, state, taken, left in (("push", "save", False, True), ("pull_request", "123", True, False),
                                           ("pull_request", "", False, False), ("workflow_dispatch", "", False, False)):
             for system in ("Windows", "Linux"):
-                context = {"github.event_name": event, OUTPUT: state, "runner.os": system}
-                with self.subTest(event=event, state=state, system=system):
-                    self.assertEqual(evaluate(line(take, "if"), **context), taken and system == "Windows")
-                    self.assertEqual(evaluate(line(leave, "if"), **context), left and system == "Windows")
-                    # A rerun keeps the run it once found, but sees the switch as it is then.
-                    self.assertFalse(evaluate(line(take, "if"), **{**context, SWITCH: "off"}))
+                for switch in ("", "off"):
+                    # A rerun keeps what detect-changes once found, but sees the switch as it is then.
+                    context = {"github.event_name": event, OUTPUT: state, "runner.os": system, SWITCH: switch}
+                    context[UNITS] = "4096" if evaluate(line(build[SMALL], "if"), **context) else ""
+                    right = system == "Windows" and not switch
+                    with self.subTest(event=event, state=state, system=system, switch=switch):
+                        self.assertEqual(evaluate(line(take, "if"), **context), taken and right)
+                        self.assertEqual(evaluate(line(leave, "if"), **context), left and right)
         self.assertEqual(line(take, "run"), OUTPUT)
         self.assertNotIn(" mode: ", take)
         self.assertEqual(line(leave, "mode"), "save")
@@ -240,11 +260,21 @@ class WorkflowTests(unittest.TestCase):
                 self.assertEqual(expected, evaluate(line(build[SMALL], "if"), **{
                     OUTPUT: state, RESTORED: restored, "runner.os": system}))
         self.assertEqual(line(build["Start from the compiled state of main"], "id"), RESTORED.split(".")[1])
+
+    def test_the_action_says_what_its_own_steps_did_with_the_run_it_was_given(self):
         self.assertIn("    value: ${{ steps.unpack.outputs.restored }}\n", ACTION)
+        each = {step.split("\n", 1)[0]: step for step in ACTION.split("\n    - name: ")[1:]}
+        self.assertEqual(line(each["Unpack the state"], "id"), "unpack")
+        self.assertIn(">> \"$GITHUB_OUTPUT\"\n", each["Unpack the state"])
+        self.assertEqual(line(each["Download the state main left"], "run-id"), "inputs.run")
+        self.assertEqual(line(each["Upload the state"], "if"), "inputs.mode == 'save' && steps.pack.outcome == 'success'")
+        self.assertEqual(line(each["Pack the state"], "id"), "pack")
 
     def test_the_parts_take_over_the_settings_of_the_build(self):
         small = steps("workspace-lib-build")[SMALL]
         (units,) = re.findall(r'^ +echo "units=(\d+)" >> "\$GITHUB_OUTPUT"$', small, re.MULTILINE)
+        # With fewer, rustc merges the modules' pieces and compiles nearly everything again after most changes.
+        self.assertEqual(units, "4096")
         (settings,) = re.findall(r"^ +(printf '%s\\n' .+ >> \"\$GITHUB_ENV\")$", small, re.MULTILINE)
         self.assertEqual(settings, "printf '%s\\n' CARGO_PROFILE_RELEASE_INCREMENTAL=true "
                                    f'CARGO_PROFILE_RELEASE_CODEGEN_UNITS={units} >> "$GITHUB_ENV"')
@@ -258,11 +288,18 @@ class WorkflowTests(unittest.TestCase):
 
         steps_of_parts = steps("rust-workspace-lib-parts")
         taken = steps_of_parts[SMALL_IN_PARTS]
-        self.assertEqual(line(taken, "if"), "env.SHARED_BUILD_SMALL_PIECES != ''")
+        # A part whose build has expired compiles it itself, in the usual pieces.
+        self.assertEqual(line(taken, "if"),
+                         "steps.shared_build.outputs.in_place == 'true' && env.SHARED_BUILD_SMALL_PIECES != ''")
+        unpack = steps_of_parts["Unpack the shared workspace library build as current output"]
+        self.assertEqual(line(unpack, "id"), "shared_build")
+        self.assertTrue(unpack.rstrip().endswith('echo "in_place=true" >> "$GITHUB_OUTPUT"'))
         self.assertEqual(line(taken, "run"), settings.replace(
             f"CARGO_PROFILE_RELEASE_CODEGEN_UNITS={units}", '"CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$SHARED_BUILD_SMALL_PIECES"'))
         order = list(steps_of_parts)
-        self.assertLess(order.index(SMALL_IN_PARTS), order.index("Check that Cargo reuses the shared build"))
+        self.assertEqual([order.index(name) - order.index(SMALL_IN_PARTS) for name in (
+            "Unpack the shared workspace library build as current output", "Check that Cargo reuses the shared build")],
+                         [-1, 1])
         for text in (build, parts):
             # Nothing else sets them for these jobs, so an ordinary build has the usual settings.
             self.assertNotIn("CARGO_PROFILE_RELEASE_INCREMENTAL", text)
@@ -291,7 +328,11 @@ class WorkflowTests(unittest.TestCase):
         scope = line(steps("workspace-lib-build")["Leave the compiled state for pull requests"], "scope")
         for key, value in (("inputs.scope", scope), ("runner.os", "Windows"), ("runner.arch", "X64")):
             name = name.replace("${{ %s }}" % key, value)
-        self.assertEqual(re.findall(r"tools/ci/shared_state\.py (\S+)\)", WORKFLOW), [name])
+        self.assertEqual(re.findall(r"tools/ci/shared_state\.py (.+)\)$", WORKFLOW, re.MULTILINE), [name])
+        # rustc uses no state of another compiler or of other settings. The files have the same line ends everywhere.
+        (files,) = re.findall(r"-\$\{\{ hashFiles\((.+)\) \}\}$", name)
+        self.assertEqual(files, "'rust-toolchain.toml', 'Cargo.toml', '.cargo/**'")
+        self.assertIn("\n*.toml text eol=lf\n", (ROOT / ".gitattributes").read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

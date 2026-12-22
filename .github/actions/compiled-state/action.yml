@@ -27,7 +27,9 @@ runs:
     #
     # Only runs on main save a state, and they always build from nothing: a
     # wrong state could mislead one pull request run, never main. rustc
-    # itself discards a state of another compiler version or other settings.
+    # itself discards a state of another compiler or of other settings, and
+    # then compiles everything in small pieces, which takes longer than an
+    # ordinary build. So the name holds the files that choose both.
     #
     # Nothing here may fail a build. A state that is missing, expired or
     # damaged only means that the output `restored` is not true.
@@ -36,7 +38,7 @@ runs:
       continue-on-error: true
       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       with:
-        name: compiled-state-${{ inputs.scope }}-${{ runner.os }}-${{ runner.arch }}
+        name: compiled-state-${{ inputs.scope }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', '.cargo/**') }}
         path: ${{ runner.temp }}/compiled-state
         run-id: ${{ inputs.run }}
         github-token: ${{ github.token }}
@@ -48,15 +50,19 @@ runs:
       run: |
         state="$RUNNER_TEMP/compiled-state"
         if [ "$RUNNER_OS" = Windows ]; then state=$(cygpath -u "$state"); fi
+        mkdir -p target/release
+        # The state takes 4 GB, the build after it a few more. A build that
+        # runs out of space fails, an ordinary one needs less.
+        free=$(df -Pm . | awk 'NR == 2 { print $4 }')
+        echo "$free MB free"
         # Only the state's own folder, whatever else the archive may hold.
-        if mkdir -p target/release && zstd -dc "$state/state.tar.zst" | tar -xf - -C target/release incremental; then
+        if [ "$free" -ge 20000 ] && zstd -dc "$state/state.tar.zst" | tar -xf - -C target/release incremental; then
           echo "restored=true" >> "$GITHUB_OUTPUT"
         else
-          echo "::warning::no usable compiled state; compiling everything"
+          echo "::warning::no usable compiled state, or no space for it; compiling everything"
           rm -rf target/release/incremental
         fi
         rm -rf "$state"
-        df -h .
     - name: Pack the state
       id: pack
       if: inputs.mode == 'save' && github.event_name == 'push' && github.ref == 'refs/heads/main'
@@ -71,7 +77,7 @@ runs:
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: compiled-state-${{ inputs.scope }}-${{ runner.os }}-${{ runner.arch }}
+        name: compiled-state-${{ inputs.scope }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', '.cargo/**') }}
         path: state.tar.zst
         if-no-files-found: error
         overwrite: true
