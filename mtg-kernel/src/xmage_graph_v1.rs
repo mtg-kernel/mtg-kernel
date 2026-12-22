@@ -1232,7 +1232,7 @@ fn primary_mana_colors(def: &CardDef) -> Vec<ManaColor> {
     if (def.mana_ability)().is_some() {
         return def.produces_mana.to_vec();
     }
-    Vec::new()
+    def.missing_mana_color_v1().into_iter().collect()
 }
 
 fn mana_key(id: ObjectId, color: ManaColor) -> JavaUuid {

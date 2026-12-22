@@ -3798,7 +3798,31 @@ impl CardDef {
             && (!self.mana_ability_choices.is_empty()
                 || self.mana_ability_includes_chosen_color
                 || !self.additional_mana_abilities.is_empty()
-                || !self.restricted_mana_abilities.is_empty())
+                || !self.restricted_mana_abilities.is_empty()
+                || self.missing_mana_color_v1().is_some())
+    }
+
+    /// {C} for the Eldrazi Scion token, whose row names no color for "Sacrifice
+    /// this token: Add {C}" (#1651). Its fields identify it. Every other row
+    /// without a color still makes nothing. This goes when the row is
+    /// corrected.
+    pub(crate) fn missing_mana_color_v1(&self) -> Option<ManaColor> {
+        let ability = self.mana_ability_def?;
+        (self.mana_ability_choices.is_empty()
+            && !self.mana_ability_includes_chosen_color
+            && self.produces_mana.is_empty()
+            && matches!(
+                ability,
+                ManaAbilityDef {
+                    cost: ManaAbilityCostDef::SacrificeSelf,
+                    amount: ManaAbilityAmountDef::Fixed(1),
+                    controller_damage: 0,
+                    max_activations_per_turn: None,
+                }
+            )
+            && self.is_token
+            && self.subtypes.contains(&Subtype::Scion))
+        .then_some(ManaColor::C)
     }
 
     /// Automatic spell-cost payment may only tap sources whose entire printed
@@ -3833,6 +3857,9 @@ impl CardDef {
             }
         }
         for &color in self.mana_ability_choices {
+            out.push(color);
+        }
+        if let Some(color) = self.missing_mana_color_v1() {
             out.push(color);
         }
         if self.mana_ability_includes_chosen_color {
