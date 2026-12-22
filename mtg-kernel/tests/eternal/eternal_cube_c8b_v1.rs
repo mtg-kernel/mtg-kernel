@@ -7182,6 +7182,39 @@ fn cube_copies_fractured_identity_copies_absorbing_mans_exceptions() {
     }
 }
 
+/// Root Maze: "Artifacts and lands enter the battlefield tapped." A token copy of a
+/// Llanowar Elves that a copy effect made an artifact as well enters tapped
+/// (CR 614.12). A token copy of a plain Llanowar Elves enters untapped.
+#[test]
+fn cube_copies_token_enters_tapped_for_a_type_that_a_copy_added() {
+    for (actor, count, kind) in [P0, P1].into_iter().flat_map(|actor| {
+        [1, 2].into_iter().flat_map(move |count| {
+            ["Phyrexian Metamorph", "Saheeli", "Llanowar Elves"].map(|kind| (actor, count, kind))
+        })
+    }) {
+        let mut state = main_phase_of(actor);
+        let plain = kind == "Llanowar Elves";
+        let model = if plain {
+            put(&mut state, actor, kind, Zone::Battlefield)
+        } else {
+            changed_copy(&mut state, actor, kind)
+        };
+        if count == 2 {
+            elspeth_enters(&mut state, actor);
+        }
+        put(&mut state, actor, "Root Maze", Zone::Battlefield);
+        let tokens = reflection_copies(&mut state, actor, model, count);
+        live_and_reloaded(state, |state| {
+            next(state);
+            for &token in &tokens {
+                assert_eq!(has_type(state, token, CardType::Artifact), !plain);
+                let tapped = state.objects.get(token).tapped;
+                assert_eq!(tapped, !plain, "{actor:?} {count} {kind}");
+            }
+        });
+    }
+}
+
 /// `object` is a Masked Vandal with every creature type.
 fn has_every_type(state: &GameState, object: ObjectId) {
     let vandal = id("Masked Vandal");

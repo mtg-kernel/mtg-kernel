@@ -7645,6 +7645,12 @@ fn materialize_event_v1(
             if let Some(init) = &t.initialization_v48 {
                 init.creature_grant_v1.install_on_copy(state, object);
             }
+            // What a copied permanent's own copy effect added is there before
+            // any rule reads how the token enters.
+            #[cfg(feature = "eternal-fixtures")]
+            crate::eternal_cube_c8b_v1::apply_pending_token_mods(state, object);
+            #[cfg(feature = "eternal-fixtures")]
+            crate::eternal_pauper_pf2c_v1::apply_pending_token_prototyped(state, object);
             let tallies = &mut state.players[t.controller.index()].turn_tallies_v1;
             if tallies.enabled {
                 tallies.tokens_created = tallies.tokens_created.saturating_add(1);
@@ -7725,10 +7731,6 @@ fn materialize_event_v1(
                     state.engine.combat.attackers.push(object);
                 }
             }
-            #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_cube_c8b_v1::apply_pending_token_mods(state, object);
-            #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_pauper_pf2c_v1::apply_pending_token_prototyped(state, object);
             initialize_entry_counters(state, object, false, counter_input.as_ref());
             if season_entry_active {
                 crate::standard_cards_v1::initialize_entry_counters(
