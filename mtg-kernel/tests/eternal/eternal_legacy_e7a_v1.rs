@@ -10,6 +10,8 @@ use mtg_kernel::engine::{self, Action, CastMode, Decision};
 use mtg_kernel::event::{self, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
+use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
+use mtg_kernel::rl::{enable_public_shroud_v1, observe_policy_v5, ObservationV5};
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 
 const P0: PlayerId = PlayerId::P0;
@@ -2691,4 +2693,107 @@ fn song_of_creation_draws_two_per_spell_and_discards_the_hand_at_end_step() {
     assert_eq!(hand_len(&state, P0), 3, "the Island and two draws");
     pass_until(&mut state, |state| state.active_player == P1);
     assert_eq!(hand_len(&state, P0), 0, "discarded at the end step");
+}
+
+// ---- The ward a face-down creature is shown with ----------------------------------
+
+/// Both players are shown `object` with a generic ward of `ward` (0 is no
+/// ward), in this game and after a reload.
+fn assert_shown_ward(state: &GameState, object: ObjectId, ward: u16) {
+    let restored: GameState = serde_json::from_value(serde_json::to_value(state).unwrap()).unwrap();
+    for (world, label) in [(state, "live"), (&restored, "reloaded")] {
+        for viewer in [P0, P1] {
+            let shown = observe(world, viewer)
+                .projection
+                .surface
+                .battlefield
+                .iter()
+                .flatten()
+                .find(|card| card.stable.arena_id == object.0)
+                .expect("a public battlefield row")
+                .characteristics
+                .effective_keywords
+                .ward_generic;
+            assert_eq!(shown, ward, "{label}, shown to {viewer:?}");
+        }
+    }
+}
+
+fn observe(state: &GameState, viewer: PlayerId) -> ObservationV5 {
+    observe_policy_v5(state, &PolicySurfaceV5::new(), viewer, 0, 0, 0, 1).unwrap()
+}
+
+/// `player`'s first main phase, holding priority, under the public contract.
+fn public_main_of(player: PlayerId) -> GameState {
+    let mut state = islands();
+    enable_public_shroud_v1(&mut state);
+    state.active_player = player;
+    state.priority_player = player;
+    state
+}
+
+/// `owner`'s Abhorrent Oculus manifests `hidden` at the opponent's upkeep.
+/// Stops in that opponent's first main phase.
+fn manifested_by_oculus(owner: PlayerId, hidden: &str) -> (GameState, ObjectId) {
+    let mut state = public_main_of(owner);
+    put(&mut state, owner, "Abhorrent Oculus", Zone::Battlefield);
+    let card = put(&mut state, owner, hidden, Zone::Library);
+    run_until(
+        &mut state,
+        |state| state.active_player == owner.opponent() && state.step == Step::Main1,
+        |_, decision| match decision {
+            Decision::ChooseEffectTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(card)) =>
+            {
+                Some(Action::ChooseEffectTarget(Target::Object(card)))
+            }
+            _ => None,
+        },
+    );
+    assert_eq!(zone(&state, card), Zone::Battlefield);
+    assert!(state.objects.get(card).v4.face_down_v1.is_some());
+    assert_eq!(power_toughness(&state, card), (2, 2));
+    (state, card)
+}
+
+#[test]
+fn a_manifested_creature_is_shown_without_ward() {
+    for owner in [P0, P1] {
+        let mut opposing: Option<ObservationV5> = None;
+        // Kappa Cannoneer's printed ward {4} is as hidden as its name.
+        for hidden in ["Island", "Llanowar Elves", "Kappa Cannoneer"] {
+            let (state, card) = manifested_by_oculus(owner, hidden);
+            assert_shown_ward(&state, card, 0);
+            // The opponent sees the same game whatever the hidden card is.
+            let view = observe(&state, owner.opponent());
+            assert!(view.known_face_down_cards.is_empty());
+            if let Some(other) = opposing.replace(view.clone()) {
+                assert_eq!(other, view, "{hidden}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_disguised_creature_is_shown_with_ward_two_until_it_loses_its_abilities() {
+    for owner in [P0, P1] {
+        let mut state = public_main_of(owner);
+        let bloom = put(&mut state, owner, "Flourishing Bloom-Kin", Zone::Hand);
+        pool(&mut state, owner, &[], 3);
+        cast(&mut state, bloom, &[]);
+        settle_with(&mut state, |_, decision| match decision {
+            Decision::ChooseCastMode { .. } => Action::ChooseCastMode(CastMode::Alternative),
+            other => first_answer(other),
+        });
+        assert_eq!(zone(&state, bloom), Zone::Battlefield);
+        assert!(state.objects.get(bloom).v4.face_down_v1.is_some());
+        assert_shown_ward(&state, bloom, 2);
+
+        let dress = put(&mut state, owner, "Dress Down", Zone::Hand);
+        pool(&mut state, owner, &[ManaColor::U], 1);
+        cast(&mut state, dress, &[]);
+        settled(&mut state);
+        assert_eq!(zone(&state, dress), Zone::Battlefield);
+        assert_shown_ward(&state, bloom, 0);
+    }
 }
