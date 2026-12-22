@@ -166,7 +166,7 @@ const CHAIN_LIMITS: [u64; 2] = [800, 4000];
 
 /// One committed run, for tests that cannot play.
 const SAMPLE_RUN: &str = "tools/cube_v1/tests/fixtures/survey_run_v1";
-const SAMPLE_LIMITS: [u64; 2] = [40, 400];
+const SAMPLE_LIMITS: [u64; 2] = [30, 300];
 
 /// The files of a run folder that depend only on the inputs.
 const INPUT_ONLY: [&str; 4] = [
