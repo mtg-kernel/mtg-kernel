@@ -32,7 +32,10 @@ pub(crate) fn echo_cost(name: &str) -> Option<(&'static [ManaColor], u8)> {
 // ---- Entering the battlefield ----------------------------------------------------------
 
 /// What a permanent of this wave carries as it enters: the echo it owes
-/// (702.30a) and Blastoderm's three fade counters (fading 3).
+/// (702.30a) and Blastoderm's three fade counters (fading 3). The echo record
+/// only says that the creature came under its controller's control, so it is
+/// also made while Dress Down takes echo away. Whether the creature has echo
+/// counts as that player's upkeep begins (`note_upkeep`).
 pub(crate) fn apply_entry_counters(state: &mut GameState, object: ObjectId) {
     let live = state.objects.get(object);
     if live.zone != Zone::Battlefield || live.v4.face_index != 0 || live.v4.face_down_v1.is_some() {
@@ -45,7 +48,7 @@ pub(crate) fn apply_entry_counters(state: &mut GameState, object: ObjectId) {
     if !echo && name != BLASTODERM {
         return;
     }
-    if !active_named(state, object, name) {
+    if !echo && !active_named(state, object, name) {
         return;
     }
     let link = live_link(state, object);

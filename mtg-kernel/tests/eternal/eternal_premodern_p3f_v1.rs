@@ -1529,6 +1529,126 @@ mod records_survive_phasing {
         }
     }
 
+    /// `owner` casts Dress Down and then a creature with echo, which enters
+    /// without its abilities. With `phased` Dress Down had phased out and in
+    /// before that. Returns the creature and Dress Down.
+    fn echo_enters_under_dress_down(
+        owner: PlayerId,
+        (name, colored, colorless, land): (&str, &[ManaColor], u8, &str),
+        phased: bool,
+    ) -> (GameState, ObjectId, ObjectId) {
+        let mut state = main_of(owner);
+        // Creatures entering cause no triggers, with or without Dress Down.
+        put(&mut state, owner, "Torpor Orb", Zone::Battlefield);
+        let dress = if phased {
+            let dress = dress_down_phased_out(&mut state, owner);
+            to_main_of(&mut state, owner.opponent());
+            phases_in(&mut state, owner, dress);
+            dress
+        } else {
+            let dress = put(&mut state, owner, "Dress Down", Zone::Hand);
+            pool(&mut state, owner, &[ManaColor::U], 1);
+            cast(&mut state, dress, &[]);
+            settled(&mut state);
+            dress
+        };
+        for _ in 0..colored.len() + usize::from(colorless) {
+            put(&mut state, owner, land, Zone::Battlefield);
+        }
+        let creature = put(&mut state, owner, name, Zone::Hand);
+        pool(&mut state, owner, colored, colorless);
+        cast(&mut state, creature, &[]);
+        settled(&mut state);
+        for permanent in [dress, creature] {
+            assert_eq!(zone(&state, permanent), Zone::Battlefield);
+        }
+        (state, creature, dress)
+    }
+
+    /// Every creature of the first module that keeps echo, and one of the other.
+    const ALL_ECHO: [(&str, &[ManaColor], u8, &str); 4] = [
+        ECHO[0],
+        ECHO[1],
+        (
+            "Deranged Hermit",
+            &[ManaColor::G, ManaColor::G],
+            3,
+            "Forest",
+        ),
+        ("Yavimaya Granger", &[ManaColor::G], 2, "Forest"),
+    ];
+
+    /// Dress Down is gone before the creature's controller's next upkeep. The
+    /// creature has echo then, and came under their control since their last
+    /// upkeep, so echo is owed once (702.30a).
+    #[test]
+    fn echo_is_owed_by_a_creature_that_entered_under_dress_down() {
+        for card in ALL_ECHO {
+            for owner in SEATS {
+                for phased in [false, true] {
+                    let other = owner.opponent();
+                    let (state, creature, dress) =
+                        echo_enters_under_dress_down(owner, card, phased);
+                    for (option, expected) in [(0, Zone::Battlefield), (1, Zone::Graveyard)] {
+                        live_and_reloaded(state.clone(), |game| {
+                            to_main_of(game, other);
+                            assert_eq!(zone(game, dress), Zone::Graveyard);
+                            // Without the fix only Avalanche Riders asks.
+                            asked_for_echo_once(game, owner, creature, option);
+                            assert_eq!(zone(game, creature), expected, "{} {phased}", card.0);
+                            to_main_of(game, other);
+                            to_main_of(game, owner);
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    /// The same creature, but Dress Down phases out again and is back for that
+    /// upkeep. The creature has no echo then, and by the next upkeep it no
+    /// longer came under their control since the last one: nobody is asked.
+    #[test]
+    fn echo_is_not_owed_while_dress_down_lasts_through_the_upkeep() {
+        for card in ALL_ECHO {
+            for owner in SEATS {
+                for phased in [false, true] {
+                    let other = owner.opponent();
+                    let (mut state, creature, dress) =
+                        echo_enters_under_dress_down(owner, card, phased);
+                    phase_out(&mut state, owner, dress);
+                    live_and_reloaded(state, |game| {
+                        to_main_of(game, other);
+                        phases_in(game, owner, dress);
+                        to_main_of(game, other);
+                        assert_eq!(zone(game, dress), Zone::Graveyard);
+                        to_main_of(game, owner);
+                        assert_eq!(zone(game, creature), Zone::Battlefield, "{}", card.0);
+                    });
+                }
+            }
+        }
+    }
+
+    /// Unlike echo, fading is settled as the permanent enters: Blastoderm
+    /// enters without fade counters under Dress Down (614.12), so its first
+    /// upkeep with fading takes it away.
+    #[test]
+    fn blastoderm_enters_without_fade_counters_under_dress_down() {
+        for owner in SEATS {
+            let blastoderm: (&str, &[ManaColor], u8, &str) =
+                ("Blastoderm", &[ManaColor::G, ManaColor::G], 2, "Forest");
+            let (state, creature, _) = echo_enters_under_dress_down(owner, blastoderm, false);
+            assert_eq!(p2b::statics::fade_counters(&state, creature), 0);
+            live_and_reloaded(state, |game| {
+                to_main_of(game, owner.opponent());
+                assert_eq!(zone(game, creature), Zone::Battlefield);
+                to_main_of(game, owner);
+                assert_eq!(zone(game, creature), Zone::Graveyard, "{owner:?}");
+            });
+        }
+    }
+
     /// `owner`'s main phase, with Llanowar Elves as their Ring-bearer.
     fn elves_bear_the_ring(owner: PlayerId) -> (GameState, ObjectId) {
         let mut state = main_of(owner);
