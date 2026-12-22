@@ -34,7 +34,7 @@ A ready pull request whose files all map to one scope runs only that scope's che
 | trainer | rust-quality, trainer-tests | formatting and Clippy, plus the library tests of the trainer and learner modules and of what feeds a training update (TRAINER_FILTERS), Linux |
 | tools | python-tools-tests | the unit suites beside the tool directories in TOOLS_DIRS (no Rust binary), Linux |
 | w5-tools | none | nothing in ci.yml: w5-tools.yml runs its Linux (Python 3.11) and Windows unit jobs and the cgroup acceptance on these paths |
-| python | python-env-build, python-tests | the Python test binaries and shards, Linux and Windows |
+| python | python-env-build, python-tests, python-env-build-linux, python-tests-linux | the Python test binaries and shards, Linux and Windows |
 | rules-limited | rust-quality, limited-build, rust-limited-groups | formatting and Clippy, the shared Limited build and every Limited group, Linux (only Limited process binaries map here; Limited library code is engine code) |
 | workflow | none | nothing in ci.yml: the changed workflow runs itself on its own paths |
 | viewer | none | no Rust or Python job (only detect-changes and the ci-plan job run): viewer.yml builds and tests the website on these paths (and publishes it from main) |

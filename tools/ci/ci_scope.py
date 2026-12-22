@@ -102,7 +102,7 @@ SCOPES: dict[str, dict] = {
     "w5-tools": {"jobs": [],
                  "summary": "nothing in ci.yml: w5-tools.yml runs its Linux (Python 3.11) and Windows unit jobs and "
                             "the cgroup acceptance on these paths"},
-    "python": {"jobs": ["python-env-build", "python-tests"],
+    "python": {"jobs": ["python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"],
                "summary": "the Python test binaries and shards, Linux and Windows"},
     "rules-limited": {"jobs": ["rust-quality", "limited-build", "rust-limited-groups"],
                       "summary": "formatting and Clippy, the shared Limited build and every Limited group, Linux "

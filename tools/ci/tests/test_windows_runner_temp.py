@@ -72,6 +72,7 @@ HOSTED_TEMP_JOBS = {
     ("ci.yml", "rust-eternal-lib-rest"),
     ("ci.yml", "rust-limited-groups"),
     ("ci.yml", "rust-workspace-lib-parts"),
+    ("ci.yml", "rust-workspace-lib-parts-linux"),  # Same steps, Windows condition always false.
 }
 
 
