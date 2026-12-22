@@ -57,7 +57,58 @@ mod tests {
             .map(|def| def.activated_abilities.len())
             .max()
             .unwrap_or(0);
+        if cfg!(feature = "eternal-fixtures") {
+            // The whole Eternal catalog exiled at once has too many abilities
+            // for the count above, but two decks never hold the whole catalog.
+            let granted = most_abilities_from_two_decks();
+            // The host's own abilities come first. Behind them are at most
+            // three kept places: a Stage copy ability and two Equipment ones.
+            // Actions 250 to 255 belong to Rain of Filth, Urza's Saga, Swift
+            // Reconfiguration, Lurker and turning face up.
+            assert!(
+                host + 3 + granted <= 250,
+                "Cauldron needs wider action indices: {granted} granted + {host} host + 3 kept"
+            );
+            return;
+        }
         assert!(all_distinct + duplicate_limited + host + 1 < 255,
             "Cauldron needs wider action indices: {all_distinct} distinct + {duplicate_limited} duplicate limited + {host} host + Equipment gap");
+    }
+
+    /// The most abilities one creature can borrow when Cauldrons have exiled
+    /// two 60-card decks made only of creature cards. No registered Eternal
+    /// list holds more than 51 creature cards, sideboard included. The first
+    /// copy of a card adds every ability a Cauldron lends. Each of its seven
+    /// other copies adds only the abilities with an activation limit, because
+    /// equal unlimited abilities share one action. Taking the best cards
+    /// first gives an upper bound.
+    fn most_abilities_from_two_decks() -> usize {
+        use crate::card_def::{CardType, CARD_DEFS};
+        const CARDS: usize = 2 * 60;
+        let mut added: Vec<usize> = Vec::new();
+        for (id, def) in CARD_DEFS.iter().enumerate() {
+            // Tokens cease to exist in exile, so they never lend abilities.
+            if def.is_token || !def.has_type(CardType::Creature) {
+                continue;
+            }
+            let (mut lent, mut limited) = (0, 0);
+            for local in 0..def.activated_abilities.len() + def.mana_ability_choices.len() {
+                let Some(ability) =
+                    crate::standard_cards_v1::cauldron_ability_of(id as u16, local as u16)
+                else {
+                    continue;
+                };
+                lent += 1;
+                if ability.max_activations_per_turn.is_some()
+                    || (def.name == "Surge Engine" && local == 2)
+                {
+                    limited += 1;
+                }
+            }
+            added.push(lent);
+            added.extend([limited; 7]);
+        }
+        added.sort_unstable_by(|a, b| b.cmp(a));
+        added.iter().take(CARDS).sum()
     }
 }
