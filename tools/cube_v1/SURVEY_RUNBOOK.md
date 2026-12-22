@@ -45,9 +45,9 @@ The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY
 5. Run the screens and the repeats, one after another. The screens are compared by time, so nothing else should run on the machine.
 
    ```bash
-   for run in w1 w2 w4 w8 r1 r2; do
-     python -I -B tools/cube_v1/survey_launch.py "$BINARY" $(recorded screen/$run.permit.json) || break
-   done
+   (for run in w1 w2 w4 w8 r1 r2; do
+     python -I -B tools/cube_v1/survey_launch.py "$BINARY" $(recorded screen/$run.permit.json) || exit
+   done)
    ```
 
 6. Judge them. The verdict names the fastest worker count.
@@ -67,6 +67,8 @@ The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY
    ```
 
 **If a run fails:** the launcher exits with 1, and `<run>.log` beside the run folder says why. Exit code 2 means that it started nothing. No tool repeats a run or overwrites a file. Keep the folder, and start again from step 1 with a new `R`.
+
+**If you press Ctrl+C:** the run ends at once. Its log and its folder stay, but `<run>.exit.json` is missing, so the reader refuses the run. Treat it like one that failed.
 
 ## The committed sample run
 

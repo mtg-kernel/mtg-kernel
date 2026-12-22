@@ -142,15 +142,20 @@ class LaunchTests(unittest.TestCase):
 
     def test_only_a_finished_folder_is_a_success(self):
         folder = self.folder / "run"
-        for finished in (False, True):
-            if finished:
-                folder.mkdir()
-                (folder / "finished.json").touch()
+        whole = survey_launch.canonical({"files": [], "schema": "cube_survey_finished/v1"})
+        # No folder, then an empty file, a cut one, other content, more brackets than json.loads
+        # can follow, and the whole one.
+        for data in (None, b"", whole[:-1], b"{}", b"[]", b"\xff", b"[" * 100_000, whole):
+            if data is not None:
+                folder.mkdir(exist_ok=True)
+                (folder / "finished.json").write_bytes(data)
             for code in (0, 101):
-                due = 0 if finished and code == 0 else 1
-                with self.subTest(finished=finished, code=code):
+                due = 0 if data == whole and code == 0 else 1
+                with self.subTest(data=data and data[:50], code=code):
                     with mock.patch.object(survey_launch, "launch", return_value=(code, folder)):
-                        self.assertEqual(self.main("program", "permit", "digest")[0], due)
+                        result, text = self.main("program", "permit", "digest")
+                    self.assertEqual(result, due)
+                    self.assertEqual("not finished" in text, data != whole)
 
 
 if __name__ == "__main__":
