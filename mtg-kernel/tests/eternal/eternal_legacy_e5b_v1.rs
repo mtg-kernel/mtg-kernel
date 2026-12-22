@@ -3824,13 +3824,16 @@ fn issue1504_an_exempt_draw_leaves_the_next_for_jace_or_hullbreacher_both_seats(
     }
 }
 
-/// The exempt draw is a miracle card. It is revealed before Riddler's draw.
+/// The exempt draw is a miracle card. Its reveal is offered before Riddler's
+/// draw, and a revealed Terminus is cast once Mind Stone has finished.
 #[test]
 fn issue1504_a_miracle_stops_mind_stone_before_riddlers_draw_both_seats() {
     for drawer in [P0, P1] {
+        let opponent = drawer.opponent();
         let (mut state, stone, left) =
             issue1504_after_dredged_turn_draws(drawer, &["Terminus", "Island"]);
         activate(&mut state, stone, 0, &[]);
+        let plains = put(&mut state, drawer, "Plains", Zone::Battlefield);
         let prompt = settle(&mut state);
         assert!(
             matches!(
@@ -3843,17 +3846,150 @@ fn issue1504_a_miracle_stops_mind_stone_before_riddlers_draw_both_seats() {
             ),
             "{prompt:?}"
         );
-        assert!(named(&state, drawer.opponent(), "Treasure Token").is_empty());
+        assert!(named(&state, opponent, "Treasure Token").is_empty());
         let mut reloaded = restored(&state);
         assert_eq!(settle(&mut reloaded), prompt);
-        for state in [&mut state, &mut reloaded] {
-            act(state, Action::ChooseEffectOption(0));
-            settled(state);
-            assert_eq!(named(state, drawer.opponent(), "Treasure Token").len(), 1);
-            assert_eq!(state.players[drawer.index()].hand, left[..1]);
-            assert_eq!(state.players[drawer.index()].library, left[1..]);
+        let riddler = named(&state, drawer, "Quantum Riddler")[0];
+        let hullbreacher = named(&state, opponent, "Hullbreacher")[0];
+        for reveal in [false, true] {
+            let mut played = state.clone();
+            let mut loaded = reloaded.clone();
+            for branch in [&mut played, &mut loaded] {
+                act(branch, Action::ChooseEffectOption(u16::from(reveal)));
+                let after = next(branch);
+                // Riddler's draw comes before the miracle trigger resolves.
+                assert_eq!(
+                    branch.stack.iter().any(|item| {
+                        item.source == left[0] && item.kind == StackItemKind::TriggeredAbility
+                    }),
+                    reveal,
+                    "{after:?}"
+                );
+                assert_eq!(named(branch, opponent, "Treasure Token").len(), 1);
+                assert_eq!(branch.players[drawer.index()].hand, left[..1]);
+                assert_eq!(branch.players[drawer.index()].library, left[1..]);
+                if !reveal {
+                    settled(branch);
+                    assert_eq!(branch.players[drawer.index()].hand, left[..1]);
+                    assert!(!branch.objects.get(plains).tapped);
+                    continue;
+                }
+                let mut offered = false;
+                settle_with(branch, |_, decision| match decision {
+                    Decision::ChooseEffectOption {
+                        player,
+                        option_count,
+                        ..
+                    } => {
+                        assert_eq!((player, option_count), (drawer, 2), "cast or decline");
+                        offered = true;
+                        Action::ChooseEffectOption(0)
+                    }
+                    Decision::ChooseEffectTargets { legal_targets, .. }
+                        if legal_targets == [Target::Object(left[0])] =>
+                    {
+                        Action::ChooseEffectTarget(Target::Object(left[0]))
+                    }
+                    other => first_answer(other),
+                });
+                assert!(offered, "Terminus is offered for its miracle cost");
+                assert!(branch.objects.get(plains).tapped, "paid {{W}}");
+                assert_eq!(zone(branch, left[0]), Zone::Graveyard);
+                assert_eq!(zone(branch, riddler), Zone::Library);
+                assert_eq!(zone(branch, hullbreacher), Zone::Library);
+                assert_eq!(named(branch, opponent, "Treasure Token").len(), 1);
+                assert!(branch.players[drawer.index()].hand.is_empty());
+                assert_eq!(branch.players[drawer.index()].library[0], left[1]);
+            }
+            assert_eq!(loaded.state_hash(), played.state_hash());
         }
-        assert_eq!(reloaded.state_hash(), state.state_hash());
+    }
+}
+
+/// Riddler's one extra card is fixed when Mind Stone's draw begins. At the
+/// second offer the first attempt has already put a card into the hand, from
+/// the library or by dredge. A save that changes the bonus there is refused,
+/// and the save as written finishes with the same cards.
+#[test]
+fn issue1504_a_changed_bonus_is_refused_at_the_second_offer_both_seats() {
+    for drawer in [P0, P1] {
+        for hand in [0, 1] {
+            for dredge_first in [false, true] {
+                let mut state = issue1504_game(drawer, &["Island"; 14], 1, hand, false);
+                let shells =
+                    [0, 1].map(|_| put(&mut state, drawer, "Shambling Shell", Zone::Graveyard));
+                let library = state.players[drawer.index()].library.clone();
+                let start = state.engine.event_history.len();
+                let source = issue1504_draw(&mut state, drawer, "Mind Stone");
+                let context = format!("{drawer:?}, {hand} in hand, dredge first: {dredge_first}");
+                let offer = |state: &mut GameState| match settle(state) {
+                    Some(Decision::ChooseEffectTargets {
+                        player,
+                        source: from,
+                        legal_targets,
+                        can_finish: true,
+                        ..
+                    }) if player == drawer && from == source => legal_targets,
+                    other => panic!("no dredge offered, {context}: {other:?}"),
+                };
+                let both = shells.map(Target::Object);
+                assert_eq!(offer(&mut state), both, "{context}");
+                let (first, second) = if dredge_first {
+                    (Action::ChooseEffectTarget(both[0]), &both[1..])
+                } else {
+                    (Action::FinishEffectSelection, &both[..])
+                };
+                act(&mut state, first);
+                assert_eq!(offer(&mut state), second, "{context}");
+                assert_eq!(state.players[drawer.index()].hand.len(), hand + 1);
+
+                let saved = serde_json::to_value(&state).unwrap();
+                let progress = &saved["eternal_owned_draw_progress_v1"];
+                assert_eq!(progress["completed"], 1, "{context}");
+                let started_at = progress["started_at"].as_u64().unwrap() as usize;
+                let mut changed = saved.clone();
+                let started = &mut changed["engine"]["event_history"][started_at]
+                    ["EternalOwnedDrawV1"]["journal"]["StartedWithRiddlerV1"];
+                assert_eq!(started["extra"], 1, "{context}");
+                started["extra"] = serde_json::json!(2);
+                let changed: GameState = serde_json::from_value(changed).unwrap();
+                assert_eq!(
+                    mtg_kernel::effect::validate_pending_effect_choice(&changed),
+                    Err("Eternal draw changed its original Riddler adjustment".to_string()),
+                    "{context}"
+                );
+
+                let mut loaded: GameState = serde_json::from_value(saved).unwrap();
+                assert_eq!(
+                    mtg_kernel::effect::validate_pending_effect_choice(&loaded),
+                    Ok(()),
+                    "{context}"
+                );
+                assert_eq!(offer(&mut loaded), second, "{context}");
+                // The first Shell's dredge mills three cards.
+                let (drawn, top) = if dredge_first {
+                    (&library[3..4], 4)
+                } else {
+                    (&library[..2], 2)
+                };
+                let drawn: Vec<_> = drawn.iter().copied().map(Some).collect();
+                for branch in [&mut state, &mut loaded] {
+                    act(branch, Action::FinishEffectSelection);
+                    settled(branch);
+                    assert_eq!(
+                        riddler_draws_since(branch, start, drawer),
+                        drawn,
+                        "{context}"
+                    );
+                    let seat = &branch.players[drawer.index()];
+                    assert_eq!(seat.hand.len(), hand + 2, "{context}");
+                    assert_eq!(seat.hand.contains(&shells[0]), dredge_first, "{context}");
+                    assert_eq!(seat.library, library[top..], "{context}");
+                    assert_eq!(zone(branch, shells[1]), Zone::Graveyard, "{context}");
+                }
+                assert_eq!(loaded.state_hash(), state.state_hash(), "{context}");
+            }
+        }
     }
 }
 
