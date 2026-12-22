@@ -1047,3 +1047,141 @@ fn tidebinder_first_link_stays_ended_once_the_second_leaves() {
     assert_eq!(state.objects.get(ballista).counters.plus1_plus1, 2);
     assert_eq!(tidebinder_links(&state, ballista), vec![link]);
 }
+
+/// `player` pays {4} for their Walking Ballista's "put a +1/+1 counter on
+/// this creature" at their next priority. Returns the ability, waiting on
+/// the stack.
+fn tidebinder_ability_of(
+    state: &mut GameState,
+    player: PlayerId,
+    ballista: ObjectId,
+) -> StackItemId {
+    run_until(state, priority_for(player));
+    pool(state, player, &[], 4);
+    act(state, Action::ActivateAbility(ballista, 0));
+    next(state);
+    let ability = state.stack.last().expect("Ballista's ability waits");
+    assert_eq!(ability.source, ballista);
+    assert_eq!(ability.controller, player);
+    ability.v4.stack_item_id
+}
+
+/// Whether `player`, holding {4} at their next priority, is offered that
+/// ability, checked against the engine taking that answer. Asked of a copy
+/// of the game, which itself spends nothing.
+fn tidebinder_offered_to(state: &GameState, player: PlayerId, ballista: ObjectId) -> bool {
+    let mut probe = state.clone();
+    run_until(&mut probe, priority_for(player));
+    pool(&mut probe, player, &[], 4);
+    let Decision::CastSpellOrPass {
+        player: actor,
+        activatable_abilities,
+        ..
+    } = next(&mut probe)
+    else {
+        panic!("{player:?} holds priority");
+    };
+    assert_eq!(actor, player);
+    let offered = activatable_abilities.contains(&(ballista, 0));
+    let taken = engine::step(&mut probe, Action::ActivateAbility(ballista, 0)).is_ok();
+    assert_eq!(offered, taken, "the engine takes the answers it offers");
+    offered
+}
+
+/// Plays the same stretch in the live game and in its reloaded copy, then
+/// checks that they are still the same game: the same decision, state (every
+/// event so far included), hash and public record.
+fn tidebinder_in_step(games: &mut [GameState; 2], play: impl Fn(&mut GameState)) {
+    for game in games.iter_mut() {
+        play(game);
+    }
+    let [live, reloaded] = games;
+    assert_eq!(next(live), next(reloaded));
+    assert_eq!(live, reloaded);
+    assert_eq!(live.state_hash(), reloaded.state_hash());
+    assert_eq!(public_view(live), public_view(reloaded));
+}
+
+/// #1214 with the seats reversed and a reload: P1's Ballista is bound by two
+/// of P0's Tidebinders, each of which countered an ability P1 paid for. The
+/// game is saved and reloaded while the first Tidebinder is phased out, and
+/// both copies play on. In each, the first Tidebinder comes back without
+/// binding Ballista again, the second binds it until it dies, and then
+/// Ballista's ability can be activated and resolves.
+#[test]
+fn tidebinder_ended_link_stays_ended_in_a_game_reloaded_while_it_is_out() {
+    let mut state = game(true);
+    to_main_of(&mut state, P1);
+    let ballista = put(&mut state, P1, "Walking Ballista", Zone::Battlefield);
+    state.objects.get_mut(ballista).counters.plus1_plus1 = 1;
+    let below = tidebinder_ability_of(&mut state, P1, ballista);
+    let above = tidebinder_ability_of(&mut state, P1, ballista);
+    assert_ne!(below, above);
+    let first = tidebinder_counters(&mut state, P0, above);
+    let second = tidebinder_counters(&mut state, P0, below);
+    assert!(state.stack.is_empty());
+    assert_eq!(state.objects.get(ballista).counters.plus1_plus1, 1);
+    let bound = tidebinder_incarnation(&state, first);
+    let links = tidebinder_links(&state, ballista);
+    assert_eq!(
+        links.iter().map(|link| link.0).collect::<Vec<_>>(),
+        [bound, tidebinder_incarnation(&state, second)]
+    );
+    assert!(!tidebinder_offered_to(&state, P1, ballista));
+
+    phase_out_with_gates(&mut state, P1, first);
+    let observation = public_view(&state);
+    let record = phased_out_record(&observation);
+    assert_eq!(record.len(), 1);
+    assert_eq!(record[0]["card"]["stable"], battlefield_ref(&state, first));
+
+    let saved = serde_json::to_vec(&state).unwrap();
+    let reloaded: GameState = serde_json::from_slice(&saved).unwrap();
+    assert_eq!(state, reloaded);
+    let reloaded_links = tidebinder_links(&reloaded, ballista);
+    let mut games = [state, reloaded];
+    tidebinder_in_step(&mut games, |game| {
+        assert!(phased_out(game, first));
+        assert!(
+            !tidebinder_offered_to(game, P1, ballista),
+            "the second Tidebinder still binds Ballista"
+        );
+    });
+
+    tidebinder_in_step(&mut games, |game| {
+        to_main_of(game, P0);
+        assert!(game.players[0].battlefield.contains(&first));
+        assert_eq!(tidebinder_incarnation(game, first), bound);
+        assert!(
+            !tidebinder_offered_to(game, P1, ballista),
+            "the second Tidebinder still binds Ballista"
+        );
+    });
+
+    tidebinder_in_step(&mut games, |game| {
+        tidebinder_bolted(game, P1, second);
+        assert_eq!(game.objects.get(first).zone, Zone::Battlefield);
+        // Before #1214 the first Tidebinder, back on the battlefield, bound
+        // Ballista again here.
+        assert!(
+            tidebinder_offered_to(game, P1, ballista),
+            "the first Tidebinder's duration ended when it phased out"
+        );
+    });
+
+    tidebinder_in_step(&mut games, |game| {
+        tidebinder_ability_of(game, P1, ballista);
+        settle(game);
+        assert_eq!(
+            game.objects.get(ballista).counters.plus1_plus1,
+            2,
+            "the new activation resolved"
+        );
+        assert_eq!(
+            tidebinder_links(game, ballista),
+            links[1..],
+            "only the first Tidebinder's link was retired"
+        );
+    });
+    assert_eq!(reloaded_links, links[1..], "the save held no ended link");
+}
