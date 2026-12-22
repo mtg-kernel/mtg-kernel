@@ -3534,6 +3534,53 @@ fn cube_copies_metamorph_keeps_the_golem_values_it_copied() {
     }
 }
 
+/// Saheeli makes Myr Enforcer a copy of a creature, and in the same turn an
+/// Assimilation Aegis covers that with a card of the same name. Reanimate
+/// returns Phyrexian Metamorph as a copy of it, without anything Saheeli's copy
+/// added and as a full Golem. The save loads, also after both copies ended.
+#[test]
+fn cube_copies_metamorph_copies_a_covered_saheeli_copy() {
+    for actor in [P0, P1] {
+        for name in ["Llanowar Elves", "Boulderbranch Golem"] {
+            let (mut state, saheeli) = with_saheeli(actor);
+            let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+            let golem = name == "Boulderbranch Golem";
+            let model = if golem {
+                cast_prototyped_golem(&mut state, actor)
+            } else {
+                put(&mut state, actor, name, Zone::Battlefield)
+            };
+            let exiled = put(&mut state, actor.opponent(), name, Zone::Battlefield);
+            let aegis = aegis_exiling(&mut state, actor, exiled);
+            saheeli_copies(&mut state, saheeli, enforcer, model);
+            equip_aegis(&mut state, actor, aegis, enforcer, exiled);
+            let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Graveyard);
+            let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::B], 0);
+            cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+            settle_choosing(&mut state, enforcer);
+            let is_as_copied = |state: &GameState| {
+                assert_eq!(zone(state, metamorph), Zone::Battlefield);
+                assert_eq!(state.objects.get(metamorph).card_def, id(name));
+                if golem {
+                    is_full_golem(state, metamorph);
+                }
+            };
+            live_and_reloaded(state, |state| {
+                next(state);
+                is_as_copied(state);
+                disenchant_by(state, actor, aegis);
+                live_and_reloaded(state.clone(), |state| {
+                    to_next_main(state, actor);
+                    let own = state.objects.get(enforcer).card_def;
+                    assert_eq!(own, id("Myr Enforcer"));
+                    is_as_copied(state);
+                });
+            });
+        }
+    }
+}
+
 /// A prototyped Golem that was phased out for a turn is still prototyped, also
 /// if Saheeli's copy ended while it was away.
 #[test]

@@ -2042,6 +2042,21 @@ fn link_could_have_card_def(state: &GameState, link: ObjectLinkV4, card_def: u16
     })
 }
 
+/// Whether a copy effect without a receipt can have covered Saheeli's copy on
+/// `link`: Assimilation Aegis's, or that of an ability `link` had itself. Such
+/// a copy of a card of the same name shows none of the values Saheeli's has.
+fn unrecorded_copy_possible(state: &GameState, link: ObjectLinkV4) -> bool {
+    [
+        "Thespian's Stage",
+        "Shifting Woodland",
+        "Curie, Emergent Intelligence",
+    ]
+    .iter()
+    .any(|name| link_had_name(state, link, name))
+        || card_id_by_name("Assimilation Aegis")
+            .is_some_and(|aegis| state.objects.iter().any(|(_, live)| live.card_def == aegis))
+}
+
 #[allow(clippy::too_many_arguments)]
 fn validate_absorbing_provenance(
     state: &GameState,
@@ -4074,8 +4089,10 @@ pub(crate) fn validate_completed_copy(
                 saheeli_at + 1,
                 entry,
             ) != Some(face_index)
-            || mods != &applied.mods
-            || prototyped != applied.prototyped
+            || ((mods != &applied.mods || prototyped != applied.prototyped)
+                && (mods != &default_mods
+                    || prototyped
+                    || !unrecorded_copy_possible(state, donor_link)))
             || sacrifices != applied.copied_end_step_sacrifices_v1
             || nightmare != applied.copied_nightmare_v1
         {
