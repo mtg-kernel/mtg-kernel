@@ -103,33 +103,36 @@ def main():
     else:
         command = ['cargo', 'test', '--release', '--locked', '-p', 'mtg-kernel', '--features', 'limited-fdn-fixtures', '--lib', '--no-run']
     threading.Thread(target=sample, daemon=True).start()
-    start = time.time()
-    log = sp.run(command, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, encoding='utf8', errors='replace')
-    took = time.time() - start
+    programs = {}
+    for build in sys.argv[2:]:
+        lto, units = build.split('/')
+        env.update(CARGO_PROFILE_RELEASE_LTO=lto, CARGO_PROFILE_RELEASE_CODEGEN_UNITS=units, CARGO_TARGET_DIR=str(root / build.replace('/', '-')))
+        first, start = len(rows), time.time()
+        log = sp.run(command, env=env, stdout=sp.PIPE, stderr=sp.STDOUT, text=True, encoding='utf8', errors='replace')
+        took, mine = time.time() - start, rows[first:]
+        print(f'PROBE {build}: build exit {log.returncode}, {took:.0f} s in all', flush=True)
+        for line in log.stdout.splitlines():
+            m = re.match(r'\s*time:\s+([0-9.]+)', line)
+            if (m and float(m[1]) >= 3) or (not m and re.search(r'PROBE|error|Finished|Executable', line)):
+                print('  ', line[:200])
+        if mine:
+            print(f'PROBE {build}: lowest free {min(r[1] for r in mine)} MB, highest swap {max(r[2] for r in mine)} MB, '
+                  f'disk read {sum(r[3] for r in mine) / 1024:.1f} GB, written {sum(r[4] for r in mine) / 1024:.1f} GB')
+        if log.returncode:
+            print(log.stdout[-4000:])
+            return log.returncode
+        exe = next(Path(m[1]) for m in re.finditer(r'\(([^()]*mtg_kernel-[0-9a-f]+(?:\.exe)?)\)', log.stdout))
+        programs[build] = exe if exe.is_absolute() else Path.cwd() / exe
+        print(f'PROBE {build}: program {programs[build].stat().st_size / 1e6:.0f} MB')
     stop.set()
-    print(f'PROBE build exit {log.returncode}, {took:.0f} s in all')
-    for line in log.stdout.splitlines():
-        m = re.match(r'\s*time:\s+([0-9.]+)', line)
-        if (m and float(m[1]) >= 3) or (not m and re.search(r'PROBE|error|warning: unused|Finished|Executable', line)):
-            print('  ', line[:200])
-    print('   min  free MB  swap MB  read MB/s write MB/s  cpu %  largest process: RSS MB, private MB, page faults/s')
-    for r in rows[::3]:
-        print(f'  {r[0] / 60:5.1f} {r[1]:8} {r[2]:8} {r[3] / 10:9.0f} {r[4] / 10:9.0f} {r[5]:6.0f}  {r[6]}: {r[7]}, {r[8]}, {r[9] / 10:.0f}')
-    if rows:
-        print(f'PROBE lowest free {min(r[1] for r in rows)} MB, highest swap {max(r[2] for r in rows)} MB, '
-              f'disk read {sum(r[3] for r in rows) / 1024:.1f} GB, written {sum(r[4] for r in rows) / 1024:.1f} GB')
-    if log.returncode:
-        print(log.stdout[-4000:])
-        return log.returncode
-    exe = next(Path(m[1]) for m in re.finditer(r'\(([^()]*mtg_kernel-[0-9a-f]+(?:\.exe)?)\)', log.stdout))
-    exe = exe if exe.is_absolute() else Path.cwd() / exe
-    print(f'PROBE program {exe.stat().st_size / 1e6:.0f} MB')
-    names = [x[:-6] for x in sp.run([str(exe), '--list'], capture_output=True, text=True).stdout.splitlines() if x.endswith(': test')]
+    names = [x[:-6] for x in sp.run([str(next(iter(programs.values()))), '--list'], capture_output=True, text=True).stdout.splitlines() if x.endswith(': test')]
     chosen = [n for n in names if n in TESTS[what] or n.startswith(tuple(MORE[what] or ['?']))]
-    for threads in (1, 4):
-        t = time.time()
-        r = sp.run([str(exe), '--exact', f'--test-threads={threads}', *chosen], cwd='mtg-kernel', capture_output=True, text=True)
-        print(f'PROBE {len(chosen)} tests, {threads} at a time: {time.time() - t:.0f} s, exit {r.returncode}', flush=True)
+    # Alternate the programs, so a machine that slows down slows both.
+    for turn in range(3):
+        for build, exe in programs.items():
+            t = time.time()
+            r = sp.run([str(exe), '--exact', '--test-threads=1', *chosen], cwd='mtg-kernel', capture_output=True, text=True)
+            print(f'PROBE {build}: turn {turn + 1}, {len(chosen)} tests one at a time: {time.time() - t:.1f} s, exit {r.returncode}', flush=True)
     return 0
 
 
