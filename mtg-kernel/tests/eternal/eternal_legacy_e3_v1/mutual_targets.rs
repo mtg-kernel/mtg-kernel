@@ -1,0 +1,278 @@
+//! Two spells that target each other (#1346). While one of them resolves, the
+//! engine holds it off the stack, but it is still there for the other one
+//! (CR 608.2n).
+use super::chandra_copy::{checkpoint, compare_replay};
+use super::*;
+use mtg_kernel::state::{StackItem, StackTargetContractV4};
+
+fn row(state: &GameState, source: ObjectId) -> &StackItem {
+    state
+        .stack
+        .iter()
+        .find(|row| row.source == source)
+        .expect("the spell is on the stack")
+}
+
+fn zone(state: &GameState, object: ObjectId) -> Zone {
+    state.objects.get(object).zone
+}
+
+fn lives(state: &GameState) -> [i32; 2] {
+    state.players.each_ref().map(|player| player.life)
+}
+
+/// Both players can be shown the game as it is.
+fn shown(state: &GameState) {
+    let surface = mtg_kernel::surface_v2::HarnessSurfaceV2::new();
+    for player in [P0, P1] {
+        let shown = mtg_kernel::rl::observe_v2(state, &surface, player, 0);
+        assert!(shown.is_ok(), "{player:?}: {:?}", shown.err());
+    }
+}
+
+/// `caster` casts Lightning Bolt at the other player, who answers with
+/// `lower`. `caster` aims `upper` at that, and the other player turns `lower`
+/// from the Bolt to `upper` with Misdirection. Returns the Bolt, `lower` and
+/// `upper`. `caster` has priority, and Storm triggers may still be waiting.
+fn mutual(caster: PlayerId, lower: &str, upper: &str) -> (GameState, [ObjectId; 3]) {
+    let other = caster.opponent();
+    let mut state = first_main(caster);
+    let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
+    let first = put(&mut state, other, lower, Zone::Hand);
+    let second = put(&mut state, caster, upper, Zone::Hand);
+    let redirect = put(&mut state, other, "Misdirection", Zone::Hand);
+    let mana = |name: &str| vec![ManaColor::U; if name == "Flusterstorm" { 1 } else { 2 }];
+    pool(&mut state, caster, &[ManaColor::R], 0);
+    cast(&mut state, bolt, &[Target::Player(other)]);
+    act(&mut state, Action::Pass);
+    pool(&mut state, other, &mana(lower), 0);
+    cast(&mut state, first, &[Target::Object(bolt)]);
+    act(&mut state, Action::Pass);
+    pool(&mut state, caster, &mana(upper), 0);
+    cast(&mut state, second, &[Target::Object(first)]);
+    act(&mut state, Action::Pass);
+    pool(&mut state, other, &[ManaColor::U; 2], 3);
+    cast(&mut state, redirect, &[Target::Object(first)]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseEffectTargets { player, source, legal_targets, .. })
+            if player == other
+                && source == redirect
+                && legal_targets.contains(&Target::Object(second))
+    ));
+    act(
+        &mut state,
+        Action::ChooseEffectTarget(Target::Object(second)),
+    );
+    assert!(matches!(
+        next(&mut state),
+        Decision::CastSpellOrPass { player, .. } if player == caster
+    ));
+    assert_eq!(zone(&state, redirect), Zone::Graveyard);
+    for (spell, target) in [(first, second), (second, first)] {
+        let row = row(&state, spell);
+        assert_eq!(row.targets, [Target::Object(target)]);
+        assert_eq!(
+            row.v4.target_contracts,
+            [StackTargetContractV4::of_object(&state, target)]
+        );
+    }
+    (state, [bolt, first, second])
+}
+
+#[test]
+fn issue1346_a_counterspell_counters_the_counterspell_aimed_at_it() {
+    for caster in [P0, P1] {
+        let (game, [bolt, lower, upper]) = mutual(caster, "Counterspell", "Counterspell");
+        compare_replay(game, |state, reload| {
+            shown(state);
+            checkpoint(state, reload);
+            pass_until(state, |state| zone(state, upper) == Zone::Graveyard);
+            assert_eq!(zone(state, lower), Zone::Graveyard);
+            let [left] = state.stack.as_slice() else {
+                panic!("only the Bolt is left: {:?}", state.stack);
+            };
+            assert_eq!(left.source, bolt);
+            shown(state);
+            checkpoint(state, reload);
+            settled(state);
+            assert_eq!(lives(state)[caster.index()], 20);
+            assert_eq!(lives(state)[caster.opponent().index()], 17);
+        });
+    }
+}
+
+/// `caster`'s Flusterstorm waits for the other player to pay {1} for theirs,
+/// which is aimed back at it. The game can be shown and saved there. Returns
+/// the game at that question.
+fn at_the_payment(caster: PlayerId) -> (GameState, [ObjectId; 3]) {
+    let other = caster.opponent();
+    let (mut state, spells) = mutual(caster, "Flusterstorm", "Flusterstorm");
+    let [bolt, _, upper] = spells;
+    let mut copies = 0;
+    loop {
+        match settle(&mut state) {
+            // Two spells were cast before the upper Flusterstorm. Its copies
+            // go to the Bolt, whose controller has no mana to pay with.
+            Some(Decision::ChooseEffectTargets {
+                player,
+                source,
+                legal_targets,
+                ..
+            }) if copies < 2 => {
+                assert_eq!((player, source), (caster, upper));
+                let bolt = Target::Object(bolt);
+                assert!(legal_targets.contains(&bolt));
+                act(&mut state, Action::ChooseEffectTarget(bolt));
+                copies += 1;
+                if copies == 2 {
+                    // Only now, so that the pool is there for the original.
+                    priority(&mut state);
+                    pool(&mut state, other, &[], 1);
+                }
+            }
+            Some(Decision::ChooseEffectBoolean { player, source, .. }) => {
+                assert_eq!((player, source), (other, upper));
+                break;
+            }
+            decision => panic!("expected the upper Flusterstorm: {decision:?}"),
+        }
+    }
+    assert_eq!(copies, 2);
+    assert_eq!(zone(&state, bolt), Zone::Graveyard);
+    assert_eq!(state.stack.last().unwrap().source, upper);
+    (state, spells)
+}
+
+#[test]
+fn issue1346_a_flusterstorm_waits_for_the_controller_of_the_one_aimed_at_it() {
+    for caster in [P0, P1] {
+        let (game, [_, lower, upper]) = at_the_payment(caster);
+        for pays in [false, true] {
+            compare_replay(game.clone(), |state, reload| {
+                shown(state);
+                checkpoint(state, reload);
+                act(state, Action::ChooseEffectBoolean(pays));
+                priority(state);
+                shown(state);
+                checkpoint(state, reload);
+                assert_eq!(zone(state, upper), Zone::Graveyard);
+                assert_eq!(
+                    zone(state, lower),
+                    if pays { Zone::Stack } else { Zone::Graveyard }
+                );
+                // The lower one's Storm trigger still makes a copy of it, whose
+                // target has left the stack.
+                while let Some(decision) = settle(state) {
+                    let Decision::ChooseEffectTargets { source, .. } = decision else {
+                        panic!("expected the copy's target: {decision:?}");
+                    };
+                    assert_eq!(source, lower);
+                    shown(state);
+                    act(state, Action::FinishEffectSelection);
+                }
+                assert_eq!(zone(state, lower), Zone::Graveyard);
+                assert_eq!(lives(state), [20, 20]);
+            });
+        }
+    }
+}
+
+/// Whether a save of `state` is refused before or when `answer` is applied.
+fn refused(state: &GameState, answer: Option<Action>) -> bool {
+    let saved = serde_json::to_vec(state).unwrap();
+    let Ok(mut state) = serde_json::from_slice::<GameState>(&saved) else {
+        return true;
+    };
+    let halted = |state: &mut GameState| {
+        matches!(
+            engine::advance_until_decision(state),
+            Decision::Halted { .. }
+        )
+    };
+    if halted(&mut state) {
+        return true;
+    }
+    let Some(answer) = answer else {
+        return false;
+    };
+    engine::step(&mut state, answer).is_err() || halted(&mut state)
+}
+
+/// Games whose stack doesn't have the row of `upper` exactly once.
+fn broken_rows(state: &GameState, upper: ObjectId) -> Vec<(&'static str, GameState)> {
+    let at = state
+        .stack
+        .iter()
+        .position(|row| row.source == upper)
+        .expect("the spell is on the stack");
+    let real = state.stack[at].clone();
+    let edit = |alter: &dyn Fn(&mut Vec<StackItem>)| {
+        let mut state = state.clone();
+        alter(&mut state.stack);
+        state
+    };
+    vec![
+        (
+            "missing",
+            edit(&|stack| {
+                stack.remove(at);
+            }),
+        ),
+        ("duplicate", edit(&|stack| stack.insert(at, real.clone()))),
+        (
+            "duplicate with another id",
+            edit(&|stack| {
+                let mut other = real.clone();
+                other.v4.stack_item_id.0 += 1000;
+                stack.insert(at, other);
+            }),
+        ),
+        (
+            "another controller",
+            edit(&|stack| {
+                let mut other = real.clone();
+                other.controller = other.controller.opponent();
+                stack.insert(at, other);
+            }),
+        ),
+        (
+            "another object with its id",
+            edit(&|stack| {
+                stack[0].v4.stack_item_id = real.v4.stack_item_id;
+            }),
+        ),
+        (
+            "another incarnation",
+            edit(&|stack| {
+                let mut other = real.clone();
+                let source = other.v4.source_contract.as_mut().unwrap();
+                source.zone_change_count += 1;
+                stack.insert(at, other);
+            }),
+        ),
+    ]
+}
+
+#[test]
+fn issue1346_a_missing_duplicate_or_conflicting_row_is_still_refused() {
+    for caster in [P0, P1] {
+        // Both players have passed, and the upper Counterspell resolves next.
+        let (mut state, [_, _, upper]) = mutual(caster, "Counterspell", "Counterspell");
+        act(&mut state, Action::Pass);
+        act(&mut state, Action::Pass);
+        assert!(!refused(&state, None));
+        for (case, state) in broken_rows(&state, upper) {
+            assert!(refused(&state, None), "{case}");
+        }
+
+        let (state, [_, _, upper]) = at_the_payment(caster);
+        for pays in [false, true] {
+            let answer = Some(Action::ChooseEffectBoolean(pays));
+            assert!(!refused(&state, answer.clone()));
+            for (case, state) in broken_rows(&state, upper) {
+                assert!(refused(&state, answer.clone()), "{case}, pays: {pays}");
+            }
+        }
+    }
+}
