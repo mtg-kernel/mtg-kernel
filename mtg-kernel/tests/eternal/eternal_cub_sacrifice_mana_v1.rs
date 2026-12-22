@@ -11,6 +11,7 @@ use mtg_kernel::engine::{self, Action, Decision, ReplacedManaAbilityV1, Unsuppor
 use mtg_kernel::eternal_lurrus_v1::add_companions;
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
+use mtg_kernel::premodern_ordered_public_v1::observe;
 use mtg_kernel::rl::legal_action_candidates_v1;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 use mtg_kernel::surface_v2::{SurfaceAction, SurfaceDecision};
@@ -1096,8 +1097,8 @@ fn order_two_auras(mut game: Game, other: &str) -> (Game, ObjectId, [ObjectId; 2
 /// before the tap. Loading it plays that tap again and compares the two games
 /// exactly. A game saved there before #1619 has no {G} from the Cub, so it
 /// stops, whether the question is asked again or answered at once: nothing is
-/// answered, added or moved. The same question without a Cub goes on, and so
-/// does one saved now.
+/// answered, added or moved. Its public view is refused too. The same question
+/// without a Cub goes on, and so does one saved now.
 #[test]
 fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
     let load = |save: &serde_json::Value| -> GameState {
@@ -1146,6 +1147,18 @@ fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
             assert!(before.pointer(&format!("{pending}/operation")).is_some());
             let answers = before.pointer(&format!("{pending}/answers")).unwrap();
             assert_eq!(answers.as_array().unwrap().len(), 0, "{label}");
+
+            // Neither seat gets a public view of the game that stops. In the
+            // other one only the player who is asked sees the choice.
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let seen = observe(&older, viewer).map(|view| view.order_choice.is_some());
+                let expected = if stops {
+                    Err("graveyard order checkpoint differs from its native replay".to_string())
+                } else {
+                    Ok(viewer == game.player)
+                };
+                assert_eq!(seen, expected, "{label}, {viewer:?}");
+            }
 
             // The question is asked again.
             let decision = engine::advance_until_decision(&mut older);
