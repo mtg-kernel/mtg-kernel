@@ -782,7 +782,6 @@ fn issue1621_a_face_down_creature_can_be_blighted() {
 }
 
 /// Whether the game stops before the stack is empty.
-#[cfg(feature = "popular-202612-fixtures")]
 fn halts(mut state: GameState) -> bool {
     for _ in 0..50 {
         let action = match engine::advance_until_decision(&mut state) {
@@ -858,6 +857,183 @@ fn issue1621_a_blighted_creature_may_be_a_land_or_already_dead() {
 }
 
 // ---- Mycosynth Lattice: colors --------------------------------------------------
+
+// ---- Stolen payments, and paid spells that change hands (#1645) --------------------
+
+/// `thief` casts Dominate and gains control of the opponent's `creature`,
+/// which costs one mana.
+fn dominated(state: &mut GameState, thief: PlayerId, creature: ObjectId) {
+    let dominate = put(state, thief, "Dominate", Zone::Hand);
+    pool(state, thief, &[ManaColor::U; 2], 2);
+    cast(state, dominate, &[Target::Object(creature)]);
+    settle_with(state, |_, decision| first_answer(decision));
+    let live = state.objects.get(creature);
+    assert_eq!((live.owner, live.controller), (thief.opponent(), thief));
+}
+
+/// `player` casts Beseech the Mirror and sacrifices `paid` for bargain.
+fn bargained_beseech(state: &mut GameState, player: PlayerId, paid: ObjectId) -> ObjectId {
+    let beseech = put(state, player, "Beseech the Mirror", Zone::Hand);
+    pool(state, player, &[ManaColor::B; 3], 1);
+    cast_paying(state, beseech, None, paid);
+    assert_ne!(zone(state, paid), Zone::Battlefield);
+    beseech
+}
+
+/// The player with priority passes, and the opponent gains control of
+/// `spell` with Commandeer.
+fn commandeered(state: &mut GameState, caster: PlayerId, spell: ObjectId) {
+    let thief = caster.opponent();
+    act(state, Action::Pass);
+    let commandeer = put(state, thief, "Commandeer", Zone::Hand);
+    pool(state, thief, &[ManaColor::U; 2], 5);
+    cast(state, commandeer, &[Target::Object(spell)]);
+    for _ in 0..10 {
+        let action = match next(state) {
+            Decision::CastSpellOrPass { .. } if zone(state, commandeer) == Zone::Graveyard => {
+                let item = state.stack.iter().find(|item| item.source == spell);
+                assert_eq!(item.unwrap().controller, thief);
+                return;
+            }
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            other => first_answer(other),
+        };
+        act(state, action);
+    }
+    panic!("Commandeer didn't resolve");
+}
+
+/// Everything on the stack resolves, live and after a reload.
+fn resolves(state: &GameState, spell: ObjectId) {
+    for mut game in [state.clone(), restored(state)] {
+        settle_with(&mut game, |_, decision| first_answer(decision));
+        assert_eq!(zone(&game, spell), Zone::Graveyard);
+    }
+}
+
+#[test]
+fn issue1645_a_stolen_creature_pays_a_casualty() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let elves = put(
+            &mut state,
+            player.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        dominated(&mut state, player, elves);
+        pays_a_casualty(state, player, elves, "stolen Llanowar Elves");
+    }
+}
+
+#[test]
+fn issue1645_a_stolen_permanent_pays_a_bargain() {
+    for player in [P0, P1] {
+        for name in ["Great Furnace", "Servo Token"] {
+            let mut state = main_phase_of(player);
+            let stolen = put(&mut state, player.opponent(), name, Zone::Battlefield);
+            give_control(&mut state, stolen, player);
+            let beseech = bargained_beseech(&mut state, player, stolen);
+            resolves(&state, beseech);
+        }
+    }
+}
+
+/// The payment must be what the caster sacrificed, whoever owns it.
+#[test]
+fn issue1645_a_sacrifice_by_the_other_player_is_still_no_payment() {
+    for player in [P0, P1] {
+        for stolen in [false, true] {
+            let mut state = main_phase_of(player);
+            let owner = if stolen { player.opponent() } else { player };
+            let furnace = put(&mut state, owner, "Great Furnace", Zone::Battlefield);
+            if stolen {
+                give_control(&mut state, furnace, player);
+            }
+            bargained_beseech(&mut state, player, furnace);
+            assert!(!halts(restored(&state)));
+
+            // A card that left the battlefield is back with its owner, so no
+            // receipt names another player as its controller.
+            let mut other = restored(&state);
+            let paid = &mut other.stack[0].v4.paid_cost_refs[0];
+            assert_eq!((paid.owner, paid.controller), (owner, owner));
+            paid.controller = owner.opponent();
+            assert!(halts(other));
+
+            // The other player made the sacrifice. Only the stolen permanent
+            // needs that record.
+            let mut other = restored(&state);
+            let mut changed = 0;
+            for event in other.engine.event_history.iter_mut() {
+                if let CommittedEvent::Sacrificed {
+                    object,
+                    controller_before,
+                    ..
+                } = event
+                {
+                    if *object == furnace {
+                        assert_eq!(*controller_before, player);
+                        *controller_before = player.opponent();
+                        changed += 1;
+                    }
+                }
+            }
+            assert_eq!(changed, 1);
+            assert_eq!(halts(other), stolen);
+        }
+    }
+}
+
+#[test]
+fn issue1645_a_bargained_spell_can_be_commandeered() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let furnace = put(&mut state, player, "Great Furnace", Zone::Battlefield);
+        let beseech = bargained_beseech(&mut state, player, furnace);
+        commandeered(&mut state, player, beseech);
+        resolves(&state, beseech);
+    }
+}
+
+/// The casualty trigger waits above the spell and keeps its own controller.
+#[test]
+fn issue1645_a_spell_with_casualty_can_be_commandeered() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        let bolt = put(&mut state, player, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(player.opponent())]);
+        let counter = put(&mut state, player, "Make Disappear", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::U], 1);
+        cast_paying(&mut state, counter, Some(Target::Object(bolt)), elves);
+        assert_eq!(state.stack.len(), 3, "the casualty trigger");
+        commandeered(&mut state, player, counter);
+        assert_eq!(state.stack.last().unwrap().controller, player);
+        resolves(&state, counter);
+    }
+}
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1645_a_spell_with_blight_can_be_commandeered() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        let target = put(
+            &mut state,
+            player.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let hex = put(&mut state, player, "Requiting Hex", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::B], 0);
+        cast_paying(&mut state, hex, Some(Target::Object(target)), elves);
+        commandeered(&mut state, player, hex);
+        resolves(&state, hex);
+    }
+}
 
 #[test]
 fn mycosynth_lattice_makes_every_object_colorless() {
