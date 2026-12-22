@@ -1380,25 +1380,52 @@ mod departed {
         cast(&mut state, me, "Dominate", &mana, Target::Object(elves));
         pass_until_stack_empty(&mut state);
         assert_eq!(state.objects.get(elves).controller, me);
-        float(&mut state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
-        let ouphe = hand_card(&state, me, id("Troublemaker Ouphe"));
-        act(&mut state, Action::CastSpell(ouphe)).unwrap();
+        bargained_ouphe(&mut state, me, elves);
+        assert!(state.players[opponent.index()].graveyard.contains(&elves));
+        (state, lists)
+    }
+
+    /// `me` casts Troublemaker Ouphe and sacrifices `paid` for its bargain.
+    fn bargained_ouphe(state: &mut GameState, me: PlayerId, paid: ObjectId) {
+        float(state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        let ouphe = card_id_by_name("Troublemaker Ouphe").unwrap();
+        let ouphe = hand_card(state, me, ouphe);
+        act(state, Action::CastSpell(ouphe)).unwrap();
         loop {
-            let action = match advance_until_decision(&mut state) {
+            let action = match advance_until_decision(state) {
                 Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
                 Decision::ChooseCostTargets { candidates, .. } => {
-                    assert!(candidates.contains(&elves));
-                    Action::ChooseCostTarget(elves)
+                    assert!(candidates.contains(&paid));
+                    Action::ChooseCostTarget(paid)
                 }
                 Decision::CastSpellOrPass { .. } => break,
                 other => panic!("unexpected decision: {other:?}"),
             };
-            act(&mut state, action).unwrap();
+            act(state, action).unwrap();
         }
-        assert!(state.players[opponent.index()].graveyard.contains(&elves));
         // The opponent keeps a response, so that no pass is forced.
-        float(&mut state, opponent, &[(ManaColor::R, 1)]);
-        (state, lists)
+        float(state, me.opponent(), &[(ManaColor::R, 1)]);
+    }
+
+    /// Blightsteel Colossus pays and is shuffled into its owner's library
+    /// (#1654). Nobody may know where it is, so the waiting spell can't be
+    /// exported, as before.
+    #[test]
+    fn issue1654_a_payment_in_a_library_is_not_exported() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = game(
+                me,
+                &["Blightsteel Colossus", "Troublemaker Ouphe", "Island"],
+                &["Llanowar Elves", "Lightning Bolt", "Burst Lightning"],
+            );
+            let colossus = card_id_by_name("Blightsteel Colossus").unwrap();
+            let colossus = hand_card(&state, me, colossus);
+            put(&mut state, colossus, Zone::Battlefield);
+            bargained_ouphe(&mut state, me, colossus);
+            assert_eq!(state.objects.get(colossus).zone, Zone::Library);
+            assert!(!halts(state.clone()));
+            refused(&state, &lists, "a payment in a library");
+        }
     }
 
     /// An export still names the stolen card in the move that paid, but not in

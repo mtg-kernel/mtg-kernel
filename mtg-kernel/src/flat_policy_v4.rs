@@ -804,6 +804,158 @@ mod tests {
         (tensor, pairing)
     }
 
+    /// `actor` sacrifices a permanent for the bargain of Beseech the Mirror.
+    /// Returns the games where `actor` and then the opponent has priority, and
+    /// the permanent.
+    #[cfg(feature = "eternal-fixtures")]
+    fn issue1654_bargained(
+        actor: PlayerId,
+        owner: PlayerId,
+        paid: &str,
+    ) -> ([crate::state::GameState; 2], crate::ids::ObjectId) {
+        use crate::engine::{self, Action, Decision};
+        use crate::mana::ManaColor;
+        use crate::policy_observation_v6::tests::{put, ready_state_with_turn_authority};
+        use crate::state::Zone;
+
+        let mut state = ready_state_with_turn_authority(actor);
+        for player in [PlayerId::P0, PlayerId::P1] {
+            for name in ["Island", "Forest", "Mountain", "Swamp"] {
+                put(&mut state, player, name, Zone::Library);
+            }
+            // Each player keeps a response, so that no pass is forced.
+            put(&mut state, player, "Lightning Bolt", Zone::Hand);
+            state.players[player.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+        }
+        let paid = put(&mut state, owner, paid, Zone::Battlefield);
+        if owner != actor {
+            state.players[owner.index()].battlefield.clear();
+            state.players[actor.index()].battlefield.push(paid);
+            state.objects.get_mut(paid).controller = actor;
+        }
+        let beseech = put(&mut state, actor, "Beseech the Mirror", Zone::Hand);
+        state.players[actor.index()].mana_pool[ManaColor::B.pool_index()] = 4;
+        engine::advance_until_decision(&mut state);
+        engine::issue_and_step_for_test(&mut state, Action::CastSpell(beseech)).unwrap();
+        loop {
+            let action = match engine::advance_until_decision(&mut state) {
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseCostTargets { .. } => Action::ChooseCostTarget(paid),
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected choice: {other:?}"),
+            };
+            engine::issue_and_step_for_test(&mut state, action).unwrap();
+        }
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.priority_player, actor);
+        let mut passed = state.clone();
+        engine::issue_and_step_for_test(&mut passed, Action::Pass).unwrap();
+        engine::advance_until_decision(&mut passed);
+        assert_eq!(passed.priority_player, actor.opponent());
+        ([state, passed], paid)
+    }
+
+    /// The paid cards that both flat encoders show to `viewer`.
+    #[cfg(feature = "eternal-fixtures")]
+    fn issue1654_paid_rows(state: &crate::state::GameState, viewer: PlayerId) -> [usize; 2] {
+        use crate::flat_policy_v1::{FlatDecisionEncoderV1, FlatObjectGroupV1};
+        use crate::flat_policy_v2::FlatObjectGroupV2;
+
+        let surface = crate::policy_surface_v5::PolicySurfaceV5::new();
+        let seen = crate::rl::observe_policy_v5(state, &surface, viewer, 0, 0, 0, 1).unwrap();
+        let (first, _) = FlatDecisionEncoderV1::rows_for_test(&seen);
+        let mut encoder = FlatDecisionEncoderV4::default();
+        let (second, _) = issue567_encode(state.clone(), viewer, &mut encoder);
+        let paid_v1 = |row: &&crate::flat_policy_v1::FlatObjectCoreV1| {
+            row.group == FlatObjectGroupV1::HistoricalPaidCost
+        };
+        let paid_v2 = |row: &&crate::flat_policy_v2::FlatObjectCoreV2| {
+            row.group == FlatObjectGroupV2::HistoricalPaidCost
+        };
+        [
+            first.iter().filter(paid_v1).count(),
+            second.objects.iter().filter(paid_v2).count(),
+        ]
+    }
+
+    /// Blightsteel Colossus pays for a spell and is shuffled into a library
+    /// (#1654). No observation, tensor or flat row tells either player where it
+    /// is, also after a reload and after its owner drew a card. The name starts
+    /// with issue567, because CI runs those tests with these cards.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue567_a_payment_shuffled_into_a_library_stays_hidden() {
+        use crate::event::{propose_and_commit, ProposedEvent};
+        use crate::flat_policy_v1::FlatDecisionEncoderV1;
+        use crate::policy_surface_v5::PolicySurfaceV5;
+        use crate::rl::{observe_policy_v5, observe_policy_v6, observe_v2};
+        use crate::state::{GameState, Zone};
+        use crate::surface_v2::HarnessSurfaceV2;
+
+        // Everything `viewer` is shown while they have priority.
+        let shown = |state: &GameState, viewer: PlayerId| {
+            let surface = PolicySurfaceV5::new();
+            let harness = observe_v2(state, &HarnessSurfaceV2::new(), viewer, 0).unwrap();
+            let v5 = observe_policy_v5(state, &surface, viewer, 0, 0, 0, 1).unwrap();
+            let v6 = observe_policy_v6(state, &surface, viewer, 0, 0, 0, 1).unwrap();
+            let rows = FlatDecisionEncoderV1::rows_for_test(&v5);
+            let mut encoder = FlatDecisionEncoderV4::default();
+            let tensor = issue567_tensor(state.clone(), viewer, &mut encoder);
+            let text = [
+                serde_json::to_string(&harness).unwrap(),
+                serde_json::to_string(&v5).unwrap(),
+                serde_json::to_string(&v6).unwrap(),
+            ];
+            (text, rows, tensor)
+        };
+        let reload = |state: &GameState| -> GameState {
+            serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+        };
+
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for owner in [PlayerId::P0, PlayerId::P1] {
+                // A payment in a graveyard is shown to both.
+                let (public, _) = issue1654_bargained(actor, owner, "Great Furnace");
+                for (state, viewer) in public.iter().zip([actor, actor.opponent()]) {
+                    assert_eq!(issue1654_paid_rows(state, viewer), [1, 1]);
+                }
+
+                let (hidden, colossus) = issue1654_bargained(actor, owner, "Blightsteel Colossus");
+                for (state, viewer) in hidden.iter().zip([actor, actor.opponent()]) {
+                    assert_eq!(state.objects.get(colossus).zone, Zone::Library);
+                    assert_eq!(issue1654_paid_rows(state, viewer), [0, 0]);
+                    let seen = shown(state, viewer);
+                    for text in &seen.0 {
+                        assert!(!text.contains(&format!("\"arena_id\":{},", colossus.0)));
+                    }
+                    assert!(seen == shown(&reload(state), viewer), "after a reload");
+
+                    // The Colossus at each place of the library, and what the
+                    // other player sees once its owner drew the top card.
+                    let mut after_draw = Vec::new();
+                    for place in 0..state.players[owner.index()].library.len() {
+                        let mut other = state.clone();
+                        let library = &mut other.players[owner.index()].library;
+                        library.retain(|&card| card != colossus);
+                        library.insert(place, colossus);
+                        assert!(seen == shown(&other, viewer), "place {place}");
+                        if viewer != owner {
+                            propose_and_commit(&mut other, ProposedEvent::draw(owner));
+                            let drawn = other.objects.get(colossus).zone == Zone::Hand;
+                            assert_eq!(drawn, place == 0);
+                            for state in [reload(&other), other] {
+                                after_draw.push(shown(&state, viewer));
+                            }
+                        }
+                    }
+                    for view in &after_draw {
+                        assert!(*view == after_draw[0], "after a draw");
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn issue567_two_stack_items_do_not_link_equal_or_distinct_sources() {
         let actor = PlayerId::P0;

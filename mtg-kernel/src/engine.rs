@@ -15314,11 +15314,7 @@ fn validate_optional_additional_paid_refs(
                 || cfg!(feature = "eternal-fixtures")
                 || left_as_creature(state, paid)
                 || paid_with_token(state, paid);
-            if !sacrificed_for_payment(state, payer, paid)
-                || !sacrifice_destination(paid.zone)
-                || paid.visible_to_mask != 0b11
-                || !eligible
-            {
+            if !sacrificed_for_payment(state, payer, paid) || !eligible {
                 return Err("Bargain paid provenance is not one eligible sacrifice".to_string());
             }
         }
@@ -15332,8 +15328,6 @@ fn validate_optional_additional_paid_refs(
                 .get(paid.card_def as usize)
                 .ok_or("Casualty paid creature definition is missing")?;
             if !sacrificed_for_payment(state, payer, paid)
-                || !sacrifice_destination(paid.zone)
-                || paid.visible_to_mask != 0b11
                 || !(either_face_has_type(def, CardType::Creature) || left_as_creature(state, paid))
             {
                 return Err("Casualty paid provenance is not one eligible sacrifice".to_string());
@@ -15343,36 +15337,80 @@ fn validate_optional_additional_paid_refs(
     Ok(())
 }
 
-/// Whether a sacrificed permanent's recorded destination is one a sacrifice
-/// can reach: its owner's graveyard, or exile when a replacement such as
-/// Leyline of the Void or Rest in Peace moves it there instead.
-fn sacrifice_destination(zone: Zone) -> bool {
-    matches!(zone, Zone::Graveyard | Zone::Exile)
-}
-
-/// Whether `payer` made the sacrifice that `paid` records. A card that left the
-/// battlefield is back with its owner, so the record names the owner as its
-/// controller. If that is another player, the history must show that `payer`
-/// sacrificed the permanent (#1645).
+/// Whether `payer` made the sacrifice that `paid` records, and whether a
+/// sacrifice can lead to that record. A card that left the battlefield is back
+/// with its owner, so the record names the owner as its controller. If that is
+/// another player, the history must show that `payer` sacrificed the permanent
+/// (#1645).
+///
+/// Everyone sees the card in its owner's graveyard, or in exile if a
+/// replacement such as Leyline of the Void or Rest in Peace moves it there
+/// instead. Blightsteel Colossus is shuffled into a library, where nobody sees
+/// it (#1654).
 fn sacrificed_for_payment(state: &GameState, payer: PlayerId, paid: &PaidCostRefV4) -> bool {
     paid.controller == paid.owner
-        && (paid.owner == payer || history_shows_sacrifice(state, payer, paid))
+        && match paid.zone {
+            Zone::Graveyard | Zone::Exile => {
+                paid.visible_to_mask == 0b11
+                    && (paid.owner == payer || move_of_sacrifice(state, payer, paid).is_some())
+            }
+            Zone::Library => {
+                paid.visible_to_mask == 0
+                    && move_of_sacrifice(state, payer, paid)
+                        .is_some_and(|moved_at| left_as_colossus(state, paid, moved_at))
+            }
+            _ => false,
+        }
 }
 
-/// Whether the history shows that `payer` sacrificed the permanent that `paid`
-/// names: the move that led to exactly this generation of the card, and the
-/// sacrifice right before that move. An earlier sacrifice of the same card
-/// proves nothing.
+/// Whether Blightsteel Colossus shuffled the permanent of `paid` into its
+/// owner's library with the move at `moved_at`. The history must name that
+/// permanent in the sacrifice itself. Between the two it notes what a copy
+/// showed as it left, and whether the permanent had lost its printed abilities.
+/// A face-down permanent has lost them too.
+fn left_as_colossus(state: &GameState, paid: &PaidCostRefV4, moved_at: usize) -> bool {
+    let mut shown = paid.card_def;
+    let before = state.engine.event_history.range_v2(..moved_at);
+    for event in before.iter().rev() {
+        match event {
+            CommittedEvent::Sacrificed { object, .. } => {
+                return *object == paid.object && crate::eternal_cube_c9a_v1::is_blightsteel(shown);
+            }
+            CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange { object, .. }
+                if *object == paid.object =>
+            {
+                return false;
+            }
+            CommittedEvent::LeftBattlefieldCopyV1 { source, face_index }
+                if source.source == paid.object =>
+            {
+                if *face_index != 0
+                    || source.zone_change_count.checked_add(1) != Some(paid.zone_change_count)
+                {
+                    return false;
+                }
+                shown = source.card_def;
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Finds the sacrifice of the permanent that `paid` names, made by `payer`, and
+/// gives the position in the history of its move: the one that led to exactly
+/// this generation of the card, right after the sacrifice. An earlier sacrifice
+/// of the same card proves nothing.
 ///
 /// An exported game still names the card in that move, but a placeholder in the
 /// sacrifice before it. Such a placeholder counts only if it has the same owner
 /// and card, and if no second sacrifice waits for its move there.
-fn history_shows_sacrifice(state: &GameState, payer: PlayerId, paid: &PaidCostRefV4) -> bool {
+fn move_of_sacrifice(state: &GameState, payer: PlayerId, paid: &PaidCostRefV4) -> Option<usize> {
     let history = &state.engine.event_history;
-    let live = state.objects.try_get(paid.object);
-    let Some(live) = live.filter(|live| live.owner == paid.owner) else {
-        return false;
-    };
+    let live = state.objects.try_get(paid.object)?;
+    if live.owner != paid.owner {
+        return None;
+    }
     let moved_at = history
         .of_kinds_v2(&[EventKindV1::ZoneChange])
         .find_map(|(at, event)| {
@@ -15387,10 +15425,7 @@ fn history_shows_sacrifice(state: &GameState, payer: PlayerId, paid: &PaidCostRe
                 live.zone_change_count.checked_sub(later)
             };
             (*event == left && generation() == Some(paid.zone_change_count)).then_some(at)
-        });
-    let Some(moved_at) = moved_at else {
-        return false;
-    };
+        })?;
     let before = history.range_v2(..moved_at);
     let mut before = before.iter().rev().filter(|event| {
         matches!(
@@ -15407,16 +15442,17 @@ fn history_shows_sacrifice(state: &GameState, payer: PlayerId, paid: &PaidCostRe
         ..
     }) = before.next()
     else {
-        return false;
+        return None;
     };
-    *controller_before == payer
+    let proven = *controller_before == payer
         && (*object == paid.object
             || (state.objects.try_get(*object).is_some_and(|stand_in| {
                 stand_in.zone == Zone::Command
                     && stand_in.zone_change_count == 0
                     && stand_in.owner == paid.owner
                     && stand_in.card_def == paid.card_def
-            }) && !matches!(before.next(), Some(CommittedEvent::Sacrificed { .. }))))
+            }) && !matches!(before.next(), Some(CommittedEvent::Sacrificed { .. }))));
+    proven.then_some(moved_at)
 }
 
 /// Whether the permanent sacrificed for `paid` left the battlefield as a

@@ -1324,6 +1324,102 @@ fn issue1654_a_copy_of_the_colossus_is_shuffled_into_a_library_too() {
             assert_eq!(paid.card_def, id("Phyrexian Metamorph"));
             assert!(!paid.visible_to(P0) && !paid.visible_to(P1));
             resolves(&state, spell);
+
+            // Only the note of what this permanent copied as it left proves it.
+            let saved = restored(&state);
+            let (sacrifice, moved) = departure_rows(&saved, metamorph);
+            let note = (sacrifice..moved).find(|&at| {
+                matches!(
+                    saved.engine.event_history.get(at),
+                    Some(CommittedEvent::LeftBattlefieldCopyV1 { source, .. })
+                        if source.source == metamorph
+                )
+            });
+            let note = note.expect("the note of the copy");
+            for change in 0..4 {
+                let mut saved = restored(&state);
+                match saved.engine.event_history.get_mut(note) {
+                    Some(CommittedEvent::LeftBattlefieldCopyV1 { source, face_index }) => {
+                        assert_eq!(source.card_def, id("Blightsteel Colossus"));
+                        match change {
+                            0 => source.card_def = id("Sol Ring"),
+                            1 => source.zone_change_count += 1,
+                            2 => source.source = colossus,
+                            _ => *face_index = 1,
+                        }
+                    }
+                    other => panic!("unexpected row: {other:?}"),
+                }
+                assert!(halts(saved), "change {change}");
+            }
+        }
+    }
+}
+
+/// The Colossus may leave the library again before the spell resolves.
+#[test]
+fn issue1654_the_shuffled_payment_may_move_on() {
+    for player in [P0, P1] {
+        for owner in [P0, P1] {
+            for next_zone in [Zone::Hand, Zone::Exile] {
+                let mut state = main_phase_of(player);
+                let colossus = put(&mut state, owner, "Blightsteel Colossus", Zone::Battlefield);
+                if owner != player {
+                    give_control(&mut state, colossus, player);
+                }
+                let beseech = bargained_beseech(&mut state, player, colossus);
+                event::propose_and_commit(
+                    &mut state,
+                    ProposedEvent::zone_change(colossus, next_zone),
+                );
+                assert_eq!(zone(&state, colossus), next_zone);
+                resolves(&state, beseech);
+            }
+        }
+    }
+}
+
+/// Where the history has the sacrifice of `object`, and its move after that.
+fn departure_rows(state: &GameState, object: ObjectId) -> (usize, usize) {
+    let history = &state.engine.event_history;
+    let sacrifice = history.iter().position(
+        |event| matches!(event, CommittedEvent::Sacrificed { object: paid, .. } if *paid == object),
+    );
+    let moved = history.iter().position(|event| {
+        matches!(
+            event,
+            CommittedEvent::ZoneChange { object: moved, from: Zone::Battlefield, .. }
+                if *moved == object
+        )
+    });
+    (sacrifice.unwrap(), moved.unwrap())
+}
+
+/// A permanent without its printed abilities is not shuffled away.
+#[test]
+fn issue1654_a_payment_without_its_abilities_is_not_in_a_library() {
+    for player in [P0, P1] {
+        for owner in [P0, P1] {
+            let mut state = main_phase_of(player);
+            let colossus = put(&mut state, owner, "Blightsteel Colossus", Zone::Battlefield);
+            if owner != player {
+                give_control(&mut state, colossus, player);
+            }
+            bargained_beseech(&mut state, player, colossus);
+            assert!(!halts(restored(&state)));
+
+            let mut saved = restored(&state);
+            let (sacrifice, moved) = departure_rows(&saved, colossus);
+            assert!(sacrifice < moved);
+            let paid = saved.stack[0].v4.paid_cost_refs[0];
+            let _ = saved.engine.event_history.insert(
+                moved,
+                CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+                    object: colossus,
+                    zone_change_count: paid.zone_change_count - 1,
+                },
+            );
+            assert!(halts(saved));
         }
     }
 }
