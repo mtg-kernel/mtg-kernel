@@ -20254,9 +20254,13 @@ fn rich_mana_ability_is_payable(
                     state.players[player.index()].life,
                 )
         }
-        ManaAbilityCostDef::SacrificeSelf
-        | ManaAbilityCostDef::PutMinus0Minus1CounterOnSelf
-        | ManaAbilityCostDef::None => true,
+        // Lotus Petal's cost also has {T}, which its definition leaves out.
+        // Tinder Wall's and the Eldrazi tokens' costs have no tap symbol.
+        ManaAbilityCostDef::SacrificeSelf => {
+            def.name != "Lotus Petal"
+                || !(object.tapped || creature_summoning_sick(state, source, def))
+        }
+        ManaAbilityCostDef::PutMinus0Minus1CounterOnSelf | ManaAbilityCostDef::None => true,
         ManaAbilityCostDef::DiscardHandAndSacrificeSelfV1 => {
             crate::eternal_cards_v1::e3::instant_speed_mana_ability_allowed(state, player)
         }
