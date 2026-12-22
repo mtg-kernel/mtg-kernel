@@ -3417,3 +3417,93 @@ fn cube_copies_absorbing_man_on_the_battlefield_triggers_exactly_once() {
         });
     }
 }
+
+// ---- Absorbing Man's copy with another copy effect -----------------------------
+
+/// Uses `host`'s delirium ability, gained or its own, on graveyard card
+/// `card`.
+fn woodland_becomes(state: &mut GameState, actor: PlayerId, host: ObjectId, card: ObjectId) {
+    pool(state, actor, &[ManaColor::G, ManaColor::G], 2);
+    activate(state, host, 0, &[Target::Object(card)]);
+    settled(state);
+    assert_eq!(
+        state.objects.get(host).card_def,
+        state.objects.get(card).card_def
+    );
+}
+
+/// Whether the save has an order for two copy effects on one permanent.
+fn saves_an_order(state: &GameState) -> bool {
+    let save = serde_json::to_value(state).unwrap();
+    save["eternal_v1"].get("copy_order").is_some()
+}
+
+fn die(state: &mut GameState, object: ObjectId) {
+    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Graveyard));
+    assert_eq!(zone(state, object), Zone::Graveyard);
+}
+
+/// Shifting Woodland becomes Absorbing Man in the upkeep, so his ability
+/// triggers in the main phase and copies Mind Stone until the player's next
+/// turn. Woodland's copy ends at cleanup, beneath his.
+#[test]
+fn cube_copies_woodland_as_absorbing_man_keeps_his_copy_until_the_next_turn() {
+    for actor in [P0, P1] {
+        let (mut state, stone) = main_phase_with_mind_stone(actor);
+        let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Graveyard);
+        for card in ["Lightning Bolt", "Island", "Sol Ring"] {
+            put(&mut state, actor, card, Zone::Graveyard);
+        }
+        pass_until(&mut state, |s| s.active_player == actor.opponent());
+        pass_until(&mut state, |s| {
+            s.active_player == actor && s.step == Step::Upkeep
+        });
+        woodland_becomes(&mut state, actor, woodland, man);
+        run_until(
+            &mut state,
+            |s| {
+                s.step == Step::Main1
+                    && s.stack.is_empty()
+                    && s.engine.pending_triggers.is_empty()
+                    && s.objects.get(woodland).card_def == id("Mind Stone")
+            },
+            |_, decision| match decision {
+                Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(stone))),
+                _ => None,
+            },
+        );
+        assert_eq!(state.active_player, actor);
+        assert!(saves_an_order(&state));
+        let absorbing = |state: &GameState| {
+            assert_eq!(state.objects.get(woodland).card_def, id("Mind Stone"));
+            assert_eq!(engine::effective_name(state, woodland), "Absorbing Man");
+            assert_eq!(power_toughness(state, woodland), (4, 4));
+        };
+        absorbing(&state);
+        // `live_and_reloaded` saves and loads after the cleanup.
+        let mut before_cleanup = reload(&state);
+        pass_until(&mut before_cleanup, |s| s.active_player == actor.opponent());
+        absorbing(&before_cleanup);
+        live_and_reloaded(state, actor, |state| {
+            absorbing(state);
+            assert!(!saves_an_order(state));
+            let sources = precombat_main_choices(state, actor, stone);
+            assert!(sources.is_empty(), "{actor:?}: {sources:?}");
+            assert_eq!(
+                state.objects.get(woodland).card_def,
+                id("Shifting Woodland")
+            );
+            assert!(!engine::object_has_type(
+                state,
+                woodland,
+                CardType::Creature
+            ));
+            die(state, woodland);
+            assert_eq!(
+                state.objects.get(woodland).card_def,
+                id("Shifting Woodland")
+            );
+        });
+    }
+}

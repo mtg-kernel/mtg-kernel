@@ -63,6 +63,7 @@ use crate::card_def::{
     card_id_by_name, mana_colors_mask, CardDef, CardType, DynamicValueDef, Keywords, Subtype,
     Supertype, TargetSpec, CARD_DEFS,
 };
+use crate::copy_order_v1::CopyKindV1;
 use crate::effect::{
     EffectContinuation, EffectObjectBinding, EffectOp, ExecCtx, ObjectRef, PlayerRef,
 };
@@ -988,11 +989,14 @@ fn absorbing_copy_index(state: &GameState, object: ObjectId) -> Option<usize> {
 }
 
 /// Whether `object` is currently on the battlefield under Absorbing Man's
-/// copy effect (not overwritten by a newer temporary Saheeli copy).
+/// copy effect and no newer copy covers it.
 pub(crate) fn is_absorbing_copy(state: &GameState, object: ObjectId) -> bool {
     cfg!(feature = "eternal-fixtures")
         && absorbing_copy_index(state, object).is_some()
-        && !crate::eternal_cube_c8b_v1::has_saheeli_copy(state, object)
+        && match crate::copy_order_v1::top(state, object) {
+            Some(top) => top == CopyKindV1::AbsorbingMan,
+            None => !crate::eternal_cube_c8b_v1::has_saheeli_copy(state, object),
+        }
 }
 
 /// Whether `object` is an Absorbing Man copy that inherited a Layer 1 added
@@ -1088,7 +1092,8 @@ fn become_absorbing_copy(
     let target_link = live_link(state, target);
     let link = live_link(state, host);
     let own_def = state.objects.get(host).card_def;
-    let existing = absorbing_copy_index(state, host);
+    let kept = crate::copy_order_v1::start(state, link, CopyKindV1::AbsorbingMan);
+    let existing = absorbing_copy_index(state, host).filter(|_| kept);
     if let Some(index) = existing {
         let entry = &mut c8c_state(state).absorbing_copies[index];
         entry.until_turn_of = until_turn_of;
@@ -1182,6 +1187,15 @@ pub(crate) fn begin_turn(state: &mut GameState, player: PlayerId) {
         return;
     }
     if !c8c.absorbing_copies.is_empty() {
+        let hosts: Vec<ObjectLinkV4> = c8c
+            .absorbing_copies
+            .iter()
+            .filter(|copy| copy.until_turn_of == player)
+            .map(|copy| copy.host)
+            .collect();
+        for host in hosts {
+            crate::copy_order_v1::end(state, host, CopyKindV1::AbsorbingMan);
+        }
         let expiring: Vec<AbsorbingCopyV1> = {
             let copies = &mut c8c_state(state).absorbing_copies;
             let mut out = Vec::new();
