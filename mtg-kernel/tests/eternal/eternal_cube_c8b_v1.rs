@@ -4032,3 +4032,65 @@ fn cube_copies_curie_copy_stays_beneath_a_saheeli_and_an_aegis_copy() {
         }
     }
 }
+
+/// Avatar of Burgeoning Echoes gives a planeswalker "[-10]: Put a +1/+1
+/// counter on target creature for each land you control" at the index where a
+/// Thespian's Stage copy keeps Stage's ability. A Shifting Woodland that was a
+/// Stage copy, or a Stage that is a Woodland copy, becomes Grist, the Hunger
+/// Tide. On the stack the ability is still the Avatar's.
+#[test]
+fn cube_copies_avatars_ability_is_not_taken_for_stages() {
+    let grist_name = "Grist, the Hunger Tide";
+    let granted = u8::try_from(def(grist_name).activated_abilities.len()).unwrap();
+    for actor in [P0, P1] {
+        for own in ["Shifting Woodland", "Thespian's Stage"] {
+            let mut state = main_phase_of(actor);
+            let host = put(&mut state, actor, own, Zone::Battlefield);
+            let grist = put(&mut state, actor, grist_name, Zone::Graveyard);
+            put(&mut state, actor, "Lightning Bolt", Zone::Graveyard);
+            let stage = put(&mut state, actor, "Thespian's Stage", Zone::Graveyard);
+            if own == "Shifting Woodland" {
+                woodland_becomes(&mut state, actor, host, stage);
+            } else {
+                let woodland = "Shifting Woodland";
+                let woodland = put(&mut state, actor.opponent(), woodland, Zone::Battlefield);
+                pool(&mut state, actor, &[], 2);
+                activate(&mut state, host, 0, &[Target::Object(woodland)]);
+                settled(&mut state);
+            }
+
+            // Sanctum Lurker keeps a planeswalker without loyalty alive.
+            // Grist's +1 puts a counter on it for each Insect card milled, and
+            // Grist cards in a library are Insects.
+            to_next_main(&mut state, actor);
+            assert_eq!(state.objects.get(host).card_def, id("Shifting Woodland"));
+            put(&mut state, actor, "Sanctum Lurker", Zone::Battlefield);
+            for _ in 0..10 {
+                put(&mut state, actor, grist_name, Zone::Library);
+            }
+            woodland_becomes(&mut state, actor, host, grist);
+            activate(&mut state, host, 0, &[]);
+            settled(&mut state);
+            let counters = loyalty(&state, host).expect("loyalty counters");
+            assert!(counters >= 10, "{counters}");
+
+            to_next_main(&mut state, actor);
+            assert_eq!(state.objects.get(host).card_def, id("Shifting Woodland"));
+            let avatar = "Avatar of Burgeoning Echoes";
+            let avatar = put(&mut state, actor, avatar, Zone::Battlefield);
+            for _ in 0..2 {
+                put(&mut state, actor, "Island", Zone::Battlefield);
+            }
+            woodland_becomes(&mut state, actor, host, grist);
+            activate(&mut state, host, granted, &[Target::Object(avatar)]);
+            next(&mut state);
+            assert_eq!(state.stack.len(), 1);
+            live_and_reloaded(state, |state| {
+                settled(state);
+                assert_eq!(state.objects.get(host).card_def, id(grist_name));
+                assert_eq!(loyalty(state, host), Some(counters - 10));
+                assert_eq!(state.objects.get(avatar).counters.plus1_plus1, 2, "{own}");
+            });
+        }
+    }
+}
