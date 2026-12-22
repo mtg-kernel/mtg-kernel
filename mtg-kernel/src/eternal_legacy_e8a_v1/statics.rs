@@ -70,8 +70,8 @@ fn nonbasic_land(state: &GameState, object: ObjectId) -> bool {
 /// losing the ability to Dress Down in layer 6 doesn't stop it (613.6). Beside
 /// a land type setter it does: that one takes the ability away in layer 4
 /// (305.7), and should also do so when Dress Down hit the setter as well
-/// (#1451). A land that became a Vehicle should get nothing (#1519), so for it
-/// only a source that still has its ability counts, as before.
+/// (#1451). A `receiver` that is no land gets nothing in any case
+/// (`takes_land_types`).
 pub(crate) fn land_type_sources<'a>(
     state: &'a GameState,
     name: &'static str,
@@ -167,18 +167,11 @@ fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype
         .filter(|_| takes_land_types(state, object))
 }
 
-/// Whether effects can set or add land types on `object`: it is a land now.
-/// A land that Swift Reconfiguration made a Vehicle still counts, though it is
-/// no land (205.3d). It would otherwise keep the mana of the basic land types
-/// it lost (305.6), so all its land types stay as they were.
+/// Whether effects can set or add land types on `object`: it is a land now
+/// (205.3d). A land that Swift Reconfiguration made a Vehicle is none. The mana
+/// of its printed land types goes in `standard_cards_v1::mana_abilities_active`.
 pub(crate) fn takes_land_types(state: &GameState, object: ObjectId) -> bool {
     crate::engine::object_has_type(state, object, CardType::Land)
-        || crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
-            state,
-            object,
-            CardType::Land,
-        )
-        .is_some()
 }
 
 /// Harbinger of the Seas and the moons (305.7: such a land loses its land

@@ -3895,9 +3895,33 @@ pub(crate) fn activation_allowed(
     }
 }
 
+/// Whether `def` is a land card with a basic land type. All mana of such a card
+/// comes with its types (305.6), as a test checks for every one.
+#[cfg(feature = "eternal-fixtures")]
+fn has_basic_land_type(def: &CardDef) -> bool {
+    def.is_land
+        && def.subtypes.iter().any(|subtype| {
+            matches!(
+                subtype,
+                Subtype::Plains
+                    | Subtype::Island
+                    | Subtype::Swamp
+                    | Subtype::Mountain
+                    | Subtype::Forest
+            )
+        })
+}
+
 /// Whether `object`'s mana abilities exist on the face it shows.
 pub(crate) fn mana_abilities_active(state: &GameState, object: ObjectId, def: &CardDef) -> bool {
     if activations_locked(state, object) {
+        return false;
+    }
+    // A land that Swift Reconfiguration made a Vehicle lost its land types
+    // (205.1a) and with them their mana (305.6). The card is asked first,
+    // because that is cheap and enough for every other permanent.
+    #[cfg(feature = "eternal-fixtures")]
+    if has_basic_land_type(def) && !crate::engine::object_has_type(state, object, CardType::Land) {
         return false;
     }
     #[cfg(feature = "eternal-fixtures")]

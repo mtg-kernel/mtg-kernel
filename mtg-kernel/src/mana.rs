@@ -1919,9 +1919,14 @@ fn gather_sources_for_spell_restrictions_v1(
             continue;
         }
         if !crate::standard_cards_v1::mana_abilities_active(state, id, def) {
+            // A land card that became a Vehicle keeps the mana that another
+            // effect granted, such as Urza's Saga's {C}, and taps for it by
+            // hand too. A lock stops that as well.
             #[cfg(feature = "eternal-fixtures")]
             if (!granted_colors.is_empty() || !separate.is_empty())
-                && crate::engine::object_has_type(state, id, crate::card_def::CardType::Land)
+                && (def.is_land
+                    || crate::engine::object_has_type(state, id, crate::card_def::CardType::Land))
+                && !crate::standard_cards_v1::activations_locked(state, id)
             {
                 let choices = granted_colors
                     .into_iter()
