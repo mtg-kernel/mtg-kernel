@@ -1304,6 +1304,127 @@ fn issue1519_a_reconfigured_stage_copy_stays_as_it_was_under_blood_moon() {
     }
 }
 
+/// `actor`'s Phantasmal Image enters as a copy of the Dryad Arbor that is the only
+/// creature.
+fn image_of_the_only_arbor(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    let image = put(state, actor, "Phantasmal Image", Zone::Hand);
+    pool(state, actor, &[ManaColor::U], 1);
+    cast(state, image, &[]);
+    match settle(state) {
+        Some(Decision::ChooseEffectOption { source, .. }) => assert_eq!(source, image),
+        other => panic!("expected the Image's choice, got {other:?}"),
+    }
+    act(state, Action::ChooseEffectOption(1));
+    settled(state);
+    assert_eq!(state.objects.get(image).name, ARBOR);
+    image
+}
+
+/// A Phantasmal Image that copied Dryad Arbor has its sacrifice trigger as well,
+/// and so has a Vehicle that Saheeli makes a copy of it (707.9a). Blood Moon still
+/// takes that trigger from the Vehicle, as before #1519, so Liquimetal Coating
+/// can target it. Karn's +1 comes after Swift Reconfiguration or before it. In the
+/// first order the Vehicle is a creature by the rules, and Dress Down takes the
+/// trigger. The engine misses that creature.
+#[test]
+fn issue1519_a_vehicle_that_copies_phantasmal_image_stays_as_it_was_under_blood_moon() {
+    for actor in [P0, P1] {
+        for karn_first in [false, true] {
+            let mut state = game(actor);
+            put(&mut state, opponent_of(actor), ARBOR, Zone::Battlefield);
+            let image = image_of_the_only_arbor(&mut state, actor);
+            cast_setter(&mut state, actor, MOON);
+            // Karn can't target Ballista while it is a creature.
+            let host = if karn_first {
+                put(&mut state, actor, "Sol Ring", Zone::Battlefield)
+            } else {
+                let ballista = put(&mut state, actor, "Walking Ballista", Zone::Battlefield);
+                state.objects.get_mut(ballista).counters.plus1_plus1 = 2;
+                ballista
+            };
+            let targets = [Target::Object(host)];
+            let karn = "Karn, the Great Creator";
+            let karn = cast_from_pool(&mut state, actor, karn, &[], 4, &[]);
+            if !karn_first {
+                cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            }
+            act(&mut state, Action::ActivateAbility(karn, 0));
+            act(&mut state, Action::ChooseTarget(targets[0]));
+            settled(&mut state);
+            if karn_first {
+                assert!(engine::object_has_type(&state, host, CardType::Creature));
+                cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            }
+            saheeli_copies(&mut state, actor, host, image);
+            settled(&mut state);
+            assert_eq!(state.objects.get(host).name, ARBOR);
+            check_set_vehicle(&state, host, &[Subtype::Mountain], &[ManaColor::R]);
+
+            let dress = put(&mut state, actor, "Dress Down", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::U], 1);
+            cast(&mut state, dress, &[]);
+            next(&mut state);
+            assert_eq!(state.objects.get(dress).zone, Zone::Stack);
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                settled(&mut branch);
+                assert_eq!(branch.objects.get(dress).zone, Zone::Battlefield);
+                for mut after in [branch.clone(), reload_mana_game(&branch)] {
+                    coat(&mut after, actor, host);
+                    let zone = after.objects.get(host).zone;
+                    assert_eq!(zone, Zone::Battlefield, "Karn first: {karn_first}");
+                }
+            }
+        }
+    }
+}
+
+/// A Dryad Arbor that is a Vehicle has no land type under Blood Moon. It keeps the
+/// Mountain only while Saheeli makes it a copy of that Phantasmal Image. Once the
+/// copy ends, or the card has left and come back as a new Vehicle, it has none
+/// again.
+#[test]
+fn issue1519_a_dryad_arbor_keeps_a_set_type_as_a_vehicle_only_while_it_is_a_copy() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
+        let image = image_of_the_only_arbor(&mut state, actor);
+        // The Image is a land and must not pay in the checks below.
+        state.objects.get_mut(image).tapped = true;
+        cast_setter(&mut state, actor, MOON);
+        let targets = [Target::Object(arbor)];
+        let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+        check_vehicle_without_mana(&mut state, arbor, "the card itself");
+        saheeli_copies(&mut state, actor, arbor, image);
+        settled(&mut state);
+        for branch in [state.clone(), reload_mana_game(&state)] {
+            check_set_vehicle(&branch, arbor, &[Subtype::Mountain], &[ManaColor::R]);
+
+            let mut ended = branch.clone();
+            to_next_own_main(&mut ended, actor);
+            ended.objects.get_mut(image).tapped = true;
+            assert_eq!(ended.objects.get(swift).zone, Zone::Battlefield);
+            for mut after in [ended.clone(), reload_mana_game(&ended)] {
+                check_vehicle_without_mana(&mut after, arbor, "after the copy");
+            }
+
+            let mut back = branch;
+            let basics = put(&mut back, actor, "Boomerang Basics", Zone::Hand);
+            pool(&mut back, actor, &[ManaColor::U], 0);
+            cast(&mut back, basics, &targets);
+            settled(&mut back);
+            assert_eq!(back.objects.get(arbor).zone, Zone::Hand);
+            assert_eq!(back.objects.get(swift).zone, Zone::Graveyard);
+            act(&mut back, Action::PlayLand(arbor));
+            settled(&mut back);
+            assert!(engine::object_has_type(&back, arbor, CardType::Land));
+            cast_from_pool(&mut back, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            for mut after in [back.clone(), reload_mana_game(&back)] {
+                check_vehicle_without_mana(&mut after, arbor, "back again");
+            }
+        }
+    }
+}
+
 /// A Celestial Colonnade that became a Vehicle, beside a Dress Down that is Oko's
 /// Elk (#1603) and an Urborg or Yavimaya that Nissa or Badgermole Cub made a
 /// creature. The Vehicle has no added type and only its own mana.
@@ -2041,4 +2162,144 @@ fn issue1519_lands_with_basic_types_have_only_the_mana_of_those_types() {
         assert!(def.restricted_mana_abilities.is_empty(), "{}", def.name);
     }
     assert!(seen >= 5);
+}
+
+/// The land cards with a basic land type whose whole text was read for #1519, by
+/// what they do beyond the mana of their types. As a Vehicle under a land type
+/// setter such a card drops the set type, and by that has its abilities again. So
+/// none of this may matter there. Theorist's Sanctum, in the Popular build only,
+/// has a battlefield ability and keeps the set type instead.
+const LANDS_WITH_BASIC_TYPES: [(&str, &[&str]); 5] = [
+    (
+        "nothing, or it only enters tapped",
+        &[
+            "Badlands",
+            "Bayou",
+            "Contaminated Aquifer",
+            "Dryad Arbor",
+            "Forest",
+            "Glacial Floodplain",
+            "Haunted Mire",
+            "Highland Forest",
+            "Ice Tunnel",
+            "Idyllic Beachfront",
+            "Island",
+            "Molten Tributary",
+            "Mountain",
+            "Plains",
+            "Plateau",
+            "Radiant Grove",
+            "Savannah",
+            "Scrubland",
+            "Snow-Covered Forest",
+            "Snow-Covered Island",
+            "Snow-Covered Mountain",
+            "Snow-Covered Plains",
+            "Snow-Covered Swamp",
+            "Swamp",
+            "Taiga",
+            "Tangled Islet",
+            "Tropical Island",
+            "Tundra",
+            "Underground Sea",
+            "Volatile Fjord",
+            "Volcanic Island",
+            "Wooded Ridgeline",
+        ],
+    ),
+    (
+        "you may pay 2 life as it enters",
+        &[
+            "Blood Crypt",
+            "Breeding Pool",
+            "Godless Shrine",
+            "Hallowed Fountain",
+            "Overgrown Tomb",
+            "Sacred Foundry",
+            "Steam Vents",
+            "Stomping Ground",
+            "Temple Garden",
+            "Watery Grave",
+        ],
+    ),
+    (
+        "surveil 1 when it enters",
+        &[
+            "Commercial District",
+            "Elegant Parlor",
+            "Hedge Maze",
+            "Lush Portico",
+            "Meticulous Archive",
+            "Raucous Theater",
+            "Shadowy Backstreet",
+            "Thundering Falls",
+            "Undercity Sewers",
+            "Underground Mortuary",
+        ],
+    ),
+    (
+        "another trigger when it enters",
+        &[
+            "Gingerbread Cabin",
+            "Idyllic Grange",
+            "Mystic Sanctuary",
+            "Witch's Cottage",
+        ],
+    ),
+    (
+        "cycling, from the hand",
+        &[
+            "Indatha Triome",
+            "Jetmir's Garden",
+            "Ketria Triome",
+            "Raffine's Tower",
+            "Raugrin Triome",
+            "Savai Triome",
+            "Spara's Headquarters",
+            "Xander's Lounge",
+            "Zagoth Triome",
+            "Ziatora's Proving Ground",
+        ],
+    ),
+];
+
+/// Every land card with a basic land type is in that list. A new one fails here
+/// until somebody has read what else it does. None of them, nor Multiversal
+/// Passage, has an activated ability on the battlefield or a second face. The name
+/// has "popular_" in it so that the Popular run selects the test too.
+#[test]
+fn issue1519_every_eternal_and_popular_land_with_a_basic_type_was_read() {
+    const SANCTUM: &str = "Theorist's Sanctum";
+    let mut read: Vec<&str> = LANDS_WITH_BASIC_TYPES
+        .iter()
+        .flat_map(|(_, names)| names.iter().copied())
+        .collect();
+    if cfg!(feature = "popular-202612-fixtures") {
+        read.push(SANCTUM);
+    }
+    read.sort_unstable();
+    let basic = [
+        Subtype::Plains,
+        Subtype::Island,
+        Subtype::Swamp,
+        Subtype::Mountain,
+        Subtype::Forest,
+    ];
+    let mut found: Vec<&str> = CARD_DEFS
+        .iter()
+        .filter(|def| def.is_land && basic.iter().any(|land| def.subtypes.contains(land)))
+        .map(|def| def.name)
+        .collect();
+    found.sort_unstable();
+    assert_eq!(found, read);
+
+    for name in read.into_iter().chain(["Multiversal Passage"]) {
+        let def = &CARD_DEFS[usize::from(card_id_by_name(name).unwrap())];
+        assert!(def.transform_face.is_none(), "{name}");
+        let on_the_battlefield = def
+            .activated_abilities
+            .iter()
+            .any(|ability| ability.activation_zone == Zone::Battlefield);
+        assert_eq!(on_the_battlefield, name == SANCTUM, "{name}");
+    }
 }

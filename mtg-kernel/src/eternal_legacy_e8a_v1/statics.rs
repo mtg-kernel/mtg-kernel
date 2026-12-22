@@ -135,18 +135,41 @@ fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype
 }
 
 /// Whether `object` would have no printed ability without a land type setter
-/// either. Oko or Witness Protection took them all. Or its card has only the
-/// mana of its land types, which goes with them while it is no land
-/// (`standard_cards_v1::mana_abilities_active`). A Thespian's Stage that is a
-/// copy has its own ability as well.
+/// either. Oko or Witness Protection took them all. Or it is a card with a basic
+/// land type, or Multiversal Passage, and all it could use now is the mana of its
+/// land types, which goes with them while it is no land
+/// (`standard_cards_v1::mana_abilities_active`).
+///
+/// The type alone doesn't prove that. A copy can have more than the card it
+/// shows, for example the sacrifice of a Phantasmal Image or a Thespian's Stage's
+/// own ability. And Theorist's Sanctum, an Island, has another activated ability.
+/// Those keep the setter. What else the other cards say matters only as they
+/// enter or in the hand; a test lists them.
 fn regains_no_ability(state: &GameState, object: ObjectId) -> bool {
     crate::eternal_e5a_v1::statics::elk_timestamp(state, object).is_some()
         || crate::continuous_characteristics_v1::creature_override(state, object)
             .is_some_and(|(characteristics, _)| characteristics.loses_abilities)
-        || (definition(state, object).is_some_and(|def| {
-            def.name == crate::eternal_cube_c2a_v1::MULTIVERSAL_PASSAGE
-                || crate::standard_cards_v1::has_basic_land_type(def)
-        }) && crate::eternal_legacy_e7a_v1::retained_stage_ability(state, object).is_none())
+        || (shows_its_own_front(state, object)
+            && definition(state, object).is_some_and(|def| {
+                (def.name == crate::eternal_cube_c2a_v1::MULTIVERSAL_PASSAGE
+                    || crate::standard_cards_v1::has_basic_land_type(def))
+                    && def
+                        .activated_abilities
+                        .iter()
+                        .all(|ability| ability.activation_zone != Zone::Battlefield)
+            }))
+}
+
+/// Whether `object` is a card that shows its own front face: no token, not face
+/// down and no copy, whether it entered as one or became one.
+fn shows_its_own_front(state: &GameState, object: ObjectId) -> bool {
+    state.objects.try_get(object).is_some_and(|live| {
+        !live.v4.is_token && live.v4.face_down_v1.is_none() && live.v4.face_index == 0
+    }) && !crate::standard_cards_v1::active_aegis_copy(state, object)
+        && !crate::eternal_vintage_v1::active_copy(state, object)
+        && !crate::eternal_legacy_e7a_v1::active_copy(state, object)
+        && !crate::eternal_cube_c8b_v1::active_copy(state, object)
+        && !crate::eternal_cube_c8c_v1::active_copy(state, object)
 }
 
 /// Whether the card that `object` is now, copies included, is no land.
