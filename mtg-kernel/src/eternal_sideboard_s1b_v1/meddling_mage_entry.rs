@@ -664,10 +664,13 @@ impl MetamorphCopyV1 {
                 _ => None,
             }
         });
-        let is_exhume = self.reanimated_by.is_some_and(|src| {
-            CARD_DEFS
-                .get(usize::from(src.card_def))
-                .is_some_and(|def| def.name == "Exhume")
+        // The zone that the other player's card leaves in the same batch.
+        let sibling_from = self.reanimated_by.and_then(|src| {
+            match CARD_DEFS.get(usize::from(src.card_def))?.name {
+                "Exhume" => Some(Zone::Graveyard),
+                "Stronghold Gambit" => Some(Zone::Hand),
+                _ => None,
+            }
         });
         // CR 614.12: positively bind the Mox Diamond land discard to this exact
         // producer's resolution rather than an earlier unrelated discard while
@@ -736,8 +739,8 @@ impl MetamorphCopyV1 {
         // discard between the land move and `paid_at`. For non-batch routes and
         // Show and Tell, `paid_at` appears immediately before `receipt_at`. For
         // simultaneous multi-event batches (Goblin Welder's sacrificed artifact
-        // or Exhume's other-player simultaneous return), the sibling member may
-        // commit between `paid_at` and `receipt_at`.
+        // or the other player's card with Exhume or Stronghold Gambit), the
+        // sibling member may commit between `paid_at` and `receipt_at`.
         let is_matching_paid = |ev: &CommittedEvent| {
             matches!(
                 ev,
@@ -756,7 +759,7 @@ impl MetamorphCopyV1 {
                     )
             )
         };
-        let paid_at = if welder_sacrificed.is_some() || is_exhume {
+        let paid_at = if welder_sacrificed.is_some() || sibling_from.is_some() {
             let Some(offset) = history[at + 1..receipt_at]
                 .iter()
                 .position(is_matching_paid)
@@ -781,26 +784,28 @@ impl MetamorphCopyV1 {
                 ..
             } if welder_sacrificed == Some(*object) => true,
             CommittedEvent::ZoneChange {
-                from: Zone::Graveyard,
+                from,
                 to: Zone::Battlefield,
                 controller_before,
                 ..
-            }
-            | CommittedEvent::ZoneChange {
+            } if sibling_from == Some(*from) && *controller_before != controller => true,
+            CommittedEvent::ZoneChange {
                 from: Zone::Hand,
                 to: Zone::Graveyard | Zone::Exile,
                 controller_before,
                 ..
-            } if is_exhume && *controller_before != controller => true,
-            CommittedEvent::MeddlingMageEntryV1 { .. } if is_exhume => true,
-            CommittedEvent::CopyEntryProvenanceV1 { journal } if is_exhume => matches!(
-                journal.as_ref(),
-                crate::copy_entry_v1::ProvenanceV1::CopyDiscardPaid {
-                    stack_item,
-                    land: sibling_land,
-                    ..
-                } if *stack_item == self.stack_item && sibling_land.controller != controller
-            ),
+            } if sibling_from.is_some() && *controller_before != controller => true,
+            CommittedEvent::MeddlingMageEntryV1 { .. } if sibling_from.is_some() => true,
+            CommittedEvent::CopyEntryProvenanceV1 { journal } if sibling_from.is_some() => {
+                matches!(
+                    journal.as_ref(),
+                    crate::copy_entry_v1::ProvenanceV1::CopyDiscardPaid {
+                        stack_item,
+                        land: sibling_land,
+                        ..
+                    } if *stack_item == self.stack_item && sibling_land.controller != controller
+                )
+            }
             CommittedEvent::ZoneChange { .. }
             | CommittedEvent::SpellCast { .. }
             | CommittedEvent::Tap { .. }
@@ -1791,7 +1796,7 @@ pub(crate) fn validate_retained(state: &GameState) -> Result<(), String> {
                     .last()
                     .is_some_and(|row| show_and_tell::printed(row) && row.v4.stack_item_id == item)
             });
-        let pending_exhume =
+        let pending_sibling =
             matches!(
                 state
                     .engine
@@ -1814,13 +1819,13 @@ pub(crate) fn validate_retained(state: &GameState) -> Result<(), String> {
                     .is_some_and(|row| {
                         row.v4.stack_item_id == item
                             && row.v4.source_contract.is_some_and(|src| {
-                                CARD_DEFS
-                                    .get(usize::from(src.card_def))
-                                    .is_some_and(|def| def.name == "Exhume")
+                                CARD_DEFS.get(usize::from(src.card_def)).is_some_and(|def| {
+                                    matches!(def.name, "Exhume" | "Stronghold Gambit")
+                                })
                             })
                     })
             });
-        if !pending_show && !pending_exhume {
+        if !pending_show && !pending_sibling {
             return Err("copy-entry discard receipt has no matching copy entry".into());
         }
     }

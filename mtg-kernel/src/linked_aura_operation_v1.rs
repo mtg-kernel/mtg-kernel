@@ -4352,6 +4352,18 @@ pub(crate) fn with_copy_resolution<T>(
     result
 }
 
+/// Whether the resolution of `ctx` asks what an entering Metamorph copies. A copy of a spell
+/// doesn't, because it has no paid cast that the saved answer could name.
+pub(crate) fn asks_copy_questions(state: &GameState, ctx: &crate::effect::ExecCtx) -> bool {
+    state
+        .engine
+        .linked_aura_operation_v1
+        .runtime
+        .as_ref()
+        .and_then(|runner| runner.copy_resolution.as_ref())
+        .is_some_and(|scope| scope.ctx.stack_item_id == ctx.stack_item_id)
+}
+
 /// Keep the legacy refusal for a synthetic invocation of the paid Reanimate
 /// effect. Only the native resolving stack row authorizes its copy entrant.
 pub(crate) fn paid_return_authorized(

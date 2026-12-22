@@ -8109,6 +8109,26 @@ pub(crate) fn try_propose_and_commit_sacrifice_batch(
     finish_batch_audit(state)
 }
 
+/// Simultaneous batch for a caller that fixes every destination before the first move
+/// (Stronghold Gambit). `decide` runs after the copy questions: a copy choice comes before the
+/// other replacement effects (CR 616.1c), which then see what the permanent would enter as
+/// (CR 614.12).
+pub(crate) fn try_propose_and_commit_decided_batch(
+    state: &mut GameState,
+    mut events: Vec<ProposedEvent>,
+    decide: impl FnOnce(&mut GameState, &mut [ProposedEvent]),
+) -> ChargeV1 {
+    crossed_v1(state)?;
+    let prepared = crate::linked_aura_operation_v1::prepare_copy_batch(state, &mut events);
+    crossed_v1(state)?;
+    if !prepared {
+        return Ok(());
+    }
+    decide(state, &mut events);
+    commit_prepared_batch_unaudited(state, events)?;
+    finish_batch_audit(state)
+}
+
 fn finish_batch_audit(state: &mut GameState) -> ChargeV1 {
     // Audited after the batch, once an owner order has selected its final
     // graveyard top (the check defers while the order is still open).
