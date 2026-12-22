@@ -5447,14 +5447,22 @@ mod paradise_return_witness {
         (state, lists)
     }
 
+    /// What everyone can count or read on one player's side.
+    #[derive(Debug, PartialEq)]
+    struct PlayerRow {
+        life: i32,
+        hand: usize,
+        library: usize,
+        battlefield: Vec<&'static str>,
+        graveyard: Vec<&'static str>,
+    }
+
     /// What must be the same in the live game and in one that was exported.
     #[derive(Debug, PartialEq)]
     struct Table {
         turn: (u32, PlayerId, Step),
         priority: PlayerId,
-        /// Life, the cards in hand and library, the names on the battlefield
-        /// and in the graveyard.
-        players: Vec<(i32, [usize; 2], [Vec<&'static str>; 2])>,
+        players: Vec<PlayerRow>,
         /// Where every Undiscovered Paradise is, and who controls it.
         paradises: Vec<(String, PlayerId)>,
         /// Who still gets one back.
@@ -5492,12 +5500,12 @@ mod paradise_return_witness {
             players: game
                 .players
                 .iter()
-                .map(|seat| {
-                    (
-                        seat.life,
-                        [seat.hand.len(), seat.library.len()],
-                        [names(&seat.battlefield), names(&seat.graveyard)],
-                    )
+                .map(|seat| PlayerRow {
+                    life: seat.life,
+                    hand: seat.hand.len(),
+                    library: seat.library.len(),
+                    battlefield: names(&seat.battlefield),
+                    graveyard: names(&seat.graveyard),
                 })
                 .collect(),
             paradises,
