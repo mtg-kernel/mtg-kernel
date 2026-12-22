@@ -124,6 +124,20 @@ const FINGERPRINTS_V1: &[&str] = &[
 /// Fields whose value is a `(value, timestamp)` pair.
 const TIMESTAMP_PAIRS_V1: &[&str] = &["added_subtype_v1"];
 
+/// The generation in a tuple of the copy records, by name and by position:
+/// `aegis` and `host` hold `(object, generation)`, and `copied_card_defs`
+/// holds `(object, generation, card)`. Every other tuple of an object and
+/// numbers has no meaning here, so the walk refuses it.
+fn tuple_generation(parent: &str, items: &[Value]) -> Option<u32> {
+    let (object, generation) = match (parent, items) {
+        ("aegis" | "host", [object, generation]) => (object, generation),
+        ("copied_card_defs", [object, generation, card]) if card.is_u64() => (object, generation),
+        _ => return None,
+    };
+    parse_tag(object)?;
+    u32::try_from(generation.as_u64()?).ok()
+}
+
 pub(crate) fn generation_partner(id_key: &str, map: &Map<String, Value>) -> Option<String> {
     let stem = id_key.strip_suffix("_id").unwrap_or(id_key);
     [
@@ -226,10 +240,14 @@ impl WalkerV1<'_> {
             Value::Array(items) => {
                 let tagged = items.iter().filter(|x| parse_tag(x).is_some()).count();
                 let numbers = items.iter().filter(|x| x.is_u64() || x.is_i64()).count();
+                let mut generation = None;
                 if tagged > 0 && numbers > 0 {
-                    return Err(r2(format!(
-                        "an unregistered tuple holds an object and numbers under `{parent}`"
-                    )));
+                    generation = tuple_generation(parent, items);
+                    if generation.is_none() {
+                        return Err(r2(format!(
+                            "an unregistered tuple holds an object and numbers under `{parent}`"
+                        )));
+                    }
                 }
                 if TIMESTAMP_PAIRS_V1.contains(&parent) && items.len() == 2 {
                     if let Some(t) = items[1].as_u64() {
@@ -239,13 +257,14 @@ impl WalkerV1<'_> {
                     }
                     return self.walk(&mut items[0], class, parent);
                 }
+                let mut new_generation = None;
                 for item in items.iter_mut() {
                     if let Some(object) = parse_tag(item) {
                         let r = RefV1 {
                             class,
                             slot: self.next_slot(),
                             object,
-                            generations: Vec::new(),
+                            generations: generation.into_iter().collect(),
                             paid_cost: false,
                             detached_paid_v4: None,
                             cast_receipt: false,
@@ -257,12 +276,16 @@ impl WalkerV1<'_> {
                             announcing: self.announcing,
                             discarded: parent == "discarded",
                         };
-                        if let Some((id, _)) = (self.resolve)(r)? {
+                        if let Some((id, generations)) = (self.resolve)(r)? {
                             *item = Value::from(id);
+                            new_generation = generations.first().copied();
                         }
                     } else {
                         self.walk(item, class, parent)?;
                     }
+                }
+                if let Some(generation) = new_generation {
+                    items[1] = Value::from(generation);
                 }
                 Ok(())
             }
