@@ -5397,6 +5397,33 @@ fn cube_copies_disguised_creature_has_no_ward_after_it_is_turned_up_and_the_aegi
     }
 }
 
+/// A creature cast face down with morph has no ward, also when an Aegis makes it
+/// a copy of a card with disguise: its own card decides. The Bolt kills it.
+#[test]
+fn cube_copies_face_down_ward_follows_the_card_beneath_the_aegis() {
+    let mut state = main_phase_of(P0);
+    let bloom = "Flourishing Bloom-Kin";
+    let exiled = put(&mut state, P1, bloom, Zone::Battlefield);
+    // Face up, Bloom-Kin is 0/0 without a Forest.
+    put(&mut state, P1, "Forest", Zone::Battlefield);
+    let angel = put(&mut state, P0, "Exalted Angel", Zone::Hand);
+    pool(&mut state, P0, &[], 3);
+    cast(&mut state, angel, &[]);
+    settle_with(&mut state, |_, decision| match decision {
+        Decision::ChooseCastMode { .. } => Action::ChooseCastMode(engine::CastMode::Alternative),
+        other => panic!("unexpected choice: {other:?}"),
+    });
+    assert!(state.objects.get(angel).v4.face_down_v1.is_some());
+    let aegis = aegis_exiling(&mut state, P0, exiled);
+    equip_aegis(&mut state, P0, aegis, angel, exiled);
+    live_and_reloaded(state, |state| {
+        let bolt = opponent_bolts(state, Target::Object(angel));
+        settle_first(state);
+        assert_eq!(zone(state, bolt), Zone::Graveyard);
+        assert_eq!(zone(state, angel), Zone::Graveyard);
+    });
+}
+
 /// A manifested Kappa Cannoneer, an artifact through Mycosynth Lattice, is Myr
 /// Enforcer through the Aegis and Gurmag Angler through Saheeli, in either
 /// order. It is turned face up before the first copy ends or between the two.
