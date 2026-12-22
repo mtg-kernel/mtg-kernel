@@ -429,7 +429,8 @@ fn issue1651_a_tapped_urza_with_katilda_taps_an_artifact() {
 /// The mana of these three is restricted, but as a copy of a Scion or Spawn
 /// they make ordinary mana. The sacrifice ends the copy. That restricts
 /// neither the new mana nor what was floating before: two ordinary mana, and
-/// one restricted mana from another Powerstone.
+/// one restricted mana from another Powerstone. Nothing is tapped for it, so
+/// Badgermole Cub adds no {G}.
 #[test]
 fn issue1651_a_sacrificed_copy_restricts_no_mana() {
     for name in [SCION, SPAWN] {
@@ -438,12 +439,18 @@ fn issue1651_a_sacrificed_copy_restricts_no_mana() {
             "Powerstone Token",
             "Mishra's Workshop",
         ] {
-            for mut game in games() {
+            for (cub, mut game) in [false, true]
+                .into_iter()
+                .flat_map(|cub| games().map(move |game| (cub, game)))
+            {
                 let source = game.put(host, Zone::Battlefield);
                 let token = game.put(name, Zone::Battlefield);
                 game.coat(source);
                 game.copy_with_saheeli(source, token);
-                let label = format!("{name}, {host}, {}", game.label());
+                if cub {
+                    game.put("Badgermole Cub", Zone::Battlefield);
+                }
+                let label = format!("{name}, {host}, Cub {cub}, {}", game.label());
                 let wail = game.put("Warping Wail", Zone::Hand);
                 assert!(!game.castable(wail), "{label}");
                 game.set_colorless(2);
