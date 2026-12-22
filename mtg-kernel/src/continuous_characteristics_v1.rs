@@ -384,17 +384,22 @@ pub(crate) fn animation_keywords(state: &GameState, id: ObjectId) -> crate::card
 }
 
 /// The active `CardDef::animation` of a battlefield incarnation and the
-/// timestamp of the ability that applied it. An Aura
-/// creature override replaces it entirely while one applies.
+/// timestamp of the ability that applied it. An Aura creature override
+/// replaces every earlier animation. An activation that resolves after the
+/// Aura attached applies over it (613.7). Animations from other Auras still
+/// yield to the override in either order.
 pub(crate) fn animation(
     state: &GameState,
     id: ObjectId,
 ) -> Option<(crate::card_def::AnimationDef, u64)> {
     let candidates = animation_candidates(state, id)?;
-    if creature_override(state, id).is_some() {
-        return None;
-    }
-    candidates.max_by_key(|(_, timestamp)| *timestamp)
+    let Some((_, overridden_at)) = creature_override(state, id) else {
+        return candidates.max_by_key(|(_, timestamp)| *timestamp);
+    };
+    let activated = state.objects.get(id).v4.animation_timestamp;
+    candidates
+        .filter(|&(_, timestamp)| timestamp > overridden_at && Some(timestamp) == activated)
+        .max_by_key(|(_, timestamp)| *timestamp)
 }
 
 /// An animation without listed colors, such as Zoetic Glyph, leaves colors intact.

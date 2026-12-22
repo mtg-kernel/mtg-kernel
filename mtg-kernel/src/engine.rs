@@ -35534,7 +35534,12 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
         return true;
     }
     if crate::continuous_characteristics_v1::creature_override(state, id).is_some() {
-        return card_type == CardType::Creature;
+        // Only an animation later than the Aura is active here. It adds
+        // Artifact for Mishra's Foundry, but not the land's lost Land type.
+        return card_type == CardType::Creature
+            || (card_type == CardType::Artifact
+                && crate::continuous_characteristics_v1::animation(state, id)
+                    .is_some_and(|(animation, _)| animation.artifact));
     }
     if card_type == CardType::Creature && crate::standard_cards_v1::is_crewed_creature(state, id) {
         return true;

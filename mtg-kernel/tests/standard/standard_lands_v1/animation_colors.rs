@@ -369,70 +369,196 @@ fn skrelv_allows_blue_vinestalk_to_block_until_it_turns_green_again() {
     }
 }
 
+/// An animated Reef with a second paid activation on the stack. Collector's
+/// Cage has just put Witness Protection on it in response.
+struct PendingReef {
+    game: Replay,
+    reef: ObjectId,
+    aura: ObjectId,
+    attached: u64,
+}
+
+fn reef_pending_under_witness(mut state: GameState, player: PlayerId) -> PendingReef {
+    let reef = put(&mut state, player, "Restless Reef", Zone::Battlefield);
+    let one = put(&mut state, player, "Gingerbrute", Zone::Battlefield);
+    let two = put(&mut state, player, "Gingerbrute", Zone::Battlefield);
+    let cage = put(&mut state, player, "Collector's Cage", Zone::Hand);
+    let aura = put(&mut state, player, "Witness Protection", Zone::Library);
+    let mut game = Replay::new(state);
+    game.float(player, &[C, W]);
+    game.act(Action::CastSpell(cage));
+    assert_eq!(pool(&game.live, player), [0; 6]);
+    game.pass_both(); // Cage enters.
+    game.pass_both(); // Hideaway 5.
+    let Decision::ChooseEffectTargets {
+        source,
+        legal_targets,
+        ..
+    } = &game.decision
+    else {
+        panic!("expected hideaway, got {:?}", game.decision);
+    };
+    assert_eq!(*source, cage);
+    assert_eq!(legal_targets.len(), 5);
+    assert!(legal_targets.contains(&Target::Object(aura)));
+    game.act(Action::ChooseEffectTarget(Target::Object(aura)));
+    assert_eq!(game.live.objects.get(aura).zone, Zone::Exile);
+    assert!(game.live.objects.get(aura).v4.face_down_v1.is_some());
+
+    game.animate(reef, REEF_MANA, &[]);
+    game.colors(reef, &[U, B]);
+    let first = game.live.objects.get(reef).v4.animation_timestamp.unwrap();
+    game.activate(reef, 0, REEF_MANA, None);
+    game.colors(reef, &[U, B]);
+    let pending = game.live.stack.last().unwrap().v4.stack_item_id;
+    game.activate(cage, 0, &[C], Some(two));
+    assert!(game.live.objects.get(cage).tapped);
+    game.pass_both();
+    assert_eq!(
+        [one, two, reef].map(|id| engine::effective_power(&game.live, id)),
+        [1, 2, 4]
+    );
+    assert!(
+        matches!(game.decision, Decision::ChooseEffectBoolean { source, .. } if source == cage)
+    );
+    game.act(Action::ChooseEffectBoolean(true));
+    game.target(aura, reef);
+    assert_eq!(game.live.stack.len(), 2);
+    assert_eq!(game.live.stack[1].kind, StackItemKind::Spell);
+    assert_eq!(game.live.stack[1].source, aura);
+    game.pass_both();
+    assert_eq!(game.live.stack.len(), 1);
+    assert_eq!(game.live.stack[0].v4.stack_item_id, pending);
+    assert!(game.live.objects.get(reef).attachments.contains(&aura));
+    let attached = game.live.objects.get(aura).v4.layer_timestamp.unwrap();
+    assert!(attached > first);
+    game.colors(reef, &[G, W]);
+    PendingReef {
+        game,
+        reef,
+        aura,
+        attached,
+    }
+}
+
 #[test]
 fn pending_reef_animation_sets_blue_black_after_hidden_witness_protection() {
     for player in [PlayerId::P0, PlayerId::P1] {
-        let mut state = ready_at(player, Step::Main1);
-        let reef = put(&mut state, player, "Restless Reef", Zone::Battlefield);
-        let one = put(&mut state, player, "Gingerbrute", Zone::Battlefield);
-        let two = put(&mut state, player, "Gingerbrute", Zone::Battlefield);
-        let cage = put(&mut state, player, "Collector's Cage", Zone::Hand);
-        let aura = put(&mut state, player, "Witness Protection", Zone::Library);
-        let mut game = Replay::new(state);
-        game.float(player, &[C, W]);
-        game.act(Action::CastSpell(cage));
-        assert_eq!(pool(&game.live, player), [0; 6]);
-        game.pass_both(); // Cage enters.
-        game.pass_both(); // Hideaway 5.
-        let Decision::ChooseEffectTargets {
-            source,
-            legal_targets,
-            ..
-        } = &game.decision
-        else {
-            panic!("expected hideaway, got {:?}", game.decision);
-        };
-        assert_eq!(*source, cage);
-        assert_eq!(legal_targets.len(), 5);
-        assert!(legal_targets.contains(&Target::Object(aura)));
-        game.act(Action::ChooseEffectTarget(Target::Object(aura)));
-        assert_eq!(game.live.objects.get(aura).zone, Zone::Exile);
-        assert!(game.live.objects.get(aura).v4.face_down_v1.is_some());
-
-        game.animate(reef, REEF_MANA, &[]);
-        game.colors(reef, &[U, B]);
-        let first = game.live.objects.get(reef).v4.animation_timestamp.unwrap();
-        game.activate(reef, 0, REEF_MANA, None);
-        game.colors(reef, &[U, B]);
-        let pending = game.live.stack.last().unwrap().v4.stack_item_id;
-        game.activate(cage, 0, &[C], Some(two));
-        assert!(game.live.objects.get(cage).tapped);
-        game.pass_both();
-        assert_eq!(
-            [one, two, reef].map(|id| engine::effective_power(&game.live, id)),
-            [1, 2, 4]
-        );
-        assert!(
-            matches!(game.decision, Decision::ChooseEffectBoolean { source, .. } if source == cage)
-        );
-        game.act(Action::ChooseEffectBoolean(true));
-        game.target(aura, reef);
-        assert_eq!(game.live.stack.len(), 2);
-        assert_eq!(game.live.stack[1].kind, StackItemKind::Spell);
-        assert_eq!(game.live.stack[1].source, aura);
-        game.pass_both();
-        assert_eq!(game.live.stack.len(), 1);
-        assert_eq!(game.live.stack[0].v4.stack_item_id, pending);
-        assert!(game.live.objects.get(reef).attachments.contains(&aura));
-        let attached = game.live.objects.get(aura).v4.layer_timestamp.unwrap();
-        assert!(attached > first);
-        game.colors(reef, &[G, W]);
-
+        let PendingReef {
+            mut game,
+            reef,
+            aura,
+            attached,
+        } = reef_pending_under_witness(ready_at(player, Step::Main1), player);
         game.pass_both();
         assert!(game.live.stack.is_empty());
         assert!(game.live.objects.get(reef).attachments.contains(&aura));
         assert!(game.live.objects.get(reef).v4.animation_timestamp.unwrap() > attached);
         game.colors(reef, &[U, B]);
+    }
+}
+
+/// The later activation applies after the Aura in layers 4, 6 and 7b (CR
+/// 613.7). "It's still a land" retains every earlier type and subtype (CR
+/// 205.1b), so Shark joins the Aura's Citizen. It does not give back the
+/// Land type the Aura had already removed.
+#[test]
+fn issue1442_later_reef_activation_keeps_deathtouch_and_shark_over_witness_protection() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_at(player, Step::Main1);
+        let angler = put(
+            &mut state,
+            player.opponent(),
+            "Gurmag Angler",
+            Zone::Battlefield,
+        );
+        let PendingReef {
+            mut game,
+            reef,
+            aura,
+            attached,
+        } = reef_pending_under_witness(state, player);
+        let generation = game.live.objects.get(reef).zone_change_count;
+        let check = |game: &Replay, animated: bool| {
+            for state in [&game.live, &game.restored] {
+                let object = state.objects.get(reef);
+                assert_eq!(object.zone, Zone::Battlefield);
+                assert_eq!(object.zone_change_count, generation);
+                assert_eq!(object.attachments, [aura]);
+                assert_eq!(
+                    engine::has_effective_keyword(state, reef, Keywords::DEATHTOUCH),
+                    animated
+                );
+                assert_eq!(
+                    engine::effective_keywords(state, reef, Keywords::DEATHTOUCH)
+                        .has(Keywords::DEATHTOUCH),
+                    animated
+                );
+                let mut subtypes = vec![Subtype::Citizen.stable_id()];
+                if animated {
+                    subtypes.push(Subtype::Shark.stable_id());
+                }
+                subtypes.sort_unstable();
+                assert_eq!(engine::effective_subtype_ids(state, reef), subtypes);
+                let size = if animated { 4 } else { 1 };
+                assert_eq!(engine::effective_power(state, reef), size);
+                assert_eq!(engine::effective_toughness(state, reef), size);
+                assert!(engine::object_has_type(state, reef, CardType::Creature));
+                assert!(!engine::object_has_type(state, reef, CardType::Land));
+            }
+        };
+        // The Aura is later than the first activation.
+        check(&game, false);
+        game.pass_both();
+        assert!(game.live.stack.is_empty());
+        assert!(game.live.objects.get(reef).v4.animation_timestamp.unwrap() > attached);
+        check(&game, true);
+        game.colors(reef, &[U, B]);
+
+        // The printed abilities stay lost, even with mana for a third activation.
+        let mut paid = game.clone();
+        paid.float(player, REEF_MANA);
+        let Decision::CastSpellOrPass {
+            mana_abilities,
+            activatable_abilities,
+            ..
+        } = &paid.decision
+        else {
+            panic!("expected priority, got {:?}", paid.decision);
+        };
+        assert!(!mana_abilities.contains(&reef));
+        assert!(activatable_abilities.iter().all(|&(id, _)| id != reef));
+
+        // Four deathtouch damage destroys a 5/5 blocker.
+        let mut combat = game.clone();
+        combat.pass_both(); // Beginning of combat.
+        combat.pass_both(); // Declare attackers.
+        combat.act(Action::DeclareAttackers(vec![reef]));
+        // Reef's printed attack trigger is lost, too.
+        assert!(combat.live.stack.is_empty());
+        combat.pass_both();
+        assert!(matches!(
+            combat.decision,
+            Decision::DeclareBlockers { player: p, .. } if p == player.opponent()
+        ));
+        combat.act(Action::DeclareBlockers(vec![(angler, reef)]));
+        combat.pass_both();
+        for id in [angler, reef] {
+            assert_eq!(combat.live.objects.get(id).zone, Zone::Graveyard);
+        }
+
+        while game.live.active_player == player {
+            let action = match &game.decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                other => panic!("unexpected decision: {other:?}"),
+            };
+            game.act(action);
+        }
+        let ended = game.live.objects.get(reef).v4.animation_timestamp;
+        assert_eq!(ended, None);
+        check(&game, false);
+        game.colors(reef, &[G, W]);
     }
 }
 

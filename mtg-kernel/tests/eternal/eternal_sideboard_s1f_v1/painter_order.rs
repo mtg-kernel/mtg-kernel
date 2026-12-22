@@ -1,7 +1,7 @@
 //! Only additions after the latest live layer 5 setting contribute to color.
 
 use super::*;
-use mtg_kernel::card_def::{mana_colors_mask, TargetSpec};
+use mtg_kernel::card_def::{mana_colors_mask, Keywords, TargetSpec};
 use ManaColor::{B, G, R, U, W};
 
 fn main_phase(player: PlayerId) -> GameState {
@@ -190,6 +190,130 @@ fn pending_tar_pit_and_surge_activations_set_colors_after_witness_attaches() {
             replay(&mut state, settled);
             assert!(state.objects.get(host).attachments.contains(&aura));
             assert_colors(&state, host, if pit { &[U, B] } else { &[U] });
+        }
+    }
+}
+
+/// An animation that resolves after Witness Protection applies over it (CR
+/// 613.7). Later ability loss takes its keyword but not its creature type,
+/// which applied in layer 4 (CR 613.1).
+#[test]
+fn issue1442_later_land_animations_apply_over_witness_protection() {
+    for player in [P0, P1] {
+        for (name, colored, subtype, keyword, size, artifact) in [
+            (
+                "Restless Reef",
+                &[U, B] as &[ManaColor],
+                Subtype::Shark,
+                Some(Keywords::DEATHTOUCH),
+                4,
+                false,
+            ),
+            (
+                "Mishra's Foundry",
+                &[] as &[ManaColor],
+                Subtype::AssemblyWorker,
+                None,
+                2,
+                true,
+            ),
+        ] {
+            let mut state = main_phase(player);
+            let land = put(&mut state, player, name, Zone::Battlefield);
+            put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+            let aura = put(&mut state, player, "Witness Protection", Zone::Graveyard);
+            let spell = put(&mut state, player, "Replenish", Zone::Hand);
+            // Teferi's +1 lets Replenish return the Aura in response.
+            let teferi = put(&mut state, player, "Teferi, Time Raveler", Zone::Hand);
+            pool(&mut state, player, &[W, U], 1);
+            cast(&mut state, teferi, &[]);
+            settled(&mut state);
+            activate(&mut state, teferi, 0, &[]);
+            settled(&mut state);
+
+            let check = |state: &GameState, animated: bool, has_keyword: bool| {
+                let copy = restored(state);
+                for game in [state, &copy] {
+                    assert_eq!(zone(game, land), Zone::Battlefield);
+                    assert!(has_type(game, land, CardType::Creature), "{name}");
+                    assert_eq!(
+                        has_type(game, land, CardType::Artifact),
+                        animated && artifact,
+                        "{name}"
+                    );
+                    assert_eq!(
+                        engine::has_effective_subtype(game, land, subtype),
+                        animated,
+                        "{name}"
+                    );
+                    if let Some(keyword) = keyword {
+                        assert_eq!(
+                            engine::has_effective_keyword(game, land, keyword),
+                            has_keyword,
+                            "{name}"
+                        );
+                        assert_eq!(
+                            engine::effective_keywords(game, land, keyword).has(keyword),
+                            has_keyword,
+                            "{name}"
+                        );
+                    }
+                    let size = if animated { size } else { 1 };
+                    assert_eq!(engine::effective_power(game, land), size, "{name}");
+                    assert_eq!(engine::effective_toughness(game, land), size, "{name}");
+                }
+            };
+            let start = |game: &mut GameState| {
+                pool(game, player, colored, 2);
+                activate(game, land, 0, &[]);
+            };
+            start(&mut state);
+            replay(&mut state, settled);
+            check(&state, true, true);
+            assert!(has_type(&state, land, CardType::Land));
+
+            start(&mut state);
+            pool(&mut state, player, &[W], 3);
+            cast(&mut state, spell, &[]);
+            assert!(matches!(
+                settle(&mut state),
+                Some(Decision::ChooseEffectTargets { legal_targets, .. })
+                    if legal_targets.contains(&Target::Object(land))
+            ));
+            replay(&mut state, |game| {
+                act(game, Action::ChooseEffectTarget(Target::Object(land)));
+                pass_until(game, |s| zone(s, spell) == Zone::Graveyard);
+                assert_eq!(game.stack.len(), 1);
+                assert_eq!(game.stack[0].source, land);
+                assert_eq!(game.objects.get(land).attachments, [aura]);
+            });
+            // The Aura is later than the first activation.
+            check(&state, false, false);
+            assert_eq!(
+                engine::effective_subtype_ids(&state, land),
+                [Subtype::Citizen.stable_id()]
+            );
+
+            replay(&mut state, settled);
+            assert_eq!(state.objects.get(land).attachments, [aura]);
+            check(&state, true, true);
+            assert!(!has_type(&state, land, CardType::Land));
+
+            let mut dressed = restored(&state);
+            let dress = put(&mut dressed, player, "Dress Down", Zone::Hand);
+            pool(&mut dressed, player, &[U], 1);
+            cast(&mut dressed, dress, &[]);
+            settled(&mut dressed);
+            assert_eq!(zone(&dressed, dress), Zone::Battlefield);
+            check(&dressed, true, false);
+
+            pass_until(&mut state, |s| s.active_player == player.opponent());
+            assert_eq!(state.objects.get(land).attachments, [aura]);
+            check(&state, false, false);
+            assert_eq!(
+                engine::effective_subtype_ids(&state, land),
+                [Subtype::Citizen.stable_id()]
+            );
         }
     }
 }
