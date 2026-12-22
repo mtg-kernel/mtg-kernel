@@ -1,15 +1,18 @@
-# Temporary: names the Git command that rewrites .git/index on hosted Windows. Not for merging.
+# Temporary: names the process that rewrites .git/index on hosted Windows while the crate builds. Not for merging.
 name: Index probe
 on:
   pull_request:
-    paths: [".github/workflows/index-probe.yml"]
+    paths: [".github/workflows/index-probe.yml", "tools/ci/index_probe.py"]
 permissions:
   contents: read
+concurrency:
+  group: index-probe-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   index:
     name: Index probe (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     defaults:
       run:
         shell: bash
@@ -21,31 +24,9 @@ jobs:
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           persist-credentials: false
-      - name: Run the build script's Git commands one by one
+      - name: Install pinned Rust
         run: |
-          git --version
-          git config --list --show-origin | grep -i -E "fscache|fsmonitor|untracked|index|autocrlf|optional|manyfiles|splitindex" || true
-          at() { python -c "import os; print(os.stat('.git/index').st_mtime_ns)"; }
-          try() { a=$(at); s=$(date +%s.%N); "$@" > /dev/null; e=$(date +%s.%N); b=$(at); [ "$a" = "$b" ] && w=same || w=REWRITES; echo "PROBE $w $(python -c "print(round($e-$s,1))") s: $*"; }
-          head=$(git rev-parse HEAD)
-          echo "PROBE start"
-          try git rev-parse --git-path index
-          try git symbolic-ref -q HEAD || true
-          try git ls-files -z
-          try git rev-parse HEAD
-          try git --no-optional-locks status --porcelain=v1 --untracked-files=all
-          try git ls-tree -r -z --full-tree "$head"
-          git ls-tree -r "$head" | awk '$2=="blob"{print $3}' > ids
-          a=$(at); git cat-file --batch < ids > /dev/null; b=$(at); [ "$a" = "$b" ] && echo "PROBE same: cat-file" || echo "PROBE REWRITES: cat-file"
-          try git --no-optional-locks status --porcelain=v1 --untracked-files=all
-      - name: Wait and look whether anything else rewrites it
-        run: |
-          for i in 1 2 3 4 5 6; do python -c "import os,time; print('PROBE', time.strftime('%H:%M:%S', time.gmtime()), 'index', time.strftime('%H:%M:%S', time.gmtime(os.stat('.git/index').st_mtime)))"; sleep 5; done
-      - name: The two commands that are known to rewrite it
-        run: |
-          at() { python -c "import os; print(os.stat('.git/index').st_mtime_ns)"; }
-          try() { a=$(at); "$@" > /dev/null || true; b=$(at); [ "$a" = "$b" ] && echo "PROBE same: $*" || echo "PROBE REWRITES: $*"; }
-          try git status
-          try git status
-          try git diff --quiet
-          try git --no-optional-locks status --porcelain=v1 --untracked-files=all
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --no-self-update
+      - name: Build until the build script is done and watch the index
+        run: python tools/ci/index_probe.py
