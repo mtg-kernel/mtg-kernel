@@ -86,9 +86,38 @@ fn snapshot(trigger: &StackItem) -> &StackItem {
     spell
 }
 
+/// Casts P0's Think Twice, and casts it again from the graveyard.
+fn cast_think_twice_twice(state: &mut GameState) {
+    let spell = cast(
+        state,
+        P0,
+        "Think Twice",
+        &[(ManaColor::U, 1), (ManaColor::C, 1)],
+        None,
+    );
+    pass_both(state);
+    assert_eq!(state.objects.get(spell).zone, Zone::Graveyard);
+    for (color, amount) in [(ManaColor::U, 1), (ManaColor::C, 2)] {
+        state.players[P0.index()].mana_pool[color.pool_index()] = amount;
+    }
+    assert!(matches!(
+        advance_until_decision(state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
+    assert!(matches!(
+        advance_until_decision(state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    assert_eq!(state.stack.last().unwrap().source, spell);
+    pass_both(state);
+    assert_eq!(state.objects.get(spell).zone, Zone::Exile);
+}
+
 /// P0 has priority with Chandra's trigger on top of the stack. P0 has
-/// destroyed Chandra in response.
-fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
+/// destroyed Chandra in response. If `think_twice`, P0 cast that spell twice
+/// after the theft, before anything else.
+fn waiting(theft: Theft, countered: bool, think_twice: bool) -> (GameState, [Vec<u16>; 2]) {
     let mut lists = [
         [
             "Chandra, Hope's Beacon",
@@ -97,6 +126,7 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
             "Llanowar Elves",
             "Swords to Plowshares",
             "Blue Elemental Blast",
+            "Think Twice",
         ]
         .map(id)
         .to_vec(),
@@ -105,7 +135,7 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
     for list in &mut lists {
         list.extend([id("Island"); 6]);
     }
-    let mut state = copy_game(&lists, &[P0, P1, P0, P0, P0, P0, P0]);
+    let mut state = copy_game(&lists, &[P0, P1, P0, P0, P0, P0, P0, P0]);
     let creature = if theft == Theft::TargetsDepartedToken {
         create_token(&mut state, P0)
     } else {
@@ -154,6 +184,13 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
                 if legal_targets.contains(&last)
         ));
         issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(last)).unwrap();
+    }
+    if think_twice {
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player: P0, .. }
+        ));
+        cast_think_twice_twice(&mut state);
     }
     if countered {
         assert!(matches!(
@@ -319,7 +356,7 @@ fn check_copy(restored: &GameState, theft: Theft, at: &str) {
 
 #[test]
 fn issue1331_exports_of_a_waiting_chandra_trigger_load_and_make_the_copy() {
-    for (theft, countered) in [
+    let cases = [
         (Theft::None, true),
         (Theft::KeepsTarget, false),
         (Theft::KeepsTarget, true),
@@ -327,8 +364,21 @@ fn issue1331_exports_of_a_waiting_chandra_trigger_load_and_make_the_copy() {
         (Theft::TargetsCaster, true),
         (Theft::TargetsDepartedElves, true),
         (Theft::TargetsDepartedToken, true),
-    ] {
-        let (state, lists) = waiting(theft, countered);
+    ];
+    check_exports(&cases, false);
+}
+
+/// Another spell of the same owner left the stack between the cast of the
+/// stolen Bolt and its departure, and has moved since. Its departure names a
+/// placeholder too. Only its controller shows that it isn't the Bolt's.
+#[test]
+fn issue1331_an_export_tells_the_stolen_spell_from_one_that_left_first() {
+    check_exports(&[(Theft::KeepsTarget, true)], true);
+}
+
+fn check_exports(cases: &[(Theft, bool)], think_twice: bool) {
+    for &(theft, countered) in cases {
+        let (state, lists) = waiting(theft, countered, think_twice);
         check_copy(&state, theft, "the original game");
         let live = FastActorSessionV1::from_v3_fixture_state(state.clone());
         for (mode, export) in EXPORT_MODES {
@@ -357,6 +407,39 @@ fn issue1331_exports_of_a_waiting_chandra_trigger_load_and_make_the_copy() {
                         )),
                         "{at}"
                     );
+                }
+                if think_twice {
+                    let history = &restored.engine.event_history;
+                    let cast_at = history
+                        .iter()
+                        .position(|event| {
+                            matches!(
+                                event,
+                                CommittedEvent::PublishedCastIdentityV1 { receipt }
+                                    if receipt.stack_item_id == spell.v4.stack_item_id
+                            )
+                        })
+                        .expect("the Bolt's cast is recorded");
+                    let (placeholders, controllers): (Vec<_>, Vec<_>) = history
+                        .iter()
+                        .skip(cast_at)
+                        .filter_map(|event| match event {
+                            CommittedEvent::ZoneChange {
+                                object,
+                                from: Zone::Stack,
+                                controller_before,
+                                ..
+                            } => {
+                                let zone = restored.objects.get(*object).zone;
+                                Some((zone == Zone::Command, *controller_before))
+                            }
+                            _ => None,
+                        })
+                        .unzip();
+                    // Commandeer, Think Twice twice, the Bolt, Counterspell
+                    // and Blue Elemental Blast left in this order.
+                    assert_eq!(controllers, [P1, P0, P0, P1, P0, P0], "{at}");
+                    assert!(placeholders[1], "{at}");
                 }
                 if theft.departed_creature().is_some() {
                     // The record of the last target names a placeholder.
