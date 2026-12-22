@@ -75,7 +75,7 @@ class Run:
     def __init__(self, root, label="r", phase="final", workers=1, kinds=("natural",),
                  offset=0, purpose="rehearsal", signed=False, elapsed=10, steps=4):
         self.root = root / label
-        self.root.mkdir()
+        self.root.mkdir(exist_ok=True)
         self.files = {p.name: p.read_bytes() for p in SAMPLES.glob("*.json")}
         self.deal = json.loads(self.files["deal.json"])
         approvals = [] if purpose == "rehearsal" else [dict(name="test", sha256=DUMMY)]
@@ -104,7 +104,7 @@ class Run:
         self.timing = dict(schema="cube_survey_timing/v1", workers=workers, games=len(self.games), elapsed_ns=elapsed)
         self.exit = dict(schema="cube_survey_exit/v1", exit_code=0)
         self.folder = self.root / "run"
-        self.folder.mkdir()
+        self.folder.mkdir(exist_ok=True)
 
     def menu(self):
         menu = [dict(action_kind="cast", source=ref(self.a), extra=-1),
@@ -256,3 +256,91 @@ class Run:
             damage("finished", finished)
         (self.folder / "finished.json").write_bytes(dump(finished))
         return str(permit), digest
+
+    def damaged(self, target, replacement):
+        # Apply damage to a derived file just before it is hashed by its parent.
+        file, *parts = target.split(".")
+        path = [int(k) if k.isdecimal() else k for k in parts]
+
+        def replace(obj):
+            return replacement(obj) if callable(replacement) else replacement
+
+        def apply(name, obj):
+            if name == file:
+                for key in path[:-1]:
+                    obj = obj[key]
+                obj[path[-1]] = replace(obj[path[-1]])
+                if target.startswith("games.0.ending") and self.stops:
+                    stop = self.stops[0]
+                    stop["ending"] = self.games[0]["ending"]
+                    if stop["stage"] == "terminal":
+                        stop["error"] = stop["ending"]["reason"]
+
+        if target == "pool.schema":
+            self.checks["pool"] = self.pool.copy()
+        if file in ("list", "gaps", "ids", "removals"):
+            name = file + ".json"
+            data = json.loads(self.files[name])
+            if path:
+                apply(file, data)
+            else:
+                data = replace(data)
+            self.files[name] = dump(data)
+        elif file in ("started", "checks", "exit", "finished") or target == "games.0.ledger_sha256":
+            return self.write(damage=apply)
+        else:
+            apply(file, getattr(self, file))
+            if target == "stops.0.last_applied" and self.games[0]["class"] == "panic":
+                self.stops[0]["last_sourced"] = replacement
+            if target.startswith("permit.policy"):
+                self.started["policy"] = self.permit["policy"].copy()
+            if target in ("deal.max_policy_steps", "deal.max_physical_decisions"):
+                self.decks[0]["episode"][path[0]] = replacement
+        return self.write()
+
+
+def damage_fixture(root, fixture):
+    kind = {"broken_ending": "broken_check", "early": "refusal_other", "no_refs": "refusal_other", "narrow": "step_error",
+            "token": "refusal_encoding", "drawn": "panic", "sourced": "terminal_halted",
+            "empty": "terminal_before_menu", "group": "refusal_other", "initial": "refusal_other"}.get(fixture, fixture)
+    if kind not in STAGES and kind != "panic_draw":
+        kind = "natural"
+    steps = {"early": 0, "no_refs": 1, "narrow": 1, "sourced": 3, "drawn": 0}.get(fixture, 4)
+    signed = fixture in ("confirmation", "known")
+    purpose = "confirmation" if fixture == "confirmation" else "survey" if signed else "rehearsal"
+    run = Run(root, kinds=(kind,), steps=steps, purpose=purpose, signed=signed)
+    if fixture == "broken_ending":
+        run.games[0]["ending"] = run.stops[0]["ending"] = dict(
+            classification="natural", outcome="draw", code="natural_game_over",
+            winner=None, reward=[0, 0], reason="ok")
+    elif fixture == "draft":
+        run.deal["approvals"] = run.permit["approvals"] = [dict(name="test", sha256=DUMMY)]
+    elif fixture == "empty":
+        run.stops.clear()
+        run.games[0]["ending"] = dict(classification="natural", outcome="draw", code="natural_game_over",
+                                      winner=None, reward=[0, 0], reason="ok")
+    elif fixture == "unpinned":
+        run.permit["executable_sha256"] = None
+    elif fixture == "token":
+        stop = run.stops[0]
+        stop["menu"][0]["source"] = ref(500)
+        stop["refs"][0] = reference("menu", 0, "source", 500, "Token", "Live")
+        stop["cards"] = sorted(stop["cards"] + ["Token"])
+    elif fixture == "group":
+        run.ledger[-1]["decision"]["substeps"] = 2
+        run.ledger[-1]["after"]["physical_decisions"] = 3
+        run.games[0]["counters"]["physical_decisions"] = 3
+        run.stops[0]["decision"].update(substep=1, substeps=2, physical_decision=3)
+    elif fixture == "initial":
+        run.stops[0]["decision"]["substeps"] = 2
+    elif fixture == "drawn":
+        stop = run.stops[0]
+        stop["stage"] = "draw"
+        stop["choices"]["submitted"] = None
+        stop["last_applied"] = stop["last_sourced"] = dict(state="none")
+    elif fixture == "terminal_limit":
+        run.stops[0]["decision"] = run.stops[0]["decision"].copy()
+    elif fixture == "sourced":
+        stop = run.stops[0]
+        stop["last_applied"] = dict(stop["last_applied"], source=stop["last_applied"]["source"].copy())
+    return run

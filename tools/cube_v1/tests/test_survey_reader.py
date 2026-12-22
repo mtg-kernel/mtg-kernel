@@ -1,5 +1,7 @@
 import copy
 import json
+import os
+import stat
 import subprocess
 import sys
 import tempfile
@@ -98,7 +100,9 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(self.check_runs(runs, mode="survey")["names"], {"last_applied": []})
         for run in runs:
             run.rules.update(status="draft", approval_sha256=None)
-        self.check_runs(runs, ["mismatch"] * 4, "survey")
+        refused = self.check_runs(runs, ["mismatch"] * 4, "survey")
+        self.assertEqual(refused["width"], 1)
+        self.assertEqual(refused["rules"]["status"], "draft")
 
     def test_applied_names_and_repeat_exclusion(self):
         runs = self.batch(kinds=("terminal_halted",), steps=3)
@@ -399,3 +403,223 @@ class ReaderTests(unittest.TestCase):
         obj = self.check_specs(specs, ["file_set"], "survey")
         self.assertIsNone(obj["width"])
         self.assertEqual(obj["runs"][-1], summary)
+
+    @staticmethod
+    def damages():
+        # Fixture, file and field path, replacement, exact refusal code.
+        bad_sha = "b" * 64
+        approval = dict(name="test", sha256=synth.DUMMY)
+        halted = dict(classification="halted", outcome="halted", code="fail_closed",
+                      winner=None, reward=[0, 0], reason="fail_closed:test")
+        natural_end = dict(classification="natural", outcome="draw", code="natural_game_over",
+                           winner=None, reward=[0, 0], reason="ok")
+
+        def extra(obj):
+            return dict(obj, extra=True)
+
+        return [
+            ("natural", "checks.decks_sha256", bad_sha, "digest"),
+            ("natural", "checks.games", True, "format"),
+            ("natural", "checks.pool_sha256", bad_sha, "digest"),
+            ("natural", "checks.pool.rows", lambda rows: rows[:-1], "game"),
+            ("natural", "deal.approvals", [approval | dict(extra=1)], "format"),
+            ("natural", "deal.approvals", [approval | dict(name=1)], "format"),
+            ("confirmation", "deal.approvals", [], "format"),
+            ("natural", "deal.max_physical_decisions", 3, "ledger"),
+            ("natural", "deal.max_policy_steps", 3, "ledger"),
+            ("confirmation", "deal.purpose", "survey", "mismatch"),
+            ("known", "deal.purpose", "confirmation", "lock"),
+            ("draft", "deal.purpose", "confirmation", "mismatch"),
+            ("natural", "exit.exit_code", False, "format"),
+            ("natural", "exit.permit_sha256", bad_sha, "digest"),
+            ("natural", "exit.schema", 1, "format"),
+            ("natural", "finished.files", lambda rows: rows[::-1], "file_set"),
+            ("natural", "finished.files.0.sha256", bad_sha, "digest"),
+            ("natural", "finished.files.2", extra, "format"),
+            ("natural", "finished.files.4.bytes", 1, "digest"),
+            ("natural", "finished.files.4.bytes", None, "format"),
+            ("natural", "finished.files.5.bytes", 0, "digest"),
+            ("natural", "finished.files.5.sha256", bad_sha, "digest"),
+            ("natural", "finished.schema", 1, "format"),
+            ("empty", "games.0.class", "natural", "class"),
+            ("natural", "games.0.counters.policy_steps", 3, "game"),
+            ("refusal_other", "games.0.ending", halted, "class"),
+            ("terminal_limit", "games.0.ending", natural_end, "class"),
+            ("step_error", "games.0.ending", natural_end, "class"),
+            ("terminal_halted", "games.0.ending.reason", "halted", "class"),
+            ("broken_ending", "games.0.ending.reason", 1, "format"),
+            ("natural", "games.0.ending.reward.0", 0, "class"),
+            ("step_error", "games.0.episode", "", "game"),
+            ("step_error", "games.0.index", False, "format"),
+            ("step_error", "games.0.ledger_sha256", bad_sha, "digest"),
+            ("narrow", "games.0.opening", None, "game"),
+            ("step_error", "games.0.opening", extra, "format"),
+            ("step_error", "games.0.opening.cube_actions", 1, "format"),
+            ("step_error", "games.0.opening.cube_actions", False, "game"),
+            ("step_error", "games.0.opening.first_turn", None, "game"),
+            ("broken_check", "games.0.opening.first_turn", 1, "format"),
+            ("broken_check", "games.0.opening.library_sha256", 1, "format"),
+            ("broken_check", "games.0.opening.mulligan_modes", {"a": 1, "b": 2}, "format"),
+            ("broken_check", "games.0.opening.mulligan_modes", [], "format"),
+            ("broken_check", "games.0.opening.mulligan_modes.0", 1, "format"),
+            ("step_error", "games.0.opening.mulligan_modes.0", "", "game"),
+            ("broken_check", "games.0.opening.pregame_decisions", [], "format"),
+            ("broken_check", "games.0.opening.pregame_decisions.1", -1, "format"),
+            ("terminal_halted", "games.0.starting_player", False, "format"),
+            ("natural", "gaps.partial", {}, "format"),
+            ("natural", "gaps.schema", "bad", "format"),
+            ("natural", "ids.cards.0.has_definition", 1, "format"),
+            ("natural", "ids.cards.14.card_id", 100, "format"),
+            ("natural", "ids.schema", "bad", "format"),
+            ("step_error", "ledger.0", extra, "format"),
+            ("step_error", "ledger.0.after", extra, "format"),
+            ("natural", "ledger.0.after.physical_decisions", 0, "ledger"),
+            ("step_error", "ledger.0.after.physical_decisions", True, "format"),
+            ("step_error", "ledger.0.after.policy_steps", True, "format"),
+            ("step_error", "ledger.0.choices.drawn", False, "format"),
+            ("initial", "stops.0.decision.substep", 1, "ledger"),
+            ("natural", "ledger.0.pairs", {}, "format"),
+            ("natural", "ledger.0.pairs", [1], "ledger"),
+            ("step_error", "ledger.0.policy_choice", -1, "format"),
+            ("terminal_halted", "ledger.1.choices", lambda d: dict(drawn=0, confirmed=0), "format"),
+            ("natural", "ledger.1.decision.physical_decision", True, "format"),
+            ("group", "stops.0.decision.substep", 0, "ledger"),
+            ("group", "stops.0.decision.substeps", 3, "ledger"),
+            ("natural", "ledger.2.decision.actor", "p0x", "ledger"),
+            ("natural", "ledger.2.decision.actor", "p1", "stream"),
+            ("natural", "ledger.2.decision.kind", 1, "ledger"),
+            ("natural", "ledger.2.menu.1.action_kind", "Pass", "ledger"),
+            ("natural", "ledger.2.menu.1.cost_targets.0.card_db_id", -1, "format"),
+            ("natural", "ledger.2.menu.1.source.arena_id", -1, "format"),
+            ("natural", "ledger.2.menu.1.source.owner", [], "format"),
+            ("natural", "ledger.2", lambda row: dict(row, shown=row["menu"]), "ledger"),
+            ("natural", "ledger.3.logit_bits", {}, "format"),
+            ("natural", "ledger.3.logit_bits", [], "ledger"),
+            ("natural", "ledger.3.menu.0.action_kind", 1, "format"),
+            ("natural", "list.cards.0.name", "Plains", "format"),
+            ("natural", "list.cards.0.name", 8, "format"),
+            ("natural", "list.cards.14.group", "Other", "format"),
+            ("natural", "list.cards.14.name", "Survey Blue Land 02", "format"),
+            ("natural", "list.schema", "bad", "format"),
+            ("natural", "permit.approvals", {}, "format"),
+            ("natural", "permit.executable_sha256", bad_sha, "digest"),
+            ("natural", "permit.out_dir", "./run", "format"),
+            ("natural", "permit.out_dir", "run\\sub", "format"),
+            ("natural", "permit.phase", "other", "format"),
+            ("natural", "permit.policy", extra, "format"),
+            ("natural", "permit.policy.feature_contract_digest", 1, "format"),
+            ("natural", "permit.policy.parameters_sha256", "bad", "format"),
+            ("natural", "permit.schema", 1, "format"),
+            ("natural", "permit.source_commit", 1, "format"),
+            ("natural", "permit.workers", True, "format"),
+            ("natural", "pool.schema", 1, "game"),
+            ("natural", "removals", ["unknown"], "format"),
+            ("natural", "rules.approval_sha256", 0, "format"),
+            ("natural", "rules.classes", lambda d: {k: v for k, v in d.items() if k != "panic"}, "format"),
+            ("natural", "rules.classes.broken_check", "stop", "format"),
+            ("natural", "rules.classes.panic", 1, "format"),
+            ("natural", "rules.final_count", 2, "count"),
+            ("natural", "rules.name_phases", [], "format"),
+            ("natural", "rules.repeats", -1, "format"),
+            ("natural", "rules.schema", 1, "format"),
+            ("natural", "rules.screen_count", 0, "format"),
+            ("natural", "rules.screen_workers", [2, 2], "format"),
+            ("natural", "rules.screen_workers", [], "format"),
+            ("natural", "rules.screen_workers.0", 0, "format"),
+            ("natural", "rules.status", "signed", "format"),
+            ("confirmation", "rules.status", "unknown", "format"),
+            ("unpinned", "started.executable_sha256", "bad", "format"),
+            ("natural", "started.inputs.gaps", bad_sha, "digest"),
+            ("natural", "started.kernel_carddb_hash", 1, "game"),
+            ("natural", "started.permit_sha256", bad_sha, "digest"),
+            ("natural", "started.policy.feature_contract_digest", 1, "game"),
+            ("natural", "started.schema", 1, "format"),
+            ("step_error", "stops.0", extra, "format"),
+            ("step_error", "stops.0.choices", extra, "format"),
+            ("step_error", "stops.0.choices.confirmed", "", "class"),
+            ("step_error", "stops.0.choices.drawn", False, "format"),
+            ("step_error", "stops.0.choices.submitted", False, "format"),
+            ("refusal_other", "stops.0.choices.submitted", 0, "class"),
+            ("refusal_other", "stops.0.decision", None, "class"),
+            ("step_error", "stops.0.decision", extra, "format"),
+            ("early", "stops.0.decision.revision", False, "format"),
+            ("terminal_limit", "stops.0.decision.step", 0, "class"),
+            ("step_error", "stops.0.decision.substep", False, "format"),
+            ("step_error", "stops.0.decision.substeps", True, "format"),
+            ("narrow", "stops.0.decision.width", True, "format"),
+            ("step_error", "stops.0.error", 1, "format"),
+            ("refusal_other", "stops.0.input_digest", 0, "format"),
+            ("panic", "stops.0.last_applied", dict(state="none"), "last_action"),
+            ("terminal_limit", "stops.0.last_applied.source", 0, "last_action"),
+            ("sourced", "stops.0.last_applied.source.live_name", "", "last_action"),
+            ("step_error", "stops.0.last_applied.step", 2, "last_action"),
+            ("terminal_limit", "stops.0.last_sourced.source", extra, "format"),
+            ("terminal_limit", "stops.0.last_sourced.source.id", 0, "last_action"),
+            ("no_refs", "stops.0.refs", {}, "format"),
+            ("step_error", "stops.0.refs", lambda rows: rows + rows[:1], "cards"),
+            ("token", "stops.0.refs.0.live_name", 1, "cards"),
+            ("token", "stops.0.refs.0.name", 1, "cards"),
+            ("refusal_other", "stops.0.refusal_kind", {}, "class"),
+            ("broken_check", "stops.0.seed", 9, "class"),
+            ("panic_draw", "stops.0.stage", 1, "class"),
+            ("drawn", "stops.0.stage", "step", "class"),
+            ("drawn", "stops.0.stage", "menu", "class"),
+            ("natural", "timing.elapsed_ns", -1, "format"),
+            ("natural", "timing.games", True, "format"),
+            ("natural", "timing.schema", 1, "format"),
+            ("natural", "timing.workers", True, "format"),
+            ("link", "deal.json", "symlink", "file_set"),
+            ("link", "run", "symlink", "file_set"),
+            ("folder", "run/extra", "add file", "file_set"),
+            ("survey", "permit.json", "two finals", "count"),
+            ("survey", "permit.json", "missing screen", "count"),
+            ("survey", "repeat/deal.json", "different deal", "mismatch"),
+        ]
+
+    def test_damage_table(self):
+        for fixture, target, change, code in self.damages():
+            with self.subTest(fixture=fixture, target=target, change=change):
+                if fixture in ("link", "folder"):
+                    self.check_folder_damage(fixture, target, code)
+                    continue
+                if fixture == "survey":
+                    self.check_set_damage(change, code)
+                    continue
+                with patch.object(c, "BOUNDARY", 900 if fixture in ("confirmation", "draft", "known") else 5000), \
+                        patch.object(c, "KNOWN", {1000} if fixture == "known" else {5100}):
+                    run = synth.damage_fixture(self.root, fixture)
+                    result = self.check_specs([run.damaged(target, change)], [code])
+                    if target in ("list.cards.0.name", "list.cards.14.name"):
+                        expected = "expected text" if type(change) is int else "card names"
+                        self.assertEqual(result["reasons"][0]["detail"], expected)
+
+    def check_folder_damage(self, fixture, target, code):
+        run = synth.Run(self.root)
+        specs = [run.write()]
+        path = run.root / target
+        if fixture == "folder":
+            path.touch()
+            self.check_specs(specs, [code])
+            path.unlink()
+            return
+
+        # Simulate metadata on machines without link privileges.
+        original = Path.lstat
+
+        def metadata(item):
+            if item == path:
+                return os.stat_result((stat.S_IFLNK,) + (0,) * 9)
+            return original(item)
+
+        with patch.object(Path, "lstat", metadata):
+            self.check_specs(specs, [code])
+
+    def check_set_damage(self, change, code):
+        runs = self.batch()
+        if change == "two finals":
+            runs.append(synth.Run(self.root, "extra", offset=6))
+        elif change == "missing screen":
+            del runs[0]
+        else:
+            runs[2] = synth.Run(self.root, "different", phase="repeat", offset=1)
+        self.check_runs(runs, [code], "survey")

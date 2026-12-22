@@ -64,7 +64,7 @@ def validate_rules(rules):
         number(rules[key], 1, 100000)
 
 
-def run_inputs(path, permit, folder):
+def run_inputs(path, permit):
     keys(permit, "deal pool decks rules phase workers source_commit executable_sha256 policy "
          "approvals out_dir", "permit")
     paths = {k: c.reference(path.parent, permit[k]) for k in ("deal", "pool", "decks", "rules")}
@@ -83,12 +83,11 @@ def run_inputs(path, permit, folder):
     number(permit["workers"], 1, 1 if phase == "repeat" else 64)
     rules = c.read(paths["rules"], permit["rules"]["sha256"])
     validate_rules(rules)
-    check(rehearsal or rules["status"] == "signed", "mismatch", "draft outside rehearsal")
     count = rules["final_count" if phase == "final" else "screen_count"]
     check(data.deal["count"] == count, "count", "deal size")
     pool = c.read(paths["pool"], permit["pool"]["sha256"])
     same(pool, data.pool, "game", "pool differs from inputs")
-    return permit, paths, folder, data, rules
+    return paths, data, rules
 
 
 def manifest(folder):
@@ -327,6 +326,7 @@ def names_for(record, ident, lookup, code):
     name, live = record["name"], record["live_name"]
     check(name is None or type(name) is str, code, "name type")
     check(live is None or type(live) is str, code, "live_name type")
+    # A missing last-action name is a void reason under section 8.2.
     if name is not None or code != "last_action":
         check(ident not in lookup or name == lookup[ident], code, "ID name")
     return name, live
@@ -598,7 +598,8 @@ class Run:
             if type(workers) is int and 1 <= workers <= 64:
                 self.summary["workers"] = workers
             self.run_folder = c.relative(path.parent, permit["out_dir"])
-        permit, paths, folder, data, self.rules = run_inputs(path, permit, self.run_folder)
+        paths, data, self.rules = run_inputs(path, permit)
+        folder = self.run_folder
         self.phase = permit["phase"]
         if self.phase in collect_phases:
             self.collect = True
@@ -607,6 +608,8 @@ class Run:
         self.folder = folder.resolve()
         self.deal = deal = data.deal
         self.purpose = deal["purpose"]
+        self.require(self.purpose == "rehearsal" or self.rules["status"] == "signed",
+                     "mismatch", "draft outside rehearsal")
         self.list_names = data.names
         self.rules_info = dict(sha256=permit["rules"]["sha256"], status=self.rules["status"])
         self.count = 1 if self.phase == "repeat" else deal["count"]
