@@ -584,22 +584,37 @@ LIBRARY_BLOCKS = tuple(zip(LIBRARY_JOBS, LIBRARY_JOBS[1:] + (LINUX_LIBRARY_JOBS[
 LINUX_LIBRARY_BLOCKS = tuple(zip(LINUX_LIBRARY_JOBS, LINUX_LIBRARY_JOBS[1:] + ("python-env-build",)))
 
 
-NEEDS_SERVERS = re.compile(r"\bcargo(?:\.exe)?\s+(?!\s|--version\b|>)|/release/| --bin | --test | --example "
-                           r"|run_rust_integration_tests")
+# The steps of rust-limited-groups that also run in the groups without the servers. A step belongs here only if it
+# starts no server and lets Cargo build nothing.
+WITHOUT_SERVERS = {
+    "Use Git Bash for bash steps on Windows", "Point Windows TEMP and TMP at runner.temp",
+    "Point hosted Windows TEMP and TMP at a local fixed NTFS folder", "Check out repository",
+    "Add swap space for Limited-only default-library builds", "Guard the hosted Linux runner's memory",
+    "Prepare the self-hosted runner", "Give the Windows compiler a faster heap",
+    "Install pinned Rust in a fresh toolchain directory", "Set up pinned Python for grouped Rust filters",
+    "Use the runner's persistent target directory", "Cache cargo registry", "Download the shared Limited build",
+    "Unpack the shared Limited build as current output", "Validate complete current mixed model and Human subtrees",
+    "Validate Drakuseth attack and retain its actual event sample", "Retain actual Drakuseth event sample",
+    "Download the default-feature library case list", "Validate every other Limited-only library case",
+    "Validate the shared library cases under Limited", "Report the hosted Linux runner's memory use"}
+STARTS_SERVERS = re.compile(r"\bcargo(?:\.exe)?\s+(?!\s|>|--version\b|metadata\b)|/release\b|\bkernel_limited_| --bin | --test "
+                            r"| --example |run_rust_integration_tests")
 
 
-def without_their_servers(steps, groups):
-    """The steps that need the Limited servers but do not require one of the groups that have them. The condition
-    must be a plain chain of && (no ||, no grouping) with matrix.group == '...' in it. Then nothing else in it can
-    let the step run in another group."""
-    wanted, wrong = {f"matrix.group == '{group}'" for group in groups}, []
-    for step in steps:
-        commands = re.sub(r"^(?:\s*#|(?:        )?name: ).*$", "", step, flags=re.MULTILINE)
-        condition = re.search(r"^(?:        )?if: (?:\$\{\{ )?(.+?)(?: \}\})?$", step, re.MULTILINE)
-        parts = condition[1].split(" && ") if condition and not re.search(r"\|\||(?<!\w)\(", condition[1]) else []
-        if NEEDS_SERVERS.search(commands) and not wanted & set(parts):
-            wrong.append(step.split("\n", 1)[0])
-    return wrong
+def servers_missing(step, groups):
+    """What is wrong with a step, given the groups that have the servers, or None. Its condition can require one of
+    them: a chain of && with matrix.group == '...' as one link and no ||. Otherwise it must do without servers."""
+    condition = re.search(r"^(?:        )?if: (?:\$\{\{ )?(.+?)(?: \}\})?$", step, re.MULTILINE)
+    links = condition[1].split(" && ") if condition else []
+    chain = "||" not in "".join(links) and all(link.count("(") == link.count(")") for link in links)
+    if chain and {f"matrix.group == '{group}'" for group in groups} & set(links):
+        return None
+    name = re.search(r"^(?:        )?name: (.+)$", step, re.MULTILINE)
+    if not name or name[1] not in WITHOUT_SERVERS:
+        return "runs in groups without the servers and is not in WITHOUT_SERVERS"
+    if STARTS_SERVERS.search(re.sub(r"^(?:\s*#|(?:        )?name: ).*$", "", step, flags=re.MULTILINE)):
+        return "is in WITHOUT_SERVERS and starts a server or a build"
+    return None
 
 
 class MatrixTests(unittest.TestCase):
@@ -1273,23 +1288,24 @@ class MatrixTests(unittest.TestCase):
                 alone = group.startswith(tests_only)
                 self.assertEqual(filled(pattern, group), "limited-build-ubuntu-24.04-" + "tests-" * alone + "*")
                 self.assertEqual(filled(parts, group), "tests" if alone else "binaries tests")
-        # The other groups must do without them.
         with_servers = [group for group in matrix_groups(limited) if not group.startswith(tests_only)]
-        self.assertEqual(without_their_servers(steps, with_servers), [])
-        self.assertGreater(len(without_their_servers(steps, [])), 5)
+        for step, first_line in zip(steps, first_lines):
+            with self.subTest(step=first_line):
+                self.assertIsNone(servers_missing(step, with_servers))
+        names = re.findall(r"^      - name: (.+)$", limited, re.MULTILINE)
+        self.assertEqual(WITHOUT_SERVERS - set(names), set())
         for step, right in (
-                ("run: cargo build --bin kernel_limited_env", False), ("run: cargo +stable build", False),
-                ("name: New\n        if: matrix.group != 'limited'\n        run: cargo build", False),
-                ("name: New\n        if: matrix.group == 'limited' || vars.MORE\n        run: cargo build", False),
-                ("name: New\n        if: ${{ !(always() && matrix.group == 'limited' && vars.MORE) }}\n"
-                 "        run: cargo build", False),
-                ("name: New\n        if: contains(fromJSON('[\"push\"]'), github.event_name) && "
-                 "startsWith(matrix.group, 'limited-model')\n        run: cargo build", False),
-                ("if: matrix.group == 'limited-model'\n        run: target/release/kernel_limited_env", False),
-                ("if: ${{ !cancelled() && matrix.group == 'limited-v5' }}\n        run: cargo build", True),
-                ("name: Show the cargo version\n        run: cargo --version", True)):
+                ("run: python python/tools/new_check.py", False), ("name: New\n        run: cargo --version", False),
+                ("name: New\n        if: matrix.group != 'limited'", False),
+                ("name: New\n        if: matrix.group == 'limited' || vars.MORE", False),
+                ("name: New\n        if: ${{ !(always() && matrix.group == 'limited' && vars.MORE) }}", False),
+                ("name: New\n        if: matrix.group == 'limited-model'", False),
+                ("name: Check out repository\n        run: cd target/release && ./server", False),
+                ("name: Check out repository\n        run: cargo +stable build", False),
+                ("name: Check out repository\n        run: cargo metadata --no-deps", True),
+                ("name: New\n        if: ${{ !cancelled() && matrix.group == 'limited-v5' }}\n        run: cargo build", True)):
             with self.subTest(step=step):
-                self.assertEqual(without_their_servers([step], with_servers) == [], right)
+                self.assertEqual(servers_missing(step, with_servers) is None, right)
 
     def test_the_budget_step_knows_exactly_the_pull_request_windows_groups(self):
         block = job_block("rust-test-groups", "limited-build")
