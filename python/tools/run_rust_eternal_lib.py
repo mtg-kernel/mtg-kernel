@@ -203,7 +203,8 @@ def inventory(root: Path, system: str) -> None:
     try:
         listed = json.loads((latest(root, "build") / "listed.json").read_text())
         rest = latest(root, "eternal-rest")
-        named = (latest(root, "eternal") / "executed.txt").read_text(encoding="utf-8").splitlines()
+        named = [name for group in ("eternal", "eternal-cube")
+                 for name in (latest(root, group) / "executed.txt").read_text(encoding="utf-8").splitlines()]
         other = json.loads((rest / "other.json").read_text())
         extra = (rest / "extra.txt").read_text(encoding="utf-8").splitlines()
         if system == "Linux":
