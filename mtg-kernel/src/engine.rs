@@ -21308,12 +21308,6 @@ fn mana_payment_with_room<'a>(
         };
         incoming[color.pool_index()] = usize::from(amount);
     }
-    let made = incoming.iter().sum::<usize>();
-    // Mana that nothing makes triggers nothing (106.12a). The menu for
-    // replaced mana checks its own output.
-    if made == 0 || tap_output_will_be_replaced(state, source, ability.cost, made >= 2) {
-        return Some(usual);
-    }
     let floating = state.players[player.index()].mana_pool;
     let cap = usize::from(u8::MAX);
     // Each permanent adds at most one mana to each tap. With that much room,
@@ -21323,6 +21317,12 @@ fn mana_payment_with_room<'a>(
         usize::from(floating[index]) + usize::from(usual.surplus[index]) + incoming[index] + most
             <= cap
     }) {
+        return Some(usual);
+    }
+    let made = incoming.iter().sum::<usize>();
+    // Mana that nothing makes triggers nothing (106.12a). The menu for
+    // replaced mana checks its own output.
+    if made == 0 || tap_output_will_be_replaced(state, source, ability.cost, made >= 2) {
         return Some(usual);
     }
     #[cfg(feature = "eternal-fixtures")]
