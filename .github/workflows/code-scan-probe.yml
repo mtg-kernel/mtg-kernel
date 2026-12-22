@@ -1,0 +1,51 @@
+name: Rust extraction and type inference probe
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/code-scan-probe.yml
+      - tools/ci/code_scan_probe.py
+
+permissions:
+  contents: read
+
+jobs:
+  measure:
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    strategy:
+      fail-fast: false
+      matrix:
+        variant: [base, defaults, no-test-cfg, paths, combined]
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - name: Measure Rust diagnostics
+        timeout-minutes: 165
+        run: python3 -u tools/ci/code_scan_probe.py measure ${{ matrix.variant }} "$RUNNER_TEMP/probe"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        if: always()
+        with:
+          name: rust-timing-${{ matrix.variant }}
+          path: ${{ runner.temp }}/probe/*.json
+          if-no-files-found: error
+          retention-days: 7
+
+  compare:
+    if: always()
+    needs: measure
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: rust-timing-*
+          path: ${{ runner.temp }}/results
+          merge-multiple: true
+      - run: python3 tools/ci/code_scan_probe.py compare "$RUNNER_TEMP/results"
