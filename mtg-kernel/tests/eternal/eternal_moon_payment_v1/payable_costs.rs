@@ -609,3 +609,165 @@ fn issue1431_polukranos_can_tap_mana_vault_before_a_full_workshop() {
         }
     }
 }
+
+#[test]
+fn issue1440_cookie_pays_everything_with_academys_blue_under_lattice() {
+    use mtg_kernel::card_def::CardType;
+    let cost = mana::Cost {
+        pips: &[mana::Pip::Colored(G)],
+        generic: 2,
+        x_count: 0,
+    };
+    for actor in [P0, P1] {
+        let (mut state, cookie, food) = cookie_and_food(actor);
+        put(&mut state, actor, "Mycosynth Lattice", Zone::Battlefield);
+        let academy = put(&mut state, actor, "Tolarian Academy", Zone::Battlefield);
+        enchant_with_abundant_growth(&mut state, actor, academy);
+        let life = state.players[actor.index()].life;
+        from_priority(state, actor, |game, start| {
+            // All five permanents are artifacts. Blue can pay for green, but
+            // no mana here can pay a colorless symbol.
+            let plan = mana::PaymentPlan {
+                taps: vec![(academy, U)],
+                surplus: [0, 4, 0, 0, 0, 0],
+                pool_used: [0, 2, 0, 0, 0, 0],
+                ..Default::default()
+            };
+            check_quotes(&cost, actor, game, false, Some(&plan));
+            let colorless = mana::Cost {
+                pips: &[mana::Pip::Colored(C)],
+                ..cost
+            };
+            check_quotes(&colorless, actor, game, false, None);
+            assert!(first_ability_offered(game, cookie));
+            act(game, Action::ActivateAbility(cookie, 0));
+            assert!(matches!(
+                next(game),
+                Decision::ChooseTargets { player, spell, .. }
+                    if player == actor && spell == cookie
+            ));
+            let mut loaded = reload_mana_game(game);
+            for branch in [&mut *game, &mut loaded] {
+                act(branch, Action::ChooseTarget(Target::Object(food)));
+                assert!(matches!(next(branch), Decision::CastSpellOrPass { .. }));
+                assert_eq!(branch.stack.len(), 1);
+                assert_eq!(branch.stack[0].source, cookie);
+                assert_eq!(
+                    payment_events(branch, start),
+                    [
+                        CommittedEvent::Tap { object: academy },
+                        added(actor, U),
+                        CommittedEvent::ManaAdded {
+                            player: actor,
+                            colors: vec![U; 4],
+                        },
+                    ]
+                );
+                settled(branch);
+                assert!(engine::object_has_type(branch, food, CardType::Creature));
+                assert_eq!(engine::effective_power(branch, food), 4);
+                assert_eq!(engine::effective_toughness(branch, food), 4);
+                let paid = &branch.players[actor.index()];
+                assert_eq!(paid.mana_pool, [0, 2, 0, 0, 0, 0]);
+                assert_eq!(paid.life, life);
+            }
+            assert_eq!(*game, loaded);
+        });
+    }
+}
+
+#[test]
+fn issue1440_taxed_figure_pays_its_hybrid_with_forest_and_saves_academy() {
+    use mtg_kernel::card_def::Subtype;
+    for actor in [P0, P1] {
+        for (taxed, forest_first, enchanted) in [
+            (true, false, true),
+            (true, true, true),
+            (true, false, false),
+            (false, false, true),
+        ] {
+            let opponent = actor.opponent();
+            let mut state = game(if taxed { opponent } else { actor });
+            if taxed {
+                name_source(
+                    &mut state,
+                    opponent,
+                    "Anointed Peacekeeper",
+                    "Figure of Fable",
+                );
+                pass_until(&mut state, |state| {
+                    state.active_player == actor && state.step == Step::Main1
+                });
+            }
+            let figure = put(&mut state, actor, "Figure of Fable", Zone::Battlefield);
+            for _ in 0..2 {
+                put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+            }
+            let mut lands = ["Tolarian Academy", "Forest"];
+            if forest_first {
+                lands.reverse();
+            }
+            let mut lands = lands.map(|name| put(&mut state, actor, name, Zone::Battlefield));
+            if forest_first {
+                lands.reverse();
+            }
+            let [academy, forest] = lands;
+            if enchanted {
+                enchant_with_abundant_growth(&mut state, actor, academy);
+            }
+            let life = state.players[actor.index()].life;
+            from_priority(state, actor, |game, start| {
+                let cost = mana::Cost {
+                    pips: &[mana::Pip::Hybrid(G, W)],
+                    generic: if taxed { 2 } else { 0 },
+                    x_count: 0,
+                };
+                let (plan, events) = if taxed {
+                    (
+                        mana::PaymentPlan {
+                            taps: vec![(forest, G), (academy, U)],
+                            extra_spent: vec![(academy, 1)],
+                            ..Default::default()
+                        },
+                        vec![
+                            CommittedEvent::Tap { object: forest },
+                            added(actor, G),
+                            CommittedEvent::Tap { object: academy },
+                            CommittedEvent::ManaAdded {
+                                player: actor,
+                                colors: vec![U, U],
+                            },
+                        ],
+                    )
+                } else {
+                    // The first matching grant still pays without the tax.
+                    (
+                        mana::PaymentPlan {
+                            taps: vec![(academy, G)],
+                            granted_taps: vec![academy],
+                            ..Default::default()
+                        },
+                        vec![CommittedEvent::Tap { object: academy }, added(actor, G)],
+                    )
+                };
+                check_quotes(&cost, actor, game, false, Some(&plan));
+                assert!(first_ability_offered(game, figure));
+                act(game, Action::ActivateAbility(figure, 0));
+                assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+                assert_eq!(game.stack.len(), 1);
+                assert_eq!(game.stack[0].source, figure);
+                assert_eq!(payment_events(game, start), events);
+                assert_eq!(game.objects.get(forest).tapped, taxed);
+                let paid = &game.players[actor.index()];
+                assert_eq!(paid.mana_pool, [0; 6]);
+                assert_eq!(paid.life, life);
+                settled(game);
+                assert_eq!(engine::effective_power(game, figure), 2);
+                assert_eq!(engine::effective_toughness(game, figure), 3);
+                for subtype in [Subtype::Kithkin, Subtype::Scout] {
+                    assert!(engine::has_effective_subtype(game, figure, subtype));
+                }
+            });
+        }
+    }
+}
