@@ -18,8 +18,8 @@ enum Expect {
     Right,
     /// Publish nothing, as without #1622.
     Refused,
-    /// Whether it can follow the card isn't the question here. If it
-    /// publishes a payload, the number must be right.
+    /// Whether it can follow the card isn't the question here. It publishes
+    /// the right number, or it refuses the game without #1622's mark too.
     RightIfAny,
 }
 
@@ -82,6 +82,17 @@ fn life(state: &GameState, player: PlayerId) -> i32 {
     state.players[player.index()].life
 }
 
+/// The same game as it was recorded before #1622.
+fn unmarked(state: &GameState) -> GameState {
+    let mut state = state.clone();
+    for row in state.stack.iter_mut() {
+        for paid in row.v4.paid_cost_refs.iter_mut() {
+            paid.face_down_v1 = FaceDownPaidV1::default();
+        }
+    }
+    state
+}
+
 /// Lets what waits on the stack resolve in the game itself, in a saved and
 /// reloaded copy, and in every export for both players. `player` must end
 /// with `expected` life each time.
@@ -110,7 +121,12 @@ fn check_life(
             ) {
                 (Expect::Right | Expect::RightIfAny, Ok(out)) => out,
                 (Expect::Refused | Expect::RightIfAny, Err(ExportErrorV1::Refused { .. })) => {
-                    continue
+                    let before = export(&token_input(&unmarked(state), viewer, lists));
+                    assert!(
+                        matches!(before, Err(ExportErrorV1::Refused { .. })),
+                        "{at}: only the mark makes this export refuse"
+                    );
+                    continue;
                 }
                 (wanted, result) => {
                     panic!("{at}: {wanted:?}, got {:?}", result.map(|out| out.sha256))
@@ -159,11 +175,15 @@ fn bloom_kin(state: &mut GameState, me: PlayerId, face_down: bool) -> ObjectId {
 }
 
 /// `me` casts Reckoner's Bargain and sacrifices Flourishing Bloom-Kin, which
-/// was face down or face up. The spell waits.
+/// was face down or face up. The spell waits. Face up, Bloom-Kin needs the
+/// Forest: it gets +1/+1 for each one and is 0/0 without.
 fn bargain(me: PlayerId, face_down: bool) -> (GameState, [Vec<u16>; 2], ObjectId) {
-    let mut cards = vec![DISGUISED, "Reckoner's Bargain"];
-    cards.extend(["Island"; 6]);
+    let mut cards = vec![DISGUISED, "Reckoner's Bargain", "Forest"];
+    cards.extend(["Island"; 5]);
     let (mut state, lists) = game(me, &cards);
+    let forest = hand_card(&state, me, def("Forest"));
+    act(&mut state, Action::PlayLand(forest)).unwrap();
+    drive(&mut state, |_, _| None);
     let paid = bloom_kin(&mut state, me, face_down);
     float(&mut state, me, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
     let spell = hand_card(&state, me, def(cards[1]));
@@ -259,16 +279,18 @@ fn issue1622_only_a_face_down_payment_changes_bytes_and_hash() {
             assert_eq!(paid.zone, Zone::Graveyard);
             assert_eq!(!paid.face_down_v1.is_empty(), face_down);
             let old = OldRecord::of(paid);
-            let mut bytes = serde_json::to_value(paid).unwrap();
+            let bytes = |record: &PaidCostRefV4| serde_json::to_vec(record).unwrap();
+            let old_bytes = serde_json::to_vec(&old).unwrap();
             assert_eq!(
-                serde_json::from_value::<OldRecord>(bytes.clone()).unwrap(),
+                serde_json::from_slice::<OldRecord>(&bytes(&paid)).unwrap(),
                 old
             );
+            assert_eq!(bytes(&paid) == old_bytes, !face_down);
             assert_eq!(hash_of(&paid) == hash_of(&old), !face_down);
             let with_mark = hash_of(&state);
             if face_down {
-                let mark = bytes.as_object_mut().unwrap().remove("face_down_v1");
-                assert_eq!(mark, Some(serde_json::Value::Bool(true)));
+                let written = serde_json::to_value(paid).unwrap();
+                assert_eq!(written["face_down_v1"], serde_json::Value::Bool(true));
                 let row = state.stack.last_mut().unwrap();
                 row.v4.paid_cost_refs[0].face_down_v1 = FaceDownPaidV1::default();
                 assert_ne!(
@@ -277,8 +299,8 @@ fn issue1622_only_a_face_down_payment_changes_bytes_and_hash() {
                     "the mark is in the state's hash"
                 );
                 assert_eq!(hash_of(&payment(&state)), hash_of(&old));
+                assert_eq!(bytes(&payment(&state)), old_bytes);
             }
-            assert_eq!(bytes, serde_json::to_value(&old).unwrap());
         }
     }
 }
@@ -353,10 +375,30 @@ fn issue1622_a_returned_face_down_permanent_is_not_marked() {
     }
 }
 
+/// Passes until `state` searches a library, and finds only `found` there.
+fn searching(state: &mut GameState, found: ObjectId) {
+    drive(state, |_, decision| match decision {
+        Decision::CastSpellOrPass { .. } => Some(Action::Pass),
+        Decision::ChooseEffectTargets { legal_targets, .. } => {
+            assert_eq!(*legal_targets, [Target::Object(found)]);
+            None
+        }
+        other => panic!("unexpected choice: {other:?}"),
+    });
+}
+
+/// Puts `found` onto the battlefield with the open search.
+fn find(state: &mut GameState, found: ObjectId) {
+    act(state, Action::ChooseEffectTarget(Target::Object(found))).unwrap();
+    drive(state, |_, _| None);
+    assert_eq!(state.objects.get(found).zone, Zone::Battlefield);
+}
+
 /// Repurposing Bay looks for mana value 1 more than the artifact it was paid
-/// with. Nothing makes a face-down permanent an artifact yet (#1563), so the
-/// mark is set by hand here. Without it, this is also the open search of an
-/// older save: it goes on with the number it stored.
+/// with. No card in a Standard build makes a face-down permanent an artifact,
+/// so the mark is set by hand here. Without it, this is also the open search
+/// of an older save: it goes on with the number it stored. The Eternal tests
+/// below pay with a real face-down artifact.
 #[test]
 fn issue1622_an_open_repurposing_bay_search_keeps_its_number() {
     for me in SEATS {
@@ -374,24 +416,12 @@ fn issue1622_an_open_repurposing_bay_search_keeps_its_number() {
             let row = state.stack.last_mut().unwrap();
             row.v4.paid_cost_refs[0].face_down_v1 = FaceDownPaidV1(face_down);
             let found = if face_down { one } else { two };
-            let searching = |state: &mut GameState| {
-                drive(state, |_, decision| match decision {
-                    Decision::CastSpellOrPass { .. } => Some(Action::Pass),
-                    Decision::ChooseEffectTargets { legal_targets, .. } => {
-                        assert_eq!(*legal_targets, [Target::Object(found)]);
-                        None
-                    }
-                    other => panic!("unexpected choice: {other:?}"),
-                });
-            };
-            searching(&mut state);
+            searching(&mut state, found);
             let mut saved: GameState =
                 serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-            searching(&mut saved);
+            searching(&mut saved, found);
             for mut game in [state, saved] {
-                act(&mut game, Action::ChooseEffectTarget(Target::Object(found))).unwrap();
-                drive(&mut game, |_, _| None);
-                assert_eq!(game.objects.get(found).zone, Zone::Battlefield);
+                find(&mut game, found);
             }
         }
     }
@@ -430,15 +460,7 @@ mod eternal {
         let attackers = bombardiers(&state, me);
         let ring = state.players[me.index()].library[0];
         assert_eq!(state.objects.get(ring).card_def, def("Sol Ring"));
-        let ProposedEvent::ZoneChange(mut entry) =
-            ProposedEvent::zone_change_to_battlefield_under_controller(ring, me)
-        else {
-            unreachable!("a zone change")
-        };
-        entry.battlefield_manifested_v1 = face_down;
-        propose_and_commit(&mut state, ProposedEvent::ZoneChange(entry));
-        let live = state.objects.get(ring);
-        assert_eq!(live.v4.face_down_v1.is_some(), face_down);
+        enter(&mut state, me, ring, face_down);
         let mut attacked = false;
         drive(&mut state, |_, decision| match decision {
             Decision::DeclareAttackers { .. } => {
@@ -454,6 +476,65 @@ mod eternal {
         pay(&mut state, ring, me.opponent());
         assert_eq!(!payment(&state).face_down_v1.is_empty(), face_down);
         (state, lists, ring)
+    }
+
+    /// Manifests `card`, or puts it onto the battlefield face up.
+    fn enter(state: &mut GameState, me: PlayerId, card: ObjectId, face_down: bool) {
+        let ProposedEvent::ZoneChange(mut entry) =
+            ProposedEvent::zone_change_to_battlefield_under_controller(card, me)
+        else {
+            unreachable!("a zone change")
+        };
+        entry.battlefield_manifested_v1 = face_down;
+        propose_and_commit(state, ProposedEvent::ZoneChange(entry));
+        let live = state.objects.get(card);
+        assert_eq!(live.zone, Zone::Battlefield);
+        assert_eq!(live.v4.face_down_v1.is_some(), face_down);
+    }
+
+    /// `me` pays for `source`'s ability with a Sol Ring, which was manifested
+    /// or is face up. Mycosynth Lattice makes the manifested one an artifact
+    /// too. The ability waits.
+    fn pay_with_ring(me: PlayerId, source: &str, face_down: bool) -> GameState {
+        let (mut state, _) = game(me, &["Island"; 5]);
+        put(&mut state, me, "Mycosynth Lattice", Zone::Battlefield);
+        let source = put(&mut state, me, source, Zone::Battlefield);
+        let ring = put(&mut state, me, "Sol Ring", Zone::Library);
+        enter(&mut state, me, ring, face_down);
+        float(&mut state, me, &[(ManaColor::W, 1), (ManaColor::U, 1)]);
+        drive(&mut state, |_, _| None);
+        act(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        pay(&mut state, ring, me);
+        assert_eq!(!payment(&state).face_down_v1.is_empty(), face_down);
+        state
+    }
+
+    /// Both cards look for mana value 1 more than the artifact they were paid
+    /// with: 1 for a face-down Sol Ring, 2 for a face-up one.
+    fn finds_one_more_than_the_ring(source: &str) {
+        for me in SEATS {
+            for face_down in [true, false] {
+                let mut state = pay_with_ring(me, source, face_down);
+                let [one, two] = ["Nihil Spellbomb", "Ichor Wellspring"]
+                    .map(|name| put(&mut state, me, name, Zone::Library));
+                let saved = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+                for mut game in [state, saved] {
+                    let found = if face_down { one } else { two };
+                    searching(&mut game, found);
+                    find(&mut game, found);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issue1622_oswald_counts_a_real_face_down_artifact_as_zero() {
+        finds_one_more_than_the_ring("Oswald Fiddlebender");
+    }
+
+    #[test]
+    fn issue1622_repurposing_bay_counts_a_real_face_down_artifact_as_zero() {
+        finds_one_more_than_the_ring("Repurposing Bay");
     }
 
     fn bombardiers(state: &GameState, me: PlayerId) -> Vec<ObjectId> {
