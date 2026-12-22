@@ -479,6 +479,69 @@ fn waiting_rats(active: PlayerId) -> (GameState, ObjectId, CardStableRefV1) {
     (state, rats, permanent)
 }
 
+/// `active` has Pyrogoyf and cast Nethergoyf, and both players cast Hallow on
+/// it. Pyrogoyf's ability waits, and lets Nethergoyf deal 1 damage to the
+/// opponent. Returns the game, Nethergoyf and the reference to it on the
+/// battlefield.
+fn waiting_goyf(active: PlayerId) -> (GameState, ObjectId, CardStableRefV1) {
+    let deck = [
+        "Pyrogoyf",
+        "Nethergoyf",
+        "Hallow",
+        "Snap",
+        "Brainstorm",
+        "Plains",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Forest",
+    ];
+    let mut state = board_with(active, deck);
+    state.players[active.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+    state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+    cast(&mut state, active, "Pyrogoyf", None);
+    // Its own arrival deals no damage, because every graveyard is empty.
+    aim_pyrogoyf(&mut state, active.opponent());
+    settle(&mut state, |_, decision| {
+        panic!("unexpected choice {decision:?}")
+    });
+
+    state.players[active.index()].mana_pool[ManaColor::B.pool_index()] = 1;
+    let goyf = cast(&mut state, active, "Nethergoyf", None);
+    shields(&mut state, goyf, &[active, active.opponent()]);
+    aim_pyrogoyf(&mut state, active.opponent());
+    let on_battlefield = state.objects.get(goyf);
+    assert_eq!(on_battlefield.zone, Zone::Battlefield);
+    let permanent = CardStableRefV1 {
+        arena_id: goyf.0,
+        card_db_id: on_battlefield.card_def,
+        owner: active.into(),
+        controller: active.into(),
+        zone: Zone::Battlefield,
+        zone_change_count: on_battlefield.zone_change_count,
+    };
+    (state, goyf, permanent)
+}
+
+/// Resolves the stack until Pyrogoyf triggers, and targets `player`.
+fn aim_pyrogoyf(state: &mut GameState, player: PlayerId) {
+    let target = Target::Player(player);
+    for _ in 0..10 {
+        match engine::advance_until_decision(state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&target));
+                act(state, Action::ChooseTarget(target));
+                engine::advance_until_decision(state);
+                assert_eq!(state.stack.len(), 1);
+                return;
+            }
+            Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+            other => panic!("unexpected decision {other:?}"),
+        }
+    }
+    panic!("Pyrogoyf never triggered");
+}
+
 /// Resolves the spell above the waiting ability. `pick` chooses a card when
 /// one is needed.
 fn resolve_spell(state: &mut GameState, pick: impl Fn(&[Target]) -> Target) {
@@ -499,24 +562,24 @@ fn resolve_spell(state: &mut GameState, pick: impl Fn(&[Target]) -> Target) {
     panic!("the spell never resolved");
 }
 
-/// `active` returns the Rats to their hand with Snap, and then casts
-/// Brainstorm. Only they know whether the Rats are one of the two cards that
-/// they put back.
-fn rats_go_to(state: &mut GameState, active: PlayerId, rats: ObjectId, zone: Zone) {
+/// `active` returns the creature to their hand with Snap, and then casts
+/// Brainstorm. Only they know whether it is one of the two cards that they
+/// put back.
+fn creature_goes_to(state: &mut GameState, active: PlayerId, creature: ObjectId, zone: Zone) {
     let pool = &mut state.players[active.index()].mana_pool;
     pool[ManaColor::U.pool_index()] = 2;
     pool[ManaColor::C.pool_index()] = 1;
-    cast(state, active, "Snap", Some(Target::Object(rats)));
+    cast(state, active, "Snap", Some(Target::Object(creature)));
     resolve_spell(state, |cards| panic!("unexpected choice {cards:?}"));
     cast(state, active, "Brainstorm", None);
     resolve_spell(state, |cards| {
-        let rats = Target::Object(rats);
-        if zone == Zone::Library && cards.contains(&rats) {
-            return rats;
+        let creature = Target::Object(creature);
+        if zone == Zone::Library && cards.contains(&creature) {
+            return creature;
         }
-        *cards.iter().find(|&&card| card != rats).unwrap()
+        *cards.iter().find(|&&card| card != creature).unwrap()
     });
-    assert_eq!(state.objects.get(rats).zone, zone);
+    assert_eq!(state.objects.get(creature).zone, zone);
 }
 
 /// Lets the ability resolve. Returns who was asked which Hallow prevents the
@@ -559,7 +622,7 @@ fn issue1777_hallow_answers_do_not_tell_where_the_source_went() {
     for active in SEATS {
         let [in_hand, in_library] = [Zone::Hand, Zone::Library].map(|zone| {
             let (mut state, rats, permanent) = waiting_rats(active);
-            rats_go_to(&mut state, active, rats, zone);
+            creature_goes_to(&mut state, active, rats, zone);
             let asked = prevention_choices(&mut state, active);
             let players: Vec<PlayerId> = asked.iter().map(|(player, _)| *player).collect();
             assert_eq!(players, [active, active.opponent()], "{zone:?}");
@@ -570,6 +633,26 @@ fn issue1777_hallow_answers_do_not_tell_where_the_source_went() {
                     "{player:?}, {zone:?}"
                 );
             }
+            asked
+        });
+        assert_eq!(in_hand, in_library, "{active:?}");
+    }
+}
+
+/// Pyrogoyf's ability lets another creature deal the damage. That creature
+/// isn't the source of any ability, and the answers name it the same way.
+#[test]
+fn issue1777_hallow_answers_do_not_tell_where_another_lhurgoyf_went() {
+    for active in SEATS {
+        let [in_hand, in_library] = [Zone::Hand, Zone::Library].map(|zone| {
+            let (mut state, goyf, permanent) = waiting_goyf(active);
+            creature_goes_to(&mut state, active, goyf, zone);
+            let asked = prevention_choices(&mut state, active);
+            let [(player, answers)] = &asked[..] else {
+                panic!("only one player is dealt damage: {asked:?}")
+            };
+            assert_eq!(*player, active.opponent(), "{zone:?}");
+            assert_eq!(sources(answers), [&permanent, &permanent], "{zone:?}");
             asked
         });
         assert_eq!(in_hand, in_library, "{active:?}");

@@ -8192,6 +8192,8 @@ fn feasible_core_policy_action_candidates_v5(
 /// - Any other ability's answers name a source in a public zone where it is.
 /// - A question that a later life of the same card asks isn't the ability's
 ///   ([`later_life_asks_v1`]). It names that card where it is.
+/// - The choice between prevention effects comes from no ability. It names a
+///   hidden source as it dealt the damage ([`name_damage_source_v1`]).
 ///
 /// This is for the public records only. The core rows keep the live reference,
 /// because FlatV1 and FlatV2 look the card up by it.
@@ -8202,19 +8204,19 @@ pub(crate) fn name_captured_source_v1<'a>(
     state: &GameState,
     rows: impl Iterator<Item = &'a mut ActionSemanticV1>,
 ) -> Result<()> {
-    let Some(ability) = state
-        .engine
-        .pending_effect
-        .as_ref()
-        .map(|pending| &pending.resolving_item)
-        .filter(|item| {
-            item.kind != StackItemKind::Spell
-                && (is_in_hidden_zone_v1(state, item.source)
-                    || item.inline_effect.as_ref().is_some_and(is_ward_payment_v1))
-        })
-    else {
-        return Ok(());
+    let Some(pending) = &state.engine.pending_effect else {
+        return name_damage_source_v1(state, rows);
     };
+    let ability = &pending.resolving_item;
+    if ability.kind == StackItemKind::Spell
+        || !(is_in_hidden_zone_v1(state, ability.source)
+            || ability
+                .inline_effect
+                .as_ref()
+                .is_some_and(is_ward_payment_v1))
+    {
+        return Ok(());
+    }
     let mut sources = rows
         .filter_map(effect_source_mut_v1)
         .filter(|source| source.arena_id == ability.source.0)
@@ -8227,6 +8229,70 @@ pub(crate) fn name_captured_source_v1<'a>(
         *source = captured.clone();
     }
     Ok(())
+}
+
+/// The same for the choice of what prevents damage first, such as one of two
+/// Hallows. That choice saves which object deals the damage. If the card is
+/// hidden now, the answers name it as that object.
+///
+/// A choice between two redirected sources isn't covered. It is asked in the
+/// name of the permanent that receives the damage.
+fn name_damage_source_v1<'a>(
+    state: &GameState,
+    rows: impl Iterator<Item = &'a mut ActionSemanticV1>,
+) -> Result<()> {
+    let Some(pending) = &state.engine.linked_aura_operation_v1.pending_hallow_v1 else {
+        return Ok(());
+    };
+    let link = pending.choice.source;
+    if pending.choice.redirect_sources.is_some() || !is_in_hidden_zone_v1(state, link.object) {
+        return Ok(());
+    }
+    let Some(captured) = captured_damage_source_v1(state, link)? else {
+        return Ok(());
+    };
+    for source in rows.filter_map(effect_source_mut_v1) {
+        if source.arena_id == captured.arena_id {
+            *source = captured.clone();
+        }
+    }
+    Ok(())
+}
+
+/// `link` as the resolving ability captured it, which is the uppermost one on
+/// the stack with that source. Another Lhurgoyf that Pyrogoyf lets deal damage
+/// isn't the source of an ability. Its record is kept when it leaves.
+fn captured_damage_source_v1(
+    state: &GameState,
+    link: crate::state::ObjectLinkV4,
+) -> Result<Option<CardStableRefV1>> {
+    for item in state.stack.iter().rev() {
+        if item.kind == StackItemKind::Spell || item.source != link.object {
+            continue;
+        }
+        let captured = stack_source_ref(state, item)?;
+        if captured.zone_change_count == link.zone_change_count {
+            return Ok(Some(captured));
+        }
+    }
+    let departed = state.eternal_v1.as_ref().and_then(|eternal| {
+        eternal
+            .c8c
+            .departed_lhurgoyfs
+            .iter()
+            .find(|departed| departed.link == link)
+    });
+    Ok(departed.map(|departed| {
+        let source = departed.facts.source;
+        CardStableRefV1 {
+            arena_id: link.object.0,
+            card_db_id: projected_card_def(state, link.object, link.zone_change_count),
+            owner: source.owner.into(),
+            controller: source.controller.into(),
+            zone: source.zone,
+            zone_change_count: link.zone_change_count,
+        }
+    }))
 }
 
 /// Whether the open question comes from what happens to `card` now, and not
