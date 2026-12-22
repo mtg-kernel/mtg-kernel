@@ -697,7 +697,7 @@ fn candidates_current_scope_inner_v68(
                         accept_fake,
                     )?
                 };
-                crate::rl::name_ward_source_as_triggered_v1(
+                crate::rl::name_captured_source_v1(
                     state,
                     old.iter_mut().map(|row| &mut row.semantic),
                 )?;

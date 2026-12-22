@@ -841,6 +841,40 @@ mod positions {
         panic!("never reached the expected position");
     }
 
+    /// `player` casts `name` at their next priority, and it resolves with
+    /// `picks` as its targets and choices, in order.
+    fn resolve(
+        state: &mut GameState,
+        player: PlayerId,
+        name: &str,
+        colorless: u8,
+        picks: &[ObjectId],
+    ) {
+        run_until(state, priority_for(player));
+        let spell = put(state, player, name, Zone::Hand);
+        pool(state, player, &[ManaColor::U], colorless);
+        act_and_reload(state, Action::CastSpell(spell));
+        let mut picks = picks.iter().map(|&pick| Target::Object(pick));
+        for _ in 0..20 {
+            let decision = next(state);
+            let resolved = state.objects.get(spell).zone != Zone::Stack;
+            let action = match decision {
+                Decision::CastSpellOrPass { .. } if resolved => {
+                    assert_eq!(picks.next(), None, "{name} never asked");
+                    return;
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseTargets { .. } => Action::ChooseTarget(picks.next().unwrap()),
+                Decision::ChooseEffectTargets { .. } => {
+                    Action::ChooseEffectTarget(picks.next().unwrap())
+                }
+                other => panic!("{name}: {other:?}"),
+            };
+            act_and_reload(state, action);
+        }
+        panic!("{name} never resolved");
+    }
+
     impl SquelcherWard {
         fn new(payer: PlayerId, squelchers: usize) -> Self {
             let mut state = game();
@@ -932,34 +966,6 @@ mod positions {
             ward
         }
 
-        /// `player` casts `name` at their next priority, and it resolves with
-        /// `picks` as its targets and choices, in order.
-        fn resolve(&mut self, player: PlayerId, name: &str, colorless: u8, picks: &[ObjectId]) {
-            run_until(&mut self.state, priority_for(player));
-            let spell = put(&mut self.state, player, name, Zone::Hand);
-            pool(&mut self.state, player, &[ManaColor::U], colorless);
-            act_and_reload(&mut self.state, Action::CastSpell(spell));
-            let mut picks = picks.iter().map(|&pick| Target::Object(pick));
-            for _ in 0..20 {
-                let decision = next(&mut self.state);
-                let resolved = self.state.objects.get(spell).zone != Zone::Stack;
-                let action = match decision {
-                    Decision::CastSpellOrPass { .. } if resolved => {
-                        assert_eq!(picks.next(), None, "{name} never asked");
-                        return;
-                    }
-                    Decision::CastSpellOrPass { .. } => Action::Pass,
-                    Decision::ChooseTargets { .. } => Action::ChooseTarget(picks.next().unwrap()),
-                    Decision::ChooseEffectTargets { .. } => {
-                        Action::ChooseEffectTarget(picks.next().unwrap())
-                    }
-                    other => panic!("{name}: {other:?}"),
-                };
-                act_and_reload(&mut self.state, action);
-            }
-            panic!("{name} never resolved");
-        }
-
         /// The ward payment, after the creature's owner answered with Snap on
         /// it and then Brainstorm. They put back an Island and, as only they
         /// know, either the creature or another Island.
@@ -967,7 +973,7 @@ mod positions {
             let mut ward = self.clone();
             let owner = ward.payer.opponent();
             let zone = |ward: &Self| ward.state.objects.get(ward.elves).zone;
-            ward.resolve(owner, "Snap", 1, &[self.elves]);
+            resolve(&mut ward.state, owner, "Snap", 1, &[self.elves]);
             assert_eq!(zone(&ward), Zone::Hand);
             let library = &ward.state.players[owner.index()].library;
             let (first, second) = (library[0], library[1]);
@@ -976,7 +982,7 @@ mod positions {
             } else {
                 (second, Zone::Hand)
             };
-            ward.resolve(owner, "Brainstorm", 0, &[first, last]);
+            resolve(&mut ward.state, owner, "Brainstorm", 0, &[first, last]);
             assert_eq!(zone(&ward), expected);
             run_until(&mut ward.state, |_, decision| {
                 matches!(
@@ -1596,6 +1602,379 @@ mod positions {
                         "{what}: {decision:?}"
                     );
                 }
+            }
+        }
+    }
+
+    // ---- Other choices an ability asks for (#1687) ------------------------------------
+
+    /// What the source's owner does after they returned it to their hand and
+    /// cast Brainstorm. They put back an Island and, as only they know, either
+    /// the source or another Island.
+    #[derive(Clone, Copy, Debug)]
+    enum Then {
+        Nothing,
+        /// They exile their hand face down and draw seven cards.
+        MemoryJar,
+    }
+
+    /// An ability of `source` waits on the stack, and `chooser` will answer
+    /// its choice. Another player owns `source`.
+    struct Waiting {
+        state: GameState,
+        source: ObjectId,
+        chooser: PlayerId,
+    }
+
+    impl Waiting {
+        /// Plays on until an ability of `source` waits and a player has
+        /// priority. Any target asked for is `target`.
+        fn new(mut state: GameState, source: ObjectId, chooser: PlayerId, target: Target) -> Self {
+            for _ in 0..60 {
+                let decision = next(&mut state);
+                let waits = state.stack.last().is_some_and(|item| {
+                    item.source == source && item.kind == StackItemKind::TriggeredAbility
+                });
+                let action = match decision {
+                    Decision::CastSpellOrPass { .. } if waits => {
+                        return Self {
+                            state,
+                            source,
+                            chooser,
+                        }
+                    }
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::ChooseTargets { .. } => Action::ChooseTarget(target),
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                    other => panic!("unexpected decision: {other:?}"),
+                };
+                act(&mut state, action);
+            }
+            panic!("the ability never triggered");
+        }
+
+        /// `chooser`'s choice, after the source's owner answered with `bounce`.
+        fn choice(&self, bounce: &str, then: Then, put_back: bool) -> GameState {
+            let mut state = self.state.clone();
+            let source = self.source;
+            let owner = state.objects.get(source).owner;
+            assert_ne!(owner, self.chooser);
+            let jar = put(&mut state, owner, "Memory Jar", Zone::Battlefield);
+            resolve(&mut state, owner, bounce, 1, &[source]);
+            assert_eq!(state.objects.get(source).zone, Zone::Hand);
+            let library = &state.players[owner.index()].library;
+            let (first, second) = (library[0], library[1]);
+            let last = if put_back { source } else { second };
+            resolve(&mut state, owner, "Brainstorm", 0, &[first, last]);
+            let mut zones = [Zone::Library, Zone::Hand];
+            if let Then::MemoryJar = then {
+                run_until(&mut state, priority_for(owner));
+                act(&mut state, Action::ActivateAbility(jar, 0));
+                run_until(&mut state, |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { .. })
+                        && state.stack.iter().all(|item| item.source != jar)
+                });
+                // The source is drawn again, or it is face down in exile.
+                zones = [Zone::Hand, Zone::Exile];
+            }
+            let zone = if put_back { zones[0] } else { zones[1] };
+            assert_eq!(state.objects.get(source).zone, zone);
+            self.play_to_choice(state)
+        }
+
+        /// Plays on to `chooser`'s choice. The other player's own choices,
+        /// such as a scry, take the first answer.
+        fn play_to_choice(&self, mut state: GameState) -> GameState {
+            for _ in 0..60 {
+                let action = match next(&mut state) {
+                    Decision::ChooseEffectOption { player, .. }
+                    | Decision::ChooseEffectTargets { player, .. }
+                    | Decision::ChooseEffectBoolean { player, .. }
+                        if player == self.chooser =>
+                    {
+                        return state;
+                    }
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::ChooseEffectTargets {
+                        can_finish: true, ..
+                    } => Action::FinishEffectSelection,
+                    Decision::ChooseEffectTargets { legal_targets, .. } => {
+                        Action::ChooseEffectTarget(legal_targets[0])
+                    }
+                    other => panic!("unexpected decision: {other:?}"),
+                };
+                act(&mut state, action);
+            }
+            panic!("{:?} was never asked", self.chooser);
+        }
+
+        /// The answers don't show where the source is. Each names it as it was
+        /// when its ability triggered.
+        fn check_answers_hide_the_source(mut self, bounce: &str) {
+            let shown = card_stable(&self.state, self.source);
+            assert_eq!(shown["zone"], json!(Zone::Battlefield));
+            for public_shroud in [true, false] {
+                self.state.public_shroud_v1 = public_shroud;
+                for then in [Then::Nothing, Then::MemoryJar] {
+                    let at = format!("{:?}, {then:?}, {public_shroud}", self.chooser);
+                    let [put_back, kept] = [true, false].map(|put_back| {
+                        let state = self.choice(bounce, then, put_back);
+                        records_and_reload(&state, self.chooser, &at)
+                    });
+                    assert_eq!(put_back, kept, "{at}");
+                    // Two answers or more, from each of the three functions.
+                    assert!(put_back.len() >= 6, "{at}: {put_back:?}");
+                    for record in &put_back {
+                        assert_eq!(record["semantic"]["source"], shown, "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    fn reload(state: &GameState) -> GameState {
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+    }
+
+    /// `player`'s answers, which are the same in a reload of the game.
+    fn records_and_reload(state: &GameState, player: PlayerId, at: &str) -> Vec<Value> {
+        let records = payment_records(state, player);
+        assert_eq!(payment_records(&reload(state), player), records, "{at}");
+        records
+    }
+
+    /// `active`'s first main phase. `chooser` has two creatures to choose from.
+    fn two_creatures(active: PlayerId, chooser: PlayerId) -> GameState {
+        let mut state = game();
+        state.active_player = active;
+        state.priority_player = active;
+        for _ in 0..2 {
+            put(&mut state, chooser, "Llanowar Elves", Zone::Battlefield);
+        }
+        state
+    }
+
+    /// `chooser`'s opponent casts `name`, whose trigger makes `chooser`
+    /// sacrifice a creature.
+    fn enters_and_asks(chooser: PlayerId, name: &str, black: usize, colorless: u8) -> Waiting {
+        let owner = chooser.opponent();
+        let mut state = two_creatures(owner, chooser);
+        let source = put(&mut state, owner, name, Zone::Hand);
+        pool(&mut state, owner, &vec![ManaColor::B; black], colorless);
+        act(&mut state, Action::CastSpell(source));
+        Waiting::new(state, source, chooser, Target::Player(chooser))
+    }
+
+    #[test]
+    fn issue1687_a_sacrifice_choice_hides_where_accursed_marauder_went() {
+        for chooser in [P0, P1] {
+            enters_and_asks(chooser, "Accursed Marauder", 1, 1)
+                .check_answers_hide_the_source("Snap");
+        }
+    }
+
+    #[test]
+    fn issue1687_a_sacrifice_choice_hides_where_archon_of_cruelty_went() {
+        for chooser in [P0, P1] {
+            enters_and_asks(chooser, "Archon of Cruelty", 2, 6)
+                .check_answers_hide_the_source("Snap");
+        }
+    }
+
+    /// `chooser` puts their opponent's `name` onto the battlefield with
+    /// Reanimate, so they control its ability but don't own the card.
+    fn reanimated(chooser: PlayerId, name: &str) -> Waiting {
+        let mut state = two_creatures(chooser, chooser);
+        let source = put(&mut state, chooser.opponent(), name, Zone::Graveyard);
+        let reanimate = put(&mut state, chooser, "Reanimate", Zone::Hand);
+        pool(&mut state, chooser, &[ManaColor::B], 0);
+        act(&mut state, Action::CastSpell(reanimate));
+        let waiting = Waiting::new(state, source, chooser, Target::Object(source));
+        assert_eq!(waiting.state.objects.get(source).controller, chooser);
+        waiting
+    }
+
+    #[test]
+    fn issue1687_a_reanimated_marauders_own_controller_cant_see_where_it_went() {
+        for chooser in [P0, P1] {
+            reanimated(chooser, "Accursed Marauder").check_answers_hide_the_source("Snap");
+        }
+    }
+
+    /// Delver asks its controller in their upkeep whether they reveal a card.
+    /// The variable-cast session doesn't show where Delver went either. The
+    /// human view has no text for this question.
+    #[test]
+    fn issue1687_a_yes_or_no_choice_hides_where_delver_of_secrets_went() {
+        for chooser in [P0, P1] {
+            let waiting = reanimated(chooser, "Delver of Secrets");
+            let shown = card_stable(&waiting.state, waiting.source);
+            let [put_back, kept] = [true, false].map(|put_back| {
+                let state = waiting.choice("Snap", Then::Nothing, put_back);
+                let (observation, answers, _) = session_view(&state, chooser);
+                let (again, same_answers, _) = session_view(&reload(&state), chooser);
+                assert_eq!((again, &same_answers), (observation.clone(), &answers));
+                (observation, answers)
+            });
+            assert_eq!(put_back, kept, "{chooser:?}");
+            let (_, answers) = put_back;
+            assert_eq!(answers.len(), 2, "{chooser:?}: {answers:?}");
+            for answer in &answers {
+                let source = &answer["semantic"]["action"]["source"];
+                assert_eq!(source, &shown, "{chooser:?}");
+            }
+            waiting.check_answers_hide_the_source("Snap");
+        }
+    }
+
+    /// Palantir asks whether its controller may draw, an option menu.
+    #[test]
+    fn issue1687_an_option_choice_hides_where_palantir_of_orthanc_went() {
+        for chooser in [P0, P1] {
+            let owner = chooser.opponent();
+            let mut state = game();
+            state.active_player = owner;
+            state.priority_player = owner;
+            let source = put(&mut state, owner, "Palantir of Orthanc", Zone::Battlefield);
+            Waiting::new(state, source, chooser, Target::Player(chooser))
+                .check_answers_hide_the_source("Echoing Truth");
+        }
+    }
+
+    /// Everyone sees where the source is, so its answers name it there.
+    #[test]
+    fn issue1687_a_source_in_a_public_zone_is_named_where_it_is() {
+        for chooser in [P0, P1] {
+            for zone in [Zone::Graveyard, Zone::Exile] {
+                let mut waiting = enters_and_asks(chooser, "Accursed Marauder", 1, 1);
+                let source = waiting.source;
+                propose_and_commit(&mut waiting.state, ProposedEvent::zone_change(source, zone));
+                let state = waiting.play_to_choice(waiting.state.clone());
+                let shown = card_stable(&state, source);
+                let records = records_and_reload(&state, chooser, &format!("{zone:?}"));
+                assert!(records.len() >= 6, "{zone:?}: {records:?}");
+                for record in &records {
+                    assert_eq!(record["semantic"]["source"], shown, "{zone:?}");
+                }
+            }
+        }
+    }
+
+    /// `owner`'s Metamorphosis Fanatic has the ability of Jace, Vryn's Prodigy
+    /// from Agatha's Soul Cauldron: draw a card, then discard a card. The
+    /// opponent answers it with Unexpectedly Absent, so it draws the Fanatic.
+    /// Stops where `owner` may reveal the Fanatic for its miracle, before the
+    /// discard.
+    fn fanatic_draws_itself(owner: PlayerId) -> (GameState, ObjectId, ObjectId) {
+        let opponent = owner.opponent();
+        let mut state = game();
+        state.active_player = opponent;
+        state.priority_player = opponent;
+        let cauldron = put(
+            &mut state,
+            owner,
+            "Agatha's Soul Cauldron",
+            Zone::Battlefield,
+        );
+        let fanatic = put(
+            &mut state,
+            owner,
+            "Metamorphosis Fanatic",
+            Zone::Battlefield,
+        );
+        // Another creature that could get the counter.
+        put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
+        let jace = put(&mut state, owner, "Jace, Vryn's Prodigy", Zone::Graveyard);
+        let island = put(&mut state, owner, "Island", Zone::Hand);
+        run_until(&mut state, priority_for(owner));
+        act(&mut state, Action::ActivateAbility(cauldron, 0));
+        settle_with(&mut state, &[jace, fanatic]);
+        assert_eq!(state.objects.get(jace).zone, Zone::Exile);
+
+        let decision = run_until(&mut state, priority_for(owner));
+        let Decision::CastSpellOrPass {
+            activatable_abilities,
+            ..
+        } = decision
+        else {
+            panic!("expected priority, got {decision:?}");
+        };
+        let borrowed: Vec<u8> = activatable_abilities
+            .iter()
+            .filter(|(source, _)| *source == fanatic)
+            .map(|&(_, index)| index)
+            .collect();
+        let [borrowed] = borrowed[..] else {
+            panic!("expected Jace's ability: {activatable_abilities:?}");
+        };
+        act(&mut state, Action::ActivateAbility(fanatic, borrowed));
+
+        // Two white mana pay for X = 0 only.
+        run_until(&mut state, priority_for(opponent));
+        let absent = put(&mut state, opponent, "Unexpectedly Absent", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::W; 2], 0);
+        act(&mut state, Action::CastSpell(absent));
+        let decision = next(&mut state);
+        assert!(
+            matches!(decision, Decision::ChooseTargets { .. }),
+            "{decision:?}"
+        );
+        act(&mut state, Action::ChooseTarget(Target::Object(fanatic)));
+        run_until(&mut state, |state, _| {
+            state.objects.get(absent).zone == Zone::Graveyard
+        });
+        assert_eq!(state.players[owner.index()].library[0], fanatic);
+
+        run_until(&mut state, |_, decision| {
+            matches!(decision, Decision::ChooseEffectOption { player, source, option_count: 2 }
+                if *player == owner && *source == fanatic)
+        });
+        let pending = state.engine.pending_effect.as_ref().unwrap();
+        assert_eq!(pending.resolving_item.source, fanatic);
+        (state, fanatic, island)
+    }
+
+    /// The Fanatic's own ability waits for its discard, but the miracle
+    /// question is about the card in hand. Both answers name that card.
+    #[test]
+    fn issue1687_a_miracle_reveal_names_the_card_that_its_own_ability_drew() {
+        for owner in [P0, P1] {
+            let (state, fanatic, island) = fanatic_draws_itself(owner);
+            let shown = card_stable(&state, fanatic);
+            assert_eq!(shown["zone"], json!(Zone::Hand));
+            assert_eq!(shown["zone_change_count"], 2);
+            let records = records_and_reload(&state, owner, &format!("{owner:?}"));
+            // Two answers from each of the three functions.
+            assert_eq!(records.len(), 6, "{owner:?}: {records:?}");
+            for (at, record) in records.iter().enumerate() {
+                assert_eq!(record["semantic"]["source"], shown, "{owner:?}");
+                assert_eq!(record["semantic"]["option_index"], at % 2, "{owner:?}");
+            }
+
+            // Option 1 reveals the card, and its miracle triggers.
+            for reveal in [0, 1] {
+                let at = format!("{owner:?}, option {reveal}");
+                let mut state = state.clone();
+                act_and_reload(&mut state, Action::ChooseEffectOption(reveal));
+                let decision = next(&mut state);
+                let Decision::Discard {
+                    player, choices, ..
+                } = decision
+                else {
+                    panic!("{at}: expected the discard, got {decision:?}");
+                };
+                assert_eq!(player, owner, "{at}");
+                assert!(choices.contains(&fanatic), "{at}: {choices:?}");
+                act_and_reload(&mut state, Action::Discard(vec![island]));
+                assert_eq!(state.objects.get(island).zone, Zone::Graveyard, "{at}");
+                assert_eq!(state.objects.get(fanatic).zone, Zone::Hand, "{at}");
+                let waiting: Vec<ObjectId> = state.stack.iter().map(|item| item.source).collect();
+                let miracle = if reveal == 1 {
+                    vec![fanatic]
+                } else {
+                    Vec::new()
+                };
+                assert_eq!(waiting, miracle, "{at}");
             }
         }
     }
