@@ -2560,11 +2560,10 @@ jobs:
       contents: read
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
-      COMPILED_STATE_PIECES: 4096
     outputs:
-      # The number of pieces if this build used a compiled state or left one;
-      # empty for an ordinary build. The parts need the same settings.
-      small_pieces: ${{ steps.pieces.outputs.units }}
+      # true if this build used a compiled state or left one, empty for an
+      # ordinary build. The parts need the same settings.
+      small_pieces: ${{ steps.pieces.outputs.small }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 120
     defaults:
@@ -2655,15 +2654,17 @@ jobs:
       # build that has a state does this, and the one on main that leaves it.
       # On Linux the tests lose more than the build gains: no state there.
       # The setting is for this package alone, so the dependencies and the
-      # kept output restored below stay those of an ordinary build. It goes to
-      # the user's Cargo configuration: an environment variable cannot name a
-      # package, and the build records whether the checkout has changes.
+      # kept output restored below stay those of an ordinary build. Cargo also
+      # reads the configuration of the folder above the checkout, which holds
+      # nothing else in these jobs. Inside the checkout it would count as a
+      # change, and the build records whether there are any.
       - name: Compile in small pieces with a compiled state
         id: pieces
         if: runner.os == 'Windows' && (needs.detect-changes.outputs.compiled_state == 'save' && vars.MTG_CI_COMPILED_STATE != 'off' || steps.state.outputs.restored == 'true')
         run: |
-          printf '%s\n' '[profile.release.package.mtg-kernel]' 'incremental = true' "codegen-units = $COMPILED_STATE_PIECES" >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
-          echo "units=$COMPILED_STATE_PIECES" >> "$GITHUB_OUTPUT"
+          mkdir -p ../.cargo
+          cp .github/actions/compiled-state/small-pieces.toml ../.cargo/config.toml
+          echo "small=true" >> "$GITHUB_OUTPUT"
 
       # The compiled output the workspace-lib group kept between runs: with
       # it only the mtg-kernel crate compiles. Part 1 saves it again,
@@ -2709,7 +2710,7 @@ jobs:
 
       # Only on main, where the parts start about half a minute later for it.
       - name: Leave the compiled state for pull requests
-        if: steps.pieces.outputs.units != '' && needs.detect-changes.outputs.compiled_state == 'save'
+        if: steps.pieces.outputs.small == 'true' && needs.detect-changes.outputs.compiled_state == 'save'
         uses: ./.github/actions/compiled-state
         with:
           scope: workspace-lib
@@ -2899,8 +2900,10 @@ jobs:
       # A part without that build compiles everything itself, in the usual
       # pieces: small ones pay off only with a compiled state.
       - name: Compile in small pieces if the shared build did
-        if: steps.shared_build.outputs.in_place == 'true' && env.SHARED_BUILD_SMALL_PIECES != ''
-        run: printf '%s\n' '[profile.release.package.mtg-kernel]' 'incremental = true' "codegen-units = $SHARED_BUILD_SMALL_PIECES" >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+        if: steps.shared_build.outputs.in_place == 'true' && env.SHARED_BUILD_SMALL_PIECES == 'true'
+        run: |
+          mkdir -p ../.cargo
+          cp .github/actions/compiled-state/small-pieces.toml ../.cargo/config.toml
 
       # A part that compiles the library tests again still tests the same
       # code, only later: say so in the run instead of failing. Cargo's status

@@ -3,7 +3,7 @@
 usage: shared_state.py ARTIFACT_NAME
 
 Prints the id of the newest run that uploaded an artifact of that name and was started by a push to this repository's
-main, or an empty line when there is none. detect-changes asks once per pull request run.
+main, or an empty line when there is none to use. detect-changes asks once per pull request run.
 
 A pull request, a fork's included, can upload an artifact of any name, and a fork's branch can be called main. A manual
 run on main can build another branch's code (focused-tests.yml does), and a pushed tag called main looks like the branch
@@ -12,13 +12,19 @@ this repository's main. Only such a run's own jobs can put an artifact into it, 
 run. (A tag called main at such a commit passes this check. Its run has main's own ci.yml, which leaves a state only for
 the branch.)
 
-Reads GH_TOKEN (actions: read, contents: read), GITHUB_API_URL and GITHUB_REPOSITORY. Any error exits non-zero, and the
-pull request then builds without a state.
+A state is no use either when the game rules have changed since, in main or in the pull request: that reaches most of the
+crate, and the build then took 33 minutes from the state against 24 without one (rules batch 92, 2026-12-22). Every such
+change gives the rules a new number.
+
+Runs in the checkout of the pull request's merge commit, with its first parent there. Reads GH_TOKEN (actions: read,
+contents: read), GITHUB_API_URL and GITHUB_REPOSITORY. Any error exits non-zero, and the pull request then builds without
+a state.
 """
 from __future__ import annotations
 
 import json
 import os
+import subprocess
 import sys
 import urllib.parse
 import urllib.request
@@ -26,6 +32,8 @@ import urllib.request
 WORKFLOW = ".github/workflows/ci.yml"
 # Nearly every artifact of this name comes from a push to main, so the newest few are enough.
 MOST_RUNS_ASKED = 5
+# The file with the number of the rules.
+RULES = "mtg-kernel/src/engine_identity_v1.rs"
 
 
 def candidates(artifacts: list, name: str) -> list[int]:
@@ -51,6 +59,12 @@ def in_history(comparison: dict) -> bool:
     return comparison["status"] in ("identical", "ahead")
 
 
+def same_rules(comparison: dict) -> bool:
+    """Whether main still has that commit's rules. The API lists 300 files at most."""
+    files = [file["filename"] for file in comparison["files"]]
+    return RULES not in files and len(files) < 300
+
+
 def ask(path: str) -> dict:
     request = urllib.request.Request(
         f"{os.environ.get('GITHUB_API_URL', 'https://api.github.com')}/repos/{os.environ['GITHUB_REPOSITORY']}/{path}")
@@ -60,15 +74,21 @@ def ask(path: str) -> dict:
         return json.load(response)
 
 
-def left_by_main(number: int) -> bool:
+def usable(number: int) -> bool:
     run = ask(f"actions/runs/{number}")
-    return pushed_to_main(run) and in_history(ask(f"compare/{run['head_sha']}...refs/heads/main?per_page=1"))
+    if not pushed_to_main(run):
+        return False
+    comparison = ask(f"compare/{run['head_sha']}...refs/heads/main?per_page=1")
+    return in_history(comparison) and same_rules(comparison)
 
 
 def main() -> int:
     name = sys.argv[1]
+    if subprocess.run(["git", "diff", "--quiet", "HEAD^1", "HEAD", "--", RULES]).returncode:
+        print("")
+        return 0
     artifacts = ask(f"actions/artifacts?per_page=30&name={urllib.parse.quote(name, safe='')}")["artifacts"]
-    print(next(filter(left_by_main, candidates(artifacts, name)[:MOST_RUNS_ASKED]), ""))
+    print(next(filter(usable, candidates(artifacts, name)[:MOST_RUNS_ASKED]), ""))
     return 0
 
 
