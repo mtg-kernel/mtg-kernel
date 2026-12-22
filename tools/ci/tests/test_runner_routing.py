@@ -402,6 +402,7 @@ class RoutingTests(unittest.TestCase):
         for trusted in (event(), event("push"), event("workflow_dispatch")):
             with self.subTest(event=trusted["github.event_name"]):
                 self.assertEqual(route("ubuntu-24.04", "limited-only-3", **trusted, **settings), LINUX_POOL)
+                self.assertEqual(route("ubuntu-24.04", "limited-only-2", **trusted, **settings), "ubuntu-24.04")
                 self.assertEqual(route("ubuntu-24.04", "limited", **trusted, **settings), LINUX_POOL)
                 self.assertEqual(route("ubuntu-24.04", "limited-only", **trusted, **settings), "ubuntu-24.04")
                 self.assertEqual(route("ubuntu-24.04", "limited-model", **trusted, **settings), "ubuntu-24.04")
@@ -410,7 +411,8 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(route("ubuntu-24.04", "limited", **event()), "ubuntu-24.04")
         # Linux settings never move a Windows Limited group, which keeps its own variable.
         self.assertEqual(route("windows-2025", "limited", **event("push"), **settings), "windows-2025")
-        self.assertEqual(route("windows-2025", "limited", **event("push"), **EVERY_POOL), WINDOWS_POOL)
+        for group in ("limited", "limited-only-3"):
+            self.assertEqual(route("windows-2025", group, **event("push"), **EVERY_POOL), WINDOWS_POOL)
 
     def test_windows_routing_is_unchanged(self):
         self.assertEqual(self.route("windows-2025", "workspace-targets", **event(), **EVERY_POOL), PR_POOL)
@@ -747,6 +749,42 @@ class MatrixTests(unittest.TestCase):
             with self.subTest(text=text):
                 self.assertEqual(shared_build_settings(text), [])
 
+    def test_shared_builds_and_their_shards_use_the_same_release_lto(self):
+        # A different setting makes Cargo rebuild the downloaded output. The job setting also
+        # applies when a self-hosted runner builds its own copy, including on Linux arm64.
+        def lto(block, system, group="", part=""):
+            self.assertNotIn("CARGO_PROFILE_RELEASE_LTO", block.split("\n    steps:\n", 1)[1])
+            (value,) = re.findall(r"^      CARGO_PROFILE_RELEASE_LTO: (.+)$", block, re.MULTILINE)
+            if value.startswith("${{"):
+                return evaluate(value[3:-2], **{"matrix.os": system, "matrix.group": group, "matrix.part": part})
+            return json.loads(value)
+
+        self.assertIn('\n  CARGO_PROFILE_RELEASE_LTO: "off"\n', WORKFLOW.read_text(encoding="utf-8"))
+        for system in ("ubuntu-24.04", "windows-2025"):
+            for build, users, after in (
+                    ("limited-build", "rust-limited-groups", "rust-tests"),
+                    ETERNAL_JOBS, LIBRARY_JOBS):
+                builder = job_block(build, users)
+                shards = job_block(users, after)
+                # Both Limited archives go into target. Only default-list sends JSON alone.
+                parts = ("tests", "binaries") if build == "limited-build" else ("",)
+                for part in parts:
+                    shared = lto(builder, system, part=part)
+                    for group in matrix_groups(shards):
+                        with self.subTest(system=system, build=build, part=part, group=group):
+                            self.assertEqual(lto(shards, system, group), shared)
+                    windows_lib = build == "workspace-lib-build" and system == "windows-2025"
+                    self.assertEqual(shared, "off" if windows_lib else "false")
+            limited = job_block("limited-build", "rust-limited-groups")
+            self.assertEqual(lto(limited, system, part="default-list"), "off")
+            groups = job_block("rust-test-groups", "limited-build")
+            for group in matrix_groups(groups):
+                self.assertEqual(lto(groups, system, group), "false" if group == "eternal" else "off")
+        # The trainer shards restore the Linux workspace library's build cache, and its key includes the setting.
+        trainer = job_block("trainer-tests", "python-tools-tests")
+        self.assertIn("scope: tests-workspace-lib", trainer)
+        self.assertEqual(lto(trainer, "ubuntu-24.04"), lto(job_block(*LIBRARY_JOBS[:2]), "ubuntu-24.04"))
+
     def test_jobs_on_a_shared_build_use_its_features(self):
         # Other features or another profile make Cargo compile the whole library again. The job still passes, only
         # later, so nothing else reports it: from 2026-12-05 to 2026-12-21 the Standard suite's step took 20 to 30
@@ -781,7 +819,8 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("        if: matrix.group == 'eternal-examples'\n", step)
         prefix = "cargo test --release --locked -p mtg-kernel --features eternal-fixtures,m5-driver-fixtures --example "
         command = prefix + "cube_training_launcher_v1"
-        census = prefix + "cube_b_census_v1 issue1342_"
+        census = ("python python/tools/run_rust_lib_filters.py --features eternal-fixtures,m5-driver-fixtures "
+                  "--example cube_b_census_v1 issue1342_")
         # Both commands must run outside the Linux-only limit, including on Windows.
         script = step.split("        run: |\n", 1)[1].splitlines()
         self.assertEqual([line.strip() for line in script if line.strip()],
