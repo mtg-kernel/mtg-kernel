@@ -3451,6 +3451,8 @@ fn issue1504_draw(state: &mut GameState, drawer: PlayerId, name: &str) -> Object
         }
         other => panic!("no draw for {other}"),
     }
+    // Costs are paid on the way to the next decision.
+    priority(state);
     assert_eq!(state.players[drawer.index()].mana_pool, [0; 6]);
     let paid = match name {
         "Griselbrand" => 7,
@@ -3712,6 +3714,7 @@ fn issue1504_a_borrowed_griselbrand_draw_offers_each_replacement_both_seats() {
             .find(|&(source, _)| source == borrower)
             .expect("the borrowed draw");
         activate(&mut state, source, index, &[]);
+        priority(&mut state);
         assert_eq!(state.players[drawer.index()].life, 13);
         issue1504_contested_outcomes(&state, drawer, borrower, 8);
     }
