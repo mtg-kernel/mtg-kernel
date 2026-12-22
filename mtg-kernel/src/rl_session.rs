@@ -24682,6 +24682,9 @@ mod limited_return_v1;
 // Birchlore Rangers is in the eternal catalog only.
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod priority_windows_two_object_tests;
+// Badgermole Cub is in the eternal catalog only.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod mana_choice_form_tests;
 pub use eternal_actor_v1::{EternalActorDecisionV1, EternalActorSessionV1, EternalActorSnapshotV1};
 #[cfg(feature = "limited-fdn-fixtures")]
 mod rules_only_v1;

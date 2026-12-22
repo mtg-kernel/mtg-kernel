@@ -632,3 +632,180 @@ fn issue1619_the_cubs_green_needs_room_beside_an_animated_lands_mana() {
         }
     }
 }
+
+/// The Star's {1} is paid with whatever leaves enough room. Its owner usually
+/// spends the colorless mana first. Where that leaves no room for the new
+/// mana, green pays instead, and the colorless mana stays.
+#[test]
+fn issue1619_a_stars_own_cost_makes_room_for_the_cubs_green() {
+    let (green, colorless) = (ManaColor::G, ManaColor::C);
+    for mut game in games() {
+        game.put(CUB, Zone::Battlefield);
+        let star = game.put("Chromatic Star", Zone::Battlefield);
+        game.animate(star);
+        for (floating, color, left) in [
+            (100, ManaColor::W, Some((101, 0))),
+            (100, green, Some((102, 0))),
+            (253, green, Some((255, 0))),
+            (254, ManaColor::W, Some((255, 0))),
+            (254, green, Some((255, 1))),
+            (255, ManaColor::W, Some((255, 1))),
+            (255, ManaColor::R, Some((255, 1))),
+            (255, green, None),
+        ] {
+            game.set_mana(game.player, &[(green, floating), (colorless, 1)]);
+            let label = format!("{floating} green, {color:?}, {}", game.label());
+            let action = Action::ActivateManaAbilityChoice(star, color);
+            assert_eq!(game.taps(star).contains(&action), left.is_some(), "{label}");
+            let Some((green_left, colorless_left)) = left else {
+                game.refuse(action);
+                continue;
+            };
+            let mut copy = game.copy();
+            copy.act(action);
+            let mut expected = pool(&[(green, green_left), (colorless, colorless_left)]);
+            if color != green {
+                expected[color.pool_index()] = 1;
+            }
+            assert_eq!(copy.mana(), expected, "{label}");
+            assert!(!copy.on_battlefield(star), "{label}");
+            copy.next();
+        }
+    }
+}
+
+/// Only the mana that has no room is missing from the menu. Every other
+/// answer stays, in the same form and order as with room, even if it is the
+/// only one left.
+#[test]
+fn issue1619_a_full_pool_leaves_the_other_mana_actions_as_they_were() {
+    let (black, green, colorless) = (ManaColor::B, ManaColor::G, ManaColor::C);
+    for (name, damping_sphere, full) in [
+        ("Geothermal Crevice", false, 254),
+        ("Geothermal Crevice", true, 255),
+        ("Phyrexian Tower", false, 255),
+        ("Lazotep Quarry", false, 255),
+    ] {
+        for mut game in games() {
+            let land = game.put(name, Zone::Battlefield);
+            game.set_mana(game.player, &[(green, 1), (colorless, 1)]);
+            let cub = game.cast(CUB);
+            assert!(game.is_creature(land));
+            if damping_sphere {
+                game.put_for(game.player.opponent(), "Damping Sphere", Zone::Battlefield);
+            }
+            let label = format!("{name}, Damping Sphere {damping_sphere}, {}", game.label());
+
+            game.set_mana(game.player, &[(green, 100)]);
+            let with_room = game.taps(land);
+            game.set_mana(game.player, &[(green, full)]);
+            let left = game.taps(land);
+            // A land that is sacrificed adds the Cub's {G}. If the Cub itself
+            // is sacrificed, there is none.
+            let expected: Vec<Action> = match name {
+                "Geothermal Crevice" => {
+                    vec![Action::ActivateManaAbilityChoice(land, ManaColor::R)]
+                }
+                "Phyrexian Tower" => {
+                    vec![Action::ActivateManaAbilityWithCostTarget(land, black, cub)]
+                }
+                _ => FIVE_COLORS
+                    .into_iter()
+                    .filter(|&color| color != green)
+                    .map(|color| Action::ActivateManaAbilityWithCostTarget(land, color, cub))
+                    .collect(),
+            };
+            assert_eq!(left, expected, "{label}");
+            let same_rows: Vec<Action> = with_room
+                .iter()
+                .filter(|&row| expected.contains(row))
+                .cloned()
+                .collect();
+            assert_eq!(same_rows, expected, "{label}: form and order");
+            assert!(with_room.len() > expected.len(), "{label}");
+
+            for row in with_room {
+                if !expected.contains(&row) {
+                    game.refuse(row);
+                }
+            }
+            game.refuse(Action::ActivateManaAbility(land));
+
+            // Damping Sphere doesn't change the Crevice's {R}. That tap adds
+            // the Cub's {G} like any other creature's, and has no room here.
+            if damping_sphere {
+                continue;
+            }
+            let mut copy = game.copy();
+            copy.act(left[0].clone());
+            let made = match name {
+                "Geothermal Crevice" => (ManaColor::R, 1),
+                "Phyrexian Tower" => (black, 2),
+                _ => (ManaColor::W, 1),
+            };
+            assert_eq!(copy.mana(), pool(&[made, (green, 255)]), "{label}");
+            assert!(copy.on_battlefield(land), "{label}");
+            copy.next();
+        }
+    }
+}
+
+/// Karmic Guide's echo, {3}{W}{W}, waits on the stack: its controller has a
+/// Cub and two creature Treasures, and the Moxen are tapped. Returns the
+/// Guide and the Treasures.
+fn await_guides_echo(game: &mut Game) -> (ObjectId, [ObjectId; 2]) {
+    let player = game.player;
+    game.put(CUB, Zone::Battlefield);
+    let treasures = [0; 2].map(|_| game.put(TREASURE, Zone::Battlefield));
+    game.animate(treasures[0]);
+    // The emblem makes the other Treasure a creature in the next combat.
+    game.play_until(|_, decision| matches!(decision, Decision::ChooseTargets { .. }));
+    assert_eq!(game.state.active_player, player);
+    game.act(Action::ChooseTarget(Target::Object(treasures[1])));
+    game.settle();
+    game.play_until(|state, decision| {
+        state.step == Step::Main2
+            && matches!(decision, Decision::CastSpellOrPass { player: asked, .. } if *asked == player)
+    });
+    game.set_mana(player, &[(ManaColor::W, 2), (ManaColor::C, 3)]);
+    let guide = game.cast("Karmic Guide");
+    game.play_until(|state, decision| {
+        state.active_player == player
+            && state.step == Step::Upkeep
+            && matches!(decision, Decision::CastSpellOrPass { player: asked, .. } if *asked == player)
+    });
+    assert_eq!(game.state.stack.last().unwrap().source, guide);
+    assert!(treasures.iter().all(|&treasure| game.is_creature(treasure)));
+    let moxen = ["Mox Pearl", "Mox Jet", "Mox Ruby"].map(id);
+    for permanent in game.state.players[player.index()].battlefield.clone() {
+        let object = game.state.objects.get_mut(permanent);
+        if moxen.contains(&object.card_def) {
+            object.tapped = true;
+        }
+    }
+    (guide, treasures)
+}
+
+/// Two creature Treasures pay {W}{W} and floating green pays {3}. Each
+/// Treasure leaves the Cub's {G}. With 254 or 255 green that has room only
+/// if the three green mana are spent first.
+#[test]
+fn issue1619_an_echo_payment_spends_floating_green_to_make_room() {
+    for mut game in games() {
+        let (guide, treasures) = await_guides_echo(&mut game);
+        for floating in [100, 253, 254, 255] {
+            let mut copy = game.copy();
+            copy.set_mana(copy.player, &[(ManaColor::G, floating)]);
+            let label = format!("{floating} green, {}", copy.label());
+            copy.play_until(|_, decision| matches!(decision, Decision::ChooseEffectOption { .. }));
+            copy.act(Action::ChooseEffectOption(0));
+            copy.settle();
+            assert!(copy.on_battlefield(guide), "{label}: echo was paid");
+            for treasure in treasures {
+                assert!(!copy.on_battlefield(treasure), "{label}");
+            }
+            let left = pool(&[(ManaColor::G, floating - 1)]);
+            assert_eq!(copy.mana(), left, "{label}");
+        }
+    }
+}
