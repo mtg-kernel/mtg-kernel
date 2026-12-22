@@ -2900,6 +2900,137 @@ fn issue1574_an_older_damage_choice_stops_only_if_the_armor_deals_damage_too() {
     }
 }
 
+/// `active` attacks with an Elvish Mystic with Rancor and divides its damage.
+/// `actor` animated the Armor under Dress Down with Warleader's Call and three
+/// artifacts, and Agony Warp gave it -3/-0. The Armor attacks too in its
+/// controller's turn. Otherwise it blocks the Mystic if `armor_blocks`. If it
+/// doesn't, a Llanowar Elves does. Returns the Armor and the Mystic.
+fn issue1574_weakened_armor(
+    active: PlayerId,
+    actor: PlayerId,
+    armor_blocks: bool,
+    older: bool,
+) -> (GameState, ObjectId, ObjectId) {
+    let mut state = issue1574_main_phase(active);
+    mtg_kernel::combat_damage_v1::enable_foundations_combat_v1(&mut state).unwrap();
+    let mystic = put(&mut state, active, "Elvish Mystic", Zone::Battlefield);
+    let angler = put(&mut state, active, "Gurmag Angler", Zone::Battlefield);
+    let elves = put(
+        &mut state,
+        active.opponent(),
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+    let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+    put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+    put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+    issue1574_priority(&mut state, actor);
+    issue1574_cast_dress_down(&mut state, actor);
+    let rancor = put(&mut state, active, "Rancor", Zone::Hand);
+    pool(&mut state, active, &[ManaColor::G], 0);
+    cast(&mut state, rancor, &[Target::Object(mystic)]);
+    settled(&mut state);
+    issue1574_priority(&mut state, actor);
+    issue1574_activate(&mut state, actor, armor);
+    settled(&mut state);
+    issue1574_set_age(&mut state, armor, 4, older);
+    let warp = put(&mut state, active, "Agony Warp", Zone::Hand);
+    pool(&mut state, active, &[ManaColor::U, ManaColor::B], 0);
+    cast(
+        &mut state,
+        warp,
+        &[Target::Object(armor), Target::Object(angler)],
+    );
+    settled(&mut state);
+    let size = if older { (-2, 1) } else { (1, 4) };
+    assert_eq!(power_toughness(&state, armor), size);
+
+    pass_until(&mut state, |state| state.step == Step::DeclareAttackers);
+    let mut attackers = vec![mystic];
+    if active == actor {
+        attackers.push(armor);
+    }
+    act(&mut state, Action::DeclareAttackers(attackers));
+    let blocker = if armor_blocks { armor } else { elves };
+    run_until(
+        &mut state,
+        |state| state.step == Step::CombatDamage,
+        |_, decision| match decision {
+            Decision::DeclareBlockers { .. } => {
+                Some(Action::DeclareBlockers(vec![(blocker, mystic)]))
+            }
+            _ => None,
+        },
+    );
+    (state, armor, mystic)
+}
+
+/// Gives the blocker as little of the Mystic's damage as possible.
+fn issue1574_trample_over(state: &mut GameState, mystic: ObjectId) {
+    let mut choices = 0;
+    while let Decision::ChooseCombatDamageRange { source, .. } = next(state) {
+        assert_eq!(source, mystic);
+        act(state, Action::ChooseCombatDamageRange { upper_half: false });
+        choices += 1;
+    }
+    assert!(choices > 0, "there was a damage choice");
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+}
+
+/// An Armor with -2 power deals no damage, so an older assignment leaves it
+/// out. With its bonus it has 1 power.
+#[test]
+fn issue1574_an_older_damage_choice_stops_if_it_left_out_the_armor() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        // As a blocker the Armor also needs more damage now. As an unblocked
+        // attacker it is only missing.
+        for (active, armor_blocks) in [(opponent, true), (actor, false)] {
+            let (mut state, armor, mystic) =
+                issue1574_weakened_armor(active, actor, armor_blocks, true);
+            assert!(matches!(
+                next(&mut state),
+                Decision::ChooseCombatDamageRange { source, minimum: 1, .. } if source == mystic
+            ));
+            issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+            assert_eq!(power_toughness(&state, armor), (1, 4));
+            let answer = Action::ChooseCombatDamageRange { upper_half: false };
+            issue1574_assert_stops(&mut state, armor, answer);
+            assert_eq!(life(&state, active.opponent()), 20);
+            for creature in [armor, mystic] {
+                assert_eq!(zone(&state, creature), Zone::Battlefield);
+                assert_eq!(state.objects.get(creature).damage, 0);
+            }
+        }
+
+        // The Armor isn't in this combat. The Elves are a 2/2, and 1 damage
+        // tramples over them.
+        let (mut state, armor, mystic) = issue1574_weakened_armor(opponent, actor, false, true);
+        issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+        assert_eq!(power_toughness(&state, armor), (1, 4));
+        issue1574_trample_over(&mut state, mystic);
+        assert_eq!(life(&state, actor), 19);
+
+        for reloaded in [false, true] {
+            // All 3 damage has to go to the Armor, so there is no choice.
+            let (mut state, armor, mystic) = issue1574_weakened_armor(opponent, actor, true, false);
+            issue1574_checkpoint(&mut state, reloaded);
+            assert_eq!(life(&state, actor), 20);
+            assert_eq!(state.objects.get(armor).damage, 3);
+            assert_eq!(zone(&state, armor), Zone::Battlefield);
+            assert_eq!(zone(&state, mystic), Zone::Graveyard);
+
+            // 1 of the Mystic's 4 damage goes to the Elves, and the Armor
+            // deals 1.
+            let (mut state, _, mystic) = issue1574_weakened_armor(actor, actor, false, false);
+            issue1574_checkpoint(&mut state, reloaded);
+            issue1574_trample_over(&mut state, mystic);
+            assert_eq!(life(&state, opponent), 16);
+        }
+    }
+}
+
 /// In `active`'s turn, `actor`'s opponent chooses the target of Cut Down. The
 /// only creature is `actor`'s Armor, animated under Dress Down with
 /// Warleader's Call, and with a second artifact if `opal`. Returns the Armor
