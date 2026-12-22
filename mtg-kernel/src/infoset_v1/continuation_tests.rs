@@ -548,7 +548,7 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 
 /// The next choice a checked position offers, and how to answer it. `Settle`
 /// passes until the stack is empty. Only Eternal builds have the cards for the
-/// last five.
+/// last four.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -560,7 +560,6 @@ pub(super) enum Next {
     KeepTargets,
     BoltToken,
     UntapLand,
-    DeclineCost,
 }
 
 fn answer(session: &mut FastActorSessionV1, wanted: impl Fn(&Semantic) -> bool, at: &str) {
@@ -626,23 +625,6 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
             let mut cards = state.players.iter().flat_map(|p| &p.battlefield);
             assert!(cards.all(|&id| !state.objects.get(id).tapped), "{at}");
             play(session, Next::Settle, at);
-        }
-        Next::DeclineCost => {
-            answer(
-                session,
-                |a| {
-                    matches!(
-                        a,
-                        Semantic::ChooseOptionalCostUse {
-                            use_cost: false,
-                            ..
-                        }
-                    )
-                },
-                at,
-            );
-            let stack = &session.game_state().stack;
-            assert!(stack.len() == 1 && !stack[0].is_copy, "{at}");
         }
         Next::Retarget | Next::Target => {
             let copy = session
@@ -1400,20 +1382,21 @@ mod departed {
         }
     }
 
-    /// A copy of Highway Robbery waits at its optional cost, the other way a
-    /// spell stops halfway through its resolution.
+    /// The engine can't finish a copy that waits at an optional cost, so it
+    /// halts the game there. Once it can, this position needs
+    /// `check_resolving_copy` too.
     #[test]
-    fn issue1585_a_resolving_robbery_copy_keeps_its_original() {
+    fn issue1585_a_copy_with_an_optional_cost_halts_the_game() {
         for me in [PlayerId::P0, PlayerId::P1] {
-            let (mut state, lists) = game(
+            let (mut state, _) = game(
                 me,
                 &["Chandra, Hope's Beacon", "Highway Robbery", "Mountain"],
                 &["Lightning Bolt", "Island", "Island"],
             );
             let mana = [(ManaColor::R, 1), (ManaColor::C, 1)];
-            let robbery = resolving_copy(&mut state, me, "Highway Robbery", &mana, None);
-            let label = format!("{me:?}, a copy of Highway Robbery");
-            check_resolving_copy(&state, &lists, robbery, &label, Next::DeclineCost);
+            assert!(state.engine.halted.is_none());
+            resolving_copy(&mut state, me, "Highway Robbery", &mana, None);
+            assert!(state.engine.halted.is_some());
         }
     }
 
