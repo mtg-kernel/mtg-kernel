@@ -2098,39 +2098,40 @@ fn recorded_entry_card(state: &GameState, link: ObjectLinkV4, before: usize) -> 
     })
 }
 
-/// Whether `link`, which entered as a copy, showed `card_def` before `before`
-/// only through a newer copy, which hid what its entry copy adds. Thespian's
-/// Stage, Shifting Woodland, Curie and Assimilation Aegis leave no receipt of
-/// their copies, so all that shows it is a definition other than the one
-/// `link` entered with.
-fn newer_copy_hid_entry_copy(
+/// Every set of additions that a copy of `link` can have, if it was copied as
+/// `card_def` before `before`. All receipts of a copy are checked with this.
+///
+/// - What the receipts of `link` give.
+/// - None at all, if a copy without a receipt can have covered that one
+///   (`unrecorded_copy_possible`).
+/// - Only none, if in that case `link` left a receipt as an entry copy or a
+///   token copy that names another card. This doesn't count while Saheeli's or
+///   Absorbing Man's copy is on `link`: those name the card themselves.
+///
+/// A Phyrexian Metamorph left no such receipt. Before newer copies hid what an
+/// entry copy adds, a copy of a covered one kept the additions. Such a save
+/// has to load, so for a Metamorph both kinds stay possible.
+fn copied_additions(
     state: &GameState,
     link: ObjectLinkV4,
     card_def: u16,
     before: usize,
     depth: u8,
-) -> bool {
-    if !link_could_have_card_def(state, link, card_def)
-        || saheeli_applied_at_entry(state, link, before, depth).is_some()
-        || has_unexpired_absorbing_before(state, link, before)
-    {
-        return false;
+) -> Option<Vec<C8bCopyModsV1>> {
+    let mut possible = authenticated_mods_for_link(state, link, before, depth)?;
+    if !unrecorded_copy_possible(state, link) || !link_could_have_card_def(state, link, card_def) {
+        return Some(possible);
     }
-    let entered_as = recorded_entry_card(state, link, before)
-        .or_else(|| noncast_entry_link(state, link, before).map(|copy| copy.copied.card_def))
-        .or_else(|| {
-            // A Metamorph that was cast has no receipt either. Its history
-            // begins with its own card and the one it entered as.
-            let own = card_id_by_name("Phyrexian Metamorph")?;
-            let zcc = link.zone_change_count;
-            if !crate::standard_cards_v1::had_card_def(state, link.object, zcc, own) {
-                return None;
-            }
-            crate::standard_cards_v1::find_had_card_def(state, link.object, zcc, |def| {
-                (def != own).then_some(def)
-            })
-        });
-    entered_as.is_some_and(|entered_as| entered_as != card_def)
+    let covered = C8bCopyModsV1::default();
+    let newer_receipt = saheeli_applied_at_entry(state, link, before, depth).is_some()
+        || has_unexpired_absorbing_before(state, link, before);
+    if !newer_receipt
+        && recorded_entry_card(state, link, before).is_some_and(|entered_as| entered_as != card_def)
+    {
+        return Some(vec![covered]);
+    }
+    possible.push(covered);
+    Some(possible)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2243,11 +2244,10 @@ fn validate_absorbing_provenance(
     {
         return false;
     }
-    authenticated_mods_for_link(state, donor, at, depth + 1).is_some_and(|donor_mods| {
-        donor_mods
+    copied_additions(state, donor, card_def, at, depth + 1).is_some_and(|possible| {
+        possible
             .iter()
             .any(|mods| mods.added_artifact == added_artifact)
-            || (!added_artifact && newer_copy_hid_entry_copy(state, donor, card_def, at, depth + 1))
     })
 }
 
@@ -2270,6 +2270,20 @@ fn has_unexpired_absorbing_before(state: &GameState, link: ObjectLinkV4, before:
             };
             *host == link && !has_player_upkeep_between(state, *until_turn_of, i + 1, before)
         })
+}
+
+/// Whether Absorbing Man's ability made `link` another copy after `after`.
+fn absorbed_again_after(state: &GameState, link: ObjectLinkV4, after: usize) -> bool {
+    state.engine.event_history[after..].iter().any(|ev| {
+        matches!(
+            ev,
+            event::CommittedEvent::CopyEntryProvenanceV1 { journal }
+                if matches!(
+                    journal.as_ref(),
+                    ProvenanceV1::AbsorbingCopyApplied { host, .. } if *host == link
+                )
+        )
+    })
 }
 
 /// Payment may be inspected after the host has left. Require a copy that
@@ -2359,7 +2373,9 @@ fn donor_def_and_face_match(
                 == Some(face_index);
     }
     // If `donor` had an `EntryCopyApplied` (Phantasmal Image / Superior
-    // Spider-Man) before `at`, bind `card_def` and `face_index` to that entry copy.
+    // Spider-Man) before `at`, bind `card_def` and `face_index` to that entry copy,
+    // unless a newer copy without a receipt can have covered it. The same holds for
+    // a token copy below.
     if let Some((entry_at, entry_values)) = history.iter().enumerate().rev().find_map(|(i, ev)| {
         let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
             return None;
@@ -2377,7 +2393,7 @@ fn donor_def_and_face_match(
                 entry_at + 1,
                 at,
             ) != Some(face_index))
-            && !newer_copy_hid_entry_copy(state, donor, card_def, at, depth + 1)
+            && !unrecorded_copy_possible(state, donor)
         {
             return false;
         }
@@ -2415,7 +2431,7 @@ fn donor_def_and_face_match(
                     tok_create_at + 1,
                     at,
                 ) != Some(face_index))
-                && !newer_copy_hid_entry_copy(state, donor, card_def, at, depth + 1)
+                && !unrecorded_copy_possible(state, donor)
             {
                 return false;
             }
@@ -2423,6 +2439,16 @@ fn donor_def_and_face_match(
     }
     let same_incarnation = live.zone == crate::state::Zone::Battlefield
         && live.zone_change_count == donor.zone_change_count;
+    // Whether `donor` can have been `card_def` at `at`, if it is `shows` now. It
+    // had that definition once (`link_could_have_card_def`). If it is another
+    // one now, a copy without a receipt gave it that, and has ended since.
+    let shown_before = |shows: u16, shows_face: u8| {
+        if shows == card_def {
+            reconstruct_face_at_entry(state, donor.object, shows_face, at) == Some(face_index)
+        } else {
+            unrecorded_copy_possible(state, donor)
+        }
+    };
     if same_incarnation
         && !crate::standard_cards_v1::active_aegis_copy(state, donor.object)
         && !crate::eternal_legacy_e7a_v1::active_copy(state, donor.object)
@@ -2434,16 +2460,10 @@ fn donor_def_and_face_match(
             else {
                 return false;
             };
-            if saved.card_def != card_def
-                || reconstruct_face_at_entry(state, donor.object, saved.face_index, at)
-                    != Some(face_index)
-            {
+            if !shown_before(saved.card_def, saved.face_index) {
                 return false;
             }
-        } else if live.card_def != card_def
-            || reconstruct_face_at_entry(state, donor.object, live.v4.face_index, at)
-                != Some(face_index)
-        {
+        } else if !shown_before(live.card_def, live.v4.face_index) {
             return false;
         }
     }
@@ -2619,10 +2639,11 @@ fn validate_saheeli_provenance(
     ) {
         return false;
     }
-    let Some(model_mods) = authenticated_mods_for_link(state, model, saheeli_at, depth + 1) else {
+    let Some(possible) = copied_additions(state, model, values.card_def, saheeli_at, depth + 1)
+    else {
         return false;
     };
-    if copied_mods(&values.mods, model_mods, |mods| mods.added_artifact = true).is_none() {
+    if copied_mods(&values.mods, possible, |mods| mods.added_artifact = true).is_none() {
         return false;
     }
     // Same-turn live activation check on Saheeli herself.
@@ -3095,8 +3116,8 @@ fn authenticated_mods_for_link(
             {
                 return None;
             }
-            let donor_mods = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
-            return copied_mods(&values.mods, donor_mods, |mods| rule.grant().apply(mods));
+            let possible = copied_additions(state, *donor, values.card_def, at, depth + 1)?;
+            return copied_mods(&values.mods, possible, |mods| rule.grant().apply(mods));
         }
         if link_had_name(state, link, crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE) {
             if zone_and_zcc_at(state, donor.object, at)
@@ -3112,8 +3133,8 @@ fn authenticated_mods_for_link(
             {
                 return None;
             }
-            let donor_mods = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
-            return copied_mods(&values.mods, donor_mods, add_illusion);
+            let possible = copied_additions(state, *donor, values.card_def, at, depth + 1)?;
+            return copied_mods(&values.mods, possible, add_illusion);
         }
         if link_had_name(state, link, crate::eternal_cube_c8b_v1::SUPERIOR_SPIDER_MAN) {
             if values.face_index != 0
@@ -3291,8 +3312,9 @@ fn authenticated_mods_for_link(
                 ) {
                     return None;
                 }
-                let donor_mods = authenticated_mods_for_link(state, *donor, died_at, depth + 1)?;
-                return copied_mods(&values.mods, donor_mods, |mods| mods.added_artifact = true);
+                let possible =
+                    copied_additions(state, *donor, values.card_def, died_at, depth + 1)?;
+                return copied_mods(&values.mods, possible, |mods| mods.added_artifact = true);
             }
             if card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO)
                 == Some(producer.card_def)
@@ -3484,40 +3506,37 @@ fn authenticated_mods_for_link(
                 {
                     return None;
                 }
-                let bestow_cast_attached =
-                    history[..*create_at]
-                        .iter()
-                        .enumerate()
-                        .any(|(cast_at, ev)| {
-                            let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev
-                            else {
-                                return false;
-                            };
-                            if receipt.spell != producer.source
-                                || receipt.stack_zone_change_count.checked_add(1)
-                                    != Some(producer.zone_change_count)
-                            {
-                                return false;
-                            }
-                            history[cast_at + 1..*create_at].iter().any(|t_ev| {
-                                matches!(
-                                    t_ev,
-                                    event::CommittedEvent::Targeted {
-                                        target,
-                                        target_zone_change_count,
-                                        targeting_stack_item,
-                                        ..
-                                    } if *targeting_stack_item == receipt.stack_item_id
-                                        && *target == donor.object
-                                        && *target_zone_change_count == donor.zone_change_count
-                                )
-                            })
-                        });
+                // A cast logs its target just before its receipt, and a new target
+                // later. So the last one of its stack item counts.
+                let bestow_cast_attached = history[..*create_at].iter().any(|ev| {
+                    let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev else {
+                        return false;
+                    };
+                    if receipt.spell != producer.source
+                        || receipt.stack_zone_change_count.checked_add(1)
+                            != Some(producer.zone_change_count)
+                    {
+                        return false;
+                    }
+                    let last_target = history[..*create_at].iter().rev().find_map(|ev| match ev {
+                        event::CommittedEvent::Targeted {
+                            target,
+                            target_zone_change_count,
+                            targeting_stack_item,
+                            ..
+                        } if *targeting_stack_item == receipt.stack_item_id => {
+                            Some((*target, *target_zone_change_count))
+                        }
+                        _ => None,
+                    });
+                    last_target == Some((donor.object, donor.zone_change_count))
+                });
                 if !live_attached && !bestow_cast_attached {
                     return None;
                 }
-                let donor_mods = authenticated_mods_for_link(state, *donor, *create_at, depth + 1)?;
-                return copied_mods(&values.mods, donor_mods, |_| {});
+                let possible =
+                    copied_additions(state, *donor, values.card_def, *create_at, depth + 1)?;
+                return copied_mods(&values.mods, possible, |_| {});
             }
             return None;
         }
@@ -4301,7 +4320,7 @@ pub(crate) fn validate_completed_copy(
         };
         if !shown
             || sacrifices != applied.copied_end_step_sacrifices_v1
-            || nightmare != applied.copied_nightmare_v1
+            || (nightmare != applied.copied_nightmare_v1 && (nightmare || !newer_copy_possible))
         {
             return false;
         }
@@ -4316,18 +4335,13 @@ pub(crate) fn validate_completed_copy(
         ) {
             return false;
         }
-        let Some(expected_mods) = authenticated_mods_for_link(state, donor_link, entry, 0) else {
-            return false;
-        };
-        let hidden = newer_copy_hid_entry_copy(state, donor_link, copy.copied.card_def, entry, 0);
-        // If a receipt names another card, a newer copy hid every exception.
-        let proven = hidden && recorded_entry_card(state, donor_link, entry).is_some();
-        let expected = expected_mods
-            .iter()
-            .any(|expected| mods_match(mods, expected));
-        if (!expected || proven) && (mods != &default_mods || !hidden) {
+        let possible = copied_additions(state, donor_link, copy.copied.card_def, entry, 0);
+        if copied_mods(mods, possible.unwrap_or_default(), |_| {}).is_none() {
             return false;
         }
+        // A newer copy of a card of the same name may have hidden the additions
+        // from the Metamorph, and may have ended since.
+        let maybe_covered = mods == &default_mods && unrecorded_copy_possible(state, donor_link);
 
         if donor_same_incarnation
             && !crate::standard_cards_v1::active_aegis_copy(state, copy.copied.source)
@@ -4353,23 +4367,15 @@ pub(crate) fn validate_completed_copy(
                 if !crate::eternal_cube_c8c_v1::active_copy(state, copy.copied.source)
                     && !has_unexpired_absorbing_before(state, donor_link, entry)
                 {
-                    if saved.card_def != copy.copied.card_def {
-                        return false;
-                    }
                     let mut saved_mods = saved.prev_mods.clone().unwrap_or_default();
                     if crate::eternal_vintage_v1::active_copy(state, copy.copied.source) {
                         saved_mods.added_artifact = true;
                     }
                     saved_mods.added_haste |=
                         crate::standard_cards_v1::is_reflection_token(state, donor_link);
-                    if !mods_match(mods, &saved_mods)
-                        || reconstruct_face_at_entry(
-                            state,
-                            copy.copied.source,
-                            saved.face_index,
-                            entry,
-                        ) != Some(face_index)
-                    {
+                    // `donor_def_and_face_match` has compared the card and its
+                    // face.
+                    if !mods_match(mods, &saved_mods) && !maybe_covered {
                         return false;
                     }
                 }
@@ -4385,7 +4391,7 @@ pub(crate) fn validate_completed_copy(
                 // values from the Metamorph, or may hide them only now. And
                 // Absorbing Man may have copied another Golem since.
                 if prototyped != live_vals.prototyped
-                    && !donor_was_absorbing
+                    && !absorbed_again_after(state, donor_link, entry)
                     && !crate::eternal_pauper_pf2c_v1::has_prototype_mark(state, copy.copied.source)
                 {
                     return false;
@@ -4405,7 +4411,7 @@ pub(crate) fn validate_completed_copy(
                     {
                         return false;
                     }
-                } else if !mods_match(mods, &live_vals.mods) {
+                } else if !mods_match(mods, &live_vals.mods) && !maybe_covered {
                     return false;
                 }
                 if !crate::eternal_cube_c8c_v1::is_absorbing_copy(state, copy.copied.source)

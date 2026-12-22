@@ -4810,6 +4810,7 @@ fn cube_copies_load_accepts_a_metamorph_that_copied_a_covered_entry_copy() {
             let donor = if through_man {
                 settle_choosing(&mut state, land);
                 assert_eq!(engine::effective_name(&state, man), "Absorbing Man");
+                assert!(!has_type(&state, man, CardType::Artifact));
                 man
             } else {
                 settle_choosing(&mut state, stage);
@@ -4834,6 +4835,407 @@ fn cube_copies_load_accepts_a_metamorph_that_copied_a_covered_entry_copy() {
                 assert!(!has_subtype(state, metamorph, Subtype::Illusion));
             });
         }
+    }
+}
+
+/// Runs `targets`, in which something targets `actor`'s Phantasmal Image. Dress
+/// Down is there meanwhile, so Image has no ability and isn't sacrificed.
+fn under_dress_down(state: &mut GameState, actor: PlayerId, targets: impl FnOnce(&mut GameState)) {
+    let dress_down = put(state, actor, "Dress Down", Zone::Hand);
+    pool(state, actor, &[ManaColor::U], 1);
+    cast(state, dress_down, &[]);
+    settled(state);
+    targets(state);
+    let leaves = ProposedEvent::zone_change(dress_down, Zone::Graveyard);
+    event::propose_and_commit(state, leaves);
+    settled(state);
+}
+
+/// `actor` casts Phantasmal Image, which enters as a copy of `model`. No other
+/// permanent shows that card.
+fn image_enters_as(state: &mut GameState, actor: PlayerId, model: ObjectId) -> ObjectId {
+    let shown = state.objects.get(model).card_def;
+    let image = put(state, actor, "Phantasmal Image", Zone::Hand);
+    pool(state, actor, &[ManaColor::U], 1);
+    cast(state, image, &[]);
+    settle_with(state, |state, decision| match decision {
+        Decision::ChooseEffectOption {
+            source,
+            option_count,
+            ..
+        } if source == image => {
+            let copies_the_model = |option: &u16| {
+                let mut copied = state.clone();
+                act(&mut copied, Action::ChooseEffectOption(*option));
+                next(&mut copied);
+                copied.objects.get(image).card_def == shown
+            };
+            let option = (1..option_count).find(copies_the_model);
+            Action::ChooseEffectOption(option.expect("a copy of the model"))
+        }
+        other => first_answer(other),
+    });
+    shows_card(state, image, shown);
+    image
+}
+
+fn shows_card(state: &GameState, object: ObjectId, card: u16) {
+    assert_eq!(zone(state, object), Zone::Battlefield);
+    assert_eq!(state.objects.get(object).card_def, card);
+}
+
+/// `actor`'s `own` entered as a copy of the opponent's `model`: Phantasmal Image
+/// or Phyrexian Metamorph, cast, or a Metamorph that Reanimate returned.
+fn entered_as(
+    state: &mut GameState,
+    actor: PlayerId,
+    own: &str,
+    returned: bool,
+    model: ObjectId,
+) -> ObjectId {
+    if own == "Phantasmal Image" {
+        return image_enters_as(state, actor, model);
+    }
+    assert_eq!(own, "Phyrexian Metamorph");
+    if returned {
+        return metamorph_returns_as(state, actor, model);
+    }
+    let metamorph = put(state, actor, own, Zone::Hand);
+    pool(state, actor, &[ManaColor::U], 3);
+    cast(state, metamorph, &[]);
+    settle_choosing(state, model);
+    shows_card(state, metamorph, state.objects.get(model).card_def);
+    metamorph
+}
+
+/// The permanents that entered as a copy, for the tests below, and whether
+/// Reanimate returned them.
+const ENTERED_AS_COPIES: [(&str, bool); 3] = [
+    ("Phantasmal Image", false),
+    ("Phyrexian Metamorph", false),
+    ("Phyrexian Metamorph", true),
+];
+
+/// Phantasmal Image or Phyrexian Metamorph entered as Myr Enforcer and is
+/// Llanowar Elves through an Assimilation Aegis. Image, a Springheart Nantuko
+/// token or Saheeli's target copies that. Or the Aegis made it a Vaultborn
+/// Tyrant, which dies and leaves a token. None of them has what lies beneath the
+/// Aegis copy. A returned Metamorph copies that one, and the save loads, also once
+/// the Aegis or the first copy is gone.
+#[test]
+fn cube_copies_load_accepts_a_copy_of_a_copy_of_a_covered_entry_copy() {
+    for (actor, (own, returned)) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| ENTERED_AS_COPIES.map(|entered| (actor, entered)))
+    {
+        for copier in [
+            "Phantasmal Image",
+            "Springheart Nantuko",
+            "Saheeli",
+            "Tyrant",
+        ] {
+            let card = if copier == "Tyrant" {
+                "Vaultborn Tyrant"
+            } else {
+                "Llanowar Elves"
+            };
+            let opponent = actor.opponent();
+            let (mut state, saheeli) = with_saheeli(actor);
+            let model = put(&mut state, opponent, "Myr Enforcer", Zone::Battlefield);
+            let covered = entered_as(&mut state, actor, own, returned, model);
+            let exiled = put(&mut state, opponent, card, Zone::Battlefield);
+            let aegis = aegis_exiling(&mut state, actor, exiled);
+            under_dress_down(&mut state, actor, |state| {
+                equip_aegis(state, actor, aegis, covered, exiled);
+            });
+            let copy = match copier {
+                "Phantasmal Image" => image_enters_as(&mut state, actor, covered),
+                "Springheart Nantuko" => {
+                    let nantuko = put(&mut state, actor, copier, Zone::Hand);
+                    under_dress_down(&mut state, actor, |state| {
+                        pool(state, actor, &[ManaColor::G], 1);
+                        cast_mode(state, nantuko, 1, &[Target::Object(covered)]);
+                        settled(state);
+                    });
+                    pool(&mut state, actor, &[ManaColor::G], 1);
+                    let forest = put(&mut state, actor, "Forest", Zone::Hand);
+                    next(&mut state);
+                    act(&mut state, Action::PlayLand(forest));
+                    settle_option(&mut state, 0);
+                    let mut elves = named(&state, actor, card);
+                    elves.retain(|&object| object != covered);
+                    assert_eq!(elves.len(), 1);
+                    elves[0]
+                }
+                "Saheeli" => {
+                    let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+                    under_dress_down(&mut state, actor, |state| {
+                        saheeli_copies(state, saheeli, stone, covered);
+                    });
+                    stone
+                }
+                _ => {
+                    let dies = ProposedEvent::zone_change(covered, Zone::Graveyard);
+                    event::propose_and_commit(&mut state, dies);
+                    settled(&mut state);
+                    let tokens = named(&state, actor, card);
+                    assert_eq!(tokens.len(), 1);
+                    tokens[0]
+                }
+            };
+            let is_as_copied = |state: &GameState, object: ObjectId, artifact: bool| {
+                let case = format!("{actor:?} {own} {returned} {copier}");
+                shows_card(state, object, id(card));
+                assert_eq!(
+                    has_type(state, object, CardType::Artifact),
+                    artifact,
+                    "{case}"
+                );
+                let illusion = copier == "Phantasmal Image";
+                assert_eq!(
+                    has_subtype(state, object, Subtype::Illusion),
+                    illusion,
+                    "{case}"
+                );
+            };
+            is_as_copied(&state, copy, ["Saheeli", "Tyrant"].contains(&copier));
+            let metamorph = metamorph_returns_as(&mut state, actor, copy);
+            live_and_reloaded(state, |state| {
+                next(state);
+                is_as_copied(state, metamorph, true);
+                for first in [aegis, covered] {
+                    live_and_reloaded(state.clone(), |state| {
+                        for object in [first, aegis, covered] {
+                            if zone(state, object) == Zone::Battlefield {
+                                let leaves = ProposedEvent::zone_change(object, Zone::Graveyard);
+                                event::propose_and_commit(state, leaves);
+                                settled(state);
+                                next(state);
+                            }
+                            *state = reload(state);
+                            next(state);
+                            is_as_copied(state, metamorph, true);
+                        }
+                    });
+                }
+                to_next_main(state, actor);
+                is_as_copied(state, metamorph, true);
+            });
+        }
+    }
+}
+
+/// Myr Enforcer is Llanowar Elves through Saheeli, and then through an
+/// Assimilation Aegis that exiled the opponent's. Only Saheeli's copy adds the
+/// artifact type, so Phantasmal Image copies plain Elves, and a returned
+/// Metamorph copies Image. The save loads.
+#[test]
+fn cube_copies_load_accepts_a_copy_of_the_same_card_over_saheelis_copy() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let name = "Llanowar Elves";
+        let own = put(&mut state, actor, name, Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, enforcer, own);
+        assert!(has_type(&state, enforcer, CardType::Artifact));
+        let leaves = ProposedEvent::zone_change(own, Zone::Graveyard);
+        event::propose_and_commit(&mut state, leaves);
+        settled(&mut state);
+        let elves = put(&mut state, actor.opponent(), name, Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, elves);
+        equip_aegis(&mut state, actor, aegis, enforcer, elves);
+        assert!(!has_type(&state, enforcer, CardType::Artifact));
+        let image = image_enters_as(&mut state, actor, enforcer);
+        assert!(!has_type(&state, image, CardType::Artifact));
+        let metamorph = metamorph_returns_as(&mut state, actor, image);
+        live_and_reloaded(state, |state| {
+            next(state);
+            shows(state, actor, metamorph, name);
+            to_next_main(state, actor);
+            shows(state, actor, metamorph, name);
+            assert!(has_subtype(state, metamorph, Subtype::Illusion));
+        });
+    }
+}
+
+/// Myr Enforcer is Llanowar Elves only through an Assimilation Aegis, and a
+/// returned Metamorph copies it. The save also loads once the Aegis is gone, and
+/// once Saheeli makes Myr Enforcer another card after that.
+#[test]
+fn cube_copies_load_accepts_a_copy_of_a_card_that_only_the_aegis_gave() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let name = "Llanowar Elves";
+        let elves = put(&mut state, actor.opponent(), name, Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, elves);
+        equip_aegis(&mut state, actor, aegis, enforcer, elves);
+        let metamorph = metamorph_returns_as(&mut state, actor, enforcer);
+        disenchant_by(&mut state, actor, aegis);
+        live_and_reloaded(state, |state| {
+            next(state);
+            shows_card(state, enforcer, id("Myr Enforcer"));
+            shows(state, actor, metamorph, name);
+            let strix = put(state, actor, "Baleful Strix", Zone::Battlefield);
+            saheeli_copies(state, saheeli, enforcer, strix);
+            live_and_reloaded(state.clone(), |state| {
+                next(state);
+                shows(state, actor, metamorph, name);
+                to_next_main(state, actor);
+                shows_card(state, enforcer, id("Myr Enforcer"));
+                shows(state, actor, metamorph, name);
+            });
+        });
+    }
+}
+
+/// The Assimilation Aegis exiles the Llanowar Elves that Phantasmal Image or
+/// Phyrexian Metamorph entered as, and covers it with that same card. So a
+/// returned Metamorph copies nothing of Image's. The save loads, also once the
+/// Aegis is gone and Saheeli makes the first copy a Myr Enforcer.
+#[test]
+fn cube_copies_load_accepts_a_copy_of_the_same_card_over_an_entry_copy() {
+    for (actor, (own, returned)) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| ENTERED_AS_COPIES.map(|entered| (actor, entered)))
+    {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let elves = put(
+            &mut state,
+            actor.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let covered = entered_as(&mut state, actor, own, returned, elves);
+        let aegis = aegis_exiling(&mut state, actor, elves);
+        under_dress_down(&mut state, actor, |state| {
+            equip_aegis(state, actor, aegis, covered, elves);
+        });
+        assert!(!has_type(&state, covered, CardType::Artifact));
+        assert!(!has_subtype(&state, covered, Subtype::Illusion));
+        let metamorph = metamorph_returns_as(&mut state, actor, covered);
+        let is_elves = |state: &GameState| {
+            shows(state, actor, metamorph, "Llanowar Elves");
+            assert!(!has_subtype(state, metamorph, Subtype::Illusion));
+        };
+        live_and_reloaded(state, |state| {
+            next(state);
+            is_elves(state);
+            disenchant_by(state, actor, aegis);
+            live_and_reloaded(state.clone(), |state| {
+                next(state);
+                is_elves(state);
+                shows_card(state, covered, id("Llanowar Elves"));
+                let image = own == "Phantasmal Image";
+                assert_eq!(has_type(state, covered, CardType::Artifact), !image);
+                assert_eq!(has_subtype(state, covered, Subtype::Illusion), image);
+                if image {
+                    return;
+                }
+                let enforcer = put(state, actor, "Myr Enforcer", Zone::Battlefield);
+                saheeli_copies(state, saheeli, covered, enforcer);
+                live_and_reloaded(state.clone(), |state| {
+                    next(state);
+                    is_elves(state);
+                    to_next_main(state, actor);
+                    shows_card(state, covered, id("Llanowar Elves"));
+                    is_elves(state);
+                });
+            });
+        });
+    }
+}
+
+/// Cosmium Kiln keeps a Phyrexian Metamorph alive that copied nothing. A second
+/// Metamorph enters as a copy of it, and an Assimilation Aegis makes that one
+/// Llanowar Elves. A returned Metamorph copies those Elves. The save loads, also
+/// after the Aegis left.
+#[test]
+fn cube_copies_load_accepts_a_covered_copy_of_an_uncopied_metamorph() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let kiln = put(&mut state, actor, "Clay-Fired Bricks", Zone::Battlefield);
+        event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(kiln, 1));
+        settle_first(&mut state);
+        let name = "Phyrexian Metamorph";
+        let uncopied = put(&mut state, actor, name, Zone::Battlefield);
+        assert_eq!(power_toughness(&state, uncopied), (1, 1));
+        let second = entered_as(&mut state, actor, name, false, uncopied);
+        let opponent = actor.opponent();
+        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, elves);
+        equip_aegis(&mut state, actor, aegis, second, elves);
+        assert!(!has_type(&state, second, CardType::Artifact));
+        let metamorph = metamorph_returns_as(&mut state, actor, second);
+        live_and_reloaded(state, |state| {
+            next(state);
+            shows(state, actor, metamorph, "Llanowar Elves");
+            disenchant_by(state, actor, aegis);
+            live_and_reloaded(state.clone(), |state| {
+                to_next_main(state, actor);
+                shows(state, actor, second, name);
+                shows(state, actor, metamorph, "Llanowar Elves");
+            });
+        });
+    }
+}
+
+/// Superior Spider-Man entered as Myr Enforcer and was Llanowar Elves through
+/// Saheeli until last turn. A returned Metamorph copies him. A save changed to
+/// say that it copied plain Elves is refused, because no copy without a receipt
+/// can have hidden what he adds. With an Aegis in the game it loads.
+#[test]
+fn cube_copies_load_refuses_a_hidden_entry_copy_without_a_copy_that_hides_it() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        put(&mut state, actor, "Myr Enforcer", Zone::Graveyard);
+        let spider_man = put(&mut state, actor, "Superior Spider-Man", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::B], 2);
+        cast(&mut state, spider_man, &[]);
+        settle_option(&mut state, 1);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, spider_man, elves);
+        to_next_main(&mut state, actor);
+        shows_card(&state, spider_man, id("Myr Enforcer"));
+        let metamorph = metamorph_returns_as(&mut state, actor, spider_man);
+        next(&mut state);
+        assert!(loads(&serde_json::to_value(&state).unwrap()));
+
+        let enforcer = id("Myr Enforcer");
+        let elves = id("Llanowar Elves");
+        let generation = state.objects.get(metamorph).zone_change_count;
+        let shown = ObjectStateV4::from_card_def(elves);
+        let live = state.objects.get_mut(metamorph);
+        live.card_def = elves;
+        live.name = "Llanowar Elves".into();
+        live.v4.effective_color_mask = shown.effective_color_mask;
+        live.v4.effective_subtype_ids = shown.effective_subtype_ids;
+        let changed = |state: &GameState| {
+            let mut save = serde_json::to_value(state).unwrap();
+            change_metamorph_receipts(&mut save, |receipt| {
+                assert_eq!(receipt["copy"]["copied"]["card_def"], enforcer);
+                receipt["copy"]["copied"]["card_def"] = elves.into();
+                let copy = receipt["copy"].as_object_mut().unwrap();
+                assert!(copy.remove("values").is_some());
+                if let Some(entrant) = receipt.get_mut("entrant") {
+                    entrant["card_def"] = elves.into();
+                }
+            });
+            let link = serde_json::json!({
+                "object": metamorph.0,
+                "zone_change_count": generation,
+            });
+            let mods = &mut save["eternal_v1"]["c8b"]["copy_mods"];
+            mods.as_array_mut().unwrap().retain(|row| row[0] != link);
+            let had = &mut save["standard_v1"]["copied_card_defs"];
+            let mut had = had.as_array_mut().unwrap().iter_mut();
+            let row = |card: u16| serde_json::json!([metamorph.0, generation, card]);
+            *had.find(|had| **had == row(enforcer)).unwrap() = row(elves);
+            save
+        };
+        assert!(!loads(&changed(&state)), "{actor:?}");
+        put(&mut state, actor, "Assimilation Aegis", Zone::Hand);
+        assert!(loads(&changed(&state)), "{actor:?}");
     }
 }
 
@@ -5588,6 +5990,38 @@ fn cube_copies_disguised_creature_has_no_ward_after_it_is_turned_up_and_the_aegi
                 }
             });
         }
+    }
+}
+
+/// Before copies kept a face-down creature's ward, the Aegis gave it the ward
+/// of its card: none for Flourishing Bloom-Kin. In such a save the creature has
+/// ward 2 from disguise again when the Aegis leaves.
+#[test]
+fn cube_copies_old_save_gives_a_disguised_creature_its_ward_back_without_the_aegis() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let name = "Flourishing Bloom-Kin";
+        // Face up, the opponent's is 0/0 without a Forest.
+        put(&mut state, actor.opponent(), "Forest", Zone::Battlefield);
+        let exiled = put(&mut state, actor.opponent(), name, Zone::Battlefield);
+        let bloom = put(&mut state, actor, name, Zone::Hand);
+        pool(&mut state, actor, &[], 3);
+        cast(&mut state, bloom, &[]);
+        settle_with(&mut state, |_, decision| match decision {
+            Decision::ChooseCastMode { .. } => {
+                Action::ChooseCastMode(engine::CastMode::Alternative)
+            }
+            other => panic!("unexpected choice: {other:?}"),
+        });
+        let aegis = aegis_exiling(&mut state, actor, exiled);
+        equip_aegis(&mut state, actor, aegis, bloom, exiled);
+        assert!(state.objects.get(bloom).v4.face_down_v1.is_some());
+        state.objects.get_mut(bloom).v4.ward_generic = 0;
+        live_and_reloaded(state, |state| {
+            disenchant_by(state, actor, aegis);
+            assert_eq!(state.objects.get(bloom).v4.ward_generic, 2, "{actor:?}");
+            assert_eq!(shown_ward(state, bloom), 2, "{actor:?}");
+        });
     }
 }
 
