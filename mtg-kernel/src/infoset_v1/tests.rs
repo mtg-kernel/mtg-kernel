@@ -5389,15 +5389,17 @@ mod paradise_return_witness {
     /// couldn't be tapped after that: it came under their control this turn.
     /// With `stolen` the opponent takes it with Dominate, X being 0. With
     /// `phased` it phases out. It is the opponent's end step, so `player`'s
-    /// untap step comes next.
+    /// untap step comes next. Their other cards are Gut Shots, which they can
+    /// cast at any time without mana.
     fn pending(player: PlayerId, stolen: bool, phased: bool) -> (GameState, [Vec<u16>; 2]) {
         let id = |name: &str| card_id_by_name(name).unwrap();
         let other = player.opponent();
         let mut lists = [vec![id("Island"); 9], vec![id("Island"); 9]];
+        lists[player.index()] = vec![id("Gut Shot"); 9];
         lists[player.index()][0] = id("Undiscovered Paradise");
         lists[player.index()][1] = id("Life // Death");
         lists[other.index()][0] = id("Dominate");
-        let mut state = copy_game_starting(&lists, &[player, player, other], player);
+        let mut state = copy_game_starting(&lists, &[player, player, player, other], player);
         let act = |state: &mut GameState, action: Action| {
             advance_until_decision(state);
             issue_and_step_for_test(state, action.clone())
@@ -5445,63 +5447,183 @@ mod paradise_return_witness {
         (state, lists)
     }
 
+    /// What must be the same in the live game and in one that was exported.
+    #[derive(Debug, PartialEq)]
+    struct Table {
+        turn: (u32, PlayerId, Step),
+        priority: PlayerId,
+        /// Life, the cards in hand and library, the names on the battlefield
+        /// and in the graveyard.
+        players: Vec<(i32, [usize; 2], [Vec<&'static str>; 2])>,
+        /// Where every Undiscovered Paradise is, and who controls it.
+        paradises: Vec<(String, PlayerId)>,
+        /// Who still gets one back.
+        due: Vec<PlayerId>,
+    }
+
+    fn table(game: &GameState) -> Table {
+        let paradise = card_id_by_name("Undiscovered Paradise").unwrap();
+        let names = |objects: &[ObjectId]| {
+            let defs = objects.iter().map(|&id| game.objects.get(id).card_def);
+            let mut names = defs
+                .map(|def| crate::card_def::CARD_DEFS[usize::from(def)].name)
+                .collect::<Vec<_>>();
+            names.sort_unstable();
+            names
+        };
+        let mut paradises = Vec::new();
+        for (id, object) in game.objects.iter() {
+            if object.card_def != paradise {
+                continue;
+            }
+            if crate::state::object_is_phased_out(game, id) {
+                paradises.push(("phased out".to_string(), object.controller));
+            } else if object.zone != Zone::Command {
+                paradises.push((format!("{:?}", object.zone), object.controller));
+            }
+            // Anything else in the command zone is an export's stand-in for an
+            // earlier stay of the land.
+        }
+        let eternal = game.eternal_v1.as_ref().unwrap();
+        let due = &eternal.p2c.paradise_return_players;
+        Table {
+            turn: (game.turn, game.active_player, game.step),
+            priority: game.priority_player,
+            players: game
+                .players
+                .iter()
+                .map(|seat| {
+                    (
+                        seat.life,
+                        [seat.hand.len(), seat.library.len()],
+                        [names(&seat.battlefield), names(&seat.graveyard)],
+                    )
+                })
+                .collect(),
+            paradises,
+            due: due.iter().map(|entry| entry.1).collect(),
+        }
+    }
+
+    /// How many upkeeps of `player` have begun.
+    fn upkeeps(game: &GameState, player: PlayerId) -> usize {
+        let history = game.engine.event_history.iter();
+        history
+            .filter(|event| **event == CommittedEvent::UpkeepBegan { player })
+            .count()
+    }
+
+    /// Passes in the priority window that `session` waits in, which offers more
+    /// than the pass. Returns the game before and after it.
+    fn pass_in_window(session: &mut super::FastActorSessionV1, at: &str) -> [Table; 2] {
+        let menu = session
+            .diagnostic_current_action_semantics()
+            .unwrap_or_else(|| panic!("{at}: no decision"));
+        let pass = menu
+            .iter()
+            .position(|action| matches!(action, crate::rl::ActionSemanticV1::Pass { .. }))
+            .unwrap_or_else(|| panic!("{at}: no priority window: {menu:?}"));
+        assert!(menu.len() > 1, "{at}: only a pass");
+        let before = table(session.game_state());
+        super::resume_with(session, pass as u32).unwrap_or_else(|error| panic!("{at}: {error}"));
+        [before, table(session.game_state())]
+    }
+
     /// #1616: both players' exports carry a return that is still due and who is
     /// due it, also while the opponent controls the land or it is phased out.
-    /// The game in the payload plays on to the untap step like the original.
+    /// Each exported game plays on like the original in three ways: the rules
+    /// alone up to the first upkeep, a session that stops at every window with
+    /// an action, and the payload's own import, which stops in main phases.
     #[test]
     fn both_views_export_while_a_paradise_is_due() {
-        let paradise = card_id_by_name("Undiscovered Paradise").unwrap();
-        let outcome = |mut game: GameState, player: PlayerId| {
+        let by_rules = |mut game: GameState, player: PlayerId| {
+            let began = upkeeps(&game, player);
             to_next_upkeep(&mut game, player);
-            // An export also keeps stand-ins for the land's earlier stays in
-            // the command zone. They aren't phased out.
-            let there = game.objects.iter().any(|(id, object)| {
-                object.card_def == paradise
-                    && (object.zone == Zone::Battlefield
-                        || crate::state::object_is_phased_out(&game, id))
-            });
+            assert_eq!(upkeeps(&game, player), began + 1, "the first upkeep");
             let left = SEATS.map(|seat| permanent_left_battlefield_this_turn(&game, seat));
-            let eternal = game.eternal_v1.as_ref().unwrap();
-            assert!(eternal.p2c.paradise_return_players.is_empty());
-            (there, left)
+            (table(&game), left)
         };
         let template = super::import_template();
+        let mut every_window = super::import_template();
+        every_window.pauper_play_continuation_v1().unwrap();
         for player in SEATS {
             for (stolen, phased) in [(false, false), (false, true), (true, false), (true, true)] {
                 let what = format!("{player:?}, stolen {stolen}, phased {phased}");
+                let other = player.opponent();
                 let (state, lists) = pending(player, stolen, phased);
+                let controller = if stolen { other } else { player };
+                let place = if phased { "phased out" } else { "Battlefield" };
+                let there = [(place.to_string(), controller)];
                 // The opponent's land that is phased out isn't there to return.
                 let stays = stolen && phased;
-                let controller = if stolen { player.opponent() } else { player };
-                let expected = (stays, SEATS.map(|seat| !stays && seat == controller));
-                assert_eq!(outcome(state.clone(), player), expected, "{what}");
-                assert_eq!(outcome(restored(&state), player), expected, "{what}");
+                let then = if stays {
+                    there.clone()
+                } else {
+                    [("Hand".to_string(), player)]
+                };
+
+                let live = by_rules(state.clone(), player);
+                assert_eq!(live.0.paradises, then, "{what}");
+                assert!(live.0.due.is_empty(), "{what}");
+                let left = SEATS.map(|seat| !stays && seat == controller);
+                assert_eq!(live.1, left, "{what}");
+                assert_eq!(by_rules(restored(&state), player), live, "{what}");
+
+                // One pass leads from the end step to the first upkeep.
+                let windows = |game: GameState, at: &str| {
+                    let began = upkeeps(&game, player);
+                    let mut session = super::FastActorSessionV1::import_infoset_with_surface_v1(
+                        &every_window,
+                        game,
+                        0,
+                        None,
+                    );
+                    assert_eq!(upkeeps(session.game_state(), player), began, "{at}");
+                    let tables = pass_in_window(&mut session, at);
+                    assert_eq!(upkeeps(session.game_state(), player), began + 1, "{at}");
+                    tables
+                };
+                let live_windows = windows(state.clone(), &what);
+                let [before, after] = &live_windows;
+                assert_eq!((before.turn.1, before.turn.2), (other, Step::End), "{what}");
+                assert_eq!((before.priority, &before.due[..]), (player, &[player][..]));
+                assert_eq!(before.paradises, there, "{what}");
+                assert_eq!(*after, live.0, "{what}");
+                assert_eq!(after.priority, player, "{what}");
+
+                // The first window of the default session is in the main phase
+                // of the same turn.
+                let mut session = super::FastActorSessionV1::import_infoset_with_surface_v1(
+                    &template,
+                    state.clone(),
+                    0,
+                    None,
+                );
+                let live_main = pass_in_window(&mut session, &what);
+                let first = (live.0.turn.0, player, Step::Main1);
+                assert_eq!(live_main[0].turn, first, "{what}");
+                assert_eq!(live_main[0].paradises, then, "{what}");
+
                 for (mode, export) in EXPORT_MODES {
                     for viewer in SEATS {
                         let at = format!("{what}, {mode}, viewer {viewer:?}");
                         let exported = export(&token_input(&state, viewer, &lists))
                             .unwrap_or_else(|error| panic!("{at}: {error:?}"));
-                        let due = |game: &GameState| {
-                            let eternal = game.eternal_v1.as_ref().unwrap();
-                            let entries = &eternal.p2c.paradise_return_players;
-                            entries.iter().map(|entry| entry.1).collect::<Vec<_>>()
-                        };
-                        assert_eq!(due(&exported.state), [player], "{at}");
+                        assert_eq!(table(&exported.state), table(&state), "{at}");
                         let payload =
                             PayloadV1::new(&exported, &template, viewer, 0).expect("a payload");
                         let payload = PayloadV1::from_bytes(&payload.to_bytes())
                             .unwrap_or_else(|error| panic!("{at}: {error}"));
+                        let game: GameState =
+                            serde_json::from_value(payload.state.clone()).unwrap();
+                        let began = upkeeps(&game, player);
+                        assert_eq!(by_rules(game.clone(), player), live, "{at}");
+                        assert_eq!(windows(game, &at), live_windows, "{at}");
                         let mut imported = payload
                             .import()
                             .unwrap_or_else(|error| panic!("{at}: {error}"));
-                        super::resume_with(&mut imported, 0)
-                            .unwrap_or_else(|error| panic!("{at}: {error}"));
-                        // The import passes the windows without an action by
-                        // itself, so it is past the untap step already. The game
-                        // that the payload carries is still before it.
-                        let game: GameState = serde_json::from_value(payload.state).unwrap();
-                        assert_eq!(due(&game), [player], "{at}");
-                        assert_eq!(outcome(game, player), expected, "{at}");
+                        assert_eq!(upkeeps(imported.game_state(), player), began + 1, "{at}");
+                        assert_eq!(pass_in_window(&mut imported, &at), live_main, "{at}");
                     }
                 }
             }
