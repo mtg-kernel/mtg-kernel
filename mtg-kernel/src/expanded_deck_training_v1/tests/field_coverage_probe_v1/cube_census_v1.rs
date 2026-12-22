@@ -59,6 +59,8 @@
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod hand_confirmation;
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod survey_v2;
 
 use super::*;
 use crate::rl::{
