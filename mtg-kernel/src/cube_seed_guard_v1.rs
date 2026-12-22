@@ -2,9 +2,10 @@
 //!
 //! A game number decides every deck and draw of a Cube game. The numbers from
 //! `CUBE_RESERVED_FROM_V1` up are kept for one survey and one confirmation,
-//! and a number that was ever dealt early is spoiled. Every old test and tool
-//! passes its numbers through here before its first deck. The lock prevents
-//! accidents. It is not security.
+//! and a number that was ever dealt early is spoiled. So an old test or tool
+//! that makes Cube decks from a number it is given passes the number through
+//! here before its first deck. The lock prevents accidents. It is not
+//! security.
 //!
 //! Test builds have this module without `eternal-fixtures` too, because the
 //! Cube dealer and its made-up pool tests compile there.

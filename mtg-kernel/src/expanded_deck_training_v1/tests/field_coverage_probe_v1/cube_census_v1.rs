@@ -28,9 +28,11 @@
 //!
 //! Game `i` uses seed `first_seed + i`; the starting player is the seed's
 //! low bit. All seeds of a run pass `cube_seed_guard_v1` before its first
-//! deck, here and in the paired check (`MTG_KERNEL_CUBE_PARITY_*`). It
-//! refuses a run that touches the numbers reserved for the Cube survey, runs
-//! past 2^64 - 1 or has more than 100,000 games.
+//! deck, here and in the paired check (`MTG_KERNEL_CUBE_PARITY_*`). Seeds
+//! from 2^63 up are reserved for the Cube survey, except the few that these
+//! tests already used. So the default first seed is good for 200 games here
+//! and for 4 in the paired check. A longer run needs a first seed below 2^63,
+//! and has at most 100,000 games.
 //!
 //! Runtime rules default to none (the trainer's default rules:
 //! `resolution-boundary-v1` refuses any game with a Delve card, which the
@@ -51,7 +53,8 @@
 //!
 //! Environment (census test only):
 //!   MTG_KERNEL_CUBE_CENSUS_GAMES         games (default 4; the coordinator
-//!                                        runs at least 2,000)
+//!                                        runs at least 2,000, from a first
+//!                                        seed below 2^63)
 //!   MTG_KERNEL_CUBE_CENSUS_FIRST_SEED    seed of game 0 (default `SEED_BASE_CUBE`)
 //!   MTG_KERNEL_CUBE_CENSUS_REPLAY_SEED   run only this seed and print its full row
 //!   MTG_KERNEL_CUBE_CENSUS_THREADS       worker threads (default 1)
