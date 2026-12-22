@@ -901,3 +901,67 @@ fn issue1399_storm_copies_a_spell_aimed_at_the_returned_creature() {
         }
     }
 }
+
+/// Mystic Confluence counters a spell and returns two creatures, the first of
+/// which has left and come back. Commandeer can take the place of the spell
+/// (#1346). A save after the player kept the first creature knows that menu too.
+#[test]
+fn issue1346_commandeer_is_a_choice_before_a_target_that_came_back() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let mut game = first_main(caster);
+        let creatures = [(); 2].map(|_| put(&mut game, caster, "Myr Enforcer", Zone::Battlefield));
+        let bolt = put(&mut game, caster, "Lightning Bolt", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::R], 0);
+        cast(&mut game, bolt, &[Target::Player(other)]);
+        act(&mut game, Action::Pass);
+        let confluence = put(&mut game, other, "Mystic Confluence", Zone::Hand);
+        pool(&mut game, other, &[ManaColor::U; 2], 3);
+        cast(&mut game, confluence, &[]);
+        // Counter a spell and return two creatures.
+        act(&mut game, Action::ChooseSpellMode(3));
+        for target in [bolt, creatures[0], creatures[1]] {
+            choose_target(&mut game, Target::Object(target));
+        }
+        priority(&mut game);
+        blink(&mut game, creatures[0]);
+        let old = row(&game, confluence).v4.target_contracts.clone();
+        for turns_to_itself in [false, true] {
+            compare_replay(game.clone(), |state, reload| {
+                let (offered, can_finish) =
+                    menu(state, caster, "Commandeer", confluence).expect("the first slot");
+                let commandeer = state.stack.last().unwrap().source;
+                assert_eq!(offered, [bolt, commandeer].map(Target::Object));
+                assert!(!can_finish);
+                let itself = StackTargetContractV4::of_object(state, commandeer);
+                let countered = if turns_to_itself { commandeer } else { bolt };
+                answer(state, Some(Target::Object(countered)), reload);
+                let (offered, can_finish) = next_slot(state);
+                assert!(offered.contains(&Target::Object(creatures[0])));
+                assert!(can_finish);
+                answer(state, None, reload);
+                let (offered, can_finish) = next_slot(state);
+                assert!(offered.contains(&Target::Object(creatures[1])));
+                assert!(!can_finish);
+                answer(state, Some(Target::Object(creatures[1])), reload);
+                priority(state);
+                checkpoint(state, reload);
+                let first = if turns_to_itself { itself } else { old[0] };
+                assert_eq!(
+                    row(state, confluence).v4.target_contracts,
+                    [first, old[1], old[2]]
+                );
+                pass_until(state, |state| {
+                    state.objects.get(confluence).zone == Zone::Graveyard
+                });
+                let zones = [bolt, creatures[0], creatures[1]].map(|id| state.objects.get(id).zone);
+                let bolt_zone = if turns_to_itself {
+                    Zone::Stack
+                } else {
+                    Zone::Graveyard
+                };
+                assert_eq!(zones, [bolt_zone, Zone::Battlefield, Zone::Hand]);
+            });
+        }
+    }
+}
