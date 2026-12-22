@@ -17445,6 +17445,22 @@ fn drive_resumable_in_departure_scope_v1(
                         path: option_path,
                     });
                 }
+                // Echo asks for no payment while its source is phased out: only
+                // its second option, the sacrifice, is left to try.
+                #[cfg(feature = "eternal-fixtures")]
+                2 if crate::eternal_premodern_p2d_v1::echo_source_phased_out(
+                    &options,
+                    &continuation.ctx,
+                    state,
+                ) =>
+                {
+                    let mut option_path = path;
+                    option_path.push(1);
+                    continuation.frames.push(EffectFrame::Program {
+                        op: options.remove(1),
+                        path: option_path,
+                    });
+                }
                 1 => {
                     let mut option_path = path;
                     option_path.push(0);

@@ -1383,6 +1383,20 @@ pub fn ring_bearer(state: &GameState, player: PlayerId) -> Option<ObjectId> {
         .then_some(link.object)
 }
 
+/// Called as another player gains control of `object`: it stops being a
+/// Ring-bearer for good, also if its first controller gets it back (701.54a).
+pub(crate) fn control_changed(state: &mut GameState, object: ObjectId) {
+    let bears = |slot: &Option<ObjectLinkV4>| slot.is_some_and(|link| link.object == object);
+    if read_state(state).is_none_or(|e8b| !e8b.ring_bearers.iter().any(bears)) {
+        return;
+    }
+    for slot in e8b_state(state).ring_bearers.iter_mut() {
+        if bears(slot) {
+            *slot = None;
+        }
+    }
+}
+
 /// The player whose Ring-bearer `object` is, with their Ring's level.
 fn bearer_owner(state: &GameState, object: ObjectId) -> Option<(PlayerId, u8)> {
     let controller = state.objects.try_get(object)?.controller;

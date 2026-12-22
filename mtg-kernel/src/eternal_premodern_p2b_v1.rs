@@ -37,7 +37,7 @@ use crate::effect::{
 };
 use crate::eternal_cards_v1::EternalOpV1;
 use crate::eternal_legacy_e9a_v1::{
-    active_named, definition_name, left_as_creature, link_live_in, live_link, TurnV1,
+    active_named, definition_name, left_as_creature, live_link, TurnV1,
 };
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
@@ -799,8 +799,9 @@ fn note_turned_face_up(state: &mut GameState, events: &[CommittedEvent]) {
 /// under your control since the beginning of your last upkeep, sacrifice it
 /// unless you pay its echo cost." The permanents owed are recorded as they
 /// enter. The controller's next upkeep uses the record up. If the permanent is
-/// phased out then, it isn't there to trigger, and by the next upkeep it no
-/// longer came under their control since the last one.
+/// phased out then, or has lost its abilities (Dress Down), it doesn't trigger,
+/// and by the next upkeep it no longer came under their control since the last
+/// one.
 fn note_upkeep(state: &mut GameState, events: &[CommittedEvent]) {
     for event in events {
         let CommittedEvent::UpkeepBegan { player } = *event else {
@@ -818,7 +819,10 @@ fn note_upkeep(state: &mut GameState, events: &[CommittedEvent]) {
         });
         p2b_state(state).echo_owed = waiting;
         for link in due {
-            if !link_live_in(state, link, Zone::Battlefield) {
+            let has_echo = definition_name(state, link.object).is_some_and(|name| {
+                statics::echo_cost(name).is_some() && active_named(state, link.object, name)
+            });
+            if !has_echo {
                 continue;
             }
             let source = AbilitySourceContractV4::capture(state, link.object);

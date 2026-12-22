@@ -31,7 +31,7 @@ pub(crate) mod targets;
 use crate::card_def::{CardType, Keywords, Subtype, TargetSpec, CARD_DEFS};
 use crate::effect::{EffectOp, ExecCtx, PlayerRef};
 use crate::eternal_cards_v1::EternalOpV1;
-use crate::eternal_legacy_e9a_v1::{battlefield, definition_name, live_link, TurnV1};
+use crate::eternal_legacy_e9a_v1::{active_named, battlefield, definition_name, live_link, TurnV1};
 use crate::eternal_premodern_p1a_v1::{
     destroy, destroy_batch, forbid_regeneration, halt, has_type, legal_object_target,
     live_ability_source, queue_trigger,
@@ -347,6 +347,32 @@ pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
     crossed_v1(state)
 }
 
+/// Whether `options` are an echo trigger's and its source is phased out: that
+/// permanent can't be sacrificed, so its payment isn't asked for (702.26b). A
+/// source that really left still asks, as before.
+pub(crate) fn echo_source_phased_out(
+    options: &[EffectOp],
+    ctx: &ExecCtx,
+    state: &GameState,
+) -> bool {
+    let echo = |op: &EffectOp| match op {
+        EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::P2dV1(op))) => matches!(
+            op,
+            P2dOpV1::EchoPayV1 | P2dOpV1::DonatedGuideEchoPayV1 | P2dOpV1::DonatedEchoPayV1 { .. }
+        ),
+        _ => false,
+    };
+    matches!(options, [pay, sacrifice]
+        if echo(pay) && *sacrifice == p2d(P2dOpV1::EchoSacrificeV1))
+        && ctx.ability_source_contract.is_some_and(|contract| {
+            state
+                .objects
+                .try_get(contract.source)
+                .is_some_and(|live| live.zone_change_count == contract.zone_change_count)
+                && crate::state::object_is_phased_out(state, contract.source)
+        })
+}
+
 fn pay_or_sacrifice(ctx: &ExecCtx, state: &mut GameState, cost: Option<(&[ManaColor], u8)>) {
     let Some((colors, generic)) = cost else {
         halt(state, ctx.source);
@@ -429,12 +455,16 @@ pub(crate) fn delayed_triggers(
             if state.objects.get(link.object).controller != player || owner != player {
                 continue;
             }
-            // That upkeep uses the record up, also when the permanent is
-            // phased out and so isn't there to trigger.
+            // That upkeep uses the record up, also when the permanent doesn't
+            // trigger: it is phased out, or has lost its abilities (Dress
+            // Down).
             p2d_state(state)
                 .echo_due
                 .retain(|(entry, _)| *entry != link);
-            if state.objects.get(link.object).zone != Zone::Battlefield {
+            let has_echo = definition_name(state, link.object).is_some_and(|name| {
+                echo_cost(name).is_some() && active_named(state, link.object, name)
+            });
+            if !has_echo {
                 continue;
             }
             let mut source = AbilitySourceContractV4::capture(state, link.object);
