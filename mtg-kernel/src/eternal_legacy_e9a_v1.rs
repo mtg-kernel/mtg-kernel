@@ -1200,9 +1200,7 @@ pub(crate) fn execute(op: &E9aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 halt(state, ctx.source);
                 return;
             };
-            let mana_value = CARD_DEFS
-                .get(usize::from(paid.card_def))
-                .map_or(0, |def| i32::from(def.mana_value));
+            let mana_value = paid.mana_value().map_or(0, i32::from);
             let Some(target) = ctx.targets.first().copied() else {
                 return;
             };

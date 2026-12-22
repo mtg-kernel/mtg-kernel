@@ -5401,7 +5401,7 @@ pub(crate) fn repurposing_bay_filter(ctx: &ExecCtx) -> Option<crate::effect::Lib
     let [sacrificed] = ctx.paid_cost_refs.as_slice() else {
         return None;
     };
-    let mana_value = CARD_DEFS.get(sacrificed.card_def as usize)?.mana_value;
+    let mana_value = sacrificed.mana_value()?;
     Some(crate::effect::LibraryCardFilter::ArtifactWithManaValue(
         mana_value.checked_add(1)?,
     ))

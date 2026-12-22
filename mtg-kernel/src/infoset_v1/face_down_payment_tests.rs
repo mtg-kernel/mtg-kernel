@@ -3,6 +3,9 @@
 //! an export and import for either player (#1622).
 use super::*;
 use crate::engine::CastMode;
+use crate::policy_observation_v6::tests::put;
+use crate::state::{FaceDownPaidV1, PaidCostRefV4, Step};
+use std::hash::{DefaultHasher, Hash, Hasher};
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 const DISGUISED: &str = "Flourishing Bloom-Kin";
@@ -52,6 +55,7 @@ fn drive(state: &mut GameState, mut answer: impl FnMut(&GameState, &Decision) ->
 
 /// Pays with `paid` and targets `aim` until there is priority again.
 fn pay(state: &mut GameState, paid: ObjectId, aim: PlayerId) {
+    let waiting = state.stack.len();
     drive(state, |_, decision| match decision {
         Decision::ChooseCostTargets { candidates, .. } => {
             assert!(candidates.contains(&paid));
@@ -61,8 +65,17 @@ fn pay(state: &mut GameState, paid: ObjectId, aim: PlayerId) {
         Decision::CastSpellOrPass { .. } => None,
         other => panic!("unexpected choice: {other:?}"),
     });
-    assert_eq!(state.stack.len(), 1);
-    assert_eq!(state.objects.get(paid).zone, Zone::Graveyard);
+    assert_eq!(state.stack.len(), waiting + 1);
+    let zone = state.objects.get(paid).zone;
+    assert!(matches!(zone, Zone::Graveyard | Zone::Exile));
+}
+
+/// The one payment of what was put on the stack last.
+fn payment(state: &GameState) -> PaidCostRefV4 {
+    let [paid] = state.stack.last().unwrap().v4.paid_cost_refs[..] else {
+        panic!("one payment");
+    };
+    paid
 }
 
 fn life(state: &GameState, player: PlayerId) -> i32 {
@@ -145,20 +158,27 @@ fn bloom_kin(state: &mut GameState, me: PlayerId, face_down: bool) -> ObjectId {
     card
 }
 
+/// `me` casts Reckoner's Bargain and sacrifices Flourishing Bloom-Kin, which
+/// was face down or face up. The spell waits.
+fn bargain(me: PlayerId, face_down: bool) -> (GameState, [Vec<u16>; 2], ObjectId) {
+    let mut cards = vec![DISGUISED, "Reckoner's Bargain"];
+    cards.extend(["Island"; 6]);
+    let (mut state, lists) = game(me, &cards);
+    let paid = bloom_kin(&mut state, me, face_down);
+    float(&mut state, me, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+    let spell = hand_card(&state, me, def(cards[1]));
+    act(&mut state, Action::CastSpell(spell)).unwrap();
+    pay(&mut state, paid, me);
+    (state, lists, spell)
+}
+
 /// Reckoner's Bargain gains life equal to the mana value of what was
 /// sacrificed. Disguise makes this a line in Standard builds too.
 #[test]
 fn issue1622_a_waiting_reckoners_bargain_keeps_the_right_mana_value() {
     for me in SEATS {
         for face_down in [true, false] {
-            let bargain = "Reckoner's Bargain";
-            let cards = [DISGUISED, bargain, "Island", "Island", "Island", "Island"];
-            let (mut state, lists) = game(me, &cards);
-            let paid = bloom_kin(&mut state, me, face_down);
-            float(&mut state, me, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
-            let spell = hand_card(&state, me, def(bargain));
-            act(&mut state, Action::CastSpell(spell)).unwrap();
-            pay(&mut state, paid, me);
+            let (state, lists, _) = bargain(me, face_down);
             let printed = crate::card_def::CARD_DEFS[usize::from(def(DISGUISED))].mana_value;
             assert!(printed > 0);
             let gained = if face_down { 0 } else { i32::from(printed) };
@@ -171,21 +191,243 @@ fn issue1622_a_waiting_reckoners_bargain_keeps_the_right_mana_value() {
     }
 }
 
+/// A copy of the spell gains no life for the face-down permanent either.
+#[test]
+fn issue1622_a_copied_reckoners_bargain_gains_nothing_for_a_face_down_permanent() {
+    for me in SEATS {
+        let (mut state, lists, spell) = bargain(me, true);
+        let (_, row) = engine::copy_spell_for(&mut state, spell, me).unwrap();
+        engine::finish_spell_copy_targets(&mut state, row, None).unwrap();
+        let label = format!("{me:?}, copied");
+        check_life(
+            &state,
+            &lists,
+            (me, life(&state, me)),
+            &label,
+            |mode, viewer| match sees(me, true, mode, viewer) {
+                Expect::Right => Expect::RightIfAny,
+                refused => refused,
+            },
+        );
+    }
+}
+
+/// A payment record as it was before #1622, field by field. An older version
+/// reads and hashes this.
+#[derive(Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+struct OldRecord {
+    object: ObjectId,
+    card_def: u16,
+    owner: PlayerId,
+    controller: PlayerId,
+    zone: Zone,
+    zone_change_count: u32,
+    visible_to_mask: u8,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    power_lki: Option<i32>,
+}
+
+impl OldRecord {
+    fn of(paid: PaidCostRefV4) -> Self {
+        Self {
+            object: paid.object,
+            card_def: paid.card_def,
+            owner: paid.owner,
+            controller: paid.controller,
+            zone: paid.zone,
+            zone_change_count: paid.zone_change_count,
+            visible_to_mask: paid.visible_to_mask,
+            power_lki: paid.power_lki,
+        }
+    }
+}
+
+fn hash_of(value: &impl Hash) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+/// Every other payment keeps its bytes and its hash. A face-down one says so
+/// with one more field, which an older version ignores.
+#[test]
+fn issue1622_only_a_face_down_payment_changes_bytes_and_hash() {
+    for me in SEATS {
+        for face_down in [true, false] {
+            let (mut state, ..) = bargain(me, face_down);
+            let paid = payment(&state);
+            assert_eq!(paid.zone, Zone::Graveyard);
+            assert_eq!(!paid.face_down_v1.is_empty(), face_down);
+            let old = OldRecord::of(paid);
+            let mut bytes = serde_json::to_value(paid).unwrap();
+            assert_eq!(
+                serde_json::from_value::<OldRecord>(bytes.clone()).unwrap(),
+                old
+            );
+            assert_eq!(hash_of(&paid) == hash_of(&old), !face_down);
+            let with_mark = hash_of(&state);
+            if face_down {
+                let mark = bytes.as_object_mut().unwrap().remove("face_down_v1");
+                assert_eq!(mark, Some(serde_json::Value::Bool(true)));
+                let row = state.stack.last_mut().unwrap();
+                row.v4.paid_cost_refs[0].face_down_v1 = FaceDownPaidV1::default();
+                assert_ne!(
+                    hash_of(&state),
+                    with_mark,
+                    "the mark is in the state's hash"
+                );
+                assert_eq!(hash_of(&payment(&state)), hash_of(&old));
+            }
+            assert_eq!(bytes, serde_json::to_value(&old).unwrap());
+        }
+    }
+}
+
+/// A sacrifice puts the permanent into a graveyard or exile. A save that
+/// marks a payment anywhere else is refused. Only the record itself counts,
+/// not where the card is now.
+#[test]
+fn issue1622_a_save_marks_only_payments_in_a_graveyard_or_exile() {
+    for me in SEATS {
+        let (state, ..) = bargain(me, true);
+        for (zone, legal) in [
+            (Zone::Graveyard, true),
+            (Zone::Exile, true),
+            (Zone::Library, false),
+            (Zone::Hand, false),
+            (Zone::Battlefield, false),
+            (Zone::Stack, false),
+            (Zone::Command, false),
+        ] {
+            let mut edited = state.clone();
+            edited.stack.last_mut().unwrap().v4.paid_cost_refs[0].zone = zone;
+            let load = |state: &GameState| -> GameState {
+                serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+            };
+            let checked = engine::restore_preflight_v1(&load(&edited));
+            assert_eq!(checked.is_ok(), legal, "{me:?}, {zone:?}: {checked:?}");
+            // The same record without the mark is no concern of this check.
+            let row = edited.stack.last_mut().unwrap();
+            row.v4.paid_cost_refs[0].face_down_v1 = FaceDownPaidV1::default();
+            assert!(engine::restore_preflight_v1(&load(&edited)).is_ok());
+        }
+    }
+}
+
+/// Returning a face-down attacker for ninjutsu is a cost too, but it is no
+/// sacrifice, so the payment stays unmarked.
+#[test]
+fn issue1622_a_returned_face_down_permanent_is_not_marked() {
+    for me in SEATS {
+        let ninja = "Ninja of the Deep Hours";
+        let (mut state, _) = game(me, &[DISGUISED, ninja, "Island", "Island", "Island"]);
+        let hidden = bloom_kin(&mut state, me, true);
+        state.objects.get_mut(hidden).summoning_sick = false;
+        for _ in 0..2 {
+            put(&mut state, me, "Island", Zone::Battlefield);
+        }
+        let ninja = hand_card(&state, me, def(ninja));
+        drive(&mut state, |state, decision| match decision {
+            Decision::DeclareAttackers { .. } => Some(Action::DeclareAttackers(vec![hidden])),
+            Decision::DeclareBlockers { .. } => Some(Action::DeclareBlockers(Vec::new())),
+            Decision::CastSpellOrPass { player, .. }
+                if state.step == Step::DeclareBlockers && *player == me =>
+            {
+                None
+            }
+            Decision::CastSpellOrPass { .. } => Some(Action::Pass),
+            other => panic!("unexpected choice: {other:?}"),
+        });
+        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+        act(&mut state, Action::ActivateAbility(ninja, 0)).unwrap();
+        drive(&mut state, |state, decision| match decision {
+            Decision::ChooseCostTargets { .. } => Some(Action::ChooseCostTarget(hidden)),
+            _ => {
+                assert!(!state.stack.is_empty());
+                None
+            }
+        });
+        let paid = payment(&state);
+        assert_eq!((paid.object, paid.zone), (hidden, Zone::Hand));
+        assert!(paid.face_down_v1.is_empty());
+    }
+}
+
+/// Repurposing Bay looks for mana value 1 more than the artifact it was paid
+/// with. Nothing makes a face-down permanent an artifact yet (#1563), so the
+/// mark is set by hand here. Without it, this is also the open search of an
+/// older save: it goes on with the number it stored.
+#[test]
+fn issue1622_an_open_repurposing_bay_search_keeps_its_number() {
+    for me in SEATS {
+        for face_down in [true, false] {
+            let (mut state, _) = game(me, &["Island"; 5]);
+            let bay = put(&mut state, me, "Repurposing Bay", Zone::Battlefield);
+            let trail = put(&mut state, me, "Candy Trail", Zone::Battlefield);
+            let [one, two] = ["Nihil Spellbomb", "Ichor Wellspring"]
+                .map(|name| put(&mut state, me, name, Zone::Library));
+            float(&mut state, me, &[(ManaColor::U, 2)]);
+            drive(&mut state, |_, _| None);
+            act(&mut state, Action::ActivateAbility(bay, 0)).unwrap();
+            pay(&mut state, trail, me);
+            assert!(payment(&state).face_down_v1.is_empty());
+            let row = state.stack.last_mut().unwrap();
+            row.v4.paid_cost_refs[0].face_down_v1 = FaceDownPaidV1(face_down);
+            let found = if face_down { one } else { two };
+            let searching = |state: &mut GameState| {
+                drive(state, |_, decision| match decision {
+                    Decision::CastSpellOrPass { .. } => Some(Action::Pass),
+                    Decision::ChooseEffectTargets { legal_targets, .. } => {
+                        assert_eq!(*legal_targets, [Target::Object(found)]);
+                        None
+                    }
+                    other => panic!("unexpected choice: {other:?}"),
+                });
+            };
+            searching(&mut state);
+            let mut saved: GameState =
+                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            searching(&mut saved);
+            for mut game in [state, saved] {
+                act(&mut game, Action::ChooseEffectTarget(Target::Object(found))).unwrap();
+                drive(&mut game, |_, _| None);
+                assert_eq!(game.objects.get(found).zone, Zone::Battlefield);
+            }
+        }
+    }
+}
+
 #[cfg(feature = "eternal-fixtures")]
 mod eternal {
     use super::*;
-    use crate::state::PaidCostRefV4;
+
+    const BOMBARDIERS: &str = "Broadside Bombardiers";
 
     /// `me` attacks with Broadside Bombardiers and boasts by sacrificing a
     /// Sol Ring, which was manifested or is face up. The boast waits.
     fn boast(me: PlayerId, face_down: bool) -> (GameState, [Vec<u16>; 2], ObjectId) {
-        let name = "Broadside Bombardiers";
-        let (mut state, lists) = game(me, &[name, "Island", "Island", "Sol Ring", "Island"]);
-        let bombardiers = hand_card(&state, me, def(name));
-        propose_and_commit(
-            &mut state,
-            ProposedEvent::zone_change(bombardiers, Zone::Battlefield),
-        );
+        let cards = [BOMBARDIERS, "Island", "Island", "Sol Ring", "Island"];
+        boast_with(me, face_down, &cards)
+    }
+
+    /// [`boast`] with these cards, the Sol Ring fourth. `me` also has every
+    /// other card that isn't an Island on the battlefield, and all their
+    /// Bombardiers attack.
+    fn boast_with(
+        me: PlayerId,
+        face_down: bool,
+        cards: &[&str],
+    ) -> (GameState, [Vec<u16>; 2], ObjectId) {
+        let (mut state, lists) = game(me, cards);
+        for card in state.players[me.index()].hand.clone() {
+            if state.objects.get(card).card_def != def("Island") {
+                propose_and_commit(
+                    &mut state,
+                    ProposedEvent::zone_change(card, Zone::Battlefield),
+                );
+            }
+        }
+        let attackers = bombardiers(&state, me);
         let ring = state.players[me.index()].library[0];
         assert_eq!(state.objects.get(ring).card_def, def("Sol Ring"));
         let ProposedEvent::ZoneChange(mut entry) =
@@ -201,16 +443,90 @@ mod eternal {
         drive(&mut state, |_, decision| match decision {
             Decision::DeclareAttackers { .. } => {
                 attacked = true;
-                Some(Action::DeclareAttackers(vec![bombardiers]))
+                Some(Action::DeclareAttackers(attackers.clone()))
             }
             Decision::CastSpellOrPass { player, .. } if attacked && *player == me => None,
             Decision::CastSpellOrPass { .. } => Some(Action::Pass),
             other => panic!("unexpected choice: {other:?}"),
         });
         float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
-        act(&mut state, Action::ActivateAbility(bombardiers, 0)).unwrap();
+        act(&mut state, Action::ActivateAbility(attackers[0], 0)).unwrap();
         pay(&mut state, ring, me.opponent());
+        assert_eq!(!payment(&state).face_down_v1.is_empty(), face_down);
         (state, lists, ring)
+    }
+
+    fn bombardiers(state: &GameState, me: PlayerId) -> Vec<ObjectId> {
+        let mut found = state.players[me.index()].battlefield.clone();
+        found.retain(|&card| state.objects.get(card).card_def == def(BOMBARDIERS));
+        found
+    }
+
+    fn if_exported(expect: Expect) -> Expect {
+        match expect {
+            Expect::Right => Expect::RightIfAny,
+            other => other,
+        }
+    }
+
+    /// Rest in Peace exiles what is sacrificed. It was still face down.
+    #[test]
+    fn issue1622_a_sacrifice_that_is_exiled_keeps_its_mana_value_too() {
+        for me in SEATS {
+            for face_down in [true, false] {
+                let cards = [BOMBARDIERS, "Rest in Peace", "Island", "Sol Ring", "Island"];
+                let (state, lists, ring) = boast_with(me, face_down, &cards);
+                assert_eq!(state.objects.get(ring).zone, Zone::Exile);
+                let target = me.opponent();
+                let expected = life(&state, target) - if face_down { 2 } else { 3 };
+                let label = format!("{me:?}, exiled, face down: {face_down}");
+                check_life(
+                    &state,
+                    &lists,
+                    (target, expected),
+                    &label,
+                    |mode, viewer| if_exported(sees(me, face_down, mode, viewer)),
+                );
+            }
+        }
+    }
+
+    /// The same Sol Ring pays for two waiting boasts, first face down and
+    /// then face up: 2 and 3 damage.
+    #[test]
+    fn issue1622_one_card_pays_twice_with_two_mana_values() {
+        for me in SEATS {
+            let cards = [BOMBARDIERS, BOMBARDIERS, "Island", "Sol Ring", "Island"];
+            let (mut state, lists, ring) = boast_with(me, true, &cards);
+            propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(ring, Zone::Battlefield),
+            );
+            drive(&mut state, |_, _| None);
+            let second = bombardiers(&state, me)[1];
+            act(&mut state, Action::ActivateAbility(second, 0)).unwrap();
+            pay(&mut state, ring, me.opponent());
+            let marks = state
+                .stack
+                .iter()
+                .map(|row| {
+                    let paid = row.v4.paid_cost_refs[0];
+                    assert_eq!(paid.object, ring);
+                    !paid.face_down_v1.is_empty()
+                })
+                .collect::<Vec<_>>();
+            assert_eq!(marks, [true, false]);
+            let target = me.opponent();
+            let expected = life(&state, target) - 5;
+            let label = format!("{me:?}, twice");
+            check_life(
+                &state,
+                &lists,
+                (target, expected),
+                &label,
+                |mode, viewer| if_exported(sees(me, true, mode, viewer)),
+            );
+        }
     }
 
     /// The boast deals 2 damage plus the mana value of what was sacrificed.

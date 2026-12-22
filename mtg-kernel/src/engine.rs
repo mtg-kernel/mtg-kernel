@@ -44269,6 +44269,7 @@ fn finalize_owned_cast_in_scope(
     );
     let compound_printed_discards = payment.compound_printed_discards().to_vec();
     let storm_targets = payment.storm_targets.take();
+    let face_down = FaceDownPayersV1::before_payment(state, pending.controller);
     let (mana_spent, mut paid_cost_refs) = payment.commit(state, pending.controller, pending.spell);
     // The payment may be the crossing: the cast ends there, with no receipt,
     // stack contract or publication after it (`step_bound_v1`).
@@ -44457,6 +44458,7 @@ fn finalize_owned_cast_in_scope(
             .map(|object| PaidCostRefV4::capture(state, object)),
     );
     paid_cost_refs.extend(chosen_creature_cost);
+    face_down.mark_sacrificed(state, &mut paid_cost_refs);
     let selected_target_spec = if cast_method == CastMethodV4::Omen {
         if let Some(adventure) = supported_adventure(def) {
             adventure.target_spec
@@ -45439,6 +45441,7 @@ fn finalize_activation(state: &mut GameState) {
 /// the producing definition and contracts while the activation is still legal.
 struct FrozenActivationSource {
     ability: ActivatedAbilityDef,
+    face_down: FaceDownPayersV1,
     source: AbilitySourceContractV4,
     granted_by: Option<AbilitySourceContractV4>,
     fixed_departure: Option<u32>,
@@ -45494,6 +45497,7 @@ fn freeze_activation_source(
     };
     FrozenActivationSource {
         ability,
+        face_down: FaceDownPayersV1::before_payment(state, pending.controller),
         source,
         granted_by,
         fixed_departure: None,
@@ -45509,6 +45513,64 @@ fn freeze_activation_source(
         ravenous_payment: None,
         drake_payment: None,
         martyr_revealed: None,
+    }
+}
+
+/// The payer's face-down permanents right before a cost is paid, each as one
+/// exact stay on the battlefield. Nobody can turn a permanent face up or down
+/// while a cost is being paid.
+struct FaceDownPayersV1 {
+    stays: Vec<ObjectLinkV4>,
+    /// Where the payment's own events begin in the history.
+    history_start: usize,
+}
+
+impl FaceDownPayersV1 {
+    fn before_payment(state: &GameState, payer: PlayerId) -> Self {
+        let stays = state.players[payer.index()]
+            .battlefield
+            .iter()
+            .filter_map(|&object| {
+                let live = state.objects.get(object);
+                live.v4.face_down_v1.is_some().then_some(ObjectLinkV4 {
+                    object,
+                    zone_change_count: live.zone_change_count,
+                })
+            })
+            .collect();
+        Self {
+            stays,
+            history_start: state.engine.event_history.len(),
+        }
+    }
+
+    /// Marks each payment that is one of these stays, sacrificed by this cost
+    /// and recorded right after the move that ended the stay. A tapped,
+    /// returned or later moved permanent isn't marked.
+    fn mark_sacrificed(&self, state: &GameState, paid_cost_refs: &mut [PaidCostRefV4]) {
+        if self.stays.is_empty() {
+            return;
+        }
+        for paid in paid_cost_refs {
+            let was_face_down = self.stays.iter().any(|stay| {
+                stay.object == paid.object
+                    && stay.zone_change_count.checked_add(1) == Some(paid.zone_change_count)
+            });
+            let sacrificed = || {
+                state
+                    .engine
+                    .event_history
+                    .range_v2(self.history_start..)
+                    .iter()
+                    .any(|event| {
+                        matches!(event, CommittedEvent::Sacrificed { object, .. }
+                            if *object == paid.object)
+                    })
+            };
+            if was_face_down && sacrifice_destination(paid.zone) && sacrificed() {
+                paid.face_down_v1 = crate::state::FaceDownPaidV1(true);
+            }
+        }
     }
 }
 
@@ -45625,6 +45687,7 @@ fn push_paid_activation_in_scope(
         .into_iter()
         .map(|object| PaidCostRefV4::capture(state, object))
         .collect();
+    frozen.face_down.mark_sacrificed(state, &mut paid_cost_refs);
     // Station counts the tapped creature's power as the ability resolves, or
     // as it last existed on the battlefield (702.184a and its rulings): the
     // record is refreshed as last-known information if the creature leaves.
