@@ -1,4 +1,4 @@
-//! Games saved before #1442, #1496 and #1540 in the middle of a decision that
+//! Games saved before #1442 and #1496 in the middle of a decision that
 //! rests on something those correct. The loaded game stops before the next answer,
 //! or takes back an unpaid cast as it does in any game. A splice question is
 //! asked again with the options there are now. A decision that only stands beside
@@ -6,6 +6,7 @@
 use super::*;
 use mtg_kernel::combat_damage_v1::enable_foundations_combat_v1;
 use mtg_kernel::engine::{CastMode, CostKind};
+use mtg_kernel::state::ObjectLinkV4;
 
 const FOUNDRY: &str = "Mishra's Foundry";
 /// Whether another way to answer is there, and whether the game is a new one.
@@ -581,14 +582,6 @@ fn issue1442_an_old_save_with_a_new_host_for_an_aura_stops() {
 const CAULDRON: &str = "Agatha's Soul Cauldron";
 const BALLISTA: &str = "Walking Ballista";
 
-/// `actor`'s Council of Reeds as a Vehicle. It keeps its ability under Dress
-/// Down, so two Cauldrons may stay if one of them is a creature.
-fn council_vehicle(state: &mut GameState, actor: PlayerId) {
-    let council = put(state, actor, "Council of Reeds", Zone::Battlefield);
-    let targets = [Target::Object(council)];
-    cast_from_pool(state, actor, SWIFT, &[ManaColor::W], 0, &targets);
-}
-
 /// Zoetic Glyph makes `actor`'s `artifact` a creature.
 fn animate_with_glyph(state: &mut GameState, actor: PlayerId, artifact: ObjectId) {
     let targets = [Target::Object(artifact)];
@@ -618,154 +611,84 @@ fn borrow_for(
     donor
 }
 
-/// Seat of the Synod, which Zoetic Glyph made a creature, borrows abilities from
-/// two of Agatha's Soul Cauldrons with Dress Down between them. Before #1540
-/// Dress Down overlooked the Seat, so an older save still counts the first
-/// Cauldron's abilities, and those of the second have lower indexes now. Walking
-/// Ballista's shot from the second goes on, although its old index names Mogg
-/// Fanatic's sacrifice now. The shot from the first is gone, so the game stops.
-/// Council of Reeds is a Vehicle and keeps its ability under Dress Down, so the
-/// first Cauldron, a creature too, may stay beside the second.
+/// `actor`'s `woodland` starts to become a copy of the Cauldron `card` in the
+/// graveyard. The ability waits on the stack.
+fn copy_cauldron(state: &mut GameState, actor: PlayerId, woodland: ObjectId, card: ObjectId) {
+    pool(state, actor, &[ManaColor::G; 2], 2);
+    act(state, Action::ActivateAbility(woodland, 0));
+    act(state, Action::ChooseTarget(Target::Object(card)));
+    next(state);
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+}
+
+/// A Shifting Woodland was a copy of Agatha's Soul Cauldron and exiled a
+/// creature card. Two turns later it becomes one again, after Vision Charm made
+/// it an Island. Before #1496 that took the copy's abilities, although it is no
+/// land. Now it lends the card's ability again, before those of a second
+/// Cauldron. An older save that uses Walking Ballista's shot from the second one
+/// goes on with that shot: its index now names another ability, or an equal shot
+/// from the first Cauldron. Council of Reeds lets both Cauldrons stay, because
+/// Zoetic Glyph makes the Woodland a creature.
 #[test]
-fn issue1540_an_old_save_with_a_borrowed_shot_keeps_that_shot() {
-    const ELVES: &str = "Llanowar Elves";
+fn issue1496_an_old_save_keeps_a_shot_when_an_earlier_cauldron_works_again() {
     const FANATIC: &str = "Mogg Fanatic";
     for actor in [P0, P1] {
         let opponent = opponent_of(actor);
-        for (survives, new) in CASES {
-            let (first, second) = if survives {
-                (ELVES, [BALLISTA, FANATIC])
-            } else {
-                (BALLISTA, [ELVES, FANATIC])
-            };
+        for (exiled_first, new) in [(FANATIC, false), (BALLISTA, false), (FANATIC, true)] {
             let mut state = game(actor);
-            council_vehicle(&mut state, actor);
-            let seat = put(&mut state, actor, SEAT, Zone::Battlefield);
-            animate_with_glyph(&mut state, actor, seat);
-            let key = put(&mut state, actor, "Voltaic Key", Zone::Battlefield);
-            let early = cast_from_pool(&mut state, actor, CAULDRON, &[], 2, &[]);
-            let mut ballista = borrow_from_cauldron(&mut state, actor, early, seat, first);
-            animate_with_glyph(&mut state, actor, early);
-            cast_dress_down(&mut state, actor);
+            put(&mut state, actor, "Council of Reeds", Zone::Battlefield);
+            let host = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+            let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+            for name in ["Lightning Bolt", "Spreading Seas", "Island"] {
+                put(&mut state, actor, name, Zone::Graveyard);
+            }
+            let card = put(&mut state, actor, CAULDRON, Zone::Graveyard);
+            copy_cauldron(&mut state, actor, woodland, card);
+            settled(&mut state);
+            borrow_for(&mut state, actor, woodland, host, exiled_first);
+
+            to_next_own_main(&mut state, actor);
+            assert!(engine::object_has_type(&state, woodland, CardType::Land));
+            compass_adds(&mut state, actor, woodland, 3);
+            copy_cauldron(&mut state, actor, woodland, card);
+            // Mountains into Islands, in response.
+            charm_lands(&mut state, actor, [3, 1]);
+            assert!(!engine::object_has_type(&state, woodland, CardType::Land));
+            let copy = state.objects.get(woodland).card_def;
+            assert_eq!(copy, card_id_by_name(CAULDRON).unwrap());
+            animate_with_glyph(&mut state, actor, woodland);
             let late = cast_from_pool(&mut state, actor, CAULDRON, &[], 2, &[]);
-            assert_eq!(state.objects.get(early).zone, Zone::Battlefield);
-            for name in second {
-                if state.objects.get(late).tapped {
-                    pool(&mut state, actor, &[], 1);
-                    act(&mut state, Action::ActivateAbility(key, 0));
-                    act(&mut state, Action::ChooseTarget(Target::Object(late)));
-                    settled(&mut state);
-                }
-                let donor = borrow_for(&mut state, actor, late, seat, name);
-                if name == BALLISTA {
-                    ballista = donor;
-                }
-            }
-            assert_eq!(state.objects.get(seat).counters.plus1_plus1, 3);
-
-            // Nobody can pay for Ballista's first ability, so its index is missing.
-            let now: &[u8] = if survives { &[2, 3] } else { &[1, 2] };
-            assert_eq!(saga_slots(&mut state, seat), now);
-            let mut shot = 2;
-            let mut record = None;
-            if !new {
-                record = Some(std::mem::take(dress_downs(&mut state)));
-                let before: &[u8] = if survives { &[1, 3, 4] } else { &[2, 3, 4] };
-                assert_eq!(saga_slots(&mut state, seat), before);
-                if survives {
-                    shot = 3;
-                }
-            }
-            act(&mut state, Action::ActivateAbility(seat, shot));
-            assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-            if let Some(record) = record {
-                assert_eq!(record.len(), 1);
-                *dress_downs(&mut state) = record;
-            }
-            let pending = state.engine.pending_activation.as_ref().unwrap();
-            let grant = pending.cauldron_grant.0.unwrap();
-            assert_eq!((grant.donor.source, grant.local_index), (ballista, 1));
-
-            let answer = Action::ChooseTarget(Target::Player(opponent));
-            if !survives {
-                stops(&state, seat, answer);
-                continue;
-            }
-            let mut chosen = reload_mana_game(&state);
-            act(&mut chosen, answer);
-            next(&mut chosen);
-            assert_eq!(chosen.stack.len(), 1);
-            assert_eq!(chosen.stack[0].v4.cauldron_grant.0, Some(grant));
-            let mut resolved = reload_mana_game(&chosen);
-            settled(&mut resolved);
-            assert_eq!(resolved.players[opponent.index()].life, 19);
-            assert_eq!(resolved.objects.get(seat).zone, Zone::Battlefield);
-            assert_eq!(resolved.objects.get(seat).counters.plus1_plus1, 2);
-        }
-    }
-}
-
-/// Two Cauldrons with Dress Down between them each exile a Walking Ballista. The
-/// menu shows their equal shots as one, that of the first Cauldron if the host
-/// has both. An older save knows which Ballista its shot came from.
-///
-/// A Seat of the Synod that Zoetic Glyph made a creature loses the first
-/// Ballista's shot to Dress Down, which overlooked it before #1540. The second
-/// one's doesn't take its place: the game stops. Dryad Arbor loses the first
-/// Ballista's shot even to a Dress Down that is Oko's Elk, as before (#1603). It
-/// has the second one's, and that goes on.
-#[test]
-fn issue1540_an_old_save_keeps_to_its_own_one_of_two_equal_shots() {
-    for actor in [P0, P1] {
-        let opponent = opponent_of(actor);
-        for arbor in [false, true] {
-            let mut state = game(actor);
-            council_vehicle(&mut state, actor);
-            let name = if arbor { ARBOR } else { SEAT };
-            let host = put(&mut state, actor, name, Zone::Battlefield);
-            if !arbor {
-                animate_with_glyph(&mut state, actor, host);
-            }
-            let early = cast_from_pool(&mut state, actor, CAULDRON, &[], 2, &[]);
-            let first = borrow_from_cauldron(&mut state, actor, early, host, BALLISTA);
-            animate_with_glyph(&mut state, actor, early);
-            let dress = cast_dress_down(&mut state, actor);
-            if arbor {
-                coat_and_make_elk(&mut state, actor, dress);
-            }
-            let late = cast_from_pool(&mut state, actor, CAULDRON, &[], 2, &[]);
-            let second = borrow_for(&mut state, actor, late, host, BALLISTA);
-            for cauldron in [early, late] {
+            let ballista = borrow_for(&mut state, actor, late, host, BALLISTA);
+            for cauldron in [woodland, late] {
                 assert_eq!(state.objects.get(cauldron).zone, Zone::Battlefield);
             }
             assert_eq!(state.objects.get(host).counters.plus1_plus1, 2);
 
-            // One shot, with the same index before and now.
-            let shoot = |state: &mut GameState| {
-                assert_eq!(saga_slots(state, host), [2]);
-                act(state, Action::ActivateAbility(host, 2));
-                assert!(matches!(next(state), Decision::ChooseTargets { .. }));
-            };
-            if arbor {
-                shoot(&mut state);
+            // Nobody can pay for Ballista's first ability, so its index is missing.
+            let now: &[u8] = if exiled_first == FANATIC {
+                &[1, 3]
             } else {
-                let record = std::mem::take(dress_downs(&mut state));
-                assert_eq!(record.len(), 1);
-                shoot(&mut state);
-                *dress_downs(&mut state) = record;
+                &[2]
+            };
+            assert_eq!(saga_slots(&mut state, host), now);
+            let mut shot = 3;
+            if !new {
+                // As before #1496: the Woodland lends nothing. This is a fixture.
+                let key = card_id_by_name("Voltaic Key").unwrap();
+                state.objects.get_mut(woodland).card_def = key;
+                assert_eq!(saga_slots(&mut state, host), [2]);
+                shot = 2;
             }
+            act(&mut state, Action::ActivateAbility(host, shot));
+            assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+            state.objects.get_mut(woodland).card_def = copy;
             let pending = state.engine.pending_activation.as_ref().unwrap();
             let grant = pending.cauldron_grant.0.unwrap();
-            let donor = if arbor { second } else { first };
-            assert_eq!((grant.donor.source, grant.local_index), (donor, 1));
+            assert_eq!((grant.donor.source, grant.local_index), (ballista, 1));
 
-            let answer = Action::ChooseTarget(Target::Player(opponent));
-            if !arbor {
-                stops(&state, host, answer);
-                continue;
-            }
             let mut chosen = reload_mana_game(&state);
-            act(&mut chosen, answer);
+            act(&mut chosen, Action::ChooseTarget(Target::Player(opponent)));
             next(&mut chosen);
             assert_eq!(chosen.stack.len(), 1);
             assert_eq!(chosen.stack[0].v4.cauldron_grant.0, Some(grant));
@@ -773,6 +696,7 @@ fn issue1540_an_old_save_keeps_to_its_own_one_of_two_equal_shots() {
             let mut resolved = reload_mana_game(&chosen);
             settled(&mut resolved);
             assert_eq!(resolved.players[opponent.index()].life, 19);
+            assert_eq!(resolved.objects.get(host).zone, Zone::Battlefield);
         }
     }
 }

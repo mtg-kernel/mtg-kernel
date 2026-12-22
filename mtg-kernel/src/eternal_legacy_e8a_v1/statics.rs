@@ -259,17 +259,7 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
         return COLORS.to_vec();
     }
     if let Some((_, _, color)) = land_type_setter(state, object) {
-        // The mana ability comes with the land type, whichever effect set it.
-        // Dress Down takes it from a creature in layer 6 (305.6, 613.1). Beside
-        // a second Dress Down, or if the only one lost its ability, the land
-        // keeps it, as it did before #1540.
-        return if crate::eternal_legacy_e7a_v1::removal_timestamp(state, object).is_none()
-            || crate::eternal_legacy_e7a_v1::only_dress_down_timestamp(state).is_none()
-        {
-            vec![color]
-        } else {
-            Vec::new()
-        };
+        return vec![color];
     }
     if active_named(state, object, VALGAVOTHS_LAIR) {
         if let Some(color) = state.objects.get(object).v4.chosen_color {
@@ -286,7 +276,7 @@ pub(crate) fn lair_needing_color(state: &GameState) -> Option<ObjectId> {
     let id = crate::card_def::card_id_by_name(VALGAVOTHS_LAIR)?;
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
-        .flat_map(move |player| state.players[player.index()].battlefield.iter().copied())
+        .flat_map(|player| state.players[player.index()].battlefield.iter().copied())
         .find(|&object| {
             let live = state.objects.get(object);
             live.card_def == id

@@ -2994,12 +2994,11 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
     if live.zone != Zone::Battlefield {
         return None;
     }
-    let vehicle = crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
+    let is_creature = match crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
         state,
         object,
         CardType::Creature,
-    );
-    let is_creature = match vehicle {
+    ) {
         Some(answer) => answer,
         None => {
             CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
@@ -3012,70 +3011,10 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
                 || crate::eternal_cube_c9c_v1::nissa_animated_timestamp(state, object).is_some()
         }
     };
-    // These lose them even to a Dress Down without its own ability (#1603).
-    if is_creature {
-        return active_dress_down_timestamp(state, Some(object));
-    }
-    // Life, Zoetic Glyph and others make lands creatures too. For a printed
-    // land, ask what it is now. That query never asks about a land's own
-    // abilities, so it doesn't come back here. It could for other permanents
-    // (two Opalescences, Volrath's Shapeshifter). A face-down land is left out,
-    // or the opponent could tell it from another noncreature card (#1506).
-    // So is an enchantment land under Opalescence: if both entered together,
-    // Valgavoth's Lair still chooses a color (614.12). A Lair that still owes
-    // that choice is left out whatever animates it.
-    let printed_land = live.v4.face_down_v1.is_none()
-        && CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
-            def.types_for_face(live.v4.face_index)
-                .contains(&CardType::Land)
-                && (def.name != crate::eternal_legacy_e8a_v1::VALGAVOTHS_LAIR
-                    || live.v4.chosen_color.is_some())
-        });
-    if !printed_land || vehicle.is_some() {
+    if !is_creature {
         return None;
     }
-    only_dress_down_timestamp(state).filter(|_| {
-        crate::engine::object_has_type(state, object, CardType::Creature)
-            && crate::eternal_premodern_p1b_v1::statics::has_type_override(
-                state,
-                object,
-                CardType::Creature,
-            )
-            .is_none()
-    })
-}
-
-/// The timestamp of the only Dress Down on the battlefield, if it still has its
-/// ability. Beside a second one, a copy without a record included, which of them
-/// applies can depend on their types and order (613.8). One without its ability
-/// takes none (613.8a). In both cases there is no answer here, and lands keep
-/// what they had before #1540.
-pub(crate) fn only_dress_down_timestamp(state: &GameState) -> Option<u64> {
-    let records = &read_state(state)?.dress_downs;
-    if records.is_empty() {
-        return None;
-    }
-    let mut named = [PlayerId::P0, PlayerId::P1]
-        .into_iter()
-        .flat_map(|player| state.players[player.index()].battlefield.iter().copied())
-        .filter(|&object| {
-            let live = state.objects.get(object);
-            live.v4.face_down_v1.is_none()
-                && CARD_DEFS
-                    .get(live.card_def as usize)
-                    .is_some_and(|def| def.name == DRESS_DOWN)
-        });
-    let dress = named.next()?;
-    if named.next().is_some()
-        || crate::continuous_characteristics_v1::loses_abilities_without_dress_down(state, dress)
-    {
-        return None;
-    }
-    let link = live_link(state, dress);
-    records
-        .iter()
-        .find(|(recorded, _)| *recorded == link)
-        .map(|&(_, timestamp)| timestamp)
+    active_dress_down_timestamp(state, Some(object))
 }
 
 /// Existing Dress Down effects also apply to a prospective creature entry

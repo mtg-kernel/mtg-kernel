@@ -1,11 +1,10 @@
 //! A permanent that stops being a land has no land types (205.1a, 205.3d).
-//! Dress Down takes the abilities of a land that is a creature, but not the
-//! land types that effects set or add in layer 4 (613.1, 613.6). Beside a second
-//! Dress Down, or once it lost its own ability, it does what it did before #1540.
+//! An Urborg or Yavimaya that lost its abilities to Dress Down still adds its
+//! land type, because that applies in layer 4 (613.1, 613.6).
 use super::*;
 use mtg_kernel::card_def::{CardType, Subtype};
 use mtg_kernel::engine::UnsupportedMechanic;
-use mtg_kernel::state::{FaceDownV1, ObjectLinkV4};
+use mtg_kernel::state::FaceDownV1;
 
 #[path = "old_saves.rs"]
 mod old_saves;
@@ -24,7 +23,6 @@ const CHARM: &str = "Vision Charm";
 const SWIFT: &str = "Swift Reconfiguration";
 const TAR_PIT: &str = "Creeping Tar Pit";
 const COLONNADE: &str = "Celestial Colonnade";
-const LAIR: &str = "Valgavoth's Lair";
 
 /// The land type `setter` sets, with the color of its mana.
 fn sets(setter: &str) -> (Subtype, ManaColor) {
@@ -243,31 +241,6 @@ fn check_payment(state: &GameState, land: ObjectId, color: ManaColor, pays: bool
     }
 }
 
-/// `land`, a creature, has `types` and no mana by hand or in a payment while
-/// `dress`, a Dress Down, is there. It has `colors` again once that is gone,
-/// in the same turn.
-fn check_dressed_down(
-    state: &GameState,
-    actor: PlayerId,
-    (land, dress): (ObjectId, ObjectId),
-    (types, colors): (&[Subtype], &[ManaColor]),
-    what: &str,
-) {
-    for mut branch in [state.clone(), reload_mana_game(state)] {
-        assert!(engine::object_has_type(&branch, land, CardType::Creature));
-        check_land(&mut branch, land, types, &[], what);
-        reject_tap(&branch, Action::ActivateManaAbility(land));
-        for &color in colors {
-            reject_tap(&branch, Action::ActivateManaAbilityChoice(land, color));
-        }
-        check_payment(&branch, land, colors[0], false, what);
-        remove_setter(&mut branch, actor, dress);
-        assert!(engine::object_has_type(&branch, land, CardType::Creature));
-        check_land(&mut branch, land, types, colors, what);
-        check_payment(&branch, land, colors[0], true, what);
-    }
-}
-
 /// Badgermole Cub enters, makes `actor`'s only land a creature and dies.
 fn animate_with_cub(state: &mut GameState, actor: PlayerId, land: ObjectId) {
     let cub = put(state, actor, "Badgermole Cub", Zone::Hand);
@@ -278,89 +251,8 @@ fn animate_with_cub(state: &mut GameState, actor: PlayerId, land: ObjectId) {
     assert!(engine::object_has_type(state, land, CardType::Creature));
 }
 
-/// A land that Life made a creature loses all abilities under Dress Down, its
-/// own mana abilities as well as the one Blood Moon gave it.
-#[test]
-fn issue1540_a_land_animated_by_life_pays_for_nothing_under_dress_down() {
-    use ManaColor::{G, R, U};
-    let own = [Subtype::Forest, Subtype::Island];
-    let cases: [(&str, bool, &[Subtype], &[ManaColor]); 3] = [
-        ("Tropical Island", false, &own, &[U, G]),
-        ("Tropical Island", true, &[Subtype::Mountain], &[R]),
-        ("Maze of Ith", true, &[Subtype::Mountain], &[R]),
-    ];
-    for actor in [P0, P1] {
-        for (name, moon, types, colors) in cases {
-            for dress_first in [false, true] {
-                let what = format!("{name}, Blood Moon: {moon}, Dress Down first: {dress_first}");
-                let mut state = game(actor);
-                let land = put(&mut state, actor, name, Zone::Battlefield);
-                if moon {
-                    cast_setter(&mut state, actor, MOON);
-                }
-                let dress = if dress_first {
-                    let dress = cast_dress_down(&mut state, actor);
-                    check_land(&mut state, land, types, colors, &what);
-                    cast_life(&mut state, actor);
-                    dress
-                } else {
-                    cast_life(&mut state, actor);
-                    check_land(&mut state, land, types, colors, &what);
-                    cast_dress_down(&mut state, actor)
-                };
-                check_dressed_down(&state, actor, (land, dress), (types, colors), &what);
-
-                // A land that entered after Life is no creature.
-                let later = put(&mut state, actor, "Tropical Island", Zone::Battlefield);
-                for mut branch in [state.clone(), reload_mana_game(&state)] {
-                    let (types, colors): (&[Subtype], &[ManaColor]) = if moon {
-                        (&[Subtype::Mountain], &[R])
-                    } else {
-                        (&own, &[U, G])
-                    };
-                    assert!(!engine::object_has_type(&branch, later, CardType::Creature));
-                    check_land(&mut branch, later, types, colors, &what);
-                }
-            }
-        }
-    }
-}
-
-/// The same for an artifact land that Zoetic Glyph made a creature.
-#[test]
-fn issue1540_a_land_animated_by_zoetic_glyph_has_no_mana_under_dress_down() {
-    for actor in [P0, P1] {
-        for moon in [false, true] {
-            let what = format!("Zoetic Glyph, Blood Moon: {moon}");
-            let mut state = game(actor);
-            let seat = put(&mut state, actor, SEAT, Zone::Battlefield);
-            if moon {
-                cast_setter(&mut state, actor, MOON);
-            }
-            let targets = [Target::Object(seat)];
-            cast_from_pool(
-                &mut state,
-                actor,
-                "Zoetic Glyph",
-                &[ManaColor::U],
-                2,
-                &targets,
-            );
-            let (types, colors): (&[Subtype], &[ManaColor]) = if moon {
-                (&[Subtype::Golem, Subtype::Mountain], &[ManaColor::R])
-            } else {
-                (&[Subtype::Golem], &[ManaColor::U])
-            };
-            check_land(&mut state, seat, types, colors, &what);
-            let dress = cast_dress_down(&mut state, actor);
-            check_dressed_down(&state, actor, (seat, dress), (types, colors), &what);
-        }
-    }
-}
-
-/// `player`'s Liquimetal Coating makes `target` an artifact this turn, and
-/// their Oko makes it an Elk, which has no abilities.
-fn coat_and_make_elk(state: &mut GameState, player: PlayerId, target: ObjectId) {
+/// `player`'s Liquimetal Coating makes `target` an artifact this turn.
+fn coat(state: &mut GameState, player: PlayerId, target: ObjectId) {
     let coating = put(state, player, "Liquimetal Coating", Zone::Battlefield);
     act(state, Action::ActivateAbility(coating, 0));
     match next(state) {
@@ -371,174 +263,21 @@ fn coat_and_make_elk(state: &mut GameState, player: PlayerId, target: ObjectId) 
         other => panic!("expected the Coating's target, got {other:?}"),
     }
     settled(state);
+}
+
+/// `player`'s coated `target` becomes Oko's Elk, which has no abilities.
+fn coat_and_make_elk(state: &mut GameState, player: PlayerId, target: ObjectId) {
+    coat(state, player, target);
     let oko = cast_oko(state, player);
     make_elk(state, oko, target);
 }
 
-/// A Dress Down that is Oko's Elk has lost the ability its effect comes from,
-/// so it takes nothing from a land that Life made a creature (613.8a), whichever
-/// came first: Life or the +1. A Dryad Arbor keeps the mana of the type that
-/// Spreading Seas set.
-#[test]
-fn issue1540_a_dress_down_without_its_ability_leaves_lands_alone() {
-    use ManaColor::{G, U};
-    let dual = [Subtype::Forest, Subtype::Island];
-    let arbor_island = [Subtype::Dryad, Subtype::Island];
-    for actor in [P0, P1] {
-        for elk_first in [false, true] {
-            let what = format!("Tropical Island, the Elk first: {elk_first}");
-            let mut state = game(actor);
-            let land = put(&mut state, actor, "Tropical Island", Zone::Battlefield);
-            let dress = cast_dress_down(&mut state, actor);
-            if elk_first {
-                coat_and_make_elk(&mut state, actor, dress);
-                cast_life(&mut state, actor);
-            } else {
-                cast_life(&mut state, actor);
-                check_land(&mut state, land, &dual, &[], &what);
-                coat_and_make_elk(&mut state, actor, dress);
-            }
-            for mut branch in [state.clone(), reload_mana_game(&state)] {
-                assert!(engine::object_has_type(&branch, land, CardType::Creature));
-                check_land(&mut branch, land, &dual, &[U, G], &what);
-                check_payment(&branch, land, U, true, &what);
-            }
-
-            let what = format!("Spreading Seas, the Elk first: {elk_first}");
-            let mut state = game(actor);
-            let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
-            let dress = cast_dress_down(&mut state, actor);
-            if elk_first {
-                coat_and_make_elk(&mut state, actor, dress);
-            }
-            let targets = [Target::Object(arbor)];
-            cast_from_pool(&mut state, actor, "Spreading Seas", &[U], 1, &targets);
-            if !elk_first {
-                check_land(&mut state, arbor, &arbor_island, &[], &what);
-                coat_and_make_elk(&mut state, actor, dress);
-            }
-            for mut branch in [state.clone(), reload_mana_game(&state)] {
-                check_land(&mut branch, arbor, &arbor_island, &[U], &what);
-                check_payment(&branch, arbor, U, true, &what);
-            }
-        }
-    }
-}
-
-/// A Dress Down that is an Elk still takes the abilities of creatures that it
-/// already reached before #1540 (#1603): Llanowar Elves and Dryad Arbor have no
-/// mana beside it, and have it again once the Elk is gone.
-#[test]
-fn issue1540_an_elk_dress_down_still_takes_the_mana_of_elves_and_arbor() {
-    use ManaColor::{G, R};
-    for actor in [P0, P1] {
-        let mut state = game(actor);
-        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
-        let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
-        assert_offers(&mut state, elves, &[G], "before Dress Down");
-        let dress = cast_dress_down(&mut state, actor);
-        coat_and_make_elk(&mut state, actor, dress);
-        for mut branch in [state.clone(), reload_mana_game(&state)] {
-            for source in [elves, arbor] {
-                assert_offers(&mut branch, source, &[], "beside the Elk");
-            }
-            let bolt = put(&mut branch, actor, "Lightning Bolt", Zone::Hand);
-            pool(&mut branch, actor, &[R], 0);
-            cast(&mut branch, bolt, &[Target::Object(dress)]);
-            settled(&mut branch);
-            assert_eq!(branch.objects.get(dress).zone, Zone::Graveyard);
-            for source in [elves, arbor] {
-                assert_offers(&mut branch, source, &[G], "without the Elk");
-            }
-        }
-    }
-}
-
-/// A Dress Down that Opalescence made a creature still has its ability: a land
-/// that Life made a creature has no mana. Beside a second Dress Down that land
-/// keeps its mana as before #1540, with or without Opalescence, although it
-/// should have none. So does a Dryad Arbor the mana of Spreading Seas.
-#[test]
-fn issue1540_only_a_single_dress_down_takes_the_mana_of_an_animated_land() {
-    use ManaColor::{G, U, W};
-    let dual = [Subtype::Forest, Subtype::Island];
-    let arbor_island = [Subtype::Dryad, Subtype::Island];
-    for actor in [P0, P1] {
-        for opalescence in [false, true] {
-            let mut state = game(actor);
-            let land = put(&mut state, actor, "Tropical Island", Zone::Battlefield);
-            let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
-            let targets = [Target::Object(arbor)];
-            cast_from_pool(&mut state, actor, "Spreading Seas", &[U], 1, &targets);
-            if opalescence {
-                cast_from_pool(&mut state, actor, "Opalescence", &[W, W], 2, &[]);
-            }
-            let dress = cast_dress_down(&mut state, actor);
-            cast_life(&mut state, actor);
-            assert_eq!(
-                engine::object_has_type(&state, dress, CardType::Creature),
-                opalescence
-            );
-            let mut both = state.clone();
-            cast_dress_down(&mut both, actor);
-            let games: [(GameState, &[ManaColor], &[ManaColor]); 2] =
-                [(state, &[], &[]), (both, &[U, G], &[U])];
-            for (game, colors, seas) in games {
-                let one = colors.is_empty();
-                let what = format!("Opalescence: {opalescence}, one Dress Down: {one}");
-                for mut branch in [game.clone(), reload_mana_game(&game)] {
-                    assert!(engine::object_has_type(&branch, land, CardType::Creature));
-                    check_land(&mut branch, land, &dual, colors, &what);
-                    check_payment(&branch, land, G, !one, &what);
-                    check_land(&mut branch, arbor, &arbor_island, seas, &what);
-                    if one {
-                        for color in [U, G] {
-                            reject_tap(&branch, Action::ActivateManaAbilityChoice(land, color));
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// Lands that their own ability or Badgermole Cub made creatures already lost
-/// their mana under Dress Down, and a land that is no creature kept it.
-#[test]
-fn issue1540_other_animated_lands_have_no_mana_under_dress_down_as_before() {
-    use ManaColor::{B, G, U};
-    for actor in [P0, P1] {
-        let mut state = game(actor);
-        let pit = put(&mut state, actor, TAR_PIT, Zone::Battlefield);
-        pool(&mut state, actor, &[U, B], 1);
-        act(&mut state, Action::ActivateAbility(pit, 0));
-        settled(&mut state);
-        let dress = cast_dress_down(&mut state, actor);
-        let elemental = (&[Subtype::Elemental][..], &[U, B][..]);
-        check_dressed_down(&state, actor, (pit, dress), elemental, TAR_PIT);
-
-        let mut state = game(actor);
-        let tropical = put(&mut state, actor, "Tropical Island", Zone::Battlefield);
-        animate_with_cub(&mut state, actor, tropical);
-        let dress = cast_dress_down(&mut state, actor);
-        let dual = (&[Subtype::Forest, Subtype::Island][..], &[U, G][..]);
-        check_dressed_down(&state, actor, (tropical, dress), dual, "Badgermole Cub");
-
-        let mut state = game(actor);
-        let tropical = put(&mut state, actor, "Tropical Island", Zone::Battlefield);
-        cast_dress_down(&mut state, actor);
-        for mut branch in [state.clone(), reload_mana_game(&state)] {
-            check_land(&mut branch, tropical, dual.0, dual.1, "no creature");
-            check_payment(&branch, tropical, U, true, "no creature");
-        }
-    }
-}
-
-/// Urborg and Yavimaya add a land type in layer 4, so one that is a creature
-/// still adds it after losing its abilities to Dress Down (613.6), but has no
-/// mana itself. Under Blood Moon it lost that ability to its new land type
-/// (305.7), and a face-down one has none. Magus of the Moon would take it too
-/// but loses its own effect to Dress Down here, and Urborg's type goes with it.
+/// Urborg and Yavimaya add a land type in layer 4, so one that Badgermole Cub
+/// made a creature still adds it after losing its abilities to Dress Down
+/// (613.6), but has no mana itself. Under Blood Moon it lost that ability to its
+/// new land type (305.7), and a face-down one has none. Magus of the Moon would
+/// take it too but loses its own effect to Dress Down here, and Urborg's type
+/// goes with it.
 #[test]
 fn issue1540_urborg_and_yavimaya_add_their_type_through_dress_down() {
     use ManaColor::{B, G, R, U, W};
@@ -548,49 +287,41 @@ fn issue1540_urborg_and_yavimaya_add_their_type_through_dress_down() {
     ];
     for actor in [P0, P1] {
         for (name, land_type, color, all) in cases {
-            for (cub, dress_first) in [(false, false), (false, true), (true, false)] {
-                let what = format!("{name}, Cub: {cub}, Dress Down first: {dress_first}");
-                let mut state = game(actor);
-                let source = put(&mut state, actor, name, Zone::Battlefield);
-                let early = dress_first.then(|| cast_dress_down(&mut state, actor));
-                if cub {
-                    animate_with_cub(&mut state, actor, source);
-                } else {
-                    cast_life(&mut state, actor);
-                }
-                let dress = early.unwrap_or_else(|| cast_dress_down(&mut state, actor));
-                // This land is no creature.
-                let tundra = put(&mut state, actor, "Tundra", Zone::Battlefield);
-                let types = [Subtype::Plains, Subtype::Island, land_type];
-                for mut branch in [state.clone(), reload_mana_game(&state)] {
-                    assert!(engine::object_has_type(&branch, source, CardType::Creature));
-                    check_land(&mut branch, tundra, &types, all, &what);
-                    check_land(&mut branch, source, &[land_type], &[], &what);
-                    reject_tap(&branch, Action::ActivateManaAbility(source));
+            let mut state = game(actor);
+            let source = put(&mut state, actor, name, Zone::Battlefield);
+            animate_with_cub(&mut state, actor, source);
+            let dress = cast_dress_down(&mut state, actor);
+            // This land is no creature.
+            let tundra = put(&mut state, actor, "Tundra", Zone::Battlefield);
+            let types = [Subtype::Plains, Subtype::Island, land_type];
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                assert!(engine::object_has_type(&branch, source, CardType::Creature));
+                check_land(&mut branch, tundra, &types, all, name);
+                check_land(&mut branch, source, &[land_type], &[], name);
+                reject_tap(&branch, Action::ActivateManaAbility(source));
 
-                    let mut hidden = branch.clone();
-                    hidden.objects.get_mut(source).v4.face_down_v1 = Some(FaceDownV1 {
-                        disguised: true,
-                        lookers: 0,
-                        hidden_by: None,
-                        hidden_by_source: None,
-                    });
-                    check_land(&mut hidden, tundra, &types[..2], &[W, U], &what);
+                let mut hidden = branch.clone();
+                hidden.objects.get_mut(source).v4.face_down_v1 = Some(FaceDownV1 {
+                    disguised: true,
+                    lookers: 0,
+                    hidden_by: None,
+                    hidden_by_source: None,
+                });
+                check_land(&mut hidden, tundra, &types[..2], &[W, U], name);
 
-                    let mut moon = branch.clone();
-                    cast_setter(&mut moon, actor, MOON);
-                    let island = put(&mut moon, actor, "Island", Zone::Battlefield);
-                    check_land(&mut moon, island, &[Subtype::Island], &[U], &what);
-                    check_land(&mut moon, tundra, &[Subtype::Mountain], &[R], &what);
+                let mut moon = branch.clone();
+                cast_setter(&mut moon, actor, MOON);
+                let island = put(&mut moon, actor, "Island", Zone::Battlefield);
+                check_land(&mut moon, island, &[Subtype::Island], &[U], name);
+                check_land(&mut moon, tundra, &[Subtype::Mountain], &[R], name);
 
-                    let mut magus = branch.clone();
-                    cast_setter(&mut magus, actor, MAGUS);
-                    check_land(&mut magus, tundra, &types[..2], &[W, U], &what);
+                let mut magus = branch.clone();
+                cast_setter(&mut magus, actor, MAGUS);
+                check_land(&mut magus, tundra, &types[..2], &[W, U], name);
 
-                    remove_setter(&mut branch, actor, dress);
-                    check_land(&mut branch, tundra, &types, all, &what);
-                    check_land(&mut branch, source, &[land_type], &[color], &what);
-                }
+                remove_setter(&mut branch, actor, dress);
+                check_land(&mut branch, tundra, &types, all, name);
+                check_land(&mut branch, source, &[land_type], &[color], name);
             }
         }
     }
@@ -615,44 +346,6 @@ fn charm_lands(state: &mut GameState, player: PlayerId, types: [u16; 2]) {
     }
     assert_eq!(options.next(), None);
     assert_eq!(state.objects.get(charm).zone, Zone::Graveyard);
-}
-
-/// Spreading Seas and Vision Charm set a land type the same way: Dress Down
-/// takes the mana ability of the creature land's new type and leaves the
-/// type. The mana comes back when Dress Down leaves.
-#[test]
-fn issue1540_seas_and_charm_give_an_arbor_no_mana_under_dress_down() {
-    for actor in [P0, P1] {
-        for setter in ["Spreading Seas", "Vision Charm"] {
-            for dress_first in [false, true] {
-                let what = format!("{setter}, Dress Down first: {dress_first}");
-                let island = [Subtype::Dryad, Subtype::Island];
-                let mut state = game(actor);
-                let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
-                let mut dress = None;
-                if dress_first {
-                    dress = Some(cast_dress_down(&mut state, actor));
-                }
-                if setter == "Vision Charm" {
-                    // Forests into Islands.
-                    charm_lands(&mut state, actor, [4, 1]);
-                } else {
-                    let targets = [Target::Object(arbor)];
-                    cast_from_pool(&mut state, actor, setter, &[ManaColor::U], 1, &targets);
-                }
-                if !dress_first {
-                    check_land(&mut state, arbor, &island, &[ManaColor::U], &what);
-                }
-                let dress = dress.unwrap_or_else(|| cast_dress_down(&mut state, actor));
-                for mut branch in [state.clone(), reload_mana_game(&state)] {
-                    check_land(&mut branch, arbor, &island, &[], &what);
-                    reject_tap(&branch, Action::ActivateManaAbility(arbor));
-                    remove_setter(&mut branch, actor, dress);
-                    check_land(&mut branch, arbor, &island, &[ManaColor::U], &what);
-                }
-            }
-        }
-    }
 }
 
 /// `actor`'s Multiversal Passage, an untapped Island that Badgermole Cub made
@@ -851,6 +544,62 @@ fn issue1496_an_elk_that_was_a_charmed_island_is_no_mountain() {
         for mut branch in [state.clone(), reload_mana_game(&state)] {
             check_elk(&branch, island, "a charmed Island");
             assert_offers(&mut branch, island, &[], "a charmed Island");
+        }
+    }
+}
+
+/// A new Saheeli of `actor` makes the artifact `host` a copy of `model` this
+/// turn. The ability waits on the stack. The Saheeli before her leaves first.
+fn saheeli_copies(state: &mut GameState, actor: PlayerId, host: ObjectId, model: ObjectId) {
+    const SAHEELI: &str = "Saheeli, Sublime Artificer";
+    let battlefield = &state.players[actor.index()].battlefield;
+    let earlier = battlefield
+        .iter()
+        .copied()
+        .find(|&id| state.objects.get(id).name == SAHEELI);
+    if let Some(earlier) = earlier {
+        event::propose_and_commit(state, ProposedEvent::zone_change(earlier, Zone::Graveyard));
+    }
+    let colors = [ManaColor::U, ManaColor::R];
+    let saheeli = cast_from_pool(state, actor, SAHEELI, &colors, 1, &[]);
+    act(state, Action::ActivateAbility(saheeli, 0));
+    act(state, Action::ChooseTarget(Target::Object(host)));
+    act(state, Action::ChooseTarget(Target::Object(model)));
+    next(state);
+    assert_eq!(state.stack.len(), 1);
+}
+
+/// Vision Charm changed a Harbinger of the Seas while it was a copy of Seat of
+/// the Synod. It is a Harbinger again, and Viridian Longbow on it becomes a Seat
+/// of the Synod. Whether the Harbinger is a land now must not depend on what the
+/// former Longbow is, because that depends on the Harbinger. The former Longbow
+/// falls off and is an Island.
+#[test]
+fn issue1496_an_equipment_that_becomes_a_land_falls_off_a_charmed_harbinger() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let seat = put(&mut state, actor, SEAT, Zone::Battlefield);
+        let harbinger = cast_setter(&mut state, actor, HARBINGER);
+        let other = cast_setter(&mut state, actor, HARBINGER);
+        coat(&mut state, actor, harbinger);
+        saheeli_copies(&mut state, actor, harbinger, seat);
+        settled(&mut state);
+        check_subtypes(&state, harbinger, &[Subtype::Island], "a Seat");
+        // Islands into Mountains.
+        charm_lands(&mut state, actor, [1, 3]);
+        check_subtypes(&state, harbinger, &[Subtype::Mountain], "charmed");
+        saheeli_copies(&mut state, actor, harbinger, other);
+        settled(&mut state);
+        assert!(!engine::object_has_type(&state, harbinger, CardType::Land));
+        let bow = equip_longbow(&mut state, actor, harbinger);
+
+        saheeli_copies(&mut state, actor, bow, seat);
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            settled(&mut branch);
+            assert_eq!(branch.objects.get(bow).v4.attached_to, None);
+            assert!(branch.objects.get(harbinger).attachments.is_empty());
+            assert_eq!(branch.objects.get(harbinger).zone, Zone::Battlefield);
+            check_land(&mut branch, bow, &[Subtype::Island], &[ManaColor::U], "bow");
         }
     }
 }
@@ -1104,341 +853,6 @@ fn issue1496_lands_keep_added_types_and_a_nonland_keeps_its_mana() {
             let elf = [Subtype::Elf, Subtype::Druid];
             check_subtypes(&branch, elves, &elf, "a creature");
             assert_offers(&mut branch, elves, &[G], "a creature");
-        }
-    }
-}
-
-/// Replenish returns Opalescence and Valgavoth's Lair together under Dress
-/// Down. What enters with the Lair can't make it a creature in time (614.12),
-/// so it still chooses its color. Cosmium Kiln keeps the 0/0 alive.
-#[test]
-fn issue1540_a_lair_that_enters_with_opalescence_still_chooses_under_dress_down() {
-    for actor in [P0, P1] {
-        for reload in [false, true] {
-            let mut state = game(actor);
-            let kiln = put(&mut state, actor, "Clay-Fired Bricks", Zone::Battlefield);
-            state.objects.get_mut(kiln).v4.face_index = 1;
-            cast_dress_down(&mut state, actor);
-            let returned =
-                ["Opalescence", LAIR].map(|name| put(&mut state, actor, name, Zone::Graveyard));
-            let lair = returned[1];
-            let replenish = put(&mut state, actor, "Replenish", Zone::Hand);
-            pool(&mut state, actor, &[ManaColor::W], 3);
-            cast(&mut state, replenish, &[]);
-            match settle(&mut state) {
-                Some(Decision::ChooseEffectOption {
-                    source,
-                    option_count,
-                    ..
-                }) => assert_eq!((source, option_count), (lair, 5)),
-                other => panic!("expected the Lair's color, got {other:?}"),
-            }
-            if reload {
-                state = reload_mana_game(&state);
-            }
-            // Black, in WUBRG order.
-            act(&mut state, Action::ChooseEffectOption(2));
-            settled(&mut state);
-            for object in returned {
-                assert_eq!(state.objects.get(object).zone, Zone::Battlefield);
-            }
-            assert!(engine::object_has_type(&state, lair, CardType::Creature));
-            assert_eq!(state.objects.get(lair).v4.chosen_color, Some(ManaColor::B));
-        }
-    }
-}
-
-/// Blood Moon returned together with the Lair, so the Lair still has to choose
-/// its color (614.12). It is asked once Blood Moon is gone. Life and Dress Down
-/// don't take that question away, also when Dress Down is Oko's Elk. On its
-/// player's next turn the Lair pays with that color as a creature, but not
-/// under a new Dress Down. If the Elk is still there, that is the second one, and
-/// the Lair keeps its mana as before #1540.
-#[test]
-fn issue1540_a_lair_that_returned_with_blood_moon_still_chooses_under_dress_down() {
-    use ManaColor::B;
-    for actor in [P0, P1] {
-        for (reload, elk) in [(false, false), (true, false), (false, true), (true, true)] {
-            let what = format!("Dress Down is an Elk: {elk}");
-            let mut state = game(actor);
-            let [moon, lair] =
-                [MOON, LAIR].map(|name| put(&mut state, actor, name, Zone::Graveyard));
-            let replenish = put(&mut state, actor, "Replenish", Zone::Hand);
-            pool(&mut state, actor, &[ManaColor::W], 3);
-            cast(&mut state, replenish, &[]);
-            settled(&mut state);
-            cast_life(&mut state, actor);
-            let dress = cast_dress_down(&mut state, actor);
-            if elk {
-                coat_and_make_elk(&mut state, actor, dress);
-            }
-            assert!(engine::object_has_type(&state, lair, CardType::Creature));
-            assert_eq!(state.objects.get(lair).v4.chosen_color, None);
-
-            let disenchant = put(&mut state, actor, "Disenchant", Zone::Hand);
-            pool(&mut state, actor, &[ManaColor::W], 1);
-            cast(&mut state, disenchant, &[Target::Object(moon)]);
-            if reload {
-                next(&mut state);
-                state = reload_mana_game(&state);
-            }
-            match settle(&mut state) {
-                Some(Decision::ChooseEffectOption {
-                    player,
-                    source,
-                    option_count,
-                }) => assert_eq!((player, source, option_count), (actor, lair, 5)),
-                other => panic!("expected the Lair's color, got {other:?}"),
-            }
-            assert_eq!(state.objects.get(moon).zone, Zone::Graveyard);
-            if reload {
-                state = reload_mana_game(&state);
-            }
-            // Black, in WUBRG order.
-            act(&mut state, Action::ChooseEffectOption(2));
-            settled(&mut state);
-            assert_eq!(state.objects.get(lair).zone, Zone::Battlefield);
-            assert_eq!(state.objects.get(lair).v4.chosen_color, Some(B));
-
-            to_next_own_main(&mut state, actor);
-            let there = state.objects.get(dress).zone == Zone::Battlefield;
-            assert_eq!(there, elk, "{what}");
-            cast_life(&mut state, actor);
-            assert!(engine::object_has_type(&state, lair, CardType::Creature));
-            assert_offers(&mut state, lair, &[B], &what);
-            check_payment(&state, lair, B, true, &what);
-            cast_dress_down(&mut state, actor);
-            let colors: &[ManaColor] = if elk { &[B] } else { &[] };
-            assert_offers(&mut state, lair, colors, &what);
-            check_payment(&state, lair, B, elk, &what);
-        }
-    }
-}
-
-/// The game's records of the Dress Downs whose effect applies.
-fn dress_downs(state: &mut GameState) -> &mut Vec<(ObjectLinkV4, u64)> {
-    &mut state
-        .eternal_v1
-        .as_mut()
-        .expect("Dress Down entered")
-        .e7a
-        .dress_downs
-}
-
-/// A game saved before #1540 in the middle of an activation that only lands
-/// under Dress Down can pay for. They have no mana now, so the loaded game
-/// stops at once, with nothing paid or changed.
-#[test]
-fn issue1540_an_old_save_that_counts_on_lands_without_mana_stops() {
-    for actor in [P0, P1] {
-        let mut state = game(actor);
-        let lands =
-            ["Tropical Island"; 2].map(|name| put(&mut state, actor, name, Zone::Battlefield));
-        let angler = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
-        let spear = put(&mut state, actor, "Shadowspear", Zone::Battlefield);
-        cast_dress_down(&mut state, actor);
-        cast_life(&mut state, actor);
-
-        // Without Dress Down's record the lands pay, as they did before.
-        let mut old = state;
-        let record = std::mem::take(dress_downs(&mut old));
-        assert_eq!(record.len(), 1);
-        // Equip {2}.
-        act(&mut old, Action::ActivateAbility(spear, 1));
-        match next(&mut old) {
-            Decision::ChooseTargets { legal_targets, .. } => {
-                assert!(legal_targets.contains(&Target::Object(angler)));
-            }
-            other => panic!("expected the equip target, got {other:?}"),
-        }
-        let mut continued = reload_mana_game(&old);
-        act(&mut continued, Action::ChooseTarget(Target::Object(angler)));
-        settled(&mut continued);
-        assert_eq!(continued.objects.get(angler).attachments, [spear]);
-
-        *dress_downs(&mut old) = record;
-        let mut loaded = reload_mana_game(&old);
-        for _ in 0..2 {
-            assert_eq!(
-                engine::advance_until_decision(&mut loaded),
-                Decision::Halted {
-                    mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-                    source: spear,
-                }
-            );
-        }
-        let answer = Action::ChooseTarget(Target::Object(angler));
-        assert!(engine::step(&mut loaded, answer).is_err());
-        assert!(loaded.stack.is_empty());
-        assert_eq!(loaded.objects.get(spear).v4.attached_to, None);
-        for land in lands {
-            assert!(!loaded.objects.get(land).tapped);
-        }
-    }
-}
-
-/// A Forest that Life made a creature, with Viridian Longbow. Dress Down is
-/// newer than the attachment, so it takes Longbow's ability away. A game saved
-/// before #1540 can be in the middle of using it. At the target choice the
-/// loaded game stops with nothing paid. On the stack the ability no longer
-/// depends on its source (113.7a), so it resolves.
-#[test]
-fn issue1540_an_old_save_with_longbows_ability_on_the_stack_plays_on() {
-    for actor in [P0, P1] {
-        let shot = Action::ChooseTarget(Target::Player(actor.opponent()));
-        let mut state = game(actor);
-        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
-        cast_life(&mut state, actor);
-        equip_longbow(&mut state, actor, forest);
-        cast_dress_down(&mut state, actor);
-        assert!(saga_slots(&mut state, forest).is_empty());
-
-        // Without Dress Down's record the Forest keeps the ability, as before.
-        let mut old = state;
-        let record = std::mem::take(dress_downs(&mut old));
-        assert_eq!(saga_slots(&mut old, forest), [0]);
-        act(&mut old, Action::ActivateAbility(forest, 0));
-        assert!(matches!(next(&mut old), Decision::ChooseTargets { .. }));
-        let mut choosing = old.clone();
-        *dress_downs(&mut choosing) = record.clone();
-        let mut loaded = reload_mana_game(&choosing);
-        assert_eq!(
-            engine::advance_until_decision(&mut loaded),
-            Decision::Halted {
-                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-                source: forest,
-            }
-        );
-        assert!(!loaded.objects.get(forest).tapped);
-        assert!(loaded.stack.is_empty());
-
-        act(&mut old, shot);
-        next(&mut old);
-        assert_eq!(old.stack.len(), 1);
-        *dress_downs(&mut old) = record;
-        let mut loaded = reload_mana_game(&old);
-        settled(&mut loaded);
-        assert!(loaded.objects.get(forest).tapped);
-        assert_eq!(loaded.players[actor.opponent().index()].life, 19);
-    }
-}
-
-/// Uses Longbow's shot from `forest` on the other player, live and with a save
-/// loaded at the target choice and with the shot on the stack.
-fn check_longbow_shot(state: &GameState, actor: PlayerId, forest: ObjectId, what: &str) {
-    let opponent = opponent_of(actor);
-    for reload in [false, true] {
-        let mut state = state.clone();
-        assert_eq!(saga_slots(&mut state, forest), [0], "{what}");
-        act(&mut state, Action::ActivateAbility(forest, 0));
-        assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
-        if reload {
-            state = reload_mana_game(&state);
-        }
-        act(&mut state, Action::ChooseTarget(Target::Player(opponent)));
-        next(&mut state);
-        assert_eq!(state.stack.len(), 1, "{what}");
-        if reload {
-            state = reload_mana_game(&state);
-        }
-        settled(&mut state);
-        assert!(state.objects.get(forest).tapped, "{what}");
-        assert_eq!(state.players[opponent.index()].life, 19, "{what}");
-    }
-}
-
-/// Longbow attached after Dress Down came in is the newer effect, so the
-/// Forest keeps the ability (613.7). A save plays on at the target choice and
-/// with the ability on the stack.
-#[test]
-fn issue1540_longbow_attached_after_dress_down_still_works() {
-    for actor in [P0, P1] {
-        let mut state = game(actor);
-        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
-        cast_life(&mut state, actor);
-        cast_dress_down(&mut state, actor);
-        equip_longbow(&mut state, actor, forest);
-        check_longbow_shot(&state, actor, forest, "one Dress Down");
-    }
-}
-
-/// Two Dress Downs, both creatures through Opalescence, except as named.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Pair {
-    Creatures,
-    OlderIsVehicle,
-    NewerIsVehicle,
-    /// Shifting Woodland became a copy of Dress Down, which leaves no record.
-    OlderIsWoodland,
-}
-
-/// `actor`'s Shifting Woodland becomes a copy of Dress Down until end of turn.
-fn woodland_as_dress_down(state: &mut GameState, actor: PlayerId) -> ObjectId {
-    let woodland = put(state, actor, "Shifting Woodland", Zone::Battlefield);
-    for name in ["Lightning Bolt", "Mind Stone", "Island"] {
-        put(state, actor, name, Zone::Graveyard);
-    }
-    let card = put(state, actor, "Dress Down", Zone::Graveyard);
-    pool(state, actor, &[ManaColor::G; 2], 2);
-    act(state, Action::ActivateAbility(woodland, 0));
-    act(state, Action::ChooseTarget(Target::Object(card)));
-    settled(state);
-    assert_eq!(
-        state.objects.get(woodland).card_def,
-        state.objects.get(card).card_def
-    );
-    assert!(!engine::object_has_type(state, woodland, CardType::Land));
-    woodland
-}
-
-/// A Forest that Life made a creature gets Longbow between two Dress Downs. If
-/// Opalescence made both creatures, each takes the other's ability. That is a
-/// loop, so the older one applies first and the newer one takes nothing
-/// (613.8b): the Forest keeps Longbow's shot. The game doesn't work out which of
-/// two Dress Downs applies to such a land. The Forest keeps the shot in every
-/// case, as before #1540, also where the newer one should take it because only
-/// that one is a Vehicle.
-#[test]
-fn issue1540_two_dress_downs_leave_the_longbow_between_them() {
-    use ManaColor::W;
-    for actor in [P0, P1] {
-        for pair in [
-            Pair::Creatures,
-            Pair::OlderIsVehicle,
-            Pair::NewerIsVehicle,
-            Pair::OlderIsWoodland,
-        ] {
-            let what = format!("{pair:?}");
-            let mut state = game(actor);
-            let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
-            cast_from_pool(&mut state, actor, "Opalescence", &[W, W], 2, &[]);
-            let older = if pair == Pair::OlderIsWoodland {
-                woodland_as_dress_down(&mut state, actor)
-            } else {
-                cast_dress_down(&mut state, actor)
-            };
-            cast_life(&mut state, actor);
-            equip_longbow(&mut state, actor, forest);
-            let newer = cast_dress_down(&mut state, actor);
-            let recorded = if pair == Pair::OlderIsWoodland { 1 } else { 2 };
-            assert_eq!(dress_downs(&mut state).len(), recorded, "{what}");
-            let vehicle = match pair {
-                Pair::OlderIsVehicle => Some(older),
-                Pair::NewerIsVehicle => Some(newer),
-                Pair::Creatures | Pair::OlderIsWoodland => None,
-            };
-            if let Some(vehicle) = vehicle {
-                let targets = [Target::Object(vehicle)];
-                cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
-            }
-            for dress in [older, newer] {
-                assert_eq!(
-                    engine::object_has_type(&state, dress, CardType::Creature),
-                    vehicle != Some(dress),
-                    "{what}"
-                );
-            }
-            check_longbow_shot(&state, actor, forest, &what);
         }
     }
 }

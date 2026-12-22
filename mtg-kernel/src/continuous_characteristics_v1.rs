@@ -51,7 +51,7 @@ pub(crate) fn removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64
 /// Elk, still stop it here, although 613.6 covers them too (#1540).
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(crate) fn adds_land_type(state: &GameState, source: ObjectId) -> bool {
-    !loses_abilities_without_dress_down(state, source)
+    removal_timestamp_with(state, source, true, false).is_none()
 }
 
 /// Whether `host` currently has a creature ability-removal effect other than
@@ -67,12 +67,6 @@ pub(crate) fn has_non_dress_down_ability_removal(state: &GameState, host: Object
         || crate::standard_creatures_v1::removal_timestamp(state, host).is_some()
         || (cfg!(feature = "eternal-fixtures")
             && crate::eternal_e5a_v1::statics::removal_timestamp(state, host).is_some())
-}
-
-/// Whether an effect other than Dress Down took the abilities of `host`.
-#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
-pub(crate) fn loses_abilities_without_dress_down(state: &GameState, host: ObjectId) -> bool {
-    removal_timestamp_with(state, host, true, false).is_some()
 }
 
 /// The latest effect that also removes abilities other effects granted
@@ -127,7 +121,7 @@ fn removal_timestamp_with(
             None
         })
         .chain(if cfg!(feature = "eternal-fixtures") && dress_down {
-            // "Creatures lose all abilities."
+            // Dress Down: "Creatures lose all abilities."
             crate::eternal_legacy_e7a_v1::removal_timestamp(state, host)
         } else {
             None
@@ -469,12 +463,15 @@ fn animation_candidates(
             return None;
         }
         let def = CARD_DEFS.get(source.card_def as usize)?;
-        if !def.is_executable() || !printed_abilities_active(state, *aura) {
-            return None;
-        }
+        // Which Aura this is comes before whether it has its abilities. For a
+        // former Equipment that is a land now, that second question can lead
+        // back here through its host.
         let AttachmentDef::AuraArtifactAnimation(animation) = def.attachment? else {
             return None;
         };
+        if !def.is_executable() || !printed_abilities_active(state, *aura) {
+            return None;
+        }
         Some((animation, source.v4.layer_timestamp.unwrap_or(0)))
     });
     Some(own.into_iter().chain(attached))
