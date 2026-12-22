@@ -123,8 +123,7 @@ fn decide(
 
     let scored = stages.run("score", |live| {
         let policy = &mut live.draws.policy;
-        let (choice, scores, _) =
-            policy.select_with_training_tensor_offset_typed_v4(live.session, None)?;
+        let (choice, scores) = policy.select_training_offset_typed_v4(live.session, None)?;
         let digest = policy.last_observation_digest_v1();
         live.record.open.input_digest = json!(digest.map_err(SelectionErrorV1::Other)?);
         let pairs = policy.last_scored_pairing_v8();
@@ -478,6 +477,16 @@ impl<'a> Record<'a> {
         let due = [steps, steps, physical, substep.into(), substeps.into()];
         check("numbers of the decision", seen, due)?;
 
+        // Section 7.1: the session opens no decision at the first limit, and no
+        // group of substeps that would pass the second one.
+        let limit = self.game.episode.max_physical_decisions;
+        let what = format!("physical decision {physical} is below the limit {limit}");
+        check(&what, physical < limit, true)?;
+        let limit = self.game.episode.max_policy_steps;
+        let end = steps + u64::from(substeps - substep);
+        let what = format!("the {end} steps to the end of this group are within the limit {limit}");
+        check(&what, end <= limit, true)?;
+
         let width = decision.legal_action_count;
         check("menu length", self.open.width(), Some(width as usize))?;
         check("the menu has an action", width > 0, true)?;
@@ -515,7 +524,11 @@ impl<'a> Record<'a> {
         let mut over = self.over || !self.opening["pregame_decisions"].is_null();
         if let FastActorResponseV1::Terminal(ending) = reply {
             self.check_ending(ending, after)?;
-            over |= ending.terminal_classification == TerminalClassificationV1::Natural;
+            let class = ending.terminal_classification;
+            // Inside a group, a choice leaves the counter of physical decisions alone.
+            let inside = class == TerminalClassificationV1::Truncated && after[1] == self.after[1];
+            check("a limit ends the game inside a group", inside, false)?;
+            over |= class == TerminalClassificationV1::Natural;
         }
         self.check_opening(over)
     }

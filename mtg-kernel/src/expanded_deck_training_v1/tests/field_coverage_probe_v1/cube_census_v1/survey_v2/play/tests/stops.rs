@@ -211,20 +211,20 @@ fn issue1342_survey_play_panics() {
 fn issue1342_survey_play_panics_without_an_opening() {
     let base = flat_v9_policy();
     let game = game(0, json!({}));
-    let draws = Draws::new(&base, 0);
-    // No test episode or test policy panics before there is a session, so these
-    // rows are made with the two functions that every other row goes through.
-    let early = |stage, draws| {
-        let stop = caught::<()>(stage, || panic!("made up")).err();
-        let played = Record::new(&game).finish(draws, None, stop);
-        check_game(&game, true, &[], &played.game, played.stop.as_ref());
-        (stage, played.game, played.stop)
-    };
+    // No game can get its own copy of this policy.
+    let bare = flat_v9_policy().without_successor_features_for_test_v1();
+    let first = watch(&bare, &game, None, |_, _, _| unreachable!());
+    let no_copy = r#"a FlatV9 policy: "parallel collection requires explicit successor features""#;
+    // No test episode panics in the kernel's own reset, so this row is made with
+    // the two functions that every other row goes through.
+    let stop = caught::<()>("reset", || panic!("made up")).err();
+    let reset = Record::new(&game).finish(Some(&Draws::new(&base, 0)), None, stop);
+    check_game(&game, true, &[], &reset.game, reset.stop.as_ref());
     let late = dealt(&base, panic_at(("reset", 1)));
-    for (stage, game, stop) in [
-        early("configure", None),
-        early("reset", Some(&draws)),
-        ("reset", late.game, late.stop),
+    for (stage, error, game, stop) in [
+        ("configure", no_copy, first.game, first.stop),
+        ("reset", "made up", reset.game, reset.stop),
+        ("reset", "made up", late.game, late.stop),
     ] {
         assert_eq!(game["streams"], streams(0, 0, [0, 0]));
         assert!(game["opening"].is_null());
@@ -232,7 +232,7 @@ fn issue1342_survey_play_panics_without_an_opening() {
         let stop = stop.unwrap();
         assert_eq!(stop["class"], "panic");
         assert_eq!(stop["stage"], stage);
-        assert_eq!(stop["error"], "made up");
+        assert_eq!(stop["error"], error);
     }
 }
 
