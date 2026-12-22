@@ -2717,7 +2717,20 @@ mod fire_ice {
                 pool(&mut state, caster, &[R], 0);
                 check_hand_offer(&mut state, phoenix, &[R], true);
                 choose_bestow(&mut state, phoenix, R, strix);
+                // Collecting evidence comes next, not a waiver prompt.
                 let evidence = next(&mut state);
+                assert_eq!(
+                    evidence,
+                    Decision::ChooseEffectTargets {
+                        player: caster,
+                        source: phoenix,
+                        selected_count: 0,
+                        min_targets: 1,
+                        max_targets: 2,
+                        legal_targets: vec![Object(drifter), Object(bolt)],
+                        can_finish: false,
+                    }
+                );
                 replay_decision(&mut state, evidence, finish_cast);
                 resolve_paid_spell(&mut state, phoenix, Bestow, (1, true));
                 assert_eq!(zone(&state, drifter), Zone::Exile);
@@ -2798,6 +2811,46 @@ mod fire_ice {
 
                 let host = [Object(strix)];
                 finish_hand_cast(&mut load(), nantuko, Bestow, G, &host, None, (2, true));
+            }
+        }
+    }
+
+    #[test]
+    fn issue1485_hydra_saved_at_the_old_waiver_prompt_chooses_x_after_advancing() {
+        for caster in [P0, P1] {
+            let (mut state, hydra, strix) = bestow_scene(caster, "Omniscience", "Nyxborn Hydra");
+            pool(&mut state, caster, &[G, G], 1);
+            act(&mut state, Action::CastSpell(hydra));
+            choose_bestow(&mut state, hydra, G, strix);
+            // Earlier rules stopped here to offer the waiver.
+            let pending = state.engine.pending_cast.as_ref().unwrap();
+            let undecided = Some(engine::HandFreeCastV1::Undecided);
+            assert_eq!(pending.hand_free_cast_v1, undecided);
+            let saved = serde_json::to_vec(&state).unwrap();
+            let load = || -> GameState { serde_json::from_slice(&saved).unwrap() };
+
+            for x in [0, 1] {
+                // As an answer to the old prompt, the number is refused.
+                let mut game = load();
+                assert!(engine::step(&mut game, Action::ChooseEffectOption(x)).is_err());
+                assert!(game.engine.halted.is_none());
+
+                // Once the game advances, the same number chooses X.
+                let mut game = load();
+                answer_option(&mut game, hydra, 2, x);
+                let mut left = [0; 6];
+                left[ManaColor::C.pool_index()] = 1 - x;
+                replay_paid(&mut game, |game| {
+                    assert_eq!(game.stack.len(), 1);
+                    assert_eq!(game.stack[0].v4.cast_method, Some(Bestow));
+                    assert_eq!(cast_payment(game, hydra), (2 + x, true));
+                    let pool = game.players[caster.index()].mana_pool;
+                    assert_eq!(pool.map(u16::from), left);
+                    settled(game);
+                });
+                let x = i32::from(x);
+                assert_eq!(game.objects.get(hydra).counters.plus1_plus1, x);
+                check_attached(&game, hydra, strix, (1 + x, 1 + x));
             }
         }
     }
