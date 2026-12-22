@@ -550,8 +550,9 @@ fn issue1496_an_equipment_that_becomes_a_land_falls_off_a_charmed_harbinger() {
 
 /// Temporary Lockdown exiled a Mogg Fanatic. Then it was a copy of Seat of the
 /// Synod, and Vision Charm changed that land. Now it is a copy of Agatha's Soul
-/// Cauldron or Assimilation Aegis. It still has no abilities, as before #1496. So
-/// it lends or copies no Fanatic, which another ability exiled (607.2a, 607.5).
+/// Cauldron or Assimilation Aegis. It still has none of that card's abilities, as
+/// before #1496, only the mana of the Charm's type. So it lends or copies no
+/// Fanatic, which another ability exiled (607.2a, 607.5).
 /// The same goes for a Shifting Woodland that exiled the Fanatic as a copy of the
 /// Cauldron, and two turns later is one again after Vision Charm changed it.
 #[test]
@@ -617,8 +618,8 @@ fn woodland_copies(state: &mut GameState, actor: PlayerId, woodland: ObjectId, c
 }
 
 /// `copy` becomes, or already is, a copy of `name`. It exiled `fanatic` earlier,
-/// but has no abilities now, and `host` borrows none. If the legend rule asks,
-/// `copy` stays.
+/// but has no printed abilities now, and `host` borrows none. A set land type
+/// still gives `copy` its mana. If the legend rule asks, `copy` stays.
 fn check_idle_copy(
     state: &GameState,
     (copy, name): (ObjectId, &str),
@@ -688,6 +689,22 @@ fn check_reconfigured(
     }
 }
 
+/// A Vehicle that still has the set and added land types `set` and taps for
+/// `colors`, as before #1519. Its own first ability isn't back.
+fn check_set_vehicle(state: &GameState, vehicle: ObjectId, set: &[Subtype], colors: &[ManaColor]) {
+    let mut state = state.clone();
+    let name = state.objects.get(vehicle).name.clone();
+    assert!(engine::object_has_type(&state, vehicle, CardType::Artifact));
+    assert!(!engine::object_has_type(&state, vehicle, CardType::Land));
+    let mut types = vec![Subtype::Vehicle];
+    types.extend_from_slice(set);
+    check_subtypes(&state, vehicle, &types, "a Vehicle with a set type");
+    assert_offers(&mut state, vehicle, colors, "a Vehicle with a set type");
+    let actor = state.priority_player;
+    pool(&mut state, actor, colors, 2);
+    assert!(!first_ability_offered(&mut state, vehicle), "{name}");
+}
+
 /// An animated land that becomes a Vehicle loses an added land type and its
 /// mana (205.1a, 305.6).
 #[test]
@@ -747,11 +764,11 @@ fn issue1519_harbinger_gives_a_reconfigured_dual_land_no_mana() {
 }
 
 /// Harbinger makes a Creeping Tar Pit an Island, and a later Compass adds
-/// Swamp. As a Vehicle it has neither type, but both colors from its own
-/// ability. A game saved while Deathrite Shaman's target is chosen, with that
-/// land to pay for it, plays on.
+/// Swamp. As a Vehicle it keeps both types and their mana, as before #1519, and
+/// has none of its own abilities. A game saved while Deathrite Shaman's target is
+/// chosen, with that land to pay for it, plays on.
 #[test]
-fn issue1519_a_reconfigured_tar_pit_keeps_its_own_mana_beside_harbinger_and_compass() {
+fn issue1519_a_reconfigured_tar_pit_stays_as_it_was_beside_harbinger_and_compass() {
     use ManaColor::{B, U};
     for actor in [P0, P1] {
         let opponent = actor.opponent();
@@ -769,9 +786,8 @@ fn issue1519_a_reconfigured_tar_pit_keeps_its_own_mana_beside_harbinger_and_comp
         cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
 
         for mut branch in [state.clone(), reload_mana_game(&state)] {
-            assert!(!engine::object_has_type(&branch, tar_pit, CardType::Land));
-            check_subtypes(&branch, tar_pit, &[Subtype::Vehicle], "a Vehicle");
-            assert_offers(&mut branch, tar_pit, &[U, B], "a Vehicle");
+            let types = [Subtype::Island, Subtype::Swamp];
+            check_set_vehicle(&branch, tar_pit, &types, &[U, B]);
             check_payment(&branch, tar_pit, U, true, "a Vehicle");
 
             // {B}, {T}: exile an instant or sorcery card, 2 life lost.
@@ -1044,22 +1060,26 @@ fn issue1519_added_and_set_land_types_do_not_reach_a_vehicle() {
     }
 }
 
-/// Navigator's Compass makes a Creeping Tar Pit a Mountain, Vision Charm makes
-/// that an Island, and a later Urborg adds Swamp. Life animates both lands, and
-/// Swift Reconfiguration makes the Tar Pit a Vehicle under Dress Down. Returns
-/// the Tar Pit and the other player's Gurmag Angler.
-fn charmed_tar_pit_vehicle(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
+/// If `charmed`, Navigator's Compass makes a Creeping Tar Pit a Mountain and
+/// Vision Charm makes that an Island. A later Urborg adds Swamp. Life animates
+/// both lands, and Swift Reconfiguration makes the Tar Pit a Vehicle under Dress
+/// Down. Returns the Tar Pit and the other player's Gurmag Angler.
+fn tar_pit_vehicle(actor: PlayerId, charmed: bool) -> (GameState, ObjectId, ObjectId) {
     use ManaColor::{B, U, W};
     let mut state = game(actor);
     let tar_pit = put(&mut state, actor, TAR_PIT, Zone::Battlefield);
     let opponent = opponent_of(actor);
     let angler = put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
-    compass_adds(&mut state, actor, tar_pit, 3);
-    charm_lands(&mut state, actor, [3, 1]);
-    check_land(&mut state, tar_pit, &[Subtype::Island], &[U], "charmed");
+    let mut types = Vec::new();
+    if charmed {
+        compass_adds(&mut state, actor, tar_pit, 3);
+        charm_lands(&mut state, actor, [3, 1]);
+        types.push(Subtype::Island);
+        check_land(&mut state, tar_pit, &types, &[U], "charmed");
+    }
     play_land(&mut state, actor, URBORG);
-    let both = [Subtype::Island, Subtype::Swamp];
-    check_land(&mut state, tar_pit, &both, &[U, B], "with Urborg");
+    types.push(Subtype::Swamp);
+    check_land(&mut state, tar_pit, &types, &[U, B], "with Urborg");
     cast_life(&mut state, actor);
     let targets = [Target::Object(tar_pit)];
     cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
@@ -1067,19 +1087,18 @@ fn charmed_tar_pit_vehicle(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
     (state, tar_pit, angler)
 }
 
-/// That Vehicle has none of the land types, but both colors of its own ability.
-/// That pays the {B} of Bitter Triumph, also after a reload at the choice of
-/// the discard.
+/// The charmed Vehicle keeps both land types and their mana, as before #1519. The
+/// Swamp pays the {B} of Bitter Triumph, also after a reload at the choice of the
+/// discard.
 #[test]
 fn issue1519_a_reconfigured_tar_pit_pays_black_after_vision_charm() {
     use mtg_kernel::engine::CastMode;
     use ManaColor::{B, U};
     for actor in [P0, P1] {
-        let (mut state, tar_pit, angler) = charmed_tar_pit_vehicle(actor);
-        for mut branch in [state.clone(), reload_mana_game(&state)] {
-            assert!(!engine::object_has_type(&branch, tar_pit, CardType::Land));
-            check_subtypes(&branch, tar_pit, &[Subtype::Vehicle], "a Vehicle");
-            assert_offers(&mut branch, tar_pit, &[U, B], "a Vehicle");
+        let (mut state, tar_pit, angler) = tar_pit_vehicle(actor, true);
+        for branch in [state.clone(), reload_mana_game(&state)] {
+            let types = [Subtype::Island, Subtype::Swamp];
+            check_set_vehicle(&branch, tar_pit, &types, &[U, B]);
             for color in [U, B] {
                 check_payment(&branch, tar_pit, color, true, "a Vehicle");
             }
@@ -1115,16 +1134,16 @@ fn issue1519_a_reconfigured_tar_pit_pays_black_after_vision_charm() {
     }
 }
 
-/// Crewed, that Vehicle is a 1/1 artifact creature, the size Life gave it, and
-/// Dress Down takes its mana as well. It attacks and deals its damage to the
-/// player or to a blocker. On its controller's next turn it is only a Vehicle
-/// again, with its own mana.
+/// Without the Charm the Vehicle isn't Urborg's Swamp. Crewed, it is a 1/1
+/// artifact creature, the size Life gave it, and Dress Down takes its mana. It
+/// attacks and deals its damage to the player or to a blocker. On its controller's
+/// next turn it is only a Vehicle again, with its own mana.
 #[test]
 fn issue1519_a_crewed_tar_pit_attacks_under_dress_down() {
     use ManaColor::{B, U};
     for actor in [P0, P1] {
         let opponent = opponent_of(actor);
-        let (mut state, tar_pit, angler) = charmed_tar_pit_vehicle(actor);
+        let (mut state, tar_pit, angler) = tar_pit_vehicle(actor, false);
         let pilot = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
         crew(&mut state, tar_pit, pilot);
         for mut branch in [state.clone(), reload_mana_game(&state)] {
@@ -1171,6 +1190,116 @@ fn issue1519_a_crewed_tar_pit_attacks_under_dress_down() {
                 check_subtypes(&combat, tar_pit, &[Subtype::Vehicle], "next turn");
                 assert_offers(&mut combat, tar_pit, &[U, B], "next turn");
             }
+        }
+    }
+}
+
+/// Blood Moon came before Valgavoth's Lair, so the Lair chose no color. As a
+/// Vehicle it stays without its abilities, as before #1519: it doesn't ask now,
+/// long after it entered (614.12a). A later color question is Painter's Servant's,
+/// and an answer sent right after loading goes there.
+#[test]
+fn issue1519_a_reconfigured_lair_under_blood_moon_asks_for_no_color() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        cast_setter(&mut state, actor, MOON);
+        let lair = play_land(&mut state, actor, "Valgavoth's Lair");
+        cast_life(&mut state, actor);
+        let swift = put(&mut state, actor, SWIFT, Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W], 0);
+        cast(&mut state, swift, &[Target::Object(lair)]);
+        next(&mut state);
+        assert_eq!(state.stack.len(), 1);
+
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            settled(&mut branch);
+            assert_eq!(branch.objects.get(swift).zone, Zone::Battlefield);
+            assert!(!engine::object_has_type(&branch, lair, CardType::Land));
+            let types = [Subtype::Vehicle, Subtype::Mountain];
+            check_subtypes(&branch, lair, &types, "the Lair");
+
+            let painter = put(&mut branch, actor, "Painter's Servant", Zone::Hand);
+            pool(&mut branch, actor, &[], 2);
+            cast(&mut branch, painter, &[]);
+            match settle(&mut branch) {
+                Some(Decision::ChooseEffectOption {
+                    player,
+                    source,
+                    option_count,
+                }) => assert_eq!((player, source, option_count), (actor, painter, 5)),
+                other => panic!("expected Painter's color, got {other:?}"),
+            }
+            let mut loaded = reload_mana_game(&branch);
+            engine::step(&mut loaded, Action::ChooseEffectOption(2)).unwrap();
+            settled(&mut loaded);
+            let color = |object| loaded.objects.get(object).v4.chosen_color;
+            assert_eq!(color(painter), Some(ManaColor::B));
+            assert_eq!(color(lair), None);
+        }
+    }
+}
+
+/// Urborg or Yavimaya under Blood Moon is a Vehicle without its ability, as before
+/// #1519. So Life's Island is no Swamp or Forest beside Dress Down, and pays for no
+/// Dark Ritual or Llanowar Elves.
+#[test]
+fn issue1519_a_reconfigured_urborg_under_blood_moon_adds_no_mana() {
+    for actor in [P0, P1] {
+        for (source, color) in [(URBORG, ManaColor::B), (YAVIMAYA, ManaColor::G)] {
+            let mut state = game(actor);
+            let island = put(&mut state, actor, "Island", Zone::Battlefield);
+            let vehicle = put(&mut state, actor, source, Zone::Battlefield);
+            cast_setter(&mut state, actor, MOON);
+            cast_life(&mut state, actor);
+            let targets = [Target::Object(vehicle)];
+            cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            check_set_vehicle(&state, vehicle, &[Subtype::Mountain], &[ManaColor::R]);
+            // Only the Island is left to pay with.
+            state.objects.get_mut(vehicle).tapped = true;
+            let dress = put(&mut state, actor, "Dress Down", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::U], 1);
+            cast(&mut state, dress, &[]);
+            next(&mut state);
+            assert_eq!(state.stack.len(), 1);
+
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                settled(&mut branch);
+                assert_eq!(branch.objects.get(dress).zone, Zone::Battlefield);
+                assert!(!branch.objects.get(island).tapped);
+                for after in [branch.clone(), reload_mana_game(&branch)] {
+                    check_subtypes(&after, island, &[Subtype::Island], source);
+                    reject_tap(&after, Action::ActivateManaAbilityChoice(island, color));
+                    check_payment(&after, island, color, false, source);
+                }
+            }
+        }
+    }
+}
+
+/// A Thespian's Stage that is a copy of Volcanic Island has one more ability than
+/// that card. Under Blood Moon it doesn't get it back as a Vehicle either, and
+/// still taps for {R}, as before #1519.
+#[test]
+fn issue1519_a_reconfigured_stage_copy_stays_as_it_was_under_blood_moon() {
+    use ManaColor::{R, W};
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+        let opponent = opponent_of(actor);
+        let volcanic = put(&mut state, opponent, "Volcanic Island", Zone::Battlefield);
+        pool(&mut state, actor, &[], 2);
+        copy_land_with_stage(&mut state, stage, 0, volcanic);
+        settled(&mut state);
+        to_next_own_main(&mut state, actor);
+        cast_life(&mut state, actor);
+        let targets = [Target::Object(stage)];
+        let swift = cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
+        cast_setter(&mut state, actor, MOON);
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            check_set_vehicle(&branch, stage, &[Subtype::Mountain], &[R]);
+            check_payment(&branch, stage, R, true, "a Vehicle");
+            remove_setter(&mut branch, actor, swift);
+            check_land(&mut branch, stage, &[Subtype::Mountain], &[R], "a land");
         }
     }
 }

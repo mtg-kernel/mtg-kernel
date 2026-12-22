@@ -438,7 +438,8 @@ fn validate_pending(state: &GameState, pending: &PendingDamageV1) -> Result<(), 
 /// is still what it would be now, apart from the amounts. In a save from before
 /// a rules correction it may not be: a creature can deal other damage or none,
 /// need another amount for lethal damage, or be missing. Only a trampler's
-/// choices depend on that lethal amount.
+/// choices depend on that lethal amount, and trample itself changes nothing for
+/// a creature with one recipient, such as an unblocked attacker.
 fn validate_open_choice(state: &GameState, pending: &PendingDamageV1) -> Result<(), String> {
     let rules = state
         .engine
@@ -452,6 +453,9 @@ fn validate_open_choice(state: &GameState, pending: &PendingDamageV1) -> Result<
     let mut now = build_wave(state, rules.phase, &rules.first_strikers);
     for (creature, saved) in now.creatures.iter_mut().zip(&pending.creatures) {
         creature.amounts.clone_from(&saved.amounts);
+        if creature.recipients.len() == 1 {
+            creature.trample = saved.trample;
+        }
         if !creature.trample {
             for (recipient, saved) in creature.recipients.iter_mut().zip(&saved.recipients) {
                 recipient.lethal = saved.lethal;

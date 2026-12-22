@@ -99,8 +99,11 @@ fn harbinger_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
 /// Moon ("Nonbasic lands are Mountains."), the later effect winning
 /// (613.7), with that effect's timestamp and the color of the mana ability
 /// it gives. Vision Charm, Spreading Seas and Multiversal Passage set land
-/// types too. A land card that stopped being a land has no land type to set,
-/// and keeps the abilities a land would lose (205.3d, 305.7).
+/// types too. A land card that stopped being a land has no land type to set
+/// (205.3d). It drops the setter only if it gets no printed ability back with
+/// that, see `regains_no_ability`. By the rules any other one should drop it
+/// too and have its abilities. It doesn't yet: Valgavoth's Lair would then ask
+/// for its color long after it entered (614.12a), and Urborg would add Swamps.
 ///
 /// A permanent that shows a nonland card now can still have the type of
 /// Vision Charm or Passage from when it was a land. It should lose that too
@@ -124,7 +127,26 @@ fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype
         .into_iter()
         .flatten()
         .max_by_key(|(timestamp, _, _)| *timestamp)
-        .filter(|_| shows_nonland_card(state, object) || takes_land_types(state, object))
+        .filter(|_| {
+            shows_nonland_card(state, object)
+                || !regains_no_ability(state, object)
+                || crate::engine::object_has_type(state, object, CardType::Land)
+        })
+}
+
+/// Whether `object` would have no printed ability without a land type setter
+/// either. Oko or Witness Protection took them all. Or its card has only the
+/// mana of its land types, which goes with them while it is no land
+/// (`standard_cards_v1::mana_abilities_active`). A Thespian's Stage that is a
+/// copy has its own ability as well.
+fn regains_no_ability(state: &GameState, object: ObjectId) -> bool {
+    crate::eternal_e5a_v1::statics::elk_timestamp(state, object).is_some()
+        || crate::continuous_characteristics_v1::creature_override(state, object)
+            .is_some_and(|(characteristics, _)| characteristics.loses_abilities)
+        || (definition(state, object).is_some_and(|def| {
+            def.name == crate::eternal_cube_c2a_v1::MULTIVERSAL_PASSAGE
+                || crate::standard_cards_v1::has_basic_land_type(def)
+        }) && crate::eternal_legacy_e7a_v1::retained_stage_ability(state, object).is_none())
 }
 
 /// Whether the card that `object` is now, copies included, is no land.
@@ -135,11 +157,13 @@ fn shows_nonland_card(state: &GameState, object: ObjectId) -> bool {
     })
 }
 
-/// Whether effects can set or add land types on `object`: it is a land now
-/// (205.3d). A land that Swift Reconfiguration made a Vehicle is none. The mana
-/// of its printed land types goes in `standard_cards_v1::mana_abilities_active`.
+/// Whether effects can add land types to `object`: it is a land now (205.3d). A
+/// land that Swift Reconfiguration made a Vehicle is none. But while such a
+/// Vehicle keeps a set land type, see `land_type_setter`, it keeps added ones as
+/// well: they can be all the mana it has of a color.
 pub(crate) fn takes_land_types(state: &GameState, object: ObjectId) -> bool {
     crate::engine::object_has_type(state, object, CardType::Land)
+        || (!shows_nonland_card(state, object) && land_type_setter(state, object).is_some())
 }
 
 /// Harbinger of the Seas and the moons (305.7: such a land loses its land

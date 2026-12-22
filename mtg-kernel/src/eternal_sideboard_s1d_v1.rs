@@ -1951,7 +1951,8 @@ pub(crate) mod statics {
 
     /// Navigator's Compass: the basic land types `object` has gained until
     /// end of turn, each with the timestamp of the effect that gave it. It
-    /// has none while it isn't a land (205.3d).
+    /// has none while it isn't a land (205.3d), except as `takes_land_types`
+    /// says.
     pub(crate) fn extra_land_type_timestamps(
         state: &GameState,
         object: ObjectId,

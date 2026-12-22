@@ -3897,8 +3897,7 @@ pub(crate) fn activation_allowed(
 
 /// Whether `def` is a land card with a basic land type. All mana of such a card
 /// comes with its types (305.6), as a test checks for every one.
-#[cfg(feature = "eternal-fixtures")]
-fn has_basic_land_type(def: &CardDef) -> bool {
+pub(crate) fn has_basic_land_type(def: &CardDef) -> bool {
     def.is_land
         && def.subtypes.iter().any(|subtype| {
             matches!(

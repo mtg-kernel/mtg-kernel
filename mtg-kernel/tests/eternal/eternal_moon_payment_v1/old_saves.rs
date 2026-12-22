@@ -518,6 +518,81 @@ fn issue1442_an_old_save_that_tramples_with_too_little_lethal_damage_stops() {
     }
 }
 
+/// Treetop Village's later animation tramples over Witness Protection, which it
+/// didn't before #1442. Nobody blocks it, so that changes nothing. A game saved
+/// while Gurmag Angler divides its damage between two blockers goes on, as a new
+/// save does.
+#[test]
+fn issue1442_an_old_save_with_an_unblocked_trampler_plays_on() {
+    const ANGLER: &str = "Gurmag Angler";
+    for actor in [P0, P1] {
+        let opponent = opponent_of(actor);
+        let mut state = game(actor);
+        enable_foundations_combat_v1(&mut state).unwrap();
+        let village = put(&mut state, actor, "Treetop Village", Zone::Battlefield);
+        let angler = put(&mut state, actor, ANGLER, Zone::Battlefield);
+        let blockers = [(); 2].map(|()| put(&mut state, opponent, ANGLER, Zone::Battlefield));
+        let aura = put(&mut state, actor, "Witness Protection", Zone::Graveyard);
+        let replenish = put(&mut state, actor, "Replenish", Zone::Hand);
+        // Teferi's +1 lets Replenish return the Aura in response.
+        let colors = [ManaColor::W, ManaColor::U];
+        let teferi = cast_from_pool(&mut state, actor, "Teferi, Time Raveler", &colors, 1, &[]);
+        act(&mut state, Action::ActivateAbility(teferi, 0));
+        settled(&mut state);
+        for resolves in [true, false] {
+            pool(&mut state, actor, &[ManaColor::G], 1);
+            act(&mut state, Action::ActivateAbility(village, 0));
+            if resolves {
+                settled(&mut state);
+            }
+        }
+        pool(&mut state, actor, &[ManaColor::W], 3);
+        cast(&mut state, replenish, &[]);
+        let host = Target::Object(village);
+        match settle(&mut state) {
+            Some(Decision::ChooseEffectTargets { legal_targets, .. }) => {
+                assert!(legal_targets.contains(&host));
+                act(&mut state, Action::ChooseEffectTarget(host));
+            }
+            other => panic!("expected the Aura's host, got {other:?}"),
+        }
+        settled(&mut state);
+        assert_eq!(state.objects.get(village).attachments, [aura]);
+        assert_eq!(engine::effective_power(&state, village), 3);
+
+        pass_until(&mut state, |state| state.step == Step::DeclareAttackers);
+        act(&mut state, Action::DeclareAttackers(vec![village, angler]));
+        settled(&mut state);
+        while !matches!(next(&mut state), Decision::DeclareBlockers { .. }) {
+            act(&mut state, Action::Pass);
+        }
+        let blocks = blockers.map(|blocker| (blocker, angler)).to_vec();
+        act(&mut state, Action::DeclareBlockers(blocks));
+        while !matches!(next(&mut state), Decision::ChooseCombatDamageRange { .. }) {
+            act(&mut state, Action::Pass);
+        }
+
+        let mut old = serde_json::to_value(&state).unwrap();
+        let damage = &mut old["engine"]["combat"]["foundations_v1"]["pending"]["creatures"][0];
+        assert_eq!(damage["recipients"].as_array().unwrap().len(), 1);
+        assert_eq!(damage["trample"], true);
+        damage["trample"] = false.into();
+        let old: GameState = serde_json::from_value(old).unwrap();
+        for mut loaded in [old, reload_mana_game(&state)] {
+            let most = Action::ChooseCombatDamageRange { upper_half: true };
+            while matches!(next(&mut loaded), Decision::ChooseCombatDamageRange { .. }) {
+                act(&mut loaded, most.clone());
+            }
+            settled(&mut loaded);
+            // Five damage to one of them.
+            let [first, second] = blockers.map(|blocker| loaded.objects.get(blocker).zone);
+            assert_ne!(first, second);
+            assert_eq!(loaded.objects.get(village).zone, Zone::Battlefield);
+            assert_eq!(loaded.players[opponent.index()].life, 17);
+        }
+    }
+}
+
 /// Guardian Scalelord's trigger returns an Aura, which can go on more than one
 /// permanent. Zoetic Glyph enchants an artifact, and the Foundry is one more
 /// than the old save offers, so the game stops with the Aura in the graveyard.
