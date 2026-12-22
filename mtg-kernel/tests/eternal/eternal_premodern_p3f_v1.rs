@@ -579,7 +579,7 @@ fn phyrexian_processor_that_paid_nothing_makes_minions_that_die() {
 /// (702.26b).
 mod records_survive_phasing {
     use super::*;
-    use mtg_kernel::state::ObjectLinkV4;
+    use mtg_kernel::card_def::Supertype;
     use mtg_kernel::{
         eternal_pauper_e8b_v1 as e8b, eternal_premodern_p2a_v1 as p2a,
         eternal_premodern_p2b_v1 as p2b, eternal_premodern_p2d_v1 as p2d,
@@ -1251,26 +1251,125 @@ mod records_survive_phasing {
         }
     }
 
+    // ---- The Ring ----
+
+    /// `player` casts Samwise the Stouthearted, who has flash, and the Ring
+    /// tempts them. They choose `bearer`. Returns what they could choose. The
+    /// new Samwise stays if the legend rule asks.
+    fn tempted(state: &mut GameState, player: PlayerId, bearer: ObjectId) -> Vec<Target> {
+        let samwise = put(state, player, "Samwise the Stouthearted", Zone::Hand);
+        priority_of(state, player);
+        pool(state, player, &[ManaColor::W], 1);
+        cast(state, samwise, &[]);
+        let mut offered = Vec::new();
+        while let Some(decision) = settle(state) {
+            let action = match decision {
+                Decision::ChooseLegendPermanent { .. } => Action::ChooseLegendPermanent(samwise),
+                Decision::ChooseTargets {
+                    can_finish: true, ..
+                } => Action::FinishEffectSelection,
+                Decision::ChooseEffectTargets {
+                    player: chooser,
+                    legal_targets,
+                    ..
+                } => {
+                    assert_eq!(chooser, player);
+                    offered = legal_targets;
+                    Action::ChooseEffectTarget(Target::Object(bearer))
+                }
+                other => panic!("unexpected choice: {other:?}"),
+            };
+            act(state, action);
+        }
+        assert!(offered.contains(&Target::Object(bearer)), "{offered:?}");
+        assert_bearer(state, player, Some(bearer));
+        offered
+    }
+
+    /// `player`'s Ring-bearer is `bearer`, which is legendary for it.
+    fn assert_bearer(state: &GameState, player: PlayerId, bearer: Option<ObjectId>) {
+        assert_eq!(e8b::ring_bearer(state, player), bearer, "{player:?}");
+        if let Some(bearer) = bearer {
+            assert!(is_legendary(state, bearer));
+        }
+    }
+
+    fn is_legendary(state: &GameState, object: ObjectId) -> bool {
+        engine::effective_supertypes(state, object).contains(&Supertype::Legendary)
+    }
+
+    /// `player` gains control of the creature `target` for good, with Dominate.
+    fn steal(state: &mut GameState, player: PlayerId, target: ObjectId) {
+        let dominate = put(state, player, "Dominate", Zone::Hand);
+        let mana_value = u8::try_from(engine::object_mana_value(state, target)).unwrap();
+        priority_of(state, player);
+        pool(state, player, &[ManaColor::U, ManaColor::U], 1 + mana_value);
+        cast(state, dominate, &[Target::Object(target)]);
+        // The smallest X, if other mana could pay for more.
+        while let Some(decision) = settle(state) {
+            assert!(matches!(decision, Decision::ChooseEffectOption { .. }));
+            act(state, Action::ChooseEffectOption(0));
+        }
+        assert_eq!(state.objects.get(target).controller, player);
+    }
+
+    /// `owner`'s main phase, with Llanowar Elves as their Ring-bearer.
+    fn elves_bear_the_ring(owner: PlayerId) -> (GameState, ObjectId) {
+        let mut state = main_of(owner);
+        let elves = put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
+        tempted(&mut state, owner, elves);
+        (state, elves)
+    }
+
     /// A Ring-bearer stays one until its player chooses another creature or
     /// another player gains control of it (701.54a). Phasing out does neither
     /// (702.26d).
     #[test]
     fn a_ring_bearer_is_still_one_after_phasing_in() {
         for owner in SEATS {
-            let mut state = main_of(owner);
-            let bearer = put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
-            let link = ObjectLinkV4 {
-                object: bearer,
-                zone_change_count: state.objects.get(bearer).zone_change_count,
-            };
-            let ring = &mut state.eternal_v1.get_or_insert_with(Default::default).e8b;
-            ring.ring_levels[owner.index()] = 1;
-            ring.ring_bearers[owner.index()] = Some(link);
-            assert_eq!(e8b::ring_bearer(&state, owner), Some(bearer));
-            phased_out_in_each_turn(&state, owner, bearer, |game| {
-                assert_eq!(e8b::ring_bearer(game, owner), None, "phased out");
-                phases_in(game, owner, bearer);
-                assert_eq!(e8b::ring_bearer(game, owner), Some(bearer), "{owner:?}");
+            let (state, elves) = elves_bear_the_ring(owner);
+            phased_out_in_each_turn(&state, owner, elves, |game| {
+                assert_bearer(game, owner, None);
+                phases_in(game, owner, elves);
+                assert_bearer(game, owner, Some(elves));
+            });
+        }
+    }
+
+    /// While the Ring-bearer is phased out it can't be chosen, and the creature
+    /// that is chosen takes its place for good.
+    #[test]
+    fn a_ring_bearer_chosen_while_the_old_one_is_phased_out_replaces_it() {
+        for owner in SEATS {
+            let (mut state, elves) = elves_bear_the_ring(owner);
+            let mongrel = put(&mut state, owner, "Wild Mongrel", Zone::Battlefield);
+            phased_out_in_each_turn(&state, owner, elves, |game| {
+                let offered = tempted(game, owner, mongrel);
+                assert!(!offered.contains(&Target::Object(elves)), "{offered:?}");
+                phases_in(game, owner, elves);
+                assert_bearer(game, owner, Some(mongrel));
+                assert!(!is_legendary(game, elves));
+            });
+        }
+    }
+
+    /// Once another player has gained control of it, it is no Ring-bearer, also
+    /// after its first controller has it back.
+    #[test]
+    fn a_ring_bearer_that_changes_controller_after_phasing_in_stops_being_one() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let (state, elves) = elves_bear_the_ring(owner);
+            phased_out_in_each_turn(&state, owner, elves, |game| {
+                phases_in(game, owner, elves);
+                assert_bearer(game, owner, Some(elves));
+                for thief in [other, owner] {
+                    steal(game, thief, elves);
+                    for player in SEATS {
+                        assert_bearer(game, player, None);
+                    }
+                    assert!(!is_legendary(game, elves));
+                }
             });
         }
     }
