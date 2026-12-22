@@ -21655,8 +21655,8 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     } else {
         additional.map(|ability| ability.ability)
     };
-    // A zero yield gives a replacement nothing to change and does not
-    // trigger other permanents' mana abilities (CR 106.12a).
+    // A tap that makes no mana gives a replacement nothing to change and does
+    // not trigger other permanents' mana abilities (CR 106.12a, #1700).
     let empty_tap;
     // Whether this taps a creature for mana. Read before the source can be
     // sacrificed for its own ability.
@@ -21782,7 +21782,10 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         } else {
             rich_mana_ability_amount_for_source_v1(rich.amount, player, source, state)?
         };
-        empty_tap = replaced_output && amount == 0 && bundle.as_ref().is_none_or(Vec::is_empty);
+        // A combination of two colors has its own amount.
+        empty_tap = amount == 0
+            && bundle.as_ref().is_none_or(Vec::is_empty)
+            && (replaced_output || combo_choice.is_none());
         let (amount, bundle) = if replaced_output {
             (u8::from(!empty_tap), None)
         } else {
@@ -21994,21 +21997,25 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
             .mana_ability_program_for(choice, chosen_color)
             .expect("validated mana choice has a generated program");
         #[cfg(feature = "popular-202612-fixtures")]
-        let program = if crate::popular_w04_v1::amber_mask(state, player, definition) == Some(0) {
+        let no_color = crate::popular_w04_v1::amber_mask(state, player, definition) == Some(0);
+        #[cfg(feature = "popular-202612-fixtures")]
+        let program = if no_color {
             EffectOp::TapObject {
                 object: ObjectRef::ThisSource,
             }
         } else {
             program
         };
-        let amount = if replaced_output {
-            definition
-                .conditional_tap_yield
-                .map_or(1, |value| evaluate_dynamic_value(state, value, player))
+        let amount = definition
+            .conditional_tap_yield
+            .map_or(1, |value| evaluate_dynamic_value(state, value, player));
+        #[cfg(feature = "popular-202612-fixtures")]
+        let amount = if no_color && !replaced_output {
+            0
         } else {
-            1
+            amount
         };
-        empty_tap = replaced_output && amount == 0;
+        empty_tap = amount <= 0;
         let program = if replaced_output && amount > 0 {
             EffectOp::Sequence(vec![
                 EffectOp::TapObject {
