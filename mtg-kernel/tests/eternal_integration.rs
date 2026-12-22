@@ -97,6 +97,8 @@ mod eternal_legacy_e7a_v1;
 mod eternal_legacy_e8a_v1;
 #[path = "eternal/eternal_legacy_e9a_v1.rs"]
 mod eternal_legacy_e9a_v1;
+#[path = "eternal/eternal_lotus_petal_v1.rs"]
+mod eternal_lotus_petal_v1;
 #[path = "eternal/eternal_moon_payment_v1.rs"]
 mod eternal_moon_payment_v1;
 #[path = "eternal/eternal_opening_v1.rs"]
