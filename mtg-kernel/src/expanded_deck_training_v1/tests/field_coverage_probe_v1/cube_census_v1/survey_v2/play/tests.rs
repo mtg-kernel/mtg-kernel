@@ -226,7 +226,6 @@ fn hidden_triggers(seed: u64) -> Option<GameState> {
 }
 
 /// What one game gave, checked by `watch`.
-#[derive(Debug, PartialEq)]
 struct Seen {
     ledger: Vec<u8>,
     rows: Vec<Value>,
@@ -573,10 +572,9 @@ fn replay(base: &FrozenPlayPolicyV1, game: &Game) -> (Vec<Value>, [u64; 2]) {
 #[test]
 fn issue1342_survey_play_whole_games() {
     let games = || [2, 3].map(|seed| game(seed, json!({"max_physical_decisions": 60})));
-    let play = |game: &Game| watch(&flat_v9_policy(), game, None, |_, _, _, _| {});
-    let [first, second] = games();
-    let seen = [play(&first), play(&second)];
-    for (game, seen) in [first, second].iter().zip(&seen) {
+    let base = flat_v9_policy();
+    let seen = games().map(|game| watch(&base, &game, None, |_, _, _, _| {}));
+    for (game, seen) in games().iter().zip(&seen) {
         let seed = game.episode.seed;
         let (rows, pregame) = replay(&flat_v9_policy(), game);
         assert_eq!(seen.rows, rows);
@@ -607,9 +605,27 @@ fn issue1342_survey_play_whole_games() {
         assert_eq!(seen.game["opening"], opening);
     }
 
-    // A game gives the same bytes after another game and on another thread.
-    let again = std::thread::spawn(move || games().map(|game| play(&game)));
-    assert!(again.join().unwrap() == seen);
+    // The real entry gives the same bytes, in the other order and on another
+    // thread.
+    let again = std::thread::spawn(move || {
+        let base = flat_v9_policy();
+        let [first, second] = games();
+        [second, first].map(|game| {
+            let mut lines: Vec<Vec<u8>> = Vec::new();
+            let played = play_game(&base, &game, &mut |line| {
+                lines.push(line.to_vec());
+                Ok(())
+            });
+            let Played { game, stop } = played.unwrap();
+            let rows = [game, stop.unwrap()].map(|row| canonical(&row));
+            (lines.join(&b'\n'), rows)
+        })
+    });
+    let [second, first] = again.join().unwrap();
+    for (seen, again) in seen.iter().zip([first, second]) {
+        let rows = [&seen.game, seen.stop.as_ref().unwrap()].map(canonical);
+        assert!(again == (seen.ledger.clone(), rows));
+    }
 }
 
 /// A menu with one action is scored, drawn and submitted like any other.
