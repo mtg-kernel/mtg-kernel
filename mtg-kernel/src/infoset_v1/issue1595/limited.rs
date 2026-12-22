@@ -188,9 +188,23 @@ fn incinerating_blast_cost_and_lethal_damage_wait_for_the_same_copy() {
 }
 
 fn targeted_discard(name: &str, path: u16) {
+    use crate::effect::{copy_ends_in_discard, EffectOp};
+
     for p in SEATS {
         for public in [false, true] {
             let (mut s, lists, lions, rows) = line(p, name, &["Plains"], public, None);
+            let root = (crate::card_def::CARD_DEFS[usize::from(id(name))].spell_effect)().unwrap();
+            assert!(copy_ends_in_discard(&rows[1], &root));
+            assert!(!copy_ends_in_discard(&rows[0], &root));
+            let EffectOp::Sequence(ops) = root else {
+                panic!("expected the printed root sequence");
+            };
+            let leaf = &ops[usize::from(path)];
+            assert!(!copy_ends_in_discard(&rows[1], leaf));
+            assert!(!copy_ends_in_discard(
+                &rows[1],
+                &EffectOp::Sequence(vec![leaf.clone()])
+            ));
             let before = s.players[p.index()].library.len();
             let d = resolve(&mut s);
             discard(&s, &rows, d, 1, Some(path));
