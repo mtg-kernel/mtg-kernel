@@ -1170,63 +1170,41 @@ fn coppercoat_vanguard_gives_other_humans_ward_one() {
     assert_eq!(state.objects.get(vanguard).zone, Zone::Graveyard);
 }
 
-/// A Recruitment Officer that lost all abilities to Tishana's Tidebinder,
-/// which countered its ability. Returns the Officer and the Tidebinder.
-fn suppressed_officer(state: &mut GameState) -> (ObjectId, ObjectId) {
+/// Tishana's Tidebinder countered an ability of Recruitment Officer, which so
+/// lost all abilities. That takes no ward yet (#1600), neither of an older
+/// Vanguard nor of a newer one.
+#[test]
+fn issue1600_tidebinder_leaves_the_wards_of_two_vanguards() {
+    let mut state = ready(Step::Main1);
+    cast_creature(&mut state, "Coppercoat Vanguard");
+    settled(&mut state);
     let officer = put(
-        state,
+        &mut state,
         PlayerId::P0,
         "Recruitment Officer",
         Zone::Battlefield,
     );
     state.players[0].mana_pool = pool(&[(ManaColor::W, 1)], 3);
-    assert!(activatable(state).contains(&(officer, 0)));
-    crate::issue_v1::step(state, Action::ActivateAbility(officer, 0)).unwrap();
-    next(state);
+    assert!(activatable(&mut state).contains(&(officer, 0)));
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(officer, 0)).unwrap();
+    next(&mut state);
     let ability = Target::StackItem(state.stack.last().unwrap().v4.stack_item_id);
-    let tidebinder = cast_creature(state, "Tishana's Tidebinder");
+    cast_creature(&mut state, "Tishana's Tidebinder");
     assert!(
-        matches!(settle(state), Some(Decision::ChooseTargets { legal_targets, .. }) if legal_targets.contains(&ability))
+        matches!(settle(&mut state), Some(Decision::ChooseTargets { legal_targets, .. }) if legal_targets.contains(&ability))
     );
-    crate::issue_v1::step(state, Action::ChooseTarget(ability)).unwrap();
-    settled(state);
-    (officer, tidebinder)
-}
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(ability)).unwrap();
+    settled(&mut state);
+    let (_, offers) = opponent_bolts(&mut state.clone(), officer, 1, false);
+    assert_eq!(offers, 1, "the ward of the older Vanguard");
 
-/// The Officer has no attachment here and no trigger of its own.
-#[test]
-fn issue1600_a_later_removal_takes_the_vanguards_ward_but_not_its_bonus() {
-    let mut state = ready(Step::Main1);
     cast_creature(&mut state, "Coppercoat Vanguard");
     settled(&mut state);
-    let (officer, tidebinder) = suppressed_officer(&mut state);
-    assert_eq!(engine::effective_power(&state, officer), 3, "2 and 1");
-    let (_, offers) = opponent_bolts(&mut state.clone(), officer, 1, false);
-    assert_eq!(offers, 0, "the ward is older than the removal");
-
-    // The effect lasts only while the Tidebinder stays on the battlefield.
-    move_to(&mut state, tidebinder, Zone::Hand);
-    let (_, offers) = opponent_bolts(&mut state, officer, 1, false);
-    assert_eq!(offers, 1);
-    assert_eq!(state.objects.get(officer).zone, Zone::Battlefield);
-}
-
-#[test]
-fn issue1600_only_a_vanguard_newer_than_the_removal_gives_ward() {
-    for older in [false, true] {
-        let mut state = ready(Step::Main1);
-        if older {
-            cast_creature(&mut state, "Coppercoat Vanguard");
-            settled(&mut state);
-        }
-        let (officer, _) = suppressed_officer(&mut state);
-        cast_creature(&mut state, "Coppercoat Vanguard");
-        settled(&mut state);
-        // Paying lets every ward ask.
-        let (_, offers) = opponent_bolts(&mut state, officer, 2, true);
-        assert_eq!(offers, 1, "an older Vanguard too: {older}");
-        assert_eq!(state.objects.get(officer).zone, Zone::Graveyard);
-    }
+    assert_eq!(engine::effective_power(&state, officer), 4, "2, 1 and 1");
+    // Paying lets every ward ask.
+    let (_, offers) = opponent_bolts(&mut state, officer, 2, true);
+    assert_eq!(offers, 2);
+    assert_eq!(state.objects.get(officer).zone, Zone::Graveyard);
 }
 
 /// From the declare-attackers decision, attacks with `attackers`, lets the

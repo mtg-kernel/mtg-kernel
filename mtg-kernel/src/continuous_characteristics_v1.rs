@@ -377,12 +377,14 @@ pub(crate) fn granted_ward_survives(state: &GameState, host: ObjectId, source: O
 }
 
 /// The latest plain removal that surely takes the abilities of `host`: Unable
-/// to Scream, Witness Protection, Dress Down, or the effect of Tishana's
-/// Tidebinder or Azure Beastbinder. A face-down `host` has none here, so that
-/// nothing depends on the card it hides.
+/// to Scream, Witness Protection, Dress Down, or Azure Beastbinder's effect. A
+/// face-down `host` has none here, so that nothing depends on the card it
+/// hides.
 ///
-/// The Wondrous Wasp and Oko don't count yet. The Wasp's record outlives its
-/// effect (#1502), and an infoset export doesn't renumber the time of Oko's
+/// Three others don't count yet. A game saved under rules 91 can still hold
+/// the effect of a Tishana's Tidebinder that phased out, which ended it, and
+/// nothing in the save shows that. The Wondrous Wasp's record outlives its
+/// effect (#1502). An infoset export doesn't renumber the time of Oko's
 /// (#1711).
 fn sure_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
     let live = state
@@ -398,7 +400,6 @@ fn sure_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
         .iter()
         .filter(|&&aura| aura != host && removal_aura_applies(state, aura, link))
         .filter_map(|&aura| state.objects.get(aura).v4.layer_timestamp)
-        .chain(crate::standard_creatures_v1::removal_timestamp(state, host))
         .max();
     let Some(eternal) = state
         .eternal_v1

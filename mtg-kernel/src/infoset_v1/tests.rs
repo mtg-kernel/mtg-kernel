@@ -2806,7 +2806,7 @@ mod redirected_storm {
 /// cannot see it gets no export.
 #[cfg(feature = "eternal-fixtures")]
 mod phased_out_tidebinder {
-    use super::{copy_game, hand_card, token_input, EXPORT_MODES};
+    use super::{copy_game, copy_game_starting, hand_card, token_input, EXPORT_MODES};
     use crate::card_def::card_id_by_name;
     use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::event::{propose_and_commit, ProposedEvent};
@@ -3058,53 +3058,66 @@ mod phased_out_tidebinder {
             .unwrap_or_else(|| panic!("{name} is in play"))
     }
 
-    /// `player` casts Lightning Bolt at `target` and pays for each ward.
-    /// Returns how many asked.
-    fn wards_of_a_bolted(mut state: GameState, player: PlayerId, target: ObjectId) -> usize {
-        wait_for(&mut state, player, 0);
-        let bolt = hand_card(&state, player, id("Lightning Bolt"));
-        pool(&mut state, player, &[ManaColor::R], 0);
-        act(&mut state, Action::CastSpell(bolt));
-        choose(&mut state, Target::Object(target));
+    /// `player` casts `name` for one `color` mana at `target` and pays for each
+    /// ward. Returns how many asked.
+    fn cast_through_wards(
+        state: &mut GameState,
+        player: PlayerId,
+        name: &str,
+        color: ManaColor,
+        target: ObjectId,
+    ) -> usize {
+        wait_for(state, player, 0);
+        let spell = hand_card(state, player, id(name));
+        pool(state, player, &[color], 0);
+        act(state, Action::CastSpell(spell));
+        choose(state, Target::Object(target));
         let mut asked = 0;
         loop {
-            match advance_until_decision(&mut state) {
-                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
-                Decision::CastSpellOrPass { .. } => act(&mut state, Action::Pass),
+            match advance_until_decision(state) {
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return asked,
+                Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
                 Decision::ChooseEffectBoolean { player: payer, .. } => {
                     assert_eq!(payer, player);
                     asked += 1;
-                    act(&mut state, Action::ChooseEffectBoolean(true));
+                    act(state, Action::ChooseEffectBoolean(true));
                 }
                 other => panic!("unexpected decision: {other:?}"),
             }
         }
+    }
+
+    /// How many wards a Lightning Bolt from `player` meets at `target`.
+    fn wards_of_a_bolted(mut state: GameState, player: PlayerId, target: ObjectId) -> usize {
+        let name = "Lightning Bolt";
+        let asked = cast_through_wards(&mut state, player, name, ManaColor::R, target);
         assert_eq!(state.objects.get(target).zone, Zone::Graveyard);
         asked
     }
 
-    /// Walking Ballista loses its abilities to the Tidebinder or to Azure
+    /// Walking Ballista loses its abilities to Unable to Scream or to Azure
     /// Beastbinder. Only a Hexing Squelcher that entered later gives it ward
     /// (#1600). An export numbers all effect times anew, and must keep the
-    /// order of the removal and the Squelcher.
+    /// order of the removal and the Squelcher. It must also still show that
+    /// the Aura was cast and never a target.
     #[test]
     fn issue1600_an_export_keeps_the_order_of_a_removal_and_a_ward() {
         for owner in [P0, P1] {
-            for by_tidebinder in [true, false] {
+            for by_aura in [true, false] {
                 for squelcher_is_newer in [true, false] {
-                    check_ward_after_an_export(owner, by_tidebinder, squelcher_is_newer);
+                    check_ward_after_an_export(owner, by_aura, squelcher_is_newer);
                 }
             }
         }
     }
 
-    fn check_ward_after_an_export(owner: PlayerId, by_tidebinder: bool, squelcher_is_newer: bool) {
+    fn check_ward_after_an_export(owner: PlayerId, by_aura: bool, squelcher_is_newer: bool) {
         const LANDS: [&str; 3] = ["Plains", "Swamp", "Forest"];
         let rival = owner.opponent();
         let mut lists = [Vec::new(), Vec::new()];
         lists[owner.index()] = vec![id("Walking Ballista"), id("Hexing Squelcher")];
         lists[owner.index()].extend(LANDS.map(id));
-        lists[rival.index()] = vec![id("Tishana's Tidebinder"), id("Lightning Bolt")];
+        lists[rival.index()] = vec![id("Unable to Scream"), id("Lightning Bolt")];
         let mut draws = Vec::new();
         for player in [P0, P1] {
             draws.extend(vec![player; lists[player.index()].len()]);
@@ -3112,7 +3125,7 @@ mod phased_out_tidebinder {
         for list in &mut lists {
             list.extend([id("Island"); 4]);
         }
-        let mut state = copy_game(&lists, &draws);
+        let mut state = copy_game_starting(&lists, &draws, rival);
         // The times of these entries are gone when the export is made.
         for name in LANDS {
             let land = enters(&mut state, owner, name);
@@ -3126,12 +3139,12 @@ mod phased_out_tidebinder {
         if !squelcher_is_newer {
             enters(&mut state, owner, "Hexing Squelcher");
         }
-        let removed_at = if by_tidebinder {
-            wait_for(&mut state, owner, 0);
-            pool(&mut state, owner, &[], 4);
-            act(&mut state, Action::ActivateAbility(ballista, 0));
-            counter_with_tidebinder(&mut state, rival);
-            crate::standard_creatures_v1::removal_timestamp(&state, ballista).unwrap()
+        let removed_at = if by_aura {
+            let name = "Unable to Scream";
+            let asked = cast_through_wards(&mut state, rival, name, ManaColor::U, ballista);
+            assert_eq!(asked, usize::from(!squelcher_is_newer));
+            let aura = in_play(&state, rival, name);
+            state.objects.get(aura).v4.layer_timestamp.unwrap()
         } else {
             // The record that Azure Beastbinder's attack trigger makes.
             let host = ObjectLinkV4 {
@@ -3152,11 +3165,11 @@ mod phased_out_tidebinder {
         if squelcher_is_newer {
             enters(&mut state, owner, "Hexing Squelcher");
         }
-        wait_for(&mut state, P0, 0);
+        wait_for(&mut state, rival, 0);
 
         let wards = crate::eternal_lurrus_v1::granted_life_wards;
         let expected = usize::from(squelcher_is_newer);
-        let at = format!("{owner:?}, Tidebinder {by_tidebinder}, newer {squelcher_is_newer}");
+        let at = format!("{owner:?}, Aura {by_aura}, newer {squelcher_is_newer}");
         assert_eq!(wards(&state, ballista), expected, "{at}");
         let asked = wards_of_a_bolted(state.clone(), rival, ballista);
         assert_eq!(asked, expected, "{at}");

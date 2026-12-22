@@ -330,51 +330,6 @@ fn issue1600_a_source_without_its_abilities_gives_no_ward() {
     }
 }
 
-// ---- Tishana's Tidebinder and phasing --------------------------------------------
-
-/// `player` puts Talon Gates of Madara onto the battlefield from hand, and it
-/// phases `target` out.
-fn phase_out(state: &mut GameState, player: PlayerId, target: ObjectId) {
-    let gates = put(state, player, "Talon Gates of Madara", Zone::Hand);
-    pool(state, player, &[], 4);
-    activate(state, gates, 0, &[]);
-    settle_onto(state, Target::Object(target));
-    assert!(!in_play(state, target), "phased out");
-}
-
-fn in_play(state: &GameState, object: ObjectId) -> bool {
-    SEATS
-        .iter()
-        .any(|seat| state.players[seat.index()].battlefield.contains(&object))
-}
-
-/// Phasing out ends the Tidebinder's effect for good (702.26f, #1214), so the
-/// granted ward comes back and stays when the Tidebinder returns.
-#[test]
-fn issue1600_the_granted_ward_returns_when_the_tidebinder_phases_out() {
-    for me in SEATS {
-        for grant in GRANTS {
-            let mut state = main_phase(me);
-            let officer = put(&mut state, me, "Recruitment Officer", Zone::Battlefield);
-            enter_source(&mut state, me, grant);
-            pool(&mut state, me, &[ManaColor::W], 3);
-            activate(&mut state, officer, 0, &[]);
-            let ability = state.stack.last().unwrap().v4.stack_item_id;
-            let tidebinder = put(&mut state, me, "Tishana's Tidebinder", Zone::Hand);
-            pool(&mut state, me, &[ManaColor::U], 2);
-            cast(&mut state, tidebinder, &[]);
-            settle_onto(&mut state, Target::StackItem(ability));
-            assert_eq!(bolt(&state, officer), NO_WARD, "{me:?} {grant:?}");
-            phase_out(&mut state, me, tidebinder);
-            assert_eq!(bolt(&state, officer), one_ward(grant), "{me:?} {grant:?}");
-            play_to(&mut state, me.opponent(), Step::Main1, me.opponent());
-            play_to(&mut state, me, Step::Main1, me);
-            assert!(in_play(&state, tidebinder), "phased in");
-            assert_eq!(bolt(&state, officer), one_ward(grant), "{me:?} {grant:?}");
-        }
-    }
-}
-
 // ---- Dress Down and a source that is no creature -----------------------------------
 
 /// `me` controls a source under Swift Reconfiguration: an artifact, no longer
@@ -747,6 +702,49 @@ fn issue1600_a_woodland_copied_after_the_removal_gives_ward() {
 }
 
 // ---- Removals that don't count ----------------------------------------------------------
+
+/// `player` puts Talon Gates of Madara onto the battlefield from hand, and it
+/// phases `target` out.
+fn phase_out(state: &mut GameState, player: PlayerId, target: ObjectId) {
+    let gates = put(state, player, "Talon Gates of Madara", Zone::Hand);
+    pool(state, player, &[], 4);
+    activate(state, gates, 0, &[]);
+    settle_onto(state, Target::Object(target));
+    assert!(!in_play(state, target), "phased out");
+}
+
+fn in_play(state: &GameState, object: ObjectId) -> bool {
+    SEATS
+        .iter()
+        .any(|seat| state.players[seat.index()].battlefield.contains(&object))
+}
+
+/// A game saved under rules 91 can still hold the effect of a Tidebinder that
+/// phased out, which ended it (702.26f, #1214), so it takes no ward yet.
+#[test]
+fn issue1600_tishanas_tidebinder_leaves_the_granted_ward() {
+    for me in SEATS {
+        for grant in GRANTS {
+            let mut state = main_phase(me);
+            let officer = put(&mut state, me, "Recruitment Officer", Zone::Battlefield);
+            enter_source(&mut state, me, grant);
+            pool(&mut state, me, &[ManaColor::W], 3);
+            activate(&mut state, officer, 0, &[]);
+            let ability = state.stack.last().unwrap().v4.stack_item_id;
+            let tidebinder = put(&mut state, me, "Tishana's Tidebinder", Zone::Hand);
+            pool(&mut state, me, &[ManaColor::U], 2);
+            cast(&mut state, tidebinder, &[]);
+            settle_onto(&mut state, Target::StackItem(ability));
+            assert_eq!(bolt(&state, officer), one_ward(grant), "{me:?} {grant:?}");
+            phase_out(&mut state, me, tidebinder);
+            assert_eq!(bolt(&state, officer), one_ward(grant), "{me:?} {grant:?}");
+            play_to(&mut state, me.opponent(), Step::Main1, me.opponent());
+            play_to(&mut state, me, Step::Main1, me);
+            assert!(in_play(&state, tidebinder), "phased in");
+            assert_eq!(bolt(&state, officer), one_ward(grant), "{me:?} {grant:?}");
+        }
+    }
+}
 
 /// The game can keep The Wondrous Wasp's effect after it ended (#1502), so it
 /// takes no ward yet.
