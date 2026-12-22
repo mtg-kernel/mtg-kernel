@@ -1094,8 +1094,8 @@ fn storm_copies_at_a_ceased_prepared_recall_resolve_with_an_illegal_target() {
 }
 
 /// Commandeer takes a Counterspell whose only target was Recall, which has left
-/// the stack. No other spell can be its target, so it stays and nobody is asked
-/// (#1353). A prompt that offered Recall alone could not be shown to a player.
+/// the stack. Recall can't be shown as a choice (#1353). The only other spell is
+/// Commandeer itself (#1346), and the player keeps Recall instead.
 #[test]
 fn issue1353_commandeer_takes_a_counterspell_whose_target_left_the_stack() {
     for caster in [P0, P1] {
@@ -1116,20 +1116,24 @@ fn issue1353_commandeer_takes_a_counterspell_whose_target_left_the_stack() {
         let blue = [ManaColor::U; 2];
         let [commandeer] = give(&mut state, caster, ["Commandeer"], &blue, 5);
         cast_at(&mut state, caster, commandeer, lower);
-        loop {
-            let decision = advance_until_decision(&mut state);
-            if !matches!(decision, Decision::CastSpellOrPass { .. }) {
-                for player in [P0, P1] {
-                    let shown = [observe(&state, player), observe_cube(&state, player)];
-                    assert_eq!(shown, [Ok(()), Ok(())], "{player:?} at {decision:?}");
-                }
-                panic!("nobody can change the target: {decision:?}");
-            }
-            if state.objects.get(commandeer).zone == Zone::Graveyard {
-                break;
-            }
-            pass(&mut state);
+        let decision = pass_until_stack_resolves(&mut state);
+        for player in [P0, P1] {
+            let shown = [observe(&state, player), observe_cube(&state, player)];
+            assert_eq!(shown, [Ok(()), Ok(())], "{player:?} at {decision:?}");
         }
+        let Decision::ChooseEffectTargets {
+            player,
+            legal_targets,
+            can_finish,
+            ..
+        } = decision
+        else {
+            panic!("expected Commandeer's target choice: {decision:?}");
+        };
+        assert_eq!((player, can_finish), (caster, true));
+        assert_eq!(legal_targets, [Target::Object(commandeer)]);
+        assert_restores(&state);
+        issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
         assert_eq!(priority(&mut state), caster);
         let [row] = state.stack.as_slice() else {
             panic!("only the Counterspell is left: {:?}", state.stack);
@@ -1191,22 +1195,29 @@ fn a_commandeered_confluence_names_a_ceased_prepared_recall_again() {
                 Decision::ChooseEffectTargets {
                     player: chooser,
                     legal_targets,
+                    can_finish,
                     ..
                 } => {
                     assert_eq!(chooser, player);
-                    // No other spell can be countered, so Recall stays and
-                    // only the creature is chosen.
                     assert!(!legal_targets.contains(&Target::Object(recall)));
                     assert_eq!(observe(&state, player), Ok(()));
                     assert_restores(&state);
-                    let action = Action::ChooseEffectTarget(Target::Object(target));
+                    // Only Commandeer itself could be countered now. The player
+                    // keeps Recall and goes on to the creature.
+                    let action = if answered == 0 {
+                        assert_eq!(legal_targets, [Target::Object(commandeer)]);
+                        assert!(can_finish);
+                        Action::FinishEffectSelection
+                    } else {
+                        Action::ChooseEffectTarget(Target::Object(target))
+                    };
                     issue_and_step_for_test(&mut state, action).unwrap();
                     answered += 1;
                 }
                 other => panic!("expected Commandeer's target choices: {other:?}"),
             }
         }
-        assert_eq!(answered, 1);
+        assert_eq!(answered, 2);
         assert_eq!(state.objects.get(commandeer).zone, Zone::Graveyard);
         let [row] = state.stack.as_slice() else {
             panic!("only the Confluence is left: {:?}", state.stack);
@@ -1264,8 +1275,8 @@ fn a_commandeered_confluence_names_a_ceased_prepared_recall_again() {
 
 /// The other target can be a player, whom no record names. P1 casts Jeskai
 /// Revelation at Recall and at P0, then counters Recall. P0 takes the
-/// Revelation with Commandeer and turns it to P1. No permanent or other spell
-/// is left to aim at, so Recall stays a target and is recorded alone again.
+/// Revelation with Commandeer and turns it to P1. Beside Recall, only Commandeer
+/// itself is left to aim at. P0 keeps Recall, which is recorded alone again.
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
 fn a_revelation_turned_to_another_player_names_a_ceased_prepared_recall_again() {
@@ -1289,10 +1300,24 @@ fn a_revelation_turned_to_another_player_names_a_ceased_prepared_recall_again() 
     let cards = ["Commandeer"];
     let [commandeer] = give(&mut state, P0, cards, &[blue; 2], 5);
     cast_at(&mut state, P0, commandeer, revelation);
-    // Recall can only stay, so only the player is chosen.
+    // P0 keeps Recall and goes on to the player.
     let decision = pass_until_stack_resolves(&mut state);
+    let Decision::ChooseEffectTargets {
+        legal_targets,
+        can_finish,
+        ..
+    } = decision
+    else {
+        panic!("expected Commandeer's first target choice: {decision:?}");
+    };
+    assert_eq!(legal_targets, [Target::Object(commandeer)]);
+    assert!(can_finish);
+    assert_eq!(observe(&state, P0), Ok(()));
+    assert_restores(&state);
+    issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
+    let decision = advance_until_decision(&mut state);
     let Decision::ChooseEffectTargets { legal_targets, .. } = decision else {
-        panic!("expected Commandeer's target choice: {decision:?}");
+        panic!("expected Commandeer's second target choice: {decision:?}");
     };
     assert!(!legal_targets.contains(&spell));
     assert!(legal_targets.contains(&Target::Player(P1)));

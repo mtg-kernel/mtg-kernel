@@ -315,7 +315,7 @@ fn reciprocal_denial(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
     assert!(matches!(
         settle(&mut state),
         Some(Decision::ChooseEffectTargets { player, legal_targets, .. })
-            if player == other && legal_targets == [Target::Object(source)]
+            if player == other && legal_targets == [source, second].map(Target::Object)
     ));
     act(
         &mut state,

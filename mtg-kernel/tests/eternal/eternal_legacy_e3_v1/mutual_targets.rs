@@ -2,6 +2,7 @@
 //! engine holds it off the stack, but it is still there for the other one
 //! (CR 608.2n).
 use super::chandra_copy::{checkpoint, compare_replay};
+use super::returned_targets::menu;
 use super::*;
 use mtg_kernel::state::{StackItem, StackTargetContractV4};
 
@@ -273,6 +274,70 @@ fn issue1346_a_missing_duplicate_or_conflicting_row_is_still_refused() {
             for (case, state) in broken_rows(&state, upper) {
                 assert!(refused(&state, answer.clone()), "{case}, pays: {pays}");
             }
+        }
+    }
+}
+
+/// `caster` casts Lightning Bolt and the other player aims a Counterspell at
+/// it. `caster` has priority. Returns the Bolt and the Counterspell.
+fn countered_bolt(caster: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    let other = caster.opponent();
+    let mut state = first_main(caster);
+    let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Hand);
+    pool(&mut state, caster, &[ManaColor::R], 0);
+    cast(&mut state, bolt, &[Target::Player(other)]);
+    act(&mut state, Action::Pass);
+    let counter = put(&mut state, other, "Counterspell", Zone::Hand);
+    pool(&mut state, other, &[ManaColor::U; 2], 0);
+    cast(&mut state, counter, &[Target::Object(bolt)]);
+    act(&mut state, Action::Pass);
+    (state, bolt, counter)
+}
+
+/// Misdirection and Commandeer are still on the stack while they resolve, so a
+/// Counterspell can be turned to them. It finds them gone and does nothing.
+#[test]
+fn issue1346_a_counterspell_is_turned_to_the_spell_that_turns_it() {
+    for caster in [P0, P1] {
+        let (game, bolt, counter) = countered_bolt(caster);
+        for name in ["Misdirection", "Commandeer"] {
+            compare_replay(game.clone(), |state, reload| {
+                let (offered, can_finish) =
+                    menu(state, caster, name, counter).expect("a target menu");
+                let turning = state.stack.last().unwrap().source;
+                let itself = Target::Object(turning);
+                let expected = if name == "Commandeer" {
+                    vec![Target::Object(bolt), itself]
+                } else {
+                    vec![itself]
+                };
+                assert_eq!((offered, can_finish), (expected, false));
+                let chosen = StackTargetContractV4::of_object(state, turning);
+                shown(state);
+                checkpoint(state, reload);
+                act(state, Action::ChooseEffectTarget(itself));
+                priority(state);
+                assert_eq!(zone(state, turning), Zone::Graveyard);
+                let turned = row(state, counter);
+                assert_eq!(
+                    turned.controller,
+                    if name == "Commandeer" {
+                        caster
+                    } else {
+                        caster.opponent()
+                    }
+                );
+                assert_eq!(turned.targets, [itself]);
+                assert_eq!(turned.v4.target_contracts, [chosen]);
+                shown(state);
+                checkpoint(state, reload);
+                pass_until(state, |state| zone(state, counter) == Zone::Graveyard);
+                assert_eq!(zone(state, turning), Zone::Graveyard);
+                assert_eq!(zone(state, bolt), Zone::Stack);
+                settled(state);
+                assert_eq!(lives(state)[caster.index()], 20);
+                assert_eq!(lives(state)[caster.opponent().index()], 17);
+            });
         }
     }
 }

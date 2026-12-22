@@ -79,7 +79,7 @@ fn give_priority(state: &mut GameState, actor: PlayerId) {
 
 /// Resolves `actor`'s `name` on `original`. Returns its first target menu and
 /// whether `actor` may finish instead, or `None` if it asks for no target.
-fn menu(
+pub(super) fn menu(
     state: &mut GameState,
     actor: PlayerId,
     name: &str,
