@@ -34418,10 +34418,14 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                         && (state.extra_turn_v1.is_some() || goad.expires_at_turn <= state.turn))
                 });
             }
-            // Permanents phase in during the untap step (502.1), so nothing
-            // does while Stasis skips it.
+            // Whether Stasis skips this untap step is settled before anything
+            // happens in it. A Stasis that phases in during the step comes too
+            // late to skip it (614.10).
+            let untap_step_skipped = cfg!(feature = "eternal-fixtures")
+                && crate::eternal_premodern_p2a_v1::statics::untap_step_skipped(state);
+            // Permanents phase in during the untap step (502.1).
             #[cfg(feature = "eternal-fixtures")]
-            if !crate::eternal_premodern_p2a_v1::statics::untap_step_skipped(state) {
+            if !untap_step_skipped {
                 crate::eternal_e5a_v1::phasing::phase_in(state, p);
             }
             // Battlefield zone vectors are ownership-oriented. Untap is
@@ -34446,6 +34450,14 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             let orb = orb.or_else(|| crate::popular_w03_v1::winter_moon(state));
             let mut held_lands = Vec::new();
             for id in permanents {
+                // In a skipped step nothing untaps or returns to hand, and
+                // "doesn't untap during its controller's next untap step"
+                // waits for a step that happens (614.10a). The turn begins all
+                // the same.
+                if untap_step_skipped {
+                    state.objects.get_mut(id).summoning_sick = false;
+                    continue;
+                }
                 // Undiscovered Paradise returns instead (Premodern wave P2c).
                 #[cfg(feature = "eternal-fixtures")]
                 if crate::eternal_premodern_p2c_v1::statics::return_at_untap(state, id) {
@@ -34486,7 +34498,9 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             // Bender's Waterskin: "Untap this artifact during each other
             // player's untap step."
             #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_pauper_e6a_v1::untap_during_other_untap_steps(state, p);
+            if !untap_step_skipped {
+                crate::eternal_pauper_e6a_v1::untap_during_other_untap_steps(state, p);
+            }
             crate::standard_cards_v1::release_untapped_locks(state);
             state.players[0].draws_this_turn = 0;
             state.players[1].draws_this_turn = 0;
@@ -34503,8 +34517,12 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                 .extra_turn_v1
                 .as_ref()
                 .map_or(p.opponent(), |turn| turn.previous_player);
+            // Day and night are checked in the untap step (502.2), so not in one
+            // that is skipped.
             #[cfg(feature = "standard-magezero-fixtures")]
-            crate::standard_keywords_v1::advance_day_night(state, previous_active);
+            if !untap_step_skipped {
+                crate::standard_keywords_v1::advance_day_night(state, previous_active);
+            }
             // Each turn receipt may be the crossing: the step entry stops
             // there, with no later receipt, counter reset or object sweep.
             if crate::step_bound_v1::work_exceeded_v1(state) {
