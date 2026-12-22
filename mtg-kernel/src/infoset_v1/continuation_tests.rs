@@ -1707,6 +1707,7 @@ mod copied_permanent {
     use super::life_payment::{decks, in_hand};
     use super::*;
     use crate::card_def::CARD_DEFS;
+    use crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL;
     use crate::infoset_v1::rewrite::{tagged_value, ClassV1, RefV1, ResolvedV1, WalkerV1};
     use crate::state::Step;
 
@@ -1861,6 +1862,14 @@ mod copied_permanent {
         assert_eq!(shown(state, card), shown(state, donor));
     }
 
+    /// `me` casts Lotus Petal. The game keeps the payment for the last spell
+    /// that was cast. While that names a card that went back to the hand, the
+    /// opponent's exports refuse, copy or not.
+    fn cast_petal(state: &mut GameState, me: PlayerId) {
+        let petal = in_hand(state, me, "Lotus Petal");
+        cast(state, me, petal, &[], &[]);
+    }
+
     /// `me` exiles `donor` with Assimilation Aegis and equips `host`, which
     /// becomes a copy of it. Returns the Aegis.
     fn equip_aegis(
@@ -1902,7 +1911,11 @@ mod copied_permanent {
                 mine.push(AEGIS);
                 theirs.push(other);
             }
-            By::Stage | By::AbsorbingMan | By::Image | By::Metamorph => theirs.push(other),
+            By::Stage | By::AbsorbingMan => theirs.push(other),
+            By::Image | By::Metamorph => {
+                mine.push("Lotus Petal");
+                theirs.push(other);
+            }
         }
         let (mut state, lists) = deal(me, &mine, &theirs);
         let holder = if mine.contains(&other) {
@@ -1925,7 +1938,11 @@ mod copied_permanent {
         }
         let mut aegis = None;
         match by {
-            By::Stage | By::Image | By::Metamorph => play_copy(&mut state, me, copy, donor),
+            By::Stage => play_copy(&mut state, me, copy, donor),
+            By::Image | By::Metamorph => {
+                play_copy(&mut state, me, copy, donor);
+                cast_petal(&mut state, me);
+            }
             By::Woodland => {
                 let mana = [(ManaColor::G, 2), (ManaColor::C, 2)];
                 activate(&mut state, me, copy, &mana, &[donor]);
@@ -2140,6 +2157,36 @@ mod copied_permanent {
         check_copy(By::Metamorph, 1);
     }
 
+    /// As [`check`], for a waiting ability whose source went back to the hand
+    /// of `me`. The older exports refuse that to the opponent for every card,
+    /// copy or not.
+    fn check_source_in_hand(state: &GameState, lists: &[Vec<u16>; 2], label: &str, me: PlayerId) {
+        let template = import_template();
+        let mut original =
+            FastActorSessionV1::import_infoset_with_surface_v1(&template, state.clone(), 0, None);
+        play(&mut original, Next::Settle, label);
+        for (mode, export) in EXPORT_MODES {
+            for viewer in BOTH {
+                let at = format!("{label}, {mode}, {viewer:?}");
+                let result = export(&token_input(state, viewer, lists));
+                if viewer != me && mode != "reveal_v4" {
+                    let detail = R1_SAME_NAME_HAND_REVEAL_DETAIL;
+                    assert_export_refused(result, RefusalCodeV1::R1, detail, &at);
+                    continue;
+                }
+                let out = result.unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                let payload = PayloadV1::new(&out, &template, viewer, 0).expect("fresh surface");
+                let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
+                play(&mut imported, Next::Settle, &at);
+                assert_eq!(
+                    public_outcome(imported.game_state()),
+                    public_outcome(original.game_state()),
+                    "{at}"
+                );
+            }
+        }
+    }
+
     /// `state` has one ability of `source` on the stack. It exports, and in
     /// every export the ability resolves as in the original game. Returns the
     /// original game after that.
@@ -2154,7 +2201,11 @@ mod copied_permanent {
         let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
         assert_eq!(waiting, [source], "{label}");
         float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
-        check(&state, lists, label, Next::Settle);
+        if state.objects.get(source).zone == Zone::Hand {
+            check_source_in_hand(&state, lists, label, me);
+        } else {
+            check(&state, lists, label, Next::Settle);
+        }
         settle(&mut state, &[]);
         state
     }
@@ -2194,29 +2245,33 @@ mod copied_permanent {
     }
 
     /// Phantasmal Image enters as Thraben Inspector and leaves again before
-    /// the Inspector's trigger resolves. Its controller still gets the Clue.
+    /// the Inspector's trigger resolves. Its controller still gets the Clue,
+    /// as from an ordinary Inspector.
     #[test]
     fn issue1560_a_trigger_of_a_departed_copy_exports_and_resolves() {
-        for me in BOTH {
-            let [own, inspector] = ["Phantasmal Image", "Thraben Inspector"];
-            let (mut state, lists) = deal(me, &[own], &["Lightning Bolt", inspector]);
-            let inspector = in_hand(&state, me.opponent(), inspector);
-            put(&mut state, inspector, Zone::Battlefield);
-            settle(&mut state, &[]);
-            let image = in_hand(&state, me, own);
-            float(&mut state, me, &BLUE);
-            act(&mut state, Action::CastSpell(image)).unwrap();
-            reply_until(&mut state, &[], |state| {
-                state.objects.get(image).zone == Zone::Battlefield
-            });
-            assert_eq!(shown(&state, image), shown(&state, inspector));
-            for zone in [Zone::Graveyard, Zone::Hand] {
-                let mut left = state.clone();
-                put(&mut left, image, zone);
-                let label = format!("the Inspector's trigger waits, {zone:?}");
-                let after = check_waiting(left, &lists, &label, me, image);
-                let mine = &after.players[me.index()].battlefield;
-                assert_eq!(mine.len(), 1, "{label}: one Clue");
+        let inspector = "Thraben Inspector";
+        let white: &[(ManaColor, u8)] = &[(ManaColor::W, 1)];
+        for (own, mana) in [("Phantasmal Image", &BLUE[..]), (inspector, white)] {
+            for me in BOTH {
+                let (mut state, lists) = deal(me, &[own], &["Lightning Bolt", inspector]);
+                let donor = in_hand(&state, me.opponent(), inspector);
+                put(&mut state, donor, Zone::Battlefield);
+                settle(&mut state, &[]);
+                let card = in_hand(&state, me, own);
+                float(&mut state, me, mana);
+                act(&mut state, Action::CastSpell(card)).unwrap();
+                reply_until(&mut state, &[], |state| {
+                    state.objects.get(card).zone == Zone::Battlefield
+                });
+                assert_eq!(shown(&state, card), inspector);
+                for zone in [Zone::Graveyard, Zone::Hand] {
+                    let mut left = state.clone();
+                    put(&mut left, card, zone);
+                    let label = format!("{own}'s trigger waits, {zone:?}");
+                    let after = check_waiting(left, &lists, &label, me, card);
+                    let mine = &after.players[me.index()].battlefield;
+                    assert_eq!(mine.len(), 1, "{label}: one Clue");
+                }
             }
         }
     }
@@ -2281,8 +2336,9 @@ mod copied_permanent {
         for by in [By::Stage, By::Image] {
             for me in BOTH {
                 let [own, other] = by.cards();
-                let both = [own, own, "Swamp", "Mountain", "Plains"];
-                let one = [own, "Plains", "Forest", "Swamp", "Mountain", own];
+                let petal = "Lotus Petal";
+                let both = [own, own, petal, petal, "Mountain"];
+                let one = [own, "Mountain", petal, "Forest", petal, own];
                 let theirs = ["Lightning Bolt", other, "Swamp", "Mountain", "Plains"];
                 let others = [
                     "Island",
@@ -2317,10 +2373,12 @@ mod copied_permanent {
                     let mut seen = vec![("copied", state.clone())];
                     put(&mut state, copy, Zone::Hand);
                     settle(&mut state, &[]);
+                    cast_petal(&mut state, me);
                     seen.push(("back in hand", state.clone()));
                     pass_turns(&mut state, 2, &[]);
                     let copy = card(&state, second);
                     play_copy(&mut state, me, copy, donor);
+                    cast_petal(&mut state, me);
                     seen.push(("copied again", state));
                     seen
                 };
@@ -2352,6 +2410,92 @@ mod copied_permanent {
                                 );
                             }
                         }
+                    }
+                }
+            }
+        }
+    }
+
+    /// An ability of the first of two Thespian's Stages waits, and that Stage
+    /// went to the hand where the second one is, or both went to a graveyard.
+    /// Or the first one, a copy of Forest, went to the hand to pay for the
+    /// ability of Quirion Ranger. Then one of the two enters and becomes a
+    /// copy. The viewer can't tell which one did, so every export refuses
+    /// both games in the same way.
+    #[test]
+    fn issue1560_a_waiting_ability_does_not_tell_which_card_is_the_copy() {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        enum Left {
+            ToTheHand,
+            ToPay,
+            BothToTheGraveyard,
+        }
+        let [stage, ranger] = ["Thespian's Stage", "Quirion Ranger"];
+        for me in BOTH {
+            for left in [Left::ToTheHand, Left::ToPay, Left::BothToTheGraveyard] {
+                let mine = [stage, stage, ranger];
+                let (mut state, lists) = deal(me, &mine, &["Lightning Bolt", "Forest"]);
+                let mut stages = state.players[me.index()].hand.clone();
+                stages.retain(|&id| shown(&state, id) == stage);
+                let ranger = in_hand(&state, me, ranger);
+                let forest = in_hand(&state, me.opponent(), "Forest");
+                for card in [ranger, forest] {
+                    put(&mut state, card, Zone::Battlefield);
+                }
+                let copy_forest = |state: &mut GameState, stage: ObjectId| {
+                    float(state, me, &TWO);
+                    act(state, Action::ActivateAbility(stage, 0)).unwrap();
+                    act(state, Action::ChooseTarget(Target::Object(forest))).unwrap();
+                    advance_until_decision(state);
+                };
+                if left == Left::ToPay {
+                    play_copy(&mut state, me, stages[0], forest);
+                    act(&mut state, Action::ActivateAbility(ranger, 0)).unwrap();
+                    act(&mut state, Action::ChooseTarget(Target::Object(ranger))).unwrap();
+                    advance_until_decision(&mut state);
+                } else {
+                    put(&mut state, stages[0], Zone::Battlefield);
+                    if left == Left::BothToTheGraveyard {
+                        put(&mut state, stages[1], Zone::Battlefield);
+                    }
+                    copy_forest(&mut state, stages[0]);
+                    if left == Left::BothToTheGraveyard {
+                        put(&mut state, stages[0], Zone::Graveyard);
+                        put(&mut state, stages[1], Zone::Graveyard);
+                    } else {
+                        put(&mut state, stages[0], Zone::Hand);
+                    }
+                }
+                let zones = [stages[0], stages[1]].map(|id| state.objects.get(id).zone);
+                let gone = if left == Left::BothToTheGraveyard {
+                    Zone::Graveyard
+                } else {
+                    Zone::Hand
+                };
+                assert_eq!((zones, state.stack.len()), ([gone; 2], 1), "{left:?}");
+                let games = [stages[0], stages[1]].map(|copy| {
+                    let mut game = state.clone();
+                    put(&mut game, copy, Zone::Battlefield);
+                    copy_forest(&mut game, copy);
+                    reply_until(&mut game, &[], |game| game.stack.len() == 1);
+                    assert_eq!(shown(&game, copy), "Forest");
+                    game
+                });
+                let viewers = if left == Left::BothToTheGraveyard {
+                    BOTH.to_vec()
+                } else {
+                    vec![me.opponent()]
+                };
+                for viewer in viewers {
+                    for (mode, export) in EXPORT_MODES {
+                        let at = format!("{left:?}, {mode}, owner {me:?}, {viewer:?}");
+                        let [first, second] = games.each_ref().map(|game| {
+                            let out = export(&token_input(game, viewer, &lists));
+                            out.map(|out| out.sha256)
+                        });
+                        assert_eq!(first, second, "{at}");
+                        let code = first.unwrap_err();
+                        assert!(["R1", "R1b"].contains(&code.code_name()), "{at}: {code:?}");
                     }
                 }
             }
