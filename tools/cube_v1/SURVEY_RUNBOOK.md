@@ -88,3 +88,9 @@ git add -f "$S"
 ```
 
 The `-f` is for `run.log`, which `.gitignore` would leave out.
+
+`tests/test_survey_sample_run.py` gives the same files to the reader and the rebuild. Run it before you commit new ones:
+
+```bash
+python -B -m unittest discover -s tools/cube_v1/tests -p test_survey_sample_run.py
+```
