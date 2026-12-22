@@ -771,3 +771,77 @@ fn issue1440_taxed_figure_pays_its_hybrid_with_forest_and_saves_academy() {
         }
     }
 }
+
+#[test]
+fn issue1440_figures_last_ability_saves_the_land_that_makes_two() {
+    for actor in [P0, P1] {
+        // The automatic payment can tap Academy for two. It never taps
+        // Ancient Tomb for two, because that costs life.
+        for (name, life) in [("Tolarian Academy", 20), ("Ancient Tomb", 18)] {
+            let mut state = game(actor);
+            let figure = put(&mut state, actor, "Figure of Fable", Zone::Battlefield);
+            let double = put(&mut state, actor, name, Zone::Battlefield);
+            let lands = ["Yavimaya, Cradle of Growth", "Forest", "Forest", "Forest"]
+                .map(|name| put(&mut state, actor, name, Zone::Battlefield));
+            for _ in 0..2 {
+                put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+            }
+            // Become a Scout, then a Soldier, with floating mana.
+            for (ability, green) in [(0, 1), (1, 3)] {
+                state.players[actor.index()].mana_pool = [0, 0, 0, 0, green, 0];
+                act(&mut state, Action::ActivateAbility(figure, ability));
+                settled(&mut state);
+                assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+            }
+            let last = |game: &mut GameState| match next(game) {
+                Decision::CastSpellOrPass {
+                    activatable_abilities,
+                    ..
+                } => activatable_abilities.contains(&(figure, 2)),
+                other => panic!("expected priority, got {other:?}"),
+            };
+            from_priority(state, actor, |game, start| {
+                if name == "Ancient Tomb" {
+                    // Yavimaya's green is the only mana it gives by itself.
+                    assert!(!last(game));
+                    let tapped = [
+                        Action::ActivateManaAbilityChoice(double, C),
+                        Action::ActivateManaAbility(double),
+                    ]
+                    .into_iter()
+                    .find_map(|action| {
+                        let mut tapped = game.clone();
+                        engine::step(&mut tapped, action).ok()?;
+                        (mana(&tapped, actor, C) == 2).then_some(tapped)
+                    });
+                    *game = tapped.unwrap();
+                }
+                assert!(last(game));
+                act(game, Action::ActivateAbility(figure, 2));
+                assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+                assert_eq!(game.stack.last().unwrap().source, figure);
+                assert_eq!(game.players[actor.index()].mana_pool, [0; 6]);
+                if name == "Tolarian Academy" {
+                    let mut events = Vec::new();
+                    // Three hybrid symbols, then three generic mana.
+                    for land in [lands[0], lands[1], lands[2], double, lands[3]] {
+                        events.push(CommittedEvent::Tap { object: land });
+                        events.push(if land == double {
+                            CommittedEvent::ManaAdded {
+                                player: actor,
+                                colors: vec![U, U],
+                            }
+                        } else {
+                            added(actor, G)
+                        });
+                    }
+                    assert_eq!(payment_events(game, start), events);
+                }
+                settled(game);
+                assert_eq!(engine::effective_power(game, figure), 7);
+                assert_eq!(engine::effective_toughness(game, figure), 8);
+                assert_eq!(game.players[actor.index()].life, life);
+            });
+        }
+    }
+}
