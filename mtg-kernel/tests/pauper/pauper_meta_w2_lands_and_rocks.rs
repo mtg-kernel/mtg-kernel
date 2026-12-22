@@ -698,8 +698,8 @@ fn barrels_of_blasting_jelly_deals_five_to_a_creature() {
 }
 
 /// With 255 red mana floating, one of it pays the {1} for one more red. The
-/// colorless mana that usually pays would leave no room, and the game would
-/// stop (#1661).
+/// colorless mana that usually pays would leave no room, and the action would
+/// be refused (#1661).
 #[test]
 fn issue1661_an_abilitys_own_cost_makes_room_for_its_mana() {
     let (red, colorless) = (ManaColor::R.pool_index(), ManaColor::C.pool_index());

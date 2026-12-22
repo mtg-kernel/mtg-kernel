@@ -13,11 +13,15 @@ use mtg_kernel::effect::{self, EffectOp, ExecCtx};
 use mtg_kernel::engine::{self, Action, Decision, ReplacedManaAbilityV1};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor::{self, B, C, G, R, U, W};
+use mtg_kernel::priority_action_windows_v1::SeatPriorityWindowsV1;
 use mtg_kernel::rl::legal_action_candidates_v1;
 use mtg_kernel::state::{
     AbilitySourceContractV4, GameObject, GameState, ObjectLinkV4, ObjectStateV4, Step, Target, Zone,
 };
-use mtg_kernel::surface_v2::{SurfaceAction, SurfaceDecision};
+use mtg_kernel::surface_v2::{
+    HarnessSurfaceV2, PriorityModeV1, SuppressionAuditMode, SuppressionReason, SurfaceAction,
+    SurfaceDecision,
+};
 
 const CUB: &str = "Badgermole Cub";
 const GROWTH: &str = "Wild Growth";
@@ -1198,6 +1202,105 @@ fn issue1661_skycloud_expanses_cost_makes_room_for_one_of_its_colors() {
             let made = vec![(W, 1), (U, 1)];
             let row = paid.map(|paid| (Action::ActivateManaAbility(land), Some(paid), made));
             check_paid(&game, land, &floating, row.as_slice());
+        }
+    }
+}
+
+/// The rules for a player's priority windows, and whether each asks if a plot
+/// is all that is left (#1708).
+const WINDOW_RULES: [(SeatPriorityWindowsV1, bool); 4] = [
+    (SeatPriorityWindowsV1::HarnessV2, false),
+    (SeatPriorityWindowsV1::ActionWindowsEndStepV1, false),
+    (SeatPriorityWindowsV1::ActionWindowsV1, true),
+    (SeatPriorityWindowsV1::EngineWindowsV1, true),
+];
+
+/// A surface on which both seats play by `rule`.
+fn surface(rule: SeatPriorityWindowsV1) -> HarnessSurfaceV2 {
+    if rule == SeatPriorityWindowsV1::EngineWindowsV1 {
+        return HarnessSurfaceV2::new_with_priority_mode_v1(
+            PriorityModeV1::EngineWindowsV1,
+            SuppressionAuditMode::Full,
+        );
+    }
+    let mut surface = HarnessSurfaceV2::new();
+    surface.set_action_window_seats_v1([rule; 2]).unwrap();
+    surface
+}
+
+/// With 255 white and 255 blue mana, no payment makes room for Skycloud
+/// Expanse's {W}{U}, so it isn't offered. Under Arcane Laboratory a plot is
+/// then all that is left. It can be taken in the engine and under the two
+/// rules that ask. The other two pass over it, as they do without the land.
+#[test]
+fn issue1661_the_only_plot_beside_a_full_skycloud_expanse_can_be_taken() {
+    for expanse in [true, false] {
+        for mut game in games() {
+            let player = game.player;
+            if expanse {
+                game.put("Skycloud Expanse");
+            }
+            game.put("Arcane Laboratory");
+            let paladin = game.put_for(player, "Spinewoods Paladin", Zone::Hand);
+            game.state.players[player.index()].spells_cast_this_turn = 1;
+            game.set_mana(&[(W, 255), (U, 255), (G, 1)]);
+            let only_the_plot = Decision::CastSpellOrPass {
+                player,
+                castable_spells: Vec::new(),
+                mana_abilities: Vec::new(),
+                land_drops: Vec::new(),
+                activatable_abilities: Vec::new(),
+                plot_actions: vec![paladin],
+            };
+            let check_plotted = |state: &GameState| {
+                let card = state.objects.get(paladin);
+                assert_eq!(card.zone, Zone::Exile);
+                assert!(card.plotted_turn.is_some());
+                let mana = state.players[player.index()].mana_pool.map(u32::from);
+                assert_eq!(mana[G.pool_index()], 0);
+                assert_eq!(mana.iter().sum::<u32>(), 507);
+            };
+
+            let mut raw = game.copy();
+            assert_eq!(raw.next(), only_the_plot);
+            raw.act(Action::PlotSpell(paladin));
+            check_plotted(&raw.state);
+            raw.next();
+
+            for (rule, asks) in WINDOW_RULES {
+                let label = format!("{rule:?}, {player:?}, reload {}, {expanse}", game.reload);
+                let mut state = game.state.clone();
+                if game.reload {
+                    let saved = serde_json::to_vec(&state).unwrap();
+                    state = serde_json::from_slice(&saved).unwrap();
+                }
+                let mut surface = surface(rule);
+                let decision = surface.next_decision(&mut state);
+                if !asks {
+                    let passed = &surface.suppressions()[0];
+                    assert_eq!(passed.reason, SuppressionReason::NoRealOption, "{label}");
+                    assert_ne!(state.step, Step::Main1, "{label}");
+                    assert_eq!(state.objects.get(paladin).zone, Zone::Hand, "{label}");
+                    continue;
+                }
+                assert_eq!(
+                    decision,
+                    SurfaceDecision::Decision(only_the_plot.clone()),
+                    "{label}"
+                );
+                let plot = SurfaceAction::Action(Action::PlotSpell(paladin));
+                assert!(
+                    legal_action_candidates_v1(&decision, &state)
+                        .unwrap()
+                        .iter()
+                        .any(|row| row.surface_action == plot),
+                    "{label}"
+                );
+                surface
+                    .apply(&mut state, plot)
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+                check_plotted(&state);
+            }
         }
     }
 }
