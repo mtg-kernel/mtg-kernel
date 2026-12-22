@@ -1095,8 +1095,9 @@ fn order_two_auras(mut game: Game, other: &str) -> (Game, ObjectId, [ObjectId; 2
 /// A question about the order of cards in a graveyard keeps the game from
 /// before the tap. Loading it plays that tap again and compares the two games
 /// exactly. A game saved there before #1619 has no {G} from the Cub, so it
-/// stops when it is loaded: nothing is answered, added or moved. The same
-/// question without a Cub goes on, and so does one saved now.
+/// stops, whether the question is asked again or answered at once: nothing is
+/// answered, added or moved. The same question without a Cub goes on, and so
+/// does one saved now.
 #[test]
 fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
     let load = |save: &serde_json::Value| -> GameState {
@@ -1136,11 +1137,17 @@ fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
                 *save.pointer_mut(&object).unwrap() = from.pointer(&object).unwrap().clone();
             }
             let mut older = load(&save);
-            let mana = older.players[game.player.index()].mana_pool;
-            assert_eq!(mana, pool(&[(ManaColor::W, 1)]), "{label}");
-            let answer = Action::ChooseEffectTarget(Target::Object(elves.2[0]));
-            let zones = |state: &GameState| elves.2.map(|aura| state.objects.get(aura).zone);
-            let before = zones(&older);
+            let made = pool(&[(ManaColor::W, 1)]);
+            assert_eq!(older.players[game.player.index()].mana_pool, made);
+            // The whole game as it is saved, with the waiting operation, its
+            // answers, the events so far and the order of each graveyard.
+            let before = serde_json::to_value(&older).unwrap();
+            let pending = "/engine/graveyard_order_v1/pending";
+            assert!(before.pointer(&format!("{pending}/operation")).is_some());
+            let answers = before.pointer(&format!("{pending}/answers")).unwrap();
+            assert_eq!(answers.as_array().unwrap().len(), 0, "{label}");
+
+            // The question is asked again.
             let decision = engine::advance_until_decision(&mut older);
             if stops {
                 assert!(
@@ -1153,16 +1160,34 @@ fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
                     ),
                     "{label}: {decision:?}"
                 );
-                assert!(engine::step(&mut older, answer).is_err(), "{label}");
+                assert!(older.engine.halted.take().is_some(), "{label}");
             } else {
                 assert!(
                     matches!(decision, Decision::ChooseEffectTargets { .. }),
                     "{label}: {decision:?}"
                 );
-                engine::step(&mut older.clone(), answer).unwrap();
             }
-            assert_eq!(older.players[game.player.index()].mana_pool, mana);
-            assert_eq!(zones(&older), before, "{label}");
+            assert!(serde_json::to_value(&older).unwrap() == before, "{label}");
+
+            // It is answered at once, in a copy that was only loaded.
+            for bottom in 0..2 {
+                let mut answered = with.copy();
+                answered.state = load(&save);
+                let answer = Action::ChooseEffectTarget(Target::Object(elves.2[bottom]));
+                let result = engine::step(&mut answered.state, answer);
+                if stops {
+                    assert!(result.is_err(), "{label}");
+                    let after = serde_json::to_value(&answered.state).unwrap();
+                    assert!(after == before, "{label}");
+                    continue;
+                }
+                result.unwrap_or_else(|error| panic!("{label}: {error}"));
+                answered.settle();
+                assert_eq!(answered.mana(), made, "{label}");
+                let graveyard = &answered.state.players[game.player.index()].graveyard;
+                let order = [elves.2[bottom], elves.2[1 - bottom]];
+                assert!(graveyard.ends_with(&order), "{label}: {graveyard:?}");
+            }
         }
     }
 }
