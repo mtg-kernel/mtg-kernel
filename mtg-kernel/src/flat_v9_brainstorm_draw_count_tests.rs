@@ -882,12 +882,34 @@ fn issue1177_only_one_doubled_creation_shares_an_attempt() {
             .filter(|&at| rows[at].get("CreateToken").is_some())
             .collect()
     };
+    // Mogg Fanatic's records, all later than the new row, store their own
+    // places in the history. Those move with it, or the save is refused for
+    // them and the count is never checked.
     let with_one_more = |game: &Game, responses: usize| {
-        game.edited(|rows| {
+        let mut forged = game.edited(|rows| {
             let all = made(rows);
             let extra = rows[*all.last().unwrap()].clone();
             rows.insert(all[responses - 1] + 1, extra);
-        })
+        });
+        for row in forged.state.engine.event_history.iter_mut() {
+            match row {
+                CommittedEvent::FixedDamageDepartureV3 { departure } => {
+                    departure.history_index += 1;
+                }
+                CommittedEvent::FixedDamagePaidV3 { payment } => {
+                    payment.departure += 1;
+                    payment.history_index += 1;
+                    payment.item.v4.fixed_damage_paid_v3.0 = Some(payment.history_index);
+                }
+                CommittedEvent::FixedDamageRemovedV3 { removal } => {
+                    removal.payment += 1;
+                    removal.history_index += 1;
+                    removal.item.v4.fixed_damage_paid_v3.0 = Some(removal.payment);
+                }
+                _ => {}
+            }
+        }
+        forged
     };
     for actor in SEATS {
         let [doubled, riddler, dies, returns] = [
