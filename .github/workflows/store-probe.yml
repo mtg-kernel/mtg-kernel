@@ -1,0 +1,47 @@
+# Temporary: finds out why hosted Windows compiles the Store tests twice, and times the one call. Not for merging.
+name: Store probe
+on:
+  pull_request:
+    paths: [".github/workflows/store-probe.yml", "tools/ci/store_probe.py"]
+concurrency:
+  group: store-probe-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: Store probe (${{ matrix.v.name }})
+    runs-on: windows-2025
+    timeout-minutes: 118
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        v:
+          - {name: cause, what: cause, level: 0}
+          - {name: one call, what: merged, level: 3}
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.v.level }}
+    steps:
+      - name: Point TEMP and TMP at a folder on C, as in ci.yml
+        shell: pwsh
+        run: |
+          $folder = 'C:\mtg-ci-temp'
+          New-Item -ItemType Directory -Force -Path $folder | Out-Null
+          "TEMP=$folder", "TMP=$folder", "TMPDIR=$folder" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: |
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --no-self-update
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - name: Build and look
+        run: python tools/ci/store_probe.py ${{ matrix.v.what }}
