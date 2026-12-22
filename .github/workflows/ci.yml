@@ -886,6 +886,25 @@ jobs:
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures --nocapture infoset_v1::fixtures::l8_bound_copies_
 
+      # Other builds run these too. They failed only in this one, because the
+      # Eternal catalog has more cards and its games keep more records (#1129).
+      - name: Check shared library tests with the Eternal catalog
+        if: matrix.group == 'eternal'
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
+            infoset_v1::fcast::ac1_f_cast_revealed_copies \
+            infoset_v1::fixtures::cawgates_lorien_engine_fixture \
+            infoset_v1::fixtures::spy_versus_terror_engine_fixture \
+            infoset_v1::paidcost::reveal_v4_detaches_an_unread_payment_after_a_repeated_reveal \
+            infoset_v1::paidcost::same_name_hand_controls_export \
+            infoset_v1::realize::tests::realizability_and_validity_mutants_on_fixtures \
+            infoset_v1::tests::ac3_l_lembas_continuations_match_the_true_state \
+            infoset_v1::tests::r3_refuses_only_the_opponents_library_search \
+            infoset_v1::tests::released_exports_are_unchanged_by_the_hand_token_fix \
+            infoset_v1::tests::a_hand_token_that_ceased_releases_the_latch_once_the_hand_is_empty \
+            cauldron_grants_v1::tests::the_registered_pool_fits_cauldron_action_indices_for_two_four_copy_decks \
+            engine::anytarget_planeswalker_tests::anytarget_recipient_scope_matches_catalog_precedence_and_existing_order
+
       - name: Check live and archived optional-cost offers in infoset exports
         if: matrix.group == 'eternal'
         run: |
