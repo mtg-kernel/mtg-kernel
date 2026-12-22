@@ -415,9 +415,9 @@ pub(crate) fn execute(op: &C3aOpV1, ctx: &ExecCtx, state: &mut GameState) {
     match op {
         C3aOpV1::IronShieldV1 => {
             // The source must still be the incarnation that was activated.
-            if live_ability_source(ctx, state).is_none() {
+            let Some(elf) = live_ability_source(ctx, state) else {
                 return;
-            }
+            };
             crate::effect::execute(
                 &EffectOp::GrantKeywordTargetUntilEndOfTurn {
                     object: ObjectRef::ThisSource,
@@ -426,13 +426,16 @@ pub(crate) fn execute(op: &C3aOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 ctx,
                 state,
             );
-            crate::effect::execute(
-                &EffectOp::TapObject {
-                    object: ObjectRef::ThisSource,
-                },
-                ctx,
-                state,
-            );
+            // A tapped Elf can't become tapped again.
+            if !state.objects.get(elf).tapped {
+                crate::effect::execute(
+                    &EffectOp::TapObject {
+                        object: ObjectRef::ThisSource,
+                    },
+                    ctx,
+                    state,
+                );
+            }
         }
         C3aOpV1::GiverColorlessV1 => {
             if let Some(creature) =

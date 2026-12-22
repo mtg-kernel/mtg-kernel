@@ -6,7 +6,7 @@ use crate::cube_draft_v1::{game_seed, GameEnd};
 use crate::cube_pod_runner_v1::{
     attempt_seeds, pod_play_seed, run_training_pod, uniform_training_chairs, TrainingPodConfig,
 };
-use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec};
+use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec, HandRule};
 
 /// Check the parameters bound to the current and cached league seats.
 #[cfg(feature = "eternal-fixtures")]
@@ -25,6 +25,10 @@ struct TwoActionPilot {
 }
 
 impl GamePilot for TwoActionPilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(
         &self,
         spec: &AttemptSpec<'_>,

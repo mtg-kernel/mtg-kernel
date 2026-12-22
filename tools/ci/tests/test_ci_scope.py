@@ -47,11 +47,13 @@ class TableTests(unittest.TestCase):
 
     def test_the_whole_set_jobs_run_for_all_and_never_for_an_unrelated_scope(self):
         jobs = workflow()["jobs"]
-        for job in ("rust-test-groups", "rust-tests", "eternal-integration-build", "rust-eternal-integration-parts",
+        for job in ("rust-test-groups", "rust-tests", "eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest",
+                    "eternal-lib-inventory", "eternal-integration-build", "rust-eternal-integration-parts",
                     "eternal-integration-inventory", "workspace-lib-build", "rust-workspace-lib-parts",
-                    "workspace-lib-inventory"):
+                    "workspace-lib-inventory", "workspace-lib-build-linux", "rust-workspace-lib-parts-linux",
+                    "workspace-lib-inventory-linux"):
             self.assertIn("needs.detect-changes.outputs.checks == 'all'", jobs[job]["if"])
-        for job in ("python-env-build", "python-tests"):
+        for job in ("python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"):
             self.assertIn("""contains(fromJSON('["all", "python"]'), needs.detect-changes.outputs.checks)""", jobs[job]["if"])
         for job in ("limited-build", "rust-limited-groups"):
             self.assertIn("""contains(fromJSON('["all", "rules-limited"]'), needs.detect-changes.outputs.checks)""", jobs[job]["if"])
@@ -235,12 +237,14 @@ SAME_CHANGE = [WEBSITE + ["tools/ci/hosted_fallback.py"], ["tools/ci/hosted_fall
                WEBSITE + [".github/workflows/ci.yml"], WEBSITE + [".github/workflows/s-transformer-v1.yml"],
                WEBSITE + ["data/eternal_v1/cards.json"]] + [WEBSITE + other for other in OTHERS] + OTHERS
 RUST_SET = {"rust-quality", "rust-test-groups", "limited-build", "rust-limited-groups", "rust-tests",
+            "eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest", "eternal-lib-inventory",
             "eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory",
-            "workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory"}
-PYTHON_SET = {"python-env-build", "python-tests"}
-# The workspace library jobs (build once, four parts, inventory): in the pull request set they run Linux and
+            "workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory",
+            "workspace-lib-build-linux", "rust-workspace-lib-parts-linux", "workspace-lib-inventory-linux"}
+PYTHON_SET = {"python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"}
+# The workspace library jobs (build once, parts, inventory): in the pull request set they run Linux and
 # Windows, which is all their rows, and the complement does not run them.
-LIBRARY_SET = {"workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory"}
+LIBRARY_SET = {job for job in RUST_SET if "workspace-lib" in job}
 FULL_PR = {(job, "pr") for job in RUST_SET | PYTHON_SET}
 # Files outside viewer/ that name a path under it today (a few only as message text). A new reader of a website
 # file must be added here, and then its files must leave the viewer scope.
@@ -286,26 +290,19 @@ def coverage(scheduled):
 
 
 class CoverageModelTests(unittest.TestCase):
-    def test_the_workspace_library_jobs_have_all_their_rows_in_the_pull_request_set(self):
+    def test_library_and_python_jobs_have_all_their_rows_in_the_pull_request_set(self):
         text = WORKFLOW.read_text(encoding="utf-8")
-        for job in sorted(LIBRARY_SET):
+        for job in sorted(LIBRARY_SET | PYTHON_SET):
             block = text[text.index(f"\n  {job}:\n"):]
-            block = block[:block.index("\n    steps:\n")]
+            block = block[:block.index("\n    steps:")]
             with self.subTest(job=job):
-                self.assertIn("""os: ${{ fromJSON(contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) """
-                              """&& '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}""", block)
                 self.assertNotIn("exclude:", block)
-                self.assertIn("needs.detect-changes.outputs.scope != 'windows-complement'", block)
-
-    def test_the_python_jobs_have_the_same_rows_in_the_pull_request_and_full_sets(self):
-        text = WORKFLOW.read_text(encoding="utf-8")
-        for job in sorted(PYTHON_SET):
-            block = text[text.index(f"\n  {job}:\n"):]
-            block = block[:block.index("\n    steps:\n")]
-            with self.subTest(job=job):
-                self.assertIn("""os: ${{ fromJSON(contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) """
-                              """&& '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}""", block)
-                self.assertNotIn("exclude: ${{", block)
+                if job.endswith("-linux"):
+                    self.assertIn("os: [ubuntu-24.04]", block)
+                    self.assertIn("""contains(fromJSON('["pr", "full"]'), needs.detect-changes.outputs.scope)""", block)
+                else:
+                    self.assertIn("os: [windows-2025]", block)
+                    self.assertIn("needs.detect-changes.outputs.scope != 'windows-complement'", block)
 
 
 class Classifier:
@@ -556,7 +553,7 @@ class ViewerScopeTests(unittest.TestCase):
         self.assertEqual(new.scheduled("workflow_dispatch", pr_paths=WEBSITE), full)
         self.assertEqual(new.scheduled("workflow_dispatch", input_scope="viewer"), full)   # not a dispatch scope
         self.assertEqual(new.scheduled("workflow_dispatch", input_scope="python"),
-                         {("python-env-build", "full"), ("python-tests", "full")})
+                         {(job, "full") for job in PYTHON_SET})
         # The complement: no lint (Linux only) and no workspace library jobs (the pull request set ran all
         # their rows).
         self.assertEqual({job for job, _ in new.scheduled("workflow_dispatch", pr_paths=["mtg-kernel/src/engine.rs"])},
@@ -786,9 +783,11 @@ class DispatchCompositionTests(unittest.TestCase):
 # website files runs. The base ran the whole Rust set in every row with a website file only because the website
 # path had no scope; the reductions are intended.
 R = frozenset({"rust-quality", "rust-test-groups", "limited-build", "rust-limited-groups", "rust-tests",
+               "eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest", "eternal-lib-inventory",
                "eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory",
-               "workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory"})
-P = frozenset({"python-env-build", "python-tests"})
+               "workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory",
+               "workspace-lib-build-linux", "rust-workspace-lib-parts-linux", "workspace-lib-inventory-linux"})
+P = frozenset({"python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"})
 NONE = frozenset()
 WEBSITE_SCHEDULES = [
     # (name, other files, jobs now, base jobs for website plus the other files)
@@ -915,6 +914,8 @@ FROZEN_RELEVANCE = [
     ("python/tools/rust_case_seconds.json", True, True, "pr"),
     ("python/tools/rust_case_timeout_seconds.json", True, True, "pr"),
     ("python/tools/rust_limited_only_known_failures.json", True, True, "pr"),
+    ("python/tools/rust_eternal_only_known_failures.json", True, True, "pr"),
+    ("python/tools/run_rust_eternal_lib.py", True, True, "pr"),
     ("python/tools/rust_limited_shared_known_failures.json", True, True, "pr"),
     ("python/tools/run_rust_integration_tests.py", True, True, "pr"),
     ("python/tools/rust_integration_module_seconds.json", True, True, "pr"),

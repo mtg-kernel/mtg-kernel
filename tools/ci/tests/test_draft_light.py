@@ -37,8 +37,8 @@ def workflow_step(step):
 
 
 # Job lists of the pull request run at the dispatched commit (see test_pr_lookup.py for real ones).
-LINUX_GROUPS = ("workspace-lib", "workspace-targets", "standard", "eternal", "eternal-clippy", "cuda", "native-store",
-                "trace", "saved-input", "limited-store")
+LINUX_GROUPS = ("workspace-lib", "workspace-targets", "standard", "eternal", "eternal-clippy", "popular", "popular-clippy", "cuda",
+                "native-store", "trace", "saved-input", "limited-store")
 WHOLE_SET_JOBS = [{"name": "Detect changed paths", "status": "completed", "conclusion": "success"},
                   *({"name": f"Rust tests (ubuntu-24.04, {group})", "status": "in_progress", "conclusion": None}
                     for group in LINUX_GROUPS),
@@ -257,6 +257,9 @@ class DraftLightTests(unittest.TestCase):
                     self.assertEqual(cond, "")
                 elif name == "rust-quality":
                     self.assertIn("""contains(fromJSON('["full", "pr", "draft"]'), needs.detect-changes.outputs.scope)""", cond)
+                elif name in ("workspace-lib-build-linux", "rust-workspace-lib-parts-linux",
+                              "workspace-lib-inventory-linux", "python-env-build-linux", "python-tests-linux"):
+                    self.assertIn("""contains(fromJSON('["pr", "full"]'), needs.detect-changes.outputs.scope)""", cond)
                 elif name == "hosted-fallback":
                     self.assertIn("needs.detect-changes.result == 'success' && "
                                   "needs.detect-changes.outputs.scope != 'draft'", cond)

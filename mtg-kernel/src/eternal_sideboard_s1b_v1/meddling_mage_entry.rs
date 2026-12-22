@@ -16,9 +16,20 @@ pub(crate) mod show_and_tell;
 pub(crate) mod vial;
 
 pub(crate) fn owns_definition(id: u16) -> bool {
+    static ID: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
     cfg!(feature = "eternal-fixtures")
-        && card_id_by_name(MEDDLING_MAGE) == Some(id)
+        && *ID.get_or_init(|| card_id_by_name(MEDDLING_MAGE)) == Some(id)
         && CARD_DEFS[usize::from(id)].is_executable()
+}
+
+#[test]
+fn catalog_check_mage_matches_uncached_predicate() {
+    for id in 0..=u16::MAX {
+        let expected = cfg!(feature = "eternal-fixtures")
+            && card_id_by_name(MEDDLING_MAGE) == Some(id)
+            && CARD_DEFS[usize::from(id)].is_executable();
+        assert_eq!(owns_definition(id), expected, "id={id}");
+    }
 }
 
 pub(crate) fn potentially_enters(state: &GameState) -> bool {
