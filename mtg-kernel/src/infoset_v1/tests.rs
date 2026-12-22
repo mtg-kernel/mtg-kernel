@@ -3237,8 +3237,21 @@ fn released_exports_are_unchanged_by_the_hand_token_fix() {
         }
     }
 
+    // Standard and Eternal builds record the start of each precombat main
+    // phase in the history, and an export keeps that record.
+    let main_phases = |state: &crate::state::GameState| {
+        let mut count = 0;
+        for event in &state.engine.event_history {
+            count += usize::from(matches!(
+                event,
+                CommittedEvent::BeginningPrecombatMainV1 { .. }
+            ));
+        }
+        count
+    };
     let mut game = sha2::Sha256::new();
     let mut decisions = 0;
+    let mut marked = 0;
     play(["CawGates", "Faeries"], 3, 300, |s, _| {
         let state = s.game_state();
         for event in &state.engine.event_history {
@@ -3265,8 +3278,14 @@ fn released_exports_are_unchanged_by_the_hand_token_fix() {
                 decklists: [&lists[0], &lists[1]],
                 marks: Some(&marks),
             };
-            for (_, export) in &EXPORT_MODES {
-                fold(&mut game, &export(&input));
+            for (mode, export) in &EXPORT_MODES {
+                let result = export(&input);
+                if let Ok(x) = &result {
+                    let kept = main_phases(&x.state);
+                    assert_eq!(kept, main_phases(state), "{mode}: main phases");
+                    marked += usize::from(kept > 0);
+                }
+                fold(&mut game, &result);
             }
         }
         decisions += 1;
@@ -3285,6 +3304,15 @@ fn released_exports_are_unchanged_by_the_hand_token_fix() {
     let scenario = format!("{:x}", scenario.finalize());
 
     assert!(decisions > 20, "{decisions} decisions");
+    if cfg!(feature = "standard-magezero-fixtures") {
+        // The digests were recorded in the default build. An export with a
+        // main phase record has other bytes, so they can't match here. The
+        // test above checks the same scenario in this build without digests.
+        assert!(marked > 0, "an export keeps a main phase record");
+        assert_ne!(game, RELEASED_GAME_DIGEST_751);
+        return;
+    }
+    assert_eq!(marked, 0, "the default build records no main phase");
     assert_eq!(
         (game.as_str(), scenario.as_str()),
         (RELEASED_GAME_DIGEST_751, RELEASED_SCENARIO_DIGEST_751),
