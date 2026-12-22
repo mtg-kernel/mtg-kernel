@@ -1066,6 +1066,22 @@ mod departed {
             check(&state, &lists, "Storm retarget", Next::KeepTargets);
             let copy = keep_target(&mut state, shot);
             check(&state, &lists, "the Storm copy waits", Next::Settle);
+            // Only a token needs the receipt of its original's cast, so this
+            // export holds none.
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("{mode}, {me:?}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists));
+                    let out = out.unwrap_or_else(|e| panic!("{at}: {e:?}")).state;
+                    let waiting = out.stack.last().unwrap().source;
+                    let origin = out.objects.get(waiting).spell_copy_origin.unwrap();
+                    let kept = |event: &CommittedEvent| {
+                        matches!(event, CommittedEvent::PublishedCastIdentityV1 { receipt }
+                            if receipt.spell == origin.parent)
+                    };
+                    assert!(!out.engine.event_history.iter().any(kept), "{at}");
+                }
+            }
             let mut moved = state.clone();
             put(&mut moved, shot, Zone::Exile);
             check(&moved, &lists, "its original was exiled", Next::Settle);
@@ -1422,6 +1438,20 @@ mod departed {
         assert_eq!(state.objects.get(token).zone, Zone::Command);
         assert!(!ceased_copy_v1(&state, token));
         check(&state, &lists, "the token phased out", Next::Priority);
+        // Its creation and its original's cast went along: the engine still
+        // knows the token once it is back.
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let at = format!("{mode}, {viewer:?}");
+                let out = export(&token_input(&state, viewer, &lists));
+                let mut back = out.unwrap_or_else(|e| panic!("{at}: {e:?}")).state;
+                crate::eternal_e5a_v1::phasing::phase_in(&mut back, PlayerId::P0);
+                let token = sage_token(&back);
+                assert_eq!(back.objects.get(token).zone, Zone::Battlefield, "{at}");
+                engine::validate_resolved_permanent_copies_v1(&back)
+                    .unwrap_or_else(|e| panic!("{at}: {e}"));
+            }
+        }
     }
 
     /// Snap returns the Sage token and asks which lands to untap. The token
@@ -1664,6 +1694,118 @@ mod departed {
             float(&mut state, player, &[(ManaColor::R, 1)]);
         }
         check(&state, &lists, "one token was returned", Next::BoltToken);
+    }
+
+    /// `me` starts and has cast Lightning Bolt and Sage of the Skies: the
+    /// game with an empty stack, the decklists, the original Sage and its
+    /// token, both in play. The opponent holds `theirs` and has priority.
+    fn sage_answered(me: PlayerId, theirs: &[&str]) -> (GameState, [Vec<u16>; 2], [ObjectId; 2]) {
+        let mine = ["Lightning Bolt", SAGE, "Island", "Mountain", "Island"];
+        let (mut state, lists) = game(me, &mine, theirs);
+        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+        let sage = hand_card(&state, me, card_id_by_name(SAGE).unwrap());
+        cast_sage_until_its_token_enters(&mut state, me, sage);
+        pass_until_stack_empty(&mut state);
+        let token = sage_token(&state);
+        pass(&mut state, 1);
+        (state, lists, [sage, token])
+    }
+
+    /// The opponent aims Lightning Bolt at the Sage token and then answers it
+    /// with `response`, which puts the token into `zone`. It ceases there,
+    /// and the Bolt still names it until it finds its target gone.
+    fn check_departed_target(response: &str, mana: &[(ManaColor, u8)], zone: Zone) {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let theirs = ["Lightning Bolt", response, "Counterspell"];
+            let (mut state, lists, [sage, token]) = sage_answered(me, &theirs);
+            let aim = Target::Object(token);
+            let red = [(ManaColor::R, 1)];
+            let bolt = cast(&mut state, opponent, "Lightning Bolt", &red, aim);
+            cast(&mut state, opponent, response, mana, aim);
+            if state.engine.pending_cast.is_some() {
+                // Unexpectedly Absent asks for X.
+                act(&mut state, Action::ChooseEffectOption(0)).unwrap();
+                advance_until_decision(&mut state);
+            }
+            assert_eq!(state.stack.len(), 2, "{response}");
+            // The opponent keeps a response, so that no pass is forced later.
+            float(&mut state, opponent, &[(ManaColor::U, 2)]);
+            pass(&mut state, 2);
+            assert_eq!(state.objects.get(token).zone, zone);
+            assert!(ceased_copy_v1(&state, token));
+            assert_eq!(state.stack.len(), 1);
+            assert_eq!(state.stack[0].source, bolt);
+            assert_eq!(state.stack[0].targets, [aim]);
+            let label = format!("{response}, {me:?}");
+            check(&state, &lists, &label, Next::Settle);
+            let mut hidden = state.clone();
+            put(&mut hidden, sage, Zone::Hand);
+            refused(&hidden, &lists, &label);
+            pass_until_stack_empty(&mut state);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+            check(&state, &lists, &label, Next::Priority);
+            copies_are_gone(&state, &lists, &[], &label);
+        }
+    }
+
+    #[test]
+    fn issue1585_a_waiting_spell_still_names_a_token_that_ceased_in_a_hand() {
+        let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
+        check_departed_target("Snap", &mana, Zone::Hand);
+    }
+
+    #[test]
+    fn issue1585_a_waiting_spell_still_names_a_token_that_ceased_in_a_library() {
+        let mana = [(ManaColor::W, 2)];
+        check_departed_target("Unexpectedly Absent", &mana, Zone::Library);
+    }
+
+    /// Snap returns a Sage of the Skies token: the one the copied spell
+    /// became, or one that was never a spell. Once it is gone, an export
+    /// counts no Sage in that hand. The other readers of the same game still
+    /// count it as a revealed card, as before.
+    #[test]
+    fn issue1585_only_an_export_forgets_a_returned_token_that_is_gone() {
+        use crate::infoset_v1::projection::{project_for_export, project_v1, project_v2};
+        let sage_def = card_id_by_name(SAGE).unwrap();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for was_a_spell in [true, false] {
+                let opponent = me.opponent();
+                let theirs = ["Snap", "Lightning Bolt", "Island"];
+                let (mut state, lists, [_, copied]) = sage_answered(me, &theirs);
+                let token = if was_a_spell {
+                    copied
+                } else {
+                    propose_and_commit(&mut state, ProposedEvent::create_token(sage_def, me));
+                    *state.players[me.index()].battlefield.last().unwrap()
+                };
+                let object = state.objects.get(token);
+                assert!(object.v4.is_token);
+                assert_eq!(object.spell_copy_origin.is_some(), was_a_spell);
+                let blue = [(ManaColor::U, 1), (ManaColor::C, 1)];
+                cast(&mut state, opponent, "Snap", &blue, Target::Object(token));
+                pass_until_stack_empty(&mut state);
+                float(&mut state, opponent, &[(ManaColor::R, 1)]);
+                assert_eq!(state.objects.get(token).zone, Zone::Hand);
+                assert!(!state.players[me.index()].hand.contains(&token));
+                let notes = state.observation_journal.notes();
+                let at = format!("{me:?}, was a spell: {was_a_spell}");
+                for read in [
+                    project_v1(&state, notes, opponent),
+                    project_v2(&state, notes, opponent),
+                ] {
+                    assert_eq!(read.revealed, [sage_def], "{at}");
+                    assert!(!read.hand_facts.is_empty(), "{at}");
+                }
+                for visibility_v2 in [false, true] {
+                    let read = project_for_export(&state, notes, opponent, visibility_v2);
+                    assert!(read.revealed.is_empty(), "{at}");
+                    assert!(read.hand_facts.is_empty(), "{at}");
+                }
+                check(&state, &lists, &at, Next::Priority);
+            }
+        }
     }
 
     /// A copy of Prismatic Strands resolved and is gone, but its shield lasts
