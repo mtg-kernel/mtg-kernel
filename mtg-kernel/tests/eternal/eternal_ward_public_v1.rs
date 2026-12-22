@@ -1689,6 +1689,7 @@ mod positions {
                 let action = match next(&mut state) {
                     Decision::ChooseEffectOption { player, .. }
                     | Decision::ChooseEffectTargets { player, .. }
+                    | Decision::ChooseEffectBoolean { player, .. }
                         if player == self.chooser =>
                     {
                         return state;
@@ -1773,23 +1774,36 @@ mod positions {
         }
     }
 
-    /// `chooser` controls the ability here, but their opponent owns the card:
-    /// `chooser` put it onto the battlefield with Reanimate.
+    /// `chooser` puts their opponent's `name` onto the battlefield with
+    /// Reanimate, so they control its ability but don't own the card.
+    fn reanimated(chooser: PlayerId, name: &str) -> Waiting {
+        let mut state = two_creatures(chooser, chooser);
+        let source = put(&mut state, chooser.opponent(), name, Zone::Graveyard);
+        let reanimate = put(&mut state, chooser, "Reanimate", Zone::Hand);
+        pool(&mut state, chooser, &[ManaColor::B], 0);
+        act(&mut state, Action::CastSpell(reanimate));
+        let waiting = Waiting::new(state, source, chooser, Target::Object(source));
+        assert_eq!(waiting.state.objects.get(source).controller, chooser);
+        waiting
+    }
+
     #[test]
     fn issue1687_a_reanimated_marauders_own_controller_cant_see_where_it_went() {
         for chooser in [P0, P1] {
-            let mut state = two_creatures(chooser, chooser);
-            let source = put(
-                &mut state,
-                chooser.opponent(),
-                "Accursed Marauder",
-                Zone::Graveyard,
-            );
-            let reanimate = put(&mut state, chooser, "Reanimate", Zone::Hand);
-            pool(&mut state, chooser, &[ManaColor::B], 0);
-            act(&mut state, Action::CastSpell(reanimate));
-            let waiting = Waiting::new(state, source, chooser, Target::Object(source));
-            assert_eq!(waiting.state.objects.get(source).controller, chooser);
+            reanimated(chooser, "Accursed Marauder").check_answers_hide_the_source("Snap");
+        }
+    }
+
+    /// Delver asks its controller in their upkeep whether they reveal a card.
+    /// The variable-cast session doesn't show where Delver went either.
+    #[test]
+    fn issue1687_a_yes_or_no_choice_hides_where_delver_of_secrets_went() {
+        for chooser in [P0, P1] {
+            let waiting = reanimated(chooser, "Delver of Secrets");
+            let shown = card_stable(&waiting.state, waiting.source);
+            let states =
+                [true, false].map(|put_back| waiting.choice("Snap", Then::Nothing, put_back));
+            check_same_answers(&states, chooser, &shown, None, &format!("{chooser:?}"));
             waiting.check_answers_hide_the_source("Snap");
         }
     }
