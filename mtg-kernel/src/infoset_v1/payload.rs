@@ -255,6 +255,10 @@ impl PayloadV1 {
         crate::engine::validate_storm_cast_receipts_v1(&state)?;
         crate::engine::validate_restored_cast_receipts_v1(&mut state)
             .map_err(|(_, error)| format!("payload stack spell: {error}"))?;
+        if let Some(pending) = &state.engine.pending_spell_copy {
+            crate::engine::validate_pending_spell_copy(&state, pending)
+                .map_err(|error| format!("payload spell copy: {error}"))?;
+        }
         let template = FastActorSessionV1::reset_with_decks_and_limits_flat_action_v3(
             0,
             0,

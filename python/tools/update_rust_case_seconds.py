@@ -6,8 +6,8 @@ Usage: python python/tools/update_rust_case_seconds.py RUN_ID [RUN_ID ...]
 The first form reads each run's isolated-case records through the GitHub CLI.
 The second reads job logs saved from the Actions page (plain text, or gzipped
 with a .gz name), for a machine without the GitHub CLI; give it the Linux
-Limited shards' logs. Cases seen in the given runs or logs replace their old
-times; other recorded cases are kept.
+Limited shards' logs. Each case gets the median of its passing
+times in the supplied logs. Cases without a passing time keep their old entry.
 """
 
 from __future__ import annotations
@@ -60,7 +60,7 @@ def case_times(logs: Iterable[str]) -> dict[str, list[float]]:
 def update_table(seen: dict[str, list[float]], path: Path | None = None) -> dict[str, int]:
     path = path or CASE_SECONDS_PATH
     recorded = json.loads(path.read_text()) if path.is_file() else {}
-    recorded.update({case: max(1, round(statistics.mean(times))) for case, times in seen.items()})
+    recorded.update({case: max(1, round(statistics.median(times))) for case, times in seen.items()})
     path.write_text(json.dumps(dict(sorted(recorded.items())), indent=1) + "\n", newline="\n")
     return recorded
 

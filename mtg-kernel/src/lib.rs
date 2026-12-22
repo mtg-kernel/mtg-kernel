@@ -235,6 +235,8 @@ pub mod cube_read_plan_v1;
 pub mod cube_seat_package_v1;
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_seat_v1;
+#[cfg(any(test, feature = "eternal-fixtures"))]
+pub mod cube_seed_guard_v1;
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_training_driver_v1;
 #[cfg(feature = "eternal-fixtures")]
