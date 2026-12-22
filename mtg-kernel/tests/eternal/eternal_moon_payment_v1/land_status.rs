@@ -552,6 +552,8 @@ fn issue1496_an_equipment_that_becomes_a_land_falls_off_a_charmed_harbinger() {
 /// Synod, and Vision Charm changed that land. Now it is a copy of Agatha's Soul
 /// Cauldron or Assimilation Aegis. It still has no abilities, as before #1496. So
 /// it lends or copies no Fanatic, which another ability exiled (607.2a, 607.5).
+/// The same goes for a Shifting Woodland that exiled the Fanatic as a copy of the
+/// Cauldron, and two turns later is one again after Vision Charm changed it.
 #[test]
 fn issue1496_a_copy_that_was_a_charmed_land_uses_no_card_exiled_before() {
     const CAULDRON: &str = "Agatha's Soul Cauldron";
@@ -579,28 +581,68 @@ fn issue1496_a_copy_that_was_a_charmed_land_uses_no_card_exiled_before() {
             check_subtypes(&state, lockdown, &[Subtype::Mountain], "charmed");
 
             saheeli_copies(&mut state, actor, lockdown, model);
-            for mut branch in [state.clone(), reload_mana_game(&state)] {
-                if name == CAULDRON {
-                    match settle(&mut branch) {
-                        Some(Decision::ChooseLegendPermanent { candidates, .. }) => {
-                            assert!(candidates.contains(&lockdown));
-                            act(&mut branch, Action::ChooseLegendPermanent(lockdown));
-                        }
-                        other => panic!("expected the legend rule, got {other:?}"),
-                    }
-                }
-                settled(&mut branch);
-                let copy = branch.objects.get(lockdown);
-                assert_eq!(copy.zone, Zone::Battlefield);
-                assert_eq!(copy.card_def, card_id_by_name(name).unwrap());
-                assert!(!engine::object_has_type(&branch, lockdown, CardType::Land));
-                pool(&mut branch, actor, &[], 9);
-                for mut played in [branch.clone(), reload_mana_game(&branch)] {
-                    assert_eq!(played.objects.get(fanatic).zone, Zone::Exile);
-                    assert!(!first_ability_offered(&mut played, lockdown), "{name}");
-                    assert!(saga_slots(&mut played, host).is_empty(), "{name}");
-                }
-            }
+            check_idle_copy(&state, (lockdown, name), host, fanatic);
+        }
+
+        let mut state = game(actor);
+        let host = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+        let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+        for name in ["Lightning Bolt", "Spreading Seas", "Island"] {
+            put(&mut state, actor, name, Zone::Graveyard);
+        }
+        let card = put(&mut state, actor, CAULDRON, Zone::Graveyard);
+        woodland_copies(&mut state, actor, woodland, card);
+        settled(&mut state);
+        let fanatic = borrow_from_cauldron(&mut state, actor, woodland, host, "Mogg Fanatic");
+        assert_eq!(saga_slots(&mut state, host), [1]);
+
+        to_next_own_main(&mut state, actor);
+        assert!(engine::object_has_type(&state, woodland, CardType::Land));
+        compass_adds(&mut state, actor, woodland, 3);
+        woodland_copies(&mut state, actor, woodland, card);
+        // Mountains into Islands, in response. Then the copy resolves too.
+        charm_lands(&mut state, actor, [3, 1]);
+        check_idle_copy(&state, (woodland, CAULDRON), host, fanatic);
+    }
+}
+
+/// `actor`'s `woodland` starts to become a copy of `card` in the graveyard. The
+/// ability waits on the stack.
+fn woodland_copies(state: &mut GameState, actor: PlayerId, woodland: ObjectId, card: ObjectId) {
+    pool(state, actor, &[ManaColor::G; 2], 2);
+    act(state, Action::ActivateAbility(woodland, 0));
+    act(state, Action::ChooseTarget(Target::Object(card)));
+    next(state);
+    assert_eq!(state.stack.len(), 1);
+}
+
+/// `copy` becomes, or already is, a copy of `name`. It exiled `fanatic` earlier,
+/// but has no abilities now, and `host` borrows none. If the legend rule asks,
+/// `copy` stays.
+fn check_idle_copy(
+    state: &GameState,
+    (copy, name): (ObjectId, &str),
+    host: ObjectId,
+    fanatic: ObjectId,
+) {
+    for mut branch in [state.clone(), reload_mana_game(state)] {
+        if let Some(decision) = settle(&mut branch) {
+            assert!(matches!(decision, Decision::ChooseLegendPermanent { .. }));
+            act(&mut branch, Action::ChooseLegendPermanent(copy));
+        }
+        settled(&mut branch);
+        let live = branch.objects.get(copy);
+        assert_eq!(live.zone, Zone::Battlefield);
+        assert_eq!(live.card_def, card_id_by_name(name).unwrap());
+        assert!(!engine::object_has_type(&branch, copy, CardType::Land));
+        let actor = branch.priority_player;
+        pool(&mut branch, actor, &[], 9);
+        for mut played in [branch.clone(), reload_mana_game(&branch)] {
+            let card = played.objects.get(fanatic);
+            assert_eq!(card.zone, Zone::Exile);
+            assert_eq!(card.v4.exiled_by.unwrap().object, copy);
+            assert!(!first_ability_offered(&mut played, copy), "{name}");
+            assert!(saga_slots(&mut played, host).is_empty(), "{name}");
         }
     }
 }
