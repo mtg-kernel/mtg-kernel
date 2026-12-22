@@ -332,7 +332,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run=$(python3 tools/ci/shared_state.py compiled-state-workspace-lib-Windows-X64-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', '.cargo/**') }})
+          run=$(python3 tools/ci/shared_state.py compiled-state-workspace-lib-Windows-X64-${{ hashFiles('rust-toolchain.toml', '.cargo/**', 'Cargo.lock', 'Cargo.toml', 'mtg-kernel/Cargo.toml', 'mtg-kernel-json/Cargo.toml') }})
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "compiled state: ${run:-none, building everything}" | tee -a "$GITHUB_STEP_SUMMARY"
 

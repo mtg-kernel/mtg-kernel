@@ -329,10 +329,16 @@ class WorkflowTests(unittest.TestCase):
         for key, value in (("inputs.scope", scope), ("runner.os", "Windows"), ("runner.arch", "X64")):
             name = name.replace("${{ %s }}" % key, value)
         self.assertEqual(re.findall(r"tools/ci/shared_state\.py (.+)\)$", WORKFLOW, re.MULTILINE), [name])
-        # rustc uses no state of another compiler or of other settings. The files have the same line ends everywhere.
+        # rustc uses no state of another compiler, of other settings or of other dependencies.
         (files,) = re.findall(r"-\$\{\{ hashFiles\((.+)\) \}\}$", name)
-        self.assertEqual(files, "'rust-toolchain.toml', 'Cargo.toml', '.cargo/**'")
-        self.assertIn("\n*.toml text eol=lf\n", (ROOT / ".gitattributes").read_text(encoding="utf-8"))
+        files = re.findall(r"'([^']+)'", files)
+        manifests = {"Cargo.toml"} | {f"{member}/Cargo.toml" for member in re.findall(
+            r'path = "\.\./([a-z-]+)"', (ROOT / "mtg-kernel" / "Cargo.toml").read_text(encoding="utf-8"))}
+        self.assertEqual(set(files), {"rust-toolchain.toml", ".cargo/**", "Cargo.lock", "mtg-kernel/Cargo.toml"} | manifests)
+        # Asked for on Linux and given on Windows, so their bytes must be the same on both.
+        attributes = (ROOT / ".gitattributes").read_text(encoding="utf-8")
+        for pattern in ("*.toml", "*.lock"):
+            self.assertIn(f"\n{pattern} text eol=lf\n", attributes)
 
 
 if __name__ == "__main__":
