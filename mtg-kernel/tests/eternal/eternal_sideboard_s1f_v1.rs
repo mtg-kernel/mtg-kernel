@@ -1207,6 +1207,57 @@ fn issue1645_an_earlier_sacrifice_is_no_payment() {
     }
 }
 
+/// Two stolen cards of the same name pay for two spells. The sacrifice of the
+/// first is no proof for the second.
+#[test]
+fn issue1645_a_sacrifice_of_the_same_name_is_no_payment() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        let [first, second] = [(); 2].map(|()| {
+            let owner = player.opponent();
+            put(&mut state, owner, "Great Furnace", Zone::Battlefield)
+        });
+        for furnace in [first, second] {
+            give_control(&mut state, furnace, player);
+        }
+        bargained_beseech(&mut state, player, first);
+        settle_with(&mut state, |_, decision| first_answer(decision));
+        let beseech = bargained_beseech(&mut state, player, second);
+        resolves(&state, beseech);
+
+        let mut other = restored(&state);
+        let events = other.engine.event_history.iter_mut();
+        let last = events
+            .filter_map(|event| match event {
+                CommittedEvent::Sacrificed { object, .. } => Some(object),
+                _ => None,
+            })
+            .last()
+            .unwrap();
+        assert_eq!(*last, second);
+        *last = first;
+        assert!(halts(other));
+    }
+}
+
+/// Rest in Peace exiles the stolen permanent. It was sacrificed all the same.
+#[test]
+fn issue1645_a_stolen_payment_may_be_exiled() {
+    for player in [P0, P1] {
+        let mut state = main_phase_of(player);
+        entered(&mut state, player, "Rest in Peace");
+        let owner = player.opponent();
+        let furnace = put(&mut state, owner, "Great Furnace", Zone::Battlefield);
+        give_control(&mut state, furnace, player);
+        let beseech = bargained_beseech(&mut state, player, furnace);
+        assert_eq!(zone(&state, furnace), Zone::Exile);
+        for mut game in [state.clone(), restored(&state)] {
+            settle_with(&mut game, |_, decision| first_answer(decision));
+            assert_eq!(zone(&game, beseech), Zone::Exile);
+        }
+    }
+}
+
 /// Blightsteel Colossus is shuffled into its owner's library instead. It was
 /// sacrificed all the same, and nobody knows where it is now.
 #[test]

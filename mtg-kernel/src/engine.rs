@@ -15235,7 +15235,7 @@ fn spell_optional_paid_refs<'a>(
 fn validate_optional_additional_paid_refs(
     state: &GameState,
     kind: OptionalAdditionalCostDef,
-    controller: PlayerId,
+    payer: PlayerId,
     refs: &[PaidCostRefV4],
 ) -> Result<(), String> {
     if refs.is_empty()
@@ -15254,7 +15254,7 @@ fn validate_optional_additional_paid_refs(
                 let def = card_def::CARD_DEFS
                     .get(paid.card_def as usize)
                     .ok_or("Collect Evidence paid-card definition is missing")?;
-                if paid.owner != controller
+                if paid.owner != payer
                     || paid.zone != Zone::Exile
                     || paid.visible_to_mask != 0b11
                     || def.is_token
@@ -15281,7 +15281,7 @@ fn validate_optional_additional_paid_refs(
             // or become something else since, and a face-down one may hide
             // any card (#1621).
             if paid.zone != Zone::Battlefield
-                || paid.controller != controller
+                || paid.controller != payer
                 || paid.visible_to_mask != 0b11
                 || usize::from(paid.card_def) >= card_def::CARD_DEFS.len()
             {
@@ -15310,7 +15310,7 @@ fn validate_optional_additional_paid_refs(
                 || cfg!(feature = "eternal-fixtures")
                 || left_as_creature(state, paid)
                 || paid_with_token(state, paid);
-            if paid.controller != controller
+            if !sacrificed_for_payment(state, payer, paid)
                 || !sacrifice_destination(paid.zone)
                 || paid.visible_to_mask != 0b11
                 || !eligible
@@ -15327,7 +15327,7 @@ fn validate_optional_additional_paid_refs(
             let def = card_def::CARD_DEFS
                 .get(paid.card_def as usize)
                 .ok_or("Casualty paid creature definition is missing")?;
-            if paid.controller != controller
+            if !sacrificed_for_payment(state, payer, paid)
                 || !sacrifice_destination(paid.zone)
                 || paid.visible_to_mask != 0b11
                 || !(either_face_has_type(def, CardType::Creature) || left_as_creature(state, paid))
@@ -15344,6 +15344,75 @@ fn validate_optional_additional_paid_refs(
 /// Leyline of the Void or Rest in Peace moves it there instead.
 fn sacrifice_destination(zone: Zone) -> bool {
     matches!(zone, Zone::Graveyard | Zone::Exile)
+}
+
+/// Whether `payer` made the sacrifice that `paid` records. A card that left the
+/// battlefield is back with its owner, so the record names the owner as its
+/// controller. If that is another player, the history must show that `payer`
+/// sacrificed the permanent (#1645).
+fn sacrificed_for_payment(state: &GameState, payer: PlayerId, paid: &PaidCostRefV4) -> bool {
+    paid.controller == paid.owner
+        && (paid.owner == payer || history_shows_sacrifice(state, payer, paid))
+}
+
+/// Whether the history shows that `payer` sacrificed the permanent that `paid`
+/// names: the move that led to exactly this generation of the card, and the
+/// sacrifice right before that move. An earlier sacrifice of the same card
+/// proves nothing.
+///
+/// An exported game still names the card in that move, but a placeholder in the
+/// sacrifice before it. Such a placeholder counts only if it has the same owner
+/// and card, and if no second sacrifice waits for its move there.
+fn history_shows_sacrifice(state: &GameState, payer: PlayerId, paid: &PaidCostRefV4) -> bool {
+    let history = &state.engine.event_history;
+    let live = state.objects.try_get(paid.object);
+    let Some(live) = live.filter(|live| live.owner == paid.owner) else {
+        return false;
+    };
+    let moved_at = history
+        .of_kinds_v2(&[EventKindV1::ZoneChange])
+        .find_map(|(at, event)| {
+            let left = CommittedEvent::ZoneChange {
+                object: paid.object,
+                from: Zone::Battlefield,
+                to: paid.zone,
+                controller_before: payer,
+            };
+            let generation = || {
+                let later = object_zone_changes_after(state, paid.object, at)?;
+                live.zone_change_count.checked_sub(later)
+            };
+            (*event == left && generation() == Some(paid.zone_change_count)).then_some(at)
+        });
+    let Some(moved_at) = moved_at else {
+        return false;
+    };
+    let before = history.range_v2(..moved_at);
+    let mut before = before.iter().rev().filter(|event| {
+        matches!(
+            event,
+            CommittedEvent::Sacrificed { .. }
+                | CommittedEvent::ZoneChange { .. }
+                | CommittedEvent::Draw { .. }
+                | CommittedEvent::SpellCast { .. }
+        )
+    });
+    let Some(CommittedEvent::Sacrificed {
+        object,
+        controller_before,
+        ..
+    }) = before.next()
+    else {
+        return false;
+    };
+    *controller_before == payer
+        && (*object == paid.object
+            || (state.objects.try_get(*object).is_some_and(|stand_in| {
+                stand_in.zone == Zone::Command
+                    && stand_in.zone_change_count == 0
+                    && stand_in.owner == paid.owner
+                    && stand_in.card_def == paid.card_def
+            }) && !matches!(before.next(), Some(CommittedEvent::Sacrificed { .. }))))
 }
 
 /// Whether the permanent sacrificed for `paid` left the battlefield as a
