@@ -123,8 +123,7 @@ fn decide(
 
     let scored = stages.run("score", |live| {
         let policy = &mut live.draws.policy;
-        let (choice, scores, _) =
-            policy.select_with_training_tensor_offset_typed_v4(live.session, None)?;
+        let (choice, scores) = policy.select_training_offset_typed_v4(live.session, None)?;
         let digest = policy.last_observation_digest_v1();
         live.record.open.input_digest = json!(digest.map_err(SelectionErrorV1::Other)?);
         let pairs = policy.last_scored_pairing_v8();
