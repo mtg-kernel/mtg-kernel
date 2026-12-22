@@ -1619,13 +1619,20 @@ mod departed {
     }
 
     /// Dominate aims at the token, the token is exiled in response, and the
-    /// ward is paid. Dominate still waits, and it resolves only if the game
-    /// shows that it targeted the token. Exports from before and after the
-    /// payment keep that event, and Dominate does nothing (608.2b).
+    /// ward is paid. Dominate still waits. The game then looks for the event
+    /// in which Dominate targeted the token, and stops without it. Exports
+    /// from before and after the payment keep that event, so Dominate fails to
+    /// resolve, because its only target is illegal (608.2b).
     #[test]
     fn issue1696_a_spell_outlives_the_sage_token_and_its_paid_ward() {
         let reload = |state: &GameState| -> GameState {
-            serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+            let saved = serde_json::to_vec(state).unwrap();
+            let mut reloaded: GameState = serde_json::from_slice(&saved).unwrap();
+            // The players' observations aren't part of a save, and an export
+            // needs them.
+            reloaded.observation_journal = state.observation_journal.clone();
+            reloaded.reveal_meaning_v3 = state.reveal_meaning_v3.clone();
+            reloaded
         };
         for me in [PlayerId::P0, PlayerId::P1] {
             let opponent = me.opponent();
