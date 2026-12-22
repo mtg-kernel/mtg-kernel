@@ -3806,3 +3806,225 @@ mod day_and_night_as_a_turn_begins {
         }
     }
 }
+
+/// Spells with "mana value X or less" check the event in which they targeted
+/// a permanent. If it is no longer there, they also want the event in which
+/// it left. A permanent that phased out has none, because phasing is not a
+/// zone change (702.26d). It is an illegal target all the same (702.26b,
+/// 608.2b).
+mod x_spells {
+    use super::*;
+
+    type Spell = (&'static str, &'static [ManaColor], u8);
+
+    /// Each with exactly the mana for X = 1, the mana value of Llanowar Elves.
+    const DOMINATE: Spell = ("Dominate", &[ManaColor::U, ManaColor::U], 2);
+    const TWILIGHT: Spell = ("Blue Sun's Twilight", &[ManaColor::U, ManaColor::U], 1);
+    const COMMAND: Spell = ("Kozilek's Command", &[ManaColor::C, ManaColor::C], 1);
+
+    /// `caster`'s first main phase. The other player has Llanowar Elves.
+    fn against_elves(caster: PlayerId) -> (GameState, ObjectId) {
+        let mut state = game(true);
+        state.active_player = caster;
+        state.priority_player = caster;
+        let elves = put(
+            &mut state,
+            caster.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        (state, elves)
+    }
+
+    /// `player` casts `spell` at `targets`. Returns it once it waits on the
+    /// stack.
+    fn cast(
+        state: &mut GameState,
+        player: PlayerId,
+        (name, colored, colorless): Spell,
+        targets: &[Target],
+    ) -> ObjectId {
+        let spell = put(state, player, name, Zone::Hand);
+        run_until(state, priority_for(player));
+        pool(state, player, colored, colorless);
+        act(state, Action::CastSpell(spell));
+        let mut targets = targets.iter();
+        loop {
+            let action = match next(state) {
+                Decision::CastSpellOrPass { .. } => break,
+                // Create Eldrazi Spawn, and exile a creature.
+                Decision::ChooseSpellMode { .. } => Action::ChooseSpellMode(1),
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    let target = *targets.next().unwrap();
+                    assert!(legal_targets.contains(&target), "{name}: {legal_targets:?}");
+                    Action::ChooseTarget(target)
+                }
+                other => panic!("{name}: {other:?}"),
+            };
+            act(state, action);
+        }
+        assert!(targets.next().is_none(), "{name}");
+        assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+        spell
+    }
+
+    /// `player` answers the one waiting spell with `spell` at `object`, which
+    /// is in `zone` afterwards.
+    fn respond(
+        state: &mut GameState,
+        player: PlayerId,
+        spell: Spell,
+        object: ObjectId,
+        zone: Zone,
+    ) {
+        let answer = cast(state, player, spell, &[Target::Object(object)]);
+        run_until(state, |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && state.stack.len() == 1
+                && state.objects.get(answer).zone != Zone::Stack
+        });
+        assert_eq!(state.objects.get(object).zone, zone, "{}", spell.0);
+    }
+
+    fn reload(state: &GameState) -> GameState {
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+    }
+
+    fn assert_in_play(state: &GameState, object: ObjectId, player: PlayerId, count: u32) {
+        let live = state.objects.get(object);
+        assert_eq!(
+            (live.zone, live.controller, live.zone_change_count),
+            (Zone::Battlefield, player, count)
+        );
+        assert!(state.players[player.index()].battlefield.contains(&object));
+    }
+
+    /// The Elves phase out in response, and the spell does nothing. They come
+    /// back as the same permanent in their controller's next untap step, and
+    /// the same kind of spell can take them then.
+    #[test]
+    fn issue1787_an_x_spell_does_nothing_to_a_creature_that_phased_out() {
+        for caster in [P0, P1] {
+            for spell in [DOMINATE, TWILIGHT] {
+                let at = format!("{}, {caster:?}", spell.0);
+                let owner = caster.opponent();
+                let (mut state, elves) = against_elves(caster);
+                let count = state.objects.get(elves).zone_change_count;
+                let waiting = cast(&mut state, caster, spell, &[Target::Object(elves)]);
+                phase_out_with_gates(&mut state, owner, elves);
+                assert_eq!(state.stack.len(), 1, "{at}");
+                let seen = public_view(&state);
+                assert_eq!(
+                    seen["projection"]["stack"][0]["targets"][0]["object"],
+                    battlefield_ref(&state, elves),
+                    "{at}"
+                );
+
+                for mut state in [reload(&state), state] {
+                    settle(&mut state);
+                    assert_eq!(state.objects.get(waiting).zone, Zone::Graveyard, "{at}");
+                    assert!(phased_out(&state, elves), "{at}");
+                    to_main_of(&mut state, owner);
+                    assert_in_play(&state, elves, owner, count);
+
+                    to_main_of(&mut state, caster);
+                    cast(&mut state, caster, spell, &[Target::Object(elves)]);
+                    settle(&mut state);
+                    assert_in_play(&state, elves, caster, count);
+                }
+            }
+        }
+    }
+
+    /// March of Otherworldly Light uses the same bound on its target's mana
+    /// value, and does nothing to a phased-out creature either.
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn issue1787_popular_march_does_nothing_to_a_creature_that_phased_out() {
+        let march: Spell = ("March of Otherworldly Light", &[ManaColor::W], 1);
+        for caster in [P0, P1] {
+            let owner = caster.opponent();
+            let (mut state, elves) = against_elves(caster);
+            let count = state.objects.get(elves).zone_change_count;
+            let waiting = cast(&mut state, caster, march, &[Target::Object(elves)]);
+            phase_out_with_gates(&mut state, owner, elves);
+
+            for mut state in [reload(&state), state] {
+                settle(&mut state);
+                assert_eq!(state.objects.get(waiting).zone, Zone::Graveyard);
+                assert!(phased_out(&state, elves), "{caster:?}");
+                to_main_of(&mut state, owner);
+                assert_in_play(&state, elves, owner, count);
+            }
+        }
+    }
+
+    /// Only the creature is an illegal target, so Kozilek's Command still
+    /// creates its Eldrazi Spawn (608.2b).
+    #[test]
+    fn issue1787_kozileks_command_still_does_its_other_mode() {
+        for caster in [P0, P1] {
+            let owner = caster.opponent();
+            let (mut state, elves) = against_elves(caster);
+            let count = state.objects.get(elves).zone_change_count;
+            let targets = [Target::Player(caster), Target::Object(elves)];
+            let command = cast(&mut state, caster, COMMAND, &targets);
+            phase_out_with_gates(&mut state, owner, elves);
+
+            for mut state in [reload(&state), state] {
+                settle(&mut state);
+                assert_eq!(state.objects.get(command).zone, Zone::Graveyard);
+                let spawn = id("Eldrazi Spawn Token");
+                let created = state.players[caster.index()]
+                    .battlefield
+                    .iter()
+                    .filter(|&&object| state.objects.get(object).card_def == spawn)
+                    .count();
+                assert_eq!(created, 1, "{caster:?}");
+                assert!(phased_out(&state, elves), "{caster:?}");
+                to_main_of(&mut state, owner);
+                assert_in_play(&state, elves, owner, count);
+            }
+        }
+    }
+
+    /// A creature that really left stays an illegal target. That also holds
+    /// for the new permanent it became, on the battlefield or phased out
+    /// (400.7).
+    #[test]
+    fn issue1787_an_x_spell_still_ignores_a_creature_that_left() {
+        let blink: Spell = ("Ephemerate", &[ManaColor::W], 0);
+        let exile: Spell = ("Swords to Plowshares", &[ManaColor::W], 0);
+        let bounce: Spell = ("Chain of Vapor", &[ManaColor::U], 0);
+        for caster in [P0, P1] {
+            let owner = caster.opponent();
+            for (answer, zone, phases) in [
+                (blink, Zone::Battlefield, false),
+                (blink, Zone::Battlefield, true),
+                (exile, Zone::Exile, false),
+                (bounce, Zone::Hand, false),
+            ] {
+                let (mut state, elves) = against_elves(caster);
+                let waiting = cast(&mut state, caster, DOMINATE, &[Target::Object(elves)]);
+                let targeted = state.objects.get(elves).zone_change_count;
+                respond(&mut state, owner, answer, elves, zone);
+                let count = state.objects.get(elves).zone_change_count;
+                assert!(count > targeted);
+                if phases {
+                    phase_out_with_gates(&mut state, owner, elves);
+                }
+                settle(&mut state);
+                assert_eq!(state.objects.get(waiting).zone, Zone::Graveyard);
+                assert_eq!(phased_out(&state, elves), phases);
+                if phases {
+                    to_main_of(&mut state, owner);
+                }
+                if zone == Zone::Battlefield {
+                    assert_in_play(&state, elves, owner, count);
+                } else {
+                    assert_eq!(state.objects.get(elves).zone, zone);
+                }
+            }
+        }
+    }
+}
