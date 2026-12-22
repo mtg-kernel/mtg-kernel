@@ -79,6 +79,9 @@ env:
   # floating-point arithmetic).
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  # Tests share a small machine here, so a batch of games can be slow without
+  # being stuck: it gets at least this long (wall_limit_v2 in mtg-kernel).
+  MTG_CI_TEST_WALL_LIMIT_SECONDS: "600"
   PIP_DISABLE_PIP_VERSION_CHECK: "1"
 
 jobs:
