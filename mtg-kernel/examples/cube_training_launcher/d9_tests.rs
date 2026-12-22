@@ -13,8 +13,8 @@ use crate::worker::tests::{
     SAMPLED_REQUEST,
 };
 use crate::worker::{
-    failure_exit_code, failure_pid, gone_within, on_worker_stack, play_on_worker, AttemptWorker,
-    BOUND_SLACK,
+    failure_exit_code, failure_pid, gone_within, on_worker_stack, play_on_worker, receive_by,
+    AttemptWorker, BOUND_SLACK,
 };
 use crate::{execute, m5, Args, Fallible, Inputs, ResultBox};
 use mtg_kernel::cube_draft_v1::{basic_land_ids, CubePool, GameCaps, GameEnd};
@@ -1414,11 +1414,12 @@ fn issue1342_d9_worker_process_plays_the_rule_of_its_flag() {
             command.args(["--exact", TEST, "--test-threads=2", "--"]);
             let mut worker =
                 AttemptWorker::launch(limit, command, flag, rule, d9::D9_RESETS).unwrap();
-            worker.send_by(&binding, Instant::now() + limit).unwrap();
+            let deadline = Instant::now() + limit;
+            worker.send_by(&binding, deadline).unwrap();
             // The harness is the first to write to the worker's output.
-            let answer = |worker: &AttemptWorker| worker.replies.recv_timeout(limit).unwrap();
-            while !answer(&worker).unwrap().starts_with("running") {}
-            let ready = answer(&worker).unwrap();
+            let answer = || receive_by(&worker.replies, deadline).unwrap().unwrap();
+            while !answer().starts_with("running") {}
+            let ready = answer();
             assert!(ready.starts_with(r#"{"ready":"#), "{flag}: {ready}");
             let played = play_on_worker(&mut Some(worker), &spec, &caps, limit, false);
             let expected = match rule {

@@ -2267,6 +2267,9 @@ for line in sys.stdin:
         } else {
             EVIDENCE
         };
+        let departed = BOUND.replace(r#"v1":false"#, r#"v1":true"#);
+        let no_departures = BOUND.replace(r#""hand_departures_by_name_v1":false,"#, "");
+        let no_knowledge = BOUND.replace(r#""hand_knowledge_by_name_v2":false,"#, "");
         let changes = [
             // The envelope.
             (r#""schema":"cube-attempt/v2","#, "", EVIDENCE),
@@ -2296,6 +2299,11 @@ for line in sys.stdin:
             ("confirmed_by_name_v2", "unconfirmed", EVIDENCE),
             // An opening bound, yet with by-name knowledge.
             ("confirmed_by_name_v2", "opening_work_bound", EVIDENCE),
+            // An opening bound with the wrong departures flag, or with one
+            // flag missing.
+            (CONFIRMED, departed.as_str(), EVIDENCE),
+            (CONFIRMED, no_departures.as_str(), EVIDENCE),
+            (CONFIRMED, no_knowledge.as_str(), EVIDENCE),
             // The attempt.
             (CONFIRMED, BOUND, bound),
             (CONFIRMED, UNCONFIRMED, "Unconfirmed does not fit"),
@@ -2558,10 +2566,12 @@ for line in sys.stdin:
             let mut worker =
                 AttemptWorker::launch(limit, command, flag, rule, UNIFORM_RESETS).unwrap();
             // The harness is the first to write to the worker's output.
+            let deadline = Instant::now() + limit;
             let announced = |line: io::Result<String>| line.unwrap().starts_with("running");
-            while !announced(worker.replies.recv_timeout(limit).unwrap()) {}
+            while !announced(receive_by(&worker.replies, deadline).unwrap()) {}
             let played = worker.play(&spec, &caps, limit, false).unwrap();
             assert!(played.decisions > 0, "{flag}: {played:?}");
+            assert!(!is_watchdog_end(&played.end), "{flag}: {played:?}");
         }
     }
 
