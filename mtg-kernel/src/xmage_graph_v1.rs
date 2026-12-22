@@ -2695,6 +2695,19 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
         | (Some(Action::ActivateManaAbilityWithTwoCostTargetsV1(o, color, _)), _) => {
             CandKey::Key(mana_key(*o, *color))
         }
+        (Some(Action::ActivateManaAbility(o)), semantic)
+            if !engine::granted_taps_beside_printed_v1(state, *o).is_empty() =>
+        {
+            // The one color that is offered can be the granted tap's, so the
+            // card doesn't tell which it is.
+            match semantic {
+                S::ActivateManaAbility {
+                    mana_choice: Some(color),
+                    ..
+                } => tap_key(*o, *color),
+                _ => CandKey::Invalid,
+            }
+        }
         (Some(Action::ActivateManaAbility(o)), _) => {
             let def = &CARD_DEFS[state.objects.get(*o).card_def as usize];
             let color = primary_mana_colors(def).first().copied().or_else(|| {
@@ -2705,7 +2718,7 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
                     .chosen_color
                     .filter(|_| def.mana_ability_includes_chosen_color)
             });
-            tap_key(*o, color.unwrap_or(ManaColor::C))
+            CandKey::Key(mana_key(*o, color.unwrap_or(ManaColor::C)))
         }
         (
             Some(
