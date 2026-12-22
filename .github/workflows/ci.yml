@@ -1098,13 +1098,9 @@ jobs:
     # the source paths in Cargo's freshness records stay valid.
     runs-on: ${{ matrix.os }}
     steps:
-      # Hosted Linux runners have 16 GB of memory. With 12 GB of swap the
-      # heavy feature builds finished at two and four Cargo jobs (probe of
-      # 2026-11-11: Limited library tests 20 min at two jobs, over 42 min
-      # at one), so the builds below use two jobs instead of one. The swap
-      # this step adds is now compressed memory (zram), not that swap file:
-      # see the note at the first swap step of this workflow (job
-      # rust-quality).
+      # On hosted Linux on 2026-12-22, the Limited library compiled in
+      # 1,073 s with four Cargo jobs and 1,372 s with two on the same runner.
+      # Swap use peaked at 10.8 GB of the 24 GB of compressed swap below.
       - name: Add swap space for the heavy builds
         if: runner.environment == 'github-hosted' && runner.os == 'Linux'
         run: |
@@ -1186,7 +1182,7 @@ jobs:
         if: matrix.part == 'default-list'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            export CARGO_BUILD_JOBS=2
+            export CARGO_BUILD_JOBS=4
           fi
           python python/tools/run_rust_lib_filters.py --write-default-library-list default-library-list.json
 
@@ -1203,7 +1199,7 @@ jobs:
         if: matrix.part != 'default-list'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            export CARGO_BUILD_JOBS=2
+            export CARGO_BUILD_JOBS=4
           fi
           if [ '${{ matrix.part }}' = tests ]; then
             cargo test --release --locked -p mtg-kernel --features limited-fdn-fixtures --lib --no-run
@@ -1273,8 +1269,6 @@ jobs:
           - limited-only-1
           - limited-only-2
           - limited-only-3
-          - limited-only-4
-          - limited-only-5
           - limited-v5
           - limited
           - limited-protocols
@@ -1713,10 +1707,8 @@ jobs:
 
       # The default-feature case names come from the limited-build job's
       # default-list part. Each shard runs its share of both steps below.
-      # With Linux times from run 50977059305 (2026-12-22) and an assumed
-      # five minutes per Drake seat, the longest job including setup takes
-      # an estimated 12:45 with six shards or 14:01 with five. The longest
-      # model job takes an estimated 13:25.
+      # Four shards use median case times from three hosted Linux runs
+      # on 2026-12-22 (50977059305, 50982052135 and 50982354261).
       - name: Download the default-feature library case list
         if: ${{ !cancelled() && startsWith(matrix.group, 'limited-only') }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -1740,7 +1732,7 @@ jobs:
           fi
           list=$(find limited-default-list -mindepth 2 -maxdepth 2 -type f -name default-library-list.json | sort -V | tail -n 1)
           test -n "$list" || { echo "Missing the default library case list" >&2; exit 1; }
-          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --shard-index "$shard" --shard-count 6 --isolated-cases --skip-ignored --limited-only-workflow .github/workflows/ci.yml --default-library-list "$list"
+          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --shard-index "$shard" --shard-count 4 --isolated-cases --skip-ignored --limited-only-workflow .github/workflows/ci.yml --default-library-list "$list"
 
       # The cases both builds compile run in the workspace suite with default
       # features only, so one that fails only under Limited went unseen
@@ -1763,7 +1755,7 @@ jobs:
           fi
           list=$(find limited-default-list -mindepth 2 -maxdepth 2 -type f -name default-library-list.json | sort -V | tail -n 1)
           test -n "$list" || { echo "Missing the default library case list" >&2; exit 1; }
-          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --shard-index "$shard" --shard-count 6 --isolated-cases --skip-ignored --limited-shared-workflow .github/workflows/ci.yml --default-library-list "$list"
+          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --shard-index "$shard" --shard-count 4 --isolated-cases --skip-ignored --limited-shared-workflow .github/workflows/ci.yml --default-library-list "$list"
 
       - name: Report the hosted Linux runner's memory use
         if: always() && steps.memory_guard.outcome == 'success'
