@@ -943,14 +943,15 @@ fn issue1619_a_payment_that_restores_a_cub_adds_green_only_if_it_surely_fits() {
             copy.play_until(|_, decision| matches!(decision, Decision::ChooseEffectOption { .. }));
             let life = copy.state.players[player.index()].life;
             copy.act(Action::ChooseEffectOption(1));
+            // The payment is made on the way to the next decision. `next`
+            // fails the test if the game stopped.
+            copy.next();
             for treasure in treasures {
                 assert!(!copy.on_battlefield(treasure), "{label}: it paid");
             }
             let paid = life - copy.state.players[player.index()].life;
             assert_eq!(paid, 2, "{label}");
             assert_eq!(copy.mana(), pool(&[(ManaColor::G, left)]), "{label}");
-            // `next` fails the test if the game stopped.
-            copy.next();
         }
     }
 }
