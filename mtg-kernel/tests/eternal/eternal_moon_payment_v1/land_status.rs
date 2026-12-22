@@ -425,6 +425,58 @@ fn issue1540_a_dress_down_without_its_ability_leaves_lands_alone() {
     }
 }
 
+/// Dryad Arbor is a creature by itself. Beside a Dress Down that is an Elk and
+/// one that isn't, it has no mana, whichever of them is older. Once the other
+/// one is gone it has its mana beside the Elk.
+#[test]
+fn issue1540_a_second_dress_down_beside_an_elk_takes_an_arbors_mana() {
+    for actor in [P0, P1] {
+        for older in [true, false] {
+            let what = format!("the older Dress Down is the Elk: {older}");
+            let mut state = game(actor);
+            let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
+            let first = cast_dress_down(&mut state, actor);
+            let second = cast_dress_down(&mut state, actor);
+            let (elk, able) = if older {
+                (first, second)
+            } else {
+                (second, first)
+            };
+            coat_and_make_elk(&mut state, actor, elk);
+            let dryad = (&[Subtype::Dryad, Subtype::Forest][..], &[ManaColor::G][..]);
+            check_dressed_down(&state, actor, (arbor, able), dryad, &what);
+        }
+    }
+}
+
+/// Only lands are left alone by a Dress Down that is an Elk. Llanowar Elves
+/// still have no mana beside it, as before (#1603), and have it again once
+/// the Elk is gone.
+#[test]
+fn issue1540_an_elk_dress_down_still_takes_the_mana_of_llanowar_elves() {
+    use ManaColor::{G, R};
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
+        assert_offers(&mut state, elves, &[G], "before Dress Down");
+        let dress = cast_dress_down(&mut state, actor);
+        coat_and_make_elk(&mut state, actor, dress);
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            assert_offers(&mut branch, elves, &[], "beside the Elk");
+            assert_offers(&mut branch, arbor, &[G], "beside the Elk");
+            let bolt = put(&mut branch, actor, "Lightning Bolt", Zone::Hand);
+            pool(&mut branch, actor, &[R], 0);
+            cast(&mut branch, bolt, &[Target::Object(dress)]);
+            settled(&mut branch);
+            assert_eq!(branch.objects.get(dress).zone, Zone::Graveyard);
+            for source in [elves, arbor] {
+                assert_offers(&mut branch, source, &[G], "without the Elk");
+            }
+        }
+    }
+}
+
 /// Opalescence makes two Dress Downs creatures. Neither counts as one that
 /// lost its ability: an animated land still has no mana.
 #[test]
@@ -1102,11 +1154,15 @@ fn issue1540_a_lair_that_enters_with_opalescence_still_chooses_under_dress_down(
 
 /// Blood Moon returned together with the Lair, so the Lair still has to choose
 /// its color (614.12). It is asked once Blood Moon is gone. Life and Dress Down
-/// don't take that question away.
+/// don't take that question away, also when Dress Down is Oko's Elk. On its
+/// player's next turn the Lair pays with that color as a creature, but not
+/// under a new Dress Down.
 #[test]
 fn issue1540_a_lair_that_returned_with_blood_moon_still_chooses_under_dress_down() {
+    use ManaColor::B;
     for actor in [P0, P1] {
-        for reload in [false, true] {
+        for (reload, elk) in [(false, false), (true, false), (false, true), (true, true)] {
+            let what = format!("Dress Down is an Elk: {elk}");
             let mut state = game(actor);
             let [moon, lair] =
                 [MOON, LAIR].map(|name| put(&mut state, actor, name, Zone::Graveyard));
@@ -1115,7 +1171,10 @@ fn issue1540_a_lair_that_returned_with_blood_moon_still_chooses_under_dress_down
             cast(&mut state, replenish, &[]);
             settled(&mut state);
             cast_life(&mut state, actor);
-            cast_dress_down(&mut state, actor);
+            let dress = cast_dress_down(&mut state, actor);
+            if elk {
+                coat_and_make_elk(&mut state, actor, dress);
+            }
             assert!(engine::object_has_type(&state, lair, CardType::Creature));
             assert_eq!(state.objects.get(lair).v4.chosen_color, None);
 
@@ -1142,7 +1201,18 @@ fn issue1540_a_lair_that_returned_with_blood_moon_still_chooses_under_dress_down
             act(&mut state, Action::ChooseEffectOption(2));
             settled(&mut state);
             assert_eq!(state.objects.get(lair).zone, Zone::Battlefield);
-            assert_eq!(state.objects.get(lair).v4.chosen_color, Some(ManaColor::B));
+            assert_eq!(state.objects.get(lair).v4.chosen_color, Some(B));
+
+            to_next_own_main(&mut state, actor);
+            let there = state.objects.get(dress).zone == Zone::Battlefield;
+            assert_eq!(there, elk, "{what}");
+            cast_life(&mut state, actor);
+            assert!(engine::object_has_type(&state, lair, CardType::Creature));
+            assert_offers(&mut state, lair, &[B], &what);
+            check_payment(&state, lair, B, true, &what);
+            cast_dress_down(&mut state, actor);
+            assert_offers(&mut state, lair, &[], &what);
+            check_payment(&state, lair, B, false, &what);
         }
     }
 }

@@ -55,6 +55,20 @@ fn dress_down(state: &mut GameState) -> ObjectId {
     dress
 }
 
+/// The active player's Liquimetal Coating and Oko make `dress` an Elk, which
+/// has no abilities.
+fn make_elk(state: &mut GameState, dress: ObjectId) {
+    let player = state.active_player;
+    let coating = put(state, player, "Liquimetal Coating", Zone::Battlefield);
+    activate(state, coating, 0, &[Target::Object(dress)]);
+    settled(state);
+    let oko = entered(state, player, "Oko, Thief of Crowns");
+    activate(state, oko, 1, &[Target::Object(dress)]);
+    settled(state);
+    assert!(has_type(state, dress, CardType::Creature));
+    assert!(!has_type(state, dress, CardType::Enchantment));
+}
+
 /// What the player who isn't active sees: the game, their choices with
 /// priority and the targets of their Lightning Bolt.
 fn opponent_sees(state: &GameState) -> (serde_json::Value, [Decision; 2]) {
@@ -81,12 +95,19 @@ fn check_same_view(games: &[GameState; 2], what: &str) {
 
 /// Dress Down applies to every face-up land that is a creature. It must not
 /// treat a face-down Forest differently from a face-down Brainstorm: whether
-/// Lightning Bolt can target it depends on the shroud of Lightning Greaves.
+/// Lightning Bolt can target it depends on the shroud of Lightning Greaves. The
+/// same goes for a Dress Down that is Oko's Elk, which leaves face-up lands alone.
 #[test]
 fn issue1540_dress_down_does_not_tell_a_face_down_land_from_another_card() {
     for player in [P0, P1] {
-        for greaves_first in [true, false] {
-            let what = format!("Lightning Greaves first: {greaves_first}");
+        for (greaves_first, elk) in [(true, false), (false, false), (true, true), (false, true)] {
+            let what = format!("Lightning Greaves first: {greaves_first}, an Elk: {elk}");
+            let dress_down = |state: &mut GameState| {
+                let dress = dress_down(state);
+                if elk {
+                    make_elk(state, dress);
+                }
+            };
             let (mut games, hidden) = face_down_games(player, ["Forest", "Brainstorm"]);
             check_same_view(&games, "face down");
             for state in &mut games {
