@@ -106,8 +106,10 @@ mod standard_spell_copy;
 ))]
 pub(crate) use standard_spell_copy::copy_snapshot_assignment_is_legal;
 pub(crate) use standard_spell_copy::{
-    copy_snapshot_prefix_can_complete, copy_snapshot_replacement_targets,
-    materialize_copy_snapshot, materialize_storm_copy_snapshot, validate_copy_snapshot,
+    copy_prefix_can_complete_in_scope, copy_replacement_targets_in_scope,
+    copy_snapshot_prefix_can_complete, copy_snapshot_replacement_targets, copy_target_scope_v1,
+    materialize_copy_in_scope, materialize_copy_snapshot, materialize_storm_copy_snapshot,
+    validate_copy_snapshot,
 };
 
 pub(crate) mod niv_mizzet_resolution_v1;

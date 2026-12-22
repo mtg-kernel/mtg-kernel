@@ -219,21 +219,21 @@ fn consign_keeps_the_trigger_and_can_replicate_onto_a_colorless_bolt() {
                     };
                     assert_eq!(engine::object_color_mask(s, spell), color);
                     assert_eq!(engine::object_color_mask(s, consign), color);
-                    let copy_prompt = |legal_targets| Decision::ChooseEffectTargets {
-                        player: opponent,
-                        source: consign,
-                        selected_count: 0,
-                        min_targets: 0,
-                        max_targets: 1,
-                        legal_targets,
-                        can_finish: true,
-                    };
-                    // #1454 tracks whether the copy can also target the colorless original.
-                    let with_original = vec![trigger, bolt_target, Target::Object(consign)];
-                    assert!(
-                        prompt == copy_prompt(targets)
-                            || (lattice_last && prompt == copy_prompt(with_original)),
-                        "{prompt:?}"
+                    if lattice_last {
+                        // The copy can also target the colorless original (#1454).
+                        targets.push(Target::Object(consign));
+                    }
+                    assert_eq!(
+                        prompt,
+                        Decision::ChooseEffectTargets {
+                            player: opponent,
+                            source: consign,
+                            selected_count: 0,
+                            min_targets: 0,
+                            max_targets: 1,
+                            legal_targets: targets,
+                            can_finish: true,
+                        }
                     );
                     let copy_target = if lattice_last { bolt_target } else { trigger };
                     act(s, Action::ChooseEffectTarget(copy_target));
