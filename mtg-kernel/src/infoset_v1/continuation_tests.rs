@@ -1818,6 +1818,118 @@ mod departed {
         check_departed_target_later(Zone::Library);
     }
 
+    /// The Sage token takes the monarchy from the opponent in combat, so it is
+    /// the source of the draw at the end of that turn. The opponent answers
+    /// that ability: the token goes to `zone` and ceases there while its
+    /// ability waits. A second Sage is still in its owner's library. Returns
+    /// the game and the decklists.
+    fn monarch_token_left(me: PlayerId, zone: Zone) -> (GameState, [Vec<u16>; 2]) {
+        const THORN: &str = "Thorn of the Black Rose";
+        let (response, mana) = match zone {
+            Zone::Hand => ("Snap", vec![(ManaColor::U, 1), (ManaColor::C, 1)]),
+            _ => ("Unexpectedly Absent", vec![(ManaColor::W, 2)]),
+        };
+        let opponent = me.opponent();
+        let mut mine = vec!["Lightning Bolt", SAGE, "Island"];
+        mine.extend(["Mountain", "Island", "Mountain", SAGE]);
+        let mut theirs = vec![THORN, response, "Lightning Bolt"];
+        theirs.extend(["Mountain"; 4]);
+        let (mut state, lists) = game(me, &mine, &theirs);
+        float(&mut state, opponent, &[(ManaColor::R, 1)]);
+        let sage = hand_card(&state, me, card_id_by_name(SAGE).unwrap());
+        cast_sage_until_its_token_enters(&mut state, me, sage);
+        pass_until_stack_empty(&mut state);
+        let token = sage_token(&state);
+        let first = state.turn;
+        let advance = |state: &mut GameState, until: &dyn Fn(&GameState) -> bool| loop {
+            let decision = advance_until_decision(state);
+            if until(state) {
+                return;
+            }
+            let attackers = if state.turn == first + 2 {
+                vec![token]
+            } else {
+                vec![]
+            };
+            let action = match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(attackers),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+                other => panic!("{other:?}"),
+            };
+            act(state, action).unwrap();
+        };
+        advance(&mut state, &|state| {
+            state.turn == first + 1 && state.step == Step::Main1
+        });
+        float(
+            &mut state,
+            opponent,
+            &[(ManaColor::B, 1), (ManaColor::C, 3)],
+        );
+        let thorn = hand_card(&state, opponent, card_id_by_name(THORN).unwrap());
+        act(&mut state, Action::CastSpell(thorn)).unwrap();
+        pass_until_stack_empty(&mut state);
+        assert_eq!(state.monarch, Some(opponent));
+        advance(&mut state, &|state| {
+            state.turn == first + 2 && state.step == Step::End && !state.stack.is_empty()
+        });
+        assert_eq!(state.monarch, Some(me));
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, token);
+        pass(&mut state, 1);
+        cast(&mut state, opponent, response, &mana, Target::Object(token));
+        if state.engine.pending_cast.is_some() {
+            // Unexpectedly Absent asks for X.
+            act(&mut state, Action::ChooseEffectOption(0)).unwrap();
+            advance_until_decision(&mut state);
+        }
+        // The opponent keeps a response, so that no pass is forced later.
+        float(&mut state, opponent, &[(ManaColor::R, 1)]);
+        pass(&mut state, 2);
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, token);
+        assert_eq!(state.objects.get(token).zone, zone);
+        assert!(ceased_copy_v1(&state, token));
+        (state, lists)
+    }
+
+    /// No export may put the gone token into a hand or library, where it
+    /// would be a real card.
+    fn check_gone_source(zone: Zone) {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (state, lists) = monarch_token_left(me, zone);
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("{zone:?}, {me:?}, {mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists));
+                    let out = out.unwrap_or_else(|e| panic!("{at}: {e:?}")).state;
+                    let source = out.stack[0].source;
+                    for player in &out.players {
+                        assert!(!player.hand.contains(&source), "{at}: a card in a hand");
+                        assert!(
+                            !player.library.contains(&source),
+                            "{at}: a card in a library"
+                        );
+                    }
+                    assert!(out.objects.get(source).v4.is_token, "{at}");
+                }
+            }
+            let label = format!("{zone:?}, {me:?}");
+            check(&state, &lists, &label, Next::Settle);
+        }
+    }
+
+    #[test]
+    fn a_token_that_ceased_in_a_hand_is_no_card_there_while_its_ability_waits() {
+        check_gone_source(Zone::Hand);
+    }
+
+    #[test]
+    fn a_token_that_ceased_in_a_library_is_no_card_there_while_its_ability_waits() {
+        check_gone_source(Zone::Library);
+    }
+
     /// Snap returns a Sage of the Skies token: the one the copied spell
     /// became, or one that was never a spell. Once it is gone, an export
     /// counts no Sage in that hand. The other readers of the same game still
