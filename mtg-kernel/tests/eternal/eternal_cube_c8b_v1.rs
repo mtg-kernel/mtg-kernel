@@ -3824,3 +3824,211 @@ fn cube_copies_creature_type_choice_still_offers_a_copying_metamorphs_types() {
         }
     }
 }
+
+/// `object` is an artifact on the battlefield under `actor`'s control and
+/// shows the card `name`.
+fn shows(state: &GameState, actor: PlayerId, object: ObjectId, name: &str) {
+    assert_eq!(zone(state, object), Zone::Battlefield);
+    assert_eq!(state.objects.get(object).card_def, id(name));
+    assert_eq!(engine::effective_name(state, object), name);
+    assert_eq!(state.objects.get(object).controller, actor);
+    assert!(has_type(state, object, CardType::Artifact));
+}
+
+/// The artifact creature the copies go on: `actor`'s Baleful Strix, or the
+/// artifact token that `actor`'s Vaultborn Tyrant leaves when it dies.
+fn copy_host(state: &mut GameState, actor: PlayerId, token: bool) -> (ObjectId, &'static str) {
+    let host = if token {
+        put(state, actor, "Vaultborn Tyrant", Zone::Battlefield);
+        let wrath = put(state, actor, "Wrath of God", Zone::Hand);
+        pool(state, actor, &[ManaColor::W; 2], 2);
+        cast(state, wrath, &[]);
+        settled(state);
+        let tokens = named(state, actor, "Vaultborn Tyrant");
+        assert_eq!(tokens.len(), 1);
+        (tokens[0], "Vaultborn Tyrant")
+    } else {
+        let strix = put(state, actor, "Baleful Strix", Zone::Battlefield);
+        (strix, "Baleful Strix")
+    };
+    assert_eq!(state.objects.get(host.0).v4.is_token, token);
+    shows(state, actor, host.0, host.1);
+    host
+}
+
+/// The game of #1211, for a card and for a token. An artifact creature is Myr
+/// Enforcer through Assimilation Aegis and Gurmag Angler through Saheeli, in
+/// either order. Whichever copy ends first, the other one goes on, and after
+/// both the creature is itself. If it leaves before that, it leaves as itself.
+#[test]
+fn cube_copies_aegis_and_saheeli_copies_end_in_either_order() {
+    for (actor, token, aegis_first) in [P0, P1].into_iter().flat_map(|actor| {
+        [(false, false), (false, true), (true, false), (true, true)]
+            .map(|(token, aegis_first)| (actor, token, aegis_first))
+    }) {
+        for first_to_end in ["Aegis", "Saheeli", "host"] {
+            let (mut state, saheeli) = with_saheeli(actor);
+            let (host, own) = copy_host(&mut state, actor, token);
+            let opponent = actor.opponent();
+            let angler = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+            let enforcer = put(&mut state, opponent, "Myr Enforcer", Zone::Battlefield);
+            let aegis = aegis_exiling(&mut state, actor, enforcer);
+            if aegis_first {
+                equip_aegis(&mut state, actor, aegis, host, enforcer);
+                saheeli_copies(&mut state, saheeli, host, angler);
+                shows(&state, actor, host, "Gurmag Angler");
+            } else {
+                saheeli_copies(&mut state, saheeli, host, angler);
+                equip_aegis(&mut state, actor, aegis, host, enforcer);
+                shows(&state, actor, host, "Myr Enforcer");
+            }
+            live_and_reloaded(state, |state| {
+                match first_to_end {
+                    "Aegis" => {
+                        disenchant_by(state, actor, aegis);
+                        shows(state, actor, host, "Gurmag Angler");
+                        to_next_main(state, actor);
+                    }
+                    "Saheeli" => {
+                        to_next_main(state, actor);
+                        shows(state, actor, host, "Myr Enforcer");
+                        assert_eq!(zone(state, enforcer), Zone::Exile);
+                        disenchant_by(state, actor, aegis);
+                    }
+                    _ => {
+                        event::propose_and_commit(
+                            state,
+                            ProposedEvent::zone_change(host, Zone::Graveyard),
+                        );
+                        assert_eq!(state.objects.get(host).card_def, id(own));
+                        disenchant_by(state, actor, aegis);
+                    }
+                }
+                shows(state, opponent, enforcer, "Myr Enforcer");
+                assert!(saved_orders(state).is_empty());
+                if first_to_end != "host" {
+                    shows(state, actor, host, own);
+                    assert_eq!(state.objects.get(host).v4.is_token, token);
+                }
+            });
+        }
+    }
+}
+
+/// Saheeli makes Baleful Strix a Gurmag Angler, Assimilation Aegis makes it a
+/// Myr Enforcer, and a second Saheeli makes it Llanowar Elves. The new Saheeli
+/// copy is the newest one, so the Aegis copy shows after cleanup.
+#[test]
+fn cube_copies_second_saheeli_copy_goes_over_the_aegis_copy() {
+    for actor in [P0, P1] {
+        for aegis_ends_first in [true, false] {
+            let (mut state, first) = with_saheeli(actor);
+            let (host, own) = copy_host(&mut state, actor, false);
+            let opponent = actor.opponent();
+            let angler = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+            let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+            let enforcer = put(&mut state, opponent, "Myr Enforcer", Zone::Battlefield);
+            let aegis = aegis_exiling(&mut state, actor, enforcer);
+            saheeli_copies(&mut state, first, host, angler);
+            equip_aegis(&mut state, actor, aegis, host, enforcer);
+            let second = "Saheeli, Sublime Artificer";
+            let second = put(&mut state, actor, second, Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+            cast(&mut state, second, &[]);
+            settle_with(&mut state, |_, decision| match decision {
+                Decision::ChooseLegendPermanent { .. } => Action::ChooseLegendPermanent(second),
+                other => panic!("unexpected choice: {other:?}"),
+            });
+            assert_eq!(zone(&state, first), Zone::Graveyard);
+            saheeli_copies(&mut state, second, host, elves);
+            live_and_reloaded(state, |state| {
+                shows(state, actor, host, "Llanowar Elves");
+                if aegis_ends_first {
+                    disenchant_by(state, actor, aegis);
+                    shows(state, actor, host, "Llanowar Elves");
+                    to_next_main(state, actor);
+                } else {
+                    to_next_main(state, actor);
+                    shows(state, actor, host, "Myr Enforcer");
+                    disenchant_by(state, actor, aegis);
+                }
+                shows(state, actor, host, own);
+                assert!(saved_orders(state).is_empty());
+            });
+        }
+    }
+}
+
+/// Baleful Strix is Gurmag Angler through Saheeli and then the opponent's
+/// Curie through Assimilation Aegis. It uses Curie's ability on Myr Enforcer.
+/// That copy has no end and is the newest, so the Strix stays the Enforcer
+/// after cleanup and without the Aegis, and it draws.
+#[test]
+fn cube_copies_curie_copy_replaces_a_saheeli_and_an_aegis_copy() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let (host, own) = copy_host(&mut state, actor, false);
+        let curie = "Curie, Emergent Intelligence";
+        let curie = put(&mut state, actor.opponent(), curie, Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, curie);
+        let angler = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, host, angler);
+        equip_aegis(&mut state, actor, aegis, host, curie);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        activate(&mut state, host, 0, &[]);
+        settle_choosing(&mut state, enforcer);
+        assert_eq!(zone(&state, enforcer), Zone::Exile);
+        live_and_reloaded(state, |state| {
+            shows(state, actor, host, "Myr Enforcer");
+            assert!(saved_orders(state).is_empty());
+            to_next_main(state, actor);
+            shows(state, actor, host, "Myr Enforcer");
+            disenchant_by(state, actor, aegis);
+            shows(state, actor, host, "Myr Enforcer");
+            assert_eq!(cards_drawn_attacking(state, actor, host), 4, "{actor:?}");
+            event::propose_and_commit(state, ProposedEvent::zone_change(host, Zone::Graveyard));
+            assert_eq!(state.objects.get(host).card_def, id(own));
+        });
+    }
+}
+
+/// Curie is Baleful Strix through her own ability, then Llanowar Elves through
+/// Saheeli and Myr Enforcer through Assimilation Aegis. When both have ended,
+/// in either order, she is the Strix again and draws.
+#[test]
+fn cube_copies_curie_copy_stays_beneath_a_saheeli_and_an_aegis_copy() {
+    for actor in [P0, P1] {
+        for aegis_ends_first in [true, false] {
+            let (mut state, saheeli) = with_saheeli(actor);
+            let curie = "Curie, Emergent Intelligence";
+            let curie = put(&mut state, actor, curie, Zone::Battlefield);
+            let strix = put(&mut state, actor, "Baleful Strix", Zone::Battlefield);
+            pool(&mut state, actor, &[ManaColor::U], 1);
+            activate(&mut state, curie, 0, &[]);
+            settle_choosing(&mut state, strix);
+            shows(&state, actor, curie, "Baleful Strix");
+            let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+            saheeli_copies(&mut state, saheeli, curie, elves);
+            let opponent = actor.opponent();
+            let enforcer = put(&mut state, opponent, "Myr Enforcer", Zone::Battlefield);
+            let aegis = aegis_exiling(&mut state, actor, enforcer);
+            equip_aegis(&mut state, actor, aegis, curie, enforcer);
+            live_and_reloaded(state, |state| {
+                shows(state, actor, curie, "Myr Enforcer");
+                if aegis_ends_first {
+                    disenchant_by(state, actor, aegis);
+                    shows(state, actor, curie, "Llanowar Elves");
+                    to_next_main(state, actor);
+                } else {
+                    to_next_main(state, actor);
+                    shows(state, actor, curie, "Myr Enforcer");
+                    disenchant_by(state, actor, aegis);
+                }
+                shows(state, actor, curie, "Baleful Strix");
+                assert!(saved_orders(state).is_empty());
+                assert_eq!(cards_drawn_attacking(state, actor, curie), 1, "{actor:?}");
+            });
+        }
+    }
+}
