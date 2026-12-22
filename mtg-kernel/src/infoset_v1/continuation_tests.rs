@@ -1779,6 +1779,25 @@ mod departed {
         check_departed_target(Zone::Library);
     }
 
+    /// Accumulated Knowledge alone on the stack, in a game without any copy or
+    /// token. Its cast stores a hash of its stack row, object numbers included.
+    #[test]
+    fn accumulated_knowledge_that_waits_exports_and_resumes() {
+        const KNOWLEDGE: &str = "Accumulated Knowledge";
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let mine = [KNOWLEDGE, "Island", "Mountain", "Mountain", "Island"];
+            let theirs = ["Lightning Bolt", "Island", "Mountain", "Mountain"];
+            let (mut state, lists) = game(me, &mine, &theirs);
+            float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+            float(&mut state, me, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            let knowledge = hand_card(&state, me, card_id_by_name(KNOWLEDGE).unwrap());
+            act(&mut state, Action::CastSpell(knowledge)).unwrap();
+            advance_until_decision(&mut state);
+            assert_eq!(state.stack.len(), 1);
+            check(&state, &lists, &format!("{me:?}"), Next::Settle);
+        }
+    }
+
     /// The game goes on above the Bolt after the token ceased: its owner
     /// casts Union of the Third Path and draws a card from the library.
     fn check_departed_target_later(zone: Zone) {
