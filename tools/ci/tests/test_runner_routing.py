@@ -853,6 +853,12 @@ class MatrixTests(unittest.TestCase):
         self.assertLess(parts.index(catalog), parts.index(parity))
         (cube,) = [step for step in parts.split("\n      - name: ") if " cube_training_driver_v1::" in step]
         self.assertIn("        if: matrix.group == 'eternal-cube'\n", cube)
+        # The inventory misses a filter dropped here: eternal-rest takes over what no step names, but not the cases
+        # that the default library also runs, there with another card catalog.
+        self.assertEqual(re.findall(r"^            (\S+)(?: \\)?$", cube, re.MULTILINE), [
+            "human_bo3_v1::visible::cube::", "cube_pilot_adapter_v1::", "cube_d9_collector_tests::",
+            "cube_training_driver_v1::", "cube_read_plan_v1::m5_tests::", "cube_read_plan_v1::m5_a2_api_tests::",
+            "cube_read_plan_v1::m5_a3_api_tests::", "cube_read_plan_v1::m5_a3_tests::", "cube_client_session_tests::"])
         self.assertIn("            executed.txt\n            extra.txt\n            other.json", parts)
         self.assertIn("The Eternal test archive is missing or expired. Re-run all jobs.", parts)
         self.assertIn("needs: [detect-changes, eternal-lib-build]", parts)
@@ -980,18 +986,34 @@ class MatrixTests(unittest.TestCase):
                         names.index(step.splitlines()[0]))
 
     def test_python_comes_from_the_image_where_it_only_drives_cargo(self):
-        # Installing the exact version took 32 to 88 seconds in every Windows job. The Python tests keep it.
+        # Installing the exact version took 32 to 88 seconds in every Windows job. Python tests keep it: the two
+        # Python jobs, the one Rust group that runs some, and those run by uv, which reads .python-version itself.
         root = WORKFLOW.parents[2]
         minor = ".".join((root / ".python-version").read_text(encoding="utf-8").strip().split(".")[:2])
         text = WORKFLOW.read_text(encoding="utf-8")
         found = {}
         for block in re.split(r"^(?=  [a-z][a-z0-9-]*:\n)", text.split("\njobs:\n", 1)[1], flags=re.MULTILINE):
-            for setting in re.findall(r"uses: actions/setup-python@\S+ # v6\n        with:\n          (.+)\n", block):
-                found[block.split(":", 1)[0].strip()] = setting
+            for settings in re.findall(r"uses: actions/setup-python@\S+ # v6\n {8}with:\n((?: {10}.+\n)+)", block):
+                found[block.split(":", 1)[0].strip()] = [line.strip() for line in settings.splitlines()]
         self.assertEqual(text.count("uses: actions/setup-python@"), len(found))
-        exact = sorted(job for job, setting in found.items() if setting == "python-version-file: .python-version")
+        exact = sorted(job for job, settings in found.items() if settings == ["python-version-file: .python-version"])
         self.assertEqual(exact, ["python-tests", "python-tools-tests"])
-        self.assertEqual({setting for job, setting in found.items() if job not in exact}, {f"python-version: '{minor}'"})
+        version, file = found.pop("rust-test-groups")
+        self.assertEqual([settings for job, settings in found.items() if job not in exact and
+                          settings != [f"python-version: '{minor}'"]], [])
+        version = re.fullmatch(r"python-version: \$\{\{ (.+) \}\}", version)[1]
+        file = re.fullmatch(r"python-version-file: \$\{\{ (.+) \}\}", file)[1]
+        groups = matrix_groups(job_block("rust-test-groups", "limited-build"))
+        self.assertIn("saved-input", groups)
+        for group in groups:
+            with self.subTest(group=group):
+                self.assertEqual([evaluate(setting, **{"matrix.group": group}) for setting in (version, file)],
+                                 ["", ".python-version"] if group == "saved-input" else [minor, ""])
+        plain = [step for step in re.split(r"\n      - (?:name|uses): ", text)
+                 if re.search(r"^ +(?:run: )?python3? -m (?:unittest|pytest)", step, re.MULTILINE)]
+        self.assertEqual([step.split("\n", 1)[0] for step in plain],
+                         ["Check fixture coverage in CI", "Saved input, checkpoint and S learner diagnostic guards"])
+        self.assertIn("        if: matrix.group == 'saved-input'\n", plain[1])
 
     def test_artifact_actions_are_pinned_by_commit(self):
         # Every workflow and composite action, either file suffix, quoted or not.

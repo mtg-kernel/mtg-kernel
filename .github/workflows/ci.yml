@@ -657,10 +657,12 @@ jobs:
           test -n "$fdn_rust_channel"
           rustup toolchain install "$fdn_rust_channel" --profile minimal --component clippy --component rustfmt --no-self-update
 
+      # saved-input runs Python tests of its own: those keep the exact version.
       - name: Set up Python for grouped Rust filters
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version: '3.13'
+          python-version: ${{ matrix.group != 'saved-input' && '3.13' || '' }}
+          python-version-file: ${{ matrix.group == 'saved-input' && '.python-version' || '' }}
 
       # The parts of a group (<group>, <group>-1, ...) build the same feature
       # set, so they share the group's compiled-output cache and, on a
