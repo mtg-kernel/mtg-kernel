@@ -564,7 +564,9 @@ fn check_cards(stop: &Value) {
     let mut cards: BTreeSet<&str> = BTreeSet::new();
     let error = stop["error"].as_str().unwrap();
     let ends_early = error.starts_with("wrong reference: ");
-    let mut complete = !stop["menu"].is_null() && !ends_early;
+    // A null `shown` breaks this check only if that form could not be read.
+    let unread = stop["shown"].is_null() && error.starts_with("the shown menu fits: ");
+    let mut complete = !stop["menu"].is_null() && !ends_early && !unread;
     for form in ["menu", "shown"] {
         let actions = stop[form].as_array().into_iter().flatten();
         for (index, action) in actions.enumerate() {

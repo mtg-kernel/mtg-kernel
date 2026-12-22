@@ -207,8 +207,19 @@ struct Shared<'a> {
     games: &'a [Game],
     /// The next game that nobody has taken.
     next: AtomicUsize,
-    /// Set when a worker ends early. The others stop at their next ledger row.
+    /// Set when a worker ends early. The others stop at their next ledger row,
+    /// or before their next game.
     failed: AtomicBool,
+}
+
+impl Shared<'_> {
+    /// An error as soon as a worker has failed.
+    fn go_on(&self) -> Result<(), String> {
+        ensure(
+            !self.failed.load(Ordering::Relaxed),
+            "stopped, because another worker failed",
+        )
+    }
 }
 
 /// Raised unless a worker ends as it should, so also by a panic.
@@ -231,16 +242,15 @@ fn work(
 ) -> Result<Vec<Done>, String> {
     let alarm = Alarm(&shared.failed);
     let mut done = Vec::new();
-    while let Some(game) = shared
-        .games
-        .get(shared.next.fetch_add(1, Ordering::Relaxed))
-    {
+    loop {
+        shared.go_on()?;
+        let next = shared.next.fetch_add(1, Ordering::Relaxed);
+        let Some(game) = shared.games.get(next) else {
+            break;
+        };
         let mut ledger_bytes = 0;
         let played = (shared.play)(base, game, &mut |row: &[u8]| {
-            ensure(
-                !shared.failed.load(Ordering::Relaxed),
-                "stopped, because another worker failed",
-            )?;
+            shared.go_on()?;
             ledger_bytes += append(&mut part.ledger, row)?;
             Ok(())
         })?;
@@ -272,6 +282,18 @@ fn work(
         });
     }
     std::mem::forget(alarm);
+    Ok(done)
+}
+
+/// What the workers played, in index order, if that is every game once.
+fn in_order(mut done: Vec<Done>, games: &[Game]) -> Result<Vec<Done>, String> {
+    done.sort_by_key(|game| game.index);
+    ensure(
+        done.iter()
+            .map(|game| game.index)
+            .eq(games.iter().map(|game| game.index)),
+        "not every game was played once",
+    )?;
     Ok(done)
 }
 
@@ -399,13 +421,7 @@ pub(super) fn play_all(program: &Program<'_>, started: Started) -> Result<(), St
         }
     }
     ensure(failures.is_empty(), &failures.join("; "))?;
-    done.sort_by_key(|game| game.index);
-    ensure(
-        done.iter()
-            .map(|game| game.index)
-            .eq(games.iter().map(|game| game.index)),
-        "not every game was played once",
-    )?;
+    let done = in_order(done, &games)?;
 
     for kind in 0..KINDS.len() {
         let receipt = put_in_order(&folder.path, kind, workers, &done)?;
@@ -450,6 +466,7 @@ mod tests {
     use super::super::rehearsal::{names_in, program, read_json, unchanged, Case, Kit};
     use super::*;
     use crate::test_temp_dir_v1::TempTestDir;
+    use std::sync::{Barrier, Mutex};
     use std::time::Duration;
 
     const GAMES: u64 = 11;
@@ -692,6 +709,73 @@ mod tests {
         );
     }
 
+    /// Game 0 fails while the other worker plays game 1. That worker ends its
+    /// game all the same, and must not begin another one.
+    #[test]
+    fn issue1342_survey_run_begins_no_game_after_a_failure() {
+        let (both, begun) = (Barrier::new(2), Mutex::new(Vec::new()));
+        let play = |_: &FrozenPlayPolicyV1,
+                    game: &Game,
+                    sink: &mut LedgerSink<'_>|
+         -> Result<Played, String> {
+            begun.lock().unwrap().push(game.index);
+            if game.index < 2 {
+                both.wait();
+            }
+            if game.index == 0 {
+                return Err("no room".to_owned());
+            }
+            // A refused row is the sign that the other worker has failed.
+            for _ in 0..60_000 {
+                if sink(b"{}").is_err() {
+                    return Ok(rows(game.index));
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+            panic!("game {} was not stopped", game.index)
+        };
+        let base = flat_v9_policy();
+        let case = case_with(&base, 2);
+        let refused = run(&base, &case, &play).unwrap_err();
+        let mut begun = begun.into_inner().unwrap();
+        begun.sort();
+        assert_eq!(begun, [0, 1], "{refused}");
+        for says in [": no room", ": stopped, because another worker failed"] {
+            assert!(refused.contains(says), "{refused}");
+        }
+        assert_eq!(names_in(&case.run), BROKEN_OFF);
+    }
+
+    #[test]
+    fn issue1342_survey_run_misses_no_game_and_takes_none_twice() {
+        let base = flat_v9_policy();
+        let case = Kit::made_up(&base, 1000, 3).write(&unchanged);
+        let program = program(&base, &stand_in);
+        let (_, _, games) = inputs::start(&program, &case.permit, &case.sha256)
+            .unwrap()
+            .into_parts();
+        // What the workers bring back together, one after the other.
+        let played = |indexes: &[u64]| {
+            let block = || Block {
+                bytes: 0,
+                rows: 0,
+                sha256: String::new(),
+            };
+            let done = indexes.iter().map(|&index| Done {
+                index,
+                worker: 0,
+                blocks: [block(), block(), block()],
+            });
+            in_order(done.collect(), &games)
+        };
+        let whole = played(&[0, 2, 1]).unwrap();
+        assert!(whole.iter().map(|game| game.index).eq(0..3));
+        for wrong in [&[0, 2][..], &[1, 2], &[0, 1], &[0, 1, 1, 2], &[]] {
+            let refused = played(wrong).err();
+            assert_eq!(refused.as_deref(), Some("not every game was played once"));
+        }
+    }
+
     /// If the real play loop took this for a panic of the game, the run would
     /// end well, with one more stopped game.
     #[test]
@@ -762,6 +846,53 @@ mod tests {
             let finished = names_in(&case.run).contains(&"finished.json".to_owned());
             assert_eq!(finished, name == "finished.json");
         }
+    }
+
+    /// The file keeps its length, so only its digest shows the change.
+    #[test]
+    fn issue1342_survey_run_finds_one_changed_byte() {
+        let base = flat_v9_policy();
+        for name in ["started.json", "start_checks.json"] {
+            let case = case_with(&base, 1);
+            let path = case.run.join(name);
+            let changed = |base: &FrozenPlayPolicyV1,
+                           game: &Game,
+                           sink: &mut LedgerSink<'_>|
+             -> Result<Played, String> {
+                if game.index == 0 {
+                    let mut bytes = fs::read(&path).unwrap();
+                    *bytes.last_mut().unwrap() ^= 1;
+                    fs::write(&path, bytes).unwrap();
+                }
+                stand_in(base, game, sink)
+            };
+            let refused = run(&base, &case, &changed).unwrap_err();
+            assert_eq!(refused, format!("{name} is not on disk as it was written"));
+            assert!(!case.run.join("finished.json").exists());
+        }
+    }
+
+    /// The last game has no ledger row of its own, so nothing is written over
+    /// this one.
+    #[test]
+    fn issue1342_survey_run_finds_a_row_of_no_game() {
+        let base = flat_v9_policy();
+        let case = case_with(&base, 1);
+        let part = case.run.join("parts").join(part_name("ledger", 0));
+        let more = |base: &FrozenPlayPolicyV1,
+                    game: &Game,
+                    sink: &mut LedgerSink<'_>|
+         -> Result<Played, String> {
+            if game.index == GAMES - 1 {
+                assert!(ledger(game.index).is_empty());
+                let mut part = File::options().append(true).open(&part).unwrap();
+                append(&mut part, b"{}").unwrap();
+            }
+            stand_in(base, game, sink)
+        };
+        let refused = run(&base, &case, &more).unwrap_err();
+        assert_eq!(refused, "ledger: a part holds more rows");
+        assert!(!case.run.join("finished.json").exists());
     }
 
     #[test]

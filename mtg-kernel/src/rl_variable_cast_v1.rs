@@ -655,7 +655,9 @@ fn candidates_current_scope_inner_v68(
                 }
                 predecessor(&mut raw, ActionSemanticV1::Pass { actor }, Action::Pass);
             } else {
-                let old = if selected_scope == Some(crate::rl::CommonProjectionScopeV42::KaitoV75) {
+                let mut old = if selected_scope
+                    == Some(crate::rl::CommonProjectionScopeV42::KaitoV75)
+                {
                     crate::rl::core_policy_action_candidates_kaito_scoped_v75(
                         decision,
                         state,
@@ -695,6 +697,10 @@ fn candidates_current_scope_inner_v68(
                         accept_fake,
                     )?
                 };
+                crate::rl::name_ward_source_as_triggered_v1(
+                    state,
+                    old.iter_mut().map(|row| &mut row.semantic),
+                )?;
                 let feasible = if matches!(
                     decision,
                     PolicyDecisionV5::AttackerInclusion { .. }

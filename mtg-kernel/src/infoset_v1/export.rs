@@ -1082,18 +1082,16 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
             continue;
         };
         // A resolved copy's entry starts a new span. Bind that single
-        // creation, and the entry, to the token on the battlefield, or to a
-        // token that ceased while something live still names it. Never to a
-        // later hidden incarnation.
+        // creation, and the entry, to the token while it exists, or while
+        // something live still names it. Never to a later hidden incarnation.
         let object = state.objects.get(*copy);
         if birth.end.is_some() {
             let entry = projection
-                .public_path_from_stack(*copy, birth)
+                .public_path_from_stack(state, *copy, birth)
                 .and_then(|path| path.get(1));
-            let Some(entry) = entry.filter(|_| {
-                object.v4.is_token
-                    && (object.zone == Zone::Battlefield || projection.kept_copies.contains(copy))
-            }) else {
+            let Some(entry) =
+                entry.filter(|_| object.v4.is_token && !forgotten_copy(state, projection, *copy))
+            else {
                 continue;
             };
             links.insert((at, *copy));
@@ -1109,25 +1107,30 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
         };
         // The live origin already discloses this stack incarnation. Follow
         // it only through moves V saw from one public zone to another.
-        if projection.public_path_from_stack(parent, span).is_none() {
+        let Some(path) = projection.public_path_from_stack(state, parent, span) else {
             continue;
-        }
+        };
         links.insert((at, parent));
         // Sage's target check reads both the receipt and its adjacent
         // marker. A receipt names *two* epochs, including the pre-stack
         // generation, so the normal current-span test cannot carry it. The
-        // finished export authenticates the receipt against the token's
-        // origin (`stack_continuation_assertions`) and refuses another one.
+        // finished export authenticates the receipt of the token's own
+        // parent cast (`stack_continuation_assertions`) and refuses another
+        // one. A copy that still waits needs none, and its export holds none.
         if !object.v4.is_token {
             continue;
         }
-        let Some(receipt_at) = span.start_event.checked_sub(1) else {
-            continue;
-        };
-        if let Some(E::PublishedCastIdentityV1 { receipt }) = history.get(receipt_at) {
-            if receipt.spell == parent && receipt.stack_zone_change_count == g {
-                links.insert((receipt_at, parent));
-                links.insert((span.start_event, parent));
+        // The engine takes a later cast of the same card without a receipt
+        // for a forged one, so each cast on the path keeps its own.
+        for cast in path {
+            let Some(receipt_at) = cast.start_event.checked_sub(1) else {
+                continue;
+            };
+            if let Some(E::PublishedCastIdentityV1 { receipt }) = history.get(receipt_at) {
+                if receipt.spell == parent && receipt.stack_zone_change_count == cast.start_gen {
+                    links.insert((receipt_at, parent));
+                    links.insert((cast.start_event, parent));
+                }
             }
         }
     }
