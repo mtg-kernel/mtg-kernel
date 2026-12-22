@@ -227,10 +227,10 @@ The stages are `configure`, `reset`, `menu`, `score`, `draw`, `step`, `terminal`
 
 ### 5.4 What the program checks itself
 
-- **After the reset:** the values in `opening` (section 7.4), and both counters are zero. If the first response is an ending, it fits the table in section 7.1.
-- **At each decision:** its numbers fit section 7.1, and the menu's length is its width and at least 1. Scoring did not change the open decision. There is one score per action, the policy's own choice is less than the width, and `pairs` has an even length. Each stream moved by exactly the words that section 5.2 allows. `pregame_decisions` and `first_turn` fit all menus so far, this one included, by the rule in section 7.4.
-- **After each step, before the choice is confirmed:** the counters. The session's current response is the reply it gave. An ending carries the same counters and fits the table in section 7.1. `pregame_decisions` and `first_turn` fit the menus, where the submitted choice counts as the next ledger row. At a natural end both are set.
-- **After a step error:** the counters, `pregame_decisions` and `first_turn` did not change. The session has no ending, or a `halted` one.
+- **After the reset:** the values in `opening` (section 7.4), and both counters are zero. If the first response is an ending, it meets every rule of section 7.1 for endings.
+- **At each decision:** its numbers fit section 7.1, and the menu's length is its width and at least 1. `shown` is null, or it has as many actions as `menu` and differs from it. Scoring did not change the open decision. If scoring gave a result, it has one score per action, the policy's own choice is less than the width, and `pairs` has an even length. Each stream moved by exactly the words that section 5.2 allows. `pregame_decisions` and `first_turn` fit all menus so far, this one included, by the rule in section 7.4.
+- **After each step, before the choice is confirmed:** the counters. The session's current response is the reply it gave. An ending carries the same counters and meets every rule of section 7.1 for endings. `pregame_decisions` and `first_turn` fit the menus, where the submitted choice counts as the next ledger row. At a natural end both are set.
+- **After a step error:** the counters, `pregame_decisions` and `first_turn` did not change. The session has no ending, or a `halted` one that meets the rules of section 7.1.
 
 None of these checks comes after a confirmed `terminal` reply.
 
@@ -288,7 +288,7 @@ While it plays, each worker writes its rows to its own file in a subfolder `part
 
 "Any other text" does not start with `physical_decision_cap_reached:`, `policy_step_cap_reached:`, `engine_halted:` or `fail_closed:`.
 
-At the physical decision limit, `physical_decisions` equals `N`. At the policy step limit, `policy_steps` is at most `N`: the session does not open a group of substeps that would pass it.
+The counters belong to these rules: at the physical decision limit, `physical_decisions` equals `N`. At the policy step limit, `policy_steps` is at most `N`: the session does not open a group of substeps that would pass it.
 
 The class of a game decides which ending it has:
 
@@ -380,7 +380,7 @@ The program looks names up while the decision is open. `cards` is every `name` a
 
 ### 7.6 The last action
 
-`last_applied` is the last confirmed choice of any kind. `last_sourced` is the last confirmed choice that had a source. A Pass has no source: it changes `last_applied` and leaves `last_sourced` alone. Each has one of these forms:
+`last_applied` is the last confirmed choice of any kind. `last_sourced` is the last confirmed choice that had a source. A Pass has no source: it changes `last_applied` and leaves `last_sourced` alone. If the last confirmed choice had a source, both fields hold the same object. Each has one of these forms:
 
 - `{"state": "none"}`: no such choice was confirmed.
 - `{"state": "applied", "step", "action", "semantic", "source"}`: the choice's step, index, action object from `menu`, and source. `source` is null or `{id, name, live_name}`, read while that decision was open. Each of the two names may be null, as in section 7.5.
@@ -412,7 +412,7 @@ The given digest is the one that was recorded for the permit. `VERDICT` must not
 - **Draws:** let `n` be the number of ledger rows. The uniform stream has `n` draws, or `n + 1` if a choice was drawn and not confirmed. Each policy stream has one draw per ledger row of its seat, and one more for the acting seat if the open decision was scored. In a `refusal_other` that one word may or may not be used.
 - **Class:** `stage`, `ending`, `choices`, `counters` and the described decision fit the class. For the three `terminal` classes `error` equals the ending's reason. In a refusal by the policy all three choices are null. In a `step_error` only `confirmed` is null. The last ledger row's `reply` is `terminal` in a `natural`, `terminal_limit` or `terminal_halted` game, either of the two in a `panic`, and `decision` in every other class. In all earlier rows it is `decision`.
 - **A panic or a failed check:** a `panic` or `broken_check` records what the program saw at that moment, and it always makes the run void. So only the types of these values are checked, and no other rule of this section applies to them: `opening` and `ending`; `decision`, `menu`, `shown`, `input_digest` and `choices.drawn` of its open decision; `end` and `draws` of its streams. `submitted` is null or equal to `drawn`, and `confirmed` is null. `refs`, `cards` and `cards_complete` still have to fit its menus.
-- **Cards:** it rebuilds `refs`, `cards` and both last actions from the menus. `cards_complete` must be false if `menu` is null, if `refs` is not whole, or if it has a null `name` or `live_name`. It may be false in any other case too. `name` must equal the card ID file's name for every ID that file has. For other IDs, and for `live_name`, only the type can be checked.
+- **Cards:** it rebuilds `refs`, `cards` and both last actions from the menus. `cards_complete` must be false if `menu` is null, if `refs` is not whole, or if it has a null `name` or `live_name`. It may be false in any other case too. `name` must equal the card ID file's name for every ID that file has. For other IDs, and for `live_name`, only the type can be checked. In a `terminal_limit` or `terminal_halted` game the source of `last_applied` has the same `name` and `live_name` as the `source` reference of that action in `refs`, if `refs` holds it.
 - **Screens and repeats:** all screens have the same bytes in the four files that depend only on the inputs. Each repeat has the same `start_checks.json`, and its rows equal the rows of index 0 in the screens.
 
 ### 8.2 The result
