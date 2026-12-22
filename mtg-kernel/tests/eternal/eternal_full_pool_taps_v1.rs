@@ -1,0 +1,691 @@
+//! A mana pool holds 255 of each color, and mana that doesn't fit stops the
+//! game. So a mana action is only offered if everything it makes fits: its own
+//! mana, and what other permanents add when its source is tapped (#1683). That
+//! goes for an additional ability like Mana Confluence's too (#1684).
+//!
+//! Every position is played for both seats, live and with a reload before
+//! each decision.
+#![cfg(feature = "eternal-fixtures")]
+
+use mtg_kernel::card_def::{card_id_by_name, ManaSpendRestrictionDef, CARD_DEFS};
+use mtg_kernel::engine::{self, Action, Decision};
+use mtg_kernel::ids::{ObjectId, PlayerId};
+use mtg_kernel::mana::ManaColor::{self, B, C, G, R, U, W};
+use mtg_kernel::rl::legal_action_candidates_v1;
+use mtg_kernel::state::{GameObject, GameState, ObjectLinkV4, ObjectStateV4, Step, Zone};
+use mtg_kernel::surface_v2::{SurfaceAction, SurfaceDecision};
+
+const CUB: &str = "Badgermole Cub";
+const GROWTH: &str = "Wild Growth";
+const KATILDA: &str = "Katilda, Dawnhart Prime";
+const FIVE_COLORS: [ManaColor; 5] = [W, U, B, R, G];
+
+/// Mana by color.
+type Mana = Vec<(ManaColor, u8)>;
+
+struct Game {
+    state: GameState,
+    player: PlayerId,
+    reload: bool,
+}
+
+fn id(name: &str) -> u16 {
+    card_id_by_name(name).unwrap_or_else(|| panic!("{name}"))
+}
+
+/// A mana pool in the engine's order.
+fn pool(mana: &[(ManaColor, u8)]) -> [u8; 6] {
+    let mut pool = [0; 6];
+    for &(color, amount) in mana {
+        pool[color.pool_index()] += amount;
+    }
+    pool
+}
+
+/// Every seat, live and reloaded: `player`'s first main phase, with twenty
+/// Islands in each library.
+fn games() -> impl Iterator<Item = Game> {
+    [PlayerId::P0, PlayerId::P1]
+        .into_iter()
+        .flat_map(|player| [false, true].map(|reload| (player, reload)))
+        .map(|(player, reload)| {
+            let ids = vec![id("Island"); 20];
+            let mut state = GameState::new_from_libraries(
+                &ids,
+                &ids,
+                |id| CARD_DEFS[id as usize].object_name.into(),
+                0x1683,
+            );
+            state.active_player = player;
+            state.priority_player = player;
+            state.step = Step::Main1;
+            Game {
+                state,
+                player,
+                reload,
+            }
+        })
+}
+
+impl Game {
+    fn put_for(&mut self, player: PlayerId, name: &str, zone: Zone) -> ObjectId {
+        let card_def = id(name);
+        let object = self.state.objects.push(GameObject {
+            card_def,
+            name: CARD_DEFS[card_def as usize].object_name.into(),
+            owner: player,
+            controller: player,
+            zone,
+            tapped: false,
+            summoning_sick: false,
+            damage: 0,
+            counters: Default::default(),
+            attachments: Vec::new(),
+            v4: ObjectStateV4::from_card_def(card_def),
+            spell_copy_origin: None,
+            plotted_turn: None,
+            zone_change_count: 0,
+        });
+        let seat = &mut self.state.players[player.index()];
+        match zone {
+            Zone::Hand => seat.hand.push(object),
+            Zone::Battlefield => seat.battlefield.push(object),
+            _ => panic!("helper zone"),
+        }
+        object
+    }
+
+    /// A permanent of the player's.
+    fn put(&mut self, name: &str) -> ObjectId {
+        self.put_for(self.player, name, Zone::Battlefield)
+    }
+
+    /// An Aura of the player's on `host`.
+    fn enchant(&mut self, name: &str, host: ObjectId) -> ObjectId {
+        let aura = self.put(name);
+        let link = ObjectLinkV4 {
+            object: host,
+            zone_change_count: self.state.objects.get(host).zone_change_count,
+        };
+        self.state.objects.get_mut(host).attachments.push(aura);
+        self.state.objects.get_mut(aura).v4.attached_to = Some(link);
+        aura
+    }
+
+    fn sprawl(&mut self, host: ObjectId, color: ManaColor) {
+        let aura = self.enchant("Utopia Sprawl", host);
+        self.state.objects.get_mut(aura).v4.chosen_color = Some(color);
+    }
+
+    fn cast_nissa(&mut self) {
+        let nissa = self.put_for(self.player, "Nissa, Who Shakes the World", Zone::Hand);
+        self.set_mana(&[(G, 2), (C, 3)]);
+        self.act(Action::CastSpell(nissa));
+        for _ in 0..20 {
+            match self.next() {
+                Decision::CastSpellOrPass { .. } if self.state.stack.is_empty() => return,
+                Decision::CastSpellOrPass { .. } => self.act(Action::Pass),
+                other => panic!("{other:?}"),
+            }
+        }
+        panic!("Nissa never resolved");
+    }
+
+    fn set_mana(&mut self, mana: &[(ManaColor, u8)]) {
+        self.state.players[self.player.index()].mana_pool = pool(mana);
+    }
+
+    fn mana(&self) -> [u8; 6] {
+        self.state.players[self.player.index()].mana_pool
+    }
+
+    fn life(&self) -> i32 {
+        self.state.players[self.player.index()].life
+    }
+
+    /// The colors of the player's mana for legendary spells only.
+    fn legendary_mana(&self) -> Vec<ManaColor> {
+        let units = &self.state.players[self.player.index()]
+            .restricted_mana_pool
+            .0;
+        units
+            .iter()
+            .map(|unit| {
+                assert_eq!(unit.restriction, ManaSpendRestrictionDef::LegendarySpell);
+                unit.color
+            })
+            .collect()
+    }
+
+    /// The same game, to try one line without changing the other.
+    fn copy(&self) -> Game {
+        Game {
+            state: self.state.clone(),
+            ..*self
+        }
+    }
+
+    fn next(&mut self) -> Decision {
+        if self.reload {
+            let saved = serde_json::to_vec(&self.state).unwrap();
+            self.state = serde_json::from_slice(&saved).unwrap();
+        }
+        let decision = engine::advance_until_decision(&mut self.state);
+        assert!(
+            !matches!(decision, Decision::Halted { .. }),
+            "{:?}, reload {}: {decision:?}",
+            self.player,
+            self.reload
+        );
+        decision
+    }
+
+    fn act(&mut self, action: Action) {
+        self.next();
+        engine::step(&mut self.state, action.clone())
+            .unwrap_or_else(|error| panic!("{action:?}: {error}"));
+    }
+
+    /// The mana actions the priority menu offers from `source`, in order.
+    fn taps(&mut self, source: ObjectId) -> Vec<Action> {
+        let decision = self.next();
+        legal_action_candidates_v1(&SurfaceDecision::Decision(decision), &self.state)
+            .unwrap()
+            .into_iter()
+            .filter_map(|row| match row.surface_action {
+                SurfaceAction::Action(action)
+                    if matches!(
+                        &action,
+                        Action::ActivateManaAbility(id)
+                            | Action::ActivateManaAbilityChoice(id, _)
+                            | Action::ActivateManaAbilityWithCostTarget(id, ..)
+                            | Action::ActivateLandTypeManaV1(id, _)
+                            | Action::ActivateReplacedManaAbilityV1(id, ..)
+                            if *id == source
+                    ) =>
+                {
+                    Some(action)
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// Tries `source` with `floating` mana. The menu has to be the one with an
+    /// empty pool, in the same order and form, less the actions that are not
+    /// in `expected`. Each action in `expected` adds the mana given there. The
+    /// others are refused and change nothing.
+    ///
+    /// Returns the game after each action in `expected`.
+    #[track_caller]
+    fn check(
+        &self,
+        source: ObjectId,
+        floating: &[(ManaColor, u8)],
+        expected: &[(Action, Mana)],
+    ) -> Vec<Game> {
+        let name = CARD_DEFS[self.state.objects.get(source).card_def as usize].name;
+        let label = format!(
+            "{name}, {:?}, reload {}, {floating:?}",
+            self.player, self.reload
+        );
+        let mut empty = self.copy();
+        empty.set_mana(&[]);
+        let all = empty.taps(source);
+        for (action, _) in expected {
+            assert!(all.contains(action), "{label}: {action:?} not in {all:?}");
+        }
+        let made = |action: &Action| {
+            let row = expected.iter().find(|(offered, _)| offered == action);
+            row.map(|(_, mana)| pool(mana))
+        };
+
+        let mut game = self.copy();
+        game.set_mana(floating);
+        let mut left = all.clone();
+        left.retain(|action| made(action).is_some());
+        assert_eq!(game.taps(source), left, "{label}");
+        for action in all.iter().filter(|action| made(action).is_none()) {
+            game.next();
+            let before = game.state.diagnostic_state_hash();
+            assert!(
+                engine::step(&mut game.state, action.clone()).is_err(),
+                "{label}: {action:?}"
+            );
+            assert_eq!(
+                game.state.diagnostic_state_hash(),
+                before,
+                "{label}: {action:?}"
+            );
+        }
+        expected
+            .iter()
+            .map(|(action, mana)| {
+                let mut played = game.copy();
+                played.act(action.clone());
+                let mut after = pool(floating);
+                for (total, added) in after.iter_mut().zip(pool(mana)) {
+                    *total += added;
+                }
+                assert_eq!(played.mana(), after, "{label}: {action:?}");
+                played.next();
+                played
+            })
+            .collect()
+    }
+}
+
+/// `check` for a source that takes its color in the action.
+#[track_caller]
+fn check_colors(
+    game: &Game,
+    source: ObjectId,
+    floating: &[(ManaColor, u8)],
+    made: &[(ManaColor, Mana)],
+) {
+    let expected: Vec<(Action, Mana)> = made
+        .iter()
+        .map(|(color, mana)| {
+            let action = Action::ActivateManaAbilityChoice(source, *color);
+            (action, mana.clone())
+        })
+        .collect();
+    game.check(source, floating, &expected);
+}
+
+/// `check` for a source with only one mana ability of one color.
+#[track_caller]
+fn check_single(game: &Game, source: ObjectId, floating: &[(ManaColor, u8)], made: Option<Mana>) {
+    let expected = made.map(|mana| (Action::ActivateManaAbility(source), mana));
+    game.check(source, floating, expected.as_slice());
+}
+
+/// One mana of each color in `colors`, and `green` more from other permanents.
+fn each(colors: &[ManaColor], green: u8) -> Vec<(ManaColor, Mana)> {
+    let made = |&color: &ManaColor| (color, vec![(color, 1), (G, green)]);
+    colors.iter().map(made).collect()
+}
+
+/// Each of the player's Cubs adds {G} to a creature's mana, whatever its
+/// color. An opponent's Cub adds nothing.
+#[test]
+fn issue1683_a_cub_needs_room_for_its_green_beside_any_color() {
+    for mut game in games() {
+        let birds = game.put("Birds of Paradise");
+        let mut opposed = game.copy();
+        opposed.put_for(game.player.opponent(), CUB, Zone::Battlefield);
+        check_colors(&opposed, birds, &[(G, 254)], &each(&FIVE_COLORS, 0));
+        check_colors(&opposed, birds, &[(G, 255)], &each(&[W, U, B, R], 0));
+
+        for cubs in 1..=2 {
+            game.put(CUB);
+            check_colors(&game, birds, &[(G, 100)], &each(&FIVE_COLORS, cubs));
+            let green = 255 - cubs;
+            check_colors(&game, birds, &[(G, green - 1)], &each(&FIVE_COLORS, cubs));
+            check_colors(&game, birds, &[(G, green)], &each(&[W, U, B, R], cubs));
+            check_colors(&game, birds, &[(G, green + 1)], &[]);
+        }
+    }
+}
+
+/// If the Cub's {G} leaves only one color, its action keeps the form it had
+/// beside the others. A color that is full itself drops as before: then the
+/// last one takes the action that names no color.
+#[test]
+fn issue1683_the_last_color_keeps_its_form() {
+    for mut game in games() {
+        let birds = game.put("Birds of Paradise");
+        let full = |green| vec![(W, 255), (U, 255), (B, 255), (R, 255), (G, green)];
+        let single = [Action::ActivateManaAbility(birds)];
+        let mut alone = game.copy();
+        alone.set_mana(&full(254));
+        assert_eq!(alone.taps(birds), single);
+        alone.act(single[0].clone());
+        assert_eq!(alone.mana(), [255, 255, 255, 255, 255, 0]);
+        assert!(alone.taps(birds).is_empty());
+
+        game.put(CUB);
+        let floating = vec![(W, 255), (U, 255), (B, 255), (G, 254)];
+        check_colors(&game, birds, &floating, &each(&[R], 1));
+        check_colors(&game, birds, &full(254), &[]);
+        game.set_mana(&full(253));
+        assert_eq!(game.taps(birds), single);
+        game.act(single[0].clone());
+        assert_eq!(game.mana(), [255, 255, 255, 255, 255, 0]);
+        game.next();
+    }
+}
+
+#[test]
+fn issue1683_a_green_creature_needs_room_for_both_green() {
+    for mut game in games() {
+        let elves = game.put("Llanowar Elves");
+        game.put(CUB);
+        check_single(&game, elves, &[(G, 253)], Some(vec![(G, 2)]));
+        check_single(&game, elves, &[(G, 254)], None);
+        check_single(&game, elves, &[(G, 255)], None);
+    }
+}
+
+/// Saruli Caretaker taps another creature as well. Only its own tap makes
+/// mana, so the Cub adds one {G}, even if the Cub is that creature.
+#[test]
+fn issue1683_a_second_creature_in_the_cost_adds_nothing() {
+    for mut game in games() {
+        let caretaker = game.put("Saruli Caretaker");
+        let cub = game.put(CUB);
+        for (green, colors) in [
+            (253, &FIVE_COLORS[..]),
+            (254, &FIVE_COLORS[..4]),
+            (255, &FIVE_COLORS[..0]),
+        ] {
+            let expected: Vec<(Action, Mana)> = each(colors, 1)
+                .into_iter()
+                .map(|(color, mana)| {
+                    let action = Action::ActivateManaAbilityWithCostTarget(caretaker, color, cub);
+                    (action, mana)
+                })
+                .collect();
+            game.check(caretaker, &[(G, green)], &expected);
+        }
+    }
+}
+
+/// Wild Growth counts only for the land it enchants. Another Island keeps its
+/// action.
+#[test]
+fn issue1683_wild_growth_counts_for_its_own_land() {
+    for mut game in games() {
+        let enchanted = game.put("Island");
+        let other = game.put("Island");
+        game.enchant(GROWTH, enchanted);
+        let blue = Some(vec![(U, 1)]);
+        check_single(&game, enchanted, &[(G, 254)], Some(vec![(U, 1), (G, 1)]));
+        check_single(&game, enchanted, &[(G, 255)], None);
+        check_single(&game, enchanted, &[(U, 255)], None);
+        check_single(&game, other, &[(G, 255)], blue);
+    }
+}
+
+/// Utopia Sprawl adds its chosen color, which need not be green.
+#[test]
+fn issue1683_utopia_sprawl_needs_room_for_its_chosen_color() {
+    for mut game in games() {
+        let forest = game.put("Forest");
+        game.sprawl(forest, B);
+        let made = Some(vec![(G, 1), (B, 1)]);
+        check_single(&game, forest, &[(G, 254), (B, 254)], made);
+        check_single(&game, forest, &[(B, 255)], None);
+
+        let island = game.put("Tropical Island");
+        game.sprawl(island, U);
+        let green = (G, vec![(G, 1), (U, 1)]);
+        let blue = (U, vec![(U, 2)]);
+        check_colors(&game, island, &[(U, 253)], &[green.clone(), blue]);
+        check_colors(&game, island, &[(U, 254)], &[green]);
+        check_colors(&game, island, &[(U, 255)], &[]);
+    }
+}
+
+/// Nissa adds {G} for a Forest. Dryad Arbor is a creature too, so a Cub adds
+/// another one.
+#[test]
+fn issue1683_nissa_needs_room_for_her_green() {
+    for mut game in games() {
+        game.cast_nissa();
+        let tropical = game.put("Tropical Island");
+        let arbor = game.put("Dryad Arbor");
+        check_colors(&game, tropical, &[(G, 253)], &each(&[G, U], 1));
+        check_colors(&game, tropical, &[(G, 254)], &each(&[U], 1));
+        check_colors(&game, tropical, &[(G, 255)], &[]);
+
+        game.put(CUB);
+        check_single(&game, arbor, &[(G, 252)], Some(vec![(G, 3)]));
+        check_single(&game, arbor, &[(G, 253)], None);
+    }
+}
+
+/// A fixed amount, a counted amount and a fixed pair of colors.
+#[test]
+fn issue1683_a_larger_amount_needs_room_for_the_added_green_too() {
+    for mut game in games() {
+        let tomb = game.put("Ancient Tomb");
+        let chamber = game.put("Simic Growth Chamber");
+        let cradle = game.put("Gaea's Cradle");
+        game.put("Birds of Paradise");
+        game.put("Birds of Paradise");
+        for land in [tomb, chamber, cradle] {
+            game.enchant(GROWTH, land);
+        }
+        check_single(&game, tomb, &[(G, 254)], Some(vec![(C, 2), (G, 1)]));
+        check_single(&game, tomb, &[(G, 255)], None);
+        check_single(&game, chamber, &[(G, 253)], Some(vec![(U, 1), (G, 2)]));
+        check_single(&game, chamber, &[(G, 254)], None);
+        check_single(&game, cradle, &[(G, 252)], Some(vec![(G, 3)]));
+        check_single(&game, cradle, &[(G, 253)], None);
+    }
+}
+
+/// Fanatic of Rhonas makes {G}, or {G}{G}{G}{G} beside a creature with power
+/// 4. The action for the four names {C}.
+#[test]
+fn issue1683_an_additional_ability_with_a_fixed_amount_counts_the_cub() {
+    for mut game in games() {
+        let fanatic = game.put("Fanatic of Rhonas");
+        game.put("Alpha Deathclaw");
+        game.put(CUB);
+        let one = (G, vec![(G, 2)]);
+        let four = (C, vec![(G, 5)]);
+        check_colors(&game, fanatic, &[(G, 250)], &[one.clone(), four]);
+        for green in [251, 253] {
+            check_colors(&game, fanatic, &[(G, green)], std::slice::from_ref(&one));
+        }
+        check_colors(&game, fanatic, &[(G, 254)], &[]);
+    }
+}
+
+/// A granted tap makes mana like a printed one: Katilda's for a Human, and
+/// Yavimaya's for a land. Horizon Canopy has its own paid {G}, so there the
+/// granted {G} is a separate action.
+#[test]
+fn issue1683_a_granted_tap_needs_room_for_the_added_green() {
+    for mut game in games() {
+        let katilda = game.put(KATILDA);
+        game.put(CUB);
+        check_colors(&game, katilda, &[(G, 253)], &each(&[G, W], 1));
+        check_colors(&game, katilda, &[(G, 254)], &each(&[W], 1));
+        check_colors(&game, katilda, &[(G, 255)], &[]);
+
+        let tomb = game.put("Ancient Tomb");
+        let canopy = game.put("Horizon Canopy");
+        game.put("Yavimaya, Cradle of Growth");
+        game.enchant(GROWTH, tomb);
+        game.enchant(GROWTH, canopy);
+        let two = (C, vec![(C, 2), (G, 1)]);
+        let green = (G, vec![(G, 2)]);
+        check_colors(&game, tomb, &[(G, 253)], &[two.clone(), green.clone()]);
+        check_colors(&game, tomb, &[(G, 254)], &[two]);
+        check_colors(&game, tomb, &[(G, 255)], &[]);
+
+        let white = Action::ActivateManaAbilityChoice(canopy, W);
+        let white = (white, vec![(W, 1), (G, 1)]);
+        let expected = [
+            white.clone(),
+            (
+                Action::ActivateManaAbilityChoice(canopy, G),
+                green.1.clone(),
+            ),
+            (Action::ActivateLandTypeManaV1(canopy, G), green.1),
+        ];
+        game.check(canopy, &[(G, 253)], &expected);
+        game.check(canopy, &[(G, 254)], &[white]);
+        game.check(canopy, &[(G, 255)], &[]);
+    }
+}
+
+/// Delighted Halfling's colored mana is only for legendary spells and takes no
+/// room in the ordinary pool. The Cub's {G} is ordinary mana and does.
+#[test]
+fn issue1683_restricted_mana_needs_room_only_for_the_added_green() {
+    for mut game in games() {
+        let halfling = game.put("Delighted Halfling");
+        let choice = |color| Action::ActivateManaAbilityChoice(halfling, color);
+        let rows = |green: u8| -> Vec<(Action, Mana)> {
+            let mut rows = vec![(choice(C), vec![(C, 1), (G, green)])];
+            rows.extend(FIVE_COLORS.map(|color| (choice(color), vec![(G, green)])));
+            rows
+        };
+        let restricted = |games: Vec<Game>| {
+            assert!(games[0].legendary_mana().is_empty());
+            for (color, game) in FIVE_COLORS.iter().zip(&games[1..]) {
+                assert_eq!(game.legendary_mana(), [*color]);
+            }
+        };
+        restricted(game.check(halfling, &[(G, 255)], &rows(0)));
+        game.put(CUB);
+        restricted(game.check(halfling, &[(G, 254)], &rows(1)));
+        game.check(halfling, &[(G, 255)], &[]);
+    }
+}
+
+/// Sources with a free additional ability for a chosen color. The full color
+/// is left out, and every other color stays. Life is what a color costs.
+#[test]
+fn issue1684_a_full_color_is_left_out_of_an_additional_ability() {
+    for (name, free, colors, life) in [
+        ("Mana Confluence", None, &FIVE_COLORS[..], 1),
+        ("Underground River", Some(C), &[U, B][..], 1),
+        ("Talisman of Dominance", Some(C), &[U, B][..], 1),
+        ("Horizon Canopy", None, &[G, W][..], 1),
+        ("Tainted Field", Some(C), &[W, B][..], 0),
+        ("Pentad Prism", None, &FIVE_COLORS[..], 0),
+    ] {
+        for mut game in games() {
+            game.put("Swamp");
+            let source = game.put(name);
+            if name == "Pentad Prism" {
+                game.state.objects.get_mut(source).counters.charge = 2;
+            }
+            let all: Vec<ManaColor> = free.into_iter().chain(colors.iter().copied()).collect();
+            for &held in &all {
+                for amount in [100, 254, 255] {
+                    let floating = [(held, amount)];
+                    let expected: Vec<(Action, Mana)> = all
+                        .iter()
+                        .filter(|&&color| color != held || amount < 255)
+                        .map(|&color| {
+                            let action = Action::ActivateManaAbilityChoice(source, color);
+                            (action, vec![(color, 1)])
+                        })
+                        .collect();
+                    let played = game.check(source, &floating, &expected);
+                    for ((action, _), played) in expected.iter().zip(&played) {
+                        let label = format!("{floating:?}, {action:?}");
+                        let is_free =
+                            free.map(|color| Action::ActivateManaAbilityChoice(source, color));
+                        let paid = if is_free.as_ref() == Some(action) {
+                            0
+                        } else {
+                            life
+                        };
+                        assert_eq!(played.life(), game.life() - paid, "{name}, {label}");
+                        if name == "Pentad Prism" {
+                            let prism = played.state.objects.get(source);
+                            assert_eq!(prism.counters.charge, 1, "{label}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The last color that fits keeps the action that names it, because the
+/// others are only left out for want of room.
+#[test]
+fn issue1684_the_last_color_keeps_its_form() {
+    for mut game in games() {
+        let confluence = game.put("Mana Confluence");
+        let talisman = game.put("Talisman of Dominance");
+        let mut floating = vec![(W, 255), (U, 255), (B, 255), (R, 255)];
+        check_colors(&game, confluence, &floating, &each(&[G], 0));
+        check_colors(&game, talisman, &floating, &each(&[C], 0));
+        floating.push((G, 255));
+        check_colors(&game, confluence, &floating, &[]);
+    }
+}
+
+/// Beside an Island, Reflecting Pool has one ability of one color.
+#[test]
+fn issue1684_a_single_additional_color_needs_room_too() {
+    for mut game in games() {
+        game.put("Island");
+        let reflecting = game.put("Reflecting Pool");
+        check_single(&game, reflecting, &[(U, 254)], Some(vec![(U, 1)]));
+        check_single(&game, reflecting, &[(U, 255)], None);
+    }
+}
+
+/// Plaza of Heroes makes a color of a legendary permanent as ordinary mana. It
+/// also makes any color for legendary spells only, and one action stands for
+/// both. With no room for the ordinary mana, the action makes the restricted
+/// mana.
+#[test]
+fn issue1684_plaza_of_heroes_falls_back_to_its_restricted_mana() {
+    for mut game in games() {
+        let plaza = game.put("Plaza of Heroes");
+        let rows = |ordinary: &[ManaColor], green: u8| -> Vec<(Action, Mana)> {
+            [C, W, U, B, R, G]
+                .into_iter()
+                .map(|color| {
+                    let own = u8::from(color == C || ordinary.contains(&color));
+                    let action = Action::ActivateManaAbilityChoice(plaza, color);
+                    (action, vec![(color, own), (G, green)])
+                })
+                .collect()
+        };
+        let try_all = |game: &Game, floating: Mana, ordinary: &[ManaColor], green: u8| {
+            let expected = rows(ordinary, green);
+            let played = game.check(plaza, &floating, &expected);
+            for (color, played) in [C, W, U, B, R, G].into_iter().zip(played) {
+                let restricted = (color != C && !ordinary.contains(&color)).then_some(color);
+                assert_eq!(
+                    played.legendary_mana(),
+                    restricted.as_slice(),
+                    "{floating:?}, {color:?}"
+                );
+            }
+        };
+        try_all(&game, vec![(G, 255)], &[], 0);
+
+        // Katilda is green and white.
+        game.put(KATILDA);
+        try_all(&game, vec![(G, 254)], &[G, W], 0);
+        try_all(&game, vec![(G, 255)], &[W], 0);
+        try_all(&game, vec![(W, 255)], &[G], 0);
+        try_all(&game, vec![(W, 255), (G, 255)], &[], 0);
+
+        // Wild Growth's {G} is ordinary mana in either case (#1683).
+        game.enchant(GROWTH, plaza);
+        try_all(&game, vec![(G, 253)], &[G, W], 1);
+        try_all(&game, vec![(G, 254)], &[W], 1);
+        game.check(plaza, &[(G, 255)], &[]);
+    }
+}
+
+/// Both limits at once: Mana Confluence's own color and Wild Growth's {G}.
+#[test]
+fn issue1684_an_additional_ability_counts_wild_growth() {
+    for mut game in games() {
+        let confluence = game.put("Mana Confluence");
+        game.enchant(GROWTH, confluence);
+        check_colors(&game, confluence, &[(G, 253)], &each(&FIVE_COLORS, 1));
+        check_colors(
+            &game,
+            confluence,
+            &[(U, 255), (G, 254)],
+            &each(&[W, B, R], 1),
+        );
+        check_colors(&game, confluence, &[(G, 255)], &[]);
+    }
+}
