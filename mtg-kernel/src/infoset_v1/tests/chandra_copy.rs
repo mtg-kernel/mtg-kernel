@@ -6,8 +6,8 @@
 //! Chandra has left too. The exporter refuses any game with a planeswalker's
 //! loyalty on the battlefield (#1552).
 use super::{
-    copy_game, hand_card, pass_until_stack_empty, token_input, FastActorSessionV1, PayloadV1,
-    EXPORT_MODES,
+    copy_game, create_token, hand_card, pass_until_stack_empty, token_input, FastActorSessionV1,
+    PayloadV1, EXPORT_MODES,
 };
 use crate::card_def::card_id_by_name;
 use crate::effect::EffectOp;
@@ -28,6 +28,19 @@ enum Theft {
     TargetsCaster,
     /// The new target is P0's Llanowar Elves, which P0 then exiles.
     TargetsDepartedElves,
+    /// The same with P0's Human Soldier token, which ceases to exist.
+    TargetsDepartedToken,
+}
+
+impl Theft {
+    /// The creature that is the new target and then leaves the battlefield.
+    fn departed_creature(self) -> Option<&'static str> {
+        match self {
+            Theft::TargetsDepartedElves => Some("Llanowar Elves"),
+            Theft::TargetsDepartedToken => Some("Human Soldier Token"),
+            Theft::None | Theft::KeepsTarget | Theft::TargetsCaster => None,
+        }
+    }
 }
 
 fn id(name: &str) -> u16 {
@@ -93,11 +106,16 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
         list.extend([id("Island"); 6]);
     }
     let mut state = copy_game(&lists, &[P0, P1, P0, P0, P0, P0, P0]);
-    let elves = hand_card(&state, P0, id("Llanowar Elves"));
-    propose_and_commit(
-        &mut state,
-        ProposedEvent::zone_change(elves, Zone::Battlefield),
-    );
+    let creature = if theft == Theft::TargetsDepartedToken {
+        create_token(&mut state, P0)
+    } else {
+        let elves = hand_card(&state, P0, id("Llanowar Elves"));
+        propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(elves, Zone::Battlefield),
+        );
+        elves
+    };
     let chandra = cast(
         &mut state,
         P0,
@@ -118,7 +136,7 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
     if theft != Theft::None {
         last = match theft {
             Theft::TargetsCaster => Target::Player(P0),
-            Theft::TargetsDepartedElves => Target::Object(elves),
+            Theft::TargetsDepartedElves | Theft::TargetsDepartedToken => Target::Object(creature),
             Theft::None | Theft::KeepsTarget => last,
         };
         issue_and_step_for_test(&mut state, Action::Pass).unwrap();
@@ -151,7 +169,7 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
         );
         pass_both(&mut state);
     }
-    if theft == Theft::TargetsDepartedElves {
+    if theft.departed_creature().is_some() {
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player: P0, .. }
@@ -161,7 +179,7 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
             P0,
             "Swords to Plowshares",
             &[(ManaColor::W, 1)],
-            Some(Target::Object(elves)),
+            Some(Target::Object(creature)),
         );
         pass_both(&mut state);
     }
@@ -182,8 +200,13 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
         Decision::CastSpellOrPass { player: P0, .. }
     ));
     assert_eq!(state.objects.get(chandra).zone, Zone::Graveyard);
-    let exiled = theft == Theft::TargetsDepartedElves;
-    assert_eq!(state.objects.get(elves).zone == Zone::Exile, exiled);
+    let exiled = theft.departed_creature().is_some();
+    assert_eq!(state.objects.get(creature).zone == Zone::Exile, exiled);
+    // The token has ceased to exist.
+    assert_eq!(
+        state.exile.contains(&creature),
+        theft == Theft::TargetsDepartedElves
+    );
     assert_eq!(state.stack.len(), if countered { 1 } else { 2 });
     let saved = snapshot(state.stack.last().unwrap());
     assert_eq!(saved.source, bolt);
@@ -231,7 +254,7 @@ fn check_copy(restored: &GameState, theft: Theft, at: &str) {
         (Theft::None | Theft::KeepsTarget, StackTargetContractV4::Player(P1)) => Some(P1),
         (Theft::TargetsCaster, StackTargetContractV4::Player(P0)) => Some(P0),
         (
-            Theft::TargetsDepartedElves,
+            Theft::TargetsDepartedElves | Theft::TargetsDepartedToken,
             StackTargetContractV4::Object {
                 object,
                 zone: Zone::Battlefield,
@@ -239,9 +262,10 @@ fn check_copy(restored: &GameState, theft: Theft, at: &str) {
                 ..
             },
         ) => {
-            let elves = prompt.objects.get(object);
-            assert_eq!(elves.card_def, id("Llanowar Elves"), "{at}");
-            assert!(elves.zone_change_count > zone_change_count, "{at}");
+            let creature = prompt.objects.get(object);
+            let name = theft.departed_creature().unwrap();
+            assert_eq!(creature.card_def, id(name), "{at}");
+            assert!(creature.zone_change_count > zone_change_count, "{at}");
             None
         }
         other => panic!("{at}: the trigger lost the last target: {other:?}"),
@@ -302,6 +326,7 @@ fn issue1331_exports_of_a_waiting_chandra_trigger_load_and_make_the_copy() {
         (Theft::TargetsCaster, false),
         (Theft::TargetsCaster, true),
         (Theft::TargetsDepartedElves, true),
+        (Theft::TargetsDepartedToken, true),
     ] {
         let (state, lists) = waiting(theft, countered);
         check_copy(&state, theft, "the original game");
@@ -330,6 +355,33 @@ fn issue1331_exports_of_a_waiting_chandra_trigger_load_and_make_the_copy() {
                                     && receipt.spell != spell.source
                                     && receipt.stack_zone_change_count == 0
                         )),
+                        "{at}"
+                    );
+                }
+                if theft.departed_creature().is_some() {
+                    // The record of the last target names a placeholder.
+                    let (placeholder, count) = restored
+                        .engine
+                        .event_history
+                        .iter()
+                        .rev()
+                        .find_map(|event| match event {
+                            CommittedEvent::Targeted {
+                                target,
+                                target_zone_change_count,
+                                targeting_stack_item,
+                                ..
+                            } if *targeting_stack_item == spell.v4.stack_item_id => {
+                                Some((*target, *target_zone_change_count))
+                            }
+                            _ => None,
+                        })
+                        .expect("the last target is recorded");
+                    assert_ne!(Target::Object(placeholder), spell.targets[0], "{at}");
+                    assert_eq!(count, 0, "{at}");
+                    assert_eq!(
+                        restored.objects.get(placeholder).v4.is_token,
+                        theft == Theft::TargetsDepartedToken,
                         "{at}"
                     );
                 }

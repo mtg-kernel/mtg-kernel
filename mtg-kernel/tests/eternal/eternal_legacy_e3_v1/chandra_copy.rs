@@ -243,11 +243,27 @@ fn bolt_under_chandra(caster: PlayerId) -> (GameState, ObjectId, ObjectId) {
 }
 
 fn counter_original(state: &mut GameState, caster: PlayerId, original: ObjectId) {
-    let answer = put(state, caster, "Counterspell", Zone::Hand);
-    pool(state, caster, &[ManaColor::U; 2], 0);
-    cast(state, answer, &[Target::Object(original)]);
-    pass_until(state, |s| s.objects.get(answer).zone == Zone::Graveyard);
+    remove_original(state, caster, "Counterspell", original);
     assert_eq!(state.objects.get(original).zone, Zone::Graveyard);
+}
+
+/// `caster` answers the spell `original` with Counterspell or Mindbreak Trap.
+fn remove_original(state: &mut GameState, caster: PlayerId, name: &str, original: ObjectId) {
+    let answer = put(state, caster, name, Zone::Hand);
+    let generic = if name == "Mindbreak Trap" { 2 } else { 0 };
+    pool(state, caster, &[ManaColor::U; 2], generic);
+    cast(state, answer, &[Target::Object(original)]);
+    // Mindbreak Trap takes any number of spells.
+    if matches!(
+        next(state),
+        Decision::ChooseTargets {
+            can_finish: true,
+            ..
+        }
+    ) {
+        act(state, Action::FinishEffectSelection);
+    }
+    pass_until(state, |s| s.objects.get(answer).zone == Zone::Graveyard);
     assert!(state.stack.iter().all(|row| row.source != original));
 }
 
@@ -476,18 +492,18 @@ fn targeting_rows(state: &GameState, spell: StackItemId) -> Vec<Target> {
         .collect()
 }
 
-/// `actor` takes `original` with Commandeer and answers each target slot.
+/// `actor` takes `original` with Commandeer and answers each target slot, if any.
 fn commandeer(
     state: &mut GameState,
     actor: PlayerId,
     original: ObjectId,
-    targets: [Target; 2],
+    targets: &[Target],
     reload: bool,
 ) {
     let spell = put(state, actor, "Commandeer", Zone::Hand);
     pool(state, actor, &[ManaColor::U; 2], 5);
     cast(state, spell, &[Target::Object(original)]);
-    for target in targets {
+    for &target in targets {
         let prompt = settle(state);
         assert!(
             matches!(
@@ -505,8 +521,8 @@ fn commandeer(
         checkpoint(state, reload);
         act(state, Action::ChooseEffectTarget(target));
     }
+    pass_until(state, |s| s.objects.get(spell).zone == Zone::Graveyard);
     priority(state);
-    assert_eq!(state.objects.get(spell).zone, Zone::Graveyard);
     checkpoint(state, reload);
 }
 
@@ -609,7 +625,7 @@ fn check_two_targets(game: &GameState, chandra: ObjectId, caster: PlayerId, case
     rows.extend_from_slice(&case.added);
     act(&mut game, Action::Pass);
     compare_replay(game, |state, reload| {
-        commandeer(state, other, original, case.last, reload);
+        commandeer(state, other, original, &case.last, reload);
         assert_eq!(targeting_rows(state, id), rows);
         let [row, trigger] = state.stack.as_slice() else {
             panic!("expected {} and Chandra's trigger", case.name);
@@ -719,6 +735,311 @@ fn issue1331_an_older_save_with_a_stolen_spell_still_loads() {
                 );
                 assert_eq!(state.players[other.index()].life, 17);
                 assert_eq!(state.players[caster.index()].life, 20);
+            });
+        }
+    }
+}
+
+/// A prepared spell is a copy of a card, cast from exile. It ceases to exist
+/// as it leaves the stack, so no zone change shows that it left.
+#[test]
+fn issue1331_a_stolen_prepared_spell_is_copied_after_it_ceased() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let (mut game, chandra) = with_chandra(caster);
+        let emeritus = put(&mut game, caster, "Emeritus of Ideation", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::U; 2], 3);
+        cast(&mut game, emeritus, &[]);
+        settled(&mut game);
+        let recall = *game
+            .exile
+            .last()
+            .expect("the prepared spell waits in exile");
+        assert_eq!(
+            game.objects.get(recall).card_def,
+            card_id_by_name("Ancestral Recall").unwrap()
+        );
+        pool(&mut game, caster, &[ManaColor::U], 0);
+        cast(&mut game, recall, &[Target::Player(caster)]);
+        priority(&mut game);
+        let [row, trigger] = game.stack.as_slice() else {
+            panic!("expected Recall and Chandra's trigger");
+        };
+        assert_eq!((row.source, row.is_copy), (recall, false));
+        assert_eq!(snapshot(trigger), row);
+        let generation = game.objects.get(recall).zone_change_count;
+        let libraries = game.players.each_ref().map(|player| player.library.len());
+        act(&mut game, Action::Pass);
+        for last in [caster, other] {
+            for answer in [None, Some("Counterspell"), Some("Mindbreak Trap")] {
+                compare_replay(game.clone(), |state, reload| {
+                    redirect(
+                        state,
+                        other,
+                        "Commandeer",
+                        recall,
+                        Target::Player(last),
+                        reload,
+                    );
+                    let [row, trigger] = state.stack.as_slice() else {
+                        panic!("expected Recall and Chandra's trigger");
+                    };
+                    assert_eq!((row.controller, trigger.controller), (other, caster));
+                    assert_eq!(snapshot(trigger), row);
+                    if let Some(answer) = answer {
+                        remove_original(state, caster, answer, recall);
+                        let ceased = state.objects.get(recall);
+                        assert_eq!(
+                            (ceased.zone, ceased.zone_change_count),
+                            (Zone::Stack, generation)
+                        );
+                        refuses_copy(&without_prepare_departure(state));
+                        checkpoint(state, reload);
+                    }
+                    copy_choice(
+                        state,
+                        chandra,
+                        recall,
+                        StackTargetContractV4::Player(last),
+                        None,
+                        reload,
+                    );
+                    let spells = if answer.is_none() { 2 } else { 1 };
+                    for player in [P0, P1] {
+                        let drawn = if player == last { 3 * spells } else { 0 };
+                        assert_eq!(
+                            state.players[player.index()].library.len(),
+                            libraries[player.index()] - drawn,
+                            "{player:?} after {answer:?}"
+                        );
+                    }
+                });
+            }
+        }
+    }
+}
+
+/// `state` without the one record that its prepared spell ceased to exist.
+fn without_prepare_departure(state: &GameState) -> GameState {
+    let mut saved = serde_json::to_value(state).unwrap();
+    let history = saved["engine"]["event_history"].as_array_mut().unwrap();
+    let events = history.len();
+    history.retain(|event| event.get("PrepareCopyCeasedV1").is_none());
+    assert_eq!(history.len() + 1, events);
+    serde_json::from_value(saved).unwrap()
+}
+
+#[test]
+fn issue1331_a_stolen_counterspell_is_copied_with_its_last_spell_target() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let (mut game, chandra) = with_chandra(caster);
+        let recall = put(&mut game, other, "Ancestral Recall", Zone::Hand);
+        pool(&mut game, other, &[ManaColor::U], 0);
+        act(&mut game, Action::Pass);
+        cast(&mut game, recall, &[Target::Player(other)]);
+        act(&mut game, Action::Pass);
+        let counter = put(&mut game, caster, "Counterspell", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::U; 2], 0);
+        cast(&mut game, counter, &[Target::Object(recall)]);
+        priority(&mut game);
+        let at_cast = game.stack[1].v4.target_contracts.clone();
+        let id = game.stack[1].v4.stack_item_id;
+        let bolt = put(&mut game, caster, "Lightning Bolt", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::R], 0);
+        cast(&mut game, bolt, &[Target::Player(other)]);
+        priority(&mut game);
+        let inherited = StackTargetContractV4::of_object(&game, bolt);
+        let library = game.players[other.index()].library.len();
+        act(&mut game, Action::Pass);
+        for (countered, replace) in [(false, false), (false, true), (true, false), (true, true)] {
+            compare_replay(game.clone(), |state, reload| {
+                redirect(
+                    state,
+                    other,
+                    "Commandeer",
+                    counter,
+                    Target::Object(bolt),
+                    reload,
+                );
+                assert_eq!(state.stack[1].controller, other);
+                assert_eq!(
+                    targeting_rows(state, id),
+                    [recall, bolt].map(Target::Object)
+                );
+                pass_until(state, |s| s.objects.get(bolt).zone == Zone::Graveyard);
+                if countered {
+                    counter_original(state, caster, counter);
+                    // The records show that Recall is not its last target.
+                    let mut stale = state.clone();
+                    let Some(EffectOp::CopySpellSnapshot { spell }) =
+                        &mut stale.stack.last_mut().unwrap().inline_effect
+                    else {
+                        panic!("missing Chandra trigger");
+                    };
+                    spell.targets = vec![Target::Object(recall)];
+                    spell.v4.target_contracts.clone_from(&at_cast);
+                    refuses_copy(&stale);
+                    checkpoint(state, reload);
+                }
+                copy_choice(
+                    state,
+                    chandra,
+                    counter,
+                    inherited,
+                    replace.then_some(Target::Object(recall)),
+                    reload,
+                );
+                assert_eq!(
+                    state.players[other.index()].library.len(),
+                    library - if replace { 0 } else { 3 }
+                );
+                assert_eq!(state.players[other.index()].life, 17);
+            });
+        }
+    }
+}
+
+#[test]
+fn issue1331_a_stolen_spell_turned_from_a_creature_to_a_player_is_copied() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let (mut game, chandra) = with_chandra(caster);
+        let elves = put(&mut game, other, "Llanowar Elves", Zone::Battlefield);
+        let bolt = put(&mut game, caster, "Lightning Bolt", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::R], 0);
+        cast(&mut game, bolt, &[Target::Object(elves)]);
+        priority(&mut game);
+        let id = game.stack[0].v4.stack_item_id;
+        act(&mut game, Action::Pass);
+        for (countered, replace) in [(false, false), (false, true), (true, false), (true, true)] {
+            compare_replay(game.clone(), |state, reload| {
+                redirect(
+                    state,
+                    other,
+                    "Commandeer",
+                    bolt,
+                    Target::Player(caster),
+                    reload,
+                );
+                // No record names a player, so the last one is the creature's.
+                assert_eq!(targeting_rows(state, id), [Target::Object(elves)]);
+                if countered {
+                    counter_original(state, caster, bolt);
+                    checkpoint(state, reload);
+                }
+                copy_choice(
+                    state,
+                    chandra,
+                    bolt,
+                    StackTargetContractV4::Player(caster),
+                    replace.then_some(Target::Object(elves)),
+                    reload,
+                );
+                let hits = i32::from(!countered) + i32::from(!replace);
+                assert_eq!(state.players[caster.index()].life, 20 - 3 * hits);
+                assert_eq!(state.players[other.index()].life, 20);
+                assert_eq!(
+                    state.objects.get(elves).zone,
+                    if replace {
+                        Zone::Graveyard
+                    } else {
+                        Zone::Battlefield
+                    }
+                );
+            });
+        }
+    }
+}
+
+#[test]
+fn issue1331_a_spell_that_changes_hands_again_is_copied_as_it_last_was() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let (game, chandra, bolt) = bolt_under_chandra(caster);
+        // The caster takes the spell back, and then loses it again.
+        for changes in [2, 3] {
+            for countered in [false, true] {
+                compare_replay(game.clone(), |state, reload| {
+                    let mut holder = caster;
+                    for _ in 0..changes {
+                        holder = holder.opponent();
+                        // The active player has priority after each change.
+                        if holder == other {
+                            act(state, Action::Pass);
+                        }
+                        redirect(
+                            state,
+                            holder,
+                            "Commandeer",
+                            bolt,
+                            Target::Player(holder.opponent()),
+                            reload,
+                        );
+                        let [row, trigger] = state.stack.as_slice() else {
+                            panic!("expected Bolt and Chandra's trigger");
+                        };
+                        assert_eq!((row.controller, trigger.controller), (holder, caster));
+                        assert_eq!(snapshot(trigger), row);
+                    }
+                    let last = holder.opponent();
+                    if countered {
+                        counter_original(state, caster, bolt);
+                        checkpoint(state, reload);
+                    }
+                    copy_choice(
+                        state,
+                        chandra,
+                        bolt,
+                        StackTargetContractV4::Player(last),
+                        None,
+                        reload,
+                    );
+                    let damage = if countered { 3 } else { 6 };
+                    assert_eq!(state.players[last.index()].life, 20 - damage);
+                    assert_eq!(state.players[holder.index()].life, 20);
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1331_a_stolen_spell_without_targets_is_copied() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let (mut game, _) = with_chandra(caster);
+        let ritual = put(&mut game, caster, "Dark Ritual", Zone::Hand);
+        pool(&mut game, caster, &[ManaColor::B], 0);
+        cast(&mut game, ritual, &[]);
+        priority(&mut game);
+        assert_eq!(snapshot(&game.stack[1]), &game.stack[0]);
+        act(&mut game, Action::Pass);
+        for countered in [false, true] {
+            compare_replay(game.clone(), |state, reload| {
+                commandeer(state, other, ritual, &[], reload);
+                let [row, trigger] = state.stack.as_slice() else {
+                    panic!("expected Dark Ritual and Chandra's trigger");
+                };
+                assert_eq!((row.controller, trigger.controller), (other, caster));
+                assert_eq!(snapshot(trigger), row);
+                if countered {
+                    counter_original(state, caster, ritual);
+                    checkpoint(state, reload);
+                }
+                pass_until(state, |s| s.stack.last().is_some_and(|row| row.is_copy));
+                let copy = state.stack.last().unwrap();
+                assert_eq!(copy.controller, caster);
+                assert!(copy.targets.is_empty());
+                let origin = state.objects.get(copy.source).spell_copy_origin.unwrap();
+                assert_eq!((origin.parent, origin.parent_controller), (ritual, other));
+                checkpoint(state, reload);
+                settled(state);
+                assert_eq!(mana(state, caster, ManaColor::B), 3);
+                assert_eq!(
+                    mana(state, other, ManaColor::B),
+                    if countered { 0 } else { 3 }
+                );
             });
         }
     }
