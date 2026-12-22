@@ -1,7 +1,7 @@
 //! Costs the automatic payment used to refuse although the player could pay.
 
 use super::*;
-use ManaColor::W;
+use ManaColor::{B, W};
 
 /// Answers the choice `source` is waiting on with `option`, in the game as
 /// played and in a copy saved and loaded at that choice.
@@ -178,6 +178,220 @@ fn issue1411_resolution_quotes_keep_academys_blue_grant_at_one_life() {
                     assert!(!game.objects.get(academy).tapped);
                 });
             }
+        }
+    }
+}
+
+/// Checks `plan` was offered for `cost` alone and as part of a spell.
+fn check_quotes(
+    cost: &mana::Cost,
+    actor: PlayerId,
+    game: &GameState,
+    creature: bool,
+    plan: Option<&mana::PaymentPlan>,
+) {
+    assert_eq!(
+        mana::can_pay_spell(cost, 0, actor, game, creature).as_ref(),
+        plan
+    );
+    assert_eq!(
+        mana::can_pay_combined_spell(&[cost], 0, actor, game, creature).as_ref(),
+        plan
+    );
+}
+
+#[test]
+fn issue1413_voidwalker_skips_the_swamp_that_leaves_no_room_for_another() {
+    for actor in [P0, P1] {
+        // How many Wild Growths each Swamp has, in payment order, and the
+        // two Swamps to tap at 252 and at 253 green.
+        for (growths, at_252, at_253) in [
+            ([2, 1, 1], [0, 1], [1, 2]),
+            ([1, 2, 1], [0, 1], [0, 2]),
+            ([1, 1, 2], [0, 1], [0, 1]),
+        ] {
+            let mut state = game(actor);
+            let swamps = growths.map(|_| put(&mut state, actor, "Swamp", Zone::Battlefield));
+            for (&swamp, count) in swamps.iter().zip(growths) {
+                for _ in 0..count {
+                    enchant_with_growth(&mut state, actor, swamp);
+                }
+            }
+            let walker = put(&mut state, actor, "Dauthi Voidwalker", Zone::Hand);
+            let cost = &CARD_DEFS[usize::from(state.objects.get(walker).card_def)].cost;
+            for (green, payers) in [(252, Some(at_252)), (253, Some(at_253)), (254, None)] {
+                state.players[actor.index()].mana_pool = [0, 0, 0, 0, green, 0];
+                from_priority(state.clone(), actor, |game, start| {
+                    let Some(payers) = payers else {
+                        check_quotes(cost, actor, game, true, None);
+                        assert!(!castable(game, walker));
+                        reject_tap(game, Action::CastSpell(walker));
+                        return;
+                    };
+                    let plan = mana::PaymentPlan {
+                        taps: payers.map(|index| (swamps[index], B)).to_vec(),
+                        ..Default::default()
+                    };
+                    check_quotes(cost, actor, game, true, Some(&plan));
+                    cast(game, walker, &[]);
+                    check_cast(game, walker, 2);
+                    let mut events = Vec::new();
+                    let mut total = green;
+                    for index in payers {
+                        events.extend([
+                            CommittedEvent::Tap {
+                                object: swamps[index],
+                            },
+                            added(actor, B),
+                            CommittedEvent::ManaAdded {
+                                player: actor,
+                                colors: vec![G; growths[index]],
+                            },
+                        ]);
+                        total += u8::try_from(growths[index]).unwrap();
+                    }
+                    assert_eq!(payment_events(game, start), events);
+                    for (index, &swamp) in swamps.iter().enumerate() {
+                        assert_eq!(game.objects.get(swamp).tapped, payers.contains(&index));
+                    }
+                    let paid = &game.players[actor.index()];
+                    assert_eq!(paid.mana_pool, [0, 0, 0, 0, total, 0]);
+                    assert!(paid.restricted_mana_pool.0.is_empty());
+                });
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1413_one_replicate_finds_the_only_three_islands_that_fit() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        put(
+            &mut state,
+            actor.opponent(),
+            "Yavimaya, Cradle of Growth",
+            Zone::Battlefield,
+        );
+        let islands = [(); 5].map(|()| put(&mut state, actor, "Island", Zone::Battlefield));
+        for island in [islands[0], islands[0], islands[3]] {
+            enchant_with_growth(&mut state, actor, island);
+        }
+        for (island, color) in [(islands[1], W), (islands[2], R), (islands[2], R)] {
+            enchant_with_sprawl(&mut state, actor, island, color);
+        }
+        let stream = put(&mut state, actor, "Stream of Thought", Zone::Hand);
+        let printed = &CARD_DEFS[usize::from(state.objects.get(stream).card_def)].cost;
+        let replicate = mtg_kernel::eternal_cards_v1::replicate_cost("Stream of Thought").unwrap();
+        let full = [255, 0, 2, 255, 255, 0];
+        state.players[actor.index()].mana_pool = full;
+        from_priority(state, actor, |game, start| {
+            // One white and one green pay the generic mana, then the two
+            // triggers put them back. Any other three Islands need more.
+            let plan = Some(mana::PaymentPlan {
+                taps: vec![(islands[1], U), (islands[3], U), (islands[4], U)],
+                pool_used: [1, 0, 0, 0, 1, 0],
+                tap_bonus_needs_wide_commit: true,
+                ..Default::default()
+            });
+            let total = mana::Cost {
+                pips: &[mana::Pip::Colored(U); 3],
+                ..replicate
+            };
+            assert_eq!(mana::can_pay_spell(&total, 0, actor, game, false), plan);
+            assert_eq!(
+                mana::can_pay_combined_spell(&[printed, &replicate], 0, actor, game, false),
+                plan
+            );
+            cast(game, stream, &[Target::Player(actor.opponent())]);
+            assert_eq!(
+                next(game),
+                Decision::ChooseEffectOption {
+                    player: actor,
+                    source: stream,
+                    option_count: 2,
+                }
+            );
+            reject_tap(game, Action::ChooseEffectOption(2));
+            let mut loaded = reload_mana_game(game);
+            for branch in [&mut *game, &mut loaded] {
+                act(branch, Action::ChooseEffectOption(1));
+                check_cast(branch, stream, 5);
+                assert_eq!(
+                    payment_events(branch, start),
+                    [
+                        CommittedEvent::Tap { object: islands[1] },
+                        added(actor, U),
+                        added(actor, W),
+                        CommittedEvent::Tap { object: islands[3] },
+                        added(actor, U),
+                        added(actor, G),
+                        CommittedEvent::Tap { object: islands[4] },
+                        added(actor, U),
+                    ]
+                );
+                assert_eq!(branch.players[actor.index()].mana_pool, full);
+            }
+            assert_eq!(*game, loaded);
+        });
+    }
+}
+
+#[test]
+fn issue1413_cruise_still_exiles_one_card_before_skipping_an_island() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let islands = [(); 6].map(|()| put(&mut state, actor, "Island", Zone::Battlefield));
+        enchant_with_growth(&mut state, actor, islands[0]);
+        let (academy, _) = add_academy_with_blue_sprawls(&mut state, actor, 3);
+        let cruise = put(&mut state, actor, "Treasure Cruise", Zone::Hand);
+        let fuel = ["Mountain", "Forest"].map(|name| put(&mut state, actor, name, Zone::Graveyard));
+        from_priority(state, actor, |game, _| {
+            // Without the first Island, Academy could pay three and leave
+            // room for its Sprawls. The payment with one exile came first.
+            cast(game, cruise, &[]);
+            check_cast_receipt(game, cruise, 7, true);
+            assert!(islands.iter().all(|&id| game.objects.get(id).tapped));
+            assert!(game.objects.get(academy).tapped);
+            assert_eq!(game.objects.get(fuel[0]).zone, Zone::Exile);
+            let paid = &game.players[actor.index()];
+            assert_eq!(paid.graveyard.as_slice(), &fuel[1..]);
+            assert_eq!(paid.mana_pool, [0, 3, 0, 0, 1, 0]);
+        });
+    }
+}
+
+#[test]
+fn issue1413_voidwalker_reaches_two_single_growths_past_many_double_ones() {
+    use mtg_kernel::state::ObjectLinkV4;
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let swamps = (0..102)
+            .map(|index| {
+                let swamp = put(&mut state, actor, "Swamp", Zone::Battlefield);
+                for _ in 0..if index < 100 { 2 } else { 1 } {
+                    let growth = put(&mut state, actor, "Wild Growth", Zone::Battlefield);
+                    let host = ObjectLinkV4 {
+                        object: swamp,
+                        zone_change_count: state.objects.get(swamp).zone_change_count,
+                    };
+                    state.objects.get_mut(growth).v4.attached_to = Some(host);
+                    state.objects.get_mut(swamp).attachments.push(growth);
+                }
+                swamp
+            })
+            .collect::<Vec<_>>();
+        let walker = put(&mut state, actor, "Dauthi Voidwalker", Zone::Hand);
+        for (green, payers) in [(251, [0, 1]), (253, [100, 101])] {
+            state.players[actor.index()].mana_pool = [0, 0, 0, 0, green, 0];
+            from_priority(state.clone(), actor, |game, _| {
+                cast(game, walker, &[]);
+                check_cast(game, walker, 2);
+                for (index, &swamp) in swamps.iter().enumerate() {
+                    assert_eq!(game.objects.get(swamp).tapped, payers.contains(&index));
+                }
+                assert_eq!(game.players[actor.index()].mana_pool, [0, 0, 0, 0, 255, 0]);
+            });
         }
     }
 }
