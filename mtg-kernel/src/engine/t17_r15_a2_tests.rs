@@ -524,6 +524,36 @@ mod eternal {
         );
     }
 
+    /// The same for a land the opponent controls by then. It returns before the
+    /// active player's own permanents untap.
+    #[test]
+    fn paradise_return_from_the_opponent_stops_before_the_next_permanent_untaps() {
+        let mut state = world(P0);
+        let island = put(&mut state, P0, "Island", Zone::Battlefield);
+        state.objects.get_mut(island).tapped = true;
+        let paradise = put(&mut state, P0, "Undiscovered Paradise", Zone::Battlefield);
+        issue_and_step_for_test(
+            &mut state,
+            Action::ActivateManaAbilityChoice(paradise, ManaColor::R),
+        )
+        .unwrap();
+        state.players[P0.index()]
+            .battlefield
+            .retain(|&object| object != paradise);
+        state.players[P1.index()].battlefield.push(paradise);
+        state.objects.get_mut(paradise).controller = P1;
+        pass_to_end_of_step(&mut state, Step::End, P1);
+        assert_eq!(state.objects.get(paradise).zone, Zone::Battlefield);
+
+        let (fit, crossed) = at_bound(&state, paradise, pass_and_advance, |event| {
+            moved(event, paradise, Zone::Battlefield, Zone::Hand)
+        });
+        assert!(fit.players[P0.index()].hand.contains(&paradise));
+        assert!(!fit.objects.get(island).tapped);
+        assert_eq!(crossed.objects.get(paradise).zone, Zone::Hand);
+        assert!(crossed.objects.get(island).tapped);
+    }
+
     #[test]
     fn discard_activation_sba_stops_before_publishing_the_ability() {
         let mut state = world(P0);

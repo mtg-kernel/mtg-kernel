@@ -53,6 +53,41 @@ fn empty_p2c_state_preserves_legacy_hash_input_and_json() {
     let mut populated_input = HashInput::default();
     eternal.hash(&mut populated_input);
     assert_ne!(legacy_input.0, populated_input.0);
+
+    // An older save's return, which names no player, hashes as before
+    // `paradise_return_players` existed, and that field is left out.
+    let old = &eternal.p2c;
+    let mut expected = HashInput::default();
+    b"premodern-p2c/v1".hash(&mut expected);
+    old.paradise_returns.hash(&mut expected);
+    old.petradon_exiled.hash(&mut expected);
+    old.life_lands.hash(&mut expected);
+    old.devourer_triggered.hash(&mut expected);
+    old.nishoba_batch.hash(&mut expected);
+    let mut found = HashInput::default();
+    old.hash(&mut found);
+    assert_eq!(found.0, expected.0);
+    let json = serde_json::to_value(old).unwrap();
+    assert!(json.get("paradise_return_players").is_none());
+
+    // A return that names the player is saved, and counts for the hash.
+    let link = old.paradise_returns[0];
+    let named = P2cStateV1 {
+        paradise_return_players: vec![(link, P1)],
+        ..Default::default()
+    };
+    let json = serde_json::to_value(&named).unwrap();
+    assert_eq!(serde_json::from_value::<P2cStateV1>(json).unwrap(), named);
+    let hash = |state: &P2cStateV1| {
+        let mut input = HashInput::default();
+        state.hash(&mut input);
+        input.0
+    };
+    let other = P2cStateV1 {
+        paradise_return_players: vec![(link, P0)],
+        ..Default::default()
+    };
+    assert_ne!(hash(&named), hash(&other));
 }
 
 fn id(name: &str) -> u16 {
@@ -1515,8 +1550,8 @@ mod revolt_counts_this_turns_untap_step {
     }
 
     /// A Paradise that wasn't tapped for mana stays, and one that Stasis holds
-    /// stays too. When that one returns later, it isn't counted, because the
-    /// history has an upkeep of its controller since they tapped it.
+    /// stays too. That one returns in the next untap step that happens, which is
+    /// on time (614.10a), so it counts in that turn.
     #[test]
     fn a_paradise_that_stays_is_no_departure() {
         for player in SEATS {
@@ -1547,7 +1582,7 @@ mod revolt_counts_this_turns_untap_step {
             assert!(!revolt(&state, player), "{player:?}: Stasis left last turn");
             to_upkeep_of(&mut state, player);
             assert!(hand_contains(&state, player, paradise));
-            assert!(!revolt(&state, player), "{player:?}: not proven");
+            assert!(revolt(&state, player), "{player:?}: it left this turn");
         }
     }
 
@@ -1654,8 +1689,16 @@ mod revolt_counts_this_turns_untap_step {
         player: PlayerId,
         before: impl Fn(&mut GameState, ObjectId),
     ) -> (GameState, ObjectId) {
+        exchanged_paradise_from(turn_of(player), before)
+    }
+
+    /// The same from the active player's main phase `state`.
+    fn exchanged_paradise_from(
+        mut state: GameState,
+        before: impl Fn(&mut GameState, ObjectId),
+    ) -> (GameState, ObjectId) {
+        let player = state.active_player;
         let other = player.opponent();
-        let mut state = turn_of(player);
         let raker = put(&mut state, other, "Glaring Fleshraker", Zone::Battlefield);
         // His +2 in this turn, so that he can use his -5 in the next one.
         let oko = put(&mut state, player, "Oko, Thief of Crowns", Zone::Hand);
@@ -1790,19 +1833,474 @@ mod revolt_counts_this_turns_untap_step {
         }
     }
 
+    /// The returns the game has recorded with the player who is due them.
+    fn due(state: &GameState) -> Vec<(ObjectId, PlayerId)> {
+        let eternal = state.eternal_v1.as_ref().unwrap();
+        let entries = &eternal.p2c.paradise_return_players;
+        entries
+            .iter()
+            .map(|(land, player)| (land.object, *player))
+            .collect()
+    }
+
+    /// The lands an earlier version recorded without the player.
+    fn unnamed(state: &GameState) -> Vec<ObjectId> {
+        let eternal = state.eternal_v1.as_ref().unwrap();
+        let entries = &eternal.p2c.paradise_returns;
+        entries.iter().map(|land| land.object).collect()
+    }
+
+    /// `state` as an earlier version saved it: its pending returns name no
+    /// player.
+    fn as_older_save(state: &GameState) -> GameState {
+        let mut json = serde_json::to_value(state).unwrap();
+        let p2c = json["eternal_v1"]["p2c"].as_object_mut().unwrap();
+        let named = p2c.remove("paradise_return_players").unwrap();
+        let lands = named.as_array().unwrap().iter();
+        let lands = lands.map(|entry| entry[0].clone()).collect::<Vec<_>>();
+        assert!(!lands.is_empty());
+        p2c.insert("paradise_returns".into(), lands.into());
+        let older: GameState = serde_json::from_value(json).unwrap();
+        assert!(due(&older).is_empty());
+        older
+    }
+
     /// Both players tap it, one before the exchange and one after. It returns
-    /// in the first untap step that is due.
+    /// in the first untap step that is due, and once: the other entry goes with
+    /// it. With an extra turn that is the opponent's.
     #[test]
     fn issue1616_a_paradise_both_players_tapped_returns_in_the_first_untap_step_due() {
+        for player in SEATS {
+            let other = player.opponent();
+            for extra in [false, true] {
+                let (mut state, paradise) = exchanged_paradise(player, tap_paradise);
+                to_upkeep_of(&mut state, other);
+                to_main_phase(&mut state);
+                tap_paradise(&mut state, paradise);
+                assert_eq!(due(&state), [(paradise, player), (paradise, other)]);
+                if extra {
+                    time_walk(&mut state, other);
+                }
+                for mut game in [state.clone(), reload(&state)] {
+                    let first = if extra { other } else { player };
+                    to_upkeep_of(&mut game, first);
+                    assert!(hand_contains(&game, player, paradise), "{player:?} {extra}");
+                    assert!(revolt(&game, other), "{other:?} controlled it");
+                    assert!(!revolt(&game, player), "{player:?} only owns it");
+                    assert!(due(&game).is_empty(), "{player:?} {extra}");
+                }
+            }
+        }
+    }
+
+    /// The player who tapped the land untaps it and taps it again. It is still
+    /// due in their next untap step.
+    #[test]
+    fn issue1616_tapping_a_paradise_twice_does_not_delay_its_return() {
+        for player in SEATS {
+            let mut state = turn_of(player);
+            let paradise = tapped_paradise(&mut state, player);
+            state.objects.get_mut(paradise).tapped = false;
+            tap_paradise(&mut state, paradise);
+            assert_eq!(due(&state), [(paradise, player)]);
+            for mut game in [state.clone(), reload(&state)] {
+                to_upkeep_of(&mut game, player.opponent());
+                assert_eq!(zone(&game, paradise), Zone::Battlefield);
+                to_upkeep_of(&mut game, player);
+                assert!(hand_contains(&game, player, paradise), "{player:?}");
+                assert!(due(&game).is_empty());
+            }
+        }
+    }
+
+    /// Paying for a spell automatically uses the land's own ability too.
+    #[test]
+    fn issue1616_an_automatic_payment_makes_a_paradise_return() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(player);
+            let paradise = put(
+                &mut state,
+                player,
+                "Undiscovered Paradise",
+                Zone::Battlefield,
+            );
+            let bolt = put(&mut state, player, "Lightning Bolt", Zone::Hand);
+            cast(&mut state, bolt, &[Target::Player(other)]);
+            settled(&mut state);
+            assert!(state.objects.get(paradise).tapped);
+            assert_eq!(due(&state), [(paradise, player)]);
+            take_control(&mut state, other, paradise);
+            for mut game in [state.clone(), reload(&state)] {
+                to_upkeep_of(&mut game, other);
+                assert_eq!(zone(&game, paradise), Zone::Battlefield, "{player:?}");
+                to_upkeep_of(&mut game, player);
+                assert!(hand_contains(&game, player, paradise), "{player:?}");
+                assert!(revolt(&game, other), "{other:?} controlled it");
+            }
+        }
+    }
+
+    /// An older save doesn't say who tapped the land. It plays on as in that
+    /// version: the land returns in its controller's next untap step, and
+    /// nothing records that it left in this turn.
+    #[test]
+    fn issue1616_an_older_saves_paradise_returns_as_before() {
+        for player in SEATS {
+            let other = player.opponent();
+            for exchanged in [false, true] {
+                let (state, paradise) = if exchanged {
+                    exchanged_paradise(player, tap_paradise)
+                } else {
+                    let mut state = turn_of(player);
+                    let paradise = tapped_paradise(&mut state, player);
+                    (state, paradise)
+                };
+                let older = as_older_save(&state);
+                assert_eq!(unnamed(&older), [paradise]);
+                for mut game in [older.clone(), reload(&older)] {
+                    to_upkeep_of(&mut game, other);
+                    if !exchanged {
+                        assert_eq!(zone(&game, paradise), Zone::Battlefield);
+                        to_upkeep_of(&mut game, player);
+                    }
+                    assert!(hand_contains(&game, player, paradise), "{player:?}");
+                    assert!(unnamed(&game).is_empty());
+                    for caster in SEATS {
+                        assert!(!revolt(&game, caster), "{player:?} {exchanged}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// A player taps the land of an older save again. The entry that names them
+    /// replaces the older one, and the land returns once, for them.
+    #[test]
+    fn issue1616_a_new_tap_replaces_an_older_saves_entry() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(player);
+            let paradise = tapped_paradise(&mut state, player);
+            let mut older = as_older_save(&state);
+            older.objects.get_mut(paradise).tapped = false;
+
+            // The same player taps it, then loses it. The older entry alone would
+            // return it in the opponent's untap step.
+            let mut state = older.clone();
+            tap_paradise(&mut state, paradise);
+            assert_eq!(due(&state), [(paradise, player)]);
+            assert!(unnamed(&state).is_empty());
+            take_control(&mut state, other, paradise);
+            for mut game in [state.clone(), reload(&state)] {
+                to_upkeep_of(&mut game, other);
+                assert_eq!(zone(&game, paradise), Zone::Battlefield, "{player:?}");
+                to_upkeep_of(&mut game, player);
+                assert!(hand_contains(&game, player, paradise), "{player:?}");
+                assert!(revolt(&game, other), "{other:?} controlled it");
+                assert!(due(&game).is_empty());
+            }
+
+            // The opponent gets it and taps it in the same turn, then loses it
+            // again. The older entry alone would return it in `player`'s step.
+            let mut state = older;
+            take_control(&mut state, other, paradise);
+            next(&mut state);
+            act(&mut state, Action::Pass);
+            tap_paradise(&mut state, paradise);
+            assert_eq!(due(&state), [(paradise, other)]);
+            assert!(unnamed(&state).is_empty());
+            take_control(&mut state, player, paradise);
+            for mut game in [state.clone(), reload(&state)] {
+                to_upkeep_of(&mut game, other);
+                assert!(hand_contains(&game, player, paradise), "{player:?}");
+                assert!(revolt(&game, player), "{player:?} controlled it");
+                assert!(due(&game).is_empty());
+            }
+        }
+    }
+
+    /// The land leaves before it is due. Both kinds of entry go at once, and
+    /// the land that comes back is a new permanent (400.7): it returns only if
+    /// it is tapped again.
+    #[test]
+    fn issue1616_a_paradise_that_left_has_nothing_to_return_from() {
+        for player in SEATS {
+            let other = player.opponent();
+            for older in [false, true] {
+                for tapped_again in [false, true] {
+                    let mut state = turn_of(player);
+                    let paradise = tapped_paradise(&mut state, player);
+                    if older {
+                        state = as_older_save(&state);
+                    }
+                    leaves(&mut state, paradise, Zone::Hand);
+                    assert!(due(&state).is_empty() && unnamed(&state).is_empty());
+                    leaves(&mut state, paradise, Zone::Battlefield);
+                    if tapped_again {
+                        tap_paradise(&mut state, paradise);
+                        assert_eq!(due(&state), [(paradise, player)]);
+                    }
+                    for mut game in [state.clone(), reload(&state)] {
+                        to_upkeep_of(&mut game, other);
+                        to_upkeep_of(&mut game, player);
+                        assert_eq!(
+                            hand_contains(&game, player, paradise),
+                            tapped_again,
+                            "{player:?}, older save: {older}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    /// Whether `caster`'s Samwise, cast in this upkeep, may return `card`: only
+    /// if it went from the battlefield to the graveyard this turn.
+    fn samwise_finds(state: &GameState, caster: PlayerId, card: ObjectId) -> bool {
+        assert_eq!(state.step, Step::Upkeep);
+        let mut game = reload(state);
+        let samwise = put(&mut game, caster, "Samwise the Stouthearted", Zone::Hand);
+        next(&mut game);
+        if game.active_player != caster {
+            act(&mut game, Action::Pass);
+        }
+        pool(&mut game, caster, &[ManaColor::W], 1);
+        cast(&mut game, samwise, &[]);
+        settle_with(&mut game, |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. }
+                if legal_targets.contains(&Target::Object(card)) =>
+            {
+                Action::ChooseTarget(Target::Object(card))
+            }
+            other => first_answer(other),
+        });
+        assert_eq!(zone(&game, samwise), Zone::Battlefield);
+        hand_contains(&game, caster, card)
+    }
+
+    /// Whether `caster` can cast Ravenous Trap for {0} in this upkeep once two
+    /// more cards of the opponent went to the graveyard: only if one did before.
+    fn trap_needs_two_more(state: &GameState, caster: PlayerId) -> bool {
+        assert_eq!(state.step, Step::Upkeep);
+        let mut game = reload(state);
+        for _ in 0..2 {
+            let owner = caster.opponent();
+            let card = put(&mut game, owner, "Mishra's Bauble", Zone::Battlefield);
+            leaves(&mut game, card, Zone::Graveyard);
+        }
+        let trap = put(&mut game, caster, "Ravenous Trap", Zone::Hand);
+        next(&mut game);
+        if game.active_player != caster {
+            act(&mut game, Action::Pass);
+        }
+        castable(&mut game, trap)
+    }
+
+    /// `player` taps an Undiscovered Paradise with their Wild Growth on it and
+    /// exchanges it. The opponent has an Undiscovered Paradise of their own,
+    /// which stands before or after it, and has not used that one yet. It is
+    /// `player`'s end step. Returns the exchanged land, the opponent's own and
+    /// Wild Growth.
+    fn two_paradises(player: PlayerId, own_first: bool) -> (GameState, [ObjectId; 3]) {
+        let other = player.opponent();
+        let add = |state: &mut GameState| {
+            put(state, other, "Undiscovered Paradise", Zone::Battlefield);
+        };
+        let mut start = turn_of(player);
+        if own_first {
+            add(&mut start);
+        }
+        let (mut state, exchanged) = exchanged_paradise_from(start, |state, paradise| {
+            let growth = put(state, player, "Wild Growth", Zone::Hand);
+            pool(state, player, &[ManaColor::G], 0);
+            cast(state, growth, &[Target::Object(paradise)]);
+            settled(state);
+            tap_paradise(state, paradise);
+        });
+        if !own_first {
+            add(&mut state);
+        }
+        let lands = controls(&state, other, "Undiscovered Paradise");
+        let own = lands.into_iter().find(|&land| land != exchanged).unwrap();
+        assert_eq!(own.0 < exchanged.0, own_first);
+        let growth = controls(&state, player, "Wild Growth")[0];
+        to_end_step_of(&mut state, player);
+        (state, [exchanged, own, growth])
+    }
+
+    /// The opponent taps `land` in `player`'s end step.
+    fn opponent_taps(state: &mut GameState, land: ObjectId) {
+        next(state);
+        act(state, Action::Pass);
+        assert_eq!(state.step, Step::End);
+        tap_paradise(state, land);
+    }
+
+    /// The opponent's own land returns in their untap step, and the exchanged
+    /// one stays with its Aura until the untap step of the player who tapped it.
+    /// So nothing `player` controlled has left in the opponent's turn, and the
+    /// Aura counts in `player`'s own.
+    #[test]
+    fn issue1616_one_paradises_return_does_not_count_an_aura_on_another() {
+        for player in SEATS {
+            let other = player.opponent();
+            for own_first in [false, true] {
+                let what = format!("{player:?}, own land first: {own_first}");
+                let (mut state, [exchanged, own, growth]) = two_paradises(player, own_first);
+                opponent_taps(&mut state, own);
+                for mut game in [state.clone(), reload(&state)] {
+                    to_upkeep_of(&mut game, other);
+                    assert!(hand_contains(&game, other, own), "{what}");
+                    assert!(revolt(&game, other), "{what}");
+                    for permanent in [exchanged, growth] {
+                        assert_eq!(zone(&game, permanent), Zone::Battlefield, "{what}");
+                    }
+                    assert!(!revolt(&game, player), "{what}");
+                    assert!(!samwise_finds(&game, player, growth), "{what}");
+                    assert!(!trap_needs_two_more(&game, other), "{what}");
+
+                    to_upkeep_of(&mut game, player);
+                    assert!(hand_contains(&game, player, exchanged), "{what}");
+                    assert_eq!(zone(&game, growth), Zone::Graveyard, "{what}");
+                    assert!(revolt(&game, other), "{what}: they controlled the land");
+                    assert!(revolt(&game, player), "{what}: their Aura left");
+                    assert!(samwise_finds(&game, player, growth), "{what}");
+                    assert!(trap_needs_two_more(&game, other), "{what}");
+                }
+            }
+        }
+    }
+
+    /// The same two lands, but the exchanged one was tapped in an older save, so
+    /// it still returns in the opponent's untap step. If their own land returns
+    /// in that step too, the game knows that this turn had begun, and counts
+    /// everything that left in it: both lands and the Aura, in either order. By
+    /// itself the older one still leaves no trace of when it left.
+    #[test]
+    fn issue1616_an_older_saves_return_counts_beside_one_that_is_due() {
+        for player in SEATS {
+            let other = player.opponent();
+            for own_first in [false, true] {
+                for tap_own in [false, true] {
+                    let what = format!("{player:?}, own first: {own_first}, tapped: {tap_own}");
+                    let (state, [exchanged, own, growth]) = two_paradises(player, own_first);
+                    let mut state = as_older_save(&state);
+                    if tap_own {
+                        opponent_taps(&mut state, own);
+                    }
+                    for mut game in [state.clone(), reload(&state)] {
+                        to_upkeep_of(&mut game, other);
+                        assert!(hand_contains(&game, player, exchanged), "{what}");
+                        assert_eq!(zone(&game, growth), Zone::Graveyard, "{what}");
+                        assert_eq!(hand_contains(&game, other, own), tap_own, "{what}");
+                        let left = [exchanged, own].map(|land| {
+                            game.engine.event_history.iter().position(|event| {
+                                matches!(event, CommittedEvent::ZoneChange {
+                                    object,
+                                    from: Zone::Battlefield,
+                                    ..
+                                } if *object == land)
+                            })
+                        });
+                        let began = CommittedEvent::LifeGainTurnBeganV1 {
+                            turn: game.turn,
+                            active_player: other,
+                        };
+                        let witness = game.engine.event_history.iter().position(|e| *e == began);
+                        assert_eq!(witness.is_some(), tap_own, "{what}");
+                        if let Some(witness) = witness {
+                            assert!(left.iter().flatten().all(|&at| witness < at), "{what}");
+                        }
+                        for caster in SEATS {
+                            assert_eq!(revolt(&game, caster), tap_own, "{what}: {caster:?}");
+                        }
+                        assert_eq!(samwise_finds(&game, player, growth), tap_own, "{what}");
+                        assert_eq!(trap_needs_two_more(&game, other), tap_own, "{what}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Stasis skips the untap step the exchanged land was due in. It waits for
+    /// the next one of the player who tapped it, not of its controller.
+    #[test]
+    fn issue1616_an_exchanged_paradise_waits_for_a_skipped_untap_step() {
+        for player in SEATS {
+            let other = player.opponent();
+            let (mut state, paradise) = exchanged_paradise(player, tap_paradise);
+            let stasis = put(&mut state, player, "Stasis", Zone::Battlefield);
+            for mut game in [state.clone(), reload(&state)] {
+                for active in [other, player, other] {
+                    to_upkeep_of(&mut game, active);
+                    assert_eq!(zone(&game, paradise), Zone::Battlefield, "{player:?}");
+                    assert_eq!(due(&game), [(paradise, player)]);
+                }
+                // Its upkeep cost wasn't paid.
+                assert_eq!(zone(&game, stasis), Zone::Graveyard);
+                to_upkeep_of(&mut game, player);
+                assert!(hand_contains(&game, player, paradise), "{player:?}");
+                assert!(revolt(&game, other), "{other:?} controlled it");
+            }
+        }
+    }
+
+    /// `by` makes `land` an artifact with Liquimetal Coating, and their Vision
+    /// Charm phases it out.
+    fn phases_out(state: &mut GameState, by: PlayerId, land: ObjectId) {
+        coat(state, by, land);
+        let charm = put(state, by, "Vision Charm", Zone::Hand);
+        pool(state, by, &[ManaColor::U], 0);
+        next(state);
+        act(state, Action::CastSpell(charm));
+        // "Target artifact phases out."
+        act(state, Action::ChooseSpellMode(2));
+        choose_target(state, Target::Object(land));
+        settled(state);
+        assert_eq!(zone(state, land), Zone::Command);
+    }
+
+    /// The land phases in during the untap step it is due in, before anything
+    /// untaps (502.1), so it returns in that same step.
+    #[test]
+    fn issue1616_a_paradise_that_phases_in_when_it_is_due_returns() {
+        for player in SEATS {
+            let mut state = turn_of(player);
+            let paradise = tapped_paradise(&mut state, player);
+            phases_out(&mut state, player, paradise);
+            for mut game in [state.clone(), reload(&state)] {
+                to_upkeep_of(&mut game, player.opponent());
+                assert_eq!(zone(&game, paradise), Zone::Command);
+                assert_eq!(due(&game), [(paradise, player)]);
+                to_upkeep_of(&mut game, player);
+                assert!(hand_contains(&game, player, paradise), "{player:?}");
+                assert!(revolt(&game, player), "{player:?}");
+            }
+        }
+    }
+
+    /// Both players tapped it, and it is phased out in the untap step of the
+    /// one who is due first. Only that return is gone: it still returns in the
+    /// other's, in which it has phased in.
+    #[test]
+    fn issue1616_a_phased_out_paradise_still_returns_to_the_other_player_due() {
         for player in SEATS {
             let other = player.opponent();
             let (mut state, paradise) = exchanged_paradise(player, tap_paradise);
             to_upkeep_of(&mut state, other);
             to_main_phase(&mut state);
             tap_paradise(&mut state, paradise);
-            to_upkeep_of(&mut state, player);
-            assert!(hand_contains(&state, player, paradise), "{player:?}");
-            assert!(revolt(&state, other), "{other:?} controlled it");
+            phases_out(&mut state, other, paradise);
+            for mut game in [state.clone(), reload(&state)] {
+                to_upkeep_of(&mut game, player);
+                assert_eq!(zone(&game, paradise), Zone::Command, "{player:?}");
+                assert_eq!(due(&game), [(paradise, other)]);
+                assert!(!revolt(&game, other), "{player:?}: nothing left");
+                to_upkeep_of(&mut game, other);
+                assert!(hand_contains(&game, player, paradise), "{player:?}");
+                assert!(revolt(&game, other), "{other:?} controlled it");
+            }
         }
     }
 
@@ -1867,16 +2365,7 @@ mod revolt_counts_this_turns_untap_step {
             to_upkeep_of(&mut state, other);
             to_main_phase(&mut state);
             take_control(&mut state, other, paradise);
-            coat(&mut state, other, paradise);
-            let charm = put(&mut state, other, "Vision Charm", Zone::Hand);
-            pool(&mut state, other, &[ManaColor::U], 0);
-            next(&mut state);
-            act(&mut state, Action::CastSpell(charm));
-            // "Target artifact phases out."
-            act(&mut state, Action::ChooseSpellMode(2));
-            choose_target(&mut state, Target::Object(paradise));
-            settled(&mut state);
-            assert_eq!(zone(&state, paradise), Zone::Command);
+            phases_out(&mut state, other, paradise);
             for mut game in [state.clone(), reload(&state)] {
                 to_upkeep_of(&mut game, player);
                 assert_eq!(zone(&game, paradise), Zone::Command, "{player:?}");
@@ -1976,9 +2465,9 @@ mod revolt_counts_this_turns_untap_step {
         (state, paradises)
     }
 
-    /// Each land that returns has its own witness that the turn has begun,
-    /// directly before it. The ledger's record comes after both and is the one
-    /// the ledger reads.
+    /// One witness that the turn has begun stands directly before the first
+    /// land that returns. The ledger's record comes after both and is the one the
+    /// ledger reads.
     #[test]
     fn two_paradises_count_with_and_without_the_life_gain_ledger() {
         for player in SEATS {
@@ -2004,7 +2493,8 @@ mod revolt_counts_this_turns_untap_step {
                     };
                     history.iter().position(returned).unwrap()
                 };
-                let mut expected = paradises.map(|paradise| left(paradise) - 1).to_vec();
+                let first = paradises.map(left).into_iter().min().unwrap();
+                let mut expected = vec![first - 1];
                 if let Some(ledger) = &state.life_gain_turn_v1 {
                     assert!(expected.iter().all(|&at| at < ledger.history_index));
                     expected.push(ledger.history_index);
@@ -2035,7 +2525,7 @@ mod revolt_counts_this_turns_untap_step {
                 removed.push(at - 1);
             }
         }
-        assert_eq!(removed.len(), 2);
+        assert_eq!(removed.len(), 1);
         let mut older: GameState = serde_json::from_value(json).unwrap();
         if let Some(ledger) = older.life_gain_turn_v1.as_mut() {
             assert!(removed.iter().all(|&at| at < ledger.history_index));

@@ -5282,15 +5282,18 @@ fn the_open_item_leaves_every_other_batch_alone() {
 /// games with a first-life-gain ledger had this event in their history before.
 #[cfg(feature = "eternal-fixtures")]
 mod paradise_return_witness {
-    use super::{copy_game_starting, hand_card, import_and_resume, token_input, EXPORT_MODES};
+    use super::{
+        copy_game_starting, hand_card, import_and_resume, token_input, PayloadV1, EXPORT_MODES,
+    };
     use crate::card_def::card_id_by_name;
     use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::eternal_cards_v1::permanent_left_battlefield_this_turn;
+    use crate::eternal_premodern_p2c_v1::statics::{begin_due_returns, return_at_untap};
     use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
     use crate::ids::{ObjectId, PlayerId};
     use crate::life_gain_turn_v1::{initialize_full_pool, positive_gain_consumed};
     use crate::mana::ManaColor;
-    use crate::state::{GameState, Step, Zone};
+    use crate::state::{GameState, Step, Target, Zone};
 
     const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 
@@ -5318,9 +5321,14 @@ mod paradise_return_witness {
 
     /// Passes until `player`'s next upkeep.
     fn to_next_upkeep(state: &mut GameState, player: PlayerId) {
+        play_to(state, player, Step::Upkeep);
+    }
+
+    /// Passes until `step` of `player`'s turn.
+    fn play_to(state: &mut GameState, player: PlayerId, step: Step) {
         for _ in 0..200 {
             let decision = advance_until_decision(state);
-            if state.active_player == player && state.step == Step::Upkeep {
+            if state.active_player == player && state.step == step {
                 return;
             }
             let action = match decision {
@@ -5330,7 +5338,7 @@ mod paradise_return_witness {
             };
             issue_and_step_for_test(state, action).unwrap();
         }
-        panic!("no upkeep");
+        panic!("no such step");
     }
 
     fn restored(state: &GameState) -> GameState {
@@ -5377,6 +5385,117 @@ mod paradise_return_witness {
         }
     }
 
+    /// `player` animates their Undiscovered Paradise with Life and taps it.
+    /// With `stolen` the opponent takes it with Dominate, X being 0. With
+    /// `phased` it phases out. It is the opponent's end step, so `player`'s
+    /// untap step comes next.
+    fn pending(player: PlayerId, stolen: bool, phased: bool) -> (GameState, [Vec<u16>; 2]) {
+        let id = |name: &str| card_id_by_name(name).unwrap();
+        let other = player.opponent();
+        let mut lists = [vec![id("Island"); 9], vec![id("Island"); 9]];
+        lists[player.index()][0] = id("Undiscovered Paradise");
+        lists[player.index()][1] = id("Life // Death");
+        lists[other.index()][0] = id("Dominate");
+        let mut state = copy_game_starting(&lists, &[player, player, other], player);
+        let act = |state: &mut GameState, action: Action| {
+            advance_until_decision(state);
+            issue_and_step_for_test(state, action.clone())
+                .unwrap_or_else(|error| panic!("{action:?}: {error}"));
+        };
+        let paradise = hand_card(&state, player, id("Undiscovered Paradise"));
+        act(&mut state, Action::PlayLand(paradise));
+        let life = hand_card(&state, player, id("Life // Death"));
+        state.players[player.index()].mana_pool[ManaColor::G.pool_index()] = 1;
+        act(&mut state, Action::CastSpell(life));
+        for _ in 0..8 {
+            match advance_until_decision(&mut state) {
+                Decision::ChooseSpellMode { .. } => act(&mut state, Action::ChooseSpellMode(0)),
+                Decision::ChooseCastMode { options, .. } => {
+                    act(&mut state, Action::ChooseCastMode(options[0]));
+                }
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+                Decision::CastSpellOrPass { .. } => act(&mut state, Action::Pass),
+                other => panic!("unexpected decision: {other:?}"),
+            }
+        }
+        assert_eq!(state.objects.get(life).zone, Zone::Graveyard);
+        act(
+            &mut state,
+            Action::ActivateManaAbilityChoice(paradise, ManaColor::R),
+        );
+        if stolen {
+            let dominate = hand_card(&state, other, id("Dominate"));
+            act(&mut state, Action::Pass);
+            state.players[other.index()].mana_pool[ManaColor::U.pool_index()] = 2;
+            state.players[other.index()].mana_pool[ManaColor::C.pool_index()] = 1;
+            act(&mut state, Action::CastSpell(dominate));
+            act(&mut state, Action::ChooseTarget(Target::Object(paradise)));
+            super::pass_until_stack_empty(&mut state);
+            assert_eq!(state.objects.get(dominate).zone, Zone::Graveyard);
+        }
+        let controller = if stolen { other } else { player };
+        assert_eq!(state.objects.get(paradise).controller, controller);
+        play_to(&mut state, other, Step::End);
+        if phased {
+            crate::eternal_e5a_v1::phasing::phase_out(&mut state, paradise);
+            assert!(crate::state::object_is_phased_out(&state, paradise));
+        }
+        advance_until_decision(&mut state);
+        (state, lists)
+    }
+
+    /// #1616: both players' exports carry a return that is still due and who is
+    /// due it, also while the opponent controls the land or it is phased out.
+    /// The imported game plays on to the untap step like the original.
+    #[test]
+    fn both_views_export_while_a_paradise_is_due() {
+        let paradise = card_id_by_name("Undiscovered Paradise").unwrap();
+        let outcome = |mut game: GameState, player: PlayerId| {
+            to_next_upkeep(&mut game, player);
+            let there = game.objects.iter().any(|(_, object)| {
+                object.card_def == paradise
+                    && matches!(object.zone, Zone::Battlefield | Zone::Command)
+            });
+            let left = SEATS.map(|seat| permanent_left_battlefield_this_turn(&game, seat));
+            let eternal = game.eternal_v1.as_ref().unwrap();
+            assert!(eternal.p2c.paradise_return_players.is_empty());
+            (there, left)
+        };
+        let template = super::import_template();
+        for player in SEATS {
+            for (stolen, phased) in [(false, false), (false, true), (true, false), (true, true)] {
+                let what = format!("{player:?}, stolen {stolen}, phased {phased}");
+                let (state, lists) = pending(player, stolen, phased);
+                // The opponent's land that is phased out isn't there to return.
+                let stays = stolen && phased;
+                let controller = if stolen { player.opponent() } else { player };
+                let expected = (stays, SEATS.map(|seat| !stays && seat == controller));
+                assert_eq!(outcome(state.clone(), player), expected, "{what}");
+                assert_eq!(outcome(restored(&state), player), expected, "{what}");
+                for (mode, export) in EXPORT_MODES {
+                    for viewer in SEATS {
+                        let at = format!("{what}, {mode}, viewer {viewer:?}");
+                        let exported = export(&token_input(&state, viewer, &lists))
+                            .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                        let due = |game: &GameState| {
+                            let eternal = game.eternal_v1.as_ref().unwrap();
+                            let entries = &eternal.p2c.paradise_return_players;
+                            entries.iter().map(|entry| entry.1).collect::<Vec<_>>()
+                        };
+                        assert_eq!(due(&exported.state), [player], "{at}");
+                        let payload =
+                            PayloadV1::new(&exported, &template, viewer, 0).expect("a payload");
+                        let imported = PayloadV1::from_bytes(&payload.to_bytes())
+                            .and_then(|payload| payload.import())
+                            .unwrap_or_else(|error| panic!("{at}: {error}"));
+                        let game = imported.game_state().clone();
+                        assert_eq!(outcome(game, player), expected, "{at}");
+                    }
+                }
+            }
+        }
+    }
+
     /// The witness is no step and no trigger sees it: apart from it, the land
     /// returns like any other permanent.
     #[test]
@@ -5384,10 +5503,9 @@ mod paradise_return_witness {
         for player in SEATS {
             let (state, _, paradise) = tapped(player, false);
             let mut returned = state.clone();
-            assert!(crate::eternal_premodern_p2c_v1::statics::return_at_untap(
-                &mut returned,
-                paradise
-            ));
+            let own = begin_due_returns(&mut returned);
+            assert!(own.is_empty(), "it returns with their own permanents");
+            assert!(return_at_untap(&mut returned, paradise));
             let mut bounced = state.clone();
             propose_and_commit(
                 &mut bounced,
