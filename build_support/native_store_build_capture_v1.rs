@@ -10,9 +10,7 @@ use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fmt;
-#[cfg(any(not(test), windows))]
 use std::fs;
-#[cfg(any(not(test), windows))]
 use std::path::{Path, PathBuf};
 
 const PRODUCTION_FEATURE_NAME_V1: &str = "native-training-store-v2-production";
@@ -680,7 +678,6 @@ fn validate_git_reference_v1(reference: &str) -> CaptureResultV1<()> {
     Ok(())
 }
 
-#[cfg(not(test))]
 fn canonical_directory_v1(path: &Path, code: &'static str) -> CaptureResultV1<PathBuf> {
     let canonical = fs::canonicalize(path).map_err(|_| capture_error(code))?;
     if !fs::metadata(&canonical)
@@ -692,7 +689,6 @@ fn canonical_directory_v1(path: &Path, code: &'static str) -> CaptureResultV1<Pa
     Ok(canonical)
 }
 
-#[cfg(not(test))]
 fn resolve_git_directories_v1(repo_root: &Path) -> CaptureResultV1<(PathBuf, PathBuf)> {
     let marker = repo_root.join(".git");
     let metadata =
@@ -737,8 +733,7 @@ fn resolve_git_directories_v1(repo_root: &Path) -> CaptureResultV1<(PathBuf, Pat
     Ok((git_dir, common_dir))
 }
 
-#[cfg(not(test))]
-fn emit_git_identity_rerun_inputs_v1(repo_root: &Path) -> CaptureResultV1<()> {
+fn git_identity_rerun_inputs_v1(repo_root: &Path) -> CaptureResultV1<Vec<PathBuf>> {
     let marker = repo_root.join(".git");
     let (git_dir, common_dir) = resolve_git_directories_v1(repo_root)?;
     let head_path = git_dir.join("HEAD");
@@ -746,23 +741,36 @@ fn emit_git_identity_rerun_inputs_v1(repo_root: &Path) -> CaptureResultV1<()> {
         fs::read(&head_path).map_err(|_| capture_error("native_store_git_head_read_failed"))?;
     let head = parse_git_control_line_v1(&head_bytes, None, "native_store_git_head_invalid")?;
 
-    for path in [
+    // Cargo treats missing paths as always stale and scans directories recursively.
+    // Watch a worktree's .git pointer, never the entire .git directory.
+    let mut inputs: Vec<_> = [
         marker,
         head_path,
         git_dir.join("index"),
         git_dir.join("commondir"),
         common_dir.join("packed-refs"),
-    ] {
-        println!("cargo:rerun-if-changed={}", path.display());
-    }
+    ]
+    .into_iter()
+    .filter(|path| path.is_file())
+    .collect();
     if let Some(reference) = head.strip_prefix("ref: ") {
         validate_git_reference_v1(reference)?;
-        println!(
-            "cargo:rerun-if-changed={}",
-            common_dir.join(reference).display()
-        );
+        // A packed branch can acquire a loose ref without changing packed-refs
+        // or HEAD. Watch the closest existing parent even if reflogs are off.
+        let loose = common_dir.join(reference);
+        if let Some(path) = loose.ancestors().find(|path| path.exists()) {
+            inputs.push(path.to_owned());
+        }
     } else if !is_lower_hex(head, 40) {
         return Err(capture_error("native_store_git_head_detached_invalid"));
+    }
+    Ok(inputs)
+}
+
+#[cfg(not(test))]
+fn emit_git_identity_rerun_inputs_v1(repo_root: &Path) -> CaptureResultV1<()> {
+    for path in git_identity_rerun_inputs_v1(repo_root)? {
+        println!("cargo:rerun-if-changed={}", path.display());
     }
     Ok(())
 }
@@ -1494,6 +1502,94 @@ a_b = []
         ] {
             assert!(validate_git_reference_v1(invalid).is_err());
         }
+    }
+
+    #[test]
+    fn git_rerun_inputs_follow_loose_packed_detached_and_linked_heads() {
+        use std::process::Command;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        fn git(root: &Path, args: &[&str]) {
+            let output = Command::new("git")
+                .current_dir(root)
+                .args([
+                    "--no-optional-locks",
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test",
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "core.logAllRefUpdates=false",
+                    "-c",
+                    "maintenance.auto=false",
+                ])
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{args:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+
+        fn check_change(root: &Path, watched: &Path, args: &[&str]) {
+            let inputs = git_identity_rerun_inputs_v1(root).unwrap();
+            assert!(inputs.iter().all(|path| path.exists()));
+            assert!(inputs.iter().all(|path| path.is_file() || path == watched));
+            assert!(inputs.iter().any(|path| path == watched), "{inputs:?}");
+            let before = fs::metadata(watched).unwrap().modified().unwrap();
+            // Separate consecutive Git writes on filesystems with coarse clock ticks.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            git(root, args);
+            assert!(
+                !watched.exists() || fs::metadata(watched).unwrap().modified().unwrap() > before,
+                "{args:?} did not invalidate {watched:?}"
+            );
+        }
+
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let temp = std::env::temp_dir().join(format!("store-git-{}-{nonce}", std::process::id()));
+        let root = temp.join("main");
+        fs::create_dir_all(&root).unwrap();
+        git(&root, &["init", "--initial-branch=main"]);
+        let commit = ["commit", "--allow-empty", "-m", "fixture"];
+        git(&root, &commit);
+        let common = fs::canonicalize(root.join(".git")).unwrap();
+        let branch = common.join("refs/heads/main");
+        let head = common.join("HEAD");
+        assert!(!common.join("packed-refs").exists());
+        check_change(&root, &branch, &commit);
+        check_change(&root, &branch, &["pack-refs", "--all"]);
+        assert!(!branch.exists());
+        assert!(git_identity_rerun_inputs_v1(&root)
+            .unwrap()
+            .contains(&common.join("packed-refs")));
+        check_change(
+            &root,
+            &common.join("refs/heads"),
+            &["reset", "--soft", "HEAD^"],
+        );
+        check_change(&root, &head, &["checkout", "-b", "other"]);
+        check_change(&root, &head, &["checkout", "--detach"]);
+        check_change(&root, &head, &commit);
+
+        git(&root, &["worktree", "add", "-b", "linked", "../linked"]);
+        let linked = temp.join("linked");
+        let (private, shared) = resolve_git_directories_v1(&linked).unwrap();
+        assert_eq!(shared, common);
+        let inputs = git_identity_rerun_inputs_v1(&linked).unwrap();
+        assert!(inputs.contains(&linked.join(".git")));
+        assert!(inputs.contains(&private.join("commondir")));
+        assert!(inputs.contains(&private.join("HEAD")));
+        assert!(inputs.contains(&private.join("index")));
+        check_change(&linked, &shared.join("refs/heads/linked"), &commit);
+        fs::remove_dir_all(temp).unwrap();
     }
 
     #[test]

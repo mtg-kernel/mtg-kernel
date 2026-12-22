@@ -31,6 +31,20 @@ fn anytarget_recipient_scope_matches_catalog_precedence_and_existing_order() {
             }
         }
     }
+    // Eternal builds also put a True Believer on each side: "You have shroud."
+    // Nobody can target that player, not even the player themself.
+    let shrouded = |player: PlayerId| {
+        state.players[player.index()].battlefield.iter().any(|&id| {
+            card_def::CARD_DEFS[usize::from(state.objects.get(id).card_def)].name == "True Believer"
+        })
+    };
+    for player in [PlayerId::P0, PlayerId::P1] {
+        assert_eq!(
+            shrouded(player),
+            cfg!(feature = "eternal-fixtures"),
+            "only the Eternal catalog has True Believer"
+        );
+    }
     for actor in [PlayerId::P0, PlayerId::P1] {
         let offered = legal_targets_for_controller(TargetSpec::AnyTarget, &[], actor, &state);
         // Account for existing object and player hexproof in every feature configuration.
@@ -39,8 +53,11 @@ fn anytarget_recipient_scope_matches_catalog_precedence_and_existing_order() {
             .copied()
             .filter(|target| match target {
                 Target::Player(player) => {
-                    *player == actor
-                        || !crate::crystal_barricade_v1::controller_has_hexproof(&state, *player)
+                    !shrouded(*player)
+                        && (*player == actor
+                            || !crate::crystal_barricade_v1::controller_has_hexproof(
+                                &state, *player,
+                            ))
                 }
                 Target::StackItem(_) => false,
                 Target::Object(object) => {

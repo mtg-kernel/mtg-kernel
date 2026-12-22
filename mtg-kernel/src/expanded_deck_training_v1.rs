@@ -14833,6 +14833,10 @@ pub(crate) mod tests {
     /// tensors and arithmetic are V4's, so the state equals the V4 sibling's
     /// pinned state bit for bit.
     #[test]
+    #[cfg_attr(
+        feature = "limited-fdn-fixtures",
+        ignore = "pins games of the default catalog (#1171)"
+    )]
     fn flat_v7_training_without_london_equals_v4_and_resumes_as_v7() {
         use crate::native_flat_tensorizer_v7::{
             FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7,
@@ -16353,6 +16357,10 @@ pub(crate) mod tests {
     /// telemetry. Control, reverse and forward start from the same source and
     /// trajectory; seed entries that do not match the batch are refused.
     #[test]
+    #[cfg_attr(
+        feature = "limited-fdn-fixtures",
+        ignore = "pins games of the default catalog (#1171)"
+    )]
     fn line_b_teacher_update_publishes_packet_and_telemetry() {
         assert_line_b_teacher_update_v1("cpu", ExpandedUpdateBackendV1::Cpu);
     }
