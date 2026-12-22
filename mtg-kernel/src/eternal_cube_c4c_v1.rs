@@ -58,9 +58,11 @@
 #![cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 
 use crate::card_def::{CardType, DynamicValueDef, TargetSpec, CARD_DEFS};
+use crate::copy_entry_v1::ProvenanceV1;
 use crate::effect::{EffectContinuation, EffectFrame, EffectOp, ExecCtx, ObjectRef, PlayerRef};
 use crate::eternal_cards_v1::EternalOpV1;
 use crate::event::{self, CommittedEvent, ProposedEvent};
+use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
@@ -559,32 +561,43 @@ pub(crate) fn observes_attacks(state: &GameState) -> bool {
         .is_some()
 }
 
-/// Whether a copy effect gives the battlefield permanent `object` its current
-/// characteristics.
-fn is_copy_now(state: &GameState, object: ObjectId) -> bool {
-    crate::standard_cards_v1::active_aegis_copy(state, object)
-        || crate::eternal_vintage_v1::active_copy(state, object)
-        || crate::eternal_legacy_e7a_v1::active_copy(state, object)
-        || crate::eternal_cube_c8b_v1::active_copy(state, object)
-        || crate::eternal_cube_c8c_v1::active_copy(state, object)
-}
-
-/// Whether an Iron Man Armor that lost its printed abilities keeps the bonus
-/// its animation gave it: the animation is newer than the removal (613.7).
-/// The comparison uses the Armor's own timestamp, because `animation` can
-/// return a later Zoetic Glyph's. A copy of the Armor is left out: its
-/// timestamp can belong to the animation of the card it was before.
+/// Whether a permanent that shows Iron Man Armor and lost its printed
+/// abilities keeps the bonus of its animation: the animation is newer than
+/// the removal (613.7) and was the Armor's own. Its timestamp alone doesn't
+/// say whose animation it was, because a copy effect can change the card
+/// afterwards. The animation's record in the history does. Without a record
+/// there is no bonus.
 fn armor_bonus_outlasts_removal(state: &GameState, object: ObjectId) -> bool {
-    def_name(state, object) == Some(IRON_MAN_ARMOR)
-        && !is_copy_now(state, object)
-        && state.objects.try_get(object).is_some_and(|live| {
-            live.v4.face_down_v1.is_none()
-                && live.v4.animation_timestamp.is_some_and(|timestamp| {
-                    crate::continuous_characteristics_v1::granted_ability_survives(
-                        state, object, timestamp,
-                    )
-                })
-        })
+    if def_name(state, object) != Some(IRON_MAN_ARMOR) {
+        return false;
+    }
+    let live = state.objects.get(object);
+    let Some(timestamp) = live.v4.animation_timestamp else {
+        return false;
+    };
+    let armor = link_of(state, object);
+    live.v4.face_down_v1.is_none()
+        && crate::continuous_characteristics_v1::granted_ability_survives(state, object, timestamp)
+        && state
+            .engine
+            .event_history
+            .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
+            .any(|(_, event)| {
+                let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+                    return false;
+                };
+                matches!(
+                    journal.as_ref(),
+                    ProvenanceV1::LandAnimated {
+                        host,
+                        card_def,
+                        animation_timestamp,
+                        ..
+                    } if *host == armor
+                        && *card_def == live.card_def
+                        && *animation_timestamp == timestamp
+                )
+            })
 }
 
 /// The "+1/+1 for each artifact and/or enchantment you control" of a
