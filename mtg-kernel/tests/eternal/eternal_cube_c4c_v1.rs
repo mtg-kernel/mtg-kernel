@@ -2562,6 +2562,321 @@ fn issue1574_without_a_record_the_armor_gets_no_bonus_after_a_removal() {
     });
 }
 
+// #1574: games saved before the fix, in the middle of a decision that depends
+// on the Armor's size.
+
+/// Saves the game with another card in the last record of an animation, and
+/// loads it. While the record names another card, the Armor has the size that
+/// it had before #1574. Played like that and saved with its own name again,
+/// the game is the one that a build from before #1574 saves.
+fn issue1574_reload_with_recorded_card(state: &mut GameState, name: &str) {
+    let mut save = serde_json::to_value(&*state).unwrap();
+    let record = save["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .rev()
+        .find_map(|event| {
+            event
+                .get_mut("CopyEntryProvenanceV1")?
+                .get_mut("journal")?
+                .get_mut("LandAnimated")
+        })
+        .expect("the animation was recorded");
+    record["card_def"] = id(name).into();
+    *state = serde_json::from_value(save).unwrap();
+}
+
+/// The animated Armor has its new size, or with `older` the 1/1 from
+/// Warleader's Call alone.
+fn issue1574_set_age(state: &mut GameState, armor: ObjectId, size: i32, older: bool) {
+    assert_eq!(power_toughness(state, armor), (size, size));
+    if older {
+        issue1574_reload_with_recorded_card(state, "Mishra's Factory");
+        assert_eq!(power_toughness(state, armor), (1, 1));
+    }
+}
+
+/// Passes once if the other player has priority.
+fn issue1574_priority(state: &mut GameState, player: PlayerId) {
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    if state.priority_player != player {
+        act(state, Action::Pass);
+        assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    }
+    assert_eq!(state.priority_player, player);
+}
+
+/// The loaded game stops before `answer` counts. The error names `source` or
+/// nothing.
+fn issue1574_assert_stops(state: &mut GameState, source: ObjectId, answer: Action) {
+    assert!(engine::step(&mut state.clone(), answer.clone()).is_err());
+    match engine::advance_until_decision(state) {
+        Decision::Halted {
+            mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+            source: named,
+        } => assert!([ObjectId(0), source].contains(&named), "{named:?}"),
+        other => panic!("expected a stop, got {other:?}"),
+    }
+    assert!(engine::step(state, answer).is_err());
+}
+
+/// The opponent's Extract a Confession, with evidence collected, waits for
+/// `actor` to sacrifice a creature with the greatest power. In response to it
+/// `actor` cast Dress Down and animated an Iron Man Armor, their only
+/// artifact. They also have Warleader's Call and two creatures named
+/// `creature`. Returns the Armor, the two creatures, Extract a Confession and
+/// the choices.
+fn issue1574_extract(
+    actor: PlayerId,
+    creature: &str,
+    older: bool,
+) -> (GameState, ObjectId, [ObjectId; 2], ObjectId, Vec<Target>) {
+    let opponent = actor.opponent();
+    let mut state = issue1574_main_phase(opponent);
+    put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+    let creatures = [(); 2].map(|()| put(&mut state, actor, creature, Zone::Battlefield));
+    let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+    let evidence = put(&mut state, opponent, "Fireblast", Zone::Graveyard);
+    let extract = put(&mut state, opponent, "Extract a Confession", Zone::Hand);
+    pool(&mut state, opponent, &[ManaColor::B], 1);
+    cast(&mut state, extract, &[]);
+    for _ in 0..10 {
+        let action = match next(&mut state) {
+            Decision::CastSpellOrPass { .. } => break,
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+            other => first_answer(other),
+        };
+        act(&mut state, action);
+    }
+    assert_eq!(zone(&state, evidence), Zone::Exile);
+
+    issue1574_priority(&mut state, actor);
+    let dress = put(&mut state, actor, "Dress Down", Zone::Hand);
+    pool(&mut state, actor, &[ManaColor::U], 1);
+    cast(&mut state, dress, &[]);
+    on_the_stack(&mut state);
+    issue1574_resolve_top(&mut state);
+    assert_eq!(zone(&state, dress), Zone::Battlefield);
+    issue1574_priority(&mut state, actor);
+    issue1574_activate(&mut state, actor, armor);
+    issue1574_resolve_top(&mut state);
+    issue1574_set_age(&mut state, armor, 2, older);
+    match settle(&mut state) {
+        Some(Decision::ChooseEffectTargets {
+            player,
+            legal_targets,
+            ..
+        }) => {
+            assert_eq!(player, actor);
+            (state, armor, creatures, extract, legal_targets)
+        }
+        other => panic!("expected a sacrifice, got {other:?}"),
+    }
+}
+
+#[test]
+fn issue1574_an_older_sacrifice_choice_stops_only_if_its_candidates_change() {
+    for actor in [P0, P1] {
+        // Both Mystics were the greatest with 2/2. Now the Armor is too.
+        let (mut state, armor, mystics, extract, legal) =
+            issue1574_extract(actor, "Elvish Mystic", true);
+        assert_eq!(legal, mystics.map(Target::Object));
+        issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+        issue1574_assert_stops(&mut state, extract, Action::ChooseEffectTarget(legal[0]));
+        for creature in [armor, mystics[0], mystics[1]] {
+            assert_eq!(zone(&state, creature), Zone::Battlefield);
+        }
+
+        // A 7/6 is the greatest either way.
+        let (mut state, armor, serpents, extract, legal) =
+            issue1574_extract(actor, "Cryptic Serpent", true);
+        assert_eq!(legal, serpents.map(Target::Object));
+        issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+        choose_target(&mut state, legal[1]);
+        settled(&mut state);
+        assert_eq!(zone(&state, serpents[0]), Zone::Battlefield);
+        assert_eq!(zone(&state, serpents[1]), Zone::Graveyard);
+        assert_eq!(zone(&state, armor), Zone::Battlefield);
+        assert_eq!(zone(&state, extract), Zone::Graveyard);
+
+        for reloaded in [false, true] {
+            let (mut state, armor, mystics, _, legal) =
+                issue1574_extract(actor, "Elvish Mystic", false);
+            assert_eq!(legal.len(), 3);
+            issue1574_checkpoint(&mut state, reloaded);
+            choose_target(&mut state, Target::Object(armor));
+            settled(&mut state);
+            assert_eq!(zone(&state, armor), Zone::Graveyard);
+            assert_eq!(zone(&state, mystics[0]), Zone::Battlefield);
+        }
+    }
+}
+
+/// `actor` attacks with an Elvish Mystic, and also with the Armor if
+/// `together`. The opponent blocks the Mystic with two Llanowar Elves, and
+/// `actor` divides its 2 damage. Warleader's Call and Dress Down are on the
+/// battlefield. Returns the Armor, the Mystic and the Elves.
+fn issue1574_damage_choice(
+    actor: PlayerId,
+    together: bool,
+    older: bool,
+) -> (GameState, ObjectId, ObjectId, [ObjectId; 2]) {
+    let opponent = actor.opponent();
+    let mut state = issue1574_main_phase(actor);
+    mtg_kernel::combat_damage_v1::enable_foundations_combat_v1(&mut state).unwrap();
+    put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+    let mystic = put(&mut state, actor, "Elvish Mystic", Zone::Battlefield);
+    let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+    let elves = [(); 2].map(|()| put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield));
+    issue1574_cast_dress_down(&mut state, actor);
+    issue1574_activate(&mut state, actor, armor);
+    settled(&mut state);
+    issue1574_set_age(&mut state, armor, 2, older);
+    pass_until(&mut state, |state| state.step == Step::DeclareAttackers);
+    let mut attackers = vec![mystic];
+    if together {
+        attackers.push(armor);
+    }
+    act(&mut state, Action::DeclareAttackers(attackers));
+    run_until(
+        &mut state,
+        |state| state.step == Step::CombatDamage,
+        |_, decision| match decision {
+            Decision::DeclareBlockers { .. } => Some(Action::DeclareBlockers(
+                elves.map(|elf| (elf, mystic)).to_vec(),
+            )),
+            _ => None,
+        },
+    );
+    (state, armor, mystic, elves)
+}
+
+/// Gives both damage of the Mystic to one of the Elves.
+fn issue1574_divide_damage(state: &mut GameState, actor: PlayerId, mystic: ObjectId) {
+    let victim = match next(state) {
+        Decision::ChooseCombatDamageRange {
+            player,
+            source,
+            recipient: Target::Object(victim),
+            minimum: 0,
+            maximum: 2,
+            ..
+        } => {
+            assert_eq!((player, source), (actor, mystic));
+            victim
+        }
+        other => panic!("expected a damage choice, got {other:?}"),
+    };
+    act(state, Action::ChooseCombatDamageRange { upper_half: true });
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(zone(state, victim), Zone::Graveyard);
+}
+
+#[test]
+fn issue1574_an_older_damage_choice_stops_only_if_the_armor_deals_damage_too() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        // The choice is the Mystic's, but it is one assignment for the whole
+        // attack, and the Armor's damage in it was 1.
+        let (mut state, armor, mystic, elves) = issue1574_damage_choice(actor, true, true);
+        issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+        let answer = Action::ChooseCombatDamageRange { upper_half: true };
+        issue1574_assert_stops(&mut state, armor, answer);
+        assert_eq!(life(&state, opponent), 20);
+        for creature in [armor, mystic, elves[0], elves[1]] {
+            assert_eq!(zone(&state, creature), Zone::Battlefield);
+            assert_eq!(state.objects.get(creature).damage, 0);
+        }
+
+        // The Armor stayed at home.
+        let (mut state, _, mystic, _) = issue1574_damage_choice(actor, false, true);
+        issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+        issue1574_divide_damage(&mut state, actor, mystic);
+        assert_eq!(life(&state, opponent), 20);
+
+        for reloaded in [false, true] {
+            let (mut state, _, mystic, _) = issue1574_damage_choice(actor, true, false);
+            issue1574_checkpoint(&mut state, reloaded);
+            issue1574_divide_damage(&mut state, actor, mystic);
+            assert_eq!(life(&state, opponent), 18);
+        }
+    }
+}
+
+/// In `active`'s turn, `actor`'s opponent chooses the target of Cut Down. The
+/// only creature is `actor`'s Armor, animated under Dress Down with
+/// Warleader's Call, and with a second artifact if `opal`. Returns the Armor
+/// and Cut Down.
+fn issue1574_cut_down(
+    actor: PlayerId,
+    active: PlayerId,
+    opal: bool,
+    older: bool,
+) -> (GameState, ObjectId, ObjectId) {
+    let caster = actor.opponent();
+    let mut state = issue1574_main_phase(active);
+    put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+    let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+    if opal {
+        put(&mut state, actor, "Mox Opal", Zone::Battlefield);
+    }
+    issue1574_priority(&mut state, actor);
+    issue1574_cast_dress_down(&mut state, actor);
+    issue1574_priority(&mut state, actor);
+    issue1574_activate(&mut state, actor, armor);
+    settled(&mut state);
+    issue1574_set_age(&mut state, armor, if opal { 3 } else { 2 }, older);
+    issue1574_priority(&mut state, caster);
+    let cut = put(&mut state, caster, "Cut Down", Zone::Hand);
+    pool(&mut state, caster, &[ManaColor::B], 0);
+    cast(&mut state, cut, &[]);
+    match next(&mut state) {
+        Decision::ChooseTargets { legal_targets, .. } => {
+            assert_eq!(legal_targets, vec![Target::Object(armor)])
+        }
+        other => panic!("expected Cut Down's target, got {other:?}"),
+    }
+    (state, armor, cut)
+}
+
+/// The game takes back a spell that can't be cast any more, as before #1574.
+#[test]
+fn issue1574_an_older_cut_down_is_taken_back_only_if_the_armor_is_too_big_now() {
+    for actor in [P0, P1] {
+        for active in [P0, P1] {
+            let caster = actor.opponent();
+            // The Armor was a 1/1 and is a 3/3 now, too big for Cut Down.
+            let (mut state, armor, cut) = issue1574_cut_down(actor, active, true, true);
+            issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+            assert_eq!(power_toughness(&state, armor), (3, 3));
+            let answer = Action::ChooseTarget(Target::Object(armor));
+            assert!(engine::step(&mut state.clone(), answer).is_err());
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(state.priority_player, active);
+            assert!(state.stack.is_empty() && state.engine.pending_cast.is_none());
+            assert_eq!(zone(&state, cut), Zone::Hand);
+            assert_eq!(mana(&state, caster, ManaColor::B), 1, "nothing was paid");
+            issue1574_priority(&mut state, caster);
+            assert!(!castable(&mut state, cut));
+
+            // As a 2/2 it stays a legal target, in older and in new saves.
+            for older in [false, true] {
+                let (mut state, armor, cut) = issue1574_cut_down(actor, active, false, older);
+                if older {
+                    issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+                } else {
+                    issue1574_checkpoint(&mut state, true);
+                }
+                choose_target(&mut state, Target::Object(armor));
+                settled(&mut state);
+                assert_eq!(zone(&state, armor), Zone::Graveyard);
+                assert_eq!(zone(&state, cut), Zone::Graveyard);
+            }
+        }
+    }
+}
+
 // ---- Astrologian's Planisphere -------------------------------------------------------
 
 /// A Planisphere equipped to a Llanowar Elves.
