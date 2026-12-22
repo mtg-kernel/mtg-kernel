@@ -7,7 +7,7 @@ use super::{
 };
 use crate::card_def::{mana_color_mask, CardType, CARD_DEFS};
 use crate::eternal_legacy_e9a_v1::{active_named, live_link, TurnV1};
-use crate::event::{self, DamageProposed, ProposedEvent};
+use crate::event::{self, CommittedEvent, DamageProposed, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::state::{GameState, Target, Zone};
@@ -132,6 +132,11 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
 /// to its owner's hand". Whether `object` was returned instead of untapped. A
 /// permanent that merely does not untap still returns. Not called for an untap
 /// step that is skipped (Stasis): the return waits for the next that happens.
+///
+/// `UpkeepBegan` comes only after the untap step, so a witness that this turn
+/// has begun is recorded just before the land leaves. Revolt reads it
+/// (`eternal_cards_v1::permanent_left_battlefield_this_turn`). It is history
+/// only: no trigger sees it and it is no step.
 pub(crate) fn return_at_untap(state: &mut GameState, object: ObjectId) -> bool {
     let Some(p2c) = read_state(state) else {
         return false;
@@ -147,6 +152,14 @@ pub(crate) fn return_at_untap(state: &mut GameState, object: ObjectId) -> bool {
     p2c_state(state)
         .paradise_returns
         .retain(|entry| *entry != link);
+    let (turn, active_player) = state.turn_id_v1();
+    state
+        .engine
+        .event_history
+        .push_uncharged_v1(CommittedEvent::LifeGainTurnBeganV1 {
+            turn,
+            active_player,
+        });
     event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Hand));
     true
 }

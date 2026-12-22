@@ -5413,3 +5413,153 @@ fn the_open_item_leaves_every_other_batch_alone() {
     let now: Vec<usize> = (0..=5).map(|i| p.batch_of(&bounds, i)).collect();
     assert_eq!(now, vec![0, 1, usize::MAX, 1, 2, 2]);
 }
+
+/// #1558: the witness recorded before an Undiscovered Paradise returns. Only
+/// games with a first-life-gain ledger had this event in their history before.
+#[cfg(feature = "eternal-fixtures")]
+mod paradise_return_witness {
+    use super::{copy_game_starting, hand_card, import_and_resume, token_input, EXPORT_MODES};
+    use crate::card_def::card_id_by_name;
+    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+    use crate::eternal_cards_v1::permanent_left_battlefield_this_turn;
+    use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
+    use crate::ids::{ObjectId, PlayerId};
+    use crate::life_gain_turn_v1::{initialize_full_pool, positive_gain_consumed};
+    use crate::mana::ManaColor;
+    use crate::state::{GameState, Step, Zone};
+
+    const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+
+    /// `player`'s first main phase, with an Undiscovered Paradise they tapped
+    /// for mana. Every other card is an Island.
+    fn tapped(player: PlayerId, ledger: bool) -> (GameState, [Vec<u16>; 2], ObjectId) {
+        let id = |name: &str| card_id_by_name(name).unwrap();
+        let mut lists = [vec![id("Island"); 8], vec![id("Island"); 8]];
+        lists[player.index()][0] = id("Undiscovered Paradise");
+        let mut state = copy_game_starting(&lists, &[player], player);
+        if ledger {
+            initialize_full_pool(&mut state);
+        }
+        let paradise = hand_card(&state, player, id("Undiscovered Paradise"));
+        issue_and_step_for_test(&mut state, Action::PlayLand(paradise)).unwrap();
+        advance_until_decision(&mut state);
+        issue_and_step_for_test(
+            &mut state,
+            Action::ActivateManaAbilityChoice(paradise, ManaColor::R),
+        )
+        .unwrap();
+        assert!(state.objects.get(paradise).tapped);
+        (state, lists, paradise)
+    }
+
+    /// Passes until `player`'s next upkeep.
+    fn to_next_upkeep(state: &mut GameState, player: PlayerId) {
+        for _ in 0..200 {
+            let decision = advance_until_decision(state);
+            if state.active_player == player && state.step == Step::Upkeep {
+                return;
+            }
+            let action = match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                other => panic!("unexpected decision: {other:?}"),
+            };
+            issue_and_step_for_test(state, action).unwrap();
+        }
+        panic!("no upkeep");
+    }
+
+    fn restored(state: &GameState) -> GameState {
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+    }
+
+    fn witness(state: &GameState) -> CommittedEvent {
+        CommittedEvent::LifeGainTurnBeganV1 {
+            turn: state.turn_key_v1(),
+            active_player: state.active_player,
+        }
+    }
+
+    /// Both players' exports carry the witness, know that the land left this
+    /// turn, import and play on.
+    #[test]
+    fn both_views_export_after_a_paradise_returned() {
+        let template = super::import_template();
+        for player in SEATS {
+            for ledger in [false, true] {
+                let (mut state, lists, paradise) = tapped(player, ledger);
+                to_next_upkeep(&mut state, player);
+                assert_eq!(state.objects.get(paradise).zone, Zone::Hand);
+                let expected = witness(&state);
+                let count = |game: &GameState| {
+                    let history = game.engine.event_history.iter();
+                    history.filter(|event| **event == expected).count()
+                };
+                assert_eq!(count(&state), 1 + usize::from(ledger));
+                for (mode, export) in EXPORT_MODES {
+                    for viewer in SEATS {
+                        let at = format!("{player:?}, ledger {ledger}, {mode}, viewer {viewer:?}");
+                        let exported = export(&token_input(&state, viewer, &lists))
+                            .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                        let game = restored(&exported.state);
+                        assert_eq!(count(&game), count(&state), "{at}");
+                        let left =
+                            SEATS.map(|seat| permanent_left_battlefield_this_turn(&game, seat));
+                        assert_eq!(left, SEATS.map(|seat| seat == player), "{at}");
+                        import_and_resume(&template, &state, &exported, viewer, &at);
+                    }
+                }
+            }
+        }
+    }
+
+    /// The witness is no step and no trigger sees it: apart from it, the land
+    /// returns like any other permanent.
+    #[test]
+    fn the_witness_is_history_only() {
+        for player in SEATS {
+            let (state, _, paradise) = tapped(player, false);
+            let mut returned = state.clone();
+            assert!(crate::eternal_premodern_p2c_v1::statics::return_at_untap(
+                &mut returned,
+                paradise
+            ));
+            let mut bounced = state.clone();
+            propose_and_commit(
+                &mut bounced,
+                ProposedEvent::zone_change(paradise, Zone::Hand),
+            );
+            assert_eq!(
+                crate::step_bound_v1::steps_since_decision_v1(&returned),
+                crate::step_bound_v1::steps_since_decision_v1(&bounced)
+            );
+            assert_eq!(returned.engine.event_log, bounced.engine.event_log);
+            let mut history = returned.engine.event_history.to_vec();
+            let recorded = history.remove(state.engine.event_history.len());
+            assert_eq!(recorded, witness(&state));
+            assert_eq!(history, bounced.engine.event_history.to_vec());
+        }
+    }
+
+    /// The first-life-gain ledger reads its own later record, so a turn that
+    /// began with a returning land counts its first life gain as usual.
+    #[test]
+    fn the_first_life_gain_is_still_counted_after_a_paradise_returned() {
+        for player in SEATS {
+            let (mut state, _, _) = tapped(player, true);
+            let gain = |game: &mut GameState| {
+                propose_and_commit(game, ProposedEvent::life_gain(player, 1));
+            };
+            gain(&mut state);
+            to_next_upkeep(&mut state, player);
+            for mut game in [state.clone(), restored(&state)] {
+                assert_eq!(positive_gain_consumed(&game), Ok([false; 2]));
+                gain(&mut game);
+                let consumed = SEATS.map(|seat| seat == player);
+                assert_eq!(positive_gain_consumed(&game), Ok(consumed));
+                assert_eq!(positive_gain_consumed(&restored(&game)), Ok(consumed));
+                assert!(permanent_left_battlefield_this_turn(&game, player));
+            }
+        }
+    }
+}

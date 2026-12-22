@@ -1335,7 +1335,9 @@ fn undiscovered_paradise_stays_through_a_skipped_untap_step() {
 /// untap step, and nothing from the turn before it.
 mod revolt_counts_this_turns_untap_step {
     use super::*;
+    use mtg_kernel::eternal_cards_v1::permanent_left_battlefield_this_turn;
     use mtg_kernel::event::{propose_and_commit, CommittedEvent, ProposedEvent};
+    use mtg_kernel::state::LifeGainTurnV1;
 
     const SEATS: [PlayerId; 2] = [P0, P1];
 
@@ -1679,6 +1681,182 @@ mod revolt_counts_this_turns_untap_step {
                 let mut state = turn_of(player);
                 let vault = put(&mut state, other, "Time Vault", Zone::Battlefield);
                 state.objects.get_mut(vault).tapped = true;
+                let bauble = put(&mut state, player, "Mishra's Bauble", Zone::Battlefield);
+                let paradise = with_paradise.then(|| tapped_paradise(&mut state, player));
+                leaves(&mut state, bauble, Zone::Graveyard);
+                to_upkeep_of(&mut state, player);
+                assert!(!state.objects.get(vault).tapped, "the skip untapped it");
+                if let Some(paradise) = paradise {
+                    assert!(hand_contains(&state, player, paradise));
+                }
+                assert_eq!(revolt(&state, player), with_paradise, "{player:?}");
+                assert!(!revolt(&state, other), "{player:?}");
+            }
+        }
+    }
+
+    /// The first-life-gain ledger, which a game has only if one of its cards
+    /// needs it. It records every turn's beginning late in the untap step.
+    fn start_ledger(state: &mut GameState) {
+        let (turn, active_player) = (state.turn, state.active_player);
+        let history_index = state.engine.event_history.len();
+        let began = CommittedEvent::LifeGainTurnBeganV1 {
+            turn,
+            active_player,
+        };
+        assert!(state.engine.event_history.push(began).is_ok());
+        state.life_gain_turn_v1 = Some(LifeGainTurnV1 {
+            turn,
+            active_player,
+            history_index,
+            captures: Vec::new(),
+        });
+    }
+
+    /// `player`'s second upkeep after two Paradises they tapped have returned.
+    fn after_two_returns(player: PlayerId, ledger: bool) -> (GameState, [ObjectId; 2]) {
+        let mut state = turn_of(player);
+        if ledger {
+            start_ledger(&mut state);
+        }
+        let paradises = [(); 2].map(|()| tapped_paradise(&mut state, player));
+        to_upkeep_of(&mut state, player.opponent());
+        to_upkeep_of(&mut state, player);
+        for paradise in paradises {
+            assert!(hand_contains(&state, player, paradise));
+        }
+        assert_eq!(state.life_gain_turn_v1.is_some(), ledger);
+        (state, paradises)
+    }
+
+    /// Each land that returns has its own witness that the turn has begun,
+    /// directly before it. The ledger's record comes after both and is the one
+    /// the ledger reads.
+    #[test]
+    fn two_paradises_count_with_and_without_the_life_gain_ledger() {
+        for player in SEATS {
+            for ledger in [false, true] {
+                let (state, paradises) = after_two_returns(player, ledger);
+                let what = format!("{player:?}, ledger: {ledger}");
+                assert!(revolt(&state, player), "{what}");
+                assert!(!revolt(&state, player.opponent()), "{what}");
+
+                let began = CommittedEvent::LifeGainTurnBeganV1 {
+                    turn: state.turn,
+                    active_player: player,
+                };
+                let history = state.engine.event_history.to_vec();
+                let left = |paradise: ObjectId| {
+                    let returned = |event: &CommittedEvent| {
+                        matches!(event, CommittedEvent::ZoneChange {
+                            object,
+                            from: Zone::Battlefield,
+                            to: Zone::Hand,
+                            ..
+                        } if *object == paradise)
+                    };
+                    history.iter().position(returned).unwrap()
+                };
+                let mut expected = paradises.map(|paradise| left(paradise) - 1).to_vec();
+                if let Some(ledger) = &state.life_gain_turn_v1 {
+                    assert!(expected.iter().all(|&at| at < ledger.history_index));
+                    expected.push(ledger.history_index);
+                }
+                expected.sort_unstable();
+                let found = history
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(at, event)| (*event == began).then_some(at))
+                    .collect::<Vec<_>>();
+                assert_eq!(found, expected, "{what}");
+            }
+        }
+    }
+
+    /// `state` as a program without the witness saved it.
+    fn without_witnesses(state: &GameState) -> GameState {
+        let mut json = serde_json::to_value(state).unwrap();
+        let events = json["engine"]["event_history"].as_array_mut().unwrap();
+        let mut removed = Vec::new();
+        for at in (1..events.len()).rev() {
+            let returned = &events[at]["ZoneChange"];
+            if returned["from"] == "Battlefield"
+                && returned["to"] == "Hand"
+                && events[at - 1].get("LifeGainTurnBeganV1").is_some()
+            {
+                events.remove(at - 1);
+                removed.push(at - 1);
+            }
+        }
+        assert_eq!(removed.len(), 2);
+        let mut older: GameState = serde_json::from_value(json).unwrap();
+        if let Some(ledger) = older.life_gain_turn_v1.as_mut() {
+            assert!(removed.iter().all(|&at| at < ledger.history_index));
+            ledger.history_index -= removed.len();
+        }
+        older
+    }
+
+    /// An older save can't tell when the lands left, so they don't count, also
+    /// not because of the ledger's later record. What leaves after that does.
+    #[test]
+    fn an_older_save_counts_only_later_departures() {
+        for player in SEATS {
+            for ledger in [false, true] {
+                let what = format!("{player:?}, ledger: {ledger}");
+                let (state, _) = after_two_returns(player, ledger);
+                let mut older = without_witnesses(&state);
+                assert!(!revolt(&older, player), "{what}");
+                let bauble = put(&mut older, player, "Mishra's Bauble", Zone::Battlefield);
+                leaves(&mut older, bauble, Zone::Graveyard);
+                assert!(revolt(&older, player), "{what}: the Bauble");
+                assert!(!revolt(&older, player.opponent()), "{what}");
+            }
+        }
+    }
+
+    /// `player` casts Time Walk in this main phase.
+    fn time_walk(state: &mut GameState, player: PlayerId) {
+        let walk = put(state, player, "Time Walk", Zone::Hand);
+        pool(state, player, &[ManaColor::U], 1);
+        cast(state, walk, &[]);
+        settled(state);
+    }
+
+    fn to_main_phase(state: &mut GameState) {
+        run_until(state, |s| s.step == Step::Main1, |_, _| None);
+    }
+
+    /// Scheduling the game's first extra turn changes how turns are counted. A
+    /// land that returned earlier in the same turn still counts.
+    #[test]
+    fn a_departure_still_counts_after_an_extra_turn_is_scheduled() {
+        for player in SEATS {
+            let (mut state, _) = after_two_returns(player, false);
+            to_main_phase(&mut state);
+            time_walk(&mut state, player);
+            assert!(state.extra_turn_v1.is_some());
+            for game in [&state, &reload(&state)] {
+                let counts = SEATS.map(|seat| permanent_left_battlefield_this_turn(game, seat));
+                assert_eq!(counts, SEATS.map(|seat| seat == player));
+            }
+        }
+    }
+
+    /// Three turns of `player` in a row: a regular one, an extra one, and the
+    /// one after the turn that the other player skips.
+    #[test]
+    fn an_extra_turn_and_then_a_skipped_one_leave_only_the_new_untap_step() {
+        for player in SEATS {
+            let other = player.opponent();
+            for with_paradise in [false, true] {
+                let mut state = turn_of(player);
+                let vault = put(&mut state, other, "Time Vault", Zone::Battlefield);
+                state.objects.get_mut(vault).tapped = true;
+                time_walk(&mut state, player);
+                to_upkeep_of(&mut state, player);
+                assert!(state.objects.get(vault).tapped, "nothing skipped yet");
+                to_main_phase(&mut state);
                 let bauble = put(&mut state, player, "Mishra's Bauble", Zone::Battlefield);
                 let paradise = with_paradise.then(|| tapped_paradise(&mut state, player));
                 leaves(&mut state, bauble, Zone::Graveyard);
