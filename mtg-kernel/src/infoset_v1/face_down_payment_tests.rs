@@ -148,8 +148,8 @@ fn check_life(
 }
 
 /// From version 2 on, the export for the opponent refuses a game in which a
-/// permanent they couldn't identify was sacrificed: that row of the history
-/// names a hidden card. That is so without #1622 too.
+/// manifested permanent was sacrificed face down: that row of the history
+/// names a card they couldn't identify then. That is so without #1622 too.
 fn sees(owner: PlayerId, face_down: bool, mode: &str, viewer: PlayerId) -> Expect {
     if face_down && viewer != owner && mode != "v1" {
         Expect::Refused
@@ -218,9 +218,19 @@ fn issue1622_a_waiting_reckoners_bargain_keeps_the_right_mana_value() {
             let gained = if face_down { 0 } else { i32::from(printed) };
             let expected = life(&state, me) + gained;
             let label = format!("{me:?}, face down: {face_down}");
-            check_life(&state, &lists, (me, expected), &label, |mode, viewer| {
-                sees(me, face_down, mode, viewer)
-            });
+            // Bloom-Kin was cast face down, not manifested. The exports follow
+            // such a card from its entry on. It is face up in the graveyard
+            // now, so every player knows it (708.9).
+            check_life(
+                &state,
+                &lists,
+                (me, expected),
+                &label,
+                |mode, viewer| match sees(me, face_down, mode, viewer) {
+                    Expect::Refused => Expect::RightIfAny,
+                    right => right,
+                },
+            );
         }
     }
 }
@@ -233,16 +243,9 @@ fn issue1622_a_copied_reckoners_bargain_gains_nothing_for_a_face_down_permanent(
         let (_, row) = engine::copy_spell_for(&mut state, spell, me).unwrap();
         engine::finish_spell_copy_targets(&mut state, row, None).unwrap();
         let label = format!("{me:?}, copied");
-        check_life(
-            &state,
-            &lists,
-            (me, life(&state, me)),
-            &label,
-            |mode, viewer| match sees(me, true, mode, viewer) {
-                Expect::Right => Expect::RightIfAny,
-                refused => refused,
-            },
-        );
+        check_life(&state, &lists, (me, life(&state, me)), &label, |_, _| {
+            Expect::RightIfAny
+        });
     }
 }
 
