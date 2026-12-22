@@ -944,6 +944,14 @@ fn live_ornament_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, O
         .flat_map(|(rows, ornament)| rows.map(|at| (at, ornament)))
 }
 
+/// A waiting Arcane Denial is checked against its last history row, and both
+/// name its target. The target may have left since. The waiting spell already
+/// shows everything these links show.
+fn live_denial_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
+    use crate::eternal_cards_v1::owned_draws_v1::denial::target_rows;
+    waiting_rows_v1(state).flat_map(|row| target_rows(state, row))
+}
+
 /// A waiting trigger of the monarch or the initiative names both its source and
 /// its exact history row, and that row holds the same binding once more. The
 /// source may have left since. Keep it in the row, or the two no longer agree
@@ -2569,6 +2577,7 @@ fn export_versioned(
     let mut waiting_markers = live_storm_markers_v1(state, &projection)?;
     waiting_markers.extend(live_designation_markers_v1(state));
     waiting_markers.extend(live_ornament_markers_v1(state));
+    waiting_markers.extend(live_denial_markers_v1(state));
     waiting_markers.extend(trigger_sources);
     let life_payments = if visibility_v2 {
         live_life_payments_v1(state, &projection)
