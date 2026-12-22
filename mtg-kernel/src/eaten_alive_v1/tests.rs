@@ -672,3 +672,65 @@ fn actual_finalized_publication_requires_unique_original_row_until_real_departur
         }
     }
 }
+
+/// This spell keeps its sacrifice twice: with the other payments and in its
+/// own record of the mandatory cost. Loading compares the two. A sacrificed
+/// face-down creature is marked in both (#1622).
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn issue1622_a_face_down_sacrifice_is_marked_in_both_records() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for face_down in [true, false] {
+            let mut state = ready(actor);
+            let own = put(&mut state, actor, "Llanowar Elves", Zone::Library);
+            let ProposedEvent::ZoneChange(mut entry) =
+                ProposedEvent::zone_change_to_battlefield_under_controller(own, actor)
+            else {
+                unreachable!("a zone change")
+            };
+            entry.battlefield_manifested_v1 = face_down;
+            event::propose_and_commit(&mut state, ProposedEvent::ZoneChange(entry));
+            assert_eq!(state.objects.get(own).v4.face_down_v1.is_some(), face_down);
+            let recipient = creature(&mut state, actor.opponent());
+            let spell = put(&mut state, actor, "Eaten Alive", Zone::Hand);
+            fund(&mut state, actor, 2, 3);
+            assert!(matches!(
+                target(&mut state, actor, spell, recipient),
+                Decision::ChooseEffectOption {
+                    option_count: 2,
+                    ..
+                }
+            ));
+            engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(0)).unwrap();
+            assert!(matches!(
+                next(&mut state),
+                Decision::CastSpellOrPass { player, .. } if player == actor
+            ));
+            assert_eq!(state.objects.get(own).zone, Zone::Graveyard);
+            let saved = restore(&state);
+            for mut game in [state, saved] {
+                let item = game.stack.last().unwrap();
+                let [paid] = item.v4.paid_cost_refs[..] else {
+                    panic!("one payment");
+                };
+                assert_eq!(paid.object, own);
+                assert_eq!(!paid.face_down_v1.is_empty(), face_down);
+                let binding = item.v4.source_contract.unwrap().finalized_cast_binding;
+                let mandatory = binding.unwrap().mandatory_additional_cost.unwrap();
+                assert_eq!(mandatory.paid_creature, Some(paid));
+                if face_down {
+                    let mut edited = restore(&game);
+                    let item = edited.stack.last_mut().unwrap();
+                    item.v4.paid_cost_refs[0].face_down_v1 = Default::default();
+                    refuses(&mut edited, Action::Pass);
+                }
+                resolve(&mut game, spell);
+                assert_eq!(game.objects.get(recipient).zone, Zone::Exile);
+                assert_eq!(game.objects.get(spell).zone, Zone::Graveyard);
+            }
+        }
+    }
+}
