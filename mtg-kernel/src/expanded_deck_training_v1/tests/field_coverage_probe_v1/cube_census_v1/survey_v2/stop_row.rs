@@ -8,9 +8,11 @@ mod tests;
 use super::*;
 use crate::card_def::CARD_DEFS;
 use crate::ids::ObjectId;
-use crate::rl::card_name;
+use crate::rl::CardStableRefV1;
 use crate::rl_session::FastActorDecisionKindV1;
 use crate::state::GameState;
+use serde::Deserialize;
+use std::cmp::Ordering;
 
 /// Why a game stopped, in the words of section 5.3.
 #[derive(Debug)]
@@ -85,23 +87,37 @@ impl Open {
         }
     }
 
-    pub(super) fn read_menu(&mut self, session: &FastActorSessionV1) {
+    pub(super) fn read_menu(&mut self, session: &FastActorSessionV1) -> Result<(), Stop> {
         self.menu = json!(session.diagnostic_current_action_semantics());
-        add_references("menu", &self.menu, session.game_state(), &mut self.refs);
+        add_references("menu", &self.menu, session.game_state(), &mut self.refs)
     }
 
-    pub(super) fn read_shown(&mut self, session: &FastActorSessionV1) {
+    pub(super) fn read_shown(&mut self, session: &FastActorSessionV1) -> Result<(), Stop> {
         let shown = json!(session.actor_visible_semantics_v9());
         let whole = !shown.is_null();
         if shown != self.menu {
             self.shown = shown;
-            add_references("shown", &self.shown, session.game_state(), &mut self.refs);
+            add_references("shown", &self.shown, session.game_state(), &mut self.refs)?;
         }
         self.whole = whole;
+        Ok(())
     }
 
     pub(super) fn width(&self) -> Option<usize> {
         self.menu.as_array().map(Vec::len)
+    }
+
+    /// `shown` is null, or another form of as many actions.
+    pub(super) fn shown_fits(&self) -> bool {
+        let length = self.shown.as_array().map(Vec::len);
+        self.shown.is_null() || (length == self.width() && self.shown != self.menu)
+    }
+
+    /// Section 7.4: every action of the menu is one of a London opening.
+    pub(super) fn in_opening(&self) -> bool {
+        let kinds = ["choose_london_mulligan", "choose_london_bottom"];
+        let mut menu = self.menu.as_array().into_iter().flatten();
+        menu.all(|action| kinds.iter().any(|kind| action["action_kind"] == *kind))
     }
 
     pub(super) fn choices(&self) -> Value {
@@ -145,14 +161,12 @@ pub(super) fn stop_row(stop: &Stop, game: &Value, open: Open, last: [Value; 2]) 
     } else {
         last
     };
-    let names: Vec<&Value> = open
-        .refs
-        .iter()
-        .flat_map(|row| [&row["name"], &row["live_name"]])
-        .collect();
-    let cards: BTreeSet<&str> = names.iter().filter_map(|name| name.as_str()).collect();
-    let cards_complete =
-        open.whole && !open.menu.is_null() && names.iter().all(|name| !name.is_null());
+    let refs = open.refs.iter();
+    let names = refs.flat_map(|row| [&row["name"], &row["live_name"]]);
+    let cards: BTreeSet<&str> = names.filter_map(Value::as_str).collect();
+    // A null `live_name` only says that the object has left since.
+    let named = open.refs.iter().all(|row| !row["name"].is_null());
+    let cards_complete = open.whole && !open.menu.is_null() && named;
     json!({
         "index": game["index"],
         "seed": game["seed"],
@@ -187,12 +201,21 @@ const REFERENCE_KEYS: [&str; 6] = [
 ];
 
 /// Section 7.5: one row for every reference in `actions`, with its names now.
-fn add_references(form: &str, actions: &Value, state: &GameState, rows: &mut Vec<Value>) {
+/// A wrong reference is a failed check. It gets no row and ends the list.
+fn add_references(
+    form: &str,
+    actions: &Value,
+    state: &GameState,
+    rows: &mut Vec<Value>,
+) -> Result<(), Stop> {
     for (action, semantic) in actions.as_array().into_iter().flatten().enumerate() {
         let mut found = Vec::new();
         find_references(semantic, "", &mut found);
         for (occurrence, (role, card)) in found.into_iter().enumerate() {
-            let [name, live_name] = names(card, state);
+            let [name, live_name] = names(card, state).map_err(|why| {
+                let error = format!("wrong reference: {form} {action} {role} is {card}, but {why}");
+                Stop::new("broken_check", "check", error)
+            })?;
             rows.push(json!({
                 "in": form,
                 "action": action,
@@ -209,6 +232,7 @@ fn add_references(form: &str, actions: &Value, state: &GameState, rows: &mut Vec
             }));
         }
     }
+    Ok(())
 }
 
 /// An object's keys come sorted, so this finds references in the order of the
@@ -241,19 +265,22 @@ fn find_references<'v>(value: &'v Value, path: &str, found: &mut Vec<(String, &'
 
 /// The name of the reference's card ID, and that of the live object. They
 /// differ for a face-down card, whose reference has the ID of a stand-in.
-fn names(card: &Value, state: &GameState) -> [Option<String>; 2] {
-    let number = |key: &str| {
-        card[key]
-            .as_u64()
-            .and_then(|number| u32::try_from(number).ok())
+///
+/// The second one is missing only if the object has left since. If it cannot be
+/// found for another reason, the error says why the reference is wrong.
+fn names(card: &Value, state: &GameState) -> Result<[Option<&'static str>; 2], String> {
+    let card = CardStableRefV1::deserialize(card).map_err(err)?;
+    let live = state.objects.try_get(ObjectId(card.arena_id));
+    let live = live.ok_or("there is no such object")?;
+    let live_name = match live.zone_change_count.cmp(&card.zone_change_count) {
+        Ordering::Greater => None,
+        Ordering::Equal => Some(name(live.card_def).ok_or("the object's card has no name")?),
+        Ordering::Less => return Err(format!("the object's count is {}", live.zone_change_count)),
     };
-    let name = |id: u16| (usize::from(id) < CARD_DEFS.len()).then(|| card_name(id));
-    let id = number("card_db_id").and_then(|id| u16::try_from(id).ok());
-    let live = number("arena_id")
-        .and_then(|id| state.objects.try_get(ObjectId(id)))
-        .filter(|object| number("zone_change_count") == Some(object.zone_change_count));
-    [
-        id.and_then(name),
-        live.and_then(|object| name(object.card_def)),
-    ]
+    Ok([name(card.card_db_id), live_name])
+}
+
+/// The kernel's name for a card, if it has that card.
+fn name(card: u16) -> Option<&'static str> {
+    CARD_DEFS.get(usize::from(card)).map(|def| def.name)
 }

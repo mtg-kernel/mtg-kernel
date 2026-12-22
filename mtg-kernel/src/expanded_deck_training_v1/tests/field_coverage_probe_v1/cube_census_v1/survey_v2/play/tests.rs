@@ -2,6 +2,7 @@
 //! worked out here from the text, without the functions under test.
 
 mod cards;
+mod checks;
 mod stops;
 
 use super::*;
@@ -68,6 +69,9 @@ const STOP_KEYS: [&str; 19] = [
     "streams",
 ];
 
+/// The opening's last two values: the choices of both seats, and the first turn.
+const OPENING_ENDS: [&str; 2] = ["pregame_decisions", "first_turn"];
+
 /// SplitMix64 written out, because the streams must not check themselves.
 struct Words(u64);
 
@@ -132,6 +136,24 @@ fn deck() -> Vec<u16> {
     cards
 }
 
+/// A policy that refuses its own output, because every score is infinite. It
+/// does so before it takes its word.
+fn endless_policy() -> FrozenPlayPolicyV1 {
+    let mut policy = flat_v9_policy();
+    let mut parameters = policy.training_parameters_v3();
+    for (name, value) in [
+        ("scorer.0.weight", 0.0),
+        ("scorer.0.bias", 20.0),
+        ("scorer.2.weight", f32::MAX),
+    ] {
+        let mut parameters = parameters.iter_mut();
+        let parameter = parameters.find(|parameter| parameter.name == name);
+        parameter.expect(name).values.fill(value);
+    }
+    policy.replace_training_parameters_v3(&parameters).unwrap();
+    policy
+}
+
 /// The same cards for both seats.
 fn lists(cards: &[u16]) -> Value {
     let list = |label: &str| json!({"label": label, "mainboard": cards, "sideboard": []});
@@ -164,6 +186,27 @@ fn game(seed: u64, changes: Value) -> Game {
     Game {
         index: seed + 5,
         episode: serde_json::from_value(episode).expect("an episode"),
+    }
+}
+
+/// The session of `game` right after its reset.
+fn session(game: &Game) -> FastActorSessionV1 {
+    let decks = game.episode.configurations().unwrap();
+    episode_session_v1(&game.episode, &decks).unwrap()
+}
+
+/// Answers the open decision behind the program's back.
+fn answer(session: &mut FastActorSessionV1, choice: u32) {
+    let FastActorResponseV1::Decision(open) = session.current_response() else {
+        panic!("no open decision");
+    };
+    session.step(open.episode_id, open.step, choice).unwrap();
+}
+
+/// Changes what the program has read of the opening's last two values.
+fn set_opening(live: &mut Live<'_, '_>, values: &Value) {
+    for (i, key) in OPENING_ENDS.iter().enumerate() {
+        live.record.opening[key] = values[i].clone();
     }
 }
 
@@ -226,7 +269,6 @@ fn hidden_triggers(seed: u64) -> Option<GameState> {
 }
 
 /// What one game gave, checked by `watch`.
-#[derive(Debug, PartialEq)]
 struct Seen {
     ledger: Vec<u8>,
     rows: Vec<Value>,
@@ -243,19 +285,31 @@ impl Seen {
         assert_eq!(seen, [class, stage], "{}", stop["error"]);
         stop
     }
+
+    /// The stop of a failed check, whose text begins with `error`.
+    fn broken(&self, error: &str) -> &Value {
+        let stop = self.stopped("broken_check", "check");
+        let text = stop["error"].as_str().unwrap();
+        assert!(text.starts_with(error), "{text}");
+        stop
+    }
 }
 
-/// Plays `game` and checks what the text says of every game. `position` takes
-/// the place of the dealt cards right after the reset. `meddle` runs at the
-/// start of every stage and is told how often that stage has begun, from 1.
+/// Plays `game` and checks what the text says of every game. `meddle` runs at
+/// the start of every stage and is told how often that stage has begun, from 1.
+///
+/// `position` takes the place of the dealt cards once the program has read the
+/// opening. It has none itself, so the program is told that each seat has kept
+/// its first hand.
 fn watch(
     base: &FrozenPlayPolicyV1,
     game: &Game,
     mut position: Option<GameState>,
-    mut meddle: impl FnMut(&str, u32, &mut Draws, &mut FastActorSessionV1),
+    mut meddle: impl FnMut(&str, u32, &mut Live<'_, '_>),
 ) -> Seen {
     let mut lines: Vec<Vec<u8>> = Vec::new();
     let mut times = BTreeMap::new();
+    let dealt = position.is_none();
     let played = play_watched(
         base,
         game,
@@ -263,13 +317,21 @@ fn watch(
             lines.push(line.to_vec());
             Ok(())
         },
-        &mut |stage, draws, session| {
-            if let Some(state) = position.take() {
-                *session = session.rebuilt_with_state_v1(state, &Default::default());
+        &mut |stage, live| {
+            if let Some(state) = position.take_if(|_| stage != "reset") {
+                let placed = live
+                    .session
+                    .rebuilt_with_state_v1(state, &Default::default());
+                *live.session = placed;
+                live.record.pregame = [1, 1];
             }
             let time = times.entry(stage).or_insert(0);
             *time += 1;
-            meddle(stage, *time, draws, session);
+            if !dealt && stage == "check" && *time > 1 {
+                let starter = format!("p{}", game.episode.starting_player);
+                set_opening(live, &json!([[1, 1], starter]));
+            }
+            meddle(stage, *time, live);
         },
     );
     let Played { game: row, stop } = played.expect("a ledger that takes every row");
@@ -281,7 +343,7 @@ fn watch(
         assert_eq!(serde_json::to_vec(&row).unwrap(), *line);
         rows.push(row);
     }
-    let answered = check_game(game, &rows, &row, stop.as_ref());
+    let answered = check_game(game, dealt, &rows, &row, stop.as_ref());
     Seen {
         ledger,
         rows,
@@ -291,11 +353,15 @@ fn watch(
     }
 }
 
+/// Plays game 0 as it is dealt. Its first two decisions are its opening: each
+/// seat keeps or takes a mulligan, and both keep.
+fn dealt(base: &FrozenPlayPolicyV1, meddle: impl FnMut(&str, u32, &mut Live<'_, '_>)) -> Seen {
+    watch(base, &game(0, json!({})), None, meddle)
+}
+
 /// Meddling that only panics, at this point of the game.
-fn panic_at(
-    point: (&'static str, u32),
-) -> impl FnMut(&str, u32, &mut Draws, &mut FastActorSessionV1) {
-    move |stage, time, _, _| assert!((stage, time) != point, "made up")
+fn panic_at(point: (&'static str, u32)) -> impl FnMut(&str, u32, &mut Live<'_, '_>) {
+    move |stage, time, _| assert!((stage, time) != point, "made up")
 }
 
 fn keys(row: &Value) -> Vec<&str> {
@@ -307,12 +373,20 @@ fn keys(row: &Value) -> Vec<&str> {
 }
 
 /// Checks one game's rows against each other and against sections 5 and 7.
-/// Returns how many choices each seat confirmed.
-fn check_game(game: &Game, rows: &[Value], row: &Value, stop: Option<&Value>) -> [u64; 2] {
+/// Only a `dealt` game has an opening. Returns how many choices each seat
+/// confirmed.
+fn check_game(
+    game: &Game,
+    dealt: bool,
+    rows: &[Value],
+    row: &Value,
+    stop: Option<&Value>,
+) -> [u64; 2] {
     let Game { index, episode } = game;
     let (mut uniform, mut policy) = starts(episode.seed);
     let mut answered = [0; 2];
     let mut physical = 0;
+    let mut part = [0, 0];
     let mut after = json!({"policy_steps": 0, "physical_decisions": 0});
     let mut last = [json!({"state": "none"}), json!({"state": "none"})];
     for (step, row) in rows.iter().enumerate() {
@@ -323,10 +397,16 @@ fn check_game(game: &Game, rows: &[Value], row: &Value, stop: Option<&Value>) ->
         let at = ["step", "revision", "physical_decision"].map(number);
         assert_eq!(at, [step as u64, step as u64, physical]);
         let [substep, substeps, width] = ["substep", "substeps", "width"].map(number);
-        assert!(substep < substeps);
-        for key in ["menu", "logit_bits"] {
-            assert_eq!(row[key].as_array().unwrap().len() as u64, width);
+        assert!(substep < substeps && substep == part[0]);
+        assert!(substep == 0 || substeps == part[1]);
+        part = [(substep + 1) % substeps, substeps];
+        for key in ["menu", "shown", "logit_bits"] {
+            match &row[key] {
+                Value::Null => assert_eq!(key, "shown"),
+                list => assert_eq!(list.as_array().unwrap().len() as u64, width),
+            }
         }
+        assert_ne!(row["shown"], row["menu"]);
 
         let seat = usize::from(decision["actor"] == "p1");
         let word = uniform.word();
@@ -377,12 +457,25 @@ fn check_game(game: &Game, rows: &[Value], row: &Value, stop: Option<&Value>) ->
     }
     let class = row["class"].as_str().unwrap();
     let limited = matches!(class, "terminal_limit" | "terminal_halted");
-    if limited || class == "natural" {
-        assert_eq!(rows.last().unwrap()["reply"], "terminal");
-    }
-    // After the other two classes each test says itself what was drawn.
     let unsure = matches!(class, "panic" | "broken_check");
-    if !unsure {
+    let ended = rows.last().is_some_and(|row| row["reply"] == "terminal");
+    assert!(class == "panic" || ended == (limited || class == "natural"));
+    let ending = row["ending"]["classification"].as_str();
+    let ending_fits = match class {
+        "natural" => ending == Some("natural"),
+        "terminal_limit" => ending == Some("truncated"),
+        "terminal_halted" => ending == Some("halted"),
+        "terminal_before_menu" => ending.is_some(),
+        "step_error" => matches!(ending, None | Some("halted")),
+        _ => unsure || ending.is_none(),
+    };
+    assert!(ending_fits, "{class}: {ending:?}");
+    if dealt && !unsure && !row["opening"].is_null() {
+        let open = stop.filter(|_| !limited).map(|stop| &stop["menu"]);
+        check_opening_ends(row, rows, open.unwrap_or(&Value::Null));
+    }
+    // After the other classes each test says itself what was drawn.
+    if !unsure && class != "refusal_other" {
         let mut words = [rows.len() as u64, answered[0], answered[1]];
         if class == "step_error" {
             words[0] += 1;
@@ -410,6 +503,14 @@ fn check_game(game: &Game, rows: &[Value], row: &Value, stop: Option<&Value>) ->
         for key in ["decision", "menu", "shown", "input_digest", "choices"] {
             assert_eq!(stop[key], rows.last().unwrap()[key], "{key}");
         }
+        let choice = &stop["choices"]["confirmed"];
+        let mut refs = stop["refs"].as_array().unwrap().iter();
+        let source = refs
+            .find(|row| row["in"] == "menu" && row["role"] == "source" && row["action"] == *choice);
+        for key in ["id", "name", "live_name"] {
+            let due = source.map_or(&Value::Null, |row| &row[key]);
+            assert_eq!(stop["last_applied"]["source"][key], *due);
+        }
     } else {
         assert!(stop["choices"]["confirmed"].is_null());
         let step = &stop["decision"]["step"];
@@ -426,11 +527,44 @@ fn check_game(game: &Game, rows: &[Value], row: &Value, stop: Option<&Value>) ->
     answered
 }
 
+/// Section 7.4: what the menus say of the opening's last two values. `open` is
+/// the menu of a decision that was never confirmed, or null.
+fn check_opening_ends(game: &Value, rows: &[Value], open: &Value) {
+    let kinds = ["choose_london_mulligan", "choose_london_bottom"];
+    let is_inside = |menu: &Vec<Value>| {
+        let mut menu = menu.iter();
+        menu.all(|action| kinds.iter().any(|kind| action["action_kind"] == *kind))
+    };
+    let menus = rows.iter().map(|row| &row["menu"]).chain([open]);
+    let inside: Vec<bool> = menus.filter_map(Value::as_array).map(is_inside).collect();
+    let count = inside.iter().take_while(|&&inside| inside).count();
+    assert!(!inside[count..].contains(&true));
+
+    let [pregame, first_turn] = OPENING_ENDS.map(|key| &game["opening"][key]);
+    if pregame.is_null() {
+        assert!(first_turn.is_null());
+        assert_eq!(count, inside.len());
+        assert_ne!(game["class"], "natural");
+        return;
+    }
+    let mut answered = [0; 2];
+    for row in &rows[..count] {
+        answered[usize::from(row["decision"]["actor"] == "p1")] += 1;
+    }
+    assert!(!answered.contains(&0));
+    assert_eq!(*pregame, json!(answered));
+    assert_eq!(*first_turn, format!("p{}", game["starting_player"]));
+}
+
 /// Rebuilds `refs`, `cards` and `cards_complete` from the canonical text of
-/// the menus. Only the names are taken from the rows.
+/// the menus. Only the names are taken from the rows. A wrong reference ends
+/// the list.
 fn check_cards(stop: &Value) {
     let mut refs = stop["refs"].as_array().unwrap().iter();
-    let mut names = Vec::new();
+    let mut cards: BTreeSet<&str> = BTreeSet::new();
+    let error = stop["error"].as_str().unwrap();
+    let ends_early = error.starts_with("wrong reference: ");
+    let mut complete = !stop["menu"].is_null() && !ends_early;
     for form in ["menu", "shown"] {
         let actions = stop[form].as_array().into_iter().flatten();
         for (index, action) in actions.enumerate() {
@@ -440,7 +574,10 @@ fn check_cards(stop: &Value) {
                 let rest = serde_json::Deserializer::from_str(&text[start..]);
                 let card = rest.into_iter::<Value>().next().unwrap().unwrap();
                 assert_eq!(card.as_object().unwrap().len(), 6);
-                let row = refs.next().expect("a row for every reference");
+                let Some(row) = refs.next() else {
+                    assert!(ends_early);
+                    continue;
+                };
                 let role = row["role"].as_str().unwrap();
                 let found = role.split('.').fold(action, |value, key| match value {
                     Value::Array(items) => &items[key.parse::<usize>().unwrap()],
@@ -462,14 +599,14 @@ fn check_cards(stop: &Value) {
                     "live_name": row["live_name"],
                 });
                 assert_eq!(*row, due);
-                names.extend([&row["name"], &row["live_name"]]);
+                cards.extend(row["name"].as_str());
+                cards.extend(row["live_name"].as_str());
+                complete &= row["name"].is_string();
             }
         }
     }
     assert!(refs.next().is_none());
-    let cards: BTreeSet<&str> = names.iter().filter_map(|name| name.as_str()).collect();
     assert_eq!(stop["cards"], json!(cards));
-    let complete = !stop["menu"].is_null() && names.iter().all(|name| !name.is_null());
     assert_eq!(stop["cards_complete"], complete);
 }
 
@@ -501,11 +638,9 @@ fn unfinished(classification: &str, code: &str, reason: &str) -> Value {
 /// Plays the game a second time with the kernel alone and makes its ledger
 /// rows. Also returns how many opening decisions each seat answered.
 fn replay(base: &FrozenPlayPolicyV1, game: &Game) -> (Vec<Value>, [u64; 2]) {
-    let episode = &game.episode;
-    let decks = episode.configurations().unwrap();
-    let mut session = episode_session_v1(episode, &decks).unwrap();
+    let mut session = session(game);
     let mut scorer = base.fork_for_collection_v3().unwrap();
-    let (mut uniform, mut policy) = starts(episode.seed);
+    let (mut uniform, mut policy) = starts(game.episode.seed);
     let mut rows = Vec::new();
     let mut pregame = [0; 2];
     while let FastActorResponseV1::Decision(d) = session.current_response() {
@@ -573,10 +708,9 @@ fn replay(base: &FrozenPlayPolicyV1, game: &Game) -> (Vec<Value>, [u64; 2]) {
 #[test]
 fn issue1342_survey_play_whole_games() {
     let games = || [2, 3].map(|seed| game(seed, json!({"max_physical_decisions": 60})));
-    let play = |game: &Game| watch(&flat_v9_policy(), game, None, |_, _, _, _| {});
-    let [first, second] = games();
-    let seen = [play(&first), play(&second)];
-    for (game, seen) in [first, second].iter().zip(&seen) {
+    let base = flat_v9_policy();
+    let seen = games().map(|game| watch(&base, &game, None, |_, _, _| {}));
+    for (game, seen) in games().iter().zip(&seen) {
         let seed = game.episode.seed;
         let (rows, pregame) = replay(&flat_v9_policy(), game);
         assert_eq!(seen.rows, rows);
@@ -607,9 +741,54 @@ fn issue1342_survey_play_whole_games() {
         assert_eq!(seen.game["opening"], opening);
     }
 
-    // A game gives the same bytes after another game and on another thread.
-    let again = std::thread::spawn(move || games().map(|game| play(&game)));
-    assert!(again.join().unwrap() == seen);
+    // The real entry gives the same bytes, in the other order and on another
+    // thread.
+    let again = std::thread::spawn(move || {
+        let base = flat_v9_policy();
+        let [first, second] = games();
+        [second, first].map(|game| {
+            let mut lines: Vec<Vec<u8>> = Vec::new();
+            let played = play_game(&base, &game, &mut |line| {
+                lines.push(line.to_vec());
+                Ok(())
+            });
+            let Played { game, stop } = played.unwrap();
+            let rows = [game, stop.unwrap()].map(|row| canonical(&row));
+            (lines.join(&b'\n'), rows)
+        })
+    });
+    let [second, first] = again.join().unwrap();
+    for (seen, again) in seen.iter().zip([first, second]) {
+        let rows = [&seen.game, seen.stop.as_ref().unwrap()].map(canonical);
+        assert!(again == (seen.ledger.clone(), rows));
+    }
+}
+
+/// The sample deal of section 11. Its cards do not exist, so only what the
+/// program works out before a game is compared.
+#[test]
+fn issue1342_survey_play_sample_deal() {
+    let file = |name: &str| {
+        let folder = "tools/cube_v1/tests/fixtures/survey_deal_v1";
+        repo_file(&format!("{folder}/{name}"))
+    };
+    let vectors: Value = serde_json::from_slice(&file("vectors.json")).unwrap();
+    let games = vectors["games"].as_array().unwrap();
+    let decks = file("decks.jsonl");
+    let decks: Vec<&[u8]> = decks.split(|&byte| byte == b'\n').collect();
+    assert_eq!([decks.len(), games.len()], [8, 8]);
+    for (row, due) in decks.iter().zip(games) {
+        let mut row: Value = serde_json::from_slice(row).unwrap();
+        let episode: ExpandedEpisodeV1 = serde_json::from_value(row["episode"].take()).unwrap();
+        let start = Streams::start(episode.seed);
+        let start = start.row(&start);
+        assert_eq!(start["uniform"]["start"], due["uniform_start"]);
+        for seat in [0, 1] {
+            assert_eq!(start["policy"][seat]["start"], due["policy_starts"][seat]);
+        }
+        let opening = required_opening(&episode);
+        assert_eq!(opening["library_sha256"], due["library_sha256"]);
+    }
 }
 
 /// A menu with one action is scored, drawn and submitted like any other.
@@ -617,7 +796,7 @@ fn issue1342_survey_play_whole_games() {
 fn issue1342_survey_play_one_action_menus() {
     for (seed, winner) in [(0, "p0"), (1, "p1")] {
         let game = game(seed, json!({}));
-        let seen = watch(&flat_v9_policy(), &game, passing(seed), |_, _, _, _| {});
+        let seen = watch(&flat_v9_policy(), &game, passing(seed), |_, _, _| {});
         assert_eq!(seen.game["class"], "natural");
         assert_eq!(seen.game["ending"], won(winner));
         assert!(seen.answered.iter().all(|&count| count > 1));
@@ -637,7 +816,7 @@ fn issue1342_survey_play_limits() {
         ("max_policy_steps", "policy_step_cap_reached:3"),
     ] {
         let game = game(0, json!({limit: 3}));
-        let seen = watch(&base, &game, passing(0), |_, _, _, _| {});
+        let seen = watch(&base, &game, passing(0), |_, _, _| {});
         seen.stopped("terminal_limit", "terminal");
         let ending = unfinished("truncated", "decision_cap", reason);
         assert_eq!(seen.game["ending"], ending);
@@ -653,9 +832,10 @@ fn issue1342_survey_play_limits() {
                 put(state, actor, "Goblin Bushwhacker", Zone::Battlefield);
             }
         });
-        watch(&base, &game(0, limits), cards, |_, _, _, _| {})
+        watch(&base, &game(0, limits), cards, |_, _, _| {})
     };
     let free = attack(MAX_POLICY_STEPS);
+    assert_eq!(free.game["class"], "natural");
     let mut rows = free.rows.iter();
     let before = rows
         .position(|row| row["decision"]["kind"] == "attacker_inclusion")
@@ -671,7 +851,8 @@ fn issue1342_survey_play_limits() {
 }
 
 /// Read, score, draw, submit, each with its check. The row is written once,
-/// after the last of these and before the next decision is read.
+/// after the last of these and before the next decision is read. No check
+/// comes after the choice that ended the game.
 #[test]
 fn issue1342_survey_play_order_of_the_steps() {
     let written = std::cell::Cell::new(0);
@@ -683,16 +864,16 @@ fn issue1342_survey_play_order_of_the_steps() {
             written.set(written.get() + 1);
             Ok(())
         },
-        &mut |stage, _, _| stages.push((stage, written.get())),
+        &mut |stage, _| stages.push((stage, written.get())),
     );
     assert!(played.is_ok());
     let one = [
         "menu", "check", "score", "check", "draw", "check", "step", "check",
     ];
-    let mut due = vec![("menu", 0)];
+    let mut due = vec![("reset", 0), ("menu", 0), ("check", 0)];
     due.extend(one.map(|stage| (stage, 0)));
     due.extend(one.map(|stage| (stage, 1)));
-    due.extend([("check", 2), ("terminal", 2)]);
+    due.push(("terminal", 2));
     assert_eq!(stages, due);
 }
 

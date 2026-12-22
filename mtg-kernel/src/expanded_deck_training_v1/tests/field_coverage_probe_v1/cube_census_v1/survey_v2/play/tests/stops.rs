@@ -1,26 +1,10 @@
-//! Every class of section 5.3 but `natural`. `watch` has already compared the
-//! streams, counters and last choices of most of them with the ledger rows.
+//! Every class of section 5.3 but `natural` and `broken_check`. `watch` has
+//! already compared the streams, counters and last choices of most of them with
+//! the ledger rows.
 
 use super::*;
 use crate::ids::ObjectId;
 use crate::step_bound_v1::IssuanceV1;
-
-/// Plays game 0 as it is dealt. Its first two decisions belong to the opening:
-/// one for each seat, with two answers.
-fn dealt(
-    base: &FrozenPlayPolicyV1,
-    meddle: impl FnMut(&str, u32, &mut Draws, &mut FastActorSessionV1),
-) -> Seen {
-    watch(base, &game(0, json!({})), None, meddle)
-}
-
-/// Answers the open decision behind the program's back.
-fn answer(session: &mut FastActorSessionV1, choice: u32) {
-    let FastActorResponseV1::Decision(open) = session.current_response() else {
-        panic!("no open decision");
-    };
-    session.step(open.episode_id, open.step, choice).unwrap();
-}
 
 /// Without a session there is no opening, no ending and no decision.
 #[test]
@@ -56,7 +40,7 @@ fn issue1342_survey_play_refused_before_a_session() {
             "resolution-boundary profile refused: a card in this game reads graveyard order",
         ),
     ] {
-        let seen = watch(&base, &game(0, changes), None, |_, _, _, _| unreachable!());
+        let seen = watch(&base, &game(0, changes), None, |_, _, _| unreachable!());
         let stop = seen.stopped(class, stage);
         assert_eq!(stop["error"], error);
         assert!(stop["decision"].is_null());
@@ -65,14 +49,14 @@ fn issue1342_survey_play_refused_before_a_session() {
     }
 }
 
-/// A refused score takes no word, so all three choices are null.
+/// A refused score takes no uniform word, so all three choices are null.
 #[test]
 fn issue1342_survey_play_refused_scores() {
     let base = flat_v9_policy();
     // The encoder refuses a menu whose two rows have changed places.
-    let encoder = dealt(&base, |stage, time, _, session| {
+    let encoder = dealt(&base, |stage, time, live| {
         if (stage, time) == ("score", 2) {
-            session.alter_current_v9(|_, rows| rows.swap(0, 1));
+            live.session.alter_current_v9(|_, rows| rows.swap(0, 1));
         }
     });
     let stop = encoder.stopped("refusal_encoding", "score");
@@ -82,36 +66,48 @@ fn issue1342_survey_play_refused_scores() {
     let due = format!("V9 actor-visible encoding: {kind}; decision=FastActorDecisionV1 {{");
     assert!(error.starts_with(&due), "{error}");
 
-    // The policy refuses its own output, because every score is infinite.
-    let mut parameters = base.training_parameters_v3();
-    for (name, value) in [
-        ("scorer.0.weight", 0.0),
-        ("scorer.0.bias", 20.0),
-        ("scorer.2.weight", f32::MAX),
-    ] {
-        let mut parameters = parameters.iter_mut();
-        let parameter = parameters.find(|parameter| parameter.name == name);
-        parameter.expect(name).values.fill(value);
-    }
-    let mut endless = flat_v9_policy();
-    endless.replace_training_parameters_v3(&parameters).unwrap();
-    let policy = dealt(&endless, |_, _, _, _| {});
+    let policy = dealt(&endless_policy(), |_, _, _| {});
     policy.stopped("refusal_other", "score");
+    assert_eq!(policy.game["streams"], streams(0, 0, [0, 0]));
 
-    for (seen, confirmed) in [(encoder, 1), (policy, 0)] {
+    // The program refuses a result that is not finite. The policy has scored
+    // the position by then and has used its word.
+    let spoil: [fn(&mut Scored); 2] = [
+        |scored| scored.logit_bits[1] = f32::INFINITY.to_bits(),
+        |scored| scored.value_bits = f32::NAN.to_bits(),
+    ];
+    let [score, value] = spoil.map(|spoil| {
+        let seen = dealt(&base, |stage, time, live| {
+            if (stage, time) == ("check", 7) {
+                spoil(live.record.scored.as_mut().unwrap());
+            }
+        });
+        let stop = seen.stopped("refusal_other", "score");
+        assert_eq!(stop["error"], "a score is not finite");
+        assert_eq!(stop["streams"], streams(0, 1, [1, 1]));
+        seen
+    });
+
+    for (seen, confirmed, scored) in [
+        (encoder, 1, false),
+        (policy, 0, false),
+        (score, 1, true),
+        (value, 1, true),
+    ] {
         assert_eq!(seen.rows.len(), confirmed);
         let stop = seen.stop.unwrap();
         assert_eq!(stop["decision"]["step"], confirmed);
         let none = json!({"drawn": null, "submitted": null, "confirmed": null});
         assert_eq!(stop["choices"], none);
         assert!(stop["menu"].is_array());
-        assert!(stop["input_digest"].is_null());
+        assert_eq!(stop["input_digest"].is_string(), scored);
         assert!(stop["ending"].is_null());
     }
 }
 
 /// The refused choice has used its words and is not applied. The session keeps
 /// the decision if it refused at its border, and halts if it failed inside.
+/// Not even a panic after that hides the error.
 #[test]
 fn issue1342_survey_play_step_errors() {
     type Break = fn(&mut FastActorSessionV1);
@@ -134,11 +130,21 @@ fn issue1342_survey_play_step_errors() {
         ),
     ];
     for (break_it, error, ending) in cases {
-        let seen = dealt(&flat_v9_policy(), |stage, time, _, session| {
-            if (stage, time) == ("step", 2) {
-                break_it(session);
-            }
-        });
+        let watched = |point: (&'static str, u32)| {
+            dealt(&flat_v9_policy(), move |stage, time, live| {
+                assert!((stage, time) != point, "made up");
+                if (stage, time) == ("step", 2) {
+                    break_it(live.session);
+                }
+            })
+        };
+        let seen = watched(("check", 9));
+        let text = seen.stopped("panic", "check")["error"].as_str().unwrap();
+        let due = format!("made up; after step_error: {error}");
+        assert!(text.starts_with(&due), "{text}");
+
+        // No tenth check comes here.
+        let seen = watched(("check", 10));
         let stop = seen.stopped("step_error", "step");
         let text = stop["error"].as_str().unwrap();
         assert!(text.starts_with(error), "{text}");
@@ -158,13 +164,13 @@ fn issue1342_survey_play_panics() {
     let base = flat_v9_policy();
     for (stage, time, done) in [
         ("menu", 3, 0),
-        ("check", 5, 0),
+        ("check", 6, 0),
         ("score", 2, 0),
-        ("check", 6, 1),
+        ("check", 7, 1),
         ("draw", 2, 1),
-        ("check", 7, 2),
+        ("check", 8, 2),
         ("step", 2, 3),
-        ("check", 8, 3),
+        ("check", 9, 3),
     ] {
         let seen = dealt(&base, panic_at((stage, time)));
         let stop = seen.stopped("panic", stage);
@@ -182,10 +188,12 @@ fn issue1342_survey_play_panics() {
     }
 
     // No decision was seen yet.
-    let seen = dealt(&base, panic_at(("menu", 1)));
-    let stop = seen.stopped("panic", "menu");
-    assert!(stop["decision"].is_null());
-    assert_eq!(stop["streams"], streams(0, 0, [0, 0]));
+    for stage in ["menu", "check"] {
+        let seen = dealt(&base, panic_at((stage, 1)));
+        let stop = seen.stopped("panic", stage);
+        assert!(stop["decision"].is_null());
+        assert_eq!(stop["streams"], streams(0, 0, [0, 0]));
+    }
 
     // The last decision is over, and the game's ending is known.
     let game = game(0, json!({"max_physical_decisions": 2}));
@@ -198,19 +206,30 @@ fn issue1342_survey_play_panics() {
     assert_eq!(stop["streams"], streams(0, 2, [1, 1]));
 }
 
-/// No test episode or test policy panics this early, so these two rows are
-/// made with the two functions that every other row goes through.
+/// A panic before the program has read the opening.
 #[test]
-fn issue1342_survey_play_panics_without_a_session() {
+fn issue1342_survey_play_panics_without_an_opening() {
+    let base = flat_v9_policy();
     let game = game(0, json!({}));
-    for stage in ["configure", "reset"] {
+    let draws = Draws::new(&base, 0);
+    // No test episode or test policy panics before there is a session, so these
+    // rows are made with the two functions that every other row goes through.
+    let early = |stage, draws| {
         let stop = caught::<()>(stage, || panic!("made up")).err();
-        let played = Record::new(&game).finish(None, None, stop);
-        check_game(&game, &[], &played.game, played.stop.as_ref());
-        assert_eq!(played.game["streams"], streams(0, 0, [0, 0]));
-        assert!(played.game["opening"].is_null());
-        assert!(played.game["ending"].is_null());
-        let stop = played.stop.unwrap();
+        let played = Record::new(&game).finish(draws, None, stop);
+        check_game(&game, true, &[], &played.game, played.stop.as_ref());
+        (stage, played.game, played.stop)
+    };
+    let late = dealt(&base, panic_at(("reset", 1)));
+    for (stage, game, stop) in [
+        early("configure", None),
+        early("reset", Some(&draws)),
+        ("reset", late.game, late.stop),
+    ] {
+        assert_eq!(game["streams"], streams(0, 0, [0, 0]));
+        assert!(game["opening"].is_null());
+        assert!(game["ending"].is_null());
+        let stop = stop.unwrap();
         assert_eq!(stop["class"], "panic");
         assert_eq!(stop["stage"], stage);
         assert_eq!(stop["error"], "made up");
@@ -232,19 +251,19 @@ fn issue1342_survey_play_panic_that_breaks_the_session() {
         &flat_v9_policy(),
         &game(0, json!({})),
         cards,
-        |stage, _, _, session| {
+        |stage, _, live| {
             if stage == "step" {
-                whole = Some(session.game_state().players[1].library.clone());
-                *session = session.census_edited_clone_v1(|state| {
+                whole = Some(live.session.game_state().players[1].library.clone());
+                *live.session = live.session.census_edited_clone_v1(|state| {
                     state.players[1].library[0] = ObjectId(u32::MAX);
                 });
-                let mut copy = session.clone();
+                let mut copy = live.session.clone();
                 let broken = catch_unwind(AssertUnwindSafe(|| answer(&mut copy, 0))).is_err();
                 let read = catch_unwind(AssertUnwindSafe(|| copy.current_response()));
                 assert_eq!(read.is_err(), broken);
                 unreadable = broken;
             } else if let Some(library) = whole.take() {
-                *session = session.census_edited_clone_v1(|state| {
+                *live.session = live.session.census_edited_clone_v1(|state| {
                     state.players[1].library = library;
                 });
             }
@@ -261,125 +280,6 @@ fn issue1342_survey_play_panic_that_breaks_the_session() {
     assert_eq!(stop["streams"], streams(0, rows + 1, words));
 }
 
-/// Section 5.4 for one decision: each check sees what went wrong in its step.
-#[test]
-fn issue1342_survey_play_broken_checks() {
-    type Meddle = fn(&mut Draws, &mut FastActorSessionV1);
-    // When to meddle, the failed check, and the words that are gone then from
-    // the uniform stream and from that of the acting seat.
-    let cases: [(&str, u32, Meddle, &str, u64, u64); 5] = [
-        (
-            "menu",
-            2,
-            |_, session| session.alter_current_v9(|_, rows| rows.truncate(1)),
-            "menu length: Some(1), not Some(2)",
-            0,
-            0,
-        ),
-        (
-            "check",
-            2,
-            |_, session| answer(session, 0),
-            "decision after scoring: ",
-            0,
-            1,
-        ),
-        (
-            "score",
-            1,
-            |draws, session| {
-                draws.policy.select_fast_session_v1(session).unwrap();
-            },
-            "streams after scoring: ",
-            0,
-            2,
-        ),
-        (
-            "draw",
-            1,
-            |draws, _| {
-                draws.uniform.next_u64();
-            },
-            "streams after the draw: ",
-            2,
-            1,
-        ),
-        (
-            "check",
-            4,
-            |_, session| answer(session, 0),
-            "counters after the step: [2, 2], not [1, 1]",
-            1,
-            1,
-        ),
-    ];
-    for (stage, time, meddle, error, uniform, policy) in cases {
-        let seen = dealt(&flat_v9_policy(), |at, count, draws, session| {
-            if (at, count) == (stage, time) {
-                meddle(draws, session);
-            }
-        });
-        let stop = seen.stopped("broken_check", "check");
-        let text = stop["error"].as_str().unwrap();
-        assert!(text.starts_with(error), "{text}");
-        assert_eq!(stop["decision"]["step"], 0);
-        assert_eq!(stop["decision"]["actor"], "p0");
-        assert_eq!(stop["choices"]["drawn"].is_u64(), uniform > 0);
-        assert_eq!(stop["streams"], streams(0, uniform, [policy, 0]));
-    }
-
-    // Casting the Bolt and passing leave the same counters, so only the reply
-    // tells that the session is not the one that was answered.
-    let seed = seed_for(0, &[(3, 0)]);
-    let mut passed = None;
-    let seen = watch(
-        &flat_v9_policy(),
-        &game(seed, json!({})),
-        bolt(seed),
-        |stage, time, _, session| match (stage, time) {
-            ("step", 1) => {
-                let mut other = session.clone();
-                answer(&mut other, 2);
-                passed = Some(other);
-            }
-            ("check", 4) => *session = passed.take().unwrap(),
-            _ => {}
-        },
-    );
-    let stop = seen.stopped("broken_check", "check");
-    let text = stop["error"].as_str().unwrap();
-    assert!(text.starts_with("response after the step: "), "{text}");
-}
-
-/// Section 5.4 for the opening. What it showed is kept, right or wrong.
-#[test]
-fn issue1342_survey_play_broken_openings() {
-    let base = flat_v9_policy();
-    let modes = json!(["learned", "keep_seven"]);
-    let game_with_modes = game(0, json!({"mulligan_modes": modes}));
-    let seen = watch(&base, &game_with_modes, None, |_, _, _, _| {});
-    let stop = seen.stopped("broken_check", "check");
-    assert!(stop["error"].as_str().unwrap().starts_with("opening: "));
-    assert_eq!(stop["decision"]["step"], 0);
-    assert_eq!(stop["streams"], streams(0, 0, [0, 0]));
-    assert_eq!(seen.game["opening"]["mulligan_modes"], modes);
-
-    // Once both hands are kept, it is the wrong player's turn.
-    let seen = dealt(&base, |stage, _, _, session| {
-        if stage == "check" && session.pauper_opening_record_v1().is_some() {
-            *session = session.census_edited_clone_v1(|state| {
-                let history = state.flat_v9_history_v1.as_mut().unwrap();
-                history.current_active = Some(PlayerId(1));
-            });
-        }
-    });
-    let stop = seen.stopped("broken_check", "check");
-    assert!(stop["error"].as_str().unwrap().starts_with("opening: "));
-    assert_eq!(seen.game["opening"]["first_turn"], "p1");
-    let pregame = &seen.game["opening"]["pregame_decisions"];
-    assert_eq!(*pregame, json!(seen.answered));
-}
-
 /// The endings that are neither natural nor a limit after a choice.
 #[test]
 fn issue1342_survey_play_other_endings() {
@@ -388,14 +288,14 @@ fn issue1342_survey_play_other_endings() {
     let lost = position(0, |state, actor| {
         state.players[actor.opponent().index()].has_lost = true;
     });
-    let seen = watch(&base, &game(0, json!({})), lost, |_, _, _, _| {});
+    let seen = watch(&base, &game(0, json!({})), lost, |_, _, _| {});
     seen.stopped("terminal_before_menu", "terminal");
     assert_eq!(seen.game["ending"], won("p0"));
     assert!(seen.rows.is_empty());
 
     // Its first decision has 18 steps, and only 5 are allowed.
     let limited = game(0, json!({"max_policy_steps": 5}));
-    let seen = watch(&base, &limited, hidden_triggers(0), |_, _, _, _| {});
+    let seen = watch(&base, &limited, hidden_triggers(0), |_, _, _| {});
     seen.stopped("terminal_before_menu", "terminal");
     let reason = "policy_step_cap_reached:5";
     let ending = unfinished("truncated", "decision_cap", reason);
@@ -405,7 +305,7 @@ fn issue1342_survey_play_other_endings() {
     // The Bolt is cast, and nothing may be on the stack.
     let seed = seed_for(0, &[(3, 0)]);
     let no_stack = game(seed, json!({"max_stack_objects": 0}));
-    let seen = watch(&base, &no_stack, bolt(seed), |_, _, _, _| {});
+    let seen = watch(&base, &no_stack, bolt(seed), |_, _, _| {});
     seen.stopped("terminal_halted", "terminal");
     let reason = seen.game["ending"]["reason"].as_str().unwrap();
     let due = "engine_halted:StackSizeCapExceeded:source:";
