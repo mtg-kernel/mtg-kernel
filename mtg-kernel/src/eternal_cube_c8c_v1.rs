@@ -1141,14 +1141,9 @@ fn become_absorbing_copy(
 }
 
 fn restore_absorbing_copy(state: &mut GameState, record: AbsorbingCopyV1) {
-    if state
-        .objects
-        .try_get(record.host.object)
-        .is_none_or(|live| {
-            live.zone != Zone::Battlefield
-                || live.zone_change_count != record.host.zone_change_count
-        })
-    {
+    // His copy also ends while he is phased out (702.26e): he phases in as
+    // himself.
+    if !crate::state::battlefield_incarnation_holds(state, record.host) {
         return;
     }
     let live = state.objects.get_mut(record.host.object);

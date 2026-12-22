@@ -3418,6 +3418,125 @@ fn cube_copies_absorbing_man_on_the_battlefield_triggers_exactly_once() {
     }
 }
 
+// ---- Absorbing Man phased out ---------------------------------------------------
+
+/// Absorbing Man copied Mind Stone in `actor`'s last main phase. It is now
+/// the opponent's main phase. Returns the Mind Stone and Absorbing Man.
+fn man_as_stone_on_the_opponents_turn(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    let (mut state, stone) = main_phase_with_mind_stone(actor);
+    let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+    pass_until(&mut state, |s| s.active_player == actor.opponent());
+    assert_eq!(precombat_main_choices(&mut state, actor, stone), [man]);
+    pass_until(&mut state, |s| {
+        s.active_player == actor.opponent() && s.step == Step::Main1
+    });
+    is_the_stone(&state, man);
+    (state, stone, man)
+}
+
+fn is_the_stone(state: &GameState, man: ObjectId) {
+    assert_eq!(state.objects.get(man).card_def, id("Mind Stone"));
+    assert_eq!(engine::effective_name(state, man), "Absorbing Man");
+    assert_eq!(power_toughness(state, man), (4, 4));
+}
+
+/// `player` takes `man`, an artifact now, with Dack Fayden's -2.
+fn dack_takes(state: &mut GameState, player: PlayerId, man: ObjectId) {
+    let dack = put(state, player, "Dack Fayden", Zone::Hand);
+    pool(state, player, &[ManaColor::U, ManaColor::R], 1);
+    cast(state, dack, &[]);
+    settled(state);
+    activate(state, dack, 1, &[Target::Object(man)]);
+    settled(state);
+    assert_eq!(state.objects.get(man).controller, player);
+}
+
+/// `player` plays Talon Gates of Madara, and `man` phases out.
+fn gates_phase_out(state: &mut GameState, player: PlayerId, man: ObjectId) {
+    let gates = put(state, player, "Talon Gates of Madara", Zone::Hand);
+    next(state);
+    act(state, Action::PlayLand(gates));
+    settle_choosing(state, man);
+    assert_eq!(zone(state, man), Zone::Command);
+    assert_eq!(state.objects.get(man).card_def, id("Mind Stone"));
+}
+
+/// The opponent takes Absorbing Man and phases him out. His copy ends while he
+/// is away, so he phases in under the opponent's control as himself, and his
+/// ability triggers there.
+#[test]
+fn cube_copies_absorbing_man_changes_back_while_phased_out() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let (mut state, stone, man) = man_as_stone_on_the_opponents_turn(actor);
+        let mut leaving = state.clone();
+        die(&mut leaving, man);
+        assert_eq!(leaving.objects.get(man).card_def, id("Absorbing Man"));
+
+        dack_takes(&mut state, opponent, man);
+        gates_phase_out(&mut state, opponent, man);
+        live_and_reloaded(state, actor, |state| {
+            pass_until(state, |s| s.active_player == actor);
+            assert_eq!(zone(state, man), Zone::Command);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            let sources = precombat_main_choices(state, opponent, stone);
+            assert_eq!(sources, [man], "{actor:?}");
+            assert_eq!(state.objects.get(man).controller, opponent);
+            is_the_stone(state, man);
+            die(state, man);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            assert!(state.players[actor.index()].graveyard.contains(&man));
+        });
+    }
+}
+
+/// In the same position the opponent takes an extra turn. Absorbing Man phases
+/// in before his copy ends, so he is still the Mind Stone until `actor`'s next
+/// turn.
+#[test]
+fn cube_copies_absorbing_man_phases_in_with_a_copy_that_has_not_ended() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let (mut state, _, man) = man_as_stone_on_the_opponents_turn(actor);
+        dack_takes(&mut state, opponent, man);
+        gates_phase_out(&mut state, opponent, man);
+        let walk = put(&mut state, opponent, "Time Walk", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::U], 1);
+        cast(&mut state, walk, &[]);
+        settled(&mut state);
+        live_and_reloaded(state, actor, |state| {
+            pass_until(state, |s| zone(s, man) == Zone::Battlefield);
+            assert_eq!(state.active_player, opponent, "the extra turn");
+            is_the_stone(state, man);
+            pass_until(state, |s| s.active_player == actor);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            assert_eq!(state.objects.get(man).controller, opponent);
+        });
+    }
+}
+
+/// Absorbing Man phases out and in under his own controller. He changes back at
+/// the start of that turn, and his ability triggers in its main phase.
+#[test]
+fn cube_copies_absorbing_man_phases_in_under_his_own_controller() {
+    for actor in [P0, P1] {
+        let (mut state, stone, man) = man_as_stone_on_the_opponents_turn(actor);
+        gates_phase_out(&mut state, actor.opponent(), man);
+        live_and_reloaded(state, actor, |state| {
+            pass_until(state, |s| s.active_player == actor);
+            assert_eq!(zone(state, man), Zone::Battlefield);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            pass_until(state, |s| s.step == Step::Main1);
+            let decision = next(state);
+            assert!(
+                matches!(&decision, Decision::ChooseTargets { spell, legal_targets, .. }
+                    if *spell == man && legal_targets.contains(&Target::Object(stone))),
+                "{actor:?}: {decision:?}"
+            );
+        });
+    }
+}
+
 // ---- Absorbing Man's copy with another copy effect -----------------------------
 
 /// Uses `host`'s delirium ability, gained or its own, on graveyard card
