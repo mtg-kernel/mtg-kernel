@@ -157,6 +157,8 @@ mod eternal_premodern_p3i_v1;
 mod eternal_public_extra_turns_v1;
 #[path = "eternal/eternal_public_shroud_v1.rs"]
 mod eternal_public_shroud_v1;
+#[path = "eternal/eternal_scion_mana_v1.rs"]
+mod eternal_scion_mana_v1;
 #[path = "eternal/eternal_sideboard_s1a_v1.rs"]
 mod eternal_sideboard_s1a_v1;
 #[path = "eternal/eternal_sideboard_s1b_v1.rs"]
