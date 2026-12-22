@@ -122,14 +122,26 @@ pub struct AsyncRolloutConfigV2 {
     pub starting_player: Option<PlayerId>,
 }
 
-/// The wall time a batch of games may take. In a test build a limit of ten
-/// seconds to ten minutes becomes ten minutes: tests share their machine with
-/// other multithreaded tests, where a batch can be slow without being stuck.
-/// Shorter limits belong to the tests of the limit itself. Longer ones stay,
-/// also for experiments that run through the test harness.
+/// The wall time a batch of games may take: the configured limit, except for
+/// the library's tests in CI. They share a small machine with other
+/// multithreaded tests, where a batch can be slow without being stuck. The CI
+/// workflows set `MTG_CI_TEST_WALL_LIMIT_SECONDS`, and a limit of ten seconds
+/// or more is then at least that long. Shorter ones belong to the tests of
+/// the limit itself. Measurements that run through the test harness do not
+/// set the variable and keep their limits.
 pub(crate) fn wall_limit_v2(limit: Duration) -> Duration {
-    if cfg!(test) && limit >= Duration::from_secs(10) {
-        limit.max(Duration::from_secs(600))
+    #[cfg(test)]
+    if let Ok(seconds) = std::env::var("MTG_CI_TEST_WALL_LIMIT_SECONDS") {
+        return lifted_wall_limit_v2(limit, &seconds);
+    }
+    limit
+}
+
+#[cfg(test)]
+fn lifted_wall_limit_v2(limit: Duration, seconds: &str) -> Duration {
+    let floor = Duration::from_secs(seconds.parse().expect("a whole number of seconds"));
+    if limit >= Duration::from_secs(10) {
+        limit.max(floor)
     } else {
         limit
     }
@@ -1971,7 +1983,7 @@ mod tests {
     }
 
     #[test]
-    fn a_test_build_lifts_wall_limits_of_seconds_to_ten_minutes() {
+    fn ci_lifts_only_wall_limits_of_ten_seconds_or_more() {
         let seconds = Duration::from_secs;
         for (limit, expected) in [
             (Duration::from_nanos(1), Duration::from_nanos(1)),
@@ -1982,7 +1994,7 @@ mod tests {
             (seconds(86_400), seconds(86_400)),
             (Duration::MAX, Duration::MAX),
         ] {
-            assert_eq!(wall_limit_v2(limit), expected);
+            assert_eq!(lifted_wall_limit_v2(limit, "600"), expected);
         }
     }
 

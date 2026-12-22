@@ -1,12 +1,14 @@
 """Only the named isolated Rust cases get a longer time limit; every other case keeps the default."""
 import json
+import re
 import subprocess
 import sys
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-TOOLS = Path(__file__).resolve().parents[3] / "python" / "tools"
+REPO = Path(__file__).resolve().parents[3]
+TOOLS = REPO / "python" / "tools"
 sys.path.insert(0, str(TOOLS))
 import run_rust_lib_filters as runner  # noqa: E402
 
@@ -65,6 +67,16 @@ class CaseTimeoutTests(unittest.TestCase):
             self.assertGreaterEqual(limit, SLOWEST_PASS[name] * 1.5, name)
         raw = json.loads(runner.CASE_TIMEOUTS_PATH.read_text())
         self.assertIn("_comment", raw)
+
+    def test_ci_gives_a_batch_of_games_longer_but_less_than_a_whole_case(self):
+        source = (REPO / "mtg-kernel/src/async_rollout_v2.rs").read_text(encoding="utf-8")
+        self.assertIn('std::env::var("MTG_CI_TEST_WALL_LIMIT_SECONDS")', source)
+        for name in ("ci.yml", "focused-tests.yml"):
+            with self.subTest(workflow=name):
+                top = (REPO / ".github/workflows" / name).read_text(encoding="utf-8").split("\njobs:\n")[0]
+                limits = re.findall(r'^  MTG_CI_TEST_WALL_LIMIT_SECONDS: "(\d+)"$', top, re.MULTILINE)
+                self.assertEqual(len(limits), 1)
+                self.assertLess(int(limits[0]), runner.DEFAULT_FILTER_TIMEOUT_SECONDS)
 
     def test_a_bad_or_missing_table_stops_the_run(self):
         import tempfile
