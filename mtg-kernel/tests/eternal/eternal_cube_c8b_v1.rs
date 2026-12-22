@@ -4906,7 +4906,8 @@ const ENTERED_AS_COPIES: [(&str, bool); 3] = [
 /// Llanowar Elves through an Assimilation Aegis. Image, a Springheart Nantuko
 /// token or Saheeli's target copies that. Or the Aegis made it a Vaultborn
 /// Tyrant, which dies and leaves a token. None of them has what lies beneath the
-/// Aegis copy. A returned Metamorph copies that one, and the save loads.
+/// Aegis copy. A returned Metamorph copies that one, and the save loads, also once
+/// the Aegis or the first copy is gone.
 #[test]
 fn cube_copies_load_accepts_a_copy_of_a_copy_of_a_covered_entry_copy() {
     for (actor, (own, returned)) in [P0, P1]
@@ -4988,6 +4989,21 @@ fn cube_copies_load_accepts_a_copy_of_a_copy_of_a_covered_entry_copy() {
             live_and_reloaded(state, |state| {
                 next(state);
                 is_as_copied(state, metamorph, true);
+                for first in [aegis, covered] {
+                    live_and_reloaded(state.clone(), |state| {
+                        for object in [first, aegis, covered] {
+                            if zone(state, object) == Zone::Battlefield {
+                                let leaves = ProposedEvent::zone_change(object, Zone::Graveyard);
+                                event::propose_and_commit(state, leaves);
+                                settled(state);
+                                next(state);
+                            }
+                            *state = reload(state);
+                            next(state);
+                            is_as_copied(state, metamorph, true);
+                        }
+                    });
+                }
                 to_next_main(state, actor);
                 is_as_copied(state, metamorph, true);
             });

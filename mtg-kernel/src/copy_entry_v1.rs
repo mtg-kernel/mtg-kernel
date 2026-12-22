@@ -3374,35 +3374,31 @@ fn authenticated_mods_for_link(
                 {
                     return None;
                 }
-                let bestow_cast_attached =
-                    history[..*create_at]
-                        .iter()
-                        .enumerate()
-                        .any(|(cast_at, ev)| {
-                            let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev
-                            else {
-                                return false;
-                            };
-                            if receipt.spell != producer.source
-                                || receipt.stack_zone_change_count.checked_add(1)
-                                    != Some(producer.zone_change_count)
-                            {
-                                return false;
-                            }
-                            history[cast_at + 1..*create_at].iter().any(|t_ev| {
-                                matches!(
-                                    t_ev,
-                                    event::CommittedEvent::Targeted {
-                                        target,
-                                        target_zone_change_count,
-                                        targeting_stack_item,
-                                        ..
-                                    } if *targeting_stack_item == receipt.stack_item_id
-                                        && *target == donor.object
-                                        && *target_zone_change_count == donor.zone_change_count
-                                )
-                            })
-                        });
+                // A cast logs its target just before its receipt, and a new target
+                // later. So the last one of its stack item counts.
+                let bestow_cast_attached = history[..*create_at].iter().any(|ev| {
+                    let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev else {
+                        return false;
+                    };
+                    if receipt.spell != producer.source
+                        || receipt.stack_zone_change_count.checked_add(1)
+                            != Some(producer.zone_change_count)
+                    {
+                        return false;
+                    }
+                    let last_target = history[..*create_at].iter().rev().find_map(|ev| match ev {
+                        event::CommittedEvent::Targeted {
+                            target,
+                            target_zone_change_count,
+                            targeting_stack_item,
+                            ..
+                        } if *targeting_stack_item == receipt.stack_item_id => {
+                            Some((*target, *target_zone_change_count))
+                        }
+                        _ => None,
+                    });
+                    last_target == Some((donor.object, donor.zone_change_count))
+                });
                 if !live_attached && !bestow_cast_attached {
                     return None;
                 }
