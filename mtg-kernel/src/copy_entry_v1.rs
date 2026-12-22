@@ -2274,7 +2274,8 @@ fn absorbing_copy_changed_since(state: &GameState, link: ObjectLinkV4, at: usize
 }
 
 /// Payment may be inspected after the host has left. Require a copy that
-/// was still active at payment and validate its original target and form.
+/// was still active at payment and validate its original target and form. That
+/// copy has to name the card itself, also if a newer one could have covered it.
 pub(crate) fn absorbing_form_at_payment(
     state: &GameState,
     host: ObjectLinkV4,
@@ -2283,7 +2284,7 @@ pub(crate) fn absorbing_form_at_payment(
 ) -> bool {
     before <= state.engine.event_history.len()
         && has_unexpired_absorbing_before(state, host, before)
-        && donor_def_and_face_match(state, host, before, card_def, 0, 0)
+        && donor_form_matches(state, host, before, card_def, 0, 0, false)
 }
 
 fn donor_def_and_face_match(
@@ -2293,6 +2294,20 @@ fn donor_def_and_face_match(
     card_def: u16,
     face_index: u8,
     depth: u8,
+) -> bool {
+    donor_form_matches(state, donor, at, card_def, face_index, depth, true)
+}
+
+/// Whether `donor` can have shown this card and face at `at`. Unless
+/// `absorbing_may_be_covered`, Absorbing Man's active copy has to name them.
+fn donor_form_matches(
+    state: &GameState,
+    donor: ObjectLinkV4,
+    at: usize,
+    card_def: u16,
+    face_index: u8,
+    depth: u8,
+    absorbing_may_be_covered: bool,
 ) -> bool {
     if depth > 8 || face_index > 1 {
         return false;
@@ -2318,7 +2333,8 @@ fn donor_def_and_face_match(
     }
     let history = &state.engine.event_history[..at];
     // If `donor` has an active `AbsorbingCopyApplied` at `at`, authenticate it
-    // and bind `card_def` and `face_index` to that exact copy.
+    // and bind `card_def` and `face_index` to that exact copy, unless a newer copy
+    // without a receipt can have covered it.
     for (abs_at, ev) in history.iter().enumerate().rev() {
         let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
             continue;
@@ -2355,9 +2371,13 @@ fn donor_def_and_face_match(
         ) {
             return false;
         }
-        return *abs_def == card_def
+        let shown = *abs_def == card_def
             && face_after_transforms_between(state, donor.object, *abs_face, abs_at + 1, at)
                 == Some(face_index);
+        if shown || !absorbing_may_be_covered || !unrecorded_copy_possible(state, donor) {
+            return shown;
+        }
+        break;
     }
     // If `donor` had an `EntryCopyApplied` (Phantasmal Image / Superior
     // Spider-Man) before `at`, bind `card_def` and `face_index` to that entry copy,

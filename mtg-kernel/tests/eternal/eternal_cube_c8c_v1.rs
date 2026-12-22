@@ -4309,3 +4309,47 @@ fn cube_copies_load_accepts_a_copied_absorbing_man_who_copied_another_one() {
         });
     }
 }
+
+/// Absorbing Man is a Mind Stone, and an Assimilation Aegis makes him Llanowar Elves.
+/// A returned Metamorph copies the Elves. The save loads, also once the Aegis is gone
+/// and his own copy has ended, in either order.
+#[test]
+fn cube_copies_load_accepts_a_copy_of_another_card_over_absorbing_mans_copy() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let (mut state, stone) = main_phase_with_mind_stone(actor);
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        pass_until(&mut state, |s| s.active_player == opponent);
+        assert_eq!(precombat_main_choices(&mut state, actor, stone), [man]);
+        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let aegis = aegis_covers(&mut state, actor, man, elves);
+        let metamorph = metamorph_copies(&mut state, actor, man);
+        let goes_on_with_elves = |state: &mut GameState| {
+            goes_on(state);
+            let shown = state.objects.get(metamorph).card_def;
+            assert_eq!(shown, id("Llanowar Elves"));
+            assert_eq!(engine::effective_name(state, metamorph), "Llanowar Elves");
+            assert_eq!(power_toughness(state, metamorph), (1, 1));
+            let artifact = engine::object_has_type(state, metamorph, CardType::Artifact);
+            assert!(artifact);
+        };
+        goes_on_with_elves(&mut state);
+        for aegis_first in [true, false] {
+            live_and_reloaded(state.clone(), actor, |state| {
+                goes_on_with_elves(state);
+                if aegis_first {
+                    die(state, aegis);
+                    goes_on_with_elves(state);
+                    is_the_stone(state, man);
+                }
+                pass_until(state, |s| s.active_player == actor);
+                goes_on_with_elves(state);
+                if !aegis_first {
+                    die(state, aegis);
+                    goes_on_with_elves(state);
+                }
+                is_absorbing_man(state, man);
+            });
+        }
+    }
+}
