@@ -21,6 +21,8 @@ use std::fmt;
 pub const M4_INTERFACES_VERSION: &str = "m4-interfaces/v2";
 /// Additive M5 interface contract version (`M4-INTERFACES-v3.md`).
 pub const M4_INTERFACES_VERSION_V3: &str = "m4-interfaces/v3";
+/// Reserved for the v3 layout played by name (#1342). Nothing writes it yet.
+pub const M4_INTERFACES_VERSION_V4: &str = "m4-interfaces/v4";
 /// Sampler identifier recorded by learned pickers and builders (D2a exact
 /// integer apportionment).
 pub const LEARNED_SAMPLER_ID: &str = "softmax-cdf-splitmix64-v2";
@@ -515,6 +517,10 @@ pub struct AttemptOutcome {
 
 /// Plays one game attempt under explicit caps.
 pub trait GamePilot {
+    /// The rule that [`GamePilot::play`] and [`GamePilot::play_sampled`] play
+    /// by. It has no default, so that no pilot leaves it out.
+    fn hand_rule(&self) -> HandRule;
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome;
 
     /// Plays one game attempt while optionally recording per-source-card
@@ -628,6 +634,10 @@ pub trait ByNamePilot {
 pub struct UniformPilot;
 
 impl GamePilot for UniformPilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         uniform_attempt(spec, caps, false, false)
     }
@@ -654,6 +664,10 @@ impl ByNamePilot for UniformPilot {
 pub struct TypedUniformPilot;
 
 impl GamePilot for TypedUniformPilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         uniform_attempt(spec, caps, true, false)
     }

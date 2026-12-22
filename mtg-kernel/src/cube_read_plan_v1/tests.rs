@@ -165,6 +165,7 @@ fn write_history_receipt(
                 v3: false,
             }],
             scores: None,
+            hand_rule: HandRule::Legacy,
         })
         .collect();
     let (halts, status, stop) =
