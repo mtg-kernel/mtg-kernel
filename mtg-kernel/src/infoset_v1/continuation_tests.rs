@@ -1818,8 +1818,8 @@ mod departed {
         check_departed_target_later(Zone::Library);
     }
 
-    /// Both players pass, attack with `attackers` alone and never block,
-    /// until the game is where `until` says.
+    /// Both players pass, attack only with their own `attackers` and never
+    /// block, until the game is where `until` says.
     fn play_until(
         state: &mut GameState,
         attackers: &[ObjectId],
@@ -1832,7 +1832,11 @@ mod departed {
             }
             let action = match decision {
                 Decision::CastSpellOrPass { .. } => Action::Pass,
-                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(attackers.to_vec()),
+                Decision::DeclareAttackers { .. } => {
+                    let mut attackers = attackers.to_vec();
+                    attackers.retain(|id| state.objects.get(*id).controller == state.active_player);
+                    Action::DeclareAttackers(attackers)
+                }
                 Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
                 other => panic!("{other:?}"),
             };
