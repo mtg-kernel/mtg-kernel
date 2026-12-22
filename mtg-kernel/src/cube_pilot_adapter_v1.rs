@@ -7,6 +7,8 @@
 //!   London keep offset, card database hash, feature table, training math, and
 //!   checkpoint/source-binary digests);
 //! - [`FastSessionCollector`] trait boundary for M2's in-process collector;
+//! - [`ByNameFastSessionCollector`] for play with name-level hand knowledge,
+//!   which also reports what each attempt's own reset selected;
 //! - `encoder_refusal:<kind>` refusal-to-halt mapping (`GameEnd::Terminal`
 //!   yielding pod-record `stop_kind = "terminal:encoder_refusal:<kind>"` and
 //!   tripwire/census `cube_b_census_v1::stop_kind = "encoder_refusal:<kind>"`);
@@ -376,6 +378,33 @@ pub trait FastSessionCollector: Send + Sync {
     fn play_attempt(&self, request: &FastSessionRequest) -> FastSessionOutcome;
 }
 
+/// What one attempt's own reset selected, read from the game it returned.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FastSessionResetProof {
+    /// Actual starting seat, in the request's `seats` coordinates.
+    pub first_player_seat: usize,
+    pub hand_knowledge_by_name_v2: bool,
+    pub hand_departures_by_name_v1: bool,
+}
+
+/// A [`FastSessionCollector`] that can also play with name-level hand
+/// knowledge. It is a separate trait, so a collector without that support
+/// cannot be used for by-name play.
+pub trait ByNameFastSessionCollector: FastSessionCollector {
+    /// [`FastSessionCollector::play_attempt`] with the episode's
+    /// `hand_knowledge_by_name_v2` on and nothing else changed.
+    ///
+    /// `proof` arrives empty. Implementations MUST fill it as soon as the reset
+    /// returns, from the game itself and never from what was requested. The
+    /// caller owns it, so a later panic keeps it. It stays empty if no reset
+    /// returned.
+    fn play_attempt_by_name(
+        &self,
+        request: &FastSessionRequest,
+        proof: &mut Option<FastSessionResetProof>,
+    ) -> FastSessionOutcome;
+}
+
 fn sanitize_refusal_kind(kind: &str) -> &str {
     if is_encoder_refusal_kind_v1(kind) {
         return kind;
@@ -434,6 +463,25 @@ impl<C: FastSessionCollector> D9GamePilot<C> {
         caps: &GameCaps,
         sample_pilot_path: bool,
     ) -> AttemptOutcome {
+        // Legacy play reports no reset, so its panic still names no starter.
+        self.run_with_proof(spec, caps, sample_pilot_path, |request, _| {
+            self.collector.play_attempt(request)
+        })
+        .0
+    }
+
+    /// Runs `play` as one attempt and projects its outcome. A panic keeps what
+    /// `play` proved before it, and names the starter only from that proof.
+    fn run_with_proof<F>(
+        &self,
+        spec: &AttemptSpec<'_>,
+        caps: &GameCaps,
+        sample_pilot_path: bool,
+        play: F,
+    ) -> (AttemptOutcome, Option<FastSessionResetProof>)
+    where
+        F: FnOnce(&FastSessionRequest, &mut Option<FastSessionResetProof>) -> FastSessionOutcome,
+    {
         let counter = game_decision_counter();
         counter.store(0, Ordering::Relaxed);
         let request = FastSessionRequest {
@@ -448,8 +496,9 @@ impl<C: FastSessionCollector> D9GamePilot<C> {
             decision_counter: Arc::clone(&counter),
             sample_pilot_path,
         };
-        let result = catch_unwind(AssertUnwindSafe(|| self.collector.play_attempt(&request)));
-        match result {
+        let mut proof: Option<FastSessionResetProof> = None;
+        let result = catch_unwind(AssertUnwindSafe(|| play(&request, &mut proof)));
+        let outcome = match result {
             Ok(FastSessionOutcome::Finished {
                 decisions,
                 physical_decisions,
@@ -526,12 +575,30 @@ impl<C: FastSessionCollector> D9GamePilot<C> {
                     policy_steps: None,
                     end: GameEnd::Panic { message },
                     last_action_source: None,
-                    first_player_seat: None,
+                    first_player_seat: proof.map(|proof| proof.first_player_seat),
                     last_acting_seat: None,
                     pilot_sample: None,
                 }
             }
-        }
+        };
+        (outcome, proof)
+    }
+}
+
+impl<C: ByNameFastSessionCollector> D9GamePilot<C> {
+    /// [`GamePilot::play`], or [`GamePilot::play_sampled`] if
+    /// `sample_pilot_path`, with name-level hand knowledge. Also returns what
+    /// the attempt's own reset selected, if one returned. A panic after the
+    /// reset still names the starter, because that game did start.
+    pub fn play_by_name_with_proof(
+        &self,
+        spec: &AttemptSpec<'_>,
+        caps: &GameCaps,
+        sample_pilot_path: bool,
+    ) -> (AttemptOutcome, Option<FastSessionResetProof>) {
+        self.run_with_proof(spec, caps, sample_pilot_path, |request, proof| {
+            self.collector.play_attempt_by_name(request, proof)
+        })
     }
 }
 
@@ -742,6 +809,7 @@ mod tests {
         TrainingPodOptions,
     };
     use crate::cube_seat_v1::canonical_deck;
+    use std::sync::Mutex;
 
     fn sample_pin() -> PilotPin {
         PilotPin {
@@ -1345,6 +1413,173 @@ mod tests {
             let json = serde_json::to_string(&*pod).unwrap();
             validate_pod_record_json(&json)
                 .unwrap_or_else(|e| panic!("denom={denom}: invalid v3 panic pod record: {e}"));
+        }
+    }
+
+    /// By-name play names the starter of a panicked game only from a reset
+    /// proof, which it passes on as it is. Legacy play still names none.
+    #[test]
+    fn issue1342_d9_panic_names_the_starter_only_from_a_reset_proof() {
+        /// Panics three decisions after a reset that gave `reset`, or before
+        /// any reset returned.
+        struct PanickingCollector {
+            pin: PilotPin,
+            reset: Option<FastSessionResetProof>,
+        }
+        impl FastSessionCollector for PanickingCollector {
+            fn pin(&self) -> &PilotPin {
+                &self.pin
+            }
+
+            fn play_attempt(&self, req: &FastSessionRequest) -> FastSessionOutcome {
+                self.play_attempt_by_name(req, &mut None)
+            }
+        }
+        impl ByNameFastSessionCollector for PanickingCollector {
+            fn play_attempt_by_name(
+                &self,
+                req: &FastSessionRequest,
+                proof: &mut Option<FastSessionResetProof>,
+            ) -> FastSessionOutcome {
+                if self.reset.is_some() {
+                    *proof = self.reset;
+                    req.decision_counter.store(3, Ordering::Relaxed);
+                }
+                panic!("simulated collector panic");
+            }
+        }
+
+        let deck = canonical_deck(&[card_id_by_name("Forest").unwrap(); 40]);
+        let spec = AttemptSpec {
+            decks: [&deck, &deck],
+            seats: [2, 5],
+            episode: 0,
+            env_seed: 1,
+            action_seed: 2,
+        };
+        let caps = GameCaps::default();
+        // No by-name reset gives these facts, and the adapter does not judge.
+        let odd = FastSessionResetProof {
+            first_player_seat: 5,
+            hand_knowledge_by_name_v2: false,
+            hand_departures_by_name_v1: true,
+        };
+        for (reset, decisions) in [(Some(odd), 3), (None, 0)] {
+            let pin = sample_pin();
+            let cfg = D9PilotConfig::for_compiled_kernel(
+                pin.clone(),
+                D9DecodingMode::SampleTemp1Wide,
+                0.0,
+            );
+            let pilot = D9GamePilot::new(cfg, PanickingCollector { pin, reset }).unwrap();
+            let panicked = |first_player_seat| AttemptOutcome {
+                decisions,
+                physical_decisions: None,
+                policy_steps: None,
+                end: GameEnd::Panic {
+                    message: "simulated collector panic".to_owned(),
+                },
+                last_action_source: None,
+                first_player_seat,
+                last_acting_seat: None,
+                pilot_sample: None,
+            };
+            let starter = reset.map(|proof| proof.first_player_seat);
+            for sampled in [false, true] {
+                assert_eq!(
+                    pilot.play_by_name_with_proof(&spec, &caps, sampled),
+                    (panicked(starter), reset)
+                );
+            }
+            assert_eq!(pilot.play(&spec, &caps), panicked(None));
+            assert_eq!(pilot.play_sampled(&spec, &caps), panicked(None));
+        }
+    }
+
+    /// By-name play hands its collector the legacy request on every field, and
+    /// projects the outcome as legacy play does.
+    #[test]
+    fn issue1342_d9_by_name_request_and_projection_match_legacy_play() {
+        struct RecordingCollector {
+            pin: PilotPin,
+            requests: Mutex<Vec<FastSessionRequest>>,
+        }
+        impl FastSessionCollector for RecordingCollector {
+            fn pin(&self) -> &PilotPin {
+                &self.pin
+            }
+
+            fn play_attempt(&self, req: &FastSessionRequest) -> FastSessionOutcome {
+                self.requests.lock().unwrap().push(req.clone());
+                FastSessionOutcome::Finished {
+                    decisions: 0,
+                    physical_decisions: Some(1),
+                    policy_steps: Some(2),
+                    end: GameEnd::DecisionCap,
+                    last_action_source: Some(3),
+                    first_player_seat: Some(req.seats[0]),
+                    last_acting_seat: Some(req.seats[1]),
+                    pilot_sample: Some(PilotSampleCounts::default()),
+                }
+            }
+        }
+        impl ByNameFastSessionCollector for RecordingCollector {
+            fn play_attempt_by_name(
+                &self,
+                req: &FastSessionRequest,
+                _proof: &mut Option<FastSessionResetProof>,
+            ) -> FastSessionOutcome {
+                self.play_attempt(req)
+            }
+        }
+
+        let ids = ["Forest", "Island"].map(|name| card_id_by_name(name).unwrap());
+        let decks = ids.map(|id| canonical_deck(&[id; 40]));
+        let spec = AttemptSpec {
+            decks: [&decks[0], &decks[1]],
+            seats: [6, 3],
+            episode: 11,
+            env_seed: 12,
+            action_seed: 13,
+        };
+        let caps = GameCaps {
+            max_decisions: 14,
+            max_physical_decisions: 15,
+            max_policy_steps: 16,
+            max_stack_objects: Some(17),
+        };
+        let pin = sample_pin();
+        let cfg =
+            D9PilotConfig::for_compiled_kernel(pin.clone(), D9DecodingMode::SampleTemp1Wide, 0.25);
+        let collector = RecordingCollector {
+            pin,
+            requests: Mutex::default(),
+        };
+        let pilot = D9GamePilot::new(cfg, collector).unwrap();
+        // This collector proves nothing, so there is nothing to report.
+        assert_eq!(
+            pilot.play_by_name_with_proof(&spec, &caps, false),
+            (pilot.play(&spec, &caps), None)
+        );
+        assert_eq!(
+            pilot.play_by_name_with_proof(&spec, &caps, true),
+            (pilot.play_sampled(&spec, &caps), None)
+        );
+        let requests = pilot.collector().requests.lock().unwrap();
+        assert_eq!(requests.len(), 4);
+        for (request, sampled) in requests.iter().zip([false, false, true, true]) {
+            assert_eq!(request.decks, ids.map(|id| vec![id; 40]));
+            assert_eq!(request.seats, [6, 3]);
+            assert_eq!(request.episode, 11);
+            assert_eq!((request.env_seed, request.action_seed), (12, 13));
+            assert_eq!(request.caps, caps);
+            assert_eq!(request.decoding_mode, D9DecodingMode::SampleTemp1Wide);
+            assert_eq!(request.london_keep_offset_bits, 0.25_f32.to_bits());
+            assert!(Arc::ptr_eq(
+                &request.decision_counter,
+                &game_decision_counter()
+            ));
+            assert_eq!(request.sample_pilot_path, sampled);
         }
     }
 }

@@ -966,7 +966,18 @@ mod fire_ice {
         }
         assert!(matches!(next(state), Decision::CastSpellOrPass { player: p, .. } if p == player));
         assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+        check_hand_spell(state, spell, method, colors, picks);
+    }
+
+    fn check_hand_spell(
+        state: &GameState,
+        spell: ObjectId,
+        method: CastMethodV4,
+        colors: &[ManaColor],
+        picks: &[Target],
+    ) {
         let card = state.objects.get(spell);
+        let player = card.owner;
         let origin = card.v4.spell_cast_origin.unwrap();
         assert_eq!(card.zone, Zone::Stack);
         assert!(card.spell_copy_origin.is_none());
@@ -1542,6 +1553,15 @@ mod fire_ice {
     }
 
     fn check_offer(state: &mut GameState, spell: ObjectId, offered: bool) {
+        check_hand_offer(state, spell, &[U, R], offered);
+    }
+
+    fn check_hand_offer(
+        state: &mut GameState,
+        spell: ObjectId,
+        colors: &[ManaColor],
+        offered: bool,
+    ) {
         let card = state.objects.get(spell).clone();
         let player = card.owner;
         assert_eq!(card.zone, Zone::Hand);
@@ -1562,7 +1582,7 @@ mod fire_ice {
         );
         replay_decision(state, decision, |game| {
             assert_eq!(game.objects.get(spell), &card);
-            assert_eq!(object_color_mask(game, spell), mana_colors_mask(&[U, R]));
+            assert_eq!(object_color_mask(game, spell), mana_colors_mask(colors));
             assert_eq!(game.players[player.index()].mana_pool, mana);
             assert!(game.engine.pending_cast.is_none());
             if offered {
@@ -1951,7 +1971,8 @@ mod fire_ice {
             check_offer(&mut state, fire, false);
             put(&mut state, caster, "Omniscience", Zone::Battlefield);
             check_offer(&mut state, fire, true);
-            // Eternal quotes the normal hand cast for free before the pay-or-skip choice.
+            // Ice can also target an enchantment. Choose Fire explicitly.
+            choose_hand_form(&mut state, fire, 0);
             assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
             let pending = state.engine.pending_cast.as_ref().unwrap();
             assert_eq!(pending.spell, fire);
@@ -1964,14 +1985,333 @@ mod fire_ice {
         }
     }
 
-    const MAD_MAGE: u16 = 3;
-
-    fn lair_cast_payment(state: &GameState, spell: ObjectId) -> (u16, bool) {
+    fn cast_payment(state: &GameState, spell: ObjectId) -> (u16, bool) {
         let records = &state.eternal_v1.as_ref().unwrap().vintage.cast_mana;
         let paid = records.last().unwrap();
         assert_eq!(paid.spell.object, spell);
         (paid.total, paid.colored)
     }
+
+    fn choose_hand_form(state: &mut GameState, spell: ObjectId, form: u8) {
+        let decision = next(state);
+        assert_eq!(
+            decision,
+            Decision::ChooseSpellMode {
+                player: state.objects.get(spell).owner,
+                spell,
+                mode_count: 2,
+                legal_modes: vec![0, 1],
+            }
+        );
+        replay_decision(state, decision, |game| {
+            assert_eq!(game.engine.pending_cast.as_ref().unwrap().mode_chosen, None);
+            act(game, Action::ChooseSpellMode(form));
+        });
+    }
+
+    fn choose_second_target(
+        state: &mut GameState,
+        spell: ObjectId,
+        color: ManaColor,
+        menu: Vec<Target>,
+        target: Target,
+    ) {
+        let decision = next(state);
+        assert_eq!(
+            decision,
+            Decision::ChooseTargets {
+                player: state.objects.get(spell).owner,
+                spell,
+                remaining: 1,
+                legal_targets: menu,
+                can_finish: false,
+            }
+        );
+        replay_decision(state, decision, |game| {
+            assert_eq!(
+                game.engine.pending_cast.as_ref().unwrap().mode_chosen,
+                Some(1)
+            );
+            assert_eq!(object_color_mask(game, spell), mana_colors_mask(&[color]));
+            act(game, Action::ChooseTarget(target));
+        });
+    }
+
+    // If only one price is payable, the very next decision must be priority.
+    // In these fixtures paying spends the entire pool, including any tax.
+    fn finish_hand_cast(
+        state: &mut GameState,
+        spell: ObjectId,
+        method: CastMethodV4,
+        color: ManaColor,
+        picks: &[Target],
+        choice: Option<u16>,
+        spent: (u16, bool),
+    ) {
+        let caster = state.objects.get(spell).owner;
+        let mana = state.players[caster.index()].mana_pool;
+        if let Some(index) = choice {
+            let decision = next(state);
+            assert_eq!(
+                decision,
+                Decision::ChooseEffectOption {
+                    player: caster,
+                    source: spell,
+                    option_count: 2,
+                }
+            );
+            replay_decision(state, decision, |game| {
+                let pending = game.engine.pending_cast.as_ref().unwrap();
+                assert_eq!(pending.mode_chosen, Some(1));
+                assert_eq!(pending.targets_chosen, picks);
+                assert_eq!(
+                    pending.hand_free_cast_v1,
+                    Some(engine::HandFreeCastV1::Undecided)
+                );
+                act(game, Action::ChooseEffectOption(index));
+            });
+        }
+        replay_paid(state, |game| {
+            assert_eq!(game.priority_player, caster);
+            assert_eq!(game.stack.len(), 1);
+            assert!(game.engine.pending_cast.is_none());
+            check_hand_spell(game, spell, method, &[color], picks);
+            let card = game.objects.get(spell);
+            assert_eq!(
+                card.v4.spell_cast_origin.unwrap().route,
+                mtg_kernel::state::SpellCastRouteV4::Hand
+            );
+            let seat = &game.players[caster.index()];
+            assert_eq!(seat.mana_pool, if spent.0 == 0 { mana } else { [0; 6] });
+            assert_eq!(seat.spells_cast_this_turn, 1);
+            assert_eq!(cast_payment(game, spell), spent);
+            let records = &game.eternal_v1.as_ref().unwrap().vintage.cast_mana;
+            assert_eq!(records.len(), 1);
+            assert_eq!(records[0].spell.zone_change_count, card.zone_change_count);
+            let casts = game
+                .engine
+                .event_history
+                .iter()
+                .filter_map(|event| match event {
+                    event::CommittedEvent::SpellCast { spell, controller } => {
+                        Some((*spell, *controller))
+                    }
+                    _ => None,
+                });
+            assert!(casts.eq([(spell, caster)]));
+            settled(game);
+        });
+    }
+
+    fn resolve_hand_ice(
+        state: &mut GameState,
+        ice: ObjectId,
+        island: ObjectId,
+        choice: Option<u16>,
+        spent: (u16, bool),
+    ) {
+        let caster = state.objects.get(ice).owner;
+        let top = state.players[caster.index()].library[0];
+        let menu = state
+            .players
+            .iter()
+            .flat_map(|p| p.battlefield.iter().copied().map(Object))
+            .collect();
+        assert!(!state.objects.get(island).tapped);
+        choose_second_target(state, ice, U, menu, Object(island));
+        finish_hand_cast(state, ice, Omen, U, &[Object(island)], choice, spent);
+        check_result(state, ice, &[U, R], &[]);
+        assert!(state.objects.get(island).tapped);
+        assert_eq!(state.players[caster.index()].hand, [top]);
+        assert_eq!(state.players[caster.index()].graveyard, [ice]);
+        assert_eq!(
+            spell_events(state),
+            [
+                Tap { object: island },
+                Draw {
+                    player: caster,
+                    object: Some(top),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn omniscience_offers_both_halves_and_casts_either_without_mana() {
+        for caster in [P0, P1] {
+            let (mut state, spell, island) = protected_scene(caster, "Island");
+            put(&mut state, caster, "Omniscience", Zone::Battlefield);
+            assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+            check_offer(&mut state, spell, true);
+            let mut fire = state.clone();
+            choose_hand_form(&mut state, spell, 1);
+            resolve_hand_ice(&mut state, spell, island, None, (0, false));
+
+            choose_hand_form(&mut fire, spell, 0);
+            let opponent = caster.opponent();
+            let target = Player(opponent);
+            resolve_offer(
+                &mut fire,
+                spell,
+                Normal,
+                R,
+                &[Player(P0), Player(P1)],
+                &[target; 2],
+            );
+            check_result(&fire, spell, &[U, R], &[(target, 2)]);
+            assert_eq!(cast_payment(&fire, spell), (0, false));
+            assert_eq!(fire.players[opponent.index()].life, 18);
+            assert!(!fire.objects.get(island).tapped);
+            assert!(fire.players[caster.index()].hand.is_empty());
+        }
+    }
+
+    #[test]
+    fn omniscience_offers_paid_and_free_ice_only_when_blue_is_available() {
+        for caster in [P0, P1] {
+            let (mut state, spell, island) = protected_scene(caster, "Island");
+            put(&mut state, caster, "Omniscience", Zone::Battlefield);
+            let mut red = state.clone();
+            pool(&mut red, caster, &[R], 1);
+            check_offer(&mut red, spell, true);
+            choose_hand_form(&mut red, spell, 1);
+            resolve_hand_ice(&mut red, spell, island, None, (0, false));
+
+            pool(&mut state, caster, &[U], 1);
+            check_offer(&mut state, spell, true);
+            choose_hand_form(&mut state, spell, 1);
+            let mut paid = state.clone();
+            resolve_hand_ice(&mut paid, spell, island, Some(0), (2, true));
+            resolve_hand_ice(&mut state, spell, island, Some(1), (0, false));
+        }
+    }
+
+    #[test]
+    fn ice_without_a_hand_waiver_requires_its_printed_cost() {
+        for caster in [P0, P1] {
+            let (mut state, spell, island) = protected_scene(caster, "Island");
+            pool(&mut state, caster, &[U], 0);
+            check_offer(&mut state, spell, false);
+            pool(&mut state, caster, &[], 1);
+            check_offer(&mut state, spell, true);
+            resolve_hand_ice(&mut state, spell, island, None, (2, true));
+        }
+    }
+
+    #[test]
+    fn omniscience_ice_avoids_chill_but_still_pays_sphere_of_resistance() {
+        for caster in [P0, P1] {
+            let (mut state, spell, island) = protected_scene(caster, "Island");
+            put(&mut state, caster, "Omniscience", Zone::Battlefield);
+            let mut chilled = state.clone();
+            put(&mut chilled, caster.opponent(), "Chill", Zone::Battlefield);
+            // Fire alone would fail at priority. Ice is the only payable form.
+            check_offer(&mut chilled, spell, true);
+            resolve_hand_ice(&mut chilled, spell, island, None, (0, false));
+
+            put(
+                &mut state,
+                caster.opponent(),
+                "Sphere of Resistance",
+                Zone::Battlefield,
+            );
+            check_offer(&mut state, spell, false);
+            pool(&mut state, caster, &[], 1);
+            check_offer(&mut state, spell, true);
+            choose_hand_form(&mut state, spell, 1);
+            resolve_hand_ice(&mut state, spell, island, None, (1, false));
+        }
+    }
+
+    fn giant_on_opponents_turn(caster: PlayerId) -> (GameState, ObjectId) {
+        let mut state = islands();
+        state.active_player = caster.opponent();
+        state.priority_player = caster;
+        let giant = put(&mut state, caster, "Bonecrusher Giant", Zone::Hand);
+        (state, giant)
+    }
+
+    fn resolve_hand_stomp(state: &mut GameState, giant: ObjectId, choice: Option<u16>, paid: bool) {
+        let opponent = state.objects.get(giant).owner.opponent();
+        let target = Player(opponent);
+        choose_second_target(state, giant, R, vec![Player(P0), Player(P1)], target);
+        let spent = if paid { (2, true) } else { (0, false) };
+        finish_hand_cast(state, giant, Omen, R, &[target], choice, spent);
+        assert_eq!(state.players[opponent.index()].life, 18);
+        assert_eq!(
+            spell_events(state),
+            [Damage {
+                source: giant,
+                target,
+                amount: 2,
+            }]
+        );
+        assert_eq!(state.exile, [giant]);
+        assert_eq!(zone(state, giant), Zone::Exile);
+        assert!(state.objects.get(giant).v4.on_adventure);
+    }
+
+    #[test]
+    fn omniscience_offers_paid_and_free_stomp_when_the_giant_lacks_timing() {
+        for caster in [P0, P1] {
+            let (mut state, giant) = giant_on_opponents_turn(caster);
+            check_hand_offer(&mut state, giant, &[R], false);
+            put(&mut state, caster, "Omniscience", Zone::Battlefield);
+            let mut empty = state.clone();
+            check_hand_offer(&mut empty, giant, &[R], true);
+            resolve_hand_stomp(&mut empty, giant, None, false);
+
+            pool(&mut state, caster, &[R], 1);
+            check_hand_offer(&mut state, giant, &[R], true);
+            let mut paid = state.clone();
+            resolve_hand_stomp(&mut paid, giant, Some(0), true);
+            resolve_hand_stomp(&mut state, giant, Some(1), false);
+        }
+    }
+
+    #[test]
+    fn aluren_grants_the_giant_flash_and_free_casting_but_stomp_must_pay() {
+        for caster in [P0, P1] {
+            let (mut state, giant) = giant_on_opponents_turn(caster);
+            put(&mut state, caster.opponent(), "Aluren", Zone::Battlefield);
+            let mut empty = state.clone();
+            check_hand_offer(&mut empty, giant, &[R], true);
+            // Only the creature can be cast, with no mode or payment prompt.
+            finish_hand_cast(&mut empty, giant, Normal, R, &[], None, (0, false));
+            assert_eq!(zone(&empty, giant), Zone::Battlefield);
+            assert!(spell_events(&empty).is_empty());
+
+            pool(&mut state, caster, &[R], 1);
+            check_hand_offer(&mut state, giant, &[R], true);
+            choose_hand_form(&mut state, giant, 1);
+            resolve_hand_stomp(&mut state, giant, None, true);
+        }
+    }
+
+    #[test]
+    fn omniscience_prices_the_flush_out_omen_separately_from_stormshriek_feral() {
+        for caster in [P0, P1] {
+            let mut state = islands();
+            state.active_player = caster;
+            state.priority_player = caster;
+            put(&mut state, caster, "Omniscience", Zone::Battlefield);
+            let feral = put(&mut state, caster, "Stormshriek Feral", Zone::Hand);
+            pool(&mut state, caster, &[R], 1);
+            check_hand_offer(&mut state, feral, &[R], true);
+            choose_hand_form(&mut state, feral, 1);
+            for (choice, spent) in [(0, (2, true)), (1, (0, false))] {
+                let mut branch = state.clone();
+                finish_hand_cast(&mut branch, feral, Omen, R, &[], Some(choice), spent);
+                let seat = &branch.players[caster.index()];
+                assert!(seat.hand.is_empty());
+                assert!(seat.graveyard.is_empty());
+                assert_eq!(zone(&branch, feral), Zone::Library);
+                assert!(seat.library.contains(&feral));
+            }
+        }
+    }
+
+    const MAD_MAGE: u16 = 3;
 
     fn mad_wizards_lair(caster: PlayerId, creature: &str) -> (GameState, ObjectId, ObjectId) {
         use mtg_kernel::state::{SpellCastOriginV4, SpellCastRouteV4};
@@ -1999,7 +2339,7 @@ mod fire_ice {
             replay_decision(game, decision, |branch| {
                 cast(branch, acererak, &[]);
                 assert!(matches!(next(branch), Decision::CastSpellOrPass { .. }));
-                assert_eq!(lair_cast_payment(branch, acererak), (3, true));
+                assert_eq!(cast_payment(branch, acererak), (3, true));
             });
         };
 
@@ -2091,7 +2431,7 @@ mod fire_ice {
             (None, None)
         );
         assert_eq!(seat.mana_pool, [0; 6]);
-        assert_eq!(lair_cast_payment(state, spell), (0, false));
+        assert_eq!(cast_payment(state, spell), (0, false));
         assert_eq!(seat.life, 21); // Yawning Portal
         assert_eq!(state.players[caster.opponent().index()].life, 20);
         assert_eq!(seat.graveyard, [spell]);
