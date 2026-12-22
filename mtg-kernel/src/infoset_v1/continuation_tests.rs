@@ -3530,6 +3530,96 @@ mod copied_permanent {
         }
     }
 
+    /// The same for a name or a type that is chosen for a permanent. One of
+    /// two equal cards goes back to the hand, and then one of the two is
+    /// played. A land comes a turn later each time.
+    #[test]
+    fn issue1560_old_choices_do_not_tell_which_card_was_played() {
+        let [stage, furnace] = By::Stage.cards();
+        let one = [(ManaColor::C, 1)];
+        let seven = [(ManaColor::W, 3), (ManaColor::C, 4)];
+        let cards: [(&str, &[(ManaColor, u8)], &str); 6] = [
+            ("Pithing Needle", &one, "lurrus/needle_names"),
+            ("Phyrexian Revoker", &TWO, "e7b/revoker_names"),
+            ("Serra's Emissary", &seven, "e5a/emissary_types"),
+            ("Alpine Moon", &[(ManaColor::R, 1)], "s1g/alpine_names"),
+            ("Cavern of Souls", &[], "e3/cavern_types"),
+            ("Petrified Hamlet", &[], "e5b/hamlet_names"),
+        ];
+        for (own, mana, choices) in cards {
+            for me in BOTH {
+                let mine = [stage, own, own, "Llanowar Elves", "Lotus Petal"];
+                let theirs = ["Lightning Bolt", furnace];
+                let lists = deal(me, &mine, &theirs).1;
+                let world = |first: usize, second: usize| {
+                    let (mut state, _) = deal(me, &mine, &theirs);
+                    let mut equal = state.players[me.index()].hand.clone();
+                    equal.retain(|&id| shown(&state, id) == own);
+                    let stage = in_hand(&state, me, stage);
+                    let furnace = in_hand(&state, me.opponent(), furnace);
+                    put(&mut state, furnace, Zone::Battlefield);
+                    play_copy(&mut state, me, stage, furnace);
+                    let enter = |state: &mut GameState, card: ObjectId| {
+                        if mana.is_empty() {
+                            pass_turns(state, 2, &[]);
+                            act(state, Action::PlayLand(card)).unwrap();
+                            settle(state, &[]);
+                        } else {
+                            cast(state, me, card, mana, &[]);
+                        }
+                    };
+                    enter(&mut state, equal[first]);
+                    put(&mut state, equal[first], Zone::Hand);
+                    settle(&mut state, &[]);
+                    enter(&mut state, equal[second]);
+                    cast_free(&mut state, me, "Lotus Petal");
+                    float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                    let saved = serde_json::to_value(&state).unwrap();
+                    let saved = saved.pointer(&format!("/eternal_v1/{choices}"));
+                    let count = if first == second { 1 } else { 2 };
+                    assert_eq!(saved.unwrap().as_array().unwrap().len(), count, "{own}");
+                    state
+                };
+                let games = [world(0, 0), world(0, 1), world(1, 0), world(1, 1)];
+                let label = format!("{own}, owner {me:?}");
+                check_alike(&games.each_ref(), &lists, me.opponent(), &label);
+                for state in &games[..2] {
+                    check(state, &lists, &label, Next::Turns(2));
+                }
+            }
+        }
+    }
+
+    /// Cavern of Souls made mana for a creature of the chosen type and then
+    /// left. The mana still needs that choice, so every export has it.
+    #[test]
+    fn issue1560_a_chosen_type_stays_while_its_mana_does() {
+        for me in BOTH {
+            let [stage, furnace] = By::Stage.cards();
+            let cavern = "Cavern of Souls";
+            let theirs = ["Lightning Bolt", furnace];
+            let (mut state, lists) = deal(me, &[stage, cavern, "Llanowar Elves"], &theirs);
+            let [stage, cavern] = [stage, cavern].map(|name| in_hand(&state, me, name));
+            let furnace = in_hand(&state, me.opponent(), furnace);
+            put(&mut state, furnace, Zone::Battlefield);
+            play_copy(&mut state, me, stage, furnace);
+            pass_turns(&mut state, 2, &[]);
+            act(&mut state, Action::PlayLand(cavern)).unwrap();
+            settle(&mut state, &[]);
+            let green = Action::ActivateManaAbilityChoice(cavern, ManaColor::G);
+            act(&mut state, green).unwrap();
+            put(&mut state, cavern, Zone::Graveyard);
+            advance_until_decision(&mut state);
+            for (at, game, _) in with_loaded_games(&state, &lists, "the mana floats", [cavern]) {
+                let mana = &game.players[me.index()].restricted_mana_pool.0;
+                assert_eq!(mana.len(), 1, "{at}");
+                let chosen =
+                    crate::eternal_cards_v1::e3::cavern_type_at_entry(&game, mana[0].source);
+                assert!(chosen.is_some(), "{at}");
+            }
+        }
+    }
+
     /// Engineered Explosives was sacrificed for its ability, which waits, or
     /// it is phased out. Both still need its color count, so every export has
     /// it, but not the count of a Phyrexian Metamorph that was a copy of
