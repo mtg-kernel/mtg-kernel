@@ -278,6 +278,70 @@ fn issue1346_a_missing_duplicate_or_conflicting_row_is_still_refused() {
     }
 }
 
+/// The lower Counterspell names the wrong controller for the one it targets.
+/// Nobody took control of that one, so the save isn't real.
+#[test]
+fn issue1346_a_target_with_the_wrong_controller_is_still_refused() {
+    let forge = |state: &GameState, lower: ObjectId| {
+        let mut state = state.clone();
+        let row = state.stack.iter_mut().find(|row| row.source == lower);
+        let [StackTargetContractV4::Object { controller, .. }] =
+            row.unwrap().v4.target_contracts.as_mut_slice()
+        else {
+            panic!("the lower spell targets a spell");
+        };
+        *controller = controller.opponent();
+        state
+    };
+    for caster in [P0, P1] {
+        let (mut state, [_, lower, _]) = mutual(caster, "Counterspell", "Counterspell");
+        act(&mut state, Action::Pass);
+        act(&mut state, Action::Pass);
+        assert!(!refused(&state, None));
+        assert!(refused(&forge(&state, lower), None));
+
+        let (state, [_, lower, _]) = at_the_payment(caster);
+        let answer = Some(Action::ChooseEffectBoolean(false));
+        assert!(!refused(&state, answer.clone()));
+        assert!(refused(&forge(&state, lower), answer));
+    }
+}
+
+/// The other player takes the upper Counterspell with Commandeer after the
+/// lower one was aimed at it. The lower one still names its old controller, and
+/// the upper one counters it all the same.
+#[test]
+fn issue1346_a_stolen_counterspell_counters_the_one_aimed_at_it() {
+    for caster in [P0, P1] {
+        let other = caster.opponent();
+        let (mut game, [bolt, lower, upper]) = mutual(caster, "Counterspell", "Counterspell");
+        act(&mut game, Action::Pass);
+        let aimed = row(&game, lower).v4.target_contracts.clone();
+        compare_replay(game, |state, reload| {
+            let (offered, can_finish) =
+                menu(state, other, "Commandeer", upper).expect("a target menu");
+            assert!(offered.contains(&Target::Object(lower)));
+            assert!(!can_finish);
+            checkpoint(state, reload);
+            act(state, Action::ChooseEffectTarget(Target::Object(lower)));
+            priority(state);
+            assert_eq!(row(state, upper).controller, other);
+            assert_eq!(row(state, lower).v4.target_contracts, aimed);
+            assert_ne!(aimed, [StackTargetContractV4::of_object(state, upper)]);
+            shown(state);
+            checkpoint(state, reload);
+            pass_until(state, |state| zone(state, upper) == Zone::Graveyard);
+            assert_eq!(zone(state, lower), Zone::Graveyard);
+            assert_eq!(zone(state, bolt), Zone::Stack);
+            shown(state);
+            checkpoint(state, reload);
+            settled(state);
+            assert_eq!(lives(state)[caster.index()], 20);
+            assert_eq!(lives(state)[other.index()], 17);
+        });
+    }
+}
+
 /// `caster` casts Lightning Bolt and the other player aims a Counterspell at
 /// it. `caster` has priority. Returns the Bolt and the Counterspell.
 fn countered_bolt(caster: PlayerId) -> (GameState, ObjectId, ObjectId) {
