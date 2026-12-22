@@ -1036,8 +1036,40 @@ fn ceased_copy(state: &GameState, id: ObjectId, span: &SpanV1) -> bool {
 /// Whether the spell copy `id`, or the token it became, ceased and nothing
 /// live names it. Its object still holds the link to the spell it copied,
 /// which must not count as a live reference to that card.
-fn forgotten_copy(state: &GameState, projection: &ProjectionV1, id: ObjectId) -> bool {
-    !projection.kept_copies.contains(&id) && ceased_copy_v1(state, id)
+fn forgotten_copy(state: &GameState, kept: &BTreeSet<ObjectId>, id: ObjectId) -> bool {
+    !kept.contains(&id) && ceased_copy_v1(state, id)
+}
+
+/// The tokens and spell copies that have ceased but that something live still
+/// names (#1692). `tagged` is the state the collect pass reads. The projection
+/// adds the copies they were copied from. Empty, without a walk, while no token
+/// or copy has ceased.
+pub(crate) fn named_gone_objects_v1(state: &GameState, tagged: &Value) -> BTreeSet<ObjectId> {
+    let mut kept = BTreeSet::new();
+    if !state
+        .objects
+        .iter()
+        .any(|(id, _)| ceased_copy_v1(state, id))
+    {
+        return kept;
+    }
+    // The history holds no live reference. Leave it out of the walk's copy.
+    let without = |value: &Value, keys: &[&str]| -> Value {
+        let fields = value.as_object().into_iter().flatten();
+        let fields = fields.filter(|(key, _)| !keys.contains(&key.as_str()));
+        Value::Object(fields.map(|(k, v)| (k.clone(), v.clone())).collect())
+    };
+    let mut live = without(tagged, &["engine"]);
+    live["engine"] = without(&tagged["engine"], &["event_history", "event_log"]);
+    let mut record = |r: RefV1, region: &'static str| {
+        let named = region == "live" && r.detached_paid_v4.is_none();
+        if named && ceased_copy_v1(state, r.object) {
+            kept.insert(r.object);
+        }
+    };
+    // The collect pass walks the same fields and reports their errors.
+    let _ = collect_refs(state, &BTreeSet::new(), &live, &mut record);
+    kept
 }
 
 /// A recorded creation distinguishes a virtual spell from the physical
@@ -1089,9 +1121,9 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
             let entry = projection
                 .public_path_from_stack(state, *copy, birth)
                 .and_then(|path| path.get(1));
-            let Some(entry) =
-                entry.filter(|_| object.v4.is_token && !forgotten_copy(state, projection, *copy))
-            else {
+            let Some(entry) = entry.filter(|_| {
+                object.v4.is_token && !forgotten_copy(state, &projection.kept_copies, *copy)
+            }) else {
                 continue;
             };
             links.insert((at, *copy));
@@ -1251,7 +1283,31 @@ fn export_versioned(
             }
         }
     }
-    let mut projection = project_for_export(state, input.journal, v, visibility_v2);
+    // The state the reference walks read. An error here is reported at the
+    // collect pass, after the checks that come before it.
+    let prepared = || -> Result<_, ExportErrorV1> {
+        let mut tagged = tagged_value(state);
+        let live_offer = crate::engine::live_optional_cost_offer_index_v1(state)
+            .map_err(stack_continuation_refusal_v1)?;
+        if let Some(at) = live_offer {
+            // The offer kept an exact copy of the resolving spell's row. Map it
+            // only once, using the live row's links even when a discarded card
+            // or another cast reference has since changed zones.
+            tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] = Value::Null;
+        }
+        let detached_receipts = if reveal_evidence_v4.is_some() {
+            mark_detached_receipts_v4(state, &mut tagged, v)?
+        } else {
+            Vec::new()
+        };
+        Ok((tagged, live_offer, detached_receipts))
+    };
+    let prepared = prepared();
+    let kept = prepared.as_ref().map_or_else(
+        |_| BTreeSet::new(),
+        |(tagged, ..)| named_gone_objects_v1(state, tagged),
+    );
+    let mut projection = project_for_export(state, input.journal, v, visibility_v2, kept);
     if let Some(evidence) = &reveal_evidence_v4 {
         // The old guard treated every reveal as a possible event-less move.
         // Search arrivals and continuously public non-stack transfers now
@@ -1432,24 +1488,11 @@ fn export_versioned(
     }
 
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
-    let mut tagged = tagged_value(state);
-    let live_offer = crate::engine::live_optional_cost_offer_index_v1(state)
-        .map_err(stack_continuation_refusal_v1)?;
-    if let Some(at) = live_offer {
-        // The offer kept an exact copy of the resolving spell's row. Map it
-        // only once, using the live row's links even when a discarded card
-        // or another cast reference has since changed zones.
-        tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] = Value::Null;
-    }
-    let detached_receipts = if reveal_evidence_v4.is_some() {
-        mark_detached_receipts_v4(state, &mut tagged, v)?
-    } else {
-        Vec::new()
-    };
+    let (mut tagged, live_offer, detached_receipts) = prepared?;
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
-        collect_refs(state, &projection, &tagged, &mut record)?;
+        collect_refs(state, &projection.kept_copies, &tagged, &mut record)?;
     }
 
     let pins_all = contract_pins(state);
@@ -2357,7 +2400,7 @@ fn export_versioned(
             let own = phi(*id, current)
                 .ok_or_else(|| refuse(RefusalCodeV1::R2, format!("current epoch of {}", id.0)))?;
             map.insert("zone_change_count".into(), Value::from(own));
-            if forgotten_copy(state, &projection, *id) {
+            if forgotten_copy(state, &projection.kept_copies, *id) {
                 map.insert("spell_copy_origin".into(), Value::Null);
             }
             let mut walker = WalkerV1 {
@@ -2731,7 +2774,7 @@ pub(crate) fn refusal_diagnostics_v1(input: &ExportInputV1<'_>) -> Value {
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
-        if collect_refs(state, &projection, &tagged, &mut record).is_err() {
+        if collect_refs(state, &projection.kept_copies, &tagged, &mut record).is_err() {
             return json!({"error": "collect pass refused"});
         }
     }
@@ -2975,7 +3018,7 @@ pub(crate) fn r2_order_diagnostics_v1(input: &ExportInputV1<'_>) -> Value {
 /// Collect pass: every reference with its region.
 fn collect_refs(
     state: &GameState,
-    projection: &ProjectionV1,
+    kept: &BTreeSet<ObjectId>,
     tagged: &Value,
     record: &mut dyn FnMut(RefV1, &'static str),
 ) -> Result<(), ExportErrorV1> {
@@ -3017,7 +3060,7 @@ fn collect_refs(
                 // The creation record of a ceased copy that nothing live
                 // names is the sole remaining reference to its parent, not
                 // a live link between two departed Chain Lightning copies.
-                if forgotten_copy(state, projection, ObjectId(i as u32)) {
+                if forgotten_copy(state, kept, ObjectId(i as u32)) {
                     m.remove("spell_copy_origin");
                 }
                 for (k, f) in m.iter_mut() {
@@ -3344,7 +3387,7 @@ pub(crate) fn seam_refs_v1(state: &GameState, viewer: PlayerId) -> Vec<String> {
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
-        if collect_refs(state, &projection, &tagged, &mut record).is_err() {
+        if collect_refs(state, &projection.kept_copies, &tagged, &mut record).is_err() {
             return vec!["collect refused".into()];
         }
     }

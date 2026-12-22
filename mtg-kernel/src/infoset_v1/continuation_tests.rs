@@ -1818,6 +1818,18 @@ mod departed {
         check_departed_target_later(Zone::Library);
     }
 
+    /// The projection an export of `state` reads.
+    fn read_for_export(
+        state: &GameState,
+        notes: &[crate::state::ObservationNoteV1],
+        viewer: PlayerId,
+        visibility_v2: bool,
+    ) -> crate::infoset_v1::projection::ProjectionV1 {
+        let tagged = crate::infoset_v1::rewrite::tagged_value(state);
+        let kept = crate::infoset_v1::export::named_gone_objects_v1(state, &tagged);
+        crate::infoset_v1::projection::project_for_export(state, notes, viewer, visibility_v2, kept)
+    }
+
     /// Both players pass, attack only with their own `attackers` and never
     /// block, until the game is where `until` says.
     fn play_until(
@@ -1916,15 +1928,21 @@ mod departed {
 
     /// The same without any copied spell. Fractured Identity exiles the
     /// opponent's Thorn of the Black Rose and creates a token that copies it.
-    /// The opponent answers the token's own entry ability with Snap. Its
-    /// controller has a real Thorn in the library.
-    fn copied_permanent_left(me: PlayerId) -> (GameState, [Vec<u16>; 2]) {
+    /// The opponent answers the token's own entry ability, and the token goes to
+    /// `zone`. Its controller has a real Thorn in the library. With `draw`, they
+    /// then draw a card while the ability still waits.
+    fn copied_permanent_left(me: PlayerId, zone: Zone, draw: bool) -> (GameState, [Vec<u16>; 2]) {
+        const UNION: &str = "Union of the Third Path";
         const THORN: &str = "Thorn of the Black Rose";
         const IDENTITY: &str = "Fractured Identity";
         let opponent = me.opponent();
-        let mut mine = vec![IDENTITY, "Island", "Mountain"];
+        let (response, answer) = match zone {
+            Zone::Hand => ("Snap", vec![(ManaColor::U, 1), (ManaColor::C, 1)]),
+            _ => ("Unexpectedly Absent", vec![(ManaColor::W, 2)]),
+        };
+        let mut mine = vec![IDENTITY, UNION, "Mountain"];
         mine.extend(["Mountain", "Island", "Mountain", THORN]);
-        let mut theirs = vec![THORN, "Snap", "Lightning Bolt"];
+        let mut theirs = vec![THORN, response, "Lightning Bolt"];
         theirs.extend(["Mountain"; 4]);
         let (mut state, lists) = game(me, &mine, &theirs);
         // Both players' turns in one round share this number.
@@ -1952,64 +1970,90 @@ mod departed {
         assert!(state.objects.get(token).v4.is_token);
         assert!(state.objects.get(token).spell_copy_origin.is_none());
         pass(&mut state, 1);
-        let blue = [(ManaColor::U, 1), (ManaColor::C, 1)];
-        cast(&mut state, opponent, "Snap", &blue, Target::Object(token));
+        cast(
+            &mut state,
+            opponent,
+            response,
+            &answer,
+            Target::Object(token),
+        );
+        if state.engine.pending_cast.is_some() {
+            // Unexpectedly Absent asks for X.
+            act(&mut state, Action::ChooseEffectOption(0)).unwrap();
+            advance_until_decision(&mut state);
+        }
+        float(&mut state, opponent, &[(ManaColor::R, 1)]);
         pass(&mut state, 2);
+        assert_eq!(state.objects.get(token).zone, zone);
+        assert!(ceased_copy_v1(&state, token));
+        if draw {
+            float(&mut state, me, &[(ManaColor::W, 1), (ManaColor::C, 2)]);
+            let union = hand_card(&state, me, card_id_by_name(UNION).unwrap());
+            act(&mut state, Action::CastSpell(union)).unwrap();
+            pass(&mut state, 2);
+        }
         assert_eq!(state.stack.len(), 1);
         assert_eq!(state.stack[0].source, token);
-        assert_eq!(state.objects.get(token).zone, Zone::Hand);
-        assert!(!state.players[me.index()].hand.contains(&token));
         (state, lists)
     }
 
-    /// Every export of the game refuses a view in which the gone token would
-    /// take a hidden slot as a real card (#1692). A view that still follows
-    /// the token shows it as a token in no hand and no library.
-    fn check_gone_source_stops(
-        left: fn(PlayerId) -> (GameState, [Vec<u16>; 2]),
-        owner_follows: bool,
-    ) {
-        for me in [PlayerId::P0, PlayerId::P1] {
-            let (state, lists) = left(me);
-            for (mode, export) in EXPORT_MODES {
-                for viewer in [PlayerId::P0, PlayerId::P1] {
-                    let at = format!("{me:?}, {mode}, {viewer:?}");
-                    let out = export(&token_input(&state, viewer, &lists));
-                    if viewer != me || !owner_follows {
-                        assert_export_refused(
-                            out,
-                            RefusalCodeV1::R7,
-                            "a gone token or spell copy cannot fill a hidden slot",
-                            &at,
-                        );
-                        continue;
-                    }
-                    let out = out.unwrap_or_else(|e| panic!("{at}: {e:?}")).state;
-                    let source = out.stack[0].source;
-                    assert!(out.objects.get(source).v4.is_token, "{at}");
-                    for player in &out.players {
-                        assert!(!player.hand.contains(&source), "{at}");
-                        assert!(!player.library.contains(&source), "{at}");
-                    }
+    /// Every export shows the gone token as the source of its waiting ability,
+    /// as a token in no hand and no library (#1692).
+    fn check_gone_source(state: &GameState, lists: &[Vec<u16>; 2], label: &str) {
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let at = format!("{label}, {mode}, {viewer:?}");
+                let out = export(&token_input(state, viewer, lists));
+                let out = out.unwrap_or_else(|e| panic!("{at}: {e:?}")).state;
+                let source = out.stack[0].source;
+                assert!(out.objects.get(source).v4.is_token, "{at}");
+                for player in &out.players {
+                    assert!(!player.hand.contains(&source), "{at}");
+                    assert!(!player.library.contains(&source), "{at}");
                 }
             }
         }
     }
 
+    /// The monarch's draw doesn't resume yet once its source has left the
+    /// battlefield, a real card or not. So these exports aren't played on.
     #[test]
-    fn issue1692_a_token_gone_from_a_hand_is_no_hidden_card_while_its_ability_waits() {
-        check_gone_source_stops(|me| monarch_token_left(me, Zone::Hand, false), true);
+    fn issue1692_a_gone_token_stays_the_source_of_the_monarchs_draw() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for (zone, draw) in [
+                (Zone::Hand, false),
+                (Zone::Hand, true),
+                (Zone::Library, false),
+                (Zone::Library, true),
+            ] {
+                let (state, lists) = monarch_token_left(me, zone, draw);
+                check_gone_source(&state, &lists, &format!("{me:?}, {zone:?}, {draw}"));
+            }
+        }
+    }
+
+    fn check_copied_permanent(zone: Zone, draw: bool) {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = copied_permanent_left(me, zone, draw);
+            let label = format!("{me:?}, {zone:?}, {draw}");
+            check_gone_source(&state, &lists, &label);
+            check(&state, &lists, &label, Next::Settle);
+            pass_until_stack_empty(&mut state);
+            assert_eq!(state.monarch, Some(me));
+            check(&state, &lists, &label, Next::Priority);
+        }
     }
 
     #[test]
-    fn issue1692_a_copy_of_a_permanent_is_no_hidden_card_while_its_ability_waits() {
-        check_gone_source_stops(copied_permanent_left, true);
+    fn issue1692_a_copy_of_a_permanent_that_ceased_in_a_hand_exports_and_resumes() {
+        check_copied_permanent(Zone::Hand, false);
+        check_copied_permanent(Zone::Hand, true);
     }
 
-    /// The draw ends every view of the token, its owner's too.
     #[test]
-    fn issue1692_a_token_gone_from_a_library_is_no_hidden_card_after_a_draw() {
-        check_gone_source_stops(|me| monarch_token_left(me, Zone::Library, true), false);
+    fn issue1692_a_copy_of_a_permanent_that_ceased_in_a_library_exports_and_resumes() {
+        check_copied_permanent(Zone::Library, false);
+        check_copied_permanent(Zone::Library, true);
     }
 
     /// Snap returns a Sage of the Skies token: the one the copied spell
@@ -2018,7 +2062,7 @@ mod departed {
     /// count it as a revealed card, as before.
     #[test]
     fn issue1585_only_an_export_forgets_a_returned_token_that_is_gone() {
-        use crate::infoset_v1::projection::{project_for_export, project_v1, project_v2};
+        use crate::infoset_v1::projection::{project_v1, project_v2};
         let sage_def = card_id_by_name(SAGE).unwrap();
         for me in [PlayerId::P0, PlayerId::P1] {
             for was_a_spell in [true, false] {
@@ -2050,7 +2094,7 @@ mod departed {
                     assert!(!read.hand_facts.is_empty(), "{at}");
                 }
                 for visibility_v2 in [false, true] {
-                    let read = project_for_export(&state, notes, opponent, visibility_v2);
+                    let read = read_for_export(&state, notes, opponent, visibility_v2);
                     assert!(read.revealed.is_empty(), "{at}");
                     assert!(read.hand_facts.is_empty(), "{at}");
                 }
@@ -2144,7 +2188,7 @@ mod departed {
     /// other readers of the same game still see.
     #[test]
     fn issue1585_only_an_export_follows_a_copy_of_a_departed_spell() {
-        use crate::infoset_v1::projection::{project_for_export, project_v1};
+        use crate::infoset_v1::projection::project_v1;
         for me in [PlayerId::P0, PlayerId::P1] {
             for response in ["Counterspell", "Remand"] {
                 let (mut state, _, shot) = storm_without_its_original(me, response);
@@ -2152,7 +2196,7 @@ mod departed {
                 let notes = state.observation_journal.notes();
                 for viewer in [PlayerId::P0, PlayerId::P1] {
                     let at = format!("{response}, {me:?}, {viewer:?}");
-                    let read = project_for_export(&state, notes, viewer, true);
+                    let read = read_for_export(&state, notes, viewer, true);
                     assert!(read.tracked(copy), "{at}");
                     assert!(!project_v1(&state, notes, viewer).tracked(copy), "{at}");
                 }
@@ -2169,7 +2213,7 @@ mod departed {
             let (blue, aim) = ([(ManaColor::U, 2)], Target::Object(copy));
             cast(&mut state, me.opponent(), "Counterspell", &blue, aim);
             let notes = state.observation_journal.notes();
-            let read = project_for_export(&state, notes, me, true);
+            let read = read_for_export(&state, notes, me, true);
             assert!(read.kept_copies.is_empty());
         }
     }
@@ -2178,7 +2222,6 @@ mod departed {
     /// everyone sees every step of it.
     #[test]
     fn issue1585_a_path_with_an_unseen_step_is_not_followed() {
-        use crate::infoset_v1::projection::project_for_export;
         let (mut state, _, [sage, token]) = sage_game(
             &["Lightning Bolt", SAGE, "Lightning Bolt"],
             &["Lightning Bolt", "Island", "Island"],
@@ -2187,7 +2230,7 @@ mod departed {
         let followed = |state: &GameState| {
             [PlayerId::P0, PlayerId::P1].map(|viewer| {
                 let notes = state.observation_journal.notes();
-                let read = project_for_export(state, notes, viewer, true);
+                let read = read_for_export(state, notes, viewer, true);
                 let span = read.tracked_at(sage, first.parent_stack_zone_change_count);
                 span.is_some_and(|span| read.public_path_from_stack(state, sage, span).is_some())
             })
