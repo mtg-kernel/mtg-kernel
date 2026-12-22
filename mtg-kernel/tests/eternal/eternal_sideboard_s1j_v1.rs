@@ -2,6 +2,7 @@
 //! which completes Mono-White Initiative.
 #![cfg(feature = "eternal-fixtures")]
 
+use mtg_kernel::attack_target_v1::attacked_planeswalker;
 use mtg_kernel::card_def::{
     card_id_by_name, CardCapability, CardDef, CardType, Keywords, Subtype, CARD_DEFS,
 };
@@ -1278,6 +1279,157 @@ fn issue1521_an_attack_whose_attackers_all_left_is_no_attack() {
                     }
                     assert_eq!(paid.step, Step::Main2);
                     assert_eq!(paid.players[player.opponent().index()].life, life);
+                }
+            }
+        }
+    }
+}
+
+/// The Mine leaves, and the two creatures that stay trigger as usual.
+#[test]
+fn issue1521_the_attackers_that_stay_still_trigger() {
+    let treasures = |state: &GameState, player: PlayerId| {
+        let seat = &state.players[player.index()];
+        let treasure = id("Treasure Token");
+        seat.battlefield
+            .iter()
+            .filter(|&&object| state.objects.get(object).card_def == treasure)
+            .count()
+    };
+    for player in [P0, P1] {
+        let mut stay = Vec::new();
+        let (state, mines) = mine_attack(player, 1, true, |state| {
+            put(state, player, "Island", Zone::Battlefield);
+            // "Whenever equipped creature and at least one other creature
+            // attack, draw a card."
+            let host = put(state, player, "Jackal Pup", Zone::Battlefield);
+            attach(state, player, "Glimmer Lens", host, None);
+            // "Whenever this creature attacks, create a Treasure token."
+            let name = "Fable Goblin Shaman Token";
+            let shaman = put(state, player, name, Zone::Battlefield);
+            state.objects.get_mut(shaman).v4.is_token = true;
+            stay = vec![host, shaman];
+        });
+        let attackers = [mines[0], stay[0], stay[1]];
+        for state in live_and_reloaded(&state) {
+            let hand = state.players[player.index()].hand.len();
+            assert_eq!(treasures(&state, player), 0);
+            for mut paid in [
+                declare(&state, &attackers).unwrap(),
+                declare_by_scan(&state, &attackers),
+            ] {
+                check_survivors(&state, &paid, &mines, &stay, 3, 0);
+                settled(&mut paid);
+                assert_eq!(paid.players[player.index()].hand.len(), hand + 1);
+                assert_eq!(treasures(&paid, player), 1);
+                assert_eq!(paid.engine.combat.attackers, stay);
+            }
+        }
+    }
+}
+
+/// With two counters left the Mine pays for its own attack and stays. It is
+/// recorded once, also when it attacked in an earlier combat this turn.
+#[test]
+fn issue1521_a_vigilant_mine_that_pays_and_stays_attacks() {
+    for player in [P0, P1] {
+        for growth in [true, false] {
+            let (mut state, mines) = mine_attack(player, 1, growth, |state| {
+                state.eternal_v1.as_mut().unwrap().p1a.mining[0].1 = 2;
+            });
+            for attacked_before in [false, true] {
+                if attacked_before {
+                    let paid = declare(&state, &mines).unwrap();
+                    state.creatures_attacked_turn_v1 = paid.creatures_attacked_turn_v1;
+                    assert_eq!(state.creatures_attacked_this_turn_v1(), 1);
+                }
+                for state in live_and_reloaded(&state) {
+                    for paid in [
+                        declare(&state, &mines).unwrap(),
+                        declare_by_scan(&state, &mines),
+                    ] {
+                        let extra = usize::from(growth);
+                        check_survivors(&state, &paid, &[], &mines, 1 + extra, u8::from(growth));
+                        assert_eq!(zone(&paid, mines[0]), Zone::Battlefield);
+                        assert!(paid.objects.get(mines[0]).tapped);
+                        let mining = &paid.eternal_v1.as_ref().unwrap().p1a.mining;
+                        assert_eq!(mining[..], [(link(&paid, mines[0]), 1)]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Of two attackers sent at a planeswalker, the one that leaves attacks
+/// nothing and the other keeps its target.
+#[test]
+fn issue1521_an_attacker_that_left_attacks_no_planeswalker() {
+    for player in [P0, P1] {
+        let mut others = Vec::new();
+        let (state, mines) = mine_attack(player, 1, true, |state| {
+            let pup = put(state, player, "Jackal Pup", Zone::Battlefield);
+            let walker = entered(state, player.opponent(), "Nissa, Who Shakes the World");
+            others = vec![pup, walker];
+        });
+        let (mine, pup, walker) = (mines[0], others[0], others[1]);
+        for state in live_and_reloaded(&state) {
+            for (attackers, attacking, left) in
+                [(vec![mine], vec![], 1), (vec![mine, pup], vec![pup], 0)]
+            {
+                let mut paid = declare(&state, &attackers).unwrap();
+                for &expected in &attackers {
+                    let Decision::ChooseAttackTarget { attacker, .. } = next(&mut paid) else {
+                        panic!("each attacker chooses what it attacks");
+                    };
+                    assert_eq!(attacker, expected);
+                    let target = Target::Object(walker);
+                    crate::issue_v1::step(&mut paid, Action::ChooseAttackTarget(target)).unwrap();
+                }
+                check_survivors(&state, &paid, &mines, &attacking, 2, left);
+                assert_eq!(attacked_planeswalker(&paid, mine), None);
+                let targets = &paid.engine.combat.attack_targets_v1;
+                assert_eq!(targets.is_some(), !attacking.is_empty());
+                for &attacker in &attacking {
+                    let attacked = attacked_planeswalker(&paid, attacker);
+                    assert_eq!(attacked, Some(link(&paid, walker)));
+                }
+            }
+        }
+    }
+}
+
+/// An attacker that leaves keeps the attack it made earlier in the turn.
+#[test]
+fn issue1521_an_earlier_combat_stays_on_the_record() {
+    for player in [P0, P1] {
+        let mut pup = None;
+        let (state, mines) = mine_attack(player, 1, true, |state| {
+            pup = Some(put(state, player, "Jackal Pup", Zone::Battlefield));
+        });
+        let (mine, pup) = (mines[0], pup.unwrap());
+        let [mine_link, pup_link] = [link(&state, mine), link(&state, pup)];
+        // This turn's record, as the engine writes it for the Pup alone.
+        let record = declare(&state, &[pup]).unwrap().creatures_attacked_turn_v1;
+        let (turn, active, objects) = record.expect("the Pup attacked");
+        assert_eq!(objects, [pup_link]);
+        for (earlier, after_both) in [
+            (vec![mine_link], vec![mine_link, pup_link]),
+            (vec![pup_link], vec![pup_link]),
+            (vec![mine_link, pup_link], vec![mine_link, pup_link]),
+        ] {
+            let mut state = state.clone();
+            state.creatures_attacked_turn_v1 = Some((turn, active, earlier.clone()));
+            for state in live_and_reloaded(&state) {
+                for (attackers, attacking, recorded) in [
+                    (vec![mine], vec![], &earlier),
+                    (vec![mine, pup], vec![pup], &after_both),
+                ] {
+                    let paid = declare(&state, &attackers).unwrap();
+                    assert_eq!(zone(&paid, mine), Zone::Graveyard);
+                    assert_eq!(paid.engine.combat.attackers, attacking);
+                    let expected = Some((turn, active, recorded.clone()));
+                    assert_eq!(paid.creatures_attacked_turn_v1, expected);
                 }
             }
         }
