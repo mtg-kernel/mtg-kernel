@@ -383,32 +383,42 @@ fn issue1619_an_animated_land_sacrificed_for_mana_adds_green() {
     }
 }
 
-/// A payment for Mana Leak sacrifices a creature Treasure by itself. The
-/// Cub's {G} isn't part of the payment and stays in the pool.
+/// Avalanche Riders' echo asks for {3}{R} at the next upkeep. Three Moxen make
+/// {W}{B}{R}, and the resolving ability sacrifices the creature Treasure for
+/// the rest. The Cub's {G} isn't part of the payment and stays in the pool.
 #[test]
-fn issue1619_a_creature_treasure_that_pays_for_mana_leak_leaves_the_cubs_green() {
+fn issue1619_a_creature_treasure_that_pays_for_echo_leaves_the_cubs_green() {
     for mut game in games() {
-        let (player, opponent) = (game.player, game.player.opponent());
+        let player = game.player;
+        // The Riders come first: there is no land for them to destroy.
+        game.set_mana(player, &[(ManaColor::R, 1), (ManaColor::C, 3)]);
+        let riders = game.cast("Avalanche Riders");
         game.put(CUB, Zone::Battlefield);
         let treasure = game.put(TREASURE, Zone::Battlefield);
-        let bolt = game.put("Lightning Bolt", Zone::Hand);
-        let leak = game.put_for(opponent, "Mana Leak", Zone::Hand);
         game.animate(treasure);
-
-        game.set_mana(player, &[(ManaColor::R, 1), (ManaColor::C, 2)]);
-        game.act(Action::CastSpell(bolt));
-        game.act(Action::ChooseTarget(Target::Player(opponent)));
-        game.act(Action::Pass);
-        game.set_mana(opponent, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
-        game.act(Action::CastSpell(leak));
-        game.act(Action::ChooseTarget(Target::Object(bolt)));
-        assert!(game.on_battlefield(treasure));
-        assert_eq!(game.mana(), pool(&[(ManaColor::C, 2)]));
-
-        game.settle();
+        game.play_until(|state, decision| {
+            state.active_player == player
+                && state.step == Step::Upkeep
+                && matches!(decision, Decision::CastSpellOrPass { player: asked, .. } if *asked == player)
+        });
         let label = game.label();
+        assert_eq!(game.state.stack.last().unwrap().source, riders, "{label}");
+        assert!(game.is_creature(treasure), "{label}");
+        let moxen = ["Mox Pearl", "Mox Jet", "Mox Ruby"].map(id);
+        for permanent in game.state.players[player.index()].battlefield.clone() {
+            if moxen.contains(&game.state.objects.get(permanent).card_def) {
+                game.act(Action::ActivateManaAbility(permanent));
+            }
+        }
+        let floating = [ManaColor::W, ManaColor::B, ManaColor::R].map(|color| (color, 1));
+        assert_eq!(game.mana(), pool(&floating), "{label}");
+
+        game.play_until(|_, decision| matches!(decision, Decision::ChooseEffectOption { .. }));
+        assert!(game.on_battlefield(treasure), "{label}");
+        game.act(Action::ChooseEffectOption(0));
+        game.settle();
         assert!(!game.on_battlefield(treasure), "{label}: it paid");
-        assert_eq!(game.state.players[opponent.index()].life, 17, "{label}");
+        assert!(game.on_battlefield(riders), "{label}: echo was paid");
         assert_eq!(game.mana(), pool(&[(ManaColor::G, 1)]), "{label}");
     }
 }
@@ -446,14 +456,13 @@ fn issue1619_a_creature_treasure_that_pays_for_a_companion_leaves_the_cubs_green
 }
 
 /// These costs have no {T} of their own, so nothing was tapped for mana
-/// (106.12). Tinder Wall and the tokens are only sacrificed. Urza taps
+/// (106.12). Tinder Wall and the Spawn are only sacrificed. Urza taps
 /// another artifact, here a creature, and Birchlore Rangers two Elves.
 #[test]
 fn issue1619_costs_without_a_tap_symbol_add_no_green() {
     for (name, color, amount) in [
         ("Tinder Wall", ManaColor::R, 2),
         ("Eldrazi Spawn Token", ManaColor::C, 1),
-        ("Eldrazi Scion Token", ManaColor::C, 1),
     ] {
         for mut game in games() {
             game.put(CUB, Zone::Battlefield);

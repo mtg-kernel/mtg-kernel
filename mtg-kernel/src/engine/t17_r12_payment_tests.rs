@@ -187,8 +187,8 @@ fn effect_mana_payment_stops_at_the_first_treasure_crossing() {
     }
 }
 
-/// A Badgermole Cub and `count` Treasures that are creatures, as Tezzeret,
-/// Cruel Captain's emblem makes them.
+/// A Badgermole Cub and `count` Treasures that are 3/3 creatures, as
+/// Tezzeret, Cruel Captain's emblem makes them.
 fn cub_and_creature_treasures(
     state: &mut GameState,
     player: PlayerId,
@@ -198,6 +198,7 @@ fn cub_and_creature_treasures(
     (0..count)
         .map(|_| {
             let treasure = put(state, player, "Treasure Token", Zone::Battlefield);
+            state.objects.get_mut(treasure).counters.plus1_plus1 = 3;
             let robot = link(state, treasure);
             let eternal = state.eternal_v1.get_or_insert_with(Default::default);
             eternal.vintage.robots.push(robot);
