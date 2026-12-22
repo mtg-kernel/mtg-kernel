@@ -1,5 +1,7 @@
 //! Consolidated integration tests; CI runs each module in its own process.
 
+mtg_kernel::fast_global_allocator!();
+
 #[path = "common/issue_v1.rs"]
 mod issue_v1;
 
