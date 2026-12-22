@@ -2865,6 +2865,32 @@ mod copied_permanent {
         cast(state, me, spell, &[], &[]);
     }
 
+    /// `me` casts Engineered Explosives for one mana of each of `colors`, and
+    /// the game saves how many there were.
+    fn cast_explosives(state: &mut GameState, me: PlayerId, card: ObjectId, colors: &[ManaColor]) {
+        let mana: Vec<_> = colors.iter().map(|&color| (color, 1)).collect();
+        float(state, me, &mana);
+        act(state, Action::CastSpell(card)).unwrap();
+        let x = advance_until_decision(state);
+        assert!(matches!(x, Decision::ChooseEffectOption { .. }), "{x:?}");
+        act(state, Action::ChooseEffectOption(colors.len() as u16)).unwrap();
+        settle(state, &[]);
+        assert_eq!(state.objects.get(card).counters.charge, colors.len() as i32);
+    }
+
+    /// How many color counts of Engineered Explosives the game has saved.
+    fn color_counts(state: &GameState) -> usize {
+        let saved = state.eternal_v1.as_ref();
+        saved.map_or(0, |saved| saved.s1b.explosives.len())
+    }
+
+    fn clues(state: &GameState, player: PlayerId) -> usize {
+        let cards = state.players[player.index()].battlefield.iter();
+        cards
+            .filter(|&&id| shown(state, id) == "Clue Token")
+            .count()
+    }
+
     /// `me` exiles `donor` with Assimilation Aegis and equips `host`, which
     /// becomes a copy of it. Returns the Aegis.
     fn equip_aegis(
@@ -3158,6 +3184,72 @@ mod copied_permanent {
         check_copy(By::Metamorph, 1);
     }
 
+    /// `source` triggers when the next main phase of its controller begins. An
+    /// export shows its earlier casts with placeholders of the same name in the
+    /// command zone. They have no ability there, so every loaded game has that
+    /// one trigger too.
+    fn check_one_trigger(
+        state: &GameState,
+        lists: &[Vec<u16>; 2],
+        label: &str,
+        [source, target]: [ObjectId; 2],
+        name: &str,
+    ) {
+        let games = with_loaded_games(state, lists, label, [source, target]);
+        for (index, (at, mut game, [source, target])) in games.into_iter().enumerate() {
+            let placeholder = game
+                .objects
+                .iter()
+                .any(|(_, object)| object.zone == Zone::Command && object.card_def == def(name));
+            assert_eq!(placeholder, index > 0, "{at}");
+            let goal = turns_begun(&game) + 2;
+            reply_until(&mut game, &[target], |state| {
+                turns_begun(state) >= goal && state.step == Step::Main1
+            });
+            let waiting: Vec<_> = game.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [source], "{at}");
+        }
+    }
+
+    /// Absorbing Man was cast once, or went back to the hand and was cast
+    /// again.
+    #[test]
+    fn issue1534_absorbing_man_triggers_once_in_every_export() {
+        for me in BOTH {
+            let [own, ring] = By::AbsorbingMan.cards();
+            let (mut state, lists) = deal(me, &[own], &["Lightning Bolt", ring]);
+            let man = in_hand(&state, me, own);
+            let ring = in_hand(&state, me.opponent(), ring);
+            put(&mut state, ring, Zone::Battlefield);
+            pass_turns(&mut state, 1, &[]);
+            let mana = [(ManaColor::G, 1), (ManaColor::U, 1), (ManaColor::C, 1)];
+            cast(&mut state, me, man, &mana, &[]);
+            check_one_trigger(&state, &lists, "cast once", [man, ring], own);
+            put(&mut state, man, Zone::Hand);
+            cast(&mut state, me, man, &mana, &[]);
+            check_one_trigger(&state, &lists, "cast twice", [man, ring], own);
+        }
+    }
+
+    /// Thousand Moons Smithy is a copy of Sol Ring until the turn ends.
+    #[test]
+    fn issue1534_a_copied_smithy_triggers_once_in_every_export() {
+        for me in BOTH {
+            let own = "Thousand Moons Smithy";
+            let (mut state, lists) = deal(me, &[own, SAHEELI, "Sol Ring"], &["Lightning Bolt"]);
+            let [smithy, saheeli, ring] =
+                [own, SAHEELI, "Sol Ring"].map(|name| in_hand(&state, me, name));
+            put(&mut state, ring, Zone::Battlefield);
+            let mana = [(ManaColor::W, 2), (ManaColor::C, 2)];
+            cast(&mut state, me, smithy, &mana, &[]);
+            let mana = [(ManaColor::U, 2), (ManaColor::C, 1)];
+            cast(&mut state, me, saheeli, &mana, &[]);
+            activate(&mut state, me, saheeli, &[], &[smithy, ring]);
+            assert_eq!(shown(&state, smithy), "Sol Ring");
+            check_one_trigger(&state, &lists, "copied", [smithy, ring], own);
+        }
+    }
+
     /// As [`check`], for a waiting ability whose source went back to the hand
     /// of `me`. The opponent's exports refuse that for every card, copy or not.
     fn check_source_in_hand(state: &GameState, lists: &[Vec<u16>; 2], label: &str, me: PlayerId) {
@@ -3381,6 +3473,116 @@ mod copied_permanent {
         }
     }
 
+    /// One of two equal cards becomes Engineered Explosives and goes back to
+    /// the hand. Then one of the two is cast. The game replaces the first color
+    /// count if the same card enters again, and otherwise keeps it. No export
+    /// tells the opponent which of the two cards it was.
+    #[test]
+    fn issue1560_color_counts_do_not_tell_which_card_was_cast() {
+        let [stage, furnace] = By::Stage.cards();
+        let [explosives, chain, petal] = ["Engineered Explosives", "Chain of Vapor", "Lotus Petal"];
+        let blue = (ManaColor::U, 1);
+        for own in [By::Metamorph.cards()[0], explosives] {
+            for me in BOTH {
+                let mine = [stage, own, own, chain, petal];
+                let theirs = ["Lightning Bolt", furnace, explosives];
+                let lists = deal(me, &mine, &theirs).1;
+                let world = |first: usize, second: usize| {
+                    let (mut state, _) = deal(me, &mine, &theirs);
+                    let mut equal = state.players[me.index()].hand.clone();
+                    equal.retain(|&id| shown(&state, id) == own);
+                    let [stage, chain] = [stage, chain].map(|name| in_hand(&state, me, name));
+                    let [furnace, donor] =
+                        [furnace, explosives].map(|name| in_hand(&state, me.opponent(), name));
+                    for card in [furnace, donor] {
+                        put(&mut state, card, Zone::Battlefield);
+                    }
+                    play_copy(&mut state, me, stage, furnace);
+                    let enter = |state: &mut GameState, card: ObjectId| {
+                        if own == explosives {
+                            cast_explosives(state, me, card, &[ManaColor::U]);
+                        } else {
+                            play_copy(state, me, card, donor);
+                        }
+                    };
+                    enter(&mut state, equal[first]);
+                    // Its controller could sacrifice the Stage for a copy of
+                    // the Chain, but doesn't.
+                    cast(&mut state, me, chain, &[blue], &[equal[first]]);
+                    assert_eq!(state.objects.get(equal[first]).zone, Zone::Hand);
+                    enter(&mut state, equal[second]);
+                    cast_free(&mut state, me, petal);
+                    // The opponent keeps a response, so that no pass is forced.
+                    float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                    let counts = if first == second { 1 } else { 2 };
+                    assert_eq!(color_counts(&state), counts);
+                    state
+                };
+                let games = [world(0, 0), world(0, 1), world(1, 0), world(1, 1)];
+                let label = format!("{own}, owner {me:?}");
+                check_alike(&games.each_ref(), &lists, me.opponent(), &label);
+                for state in &games[..2] {
+                    check(state, &lists, &label, Next::Turns(2));
+                }
+            }
+        }
+    }
+
+    /// Engineered Explosives was sacrificed for its ability, which waits, or
+    /// it is phased out. Both still need its color count, so every export has
+    /// it, but not the count of other Explosives that went back to the hand.
+    #[test]
+    fn issue1560_a_color_count_stays_while_something_needs_it() {
+        for me in BOTH {
+            let [stage, furnace] = By::Stage.cards();
+            let explosives = "Engineered Explosives";
+            let theirs = ["Lightning Bolt", furnace, "Llanowar Elves", "Mox Emerald"];
+            let (mut state, lists) = deal(me, &[stage, explosives, explosives], &theirs);
+            let mut both = state.players[me.index()].hand.clone();
+            both.retain(|&id| shown(&state, id) == explosives);
+            let stage = in_hand(&state, me, stage);
+            let [furnace, elves, mox] =
+                [furnace, theirs[2], theirs[3]].map(|name| in_hand(&state, me.opponent(), name));
+            for card in [furnace, elves, mox] {
+                put(&mut state, card, Zone::Battlefield);
+            }
+            play_copy(&mut state, me, stage, furnace);
+            cast_explosives(&mut state, me, both[0], &[ManaColor::U, ManaColor::G]);
+            put(&mut state, both[0], Zone::Hand);
+            cast_explosives(&mut state, me, both[1], &[ManaColor::U]);
+            assert_eq!(color_counts(&state), 2);
+            let objects = [both[1], elves, mox];
+            // The one color destroys the Elves and nothing else.
+            let destroyed = |state: &GameState, [_, elves, mox]: [ObjectId; 3], at: &str| {
+                let zones = [elves, mox].map(|id| state.objects.get(id).zone);
+                assert_eq!(zones, [Zone::Graveyard, Zone::Battlefield], "{at}");
+            };
+
+            let mut waiting = state.clone();
+            float(&mut waiting, me, &TWO);
+            act(&mut waiting, Action::ActivateAbility(both[1], 0)).unwrap();
+            advance_until_decision(&mut waiting);
+            assert_eq!(waiting.objects.get(both[1]).zone, Zone::Graveyard);
+            let games = with_loaded_games(&waiting, &lists, "the ability waits", objects);
+            for (index, (at, mut game, objects)) in games.into_iter().enumerate() {
+                assert_eq!(color_counts(&game), if index == 0 { 2 } else { 1 }, "{at}");
+                settle(&mut game, &[]);
+                destroyed(&game, objects, &at);
+            }
+
+            crate::eternal_e5a_v1::phasing::phase_out(&mut state, both[1]);
+            assert_eq!(state.objects.get(both[1]).zone, Zone::Command);
+            advance_until_decision(&mut state);
+            let games = with_loaded_games(&state, &lists, "phased out", objects);
+            for (index, (at, mut game, objects)) in games.into_iter().enumerate() {
+                assert_eq!(color_counts(&game), if index == 0 { 2 } else { 1 }, "{at}");
+                pass_turns(&mut game, 2, &[]);
+                activate(&mut game, me, objects[0], &TWO, &[]);
+                destroyed(&game, objects, &at);
+            }
+        }
+    }
+
     /// After a first copy, Phantasmal Image or Superior Spider-Man enters, and
     /// its controller has to choose what it copies. The engine finds this
     /// choice, and what triggers on an entry, in the events it hasn't read
@@ -3388,7 +3590,7 @@ mod copied_permanent {
     #[test]
     fn issue1560_a_later_copy_still_chooses_and_triggers_in_every_export() {
         let [stage, furnace] = By::Stage.cards();
-        let [inspector, clue] = ["Thraben Inspector", "Clue Token"];
+        let inspector = "Thraben Inspector";
         let [image, show, man] = ["Phantasmal Image", "Show and Tell", "Superior Spider-Man"];
         let four: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
         for me in BOTH {
@@ -3415,10 +3617,47 @@ mod copied_permanent {
                 check(&state, &lists, &label, Next::Turns(2));
                 settle(&mut state, &[]);
                 assert_eq!(shown(&state, copy), inspector, "{label}");
-                let mine = state.players[me.index()].battlefield.iter();
-                let clues = mine.filter(|&&id| shown(&state, id) == clue).count();
-                assert_eq!(clues, 1, "{label}");
+                assert_eq!(clues(&state, me), 1, "{label}");
             }
+        }
+    }
+
+    /// Fractured Identity exiles the opponent's Superior Spider-Man, and its
+    /// caster gets a token that is a copy of him. The token enters as a copy
+    /// of a creature card in a graveyard. The engine finds that choice in the
+    /// token's creation, which it hasn't read yet.
+    #[test]
+    fn issue1560_a_token_still_chooses_what_it_copies_in_every_export() {
+        for me in BOTH {
+            let [stage, furnace] = By::Stage.cards();
+            let [man, inspector] = ["Superior Spider-Man", "Thraben Inspector"];
+            let identity = "Fractured Identity";
+            let theirs = ["Lightning Bolt", furnace, man, inspector];
+            let (mut state, lists) = deal(me, &[stage, identity], &theirs);
+            let [stage, identity] = [stage, identity].map(|name| in_hand(&state, me, name));
+            let [furnace, original, donor] =
+                [furnace, man, inspector].map(|name| in_hand(&state, me.opponent(), name));
+            // He copies nothing himself: no graveyard has a creature card yet.
+            for card in [furnace, original] {
+                put(&mut state, card, Zone::Battlefield);
+            }
+            play_copy(&mut state, me, stage, furnace);
+            put(&mut state, donor, Zone::Graveyard);
+            let mana = [(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 3)];
+            cast_to_copy_choice(&mut state, me, identity, &mana, &[original]);
+            assert_eq!(state.objects.get(original).zone, Zone::Exile);
+            let mut unread = state.engine.event_log.iter();
+            let token = unread.find_map(|event| match event {
+                CommittedEvent::CreateToken { object, .. } => Some(*object),
+                _ => None,
+            });
+            let token = token.expect("the token's creation is unread");
+            assert_eq!(shown(&state, token), man);
+            let label = format!("a token waits for its choice, {me:?}");
+            check(&state, &lists, &label, Next::Turns(2));
+            settle(&mut state, &[]);
+            assert_eq!(shown(&state, token), inspector, "{label}");
+            assert_eq!(clues(&state, me), 1, "{label}");
         }
     }
 
@@ -3501,6 +3740,39 @@ mod copied_permanent {
                         let label = format!("{by:?}, {when}, owner {me:?}");
                         check_alike(&games, &lists, viewer, &label);
                     }
+                }
+            }
+        }
+    }
+
+    /// Thespian's Stage has copied Great Furnace, and then its controller
+    /// casts one of two creatures face down. The opponent may not look at it.
+    /// Every export refuses both games in the same words.
+    #[test]
+    fn issue1560_a_copy_shows_no_face_down_creature() {
+        let [stage, furnace] = By::Stage.cards();
+        let morphs = ["Exalted Angel", "Birchlore Rangers"];
+        for me in BOTH {
+            for morph in morphs {
+                let mine = [stage, morphs[0], morphs[1]];
+                let (mut state, lists) = deal(me, &mine, &["Lightning Bolt", furnace]);
+                let [stage, creature] = [stage, morph].map(|name| in_hand(&state, me, name));
+                let furnace = in_hand(&state, me.opponent(), furnace);
+                put(&mut state, furnace, Zone::Battlefield);
+                play_copy(&mut state, me, stage, furnace);
+                // Three colorless mana pay for no other way to cast it.
+                cast(&mut state, me, creature, &[(ManaColor::C, 3)], &[]);
+                let creature = state.objects.get(creature);
+                assert_eq!(creature.zone, Zone::Battlefield, "{morph}");
+                assert!(creature.v4.face_down_v1.is_some(), "{morph}");
+                let label = format!("{morph}, owner {me:?}");
+                for &(mode, export) in modes(&state, &lists, &label) {
+                    assert_export_refused(
+                        export(&token_input(&state, me.opponent(), &lists)),
+                        RefusalCodeV1::R2,
+                        "active face-down object is not representable in infoset v2",
+                        &format!("{label}, {mode}"),
+                    );
                 }
             }
         }

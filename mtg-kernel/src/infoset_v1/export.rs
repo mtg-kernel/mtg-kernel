@@ -1505,6 +1505,7 @@ fn export_versioned(
     } else {
         Vec::new()
     };
+    drop_departed_explosives_v1(state, &projection, &mut tagged)?;
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
@@ -3143,6 +3144,41 @@ fn copy_record_field_v1(state: &GameState) -> Option<&'static str> {
     } else {
         "copied_card_defs"
     })
+}
+
+/// Leaves out the color counts of Engineered Explosives that have left the
+/// battlefield, in a game with a copy. The engine drops such a count only when
+/// the same card enters again, so their number would tell which of two equal
+/// cards was played. A count stays while something live names that permanent,
+/// other than as a cost that was paid: its own ability still needs it.
+fn drop_departed_explosives_v1(
+    state: &GameState,
+    projection: &ProjectionV1,
+    tagged: &mut Value,
+) -> Result<(), ExportErrorV1> {
+    let counts = match &state.eternal_v1 {
+        Some(eternal) if copy_record_field_v1(state).is_some() => &eternal.s1b.explosives[..],
+        _ => return Ok(()),
+    };
+    let mut kept: Vec<bool> = counts
+        .iter()
+        .map(|(host, _)| crate::state::battlefield_incarnation_holds(state, *host))
+        .collect();
+    if kept.iter().all(|&kept| kept) {
+        return Ok(());
+    }
+    collect_refs(state, projection, tagged, &mut |r, region| {
+        if region == "live" && !r.paid_cost {
+            for ((host, _), kept) in counts.iter().zip(&mut kept) {
+                *kept |= r.object == host.object && r.generations.contains(&host.zone_change_count);
+            }
+        }
+    })?;
+    if let Some(Value::Array(rows)) = tagged.pointer_mut("/eternal_v1/s1b/explosives") {
+        let mut kept = kept.into_iter();
+        rows.retain(|_| kept.next() == Some(true));
+    }
+    Ok(())
 }
 
 /// The events in `event_log`, by their place, that made a permanent which is
