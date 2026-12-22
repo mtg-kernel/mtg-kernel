@@ -1971,6 +1971,150 @@ fn issue1574_nettlecyst_keeps_its_bonus_when_the_armor_loses_its_own() {
     });
 }
 
+/// Plays on to `player`'s next first main phase with an empty stack.
+fn issue1574_to_main(state: &mut GameState, player: PlayerId) {
+    pass_until(state, |state| {
+        state.active_player == player
+            && state.step == Step::Main1
+            && state.stack.is_empty()
+            && state.engine.pending_triggers.is_empty()
+    });
+}
+
+/// `actor` exiles the opponent's Wurmcoil Engine with an Assimilation Aegis
+/// and equips `host`, which becomes a copy of the Wurmcoil Engine.
+fn issue1574_aegis(state: &mut GameState, actor: PlayerId, host: ObjectId) -> ObjectId {
+    let model = put(
+        state,
+        actor.opponent(),
+        "Wurmcoil Engine",
+        Zone::Battlefield,
+    );
+    let aegis = put(state, actor, "Assimilation Aegis", Zone::Hand);
+    pool(state, actor, &[ManaColor::U, ManaColor::W], 1);
+    cast(state, aegis, &[]);
+    assert!(matches!(
+        settle(state),
+        Some(Decision::ChooseTargets { .. })
+    ));
+    choose_target(state, Target::Object(model));
+    settled(state);
+    assert_eq!(zone(state, model), Zone::Exile);
+    pool(state, actor, &[ManaColor::W; 2], 0);
+    equip_to(state, aegis, 0, host);
+    assert_eq!(engine::effective_name(state, host), "Wurmcoil Engine");
+    aegis
+}
+
+fn issue1574_disenchant(state: &mut GameState, player: PlayerId, target: ObjectId) {
+    let spell = put(state, player, "Disenchant", Zone::Hand);
+    pool(state, player, &[ManaColor::W], 1);
+    cast(state, spell, &[Target::Object(target)]);
+    settled(state);
+    assert_eq!(zone(state, target), Zone::Graveyard);
+}
+
+fn issue1574_saheeli(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    let saheeli = put(state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    pool(state, actor, &[ManaColor::U, ManaColor::R], 1);
+    cast(state, saheeli, &[]);
+    settled(state);
+    saheeli
+}
+
+/// Saheeli's -2: `host` becomes a copy of `model` until end of turn.
+fn issue1574_saheeli_copy(
+    state: &mut GameState,
+    saheeli: ObjectId,
+    host: ObjectId,
+    model: ObjectId,
+) {
+    let name = engine::effective_name(state, model).to_string();
+    activate(
+        state,
+        saheeli,
+        0,
+        &[Target::Object(host), Target::Object(model)],
+    );
+    settled(state);
+    assert_eq!(engine::effective_name(state, host), name);
+}
+
+#[test]
+fn issue1574_a_copy_of_the_armor_keeps_the_bonus_of_its_own_animation() {
+    issue1574_cases(|actor, reloaded| {
+        let mut state = issue1574_main_phase(actor);
+        let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 3);
+        cast(&mut state, metamorph, &[]);
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseEffectTargets { .. })
+        ));
+        choose_target(&mut state, Target::Object(armor));
+        settled(&mut state);
+        assert_eq!(engine::effective_name(&state, metamorph), "Iron Man Armor");
+        issue1574_cast_dress_down(&mut state, actor);
+        issue1574_activate(&mut state, actor, metamorph);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_assert_flier(&state, metamorph, 2);
+    });
+}
+
+#[test]
+fn issue1574_an_old_factory_animation_gives_the_armor_no_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let opponent = actor.opponent();
+        let mut state = issue1574_main_phase(actor);
+        let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+        let factory = put(&mut state, actor, "Mishra's Factory", Zone::Battlefield);
+        // A first Zoetic Glyph makes the Armor a creature that can carry the
+        // Aegis. The Armor becomes a Wurmcoil Engine.
+        let glyph = put(&mut state, actor, "Zoetic Glyph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 2);
+        cast(&mut state, glyph, &[Target::Object(armor)]);
+        settled(&mut state);
+        let aegis = issue1574_aegis(&mut state, actor, armor);
+
+        // Until end of turn it is a Mishra's Factory and animates itself as
+        // one, after Tidebinder's effect removed its abilities.
+        pool(&mut state, actor, &[], 1);
+        activate(&mut state, factory, 0, &[]);
+        settled(&mut state);
+        let saheeli = issue1574_saheeli(&mut state, actor);
+        issue1574_saheeli_copy(&mut state, saheeli, armor, factory);
+        for _ in 0..2 {
+            pool(&mut state, actor, &[], 1);
+            activate(&mut state, armor, 0, &[]);
+            on_the_stack(&mut state);
+        }
+        assert_eq!(state.stack.len(), 2);
+        issue1574_tidebinder(&mut state, actor);
+        settled(&mut state);
+        assert!(state.objects.get(armor).v4.animation_timestamp.is_some());
+
+        // On the next turn it is a Wurmcoil Engine again, gets a second
+        // Glyph and loses the Aegis.
+        issue1574_to_main(&mut state, opponent);
+        assert_eq!(engine::effective_name(&state, armor), "Wurmcoil Engine");
+        let glyph = put(&mut state, opponent, "Zoetic Glyph", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::U], 2);
+        cast(&mut state, glyph, &[Target::Object(armor)]);
+        settled(&mut state);
+        issue1574_checkpoint(&mut state, reloaded);
+        issue1574_disenchant(&mut state, opponent, aegis);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        assert_eq!(engine::effective_name(&state, armor), "Iron Man Armor");
+        assert_eq!(zone(&state, armor), Zone::Battlefield);
+        assert_eq!(power_toughness(&state, armor), (5, 4), "only the Glyph's");
+    });
+}
+
 // ---- Astrologian's Planisphere -------------------------------------------------------
 
 /// A Planisphere equipped to a Llanowar Elves.
