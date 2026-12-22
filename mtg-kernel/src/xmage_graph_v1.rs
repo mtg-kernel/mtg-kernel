@@ -3213,6 +3213,85 @@ mod tests {
             .contains("turn_tallies_v1"));
     }
 
+    /// Warping Wail makes a Scion. Its mana action has to name the Scion's
+    /// own ability in the graph, or there is no graph at all (#1651). The
+    /// Eldrazi Spawn token does the same.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1651_a_scions_mana_action_names_its_ability_node() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        const SCION: &str = "Eldrazi Scion Token";
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(actor);
+            let spawn = put(&mut state, actor, "Eldrazi Spawn Token", Zone::Battlefield);
+            let wail = put(&mut state, actor, "Warping Wail", Zone::Hand);
+            let colorless = ManaColor::C.pool_index();
+            state.players[actor.index()].mana_pool[colorless] = 2;
+            engine::issue_and_step_for_test(&mut state, Action::CastSpell(wail)).unwrap();
+            let named = |state: &GameState, id: ObjectId| {
+                CARD_DEFS[usize::from(state.objects.get(id).card_def)].name == SCION
+            };
+            let scion = loop {
+                let battlefield = &state.players[actor.index()].battlefield;
+                if let Some(&scion) = battlefield.iter().find(|&&id| named(&state, id)) {
+                    break scion;
+                }
+                let action = match engine::advance_until_decision(&mut state) {
+                    Decision::ChooseSpellMode { .. } => Action::ChooseSpellMode(2),
+                    Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => Action::Pass,
+                    other => panic!("{actor:?}: {other:?}"),
+                };
+                engine::issue_and_step_for_test(&mut state, action).unwrap();
+            };
+
+            for (made, token) in (1..).zip([scion, spawn]) {
+                let name = CARD_DEFS[usize::from(state.objects.get(token).card_def)].name;
+                let ability = format!("{name}#mana:C");
+                let encode = |state: &mut GameState| {
+                    let decision = PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+                        engine::advance_until_decision(state),
+                    ));
+                    let candidates =
+                        crate::rl::core_policy_action_candidates_v5(&decision, state).unwrap();
+                    let row = candidates.iter().position(|candidate| {
+                        matches!(
+                            &candidate.semantic,
+                            ActionSemanticV1::ActivateManaAbility { source, .. }
+                                if source.arena_id == token.0
+                        )
+                    });
+                    let surface = PolicySurfaceV5::new();
+                    let graph =
+                        encode_decision_v1(state, &surface, actor, &decision, &candidates, true)
+                            .unwrap_or_else(|| panic!("{actor:?}, {name}: no graph"));
+                    assert_eq!(graph.candidates.len(), candidates.len());
+                    (row, graph)
+                };
+                let (row, graph) = encode(&mut state);
+                let row = row.unwrap_or_else(|| panic!("{actor:?}, {name}: not offered"));
+                let CandidateV1::Node(node) = graph.candidates[row] else {
+                    panic!("{actor:?}, {name}: {:?}", graph.candidates[row]);
+                };
+                let names = &graph.debug.as_ref().unwrap().node_names;
+                assert_eq!(names[node as usize], "ABILITY");
+                let edges = graph.edge_parent.iter().zip(&graph.edge_child);
+                assert!(
+                    edges
+                        .filter(|(&parent, _)| parent == node as i32)
+                        .any(|(_, &child)| names[child as usize] == ability),
+                    "{actor:?}, {name}"
+                );
+
+                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(token))
+                    .unwrap();
+                assert_eq!(state.players[actor.index()].mana_pool[colorless], made);
+                let (row, graph) = encode(&mut state);
+                assert_eq!(row, None, "{actor:?}, {name}: paid once");
+                assert!(!graph.debug.unwrap().node_names.contains(&ability));
+            }
+        }
+    }
+
     #[test]
     fn historical_targets_do_not_identify_which_copy_came_back() {
         use crate::policy_observation_v6::tests::{put, ward_multi_targeter_state};

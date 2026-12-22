@@ -5071,6 +5071,38 @@ mod tests {
         assert_eq!(def.activated_abilities.len(), 2, "{name}");
     }
 
+    /// The Eldrazi Scion token's row names no color for its mana ability, so
+    /// its {C} comes from the shared definition (#1651). It has to stay the
+    /// only such card. A new row that forgets its color fails here instead of
+    /// making mana. Once the Scion's row is corrected, this goes.
+    #[test]
+    fn issue1651_only_the_scion_gets_a_color_that_its_row_lacks() {
+        let expected = if cfg!(feature = "eternal-fixtures") {
+            vec!["Eldrazi Scion Token"]
+        } else {
+            Vec::new()
+        };
+        let mut no_color = Vec::new();
+        let mut supplied = Vec::new();
+        for def in CARD_DEFS.iter() {
+            if def.mana_ability_def.is_some()
+                && def.mana_ability_choices.is_empty()
+                && !def.mana_ability_includes_chosen_color
+            {
+                no_color.push(def.name);
+            }
+            let colors = def.primary_mana_ability_choices(None);
+            if colors != def.mana_ability_choices {
+                assert_eq!(colors, [ManaColor::C], "{}", def.name);
+                assert!(def.has_mana_ability(), "{}", def.name);
+                assert!(!def.is_automatic_payment_mana_source(), "{}", def.name);
+                supplied.push(def.name);
+            }
+        }
+        assert_eq!(no_color, expected);
+        assert_eq!(supplied, expected);
+    }
+
     #[test]
     fn highway_robbery_is_castable_and_plottable() {
         let id = card_id_by_name("Highway Robbery").expect("Highway Robbery in pool");
