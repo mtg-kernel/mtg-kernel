@@ -1255,13 +1255,23 @@ class MatrixTests(unittest.TestCase):
                 alone = group.startswith(tests_only)
                 self.assertEqual(filled(pattern, group), "limited-build-ubuntu-24.04-" + "tests-" * alone + "*")
                 self.assertEqual(filled(parts, group), "tests" if alone else "binaries tests")
-        # Those groups run library filters and nothing that needs a server or another test program.
-        for step in steps[names.index("Unpack the shared Limited build as current output") + 1:]:
-            condition = re.search(r"^        if: (.+)$", step, re.MULTILINE)
-            with self.subTest(step=step.split("\n", 1)[0]):
-                self.assertTrue("matrix.group" in condition[1] or "steps.memory_guard" in condition[1])
-                if any(name in condition[1] for name in tests_only):
-                    self.assertNotRegex(step, r"\bcargo |/release/| --bin | --test | run_rust_integration_tests")
+        # Every step that runs in those groups leaves the servers and other test programs alone, however its
+        # condition is written.
+        needs_more = r"\bcargo |/release/| --bin | --test | --example |run_rust_integration_tests"
+        ran = {group: 0 for group in matrix_groups(limited) if group.startswith(tests_only)}
+        for system, os_name in (("Linux", "ubuntu-24.04"), ("Windows", "windows-2025")):
+            for group in ran:
+                for step in steps[names.index("Unpack the shared Limited build as current output") + 1:]:
+                    condition = re.search(r"^        if: (.+)$", step, re.MULTILINE)
+                    wanted = re.sub(r"\b(?:always|success)\(\)|!cancelled\(\)", "'yes'",
+                                    condition[1] if condition else "always()")
+                    if evaluate(wanted.removeprefix("${{ ").removesuffix(" }}"), **{
+                            "matrix.group": group, "matrix.os": os_name, "runner.os": system,
+                            "runner.environment": "github-hosted", "steps.memory_guard.outcome": "success"}):
+                        ran[group] += 1
+                        with self.subTest(group=group, step=step.split("\n", 1)[0]):
+                            self.assertNotRegex(step, needs_more)
+        self.assertGreater(min(ran.values()), 1)
 
     def test_the_budget_step_knows_exactly_the_pull_request_windows_groups(self):
         block = job_block("rust-test-groups", "limited-build")
