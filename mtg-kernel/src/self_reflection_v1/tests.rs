@@ -113,6 +113,33 @@ fn anonymous_copy_values_contain_no_hidden_identity_before_any_entry_event() {
     }
 }
 
+/// The Eternal catalogs don't have the nameless token. A card that comes here without asking
+/// first stops the game, and no token exists (#1672).
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_token_copy_without_the_nameless_token_stops_the_game() {
+    use crate::engine::UnsupportedMechanic::InvalidEffectContinuation;
+
+    assert!(card_id_by_name(ANONYMOUS_BLUEPRINT).is_none());
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, creature, _) = fixture(actor);
+        state.objects.get_mut(creature).v4.face_down_v1 = Some(crate::state::FaceDownV1 {
+            disguised: false,
+            lookers: 1 << actor.index(),
+            hidden_by: None,
+            hidden_by_source: None,
+        });
+        assert!(state.engine.halted.is_none());
+        let token = crate::standard_cards_v1::create_token_copy(&mut state, creature, actor);
+        assert!(token.is_none());
+        assert!(matches!(
+            &state.engine.halted,
+            Some((InvalidEffectContinuation, object)) if *object == creature
+        ));
+        assert!(state.objects.iter().all(|(_, live)| !live.v4.is_token));
+    }
+}
+
 /// Reflection of Kiki-Jiki and Blue Sun's Twilight copy this way (#1672). They aren't in this
 /// catalog, the only one with the nameless token.
 #[cfg(all(

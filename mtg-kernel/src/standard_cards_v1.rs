@@ -3164,6 +3164,11 @@ fn create_staged_token_copy(
 ) -> Result<Option<ObjectId>, BoundCrossedV1> {
     step_bound_v1::crossed_v1(state)?;
     let Some((card_def, face)) = token_copy_form(state, original) else {
+        // A card that didn't ask first must not go on without its token.
+        state.engine.halted = Some((
+            crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+            original,
+        ));
         return Ok(None);
     };
     let Ok(copied_abilities) = event::copiable_token_abilities_v1(state, original) else {
