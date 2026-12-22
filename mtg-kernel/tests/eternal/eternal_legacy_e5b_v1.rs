@@ -3906,12 +3906,34 @@ fn issue1504_a_miracle_stops_mind_stone_before_riddlers_draw_both_seats() {
     }
 }
 
+/// Sets a saved draw's staged attempt back from the second to the first.
+/// Returns how many places name it.
+fn issue1504_rewind_attempt(saved: &mut serde_json::Value) -> usize {
+    match saved {
+        serde_json::Value::Array(values) => values.iter_mut().map(issue1504_rewind_attempt).sum(),
+        serde_json::Value::Object(fields) => fields
+            .iter_mut()
+            .map(|(name, value)| {
+                if name == "OwnedDrawCompletedV1" {
+                    assert_eq!(value["ordinal"], 1);
+                    value["ordinal"] = serde_json::json!(0);
+                    1
+                } else {
+                    issue1504_rewind_attempt(value)
+                }
+            })
+            .sum(),
+        _ => 0,
+    }
+}
+
 /// Riddler's one extra card is fixed when Mind Stone's draw begins. At the
 /// second offer the first attempt has already put a card into the hand, from
-/// the library or by dredge. A save that changes the bonus there is refused,
-/// and the save as written finishes with the same cards.
+/// the library or by dredge. A save that changes the bonus there, or that
+/// forgets the first attempt, is refused. The save as written finishes with
+/// the same cards.
 #[test]
-fn issue1504_a_changed_bonus_is_refused_at_the_second_offer_both_seats() {
+fn issue1504_a_changed_save_is_refused_at_the_second_offer_both_seats() {
     for drawer in [P0, P1] {
         for hand in [0, 1] {
             for dredge_first in [false, true] {
@@ -3956,6 +3978,23 @@ fn issue1504_a_changed_bonus_is_refused_at_the_second_offer_both_seats() {
                 assert_eq!(
                     mtg_kernel::effect::validate_pending_effect_choice(&changed),
                     Err("Eternal draw changed its original Riddler adjustment".to_string()),
+                    "{context}"
+                );
+
+                // The card stays in the hand, but the first attempt's record
+                // is gone and the draw is back at that attempt.
+                let mut rewound = saved.clone();
+                rewound["eternal_owned_draw_progress_v1"]["completed"] = serde_json::json!(0);
+                let named = issue1504_rewind_attempt(&mut rewound["engine"]["pending_effect"]);
+                assert_eq!(named, 2, "the frame and the choice, {context}");
+                let history = rewound["engine"]["event_history"].as_array_mut().unwrap();
+                let rows = history.len();
+                history.retain(|row| row["EternalOwnedDrawV1"]["journal"]["Completed"].is_null());
+                assert_eq!(history.len(), rows - 1, "{context}");
+                let rewound: GameState = serde_json::from_value(rewound).unwrap();
+                assert_eq!(
+                    mtg_kernel::effect::validate_pending_effect_choice(&rewound),
+                    Err("Eternal draw lost a completed attempt".to_string()),
                     "{context}"
                 );
 
