@@ -1411,28 +1411,37 @@ fn selected_spell_mana_costs_for_source_grant_v1(
                 player,
                 selected.colorless_eldrazi,
             ));
-        selected.own_generic_increase =
-            crate::eternal_vintage_v1::spell_tax(state, definition.object_name, player)
-                .saturating_add(crate::eternal_sideboard_s1a_v1::statics::flute_spell_tax(
-                    state,
-                    definition.object_name,
-                ))
-                .saturating_add(crate::eternal_premodern_p3a_v1::statics::chill_tax(
-                    state, colors,
-                ))
-                .saturating_add(
-                    crate::eternal_premodern_p3b_v1::statics::gloom_matching_tax(state, colors),
-                )
-                // Kaervek's Torch: spells that target it cost {2} more
-                // (Pauper field wave Pf1c).
-                .saturating_add(crate::eternal_pauper_pf1c_v1::torch_target_tax(
-                    state, targets,
-                ))
-                // Elite Spellbinder: a spell cast via its exile permission
-                // costs {2} more to cast (Vintage Cube wave C8c).
-                .saturating_add(crate::eternal_cube_c8c_v1::spellbinder_spell_tax(
-                    state, source, player,
-                ));
+        // Stomp is not a spell named Bonecrusher Giant. The name menu lists a
+        // split card once, under both names, so that choice taxes each half.
+        let name = if crate::eternal_sideboard_s1b_v1::meddling_mage_entry::split_names(definition)
+            .is_some()
+        {
+            Some(definition.object_name)
+        } else {
+            crate::eternal_sideboard_s1b_v1::selected_spell_name(definition, form)
+        };
+        let name_tax = name.map_or(0, |name| {
+            crate::eternal_vintage_v1::spell_tax(state, name, player).saturating_add(
+                crate::eternal_sideboard_s1a_v1::statics::flute_spell_tax(state, name),
+            )
+        });
+        selected.own_generic_increase = name_tax
+            .saturating_add(crate::eternal_premodern_p3a_v1::statics::chill_tax(
+                state, colors,
+            ))
+            .saturating_add(
+                crate::eternal_premodern_p3b_v1::statics::gloom_matching_tax(state, colors),
+            )
+            // Kaervek's Torch: spells that target it cost {2} more
+            // (Pauper field wave Pf1c).
+            .saturating_add(crate::eternal_pauper_pf1c_v1::torch_target_tax(
+                state, targets,
+            ))
+            // Elite Spellbinder: a spell cast via its exile permission
+            // costs {2} more to cast (Vintage Cube wave C8c).
+            .saturating_add(crate::eternal_cube_c8c_v1::spellbinder_spell_tax(
+                state, source, player,
+            ));
         // Retrace (Wrenn and Six's emblem): discard a land card in addition
         // to the other costs.
         if (matches!(method, CastMethodV4::Normal | CastMethodV4::Alternative)
