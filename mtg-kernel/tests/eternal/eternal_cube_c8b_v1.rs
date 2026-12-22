@@ -5727,6 +5727,144 @@ fn cube_copies_newer_copy_hides_the_copied_haste() {
     }
 }
 
+/// Reflection copies a Phantasmal Image that copied nothing and lives through
+/// Shared Triumph. If the token then enters as a copy of Llanowar Elves, that
+/// copy effect applies after Reflection's and replaces its haste (CR 613.2a,
+/// 707.9e). A copy of the token has none either. The token is still sacrificed.
+/// If it copies nothing, it has haste.
+#[test]
+fn cube_copies_reflection_token_that_enters_as_a_copy_has_no_haste() {
+    use mtg_kernel::eternal_cards_v1::e3::cavern_type_options;
+
+    for (actor, copier) in [P0, P1].into_iter().flat_map(|actor| {
+        [
+            None,
+            Some("Phantasmal Image"),
+            Some("Phyrexian Metamorph"),
+            Some("Reanimate"),
+        ]
+        .map(|copier| (actor, copier))
+    }) {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let image = put(&mut state, actor, "Phantasmal Image", Zone::Hand);
+        let triumph = put(&mut state, actor, "Shared Triumph", Zone::Hand);
+        let types = cavern_type_options(&state, actor);
+        let illusion = types
+            .iter()
+            .position(|ty| ty.same_subtype_as(Subtype::Illusion));
+        pool(&mut state, actor, &[ManaColor::W], 1);
+        cast(&mut state, triumph, &[]);
+        settle_option(&mut state, u16::try_from(illusion.unwrap()).unwrap());
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        cast(&mut state, image, &[]);
+        settle_option(&mut state, 0);
+        assert_eq!(zone(&state, image), Zone::Battlefield);
+        assert_eq!(power_toughness(&state, image), (1, 1));
+
+        let fable = "Fable of the Mirror-Breaker";
+        let fable = put(&mut state, actor, fable, Zone::Battlefield);
+        event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+        settled(&mut state);
+        let before = state.players[actor.index()].battlefield.clone();
+        pool(&mut state, actor, &[], 1);
+        activate(&mut state, fable, 0, &[Target::Object(image)]);
+        // The first option copies nothing, the next one the Elves.
+        settle_option(&mut state, u16::from(copier.is_some()));
+        let mut created = state.players[actor.index()].battlefield.clone();
+        created.retain(|object| !before.contains(object));
+        assert_eq!(created.len(), 1);
+        let token = created[0];
+        assert!(state.objects.get(token).v4.is_token);
+        let Some(copier) = copier else {
+            live_and_reloaded(state, |state| {
+                assert_eq!(state.objects.get(token).card_def, id("Phantasmal Image"));
+                assert!(hasty(state, token), "{actor:?}");
+            });
+            continue;
+        };
+        assert_eq!(
+            state.objects.get(token).card_def,
+            state.objects.get(elves).card_def
+        );
+        assert!(has_subtype(&state, token, Subtype::Illusion));
+        assert!(!hasty(&state, token), "{actor:?} {copier}");
+        let copy = copy_with(&mut state, actor, saheeli, copier, token);
+        live_and_reloaded(state, |state| {
+            assert!(!hasty(state, token), "{actor:?} {copier}");
+            assert!(!hasty(state, copy), "{actor:?} {copier}");
+            assert!(!saves_copied_haste(state), "{actor:?} {copier}");
+            to_main_of(state, actor.opponent());
+            let battlefield = &state.players[actor.index()].battlefield;
+            assert!(!battlefield.contains(&token), "{actor:?} {copier}");
+            assert!(battlefield.contains(&copy), "{actor:?} {copier}");
+            next(&mut reload(state));
+        });
+    }
+}
+
+/// Settles, choosing `model` whenever it is offered as a permanent to copy, and
+/// the first name for each Meddling Mage.
+fn settle_naming(state: &mut GameState, model: ObjectId) {
+    let wanted = Target::Object(model);
+    settle_with(state, |_, decision| match decision {
+        Decision::ChooseMeddlingMageNameV1 { .. } => Action::ChooseEffectOption(0),
+        Decision::ChooseEffectTargets { legal_targets, .. } if legal_targets.contains(&wanted) => {
+            Action::ChooseEffectTarget(wanted)
+        }
+        Decision::ChooseTargets { legal_targets, .. } if legal_targets.contains(&wanted) => {
+            Action::ChooseTarget(wanted)
+        }
+        other => first_answer(other),
+    });
+}
+
+/// Phyrexian Metamorph copies a Meddling Mage by its own route, because the
+/// name is chosen before it enters. As a copy of Reflection's token of a Mage
+/// it has haste too, cast or returned with Reanimate.
+#[test]
+fn cube_copies_metamorph_as_a_reflection_token_of_meddling_mage_has_haste() {
+    for (actor, cast_it) in [(P0, true), (P0, false), (P1, true), (P1, false)] {
+        let mut state = main_phase_of(actor);
+        let mage = put(&mut state, actor, "Meddling Mage", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::W], 0);
+        cast(&mut state, mage, &[]);
+        settle_naming(&mut state, mage);
+        assert_eq!(zone(&state, mage), Zone::Battlefield);
+        let fable = "Fable of the Mirror-Breaker";
+        let fable = put(&mut state, actor, fable, Zone::Battlefield);
+        event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+        settled(&mut state);
+        pool(&mut state, actor, &[], 1);
+        activate(&mut state, fable, 0, &[Target::Object(mage)]);
+        settle_naming(&mut state, mage);
+        let mut tokens = named(&state, actor, "Meddling Mage");
+        tokens.retain(|&object| object != mage);
+        assert_eq!(tokens.len(), 1);
+        assert!(hasty(&state, tokens[0]));
+
+        let place = if cast_it { Zone::Hand } else { Zone::Graveyard };
+        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", place);
+        if cast_it {
+            pool(&mut state, actor, &[ManaColor::U], 3);
+            cast(&mut state, metamorph, &[]);
+        } else {
+            let reanimate = put(&mut state, actor, "Reanimate", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::B], 0);
+            cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+        }
+        settle_naming(&mut state, tokens[0]);
+        assert_eq!(state.objects.get(metamorph).card_def, id("Meddling Mage"));
+        live_and_reloaded(state, |state| {
+            assert!(hasty(state, metamorph), "{actor:?} {cast_it}");
+            to_main_of(state, actor.opponent());
+            assert_eq!(zone(state, metamorph), Zone::Battlefield);
+            assert!(hasty(state, metamorph), "{actor:?} {cast_it}");
+            next(&mut reload(state));
+        });
+    }
+}
+
 /// Oko's +1 makes the token, or a copy of it, a 3/3 Elk without abilities, so
 /// it has no haste.
 #[test]

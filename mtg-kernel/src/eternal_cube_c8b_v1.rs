@@ -1070,6 +1070,16 @@ pub(crate) fn active_copy(state: &GameState, object: ObjectId) -> bool {
         || c8b.saheeli_copies.iter().any(|copy| copy.host == link)
 }
 
+/// Whether battlefield permanent `object` entered as a copy through Phantasmal
+/// Image's ability or one like it, even if a newer copy covers that.
+pub(crate) fn entered_as_copy(state: &GameState, object: ObjectId) -> bool {
+    let Some(c8b) = read_state(state) else {
+        return false;
+    };
+    let link = live_link(state, object);
+    c8b.permanent_copies.iter().any(|copy| copy.host == link)
+}
+
 fn has_saheeli_copy_link(state: &GameState, link: ObjectLinkV4) -> bool {
     read_state(state).is_some_and(|c8b| c8b.saheeli_copies.iter().any(|copy| copy.host == link))
 }

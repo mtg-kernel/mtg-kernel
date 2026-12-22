@@ -5301,6 +5301,18 @@ pub(crate) fn is_reflection_token(state: &GameState, link: crate::state::ObjectL
         .is_some_and(|live| live.v4.is_token)
 }
 
+/// Whether another copy covers the haste that Reflection of Kiki-Jiki's token
+/// `object` was created with. The token may be a copy of a card that itself
+/// enters as a copy (Phantasmal Image). That copy effect applies after
+/// Reflection's and replaces its ability (CR 613.2a, 707.9e). `None` if an
+/// older save has two or more copies on it without their order.
+pub(crate) fn reflection_haste_is_covered(state: &GameState, object: ObjectId) -> Option<bool> {
+    if crate::eternal_cube_c8b_v1::entered_as_copy(state, object) {
+        return Some(true);
+    }
+    crate::copy_order_v1::copies(state, object).map(|copies| !copies.is_empty())
+}
+
 /// Whether Reflection of Kiki-Jiki created a token in this game.
 pub(crate) fn has_had_reflection_token(state: &GameState) -> bool {
     state.standard_v1.as_ref().is_some_and(|standard| {
@@ -5315,7 +5327,7 @@ pub(crate) fn has_had_reflection_token(state: &GameState) -> bool {
 
 /// Whether `object` has haste from Reflection of Kiki-Jiki or Sneak Attack.
 /// Reflection's token is a copy "except it has haste". That is part of the
-/// token's own copiable values (CR 707.9), so a later copy effect on the token
+/// token's own copiable values (CR 707.9), so another copy effect on the token
 /// covers it, and an effect that removes its abilities removes it. Sneak
 /// Attack's creature is a card that gained haste, and it keeps it. An older
 /// save without the order of its copies keeps it too.
@@ -5330,8 +5342,7 @@ pub(crate) fn has_copied_haste(state: &GameState, object: ObjectId) -> bool {
                 .hasty_copies
                 .contains(&(object, live.zone_change_count))
             && !(live.v4.is_token
-                && (crate::copy_order_v1::copies(state, object)
-                    .is_some_and(|copies| !copies.is_empty())
+                && (reflection_haste_is_covered(state, object) == Some(true)
                     || !crate::continuous_characteristics_v1::printed_abilities_active(
                         state, object,
                     )))

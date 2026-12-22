@@ -1301,13 +1301,13 @@ pub(crate) fn capture_battlefield_copiable_values(
         let mut current =
             crate::eternal_cube_c8b_v1::active_copy_mods(state, object).unwrap_or_default();
         current.added_artifact |= crate::eternal_vintage_v1::adds_artifact(state, object);
-        // Reflection of Kiki-Jiki's token, unless a newer copy covers it.
+        // Reflection of Kiki-Jiki's token, unless another copy covers that.
         let link = ObjectLinkV4 {
             object,
             zone_change_count: live.zone_change_count,
         };
         current.added_haste |= crate::standard_cards_v1::is_reflection_token(state, link)
-            && crate::copy_order_v1::copies(state, object).is_some_and(|copies| copies.is_empty());
+            && crate::standard_cards_v1::reflection_haste_is_covered(state, object) == Some(false);
         current
     };
     let copied_end_step_sacrifices_v1 =

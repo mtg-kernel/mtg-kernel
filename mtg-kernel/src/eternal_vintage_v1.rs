@@ -1403,6 +1403,11 @@ pub(crate) fn retain_mage_copy_on_entry(
         crate::copy_entry_v1::creature_grant(state, copy.copied.source)
             .install_on_copy(state, object);
     }
+    if copy.physical.zone == Zone::Stack
+        && crate::copy_entry_v1::copiable_haste(state, copy.copied.source)
+    {
+        crate::eternal_cube_c8b_v1::note_copied_haste(state, object);
+    }
     if let Some(answer) = copy.entry_answer {
         crate::copy_entry_v1::install_answer(state, host, answer);
     }
