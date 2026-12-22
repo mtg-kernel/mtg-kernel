@@ -6,7 +6,8 @@
 //! (`phased_out`) are followed through real engine play. So is an effect
 //! that lasts "for as long as" a permanent remains on the battlefield
 //! (Tishana's Tidebinder, #1214): it ends for good when that permanent
-//! phases out (702.26f, 611.2b).
+//! phases out (702.26f, 611.2b). While Stasis makes players skip their untap
+//! steps, nothing phases in (#1503).
 #![cfg(feature = "eternal-fixtures")]
 
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
@@ -1194,6 +1195,7 @@ fn tidebinder_ended_link_stays_ended_in_a_game_reloaded_while_it_is_out() {
 /// live game and in a reloaded one, and a save that leaves a Bloodletter out
 /// without such a reason must still be refused.
 mod bloodletter_payments {
+    use super::skipped_untap_steps::{answer_stasis, in_step, upkeep_of, DECLINE, PAY};
     use super::*;
     use mtg_kernel::engine::UnsupportedMechanic;
     use mtg_kernel::eternal_e5a_v1::phasing::{
@@ -2338,5 +2340,363 @@ mod bloodletter_payments {
         saved["eternal_v1"]["e5a"]["ended_suppressions"][0]["extra"] = json!(1);
         let saved = serde_json::to_vec(&saved).unwrap();
         assert!(serde_json::from_slice::<GameState>(&saved).is_err());
+    }
+
+    /// #1214 with Stasis (#1503): the Tidebinder's effect and its record are
+    /// gone before its controller's next two untap steps, both skipped, and it
+    /// stays phased out through them. In the untap step after Stasis is gone
+    /// it phases in, and the Bloodletter keeps its abilities. So it does in a
+    /// game that an earlier version saved with the effect still recorded.
+    #[test]
+    fn the_tidebinder_stays_out_while_stasis_skips_untap_steps() {
+        for active in SEATS {
+            for saved_by_an_earlier_version in [false, true] {
+                let mut state = start(active);
+                let stasis = put(&mut state, active, "Stasis", Zone::Battlefield);
+                let board = bind_and_pay(&mut state, active);
+                let bound = links(&mut state, board.letter)[0];
+                let incarnation = tidebinder_incarnation(&state, board.tidebinder);
+                end(&mut state, End::PhasesOut, active, board.tidebinder);
+                assert_eq!(rows(&mut state).len(), 1);
+                let mut state = resolves(state, &board);
+                assert!(rows(&mut state).is_empty());
+                if saved_by_an_earlier_version {
+                    links(&mut state, board.letter).push(bound);
+                }
+
+                for answer in [PAY, DECLINE] {
+                    in_step(&mut state, |game| {
+                        run_until(game, upkeep_of(board.caster));
+                        // Without the fix the Tidebinder is back here.
+                        assert!(phased_out(game, board.tidebinder), "{active:?}");
+                        assert!(rows(game).is_empty());
+                    });
+                    put(&mut state, active, "Island", Zone::Battlefield);
+                    in_step(&mut state, |game| {
+                        answer_stasis(game, active, answer);
+                        assert!(phased_out(game, board.tidebinder));
+                    });
+                }
+                assert_eq!(state.objects.get(stasis).zone, Zone::Graveyard);
+                assert_eq!(
+                    tidebinder_links(&state, board.letter).is_empty(),
+                    !saved_by_an_earlier_version,
+                    "a skipped untap step changes no effect"
+                );
+
+                in_step(&mut state, |game| {
+                    run_until(game, upkeep_of(board.caster));
+                    assert_eq!(game.objects.get(board.tidebinder).zone, Zone::Battlefield);
+                    assert_eq!(tidebinder_incarnation(game, board.tidebinder), incarnation);
+                    assert!(rows(game).is_empty());
+                    assert!(tidebinder_links(game, board.letter).is_empty());
+                });
+                // The Bloodletter untaps in its own controller's step.
+                to_main_of(&mut state, active);
+                shot(&mut state, active, board.letter);
+            }
+        }
+    }
+}
+
+/// #1503: Stasis makes players skip their untap steps, and permanents phase in
+/// only during an untap step (502.1). So what Talon Gates of Madara phased out
+/// stays out until its controller has an untap step again. A permanent that
+/// just does not untap still phases in on time.
+mod skipped_untap_steps {
+    use super::*;
+    use mtg_kernel::event::CommittedEvent;
+
+    const SEATS: [PlayerId; 2] = [P0, P1];
+
+    /// Stasis's two answers at its controller's upkeep: pay {U}, or
+    /// sacrifice it.
+    pub(super) const PAY: u16 = 0;
+    pub(super) const DECLINE: u16 = 1;
+
+    /// `player` has priority in their own upkeep, with nothing on the stack.
+    pub(super) fn upkeep_of(player: PlayerId) -> impl Fn(&GameState, &Decision) -> bool {
+        move |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && state.active_player == player
+                && state.step == Step::Upkeep
+                && state.stack.is_empty()
+        }
+    }
+
+    /// At their next upkeep, `player` answers Stasis's trigger. Needs an
+    /// untapped Island: without {U} the engine sacrifices Stasis unasked.
+    pub(super) fn answer_stasis(state: &mut GameState, player: PlayerId, answer: u16) {
+        let decision = run_until(state, |_, decision| {
+            matches!(decision, Decision::ChooseEffectOption { .. })
+        });
+        assert_eq!((state.active_player, state.step), (player, Step::Upkeep));
+        assert!(matches!(
+            decision,
+            Decision::ChooseEffectOption { player: asked, option_count: 2, .. } if asked == player
+        ));
+        act(state, Action::ChooseEffectOption(answer));
+        settle(state);
+    }
+
+    /// Saves and reloads the game, plays the same stretch in both copies, and
+    /// checks that they are still the same game.
+    pub(super) fn in_step(state: &mut GameState, play: impl Fn(&mut GameState)) {
+        next(state);
+        let mut reloaded: GameState =
+            serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+        assert_eq!(*state, reloaded);
+        play(state);
+        play(&mut reloaded);
+        assert_eq!(next(state), next(&mut reloaded));
+        assert_eq!(*state, reloaded);
+        assert_eq!(state.state_hash(), reloaded.state_hash());
+    }
+
+    /// `player`'s first main phase.
+    fn turn_of(player: PlayerId) -> GameState {
+        let mut state = game(true);
+        if state.active_player != player {
+            to_main_of(&mut state, player);
+        }
+        state
+    }
+
+    /// A creature with an Equipment attached. Both have an entry trigger that
+    /// makes a token.
+    struct Pair {
+        controller: PlayerId,
+        host: ObjectLinkV4,
+        equipment: ObjectLinkV4,
+        /// How many objects and events the game held once they had phased out.
+        objects: usize,
+        events: usize,
+    }
+
+    impl Pair {
+        /// `player` puts Talon Gates of Madara onto the battlefield from hand,
+        /// and their opponent's equipped creature phases out. The objects are
+        /// counted here, so a test puts nothing into the game after this.
+        fn phased_out_by(state: &mut GameState, player: PlayerId) -> Pair {
+            let controller = player.opponent();
+            let host = put(state, controller, "Thraben Inspector", Zone::Battlefield);
+            let equipment = put(state, controller, "Nettlecyst", Zone::Battlefield);
+            attach(state, equipment, host);
+            let links = [host, equipment].map(|object| tidebinder_incarnation(state, object));
+            phase_out_with_gates(state, player, host);
+            settle(state);
+            let pair = Pair {
+                controller,
+                host: links[0],
+                equipment: links[1],
+                objects: state.objects.iter().count(),
+                events: state.engine.event_history.len(),
+            };
+            pair.is_out(state);
+            pair
+        }
+
+        fn is_out(&self, state: &GameState) {
+            for link in [self.host, self.equipment] {
+                assert!(phased_out(state, link.object), "{:?}", self.controller);
+                assert_eq!(tidebinder_incarnation(state, link.object), link);
+                for seat in &state.players {
+                    assert!(!seat.battlefield.contains(&link.object));
+                }
+            }
+        }
+
+        /// Both are back once, still attached and the same permanents, and
+        /// neither entered the battlefield.
+        fn is_back(&self, state: &GameState) {
+            for link in [self.host, self.equipment] {
+                assert!(!phased_out(state, link.object));
+                assert_eq!(state.objects.get(link.object).zone, Zone::Battlefield);
+                assert_eq!(tidebinder_incarnation(state, link.object), link);
+                let listed = state.players[self.controller.index()]
+                    .battlefield
+                    .iter()
+                    .filter(|&&object| object == link.object)
+                    .count();
+                assert_eq!(listed, 1);
+            }
+            assert_eq!(
+                state.objects.get(self.host.object).attachments,
+                vec![self.equipment.object]
+            );
+            state.validate_attachment_relations().unwrap();
+            assert_eq!(
+                state.objects.iter().count(),
+                self.objects,
+                "no entry trigger made a token"
+            );
+            let moved = state
+                .engine
+                .event_history
+                .iter()
+                .skip(self.events)
+                .any(|event| {
+                    matches!(
+                        event,
+                        CommittedEvent::ZoneChange { object, .. }
+                            if [self.host.object, self.equipment.object].contains(object)
+                    )
+                });
+            assert!(!moved);
+        }
+    }
+
+    /// How many upkeeps of `player` the game has recorded.
+    fn upkeeps(state: &GameState, player: PlayerId) -> usize {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter(
+                |event| matches!(event, CommittedEvent::UpkeepBegan { player: p } if *p == player),
+            )
+            .count()
+    }
+
+    /// The untap step after Talon Gates is skipped, the upkeep after it is
+    /// not, and the creature and its Equipment stay out. They also stay out
+    /// when Stasis is sacrificed. The next untap step that happens brings them
+    /// back, once.
+    #[test]
+    fn a_skipped_untap_step_phases_nothing_in() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(owner);
+            let stasis = put(&mut state, owner, "Stasis", Zone::Battlefield);
+            let tapped = put(&mut state, other, "Island", Zone::Battlefield);
+            state.objects.get_mut(tapped).tapped = true;
+            put(&mut state, owner, "Island", Zone::Battlefield);
+            let pair = Pair::phased_out_by(&mut state, owner);
+            let earlier = upkeeps(&state, other);
+
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(other));
+                assert_eq!(upkeeps(game, other), earlier + 1);
+                assert!(game.objects.get(tapped).tapped, "the untap step is skipped");
+                // Without the fix both are back here.
+                pair.is_out(game);
+            });
+            in_step(&mut state, |game| {
+                answer_stasis(game, owner, DECLINE);
+                assert_eq!(game.objects.get(stasis).zone, Zone::Graveyard);
+                pair.is_out(game);
+            });
+            in_step(&mut state, |game| {
+                run_until(game, |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { .. }) && state.step == Step::End
+                });
+                assert_eq!(game.active_player, owner);
+                pair.is_out(game);
+            });
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(other));
+                assert!(!game.objects.get(tapped).tapped, "this untap step happens");
+                pair.is_back(game);
+            });
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(owner));
+                run_until(game, upkeep_of(other));
+                pair.is_back(game);
+            });
+        }
+    }
+
+    /// Without Stasis they phase in in their controller's next untap step, as
+    /// before.
+    #[test]
+    fn without_stasis_the_next_untap_step_phases_them_in() {
+        for owner in SEATS {
+            let mut state = turn_of(owner);
+            let pair = Pair::phased_out_by(&mut state, owner);
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(owner.opponent()));
+                pair.is_back(game);
+            });
+        }
+    }
+
+    /// Goblin Sharpshooter "doesn't untap during your untap step". It phases
+    /// in during that step all the same, still tapped. Only a step that Stasis
+    /// skips keeps it out.
+    #[test]
+    fn a_creature_that_does_not_untap_still_phases_in() {
+        for owner in SEATS {
+            for under_stasis in [false, true] {
+                let other = owner.opponent();
+                let mut state = turn_of(owner);
+                let goblin = put(&mut state, other, "Goblin Sharpshooter", Zone::Battlefield);
+                let island = put(&mut state, other, "Island", Zone::Battlefield);
+                for object in [goblin, island] {
+                    state.objects.get_mut(object).tapped = true;
+                }
+                phase_out_with_gates(&mut state, owner, goblin);
+                settle(&mut state);
+                if under_stasis {
+                    put(&mut state, owner, "Stasis", Zone::Battlefield);
+                    put(&mut state, owner, "Island", Zone::Battlefield);
+                    in_step(&mut state, |game| {
+                        run_until(game, upkeep_of(other));
+                        // Without the fix the Goblin is back here.
+                        assert!(phased_out(game, goblin));
+                        assert!(game.objects.get(island).tapped);
+                        answer_stasis(game, owner, DECLINE);
+                        assert!(phased_out(game, goblin));
+                    });
+                }
+                in_step(&mut state, |game| {
+                    run_until(game, upkeep_of(other));
+                    assert!(!game.objects.get(island).tapped, "this untap step happens");
+                    assert_eq!(game.objects.get(goblin).zone, Zone::Battlefield);
+                    assert!(game.players[other.index()].battlefield.contains(&goblin));
+                    assert!(game.objects.get(goblin).tapped, "it doesn't untap");
+                });
+            }
+        }
+    }
+
+    /// A tapped Undiscovered Paradise and a phased-out creature wait for the
+    /// same untap step: the skipped one does nothing to either, and the next
+    /// one that happens returns the land to hand and the creature to play.
+    #[test]
+    fn undiscovered_paradise_waits_for_the_same_untap_step() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(owner);
+            put(&mut state, owner, "Stasis", Zone::Battlefield);
+            let paradise = put(
+                &mut state,
+                other,
+                "Undiscovered Paradise",
+                Zone::Battlefield,
+            );
+            put(&mut state, owner, "Island", Zone::Battlefield);
+            let pair = Pair::phased_out_by(&mut state, owner);
+            run_until(&mut state, priority_for(other));
+            act(
+                &mut state,
+                Action::ActivateManaAbilityChoice(paradise, ManaColor::R),
+            );
+            assert!(state.objects.get(paradise).tapped);
+
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(other));
+                assert_eq!(game.objects.get(paradise).zone, Zone::Battlefield);
+                assert!(game.objects.get(paradise).tapped);
+                // Without the fix the creature is back here.
+                pair.is_out(game);
+                answer_stasis(game, owner, DECLINE);
+                pair.is_out(game);
+            });
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(other));
+                assert_eq!(game.objects.get(paradise).zone, Zone::Hand);
+                pair.is_back(game);
+            });
+        }
     }
 }

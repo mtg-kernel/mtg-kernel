@@ -34394,8 +34394,12 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                         && (state.extra_turn_v1.is_some() || goad.expires_at_turn <= state.turn))
                 });
             }
+            // Permanents phase in during the untap step (502.1), so nothing
+            // does while Stasis skips it.
             #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_e5a_v1::phasing::phase_in(state, p);
+            if !crate::eternal_premodern_p2a_v1::statics::untap_step_skipped(state) {
+                crate::eternal_e5a_v1::phasing::phase_in(state, p);
+            }
             // Battlefield zone vectors are ownership-oriented. Untap is
             // controller-oriented, so inspect live objects to cover control
             // changes without consuming another player's skip marker.
