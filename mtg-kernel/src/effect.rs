@@ -12174,9 +12174,11 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
                     let view = standard_copy::staging_view(state, pending)?;
                     standard_copy::validate(&view, pending, choice)?;
                     let expected = standard_copy::candidates(&view, pending, choice)?;
-                    // The first answer completes this prompt, so a waiting one
-                    // has nothing selected.
-                    if !selected.is_empty()
+                    // `stage` asks only while a target is missing, and the
+                    // first answer completes the prompt, so a waiting one has
+                    // a target to fill and nothing selected.
+                    if choice.targets.len() >= choice.spell.targets.len()
+                        || !selected.is_empty()
                         || !standard_copy::same_candidates(legal, &expected)
                         || *chooser != pending.ctx.controller
                         || *path != choice.path
