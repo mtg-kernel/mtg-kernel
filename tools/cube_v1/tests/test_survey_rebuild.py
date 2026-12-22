@@ -33,6 +33,8 @@ class RebuildTests(unittest.TestCase):
         self.base = Path(tmp.name)
         self.deal = self.base / "deal.json"
         self.out = self.base / "out"
+        self.enterContext(patch.object(c, "BOUNDARY", 5000))
+        self.enterContext(patch.object(c, "KNOWN", {5003}))
         self.reset()
 
     def reset(self):
@@ -167,14 +169,16 @@ class RebuildTests(unittest.TestCase):
         public = self.base / "public.json"
         def overlap(n):
             public.write_bytes(encode(dict(schema="cube_list/v1", cards=self.rows[:n][::-1])))
-        with patch.object(c, "BOUNDARY", 5000), patch.object(c, "KNOWN", {5003}), \
-                patch.object(c, "PUBLIC_LIST", public):
+        # Exercise overflow only on the range predicate, never through a dealer.
+        with self.assertRaisesRegex(c.Refusal, "range overflow"):
+            c.lock(dict(first=c.MAX, count=2, purpose="survey"), [])
+        with patch.object(c, "PUBLIC_LIST", public):
             overlap(26)
             self.write()
             self.run_tool(status=2)
             overlap(25)
             for purpose, first, count in (("rehearsal", 4999, 2), ("survey", 5002, 3),
-                                          ("confirmation", 4999, 1), ("survey", 18446744073709551615, 2)):
+                                          ("confirmation", 4999, 1)):
                 self.config.update(purpose=purpose, first=first, count=count,
                                    approvals=[dict(name="a", sha256="1" * 64)])
                 self.write()
