@@ -2996,6 +2996,8 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
     // abilities, so it doesn't come back here. It could for other permanents
     // (two Opalescences, Volrath's Shapeshifter). A face-down land is left out,
     // or the opponent could tell it from another noncreature card (#1506).
+    // So is an enchantment land under Opalescence: if both entered together,
+    // Valgavoth's Lair still chooses a color (614.12).
     if live.zone != Zone::Battlefield {
         return None;
     }
@@ -3013,7 +3015,13 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
                     || (live.v4.animation_timestamp.is_some() && def.animation.is_some())
                     || (types.contains(&CardType::Land)
                         && live.v4.face_down_v1.is_none()
-                        && crate::engine::object_has_type(state, object, CardType::Creature))
+                        && crate::engine::object_has_type(state, object, CardType::Creature)
+                        && crate::eternal_premodern_p1b_v1::statics::has_type_override(
+                            state,
+                            object,
+                            CardType::Creature,
+                        )
+                        .is_none())
             }) || crate::eternal_sideboard_s1m_v1::stationed(state, object)
                 || crate::eternal_sideboard_s1q_v1::animated(state, object)
                 || crate::eternal_cube_c9a_v1::is_earthbent(state, object)

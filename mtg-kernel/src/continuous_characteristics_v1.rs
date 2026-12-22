@@ -364,12 +364,18 @@ pub(crate) fn granted_ability_survives(state: &GameState, host: ObjectId, timest
 /// blocked this turn" (Creeping Tar Pit) is a rule effect of the resolved
 /// ability, not an ability: neither a removal nor an Aura creature override
 /// that replaces the animation takes it away. Other builds keep every
-/// keyword of the active animation.
+/// keyword of the active animation, except that one over an Aura creature
+/// override loses them all to a later removal (Tishana's Tidebinder).
 pub(crate) fn animation_keywords(state: &GameState, id: ObjectId) -> crate::card_def::Keywords {
     use crate::card_def::Keywords;
     let active = animation(state, id);
     if !cfg!(feature = "eternal-fixtures") {
-        return active.map_or(Keywords::NONE, |(animation, _)| animation.keywords);
+        return active
+            .filter(|&(_, timestamp)| {
+                creature_override(state, id).is_none()
+                    || granted_ability_survives(state, id, timestamp)
+            })
+            .map_or(Keywords::NONE, |(animation, _)| animation.keywords);
     }
     let rule_effects = Keywords::CANT_BE_BLOCKED;
     let granted = active.map_or(Keywords::NONE, |(animation, timestamp)| {

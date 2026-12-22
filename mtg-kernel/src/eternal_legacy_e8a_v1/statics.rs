@@ -142,7 +142,9 @@ fn harbinger_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
 /// (613.7), with that effect's timestamp and the color of the mana ability
 /// it gives. Vision Charm, Spreading Seas and Multiversal Passage set land
 /// types too. A permanent that stopped being a land has no land type to set,
-/// and keeps the abilities a land would lose (205.3d, 305.7).
+/// and keeps the abilities a land would lose (205.3d, 305.7). One that Swift
+/// Reconfiguration made a Vehicle is still set here: it would otherwise keep
+/// the mana of the basic land types it lost (305.6).
 fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype, ManaColor)> {
     let islands = harbinger_timestamp(state, object)
         .map(|timestamp| (timestamp, Subtype::Island, ManaColor::U));
@@ -160,7 +162,15 @@ fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype
         .into_iter()
         .flatten()
         .max_by_key(|(timestamp, _, _)| *timestamp)
-        .filter(|_| crate::engine::object_has_type(state, object, CardType::Land))
+        .filter(|_| {
+            crate::engine::object_has_type(state, object, CardType::Land)
+                || crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
+                    state,
+                    object,
+                    CardType::Land,
+                )
+                .is_some()
+        })
 }
 
 /// Harbinger of the Seas and the moons (305.7: such a land loses its land
