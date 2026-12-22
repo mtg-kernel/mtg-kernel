@@ -201,10 +201,19 @@ fn deep_shadow_taps_for_black_and_deals_controller_damage() {
     assert_eq!(lethal.players[0].mana_pool[ManaColor::B.pool_index()], 1);
 }
 
+/// The cost is "{T}, Sacrifice Lotus Petal", so only an untapped Petal makes
+/// mana (#1618). Summoning sickness doesn't stop it: it isn't a creature.
 #[test]
-fn lotus_petal_sacrifices_from_tapped_state_for_any_color_except_colorless() {
+fn lotus_petal_sacrifices_only_untapped_for_any_color_except_colorless() {
     let mut state = ready_main1();
     let petal = put_object(&mut state, "Lotus Petal", Zone::Battlefield, true, true);
+    assert!(mana_candidates(&state, petal).is_empty());
+    assert!(crate::issue_v1::step(
+        &mut state.clone(),
+        Action::ActivateManaAbilityChoice(petal, ManaColor::R)
+    )
+    .is_err());
+    state.objects.get_mut(petal).tapped = false;
     assert!(mana::gather_sources(PlayerId::P0, &state)
         .iter()
         .all(|source| source.id != petal));
