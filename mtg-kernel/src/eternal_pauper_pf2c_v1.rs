@@ -307,10 +307,14 @@ pub(crate) fn is_prototyped_stack_spell(state: &GameState, object: ObjectId) -> 
 }
 
 /// Whether `object` on the battlefield is currently a prototyped permanent.
-/// The mark belongs to Saheeli's copy if it is there, and otherwise to the
-/// permanent beneath its copies. A newer copy effect covers it.
+/// Absorbing Man's copy record says so for his copy. The mark belongs to
+/// Saheeli's copy if it is there, and otherwise to the permanent beneath its
+/// copies. A newer copy effect covers it.
 pub(crate) fn is_prototyped_permanent(state: &GameState, object: ObjectId) -> bool {
     use crate::copy_order_v1::{copies, CopyKindV1};
+    if crate::eternal_cube_c8c_v1::absorbing_copy_is_prototyped(state, object) {
+        return true;
+    }
     has_prototype_mark(state, object)
         && copies(state, object).is_none_or(|copies| {
             copies

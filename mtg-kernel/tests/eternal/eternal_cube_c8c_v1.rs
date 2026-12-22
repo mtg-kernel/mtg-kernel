@@ -3826,3 +3826,152 @@ fn cube_copies_load_accepts_a_copied_absorbing_man_whose_copy_was_replaced() {
         });
     }
 }
+
+// ---- Absorbing Man as a prototyped Golem -------------------------------------------
+
+/// Casts `actor`'s Boulderbranch Golem for its prototype cost, or puts one onto
+/// the battlefield that is not prototyped.
+fn golem(state: &mut GameState, actor: PlayerId, prototyped: bool) -> ObjectId {
+    if !prototyped {
+        return put(state, actor, "Boulderbranch Golem", Zone::Battlefield);
+    }
+    let golem = put(state, actor, "Boulderbranch Golem", Zone::Hand);
+    pool(state, actor, &[ManaColor::G], 3);
+    assert!(castable(state, golem));
+    act(state, Action::CastSpell(golem));
+    if let Decision::ChooseCastMode { .. } = next(state) {
+        act(state, Action::ChooseCastMode(CastMode::Alternative));
+    }
+    settled(state);
+    assert_eq!(zone(state, golem), Zone::Battlefield);
+    golem
+}
+
+/// `object` shows the Golem card under the name `name`. Prototyped, it is green
+/// with mana value 4, and otherwise colorless with mana value 7.
+fn is_golem(state: &GameState, object: ObjectId, name: &str, size: (i32, i32), prototyped: bool) {
+    use mtg_kernel::card_def::mana_color_mask;
+    assert_eq!(
+        state.objects.get(object).card_def,
+        id("Boulderbranch Golem")
+    );
+    assert_eq!(engine::effective_name(state, object), name);
+    assert_eq!(power_toughness(state, object), size);
+    let (value, colors) = if prototyped {
+        (4, mana_color_mask(ManaColor::G))
+    } else {
+        (7, 0)
+    };
+    assert_eq!(engine::object_mana_value(state, object), value);
+    assert_eq!(engine::object_color_mask(state, object), colors);
+}
+
+/// Absorbing Man copied `actor`'s Golem in their second turn, and it is still
+/// that main phase. Returns the game and Absorbing Man.
+fn man_as_golem(actor: PlayerId, prototyped: bool) -> (GameState, ObjectId) {
+    let mut state = plains();
+    state.active_player = actor;
+    state.priority_player = actor;
+    let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+    let golem = golem(&mut state, actor, prototyped);
+    let size = if prototyped { (3, 3) } else { (6, 5) };
+    is_golem(&state, golem, "Boulderbranch Golem", size, prototyped);
+    pass_until(&mut state, |s| s.active_player == actor.opponent());
+    assert_eq!(precombat_main_choices(&mut state, actor, golem), [man]);
+    is_golem(&state, man, "Absorbing Man", (4, 4), prototyped);
+    (state, man)
+}
+
+/// Whether Absorbing Man's saved record says that he copied a prototyped
+/// permanent.
+fn saves_a_copied_prototype(state: &GameState) -> bool {
+    let save = serde_json::to_value(state).unwrap();
+    let records = save["eternal_v1"]["c8c"]["absorbing_copies"].as_array();
+    let records = records.expect("Absorbing Man's record");
+    assert_eq!(records.len(), 1);
+    records[0].get("copied_prototype").is_some()
+}
+
+/// Absorbing Man copies a Golem. He is green with mana value 4 only if it is
+/// prototyped, and 4/4 either way. At his next turn he is himself again.
+#[test]
+fn cube_copies_absorbing_man_as_a_prototyped_golem_has_its_color_and_mana_value() {
+    for actor in [P0, P1] {
+        for prototyped in [true, false] {
+            let (state, man) = man_as_golem(actor, prototyped);
+            assert_eq!(saves_a_copied_prototype(&state), prototyped);
+            live_and_reloaded(state, actor, |state| {
+                is_golem(state, man, "Absorbing Man", (4, 4), prototyped);
+                for subtype in [Subtype::Golem, Subtype::Human, Subtype::Villain] {
+                    assert!(engine::has_effective_subtype(state, man, subtype));
+                }
+                assert!(engine::effective_supertypes(state, man).contains(&Supertype::Legendary));
+                pass_until(state, |s| s.active_player == actor);
+                let own = def("Absorbing Man");
+                assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+                assert_eq!(engine::object_mana_value(state, man), own.mana_value);
+                let colors = mtg_kernel::card_def::mana_colors_mask(own.colors);
+                assert_eq!(engine::object_color_mask(state, man), colors);
+            });
+        }
+    }
+}
+
+/// The opponent's Phyrexian Metamorph, returned with Reanimate, copies Absorbing
+/// Man while he is a Golem. It has the same color and mana value, also after he
+/// is himself again.
+#[test]
+fn cube_copies_metamorph_copies_absorbing_mans_prototype_values() {
+    for actor in [P0, P1] {
+        for prototyped in [true, false] {
+            let (mut state, man) = man_as_golem(actor, prototyped);
+            let opponent = actor.opponent();
+            pass_until(&mut state, |s| {
+                s.active_player == opponent && s.step == Step::Main1 && s.stack.is_empty()
+            });
+            let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Graveyard);
+            let reanimate = put(&mut state, opponent, "Reanimate", Zone::Hand);
+            pool(&mut state, opponent, &[ManaColor::B], 0);
+            cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+            settle_choosing(&mut state, man);
+            live_and_reloaded(state, actor, |state| {
+                is_golem(state, metamorph, "Absorbing Man", (4, 4), prototyped);
+                pass_until(state, |s| s.active_player == actor);
+                assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+                is_golem(state, metamorph, "Absorbing Man", (4, 4), prototyped);
+            });
+        }
+    }
+}
+
+/// Absorbing Man is a prototyped Golem. Then he becomes the opponent's full
+/// Golem through Assimilation Aegis, so he is a colorless 6/5 with mana value
+/// 7. Without the Aegis he is the prototyped one again.
+#[test]
+fn cube_copies_aegis_copy_hides_absorbing_mans_prototype_values() {
+    for actor in [P0, P1] {
+        let (mut state, man) = man_as_golem(actor, true);
+        let exiled = golem(&mut state, actor.opponent(), false);
+        let aegis = put(&mut state, actor, "Assimilation Aegis", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::W], 1);
+        cast(&mut state, aegis, &[]);
+        settle_choosing(&mut state, exiled);
+        assert_eq!(zone(&state, exiled), Zone::Exile);
+        pool(&mut state, actor, &[ManaColor::W; 2], 0);
+        activate(&mut state, aegis, 0, &[Target::Object(man)]);
+        settled(&mut state);
+        assert!(saves_an_order(&state));
+        assert!(saves_a_copied_prototype(&state));
+        for mut state in [reload(&state), state] {
+            is_golem(&state, man, "Boulderbranch Golem", (6, 5), false);
+            let disenchant = put(&mut state, actor, "Disenchant", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::W], 1);
+            cast(&mut state, disenchant, &[Target::Object(aegis)]);
+            settled(&mut state);
+            assert_eq!(zone(&state, aegis), Zone::Graveyard);
+            live_and_reloaded(state, actor, |state| {
+                is_golem(state, man, "Absorbing Man", (4, 4), true);
+            });
+        }
+    }
+}
