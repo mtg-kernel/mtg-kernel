@@ -135,13 +135,19 @@ jobs:
         run: |
           [ -n "$COMMIT" ] || { echo "::error::no commit was looked up"; exit 1; }
 
-      # Compressed memory (zram): see the note at the first swap step of
-      # ci.yml (job rust-quality).
+      # Compressed memory (zram), as in .github/actions/zram-swap. The steps
+      # stay here because the branch under test can be older than that action.
       - name: Add swap space for the build
         run: |
           sudo modprobe zram
           if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
-          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
+          # The device can still be open right after swapoff.
+          for try in 1 2 3 4 5 6 7 8 9 10; do
+            sudo udevadm settle --timeout=10 || true
+            if echo 1 | sudo tee /sys/block/zram0/reset > /dev/null; then break; fi
+            if [ "$try" = 10 ]; then exit 1; fi
+            sleep 1
+          done
           echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
           echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
           sudo mkswap /dev/zram0
