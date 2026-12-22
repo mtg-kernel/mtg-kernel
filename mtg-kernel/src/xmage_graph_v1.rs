@@ -3090,6 +3090,9 @@ fn decision_source(d: &Decision) -> Option<ObjectId> {
     }
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod face_down_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
