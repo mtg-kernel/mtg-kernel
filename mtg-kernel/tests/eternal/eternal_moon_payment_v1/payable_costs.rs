@@ -611,6 +611,54 @@ fn issue1431_polukranos_can_tap_mana_vault_before_a_full_workshop() {
 }
 
 #[test]
+fn issue1431_two_workshops_pay_257_symbols_under_lattice() {
+    let symbol = mana::Cost {
+        pips: &[mana::Pip::Colored(U)],
+        ..mana::Cost::zero()
+    };
+    for actor in [P0, P1] {
+        // Each Workshop makes one mana for each Urza's land.
+        for (towers, first_extra) in [(198, 199), (126, 0)] {
+            let mut state = game(actor);
+            put(&mut state, actor, "Mycosynth Lattice", Zone::Battlefield);
+            let workshops =
+                [(); 2].map(|()| put(&mut state, actor, "Urza's Workshop", Zone::Battlefield));
+            for _ in 0..towers {
+                let tower = put(&mut state, actor, "Urza's Tower", Zone::Battlefield);
+                state.objects.get_mut(tower).tapped = true;
+            }
+            let quote = |symbols| {
+                let costs = vec![&symbol; symbols];
+                mana::can_pay_combined_spell(&costs, 0, actor, &state, false)
+            };
+            let made = towers + 2;
+            let plan = if first_extra == 0 {
+                // Both extras fit in the record: 127 and 127.
+                mana::PaymentPlan {
+                    taps: workshops.map(|land| (land, C)).to_vec(),
+                    surplus: [0, 0, 0, 0, 0, 254],
+                    pool_used: [0, 0, 0, 0, 0, 253],
+                    ..Default::default()
+                }
+            } else {
+                // The first Workshop is spent completely. The second one
+                // pays 57 and leaves 143.
+                mana::PaymentPlan {
+                    taps: workshops.map(|land| (land, C)).to_vec(),
+                    extra_spent: vec![(workshops[0], first_extra)],
+                    surplus: [0, 0, 0, 0, 0, 199],
+                    pool_used: [0, 0, 0, 0, 0, 56],
+                    ..Default::default()
+                }
+            };
+            let symbols = if first_extra == 0 { 255 } else { 257 };
+            assert_eq!(quote(symbols), Some(plan));
+            assert_eq!(quote(2 * made + 1), None);
+        }
+    }
+}
+
+#[test]
 fn issue1440_cookie_pays_everything_with_academys_blue_under_lattice() {
     use mtg_kernel::card_def::CardType;
     let cost = mana::Cost {
