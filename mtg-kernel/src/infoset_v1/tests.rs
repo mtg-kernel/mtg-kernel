@@ -340,7 +340,7 @@ fn issue1624_no_card_in_an_exporting_build_stores_an_object_as_text() {
         .map(|op| format!("{op:?}").replace(" { target_index: 0 }", ""));
     let mut writers = Vec::new();
     for (id, def) in (0u16..)
-        .zip(CARD_DEFS)
+        .zip(CARD_DEFS.iter())
         .filter(|(_, def)| def.is_executable())
     {
         let modes = (0..8).filter_map(|mode| def.printed_mode_effect(mode));
