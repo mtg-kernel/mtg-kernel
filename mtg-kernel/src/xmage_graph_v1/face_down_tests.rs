@@ -3,12 +3,16 @@
 //!
 //! Each test plays the same game several times. Only one hidden card differs.
 //! At each kept decision, a player who may not look has to get the same menu
-//! and the same graph every time. A player who may look has to see the card.
+//! and the same graph every time, with a face-down card in it. A player who
+//! may look has to see the card.
 //! Both seats are checked, live and after a reload, with and without names.
+//! Attacks and blocks are asked in both combat styles. The paper run uses
+//! `CombatDecisionsV1::Xmage`.
 
 use super::*;
 use crate::engine::CastMode;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
+use crate::policy_surface_v5::CombatDecisionsV1;
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 
@@ -17,6 +21,8 @@ struct Moment {
     what: &'static str,
     player: PlayerId,
     may_look: bool,
+    /// Whether it asks for attackers or blockers.
+    combat: bool,
     state: GameState,
 }
 
@@ -106,7 +112,7 @@ impl Play {
     }
 
     /// To the first main phase of `player`'s own next turn.
-    fn to_main_phase(&mut self, player: PlayerId) {
+    fn reach_main_phase(&mut self, player: PlayerId) {
         assert_ne!(self.state.active_player, player);
         self.run(|state, decision| {
             state.active_player == player
@@ -129,6 +135,10 @@ impl Play {
     /// Keeps the open decision, which has to be `player`'s.
     fn look(&mut self, what: &'static str, player: PlayerId, may_look: bool) {
         let decision = self.next();
+        let combat = matches!(
+            decision,
+            Decision::DeclareAttackers { .. } | Decision::DeclareBlockers { .. }
+        );
         let decider =
             PolicyDecisionV5::Surface(SurfaceDecision::Decision(decision)).actor(&self.state);
         assert_eq!(decider, Some(player), "{what}");
@@ -141,6 +151,7 @@ impl Play {
             what,
             player,
             may_look,
+            combat,
             state: self.state.clone(),
         });
     }
@@ -158,13 +169,19 @@ fn has_priority(decision: &Decision, wanted: PlayerId) -> bool {
 }
 
 /// The player's menu, and the graph with its candidates in the same order.
-fn view(moment: &Moment, reload: bool, debug: bool) -> (Vec<String>, Option<XmageGraphV1>) {
+fn view(
+    moment: &Moment,
+    style: CombatDecisionsV1,
+    reload: bool,
+    debug: bool,
+) -> (Vec<String>, Option<XmageGraphV1>) {
     let mut state = if reload {
         serde_json::from_slice(&serde_json::to_vec(&moment.state).unwrap()).unwrap()
     } else {
         moment.state.clone()
     };
     let mut surface = PolicySurfaceV5::new();
+    surface.set_combat_decisions_v1(style).unwrap();
     let decision = match engine::advance_until_decision(&mut state) {
         // Attacks and blocks are asked creature by creature.
         Decision::DeclareAttackers { .. } | Decision::DeclareBlockers { .. } => {
@@ -231,14 +248,21 @@ fn check(cards: &[&str], play: impl Fn(PlayerId, &str) -> Play) {
                     (first.what, first.player, first.may_look),
                     (second.what, second.player, second.may_look)
                 );
-                for (reload, debug) in [(false, false), (false, true), (true, false), (true, true)]
-                {
+                let styles: &[CombatDecisionsV1] = if first.combat {
+                    &[CombatDecisionsV1::Legacy, CombatDecisionsV1::Xmage]
+                } else {
+                    &[CombatDecisionsV1::Legacy]
+                };
+                for (&style, reload, debug) in styles.iter().flat_map(|style| {
+                    [(false, false), (false, true), (true, false), (true, true)]
+                        .map(|(reload, debug)| (style, reload, debug))
+                }) {
                     let place = format!(
-                        "{}, {:?}, may look: {}, {} or {card}, reload: {reload}, names: {debug}",
+                        "{}, {:?}, may look: {}, {} or {card}, {style:?}, reload: {reload}, names: {debug}",
                         first.what, first.player, first.may_look, cards[0]
                     );
-                    let (left_menu, left) = view(first, reload, debug);
-                    let (right_menu, right) = view(second, reload, debug);
+                    let (left_menu, left) = view(first, style, reload, debug);
+                    let (right_menu, right) = view(second, style, reload, debug);
                     let (Some(left), Some(right)) = (left, right) else {
                         wrong.push(format!("{place}: no graph"));
                         continue;
@@ -246,6 +270,10 @@ fn check(cards: &[&str], play: impl Fn(PlayerId, &str) -> Play) {
                     for (menu, graph) in [(&left_menu, &left), (&right_menu, &right)] {
                         if menu.len() != graph.candidates.len() {
                             wrong.push(format!("{place}: the graph has other actions"));
+                        }
+                        let named = graph.debug.as_ref().map(|names| &names.actions);
+                        if named.is_some_and(|actions| actions != menu) {
+                            wrong.push(format!("{place}: the actions have another order"));
                         }
                     }
                     let parts = differences(&left, &right);
@@ -255,6 +283,12 @@ fn check(cards: &[&str], play: impl Fn(PlayerId, &str) -> Play) {
                         }
                         if !parts.is_empty() {
                             wrong.push(format!("{place}: {parts:?} differ"));
+                        }
+                        let seen = left.debug.as_ref().is_none_or(|names| {
+                            names.node_names.iter().any(|n| n.contains("Face-down"))
+                        });
+                        if !seen {
+                            wrong.push(format!("{place}: no face-down card is shown"));
                         }
                         continue;
                     }
@@ -284,7 +318,7 @@ fn manifested(blind: PlayerId, card: &str) -> Play {
     let mut play = Play::new(looker);
     play.put(looker, "Abhorrent Oculus", Zone::Battlefield);
     play.card = play.put_on_top(looker, card);
-    play.to_main_phase(blind);
+    play.reach_main_phase(blind);
     let live = play.state.objects.get(play.card);
     assert_eq!(live.zone, Zone::Battlefield);
     assert!(live.v4.face_down_v1.is_some());
@@ -345,6 +379,32 @@ fn issue1724_a_morph_spell_and_its_creature_look_the_same_to_the_opponent() {
     });
 }
 
+/// An ability or a target can refer to an object that is gone. The creature is
+/// hidden as itself and as the spell that it was, but not as an earlier
+/// permanent with the same card, which was revealed when it left (708.9).
+#[test]
+fn issue1724_an_earlier_permanent_of_a_hidden_card_keeps_its_name() {
+    for blind in SEATS {
+        let looker = blind.opponent();
+        let mut play = morph_spell(blind, "Exalted Angel");
+        play.settle(looker);
+        let count = play.state.objects.get(play.card).zone_change_count;
+        for (viewer, zone, count, hidden) in [
+            (blind, Zone::Battlefield, count, true),
+            (blind, Zone::Stack, count - 1, true),
+            (blind, Zone::Battlefield, count - 1, false),
+            (looker, Zone::Battlefield, count, false),
+            (looker, Zone::Stack, count - 1, false),
+        ] {
+            assert_eq!(
+                hidden_name_at(&play.state, viewer, play.card, zone, count),
+                hidden.then_some("Face-down creature"),
+                "{viewer:?}, {zone:?}, {count}"
+            );
+        }
+    }
+}
+
 #[test]
 fn issue1724_countering_a_morph_spell_does_not_name_it() {
     check(&["Exalted Angel", "Birchlore Rangers"], |blind, card| {
@@ -387,7 +447,7 @@ fn issue1724_paying_for_ward_does_not_name_the_face_down_creature() {
         let looker = blind.opponent();
         let mut play = manifested(blind, card);
         let collar = play.put(blind, "Basilisk Collar", Zone::Battlefield);
-        play.to_main_phase(looker);
+        play.reach_main_phase(looker);
         let aura = play.put(looker, "Sheltered by Ghosts", Zone::Hand);
         play.mana(looker, &[(ManaColor::W, 1), (ManaColor::C, 1)]);
         play.act(Action::CastSpell(aura));
@@ -408,6 +468,44 @@ fn issue1724_paying_for_ward_does_not_name_the_face_down_creature() {
         play.look("ward on the stack", blind, false);
         play.run(|_, decision| !matches!(decision, Decision::CastSpellOrPass { .. }));
         play.look("paying for ward", blind, false);
+        play
+    });
+}
+
+/// Viridian Longbow's ability stands after the printed ones: index 0 on an
+/// Island, 1 on a Mogg Fanatic. Only a player who may look gets the index.
+#[test]
+fn issue1724_a_granted_ability_does_not_count_the_hidden_cards_own() {
+    check(&["Island", "Mogg Fanatic"], |blind, card| {
+        let looker = blind.opponent();
+        let mut play = manifested(blind, card);
+        let bow = play.put(looker, "Viridian Longbow", Zone::Battlefield);
+        play.reach_main_phase(looker);
+        play.mana(looker, &[(ManaColor::C, 3)]);
+        play.act(Action::ActivateAbility(bow, 0));
+        play.aim(Target::Object(play.card));
+        play.settle(looker);
+        let index = u8::from(card == "Mogg Fanatic");
+        let Decision::CastSpellOrPass {
+            activatable_abilities,
+            ..
+        } = play.next()
+        else {
+            panic!("expected priority");
+        };
+        assert!(
+            activatable_abilities.contains(&(play.card, index)),
+            "{activatable_abilities:?}"
+        );
+        play.act(Action::ActivateAbility(play.card, index));
+        play.look("aiming the granted ability", looker, true);
+        play.aim(Target::Player(blind));
+        play.look_both("the granted ability on the stack", (looker, true), false);
+        let item = play.state.stack.last().unwrap();
+        assert_eq!(
+            stack_rule_sub(&play.state, looker, item),
+            format!("{card}#activated{index}")
+        );
         play
     });
 }
@@ -475,7 +573,7 @@ fn issue1724_a_card_exiled_by_headliner_scarlett_looks_the_same_to_the_opponent(
         let mut play = Play::new(blind);
         play.put(looker, "Headliner Scarlett", Zone::Battlefield);
         play.card = play.put_on_top(looker, card);
-        play.to_main_phase(looker);
+        play.reach_main_phase(looker);
         assert_eq!(play.state.objects.get(play.card).zone, Zone::Exile);
         play.look_both("Headliner Scarlett's exile", (looker, true), false);
         play
@@ -498,7 +596,7 @@ fn issue1724_a_card_hidden_by_shelldock_isle_is_shown_only_with_the_isle() {
         assert_eq!(play.state.objects.get(play.card).zone, Zone::Exile);
         play.look_both("Shelldock Isle's exile", (looker, true), false);
 
-        play.to_main_phase(blind);
+        play.reach_main_phase(blind);
         play.mana(
             blind,
             &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
@@ -533,10 +631,11 @@ fn issue1724_a_foretold_card_looks_the_same_to_the_opponent() {
     });
 }
 
-/// Here the owner is the player who may not look.
+/// Here the owner is the player who may not look. The full run finds this
+/// test by `popular_`.
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
-fn issue1724_a_card_taken_by_outrageous_robbery_looks_the_same_to_its_owner() {
+fn issue1724_popular_a_card_taken_by_outrageous_robbery_looks_the_same_to_its_owner() {
     check(&["Island", "Lotus Petal"], |blind, card| {
         let looker = blind.opponent();
         let mut play = Play::new(looker);

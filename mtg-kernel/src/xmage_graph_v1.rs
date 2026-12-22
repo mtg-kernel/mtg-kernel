@@ -639,18 +639,85 @@ fn card_name(state: &GameState, id: ObjectId) -> &str {
         .map_or("Null", |o| o.name.as_str())
 }
 
+/// The name of a face-down object if `viewer` may not look at its card
+/// (406.3, 708.5; #1724), as the ordinary view names it. Otherwise `None`.
+fn hidden_name(state: &GameState, viewer: PlayerId, id: ObjectId) -> Option<&'static str> {
+    let face = state.objects.try_get(id)?.v4.face_down_v1?;
+    (face.lookers & (1 << viewer.index()) == 0).then_some(if face.disguised {
+        "Face-down creature"
+    } else {
+        "Face-down card"
+    })
+}
+
+/// `hidden_name` for the object as it was in `zone` with
+/// `zone_change_count`. A face-down spell that became a permanent is still
+/// hidden. A face-down spell or permanent that went anywhere else was
+/// revealed (708.9), so its name stays, whatever its card does later.
+fn hidden_name_at(
+    state: &GameState,
+    viewer: PlayerId,
+    id: ObjectId,
+    zone: Zone,
+    zone_change_count: u32,
+) -> Option<&'static str> {
+    let live = state.objects.try_get(id)?;
+    let resolved = zone == Zone::Stack
+        && live.zone == Zone::Battlefield
+        && zone_change_count.checked_add(1) == Some(live.zone_change_count);
+    if live.zone_change_count == zone_change_count || resolved {
+        hidden_name(state, viewer, id)
+    } else {
+        None
+    }
+}
+
+/// `hidden_name` for the source of a stack object.
+fn hidden_source_name(
+    state: &GameState,
+    viewer: PlayerId,
+    item: &StackItem,
+) -> Option<&'static str> {
+    let (zone, count) = match (&item.v4.ability_source_contract, &item.v4.source_contract) {
+        (Some(ability), _) => (ability.zone, ability.zone_change_count),
+        (None, Some(spell)) => (spell.zone, spell.zone_change_count),
+        (None, None) => return hidden_name(state, viewer, item.source),
+    };
+    hidden_name_at(state, viewer, item.source, zone, count)
+}
+
+/// The name of an object for `viewer`.
+fn seen_name(state: &GameState, viewer: PlayerId, id: ObjectId) -> &str {
+    hidden_name(state, viewer, id).unwrap_or_else(|| card_name(state, id))
+}
+
+fn seen_source_name<'a>(state: &'a GameState, viewer: PlayerId, item: &StackItem) -> &'a str {
+    hidden_source_name(state, viewer, item).unwrap_or_else(|| card_name(state, item.source))
+}
+
+/// The name of an activated ability. A granted ability's index counts the
+/// printed abilities before it, so a hidden card's index is left out.
+fn activated_sub(name: &str, index: u8, hidden: bool) -> String {
+    if hidden {
+        format!("{name}#activated")
+    } else {
+        format!("{name}#activated{index}")
+    }
+}
+
 /// The substitute for the rules text of the ability an object is using now
 /// (XMage `source.getRule()`): `card#spell`, `card#activated i`,
 /// `card#triggered`, by what the kernel has pending or on the stack.
-fn rule_sub(state: &GameState, id: ObjectId) -> String {
-    let name = card_name(state, id);
+fn rule_sub(state: &GameState, viewer: PlayerId, id: ObjectId) -> String {
+    let name = seen_name(state, viewer, id);
     if let Some(a) = state
         .engine
         .pending_activation
         .as_ref()
         .filter(|a| a.source == id)
     {
-        return format!("{name}#activated{}", a.ability_index);
+        let hidden = hidden_name(state, viewer, id).is_some();
+        return activated_sub(name, a.ability_index, hidden);
     }
     if state
         .engine
@@ -668,18 +735,19 @@ fn rule_sub(state: &GameState, id: ObjectId) -> String {
         .filter(|i| i.source == id)
         .or_else(|| state.stack.iter().rev().find(|i| i.source == id));
     match item {
-        Some(item) => stack_rule_sub(state, item),
+        Some(item) => stack_rule_sub(state, viewer, item),
         None => name.to_string(),
     }
 }
 
-fn stack_rule_sub(state: &GameState, item: &StackItem) -> String {
-    let name = card_name(state, item.source);
+fn stack_rule_sub(state: &GameState, viewer: PlayerId, item: &StackItem) -> String {
+    let name = seen_source_name(state, viewer, item);
     match item.kind {
         StackItemKind::Spell => format!("{name}#spell"),
-        StackItemKind::ActivatedAbility => format!(
-            "{name}#activated{}",
-            item.v4.activated_ability_index.unwrap_or(0)
+        StackItemKind::ActivatedAbility => activated_sub(
+            name,
+            item.v4.activated_ability_index.unwrap_or(0),
+            hidden_source_name(state, viewer, item).is_some(),
         ),
         StackItemKind::TriggeredAbility => format!("{name}#triggered"),
         StackItemKind::MadnessOffer => format!("{name}#madness"),
@@ -782,7 +850,7 @@ fn target_spec_text(state: &GameState, source: ObjectId) -> String {
     spec.map_or_else(|| "target".to_string(), |s| format!("{s:?}"))
 }
 
-fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
+fn classify(state: &GameState, viewer: PlayerId, decision: &Decision) -> DecisionInfo {
     use DecisionTypeV1 as T;
     let info = |ty, text: String, source: Option<ObjectId>, option_kind| DecisionInfo {
         ty,
@@ -793,7 +861,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
     let target = |source: ObjectId, name: String| {
         info(
             T::ChooseTarget,
-            format!("{}:Choose a target:{name}", rule_sub(state, source)),
+            format!("{}:Choose a target:{name}", rule_sub(state, viewer, source)),
             Some(source),
             "",
         )
@@ -801,7 +869,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
     let use_ = |kind: &str, source: ObjectId| {
         info(
             T::ChooseUse,
-            format!("{kind}:{}", rule_sub(state, source)),
+            format!("{kind}:{}", rule_sub(state, viewer, source)),
             Some(source),
             "",
         )
@@ -809,7 +877,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
     let choice = |kind: &'static str, source: Option<ObjectId>| {
         let text = source.map_or_else(
             || kind.to_string(),
-            |s| format!("{kind}:{}", rule_sub(state, s)),
+            |s| format!("{kind}:{}", rule_sub(state, viewer, s)),
         );
         info(T::MakeChoice, text, None, kind)
     };
@@ -855,7 +923,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
                     engine::DiscardResume::FinishActivation { source, .. } => Some(*source),
                     _ => None,
                 });
-            let rule = source.map_or_else(|| "Null".into(), |s| rule_sub(state, s));
+            let rule = source.map_or_else(|| "Null".into(), |s| rule_sub(state, viewer, s));
             info(
                 T::ChooseTarget,
                 format!("{rule}:Choose a target:card to discard"),
@@ -897,7 +965,7 @@ fn classify(state: &GameState, decision: &Decision) -> DecisionInfo {
         }
         Decision::ChooseFullRangeCastXValueV59 { spell, .. } => info(
             T::ChooseNum,
-            format!("choose num for {}", rule_sub(state, *spell)),
+            format!("choose num for {}", rule_sub(state, viewer, *spell)),
             None,
             "Number",
         ),
@@ -1581,6 +1649,31 @@ fn card_template(card_def: u16, face: u8, name: &str) -> CardT {
     }
 }
 
+/// The encoding of a face-down object that the deciding player may not look
+/// at: no printed fact. A permanent is a creature (708.2a), and so is a spell
+/// that is cast face down (708.2, 708.4). A card in exile has no
+/// characteristics (406.3a).
+fn hidden_template(name: &str, zone: Zone) -> CardT {
+    let types: &[&str] = if matches!(zone, Zone::Stack | Zone::Battlefield) {
+        &["PermanentType", "CREATURE"]
+    } else {
+        &[]
+    };
+    CardT {
+        name: name.to_string(),
+        def_name: Leaf::plain(name),
+        types: types.iter().map(|text| Leaf::plain(text)).collect(),
+        printed_mask: 0,
+        subtypes: Vec::new(),
+        mana_value: Leaf::numeric("ManaValue", 0),
+        symbols: Vec::new(),
+        head: Vec::new(),
+        mana: Vec::new(),
+        chosen_mana: Vec::new(),
+        tail: Vec::new(),
+    }
+}
+
 /// Activation flags come only from the acting player's issued menu.
 /// A fresh affordability query could read private costs or repeat unmetered work.
 #[derive(Default)]
@@ -1766,9 +1859,22 @@ impl<'a> Enc<'a> {
         &CARD_DEFS[self.s.objects.get(id).card_def as usize]
     }
 
+    /// `Some` if the deciding player may not look at this face-down object.
+    fn hidden(&self, id: ObjectId) -> Option<&'static str> {
+        hidden_name(self.s, self.decider, id)
+    }
+
+    /// The object's name for the deciding player.
+    fn name(&self, id: ObjectId) -> &'a str {
+        seen_name(self.s, self.decider, id)
+    }
+
     /// The cached static encoding of an object's definition, face and name.
     fn template(&self, id: ObjectId) -> std::rc::Rc<CardT> {
         let o = self.s.objects.get(id);
+        if let Some(name) = self.hidden(id) {
+            return std::rc::Rc::new(hidden_template(name, o.zone));
+        }
         let key = (o.card_def, o.v4.face_index);
         let cached = TEMPLATE_CACHE.with(|on| on.get());
         if cached {
@@ -1789,6 +1895,7 @@ impl<'a> Enc<'a> {
         let s = self.s;
         let o = s.objects.get(id);
         let def = self.def(id);
+        let hidden = self.hidden(id).is_some();
         let controller = if o.zone == Zone::Battlefield || o.zone == Zone::Stack {
             o.controller
         } else {
@@ -1797,6 +1904,8 @@ impl<'a> Enc<'a> {
         let can = &self.can[controller.index()];
         let keywords = if o.zone == Zone::Battlefield {
             engine::effective_keywords(s, id, Keywords(KEYWORDS.iter().fold(0, |m, k| m | k.0 .0)))
+        } else if hidden {
+            Keywords::NONE
         } else {
             def.keywords_for_face(o.v4.face_index)
         };
@@ -1834,7 +1943,7 @@ impl<'a> Enc<'a> {
             .collect();
         out.extend(t.head.iter().map(instance));
         out.extend(t.mana.iter().map(instance));
-        if def.mana_ability_includes_chosen_color {
+        if def.mana_ability_includes_chosen_color && !hidden {
             if let Some(chosen) = o.v4.chosen_color {
                 out.extend(
                     t.chosen_mana
@@ -1907,7 +2016,10 @@ impl<'a> Enc<'a> {
         for leaf in &t.types {
             self.g.leaf(leaf, parent, "static");
         }
-        let mask = if o.zone == Zone::Battlefield {
+        let mask = if o.zone == Zone::Battlefield && self.hidden(id).is_some() {
+            // The stored mask is the card's. This one respects "face down".
+            engine::object_color_mask(self.s, id)
+        } else if o.zone == Zone::Battlefield {
             o.v4.effective_color_mask
         } else {
             t.printed_mask
@@ -1969,6 +2081,7 @@ impl<'a> Enc<'a> {
         let s = self.s;
         let o = s.objects.get(id);
         let def = self.def(id);
+        let hidden = self.hidden(id);
         self.process_card_in_zone(id, Zone::Battlefield, parent);
         let t = self.template(id);
         self.g.leaf(&t.def_name, parent, "static");
@@ -1980,7 +2093,7 @@ impl<'a> Enc<'a> {
                 self.g.leaf(&card_type_leaves()[i], parent, "NONE");
             }
         }
-        if def.changeling {
+        if def.changeling && hidden.is_none() {
             for &st in def.subtypes_for_face(o.v4.face_index) {
                 self.g.leaf(subtype_leaf(st), parent, "NONE");
             }
@@ -1992,11 +2105,12 @@ impl<'a> Enc<'a> {
                 self.g.leaf(subtype_leaf(st), parent, "NONE");
             }
         }
-        self.colors(
-            crate::card_def::mana_colors_mask(def.colors),
-            parent,
-            "static",
-        );
+        let printed = if hidden.is_some() {
+            0
+        } else {
+            crate::card_def::mana_colors_mask(def.colors)
+        };
+        self.colors(printed, parent, "static");
         // every ability of the permanent (the zone's ones are already there)
         for ab in self.abilities(id, &t) {
             if self.ability_node(&ab, parent) {
@@ -2008,7 +2122,7 @@ impl<'a> Enc<'a> {
                 .try_get(attached)
                 .is_some_and(|a| a.zone == Zone::Battlefield)
             {
-                let name = card_name(s, attached);
+                let name = self.name(attached);
                 self.g.node(
                     NodeType::Permanent,
                     name,
@@ -2028,7 +2142,7 @@ impl<'a> Enc<'a> {
             .collect();
         if !linked.is_empty() {
             let key = linked_zone_key(id, o.zone_change_count);
-            let zone_name = format!("{} - Exile", def.name);
+            let zone_name = format!("{} - Exile", hidden.unwrap_or(def.name));
             if self
                 .g
                 .node(NodeType::Zone, &zone_name, key, parent, "exiled")
@@ -2080,7 +2194,7 @@ impl<'a> Enc<'a> {
                         .map(|(b, _)| *b),
                 );
                 for blocker in blockers {
-                    let name = card_name(s, blocker);
+                    let name = self.name(blocker);
                     self.g.node(
                         NodeType::Permanent,
                         name,
@@ -2117,7 +2231,8 @@ impl<'a> Enc<'a> {
                 } else {
                     NodeType::Card
                 };
-                self.g.node(ty, &obj.name, object_key(o), parent, edge);
+                let name = self.name(o);
+                self.g.node(ty, name, object_key(o), parent, edge);
             }
             TargetKey::Player(p) => {
                 self.g.node(
@@ -2130,7 +2245,7 @@ impl<'a> Enc<'a> {
             }
             TargetKey::Stack(id) => {
                 if let Some(item) = s.stack.iter().find(|i| i.v4.stack_item_id == id) {
-                    let name = stack_object_name(s, item);
+                    let name = stack_object_name(s, self.decider, item);
                     self.g
                         .node(NodeType::StackObject, &name, stack_key(id), parent, edge);
                 }
@@ -2141,7 +2256,7 @@ impl<'a> Enc<'a> {
 
     fn process_exile_cards(&mut self, cards: &[ObjectId], parent: JavaUuid) {
         for &c in cards {
-            let name = card_name(self.s, c);
+            let name = self.name(c);
             self.g
                 .node(NodeType::Card, name, object_key(c), parent, "NONE");
             self.process_card_in_zone(c, Zone::Exile, object_key(c));
@@ -2181,9 +2296,10 @@ impl<'a> Enc<'a> {
         sources.dedup();
         for (source, zcc) in sources {
             let key = linked_zone_key(source, zcc);
+            let hidden = hidden_name_at(s, self.decider, source, Zone::Battlefield, zcc);
             let name = format!(
                 "{} - Exile",
-                CARD_DEFS[s.objects.get(source).card_def as usize].name
+                hidden.unwrap_or(CARD_DEFS[s.objects.get(source).card_def as usize].name)
             );
             self.g.node(NodeType::Zone, &name, key, parent, "NONE");
             let cards: Vec<ObjectId> = linked
@@ -2361,7 +2477,7 @@ impl<'a> Enc<'a> {
         for id in permanents {
             self.g.node(
                 NodeType::Permanent,
-                card_name(s, id),
+                self.name(id),
                 object_key(id),
                 bf,
                 "NONE",
@@ -2419,14 +2535,16 @@ impl<'a> Enc<'a> {
             .numeric("StackSize", s.stack.len() as i32, stack_zone);
         for (depth, item) in s.stack.iter().rev().enumerate() {
             let k = stack_key(item.v4.stack_item_id);
-            let name = stack_object_name(s, item);
+            let name = stack_object_name(s, self.decider, item);
             self.g
                 .node(NodeType::StackObject, &name, k, stack_zone, "NONE");
             self.g.numeric("Depth", depth as i32 + 1, k);
             if item.controller == self.decider {
                 self.g.feat(lit!("isController"), k, "NONE");
             }
+            let hidden = hidden_source_name(s, self.decider, item).is_some();
             if let Some(live) = s.objects.try_get(item.source) {
+                let source_name = seen_source_name(s, self.decider, item);
                 // An ability survives its source changing zones. Keep the public
                 // identity on the stack, without linking to a later incarnation
                 // or inspecting its current abilities (e.g. Snap + Brainstorm).
@@ -2437,15 +2555,15 @@ impl<'a> Enc<'a> {
                 });
                 if current && !matches!(live.zone, Zone::Hand | Zone::Library) {
                     let id = object_key(item.source);
-                    if self.g.node(NodeType::Card, &live.name, id, k, "NONE") {
+                    if self.g.node(NodeType::Card, source_name, id, k, "NONE") {
                         self.process_card_in_zone(item.source, live.zone, id);
                     }
                 } else {
                     let id = key_fmt(format_args!("stack-source:{}", item.v4.stack_item_id.0));
-                    self.g.node(NodeType::Card, &live.name, id, k, "NONE");
+                    self.g.node(NodeType::Card, source_name, id, k, "NONE");
                 }
             }
-            self.g.feature(&stack_rule_sub(s, item), k);
+            self.g.feature(&stack_rule_sub(s, self.decider, item), k);
             // a spell being cast shows the targets chosen so far
             let pending = s.engine.pending_cast.as_ref().filter(|c| {
                 c.spell == item.source
@@ -2484,9 +2602,12 @@ impl<'a> Enc<'a> {
                                 "stack-target:{}:{i}",
                                 item.v4.stack_item_id.0
                             ));
+                            let printed = CARD_DEFS.get(card_def as usize)?.name;
+                            let hidden =
+                                hidden_name_at(s, self.decider, object, zone, zone_change_count);
                             self.g.node(
                                 NodeType::Card,
-                                CARD_DEFS.get(card_def as usize)?.name,
+                                hidden.unwrap_or(printed),
                                 id,
                                 k,
                                 &format!("TARGET@{i}"),
@@ -2502,21 +2623,23 @@ impl<'a> Enc<'a> {
                 self.g.numeric(&format!("{paid:?}_CostTag"), 1, k);
             }
             let def = &CARD_DEFS[s.objects.get(item.source).card_def as usize];
-            if item.kind == StackItemKind::Spell && def.cost.x_count > 0 {
+            // Neither {X} nor modes of a card that may not be looked at.
+            let printed_spell = item.kind == StackItemKind::Spell && !hidden;
+            if printed_spell && def.cost.x_count > 0 {
                 self.g.numeric("X_CostTag", i32::from(item.v4.x_value), k);
             }
             let modes = 1
                 + usize::from(def.mode2.is_some())
                 + usize::from(def.mode3.is_some())
                 + def.additional_modes.len();
-            if item.kind == StackItemKind::Spell && modes > 1 {
+            if printed_spell && modes > 1 {
                 let mut effects = Vec::new();
                 effect_leaves(def.printed_mode_effect(item.mode_chosen), &mut effects);
                 for e in effects {
                     self.g.feature(&e, k);
                 }
             }
-            let x = if item.kind == StackItemKind::Spell && def.cost.x_count > 0 {
+            let x = if printed_spell && def.cost.x_count > 0 {
                 i32::from(item.v4.x_value)
             } else {
                 0
@@ -2539,10 +2662,10 @@ fn cost_text_or_mana(c: &CostComponent) -> String {
 }
 
 /// `StackObject.toString()`: a spell is its spell ability's `Cast X`.
-fn stack_object_name(s: &GameState, item: &StackItem) -> String {
+fn stack_object_name(s: &GameState, viewer: PlayerId, item: &StackItem) -> String {
     match item.kind {
-        StackItemKind::Spell => format!("Cast {}", card_name(s, item.source)),
-        _ => stack_rule_sub(s, item),
+        StackItemKind::Spell => format!("Cast {}", seen_source_name(s, viewer, item)),
+        _ => stack_rule_sub(s, viewer, item),
     }
 }
 
@@ -2870,7 +2993,7 @@ pub(crate) fn encode_decision_v1(
     pending_micro(state, surface, actor, &mut micro);
     let mut info = combat_inclusion_v1(state, surface, decision, &mut micro, &mut overlay)
         .unwrap_or_else(|| match decision {
-            PolicyDecisionV5::Surface(SurfaceDecision::Decision(d)) => classify(state, d),
+            PolicyDecisionV5::Surface(SurfaceDecision::Decision(d)) => classify(state, actor, d),
             _ => DecisionInfo {
                 ty: DecisionTypeV1::MakeChoice,
                 text: "Blockers".into(),
@@ -2955,7 +3078,7 @@ pub(crate) fn encode_decision_v1(
                     .map(ObjectId)
                     .find(|&o| object_key(o) == *k)
                 {
-                    let name = card_name(state, id);
+                    let name = enc.name(id);
                     if enc.g.node(NodeType::Card, name, *k, root, "OptionPile") {
                         enc.process_card(id, *k);
                     }
@@ -2966,7 +3089,7 @@ pub(crate) fn encode_decision_v1(
     if let Some(source) = info.source.filter(|&s| state.objects.try_get(s).is_some()) {
         enc.g.node(
             NodeType::Card,
-            card_name(state, source),
+            enc.name(source),
             object_key(source),
             root,
             "DecisionSource",
