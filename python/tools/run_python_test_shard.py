@@ -42,10 +42,19 @@ def shard_indices(ids: list[str], count: int, windows_tools: bool) -> list[int]:
     loads = [0] * count
     loads[0], loads[2] = 58600, 30800
     owners = [0] * len(ids)
-    for i in sorted(range(len(ids)), key=lambda i: -SLOW_SECONDS.get(ids[i], 0)):
+    order = sorted(range(len(ids)), key=lambda i: -SLOW_SECONDS.get(ids[i], 0))
+    # Tool costs alone can leave a shard empty. Reserve one ordinary case per
+    # shard from the end so the remaining cases keep their placement order.
+    ordinary = 73
+    for target in range(count):
+        if not order or ids[order[-1]] in SLOW_SECONDS:
+            break
+        owners[order.pop()] = target
+        loads[target] += ordinary
+    for i in order:
         target = loads.index(min(loads))
         owners[i] = target
-        loads[target] += 100 * SLOW_SECONDS[ids[i]] if ids[i] in SLOW_SECONDS else 73
+        loads[target] += 100 * SLOW_SECONDS[ids[i]] if ids[i] in SLOW_SECONDS else ordinary
     return owners
 
 

@@ -236,7 +236,7 @@ def table_entry(seconds: dict[str, float], source: str, threshold: float) -> dic
             "seconds": {name: round(value, 1) for name, value in sorted(seconds.items()) if value >= threshold}}
 
 
-def median_seconds(runs: list[Path]) -> dict[str, float]:
+def median_seconds(runs: list[Path], system: str) -> dict[str, float]:
     """One directory of part logs per run, or one unsplit job log per run."""
     samples: dict[str, list[float]] = {}
     for run in runs:
@@ -244,6 +244,11 @@ def median_seconds(runs: list[Path]) -> dict[str, float]:
         times = {}
         for path in sorted(run.glob("*.log")) if run.is_dir() else [run]:
             text = path.read_text(encoding="utf-8-sig", errors="replace")
+            job = re.search(r"Complete job name: Rust tests \((ubuntu|windows)-", text)
+            if job:
+                actual = "Linux" if job.group(1) == "ubuntu" else "Windows"
+                if actual != system:
+                    raise ValueError(f"{path} is a {actual} log, expected --system {system}")
             if run.is_dir():
                 part = re.search(r"Running workspace library part (\d+)/(\d+):", text)
                 if not part or "test result: ok." not in text:
@@ -268,7 +273,7 @@ def main() -> int:
     parser.add_argument("--source", required=True, help="Run IDs for the table")
     parser.add_argument("--threshold", type=float, default=1.0)
     args = parser.parse_args()
-    seconds = median_seconds(args.runs)
+    seconds = median_seconds(args.runs, args.system)
     table = json.loads(SECONDS_PATH.read_text(encoding="utf-8"))
     table["systems"][args.system] = table_entry(seconds, args.source, args.threshold)
     SECONDS_PATH.write_text(json.dumps(table, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")

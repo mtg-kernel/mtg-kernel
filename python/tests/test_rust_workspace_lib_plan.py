@@ -196,6 +196,16 @@ class SecondsFromLogTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             plan.seconds_from_log(["no tests here"])
 
+    def test_refresh_rejects_logs_from_the_other_system(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "job.log"
+            for runner, system, other in (("ubuntu-24.04", "Linux", "Windows"), ("windows-2025", "Windows", "Linux")):
+                header = f"Complete job name: Rust tests ({runner}, workspace-lib)"
+                path.write_text("\n".join([header, *log([(0, 3, "test a ... ok")])]))
+                self.assertEqual(plan.median_seconds([path], system), {"a": 3})
+                with self.assertRaisesRegex(ValueError, f"{system} log, expected --system {other}"):
+                    plan.median_seconds([path], other)
+
     def test_refresh_takes_the_median_across_complete_sets_of_part_logs(self):
         with tempfile.TemporaryDirectory() as tmp:
             runs = []
@@ -207,13 +217,13 @@ class SecondsFromLogTests(unittest.TestCase):
                     lines = [f"Running workspace library part {index}/2: 1 tests",
                              *log([(0, seconds + index, f"test {name} ... ok")])]
                     (run / f"{index}.log").write_text("\n".join(lines))
-            self.assertEqual(plan.median_seconds(runs), {"a": 3, "b": 4})
+            self.assertEqual(plan.median_seconds(runs, "Linux"), {"a": 3, "b": 4})
             (run / "1.log").write_text((run / "0.log").read_text())
             with self.assertRaisesRegex(ValueError, "Repeated tests"):
-                plan.median_seconds(runs)
+                plan.median_seconds(runs, "Linux")
             (run / "1.log").unlink()
             with self.assertRaisesRegex(ValueError, "one log per part"):
-                plan.median_seconds(runs)
+                plan.median_seconds(runs, "Linux")
 
     def test_the_table_names_tests_over_the_threshold_and_averages_the_rest(self):
         entry = plan.table_entry({"a": 0.5, "b": 1.5, "c": 0.25, "d": 12.34}, "job 1", 1.0)
