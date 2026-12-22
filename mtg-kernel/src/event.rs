@@ -5540,6 +5540,7 @@ fn commit_with_entry_batch_and_source_color(
             token_input_index,
             mode: NativeMaterializationV1::Commit(zone_plan),
             abilities_removed_before,
+            entry_decided: donated_entries.is_some(),
         },
     )
     else {
@@ -6633,6 +6634,8 @@ impl FinalZonePtPlanV1 {
                     token_input_index: None,
                     mode: NativeMaterializationV1::FinalScene(plan),
                     abilities_removed_before: None,
+                    // A batch was decided before this preview, a single event was not.
+                    entry_decided: events.len() > 1,
                 },
             ) else {
                 return Err(scene
@@ -6870,6 +6873,9 @@ struct NativeMaterializationInputV1<'a> {
     token_input_index: Option<u64>,
     mode: NativeMaterializationV1<'a>,
     abilities_removed_before: Option<bool>,
+    /// The batch decided this entry before its first member moved
+    /// (`pre_apply_batch_zone_replacements_v1`).
+    entry_decided: bool,
 }
 fn materialize_event_v1(
     state: &mut GameState,
@@ -6884,6 +6890,7 @@ fn materialize_event_v1(
         token_input_index,
         mode,
         abilities_removed_before,
+        entry_decided,
     } = input;
     let mut alesha_power_departure = None;
     let mut niv_source_departure = None;
@@ -7086,9 +7093,14 @@ fn materialize_event_v1(
             // Dauthi Voidwalker exiles instead, with a void counter.
             #[cfg(feature = "eternal-fixtures")]
             crate::eternal_e9b_v1::replace_zone_change(state, &mut z, !mode.is_scene());
-            // Rest in Peace, Leyline of the Void and Containment Priest.
+            // Rest in Peace, Leyline of the Void and Containment Priest. A Priest that entered
+            // earlier in the same batch doesn't exile this member (CR 614.12).
             #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut z);
+            if !entry_decided || z.to_zone != Zone::Battlefield {
+                crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut z);
+            }
+            #[cfg(not(feature = "eternal-fixtures"))]
+            let _ = entry_decided;
             #[cfg(feature = "popular-202612-fixtures")]
             if let Some(source) = crate::popular_w07_v1::redirect_death(state, &mut z) {
                 if !mode.is_scene() {
@@ -8012,8 +8024,11 @@ pub(crate) fn sacrifice_batch_replaced_v1(state: &GameState, chosen: &[ObjectId]
 /// included. The name-keyed graveyard replacements read the live battlefield
 /// as each member commits, so they are decided here for the whole batch,
 /// before any member moves: a Rest in Peace or Dauthi Voidwalker destroyed in
-/// the same batch still exiles the others, whatever their order. Applying it
-/// twice changes nothing. Only the eternal catalog has such replacements.
+/// the same batch still exiles the others, whatever their order. Containment
+/// Priest is decided here in the same way: only a Priest that is already on the
+/// battlefield exiles an entering creature, not one that enters with it
+/// (614.12). Applying it twice changes nothing. Only the eternal catalog has
+/// such replacements.
 fn pre_apply_batch_zone_replacements_v1(
     state: &mut GameState,
     events: &mut [ProposedEvent],
@@ -8024,6 +8039,11 @@ fn pre_apply_batch_zone_replacements_v1(
             return false;
         };
         for (event, replacement) in events.iter_mut().zip(replacements) {
+            if let ProposedEvent::ZoneChange(change) = event {
+                if change.to_zone == Zone::Battlefield {
+                    crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, change);
+                }
+            }
             apply_batch_graveyard_replacement_v1(state, event, replacement);
         }
     }

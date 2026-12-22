@@ -327,10 +327,9 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
 /// Whether `object` is a Stronghold Gambit entrant whose battlefield
 /// destination was already decided before any entrant moved, so a
 /// Containment Priest entering earlier in the same batch does not exile it
-/// (614.12). A batch moves its members one at a time, and the Priest's
-/// replacement is applied as each member moves, so without this record the
-/// second entrant would see a Priest that entered first. Read by
-/// `eternal_sideboard_s1a_v1::statics::replace_zone_change`.
+/// (614.12). Every batch now decides that before its first member moves
+/// (`event::pre_apply_batch_zone_replacements_v1`); saved games still hold
+/// this record. Read by `eternal_sideboard_s1a_v1::statics::replace_zone_change`.
 pub(crate) fn gambit_entry_prepared(state: &GameState, object: ObjectId) -> bool {
     read_state(state).is_some_and(|s1o| {
         !s1o.gambit_entries.is_empty()
