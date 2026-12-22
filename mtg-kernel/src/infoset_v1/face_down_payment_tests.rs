@@ -1,0 +1,304 @@
+//! A sacrificed face-down permanent had mana value 0 (708.2a). An ability or
+//! spell that waits for that number must keep it through a save, and through
+//! an export and import for either player (#1622).
+use super::*;
+use crate::engine::CastMode;
+
+const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+const DISGUISED: &str = "Flourishing Bloom-Kin";
+
+/// What an export of the waiting game must do.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+enum Expect {
+    /// Import, and play on to the right number.
+    Right,
+    /// Publish nothing, as without #1622.
+    Refused,
+    /// Whether it can follow the card isn't the question here. If it
+    /// publishes a payload, the number must be right.
+    RightIfAny,
+}
+
+fn def(name: &str) -> u16 {
+    card_id_by_name(name).unwrap()
+}
+
+/// `me`'s first main phase. They hold the first three cards of `mine`, and
+/// the others are their library in this order. The opponent can answer with
+/// Lightning Bolt, so no pass is skipped.
+fn game(me: PlayerId, mine: &[&str]) -> (GameState, [Vec<u16>; 2]) {
+    let ids = |names: &[&str]| names.iter().map(|name| def(name)).collect::<Vec<_>>();
+    let mut lists = [ids(mine), ids(&["Lightning Bolt", "Island", "Island"])];
+    if me == PlayerId::P1 {
+        lists.swap(0, 1);
+    }
+    let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+    float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+    (state, lists)
+}
+
+/// Answers `state`'s decisions with `answer` until it returns `None`.
+fn drive(state: &mut GameState, mut answer: impl FnMut(&GameState, &Decision) -> Option<Action>) {
+    for _ in 0..60 {
+        let decision = advance_until_decision(state);
+        let Some(action) = answer(state, &decision) else {
+            return;
+        };
+        act(state, action).unwrap();
+    }
+    panic!("the wanted decision never came");
+}
+
+/// Pays with `paid` and targets `aim` until there is priority again.
+fn pay(state: &mut GameState, paid: ObjectId, aim: PlayerId) {
+    drive(state, |_, decision| match decision {
+        Decision::ChooseCostTargets { candidates, .. } => {
+            assert!(candidates.contains(&paid));
+            Some(Action::ChooseCostTarget(paid))
+        }
+        Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Player(aim))),
+        Decision::CastSpellOrPass { .. } => None,
+        other => panic!("unexpected choice: {other:?}"),
+    });
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.objects.get(paid).zone, Zone::Graveyard);
+}
+
+fn life(state: &GameState, player: PlayerId) -> i32 {
+    state.players[player.index()].life
+}
+
+/// Lets what waits on the stack resolve in the game itself, in a saved and
+/// reloaded copy, and in every export for both players. `player` must end
+/// with `expected` life each time.
+fn check_life(
+    state: &GameState,
+    lists: &[Vec<u16>; 2],
+    (player, expected): (PlayerId, i32),
+    label: &str,
+    expect: impl Fn(&str, PlayerId) -> Expect,
+) {
+    let template = import_template();
+    let saved = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    for (game, at) in [(state.clone(), "live"), (saved, "saved")] {
+        let mut session =
+            FastActorSessionV1::import_infoset_with_surface_v1(&template, game, 0, None);
+        play(&mut session, Next::Settle, label);
+        let ends = life(session.game_state(), player);
+        assert_eq!(ends, expected, "{label}, {at}");
+    }
+    for (mode, export) in EXPORT_MODES {
+        for viewer in SEATS {
+            let at = format!("{label}, {mode}, {viewer:?}");
+            let out = match (
+                expect(mode, viewer),
+                export(&token_input(state, viewer, lists)),
+            ) {
+                (Expect::Right | Expect::RightIfAny, Ok(out)) => out,
+                (Expect::Refused | Expect::RightIfAny, Err(ExportErrorV1::Refused { .. })) => {
+                    continue
+                }
+                (wanted, result) => {
+                    panic!("{at}: {wanted:?}, got {:?}", result.map(|out| out.sha256))
+                }
+            };
+            let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+            let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
+            let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
+            play(&mut imported, Next::Settle, &at);
+            assert_eq!(life(imported.game_state(), player), expected, "{at}");
+        }
+    }
+}
+
+/// From version 2 on, the export for the opponent refuses a game in which a
+/// permanent they couldn't identify was sacrificed: that row of the history
+/// names a hidden card. That is so without #1622 too.
+fn sees(owner: PlayerId, face_down: bool, mode: &str, viewer: PlayerId) -> Expect {
+    if face_down && viewer != owner && mode != "v1" {
+        Expect::Refused
+    } else {
+        Expect::Right
+    }
+}
+
+/// `me` casts Flourishing Bloom-Kin, face down or face up, and it resolves.
+fn bloom_kin(state: &mut GameState, me: PlayerId, face_down: bool) -> ObjectId {
+    let card = hand_card(state, me, def(DISGUISED));
+    let mode = if face_down {
+        float(state, me, &[(ManaColor::C, 3)]);
+        CastMode::Alternative
+    } else {
+        float(state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        CastMode::Normal
+    };
+    act(state, Action::CastSpell(card)).unwrap();
+    drive(state, |state, decision| match decision {
+        Decision::ChooseCastMode { .. } => Some(Action::ChooseCastMode(mode)),
+        Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => Some(Action::Pass),
+        _ => None,
+    });
+    let live = state.objects.get(card);
+    assert_eq!(live.zone, Zone::Battlefield);
+    assert_eq!(live.v4.face_down_v1.is_some(), face_down);
+    card
+}
+
+/// Reckoner's Bargain gains life equal to the mana value of what was
+/// sacrificed. Disguise makes this a line in Standard builds too.
+#[test]
+fn issue1622_a_waiting_reckoners_bargain_keeps_the_right_mana_value() {
+    for me in SEATS {
+        for face_down in [true, false] {
+            let bargain = "Reckoner's Bargain";
+            let cards = [DISGUISED, bargain, "Island", "Island", "Island", "Island"];
+            let (mut state, lists) = game(me, &cards);
+            let paid = bloom_kin(&mut state, me, face_down);
+            float(&mut state, me, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+            let spell = hand_card(&state, me, def(bargain));
+            act(&mut state, Action::CastSpell(spell)).unwrap();
+            pay(&mut state, paid, me);
+            let printed = crate::card_def::CARD_DEFS[usize::from(def(DISGUISED))].mana_value;
+            assert!(printed > 0);
+            let gained = if face_down { 0 } else { i32::from(printed) };
+            let expected = life(&state, me) + gained;
+            let label = format!("{me:?}, face down: {face_down}");
+            check_life(&state, &lists, (me, expected), &label, |mode, viewer| {
+                sees(me, face_down, mode, viewer)
+            });
+        }
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+mod eternal {
+    use super::*;
+    use crate::state::PaidCostRefV4;
+
+    /// `me` attacks with Broadside Bombardiers and boasts by sacrificing a
+    /// Sol Ring, which was manifested or is face up. The boast waits.
+    fn boast(me: PlayerId, face_down: bool) -> (GameState, [Vec<u16>; 2], ObjectId) {
+        let name = "Broadside Bombardiers";
+        let (mut state, lists) = game(me, &[name, "Island", "Island", "Sol Ring", "Island"]);
+        let bombardiers = hand_card(&state, me, def(name));
+        propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(bombardiers, Zone::Battlefield),
+        );
+        let ring = state.players[me.index()].library[0];
+        assert_eq!(state.objects.get(ring).card_def, def("Sol Ring"));
+        let ProposedEvent::ZoneChange(mut entry) =
+            ProposedEvent::zone_change_to_battlefield_under_controller(ring, me)
+        else {
+            unreachable!("a zone change")
+        };
+        entry.battlefield_manifested_v1 = face_down;
+        propose_and_commit(&mut state, ProposedEvent::ZoneChange(entry));
+        let live = state.objects.get(ring);
+        assert_eq!(live.v4.face_down_v1.is_some(), face_down);
+        let mut attacked = false;
+        drive(&mut state, |_, decision| match decision {
+            Decision::DeclareAttackers { .. } => {
+                attacked = true;
+                Some(Action::DeclareAttackers(vec![bombardiers]))
+            }
+            Decision::CastSpellOrPass { player, .. } if attacked && *player == me => None,
+            Decision::CastSpellOrPass { .. } => Some(Action::Pass),
+            other => panic!("unexpected choice: {other:?}"),
+        });
+        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+        act(&mut state, Action::ActivateAbility(bombardiers, 0)).unwrap();
+        pay(&mut state, ring, me.opponent());
+        (state, lists, ring)
+    }
+
+    /// The boast deals 2 damage plus the mana value of what was sacrificed.
+    #[test]
+    fn issue1622_a_waiting_boast_keeps_the_right_mana_value() {
+        for me in SEATS {
+            for face_down in [true, false] {
+                let (state, lists, _) = boast(me, face_down);
+                let target = me.opponent();
+                let expected = life(&state, target) - if face_down { 2 } else { 3 };
+                let label = format!("{me:?}, face down: {face_down}");
+                check_life(
+                    &state,
+                    &lists,
+                    (target, expected),
+                    &label,
+                    |mode, viewer| sees(me, face_down, mode, viewer),
+                );
+            }
+        }
+    }
+
+    /// The payment is history: it doesn't matter where the card goes next,
+    /// also not if it comes back to the battlefield face up. An export that
+    /// can't follow the card may refuse, but never deal another number.
+    #[test]
+    fn issue1622_a_waiting_boast_does_not_follow_the_card() {
+        for me in SEATS {
+            for to in [Zone::Hand, Zone::Library, Zone::Exile, Zone::Battlefield] {
+                let (mut state, lists, ring) = boast(me, true);
+                propose_and_commit(&mut state, ProposedEvent::zone_change(ring, to));
+                assert_eq!(state.objects.get(ring).zone, to);
+                let target = me.opponent();
+                let expected = life(&state, target) - 2;
+                let label = format!("{me:?}, then {to:?}");
+                check_life(
+                    &state,
+                    &lists,
+                    (target, expected),
+                    &label,
+                    |mode, viewer| match (sees(me, true, mode, viewer), to) {
+                        (Expect::Right, Zone::Library) => Expect::RightIfAny,
+                        (Expect::Right, Zone::Hand) if viewer != me => Expect::RightIfAny,
+                        (wanted, _) => wanted,
+                    },
+                );
+            }
+        }
+    }
+
+    /// The number belongs to the payment, not to the card: if the same card
+    /// pays again after a face-up stay, that payment counts its printed mana
+    /// value.
+    #[test]
+    fn issue1622_each_payment_keeps_its_own_mana_value() {
+        for me in SEATS {
+            let (mut first, _, ring) = boast(me, true);
+            for to in [Zone::Battlefield, Zone::Graveyard] {
+                propose_and_commit(&mut first, ProposedEvent::zone_change(ring, to));
+            }
+            let mut again = first.clone();
+            again.stack[0].v4.paid_cost_refs = vec![PaidCostRefV4::capture(&first, ring)];
+            for (mut state, damage) in [(first, 2), (again, 3)] {
+                let target = me.opponent();
+                let expected = life(&state, target) - damage;
+                pass_until_stack_empty(&mut state);
+                assert_eq!(life(&state, target), expected, "{me:?}");
+            }
+        }
+    }
+
+    /// A game that an older version saved while the boast waits doesn't say
+    /// that the permanent was face down. It loads and goes on with the
+    /// printed mana value, as before.
+    #[test]
+    fn issue1622_an_older_save_goes_on_as_before() {
+        for me in SEATS {
+            let (state, ..) = boast(me, true);
+            let mut saved = serde_json::to_value(&state).unwrap();
+            let payments = &mut saved["stack"][0]["v4"]["paid_cost_refs"];
+            for payment in payments.as_array_mut().unwrap() {
+                payment.as_object_mut().unwrap().remove("face_down_v1");
+            }
+            let mut older: GameState = serde_json::from_value(saved).unwrap();
+            let target = me.opponent();
+            let expected = life(&older, target) - 3;
+            pass_until_stack_empty(&mut older);
+            assert_eq!(life(&older, target), expected);
+        }
+    }
+}

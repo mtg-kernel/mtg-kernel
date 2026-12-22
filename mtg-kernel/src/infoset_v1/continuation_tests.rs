@@ -1265,3 +1265,7 @@ mod departed {
         copies_are_gone(&state, &lists, &[], "nothing names the token");
     }
 }
+
+#[cfg(feature = "standard-magezero-fixtures")]
+#[path = "face_down_payment_tests.rs"]
+mod face_down_payment_tests;
