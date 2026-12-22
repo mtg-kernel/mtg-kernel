@@ -4168,7 +4168,7 @@ pub(crate) fn validate_completed_copy(
         };
         if !shown
             || sacrifices != applied.copied_end_step_sacrifices_v1
-            || nightmare != applied.copied_nightmare_v1
+            || (nightmare != applied.copied_nightmare_v1 && (nightmare || !newer_copy_possible))
         {
             return false;
         }
