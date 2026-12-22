@@ -1818,6 +1818,28 @@ mod departed {
         check_departed_target_later(Zone::Library);
     }
 
+    /// Both players pass, attack with `attackers` alone and never block,
+    /// until the game is where `until` says.
+    fn play_until(
+        state: &mut GameState,
+        attackers: &[ObjectId],
+        until: &dyn Fn(&GameState) -> bool,
+    ) {
+        loop {
+            let decision = advance_until_decision(state);
+            if until(state) {
+                return;
+            }
+            let action = match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(attackers.to_vec()),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+                other => panic!("{other:?}"),
+            };
+            act(state, action).unwrap();
+        }
+    }
+
     /// The Sage token takes the monarchy from the opponent in combat, so it is
     /// the source of the draw at the end of that turn. The opponent answers
     /// that ability: the token goes to `zone` and ceases there while its
@@ -1841,25 +1863,7 @@ mod departed {
         pass_until_stack_empty(&mut state);
         let token = sage_token(&state);
         let first = state.turn;
-        let advance = |state: &mut GameState, until: &dyn Fn(&GameState) -> bool| loop {
-            let decision = advance_until_decision(state);
-            if until(state) {
-                return;
-            }
-            let attackers = if state.turn == first + 2 {
-                vec![token]
-            } else {
-                vec![]
-            };
-            let action = match decision {
-                Decision::CastSpellOrPass { .. } => Action::Pass,
-                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(attackers),
-                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
-                other => panic!("{other:?}"),
-            };
-            act(state, action).unwrap();
-        };
-        advance(&mut state, &|state| {
+        play_until(&mut state, &[], &|state| {
             state.turn == first + 1 && state.step == Step::Main1
         });
         float(
@@ -1871,7 +1875,7 @@ mod departed {
         act(&mut state, Action::CastSpell(thorn)).unwrap();
         pass_until_stack_empty(&mut state);
         assert_eq!(state.monarch, Some(opponent));
-        advance(&mut state, &|state| {
+        play_until(&mut state, &[token], &|state| {
             state.turn == first + 2 && state.step == Step::End && !state.stack.is_empty()
         });
         assert_eq!(state.monarch, Some(me));
@@ -1894,14 +1898,61 @@ mod departed {
         (state, lists)
     }
 
+    /// The same without any copied spell. Fractured Identity exiles the
+    /// opponent's Thorn of the Black Rose and creates a token that copies it.
+    /// The opponent answers the token's own entry ability with Snap. Its
+    /// controller has a real Thorn in the library.
+    fn copied_permanent_left(me: PlayerId) -> (GameState, [Vec<u16>; 2]) {
+        const THORN: &str = "Thorn of the Black Rose";
+        const IDENTITY: &str = "Fractured Identity";
+        let opponent = me.opponent();
+        let mut mine = vec![IDENTITY, "Island", "Mountain"];
+        mine.extend(["Mountain", "Island", "Mountain", THORN]);
+        let mut theirs = vec![THORN, "Snap", "Lightning Bolt"];
+        theirs.extend(["Mountain"; 4]);
+        let (mut state, lists) = game(me, &mine, &theirs);
+        let first = state.turn;
+        play_until(&mut state, &[], &|state| {
+            state.turn == first + 1 && state.step == Step::Main1
+        });
+        float(
+            &mut state,
+            opponent,
+            &[(ManaColor::B, 1), (ManaColor::C, 3)],
+        );
+        let thorn = hand_card(&state, opponent, card_id_by_name(THORN).unwrap());
+        act(&mut state, Action::CastSpell(thorn)).unwrap();
+        pass_until_stack_empty(&mut state);
+        play_until(&mut state, &[], &|state| {
+            state.turn == first + 2 && state.step == Step::Main1
+        });
+        float(&mut state, opponent, &[(ManaColor::R, 1)]);
+        let mana = [(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 3)];
+        cast(&mut state, me, IDENTITY, &mana, Target::Object(thorn));
+        pass(&mut state, 2);
+        assert_eq!(state.stack.len(), 1);
+        let token = state.stack[0].source;
+        assert!(state.objects.get(token).v4.is_token);
+        assert!(state.objects.get(token).spell_copy_origin.is_none());
+        pass(&mut state, 1);
+        let blue = [(ManaColor::U, 1), (ManaColor::C, 1)];
+        cast(&mut state, opponent, "Snap", &blue, Target::Object(token));
+        pass(&mut state, 2);
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, token);
+        assert_eq!(state.objects.get(token).zone, Zone::Hand);
+        assert!(!state.players[me.index()].hand.contains(&token));
+        (state, lists)
+    }
+
     /// No export may put the gone token into a hand or library, where it
     /// would be a real card.
-    fn check_gone_source(zone: Zone) {
+    fn check_gone_source(left: fn(PlayerId) -> (GameState, [Vec<u16>; 2])) {
         for me in [PlayerId::P0, PlayerId::P1] {
-            let (state, lists) = monarch_token_left(me, zone);
+            let (state, lists) = left(me);
             for (mode, export) in EXPORT_MODES {
                 for viewer in [PlayerId::P0, PlayerId::P1] {
-                    let at = format!("{zone:?}, {me:?}, {mode}, {viewer:?}");
+                    let at = format!("{me:?}, {mode}, {viewer:?}");
                     let out = export(&token_input(&state, viewer, &lists));
                     let out = out.unwrap_or_else(|e| panic!("{at}: {e:?}")).state;
                     let source = out.stack[0].source;
@@ -1915,19 +1966,23 @@ mod departed {
                     assert!(out.objects.get(source).v4.is_token, "{at}");
                 }
             }
-            let label = format!("{zone:?}, {me:?}");
-            check(&state, &lists, &label, Next::Settle);
+            check(&state, &lists, &format!("{me:?}"), Next::Settle);
         }
     }
 
     #[test]
     fn a_token_that_ceased_in_a_hand_is_no_card_there_while_its_ability_waits() {
-        check_gone_source(Zone::Hand);
+        check_gone_source(|me| monarch_token_left(me, Zone::Hand));
     }
 
     #[test]
     fn a_token_that_ceased_in_a_library_is_no_card_there_while_its_ability_waits() {
-        check_gone_source(Zone::Library);
+        check_gone_source(|me| monarch_token_left(me, Zone::Library));
+    }
+
+    #[test]
+    fn a_copy_of_a_permanent_is_no_card_in_a_hand_while_its_ability_waits() {
+        check_gone_source(copied_permanent_left);
     }
 
     /// Snap returns a Sage of the Skies token: the one the copied spell
