@@ -3130,7 +3130,8 @@ fn rewrite_state(
         let line = match name {
             "copied_card_defs" => 4,
             "stage_hosts" => 5,
-            _ => 15,
+            "colors_spent" => 15,
+            _ => 16,
         };
         let rows = tagged.pointer_mut(path);
         rows.filter(|_| copied && !off1560::off(line))

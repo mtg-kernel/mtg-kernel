@@ -2767,7 +2767,7 @@ mod copied_permanent {
         use crate::infoset_v1::projection::off1560;
         use std::panic::catch_unwind;
 
-        const LINES: [&str; 16] = [
+        const LINES: [&str; 17] = [
             "own card in the count of observed cards",
             "own card in the pool for hidden cards",
             "tuples known by name",
@@ -2784,9 +2784,10 @@ mod copied_permanent {
             "own card in the batch rule, the other card",
             "refusal of several copies",
             "colors_spent is history",
+            "explosives is history",
         ];
 
-        const TESTS: [(&str, fn()); 17] = [
+        const TESTS: [(&str, fn()); 18] = [
             (
                 "woodland",
                 issue1560_shifting_woodland_as_baleful_strix_exports_and_resumes,
@@ -2827,6 +2828,10 @@ mod copied_permanent {
                 issue1560_a_copy_that_pays_for_its_own_ability_exports_and_resolves,
             ),
             (
+                "explosives",
+                issue1560_a_copy_of_engineered_explosives_exports_and_resumes,
+            ),
+            (
                 "hidden_card",
                 issue1560_a_copy_shows_neither_player_a_hidden_card,
             ),
@@ -2851,10 +2856,10 @@ mod copied_permanent {
         /// Always fails, to print its rows.
         fn report(part: usize) {
             let mut rows = Vec::new();
-            for line in (part..18).step_by(4) {
+            for line in (part..19).step_by(4) {
                 let (name, mask): (&str, u32) = match line {
-                    16 => ("every line", (1 << 16) - 1),
-                    17 => ("nothing", 0),
+                    17 => ("every line", (1 << 17) - 1),
+                    18 => ("nothing", 0),
                     line => (LINES[line], 1 << line),
                 };
                 let mut failed = 0;
@@ -2872,7 +2877,7 @@ mod copied_permanent {
                     let text = text.replace('\n', " | ");
                     rows.push(format!("ROW without [{name}] {test} fails: {text}"));
                 }
-                rows.push(format!("ROW without [{name}] {failed} of 17 fail"));
+                rows.push(format!("ROW without [{name}] {failed} of 18 fail"));
             }
             panic!("\n{}", rows.join("\n"));
         }
@@ -3077,6 +3082,53 @@ mod copied_permanent {
                 }
                 let label = donor.map_or(String::new(), |donor| format!(" as {donor}"));
                 rows.push(format!("ROW {name}{label}, {viewer:?}: {results:?}"));
+            }
+        }
+        panic!("\n{}", rows.join("\n"));
+    }
+
+    /// For hosted runs only, not for a pull request: damage that is paid for
+    /// with a permanent. Only Absorbing Man is a copy.
+    #[test]
+    fn rows1560_of_damage_paid_with_a_permanent() {
+        let me = PlayerId::P0;
+        let bombardment = "Goblin Bombardment";
+        let mut rows = Vec::new();
+        for mine in [
+            &["Mogg Fanatic"][..],
+            &["Seal of Fire"],
+            &[bombardment, "Llanowar Elves"],
+            &["Absorbing Man", bombardment],
+        ] {
+            let (mut state, lists) = deal(me, mine, &["Lightning Bolt"]);
+            let cards: Vec<ObjectId> = mine.iter().map(|name| in_hand(&state, me, name)).collect();
+            for &card in &cards {
+                put(&mut state, card, Zone::Battlefield);
+            }
+            if mine[0] == "Absorbing Man" {
+                pass_turns(&mut state, 1, &cards[1..]);
+            }
+            let face = Target::Player(me.opponent());
+            act(&mut state, Action::ActivateAbility(cards[0], 0)).unwrap();
+            act(&mut state, Action::ChooseTarget(face)).unwrap();
+            advance_until_decision(&mut state);
+            let waiting = state.clone();
+            settle(&mut state, &[]);
+            for (when, mut state) in [("waits", waiting), ("has resolved", state)] {
+                float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                let mut results = std::collections::BTreeSet::new();
+                for viewer in BOTH {
+                    let input = token_input(&state, viewer, &lists);
+                    for (_, export) in EXPORT_MODES {
+                        results.insert(match export(&input) {
+                            Ok(_) => "exports".to_string(),
+                            Err(error) => random::refusal(&error, &input),
+                        });
+                    }
+                }
+                let life = state.players[me.opponent().index()].life;
+                let cards = mine.join(" with ");
+                rows.push(format!("ROW {cards}, {when}, life {life}: {results:?}"));
             }
         }
         panic!("\n{}", rows.join("\n"));
