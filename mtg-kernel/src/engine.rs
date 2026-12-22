@@ -35427,6 +35427,16 @@ fn bestow_host_counter_bonus(state: &GameState, host: ObjectId) -> i128 {
 /// Effective card-type query for one live object face. Nonbattlefield cards
 /// are always front-face objects because every zone change resets the face.
 pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> bool {
+    #[cfg(feature = "eternal-fixtures")]
+    if card_type == CardType::Creature {
+        return crate::continuous_source_frame_v1::is_creature(state, id, || {
+            object_has_type_uncached(state, id, card_type)
+        });
+    }
+    object_has_type_uncached(state, id, card_type)
+}
+
+fn object_has_type_uncached(state: &GameState, id: ObjectId, card_type: CardType) -> bool {
     // Unable to Scream adds both types, including to a face-down host,
     // only while no later layer 4 setter has replaced them.
     #[cfg(feature = "eternal-fixtures")]
