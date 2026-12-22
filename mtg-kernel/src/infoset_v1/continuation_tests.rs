@@ -3823,13 +3823,13 @@ mod copied_permanent {
                     world(&unmoved, &theirs, false, false),
                 ];
                 let same_to_me = vec![
-                    world(&both, &theirs, false, false),
-                    world(&both, &others, false, false),
+                    world(&moved, &theirs, true, true),
+                    world(&moved, &others, true, true),
                 ];
                 for (viewer, lists, worlds, equal) in [
                     (me.opponent(), &lists, same_to_opponent, true),
                     (me.opponent(), &single, same_with_one_card, false),
-                    (me, &lists, same_to_me, false),
+                    (me, &single, same_to_me, false),
                 ] {
                     for (position, (when, _)) in worlds[0].iter().enumerate() {
                         let games: Vec<_> = worlds.iter().map(|world| &world[position].1).collect();
