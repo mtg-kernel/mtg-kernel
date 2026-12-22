@@ -2658,7 +2658,7 @@ mod monarch_draw {
     /// The source of a waiting trigger is back in the hand of `me`. Their view
     /// plays on. The opponent's is refused: such a view may not say whether a
     /// card in the hand is the one that left.
-    fn check_returned(
+    pub(super) fn check_returned(
         state: &GameState,
         lists: &[Vec<u16>; 2],
         me: PlayerId,
@@ -2858,6 +2858,7 @@ mod monarch_draw {
 mod row_hashes {
     use super::copied_permanent::modes;
     use super::gone_tokens::{game, pass};
+    use super::monarch_draw::check_returned;
     use super::*;
     use crate::eternal_cards_v1::owned_draws_v1::row_hashes::rebuild_v1;
     use crate::eternal_cards_v1::owned_draws_v1::{knowledge, JournalV1};
@@ -3183,6 +3184,32 @@ mod row_hashes {
         let mut again = shot("again", &state, me, Next::Through(Some(ORNAMENT)));
         again.3 = Other::Same;
         (vec![stays, left, again], lists)
+    }
+
+    /// The Ornament is destroyed or returned while its ability waits.
+    fn departed_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
+        let mine = [
+            ORNAMENT, "Island", "Mountain", "Island", "Mountain", "Island",
+        ];
+        let removal = ["Disenchant", "Echoing Truth"];
+        let theirs = [removal[0], removal[1], BOLT, "Island", "Mountain"];
+        let (mut state, lists) = game(me, &mine, &theirs);
+        let three = [(ManaColor::C, 3)];
+        let ornament = cast(&mut state, me, (ORNAMENT, 0), &three, None);
+        settle(&mut state);
+        activate(&mut state, me, ornament);
+        pass(&mut state, 1);
+        let mana = [([ManaColor::W, ManaColor::U][which], 1), (ManaColor::C, 1)];
+        let aim = Some(Target::Object(ornament));
+        let opponent = me.opponent();
+        cast(&mut state, opponent, (removal[which], 0), &mana, aim);
+        float(&mut state, opponent, &RED);
+        pass(&mut state, 2);
+        let zone = [Zone::Graveyard, Zone::Hand][which];
+        assert_eq!(state.objects.get(ornament).zone, zone);
+        assert_eq!(state.stack.len(), 1);
+        let left = shot("the Ornament left", &state, me, Next::Through(None));
+        (vec![left], lists)
     }
 
     /// The opponent changes the control or the target of a waiting spell.
@@ -3562,6 +3589,20 @@ mod row_hashes {
     }
 
     #[test]
+    fn issue1691_a_destroyed_ornament_exports_and_resumes() {
+        check_shots(departed_shots, 0);
+    }
+
+    #[test]
+    fn issue1691_a_returned_ornament_exports_and_resumes_for_its_owner() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (shots, lists) = departed_shots(me, 1);
+            let (_, state, next, _) = &shots[0];
+            check_returned(state, &lists, me, &format!("{me:?}"), *next);
+        }
+    }
+
+    #[test]
     fn issue1691_a_copied_ornament_exports_and_resumes() {
         check_shots(metamorph_shots, 0);
     }
@@ -3589,6 +3630,7 @@ mod row_hashes {
         check_numbers(standstill_shots, 0);
         check_numbers(ornament_shots, 0);
         check_numbers(metamorph_shots, 0);
+        check_numbers(departed_shots, 0);
         for which in 0..3 {
             check_numbers(changed_shots, which);
         }
