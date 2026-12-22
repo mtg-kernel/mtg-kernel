@@ -942,11 +942,20 @@ mod positions {
             assert!(triggers.iter().map(row).eq(self.triggers.iter().map(row)));
         }
 
-        /// The player with priority sees every waiting payment, in the schema
-        /// 5 observation and in the V8 one.
-        fn assert_payments_shown(&self) {
+        /// `viewer` has priority and sees every waiting payment, in the
+        /// schema 5 observation and in the V8 one. The surface asks for each
+        /// pass, so neither observation can be of a later position.
+        fn assert_payments_shown(&self, viewer: PlayerId) {
             let payer = if self.payer == P0 { "p0" } else { "p1" };
-            let (observation, _) = public_view(&self.state);
+            let mut state = self.state.clone();
+            let mut surface = PolicySurfaceV5::new_with_engine_priority_v1();
+            let decision = surface.next_decision(&mut state).unwrap();
+            assert_eq!(decision.actor(&state), Some(viewer));
+            assert_eq!(state.stack, self.state.stack, "nothing has resolved");
+
+            let v5 =
+                mtg_kernel::rl::observe_policy_v5(&state, &surface, viewer, 0, 0, 0, 1).unwrap();
+            let observation = serde_json::to_value(&v5).unwrap();
             let payments = &observation["projection"]["ward_payments"];
             assert!(payments["pending"].is_null(), "{payments}");
             let expected: Vec<Value> = (1..=self.triggers.len())
@@ -960,12 +969,8 @@ mod positions {
                 .collect();
             assert_eq!(payments["queued"], json!(expected));
 
-            let mut state = self.state.clone();
-            let mut surface = PolicySurfaceV5::new();
-            let decision = surface.next_decision(&mut state).unwrap();
-            let actor = decision.actor(&state).unwrap();
             let v8 =
-                mtg_kernel::rl::observe_policy_v8(&state, &surface, actor, 0, 0, 0, 1).unwrap();
+                mtg_kernel::rl::observe_policy_v8(&state, &surface, viewer, 0, 0, 0, 1).unwrap();
             let queued: Vec<_> = v8
                 .extensions
                 .queued_ward_life_payments
@@ -983,6 +988,14 @@ mod positions {
                 .map(|index| (index, 0, 2))
                 .collect();
             assert_eq!(queued, expected);
+        }
+
+        /// The payer has priority and sees the payments. The payer passes,
+        /// and the other player sees the same ones.
+        fn assert_both_players_see_payments(&mut self) {
+            self.assert_payments_shown(self.payer);
+            act_and_reload(&mut self.state, Action::Pass);
+            self.assert_payments_shown(self.payer.opponent());
         }
     }
 
@@ -1151,11 +1164,7 @@ mod positions {
                 Grantor::LosesAbilities,
                 Grantor::LeavesASecond,
             ] {
-                let mut ward = SquelcherWard::after(payer, grantor);
-                ward.assert_payments_shown();
-                act_and_reload(&mut ward.state, Action::Pass);
-                assert_eq!(ward.state.priority_player, payer.opponent());
-                ward.assert_payments_shown();
+                SquelcherWard::after(payer, grantor).assert_both_players_see_payments();
             }
         }
     }
@@ -1175,7 +1184,7 @@ mod positions {
                     );
                     assert_eq!(ward.state.objects.get(ward.squelcher).zone, zone);
                     ward.assert_waiting();
-                    ward.assert_payments_shown();
+                    ward.assert_both_players_see_payments();
                     check_payments(ward, pay, &at);
                 }
             }
