@@ -23,8 +23,9 @@ use mtg_kernel::cube_pilot_adapter_v1::{
     FastSessionCollector, M2FastSessionCollectorV1, M3_SAMPLE_TEMP1_WIDE_V1,
 };
 use mtg_kernel::cube_pod_runner_v1::{
-    run_read_plan, BuilderRef, DeckSource, GameRole, PilotInfo, PilotKind, PodCaps, PodSeeds,
-    PodUse, ReadDeckSpec, ReadGameSpec, ReadPlan, ATTEMPT_PROCESS_DEATH, ATTEMPT_WORKER_IO,
+    is_watchdog_end, run_read_plan, stop_kind, BuilderRef, DeckSource, GameRole, PilotInfo,
+    PilotKind, PodCaps, PodSeeds, PodUse, ReadDeckSpec, ReadGameSpec, ReadPlan,
+    ATTEMPT_PROCESS_DEATH, ATTEMPT_WORKER_IO,
 };
 use mtg_kernel::cube_read_plan_v1::to_canonical_compact_json;
 use mtg_kernel::cube_seat_v1::{
@@ -1312,13 +1313,16 @@ fn issue1342_d9_replies_need_the_evidence_of_their_own_attempt() {
     .unwrap();
 }
 
-/// A by-name D9 worker may lose who acted last in a panic. It cannot report an
-/// opening work bound, though the same reply is valid from a worker that can,
-/// and it cannot repeat an earlier attempt's reset. Then it is killed, and the
-/// attempt has no result.
+/// A by-name D9 worker may lose who acted last in a panic, and its collector
+/// may fail after a confirmed reset. It cannot confirm a reset for a request
+/// that the collector refused, because a refusal comes before any reset. It
+/// cannot report an opening work bound, though the same reply is valid from a
+/// worker that can, and it cannot repeat an earlier attempt's reset. Then it is
+/// killed, and the attempt has no result.
 #[test]
 fn issue1342_d9_supervisor_accepts_only_what_a_d9_reset_can_prove() {
     const PANICKED: &str = r#"{"id":<ID>,"decisions":1,"physical_decisions":null,"policy_steps":null,"end":{"kind":"panic","message":"fixture"},"last_action_source":null,"first_player_seat":2,"last_acting_seat":null,"pilot_sample":null}"#;
+    const FAILED: &str = r#"{"id":<ID>,"decisions":0,"physical_decisions":null,"policy_steps":null,"end":{"kind":"session_error","code":"d9_collector_error","message":"fixture"},"last_action_source":null,"first_player_seat":2,"last_acting_seat":null,"pilot_sample":null}"#;
     const HALTED: &str = r#"{"id":<ID>,"decisions":0,"physical_decisions":0,"policy_steps":0,"end":{"kind":"terminal","code":"fail_closed","classification":"halted","reason":"engine_halted:StepBoundExceeded:source:0"},"last_action_source":null,"first_player_seat":2,"last_acting_seat":null,"pilot_sample":null}"#;
     let halted = filled(&by_name_line(BOUND, HALTED), 1);
     let accept = |resets: &'static [ByNameReset]| {
@@ -1335,10 +1339,25 @@ fn issue1342_d9_supervisor_accepts_only_what_a_d9_reset_can_prove() {
 
     let (binding, _, answer) = made_up_binding();
     let first_reset = CONFIRMED.replace("<ID>", "0");
-    for (reply, refused) in [
-        (by_name_line(CONFIRMED, PANICKED), None),
-        (by_name_line(BOUND, HALTED), Some(0)),
-        (by_name_line(&first_reset, WON), Some(1)),
+    let request_refused = FAILED.replace("d9_collector_error", "d9_request_refused");
+    for (reply, expected) in [
+        (by_name_line(CONFIRMED, PANICKED), Ok((1, "panic"))),
+        (
+            by_name_line(CONFIRMED, FAILED),
+            Ok((0, "session_error:d9_collector_error")),
+        ),
+        (
+            by_name_line(CONFIRMED, &request_refused),
+            Err((0, "ConfirmedByNameV2 does not fit 0 decisions")),
+        ),
+        (
+            by_name_line(BOUND, HALTED),
+            Err((0, "is no reset evidence of attempt 0 of cube-pod-")),
+        ),
+        (
+            by_name_line(&first_reset, WON),
+            Err((1, "is no reset evidence of attempt 1 of cube-pod-")),
+        ),
     ] {
         let (binding, answer) = (binding.clone(), answer.clone());
         // Each case has its own thread, so its own worker slot.
@@ -1351,14 +1370,18 @@ fn issue1342_d9_supervisor_accepts_only_what_a_d9_reset_can_prove() {
         })
         .join()
         .unwrap();
-        let Some(id) = refused else {
-            for outcome in &outcomes {
-                assert!(matches!(outcome.end, GameEnd::Panic { .. }), "{outcome:?}");
-                assert_eq!(outcome.decisions, 1);
-                assert_eq!(outcome.first_player_seat, Some(2));
-                assert_eq!(outcome.last_acting_seat, None);
+        let (id, reason) = match expected {
+            Ok((decisions, stop)) => {
+                for outcome in &outcomes {
+                    let kind = stop_kind(&outcome.end);
+                    assert_eq!(kind.as_deref(), Some(stop), "{outcome:?}");
+                    assert_eq!(outcome.decisions, decisions);
+                    assert_eq!(outcome.first_player_seat, Some(2));
+                    assert_eq!(outcome.last_acting_seat, None);
+                }
+                continue;
             }
-            continue;
+            Err(refusal) => refusal,
         };
         for outcome in &outcomes[..id] {
             assert!(
@@ -1370,8 +1393,7 @@ fn issue1342_d9_supervisor_accepts_only_what_a_d9_reset_can_prove() {
             panic!("{:?}", outcomes[id]);
         };
         assert_eq!(code, ATTEMPT_WORKER_IO, "{message}");
-        let reason = format!("is no reset evidence of attempt {id} of cube-pod-");
-        assert!(message.contains(&reason), "{message}");
+        assert!(message.contains(reason), "{message}");
         assert!(message.contains("it was killed"), "{message}");
         assert!(
             gone_within(failure_pid(message), Duration::from_secs(10)),
@@ -1422,6 +1444,9 @@ fn issue1342_d9_worker_process_plays_the_rule_of_its_flag() {
             let ready = answer();
             assert!(ready.starts_with(r#"{"ready":"#), "{flag}: {ready}");
             let played = play_on_worker(&mut Some(worker), &spec, &caps, limit, false);
+            // Equal refusals before the first decision would show no play.
+            assert!(played.decisions > 0, "{flag}: {played:?}");
+            assert!(!is_watchdog_end(&played.end), "{flag}: {played:?}");
             let expected = match rule {
                 HandRule::Legacy => pilot.play(&spec, &caps),
                 HandRule::ByNameV2 => pilot.play_by_name(&spec, &caps, false).unwrap().0,

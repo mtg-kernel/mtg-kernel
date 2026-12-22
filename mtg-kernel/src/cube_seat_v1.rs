@@ -11,6 +11,7 @@ use crate::cube_draft_v1::{
     GameCaps, GameEnd, GameTally, PickRecord, StatedRuleDeckBuilder, DECK_CARDS, DRAFTED_CARDS,
     DRAFT_RECORD_SCHEMA, PACK_SIZE, POOL_CARDS, SEATS,
 };
+use crate::expanded_deck_training_v1::cube_d9_collector_v1::D9_REQUEST_REFUSED_CODE;
 use crate::state::SplitMix64;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -585,8 +586,12 @@ impl ByNameReset {
             outcome.end,
             GameEnd::SessionError { .. } | GameEnd::Panic { .. }
         );
+        // The D9 collector refuses a request before any reset. Its other error
+        // can follow one.
+        let refused = matches!(&outcome.end, GameEnd::SessionError { code, .. }
+            if code == D9_REQUEST_REFUSED_CODE);
         let fits = match self {
-            Self::ConfirmedByNameV2 => started,
+            Self::ConfirmedByNameV2 => started && !refused,
             Self::OpeningWorkBound => started && undecided && bound,
             Self::Unconfirmed => undecided && first.is_none() && failure,
         };
