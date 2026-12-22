@@ -548,7 +548,8 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 
 /// The next choice a checked position offers, and how to answer it. `Settle`
 /// passes until the stack is empty, and `Turns` until the main phase that many
-/// turns later. Only Eternal builds have the cards for the last four.
+/// turns later. `Copy` takes the first copy offered and stops at the next
+/// priority. Only Eternal builds have the cards for the last five.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -559,6 +560,7 @@ pub(super) enum Next {
     Settle,
     Turns(u32),
     Decline,
+    Copy,
     KeepTargets,
     BoltToken,
 }
@@ -627,6 +629,18 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 at,
             );
             play(session, Next::Settle, at);
+        }
+        Next::Copy => {
+            let first = |a: &Semantic| match a {
+                Semantic::ChooseEffectOption { option_index, .. } => *option_index == 1,
+                Semantic::OrderTriggers { order, .. } => order.is_sorted(),
+                _ => false,
+            };
+            answer(session, first, at);
+            let menu = session.diagnostic_current_action_semantics().unwrap();
+            if !menu.iter().any(|a| matches!(a, Semantic::Pass { .. })) {
+                answer(session, first, at);
+            }
         }
         Next::Payment => {
             answer(
@@ -773,12 +787,23 @@ fn refuse_altered(
 /// after a payload round trip, and in Eternal builds from renumbered exports.
 /// Each time both players must see the same result.
 pub(super) fn check(native: &GameState, lists: &[Vec<u16>; 2], label: &str, next: Next) {
+    check_in(&EXPORT_MODES, native, lists, label, next);
+}
+
+/// As [`check`], for some of the exports.
+fn check_in(
+    modes: &[(&str, ExportModeV1)],
+    native: &GameState,
+    lists: &[Vec<u16>; 2],
+    label: &str,
+    next: Next,
+) {
     let template = import_template();
     let mut original =
         FastActorSessionV1::import_infoset_with_surface_v1(&template, native.clone(), 0, None);
     play(&mut original, next, label);
     let expected = public_outcome(original.game_state());
-    for (mode, export) in EXPORT_MODES {
+    for &(mode, export) in modes {
         for viewer in [PlayerId::P0, PlayerId::P1] {
             let at = format!("{label}, {mode}, {viewer:?}");
             let out = export(&token_input(native, viewer, lists))
@@ -2561,6 +2586,101 @@ mod copied_permanent {
         }
     }
 
+    /// `own` has entered as the first copy of the game, and `me` has to choose
+    /// what it copies. The first choice is `donor`: their own card in `from`,
+    /// or a creature that the opponent puts in with it by Show and Tell. Their
+    /// `others` were in play before.
+    fn first_copy_choice(
+        me: PlayerId,
+        own: &str,
+        donor: &str,
+        from: Zone,
+        others: &[&str],
+    ) -> (GameState, [Vec<u16>; 2]) {
+        let show = "Show and Tell";
+        let together = from == Zone::Hand;
+        let mut hands = [[&[own, show][..], others].concat(), vec!["Lightning Bolt"]];
+        hands[usize::from(together)].push(donor);
+        let (mut state, lists) = deal(me, &hands[0], &hands[1]);
+        let holder = if together { me.opponent() } else { me };
+        let donor = in_hand(&state, holder, donor);
+        if !together {
+            put(&mut state, donor, from);
+        }
+        for name in others {
+            let other = in_hand(&state, me, name);
+            put(&mut state, other, Zone::Battlefield);
+        }
+        settle(&mut state, &[]);
+        let copy = in_hand(&state, me, own);
+        if own == "Echoing Deeps" {
+            act(&mut state, Action::PlayLand(copy)).unwrap();
+            let decision = advance_until_decision(&mut state);
+            assert!(matches!(decision, Decision::ChooseEffectOption { .. }));
+            return (state, lists);
+        }
+        let four: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
+        let (spell, mana) = if together {
+            (in_hand(&state, me, show), &THREE[..])
+        } else if own == "Phantasmal Image" {
+            (copy, &BLUE[..])
+        } else {
+            (copy, four)
+        };
+        cast_to_copy_choice(&mut state, me, spell, mana, &[copy, donor]);
+        (state, lists)
+    }
+
+    /// The engine finds that choice, and what `triggers` on the entry, in the
+    /// events it hasn't read yet. The newer exports have to keep both.
+    fn check_first_copy(own: &str, donor: &str, from: Zone, others: &[&str], triggers: &[&str]) {
+        for me in BOTH {
+            let (state, lists) = first_copy_choice(me, own, donor, from, others);
+            let label = format!("{own} waits for its choice, {me:?}");
+            let mut played = state.clone();
+            act(&mut played, Action::ChooseEffectOption(1)).unwrap();
+            reply_until(&mut played, &[], |_| true);
+            let stack = played.stack.iter();
+            let mut stack: Vec<&str> = stack.map(|row| shown(&played, row.source)).collect();
+            stack.sort_unstable();
+            assert_eq!(stack, triggers, "{label}");
+            for next in [Next::Copy, Next::Turns(1)] {
+                check_in(&EXPORT_MODES[1..], &state, &lists, &label, next);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1560_a_first_phantasmal_image_still_chooses_and_triggers() {
+        let strix = "Baleful Strix";
+        check_first_copy("Phantasmal Image", strix, Zone::Battlefield, &[], &[strix]);
+    }
+
+    /// The other trigger exiles the card that was copied.
+    #[test]
+    fn issue1560_a_first_superior_spider_man_still_chooses_and_triggers() {
+        let [man, strix] = ["Superior Spider-Man", "Baleful Strix"];
+        check_first_copy(man, strix, Zone::Graveyard, &[], &[strix, strix]);
+    }
+
+    #[test]
+    fn issue1560_a_first_echoing_deeps_still_chooses_and_triggers() {
+        let fountain = "Radiant Fountain";
+        check_first_copy("Echoing Deeps", fountain, Zone::Graveyard, &[], &[fountain]);
+    }
+
+    #[test]
+    fn issue1560_a_creature_in_play_still_triggers_on_a_first_copy() {
+        let [image, strix, guide] = ["Phantasmal Image", "Baleful Strix", "Guide of Souls"];
+        check_first_copy(image, strix, Zone::Battlefield, &[guide], &[strix, guide]);
+    }
+
+    #[test]
+    fn issue1560_a_creature_that_enters_with_a_first_copy_still_triggers() {
+        let [image, inspector] = ["Phantasmal Image", "Thraben Inspector"];
+        check_first_copy(image, inspector, Zone::Hand, &[], &[inspector, inspector]);
+    }
+
     /// Two games that look the same to a viewer export the same bytes. The
     /// opponent does not learn which of two cards in hand became the copy, how
     /// often it had moved, or whether the one that went back to the hand is
@@ -3395,6 +3515,121 @@ mod copied_permanent {
                         rows.push(format!("ROW {label}: plays on"));
                     });
                     off1560::set(0);
+                }
+            }
+        }
+        panic!("\n{}", rows.join("\n"));
+    }
+
+    /// `out` as it would be if its waiting events came from the end of its own
+    /// history, or why that isn't possible.
+    fn from_history(native: &GameState, mut out: InfosetV1) -> Result<InfosetV1, String> {
+        let log = &native.engine.event_log;
+        let history = &native.engine.event_history;
+        let start = history.len() - log.len();
+        if log.is_empty() || !history.range_v2(start..).iter().eq(log) {
+            return Err("the log is not the end of the history".into());
+        }
+        for handle in &out.handles {
+            if let HandleV1::H { e, named, .. } = handle {
+                if (start..history.len()).contains(&(*e as usize)) {
+                    let event = serde_json::to_value(&history[*e as usize]).unwrap();
+                    let kind = event.as_object().and_then(|row| row.keys().next().cloned());
+                    return Err(format!(
+                        "a waiting {} names a stand-in, named {named}",
+                        kind.unwrap_or_default()
+                    ));
+                }
+            }
+        }
+        let rows = out.state.engine.event_history.range_v2(start..);
+        out.state.engine.event_log = rows.iter().cloned().collect();
+        Ok(out)
+    }
+
+    /// For hosted runs only, not for a pull request: a game waits for the
+    /// choice what a permanent copies, and the export's waiting events come
+    /// from the end of its own history. Which exports play on then?
+    #[test]
+    fn rows1560_of_waiting_events_from_the_history() {
+        use crate::infoset_v1::projection::off1560;
+        let [stage, furnace] = By::Stage.cards();
+        let [strix, inspector] = ["Baleful Strix", "Thraben Inspector"];
+        let [image, man, deeps] = ["Phantasmal Image", "Superior Spider-Man", "Echoing Deeps"];
+        let four: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
+        let none: &[&str] = &[];
+        let guide: &[&str] = &["Guide of Souls"];
+        let mut games: Vec<(String, GameState, [Vec<u16>; 2])> = Vec::new();
+        for me in BOTH {
+            for (own, donor, from, others) in [
+                (image, strix, Zone::Battlefield, none),
+                (image, strix, Zone::Battlefield, guide),
+                (image, inspector, Zone::Hand, none),
+                (man, strix, Zone::Graveyard, none),
+                (deeps, "Radiant Fountain", Zone::Graveyard, none),
+            ] {
+                let (state, lists) = first_copy_choice(me, own, donor, from, others);
+                let label = format!("first {own}, {donor} from {from:?}, {others:?}, {me:?}");
+                games.push((label, state, lists));
+            }
+            let show = "Show and Tell";
+            for (own, spell, mana, from) in [
+                (image, image, &BLUE[..], Zone::Battlefield),
+                (image, show, &THREE[..], Zone::Hand),
+                (man, man, four, Zone::Graveyard),
+            ] {
+                let theirs = ["Lightning Bolt", furnace, inspector];
+                let (mut state, lists) = deal(me, &[stage, own, show], &theirs);
+                let [first, copy, spell] =
+                    [stage, own, spell].map(|name| in_hand(&state, me, name));
+                let [furnace, donor] =
+                    [furnace, inspector].map(|name| in_hand(&state, me.opponent(), name));
+                put(&mut state, furnace, Zone::Battlefield);
+                play_copy(&mut state, me, first, furnace);
+                if from != Zone::Hand {
+                    put(&mut state, donor, from);
+                    settle(&mut state, &[]);
+                }
+                cast_to_copy_choice(&mut state, me, spell, mana, &[copy, donor]);
+                let label = format!("later {own}, {inspector} from {from:?}, {me:?}");
+                games.push((label, state, lists));
+            }
+        }
+        let template = import_template();
+        let mut rows = Vec::new();
+        for (label, native, lists) in &games {
+            for next in [Next::Copy, Next::Turns(1)] {
+                let start = native.clone();
+                let mut original =
+                    FastActorSessionV1::import_infoset_with_surface_v1(&template, start, 0, None);
+                play(&mut original, next, label);
+                let expected = public_outcome(original.game_state());
+                for (mode, export) in EXPORT_MODES {
+                    for viewer in BOTH {
+                        let at = format!("{label}, {next:?}, {mode}, {viewer:?}");
+                        add_rows(&mut rows, &at, |rows| {
+                            // Without this branch's own reading of the log.
+                            off1560::set(1 << 17);
+                            let out = export(&token_input(native, viewer, lists));
+                            off1560::set(0);
+                            let told = match out.map(|out| from_history(native, out)) {
+                                Err(error) => format!("{error:?}"),
+                                Ok(Err(words)) => words,
+                                Ok(Ok(out)) => {
+                                    let state = out.state;
+                                    let mut loaded =
+                                        FastActorSessionV1::import_infoset_with_surface_v1(
+                                            &template, state, 0, None,
+                                        );
+                                    play(&mut loaded, next, &at);
+                                    assert_eq!(public_outcome(loaded.game_state()), expected);
+                                    "plays on".into()
+                                }
+                            };
+                            rows.push(format!("ROW {at}: {told}"));
+                        });
+                        off1560::set(0);
+                    }
                 }
             }
         }
@@ -4798,6 +5033,118 @@ mod copied_permanent {
                     return;
                 }
             }
+        }
+
+        /// Permanents that choose what they copy, cards to copy, and ways to
+        /// put several cards into play at once.
+        const ENTRIES: &[(&str, usize)] = &[
+            ("Phantasmal Image", 5),
+            ("Superior Spider-Man", 4),
+            ("Echoing Deeps", 4),
+            ("Show and Tell", 4),
+            ("Exhume", 3),
+            ("Reanimate", 1),
+            ("Flash", 1),
+            ("Recurring Nightmare", 1),
+            ("Goblin Welder", 1),
+            ("Phyrexian Metamorph", 2),
+            ("Baleful Strix", 4),
+            ("Thraben Inspector", 2),
+            ("Skyclave Apparition", 2),
+            ("Orcish Bowmasters", 2),
+            ("Guide of Souls", 2),
+            ("Mulldrifter", 2),
+            ("Llanowar Elves", 1),
+            ("Radiant Fountain", 2),
+            ("Khalni Garden", 1),
+            ("Entomb", 1),
+            ("Faithless Looting", 2),
+            ("Timetwister", 1),
+            ("Black Lotus", 3),
+            ("Mox Sapphire", 2),
+            ("Mox Jet", 2),
+            ("Mox Pearl", 1),
+            ("Sol Ring", 2),
+            ("Mana Crypt", 2),
+            ("City of Brass", 4),
+            ("Mana Confluence", 4),
+        ];
+
+        /// At each choice what a permanent copies: is the log the end of the
+        /// history, do its rows name every card, and does an export play on
+        /// that takes them from its own history?
+        fn waiting(tally: &mut Tally, seed: u64) {
+            use crate::infoset_v1::projection::off1560;
+            off1560::set(0);
+            let (mut game, lists) = begin(ENTRIES, seed);
+            let mut rng = SplitMix64::seed(seed ^ 0x51ed);
+            tally.add("games");
+            for at in 0..DECISIONS {
+                let FastActorResponseV1::Decision(decision) = game.current_response() else {
+                    tally.add("games that ended");
+                    return;
+                };
+                let state = game.game_state();
+                let deeps = crate::eternal_legacy_e9a_v1::statics::deeps_needing_choice(state);
+                let entered = crate::eternal_cube_c8b_v1::entry_choice_source_at_staging_v1(state);
+                if let Some(source) = deeps.or(entered) {
+                    let name = CARD_DEFS[usize::from(state.objects.get(source).card_def)].name;
+                    let when = if copied(state).is_empty() {
+                        "first"
+                    } else {
+                        "later"
+                    };
+                    tally.add(format!(
+                        "{when} {name}: {} waiting events",
+                        state.engine.event_log.len()
+                    ));
+                    let actor = seat(decision.acting_player);
+                    for viewer in BOTH {
+                        let who = if viewer == actor { "chooser" } else { "other" };
+                        for (mode, export) in &EXPORT_MODES[1..] {
+                            off1560::set(1 << 17);
+                            let out = export_now(&game, viewer, &lists, *export);
+                            off1560::set(0);
+                            let words = match out {
+                                refused @ Err(_) => told(&refused, &game, viewer, &lists),
+                                Ok(out) => match from_history(state, out) {
+                                    Err(words) => words,
+                                    Ok(_) if viewer != actor => "every event is named".into(),
+                                    Ok(out) => match ac3_check(&game, &out, seed ^ at as u64) {
+                                        Ok(()) => "plays on".into(),
+                                        Err(error) => {
+                                            tally.note(format!(
+                                                "seed {seed}, decision {at}, {mode}: {error}"
+                                            ));
+                                            "differs".into()
+                                        }
+                                    },
+                                },
+                            };
+                            tally.add(format!("{when} choice, {mode}, {who}: {words}"));
+                        }
+                    }
+                }
+                let rows = game
+                    .diagnostic_current_action_semantics()
+                    .unwrap_or_default();
+                unread(tally, game.game_state(), &rows);
+                let row = choose(&rows, &mut rng);
+                if let Err(error) = game.step(decision.episode_id, decision.step, row as u32) {
+                    tally.note(format!("seed {seed}: {error:?}"));
+                    return;
+                }
+            }
+        }
+
+        #[test]
+        fn random1560_waiting_part_0() {
+            run(70, waiting);
+        }
+
+        #[test]
+        fn random1560_waiting_part_1() {
+            run(71, waiting);
         }
 
         #[test]
