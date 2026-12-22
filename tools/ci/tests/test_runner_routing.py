@@ -608,8 +608,9 @@ LINK = re.compile(r"!?\w+\(\)|[\w.]+ [!=]= '[\w.-]+'")
 
 def servers_missing(step, groups):
     """What is wrong with a step, given the groups that have the servers, or None. Its condition can require one of
-    them: plain links joined by &&, one of them matrix.group == '...'. Otherwise it must do without servers."""
-    condition = re.search(r"^(?:        )?if: (?:\$\{\{ )?(.+?)(?: \}\})?$", step, re.MULTILINE)
+    them: plain links joined by && on one line, one of them matrix.group == '...'. Otherwise it must do without
+    servers."""
+    condition = re.search(r"^(?:        )?if: (?:\$\{\{ )?(.+?)(?: \}\})?$(?!\s*\n {9})", step, re.MULTILINE)
     links = condition[1].split(" && ") if condition else []
     if all(map(LINK.fullmatch, links)) and {f"matrix.group == '{group}'" for group in groups} & set(links):
         return None
@@ -1305,6 +1306,8 @@ class MatrixTests(unittest.TestCase):
                 ("name: New\n        if: ${{ !(always() && matrix.group == 'limited' && vars.MORE) }}", False),
                 ("name: New\n        if: ${{ !contains(')', 'x' && matrix.group == 'limited' && '(') }}", False),
                 ("name: New\n        if: runner.os == 'Linux' # && matrix.group == 'limited' && always()", False),
+                ("name: New\n        if: matrix.group == 'limited'\n          || always()\n        run: cargo build", False),
+                ("if: matrix.group == 'limited'\n\n          || always()", False),
                 ("name: New\n        if: matrix.group == 'limited-model'", False),
                 ("name: Check out repository\n        run: cd target/release && ./server", False),
                 ("name: Check out repository\n        run: cargo +stable build", False),
