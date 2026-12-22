@@ -1249,7 +1249,7 @@ class MatrixTests(unittest.TestCase):
         # The build restores the compiled output the group kept; one part, never part 0 (which holds the plan's
         # heaviest unit), saves it after its tests. No other job saves that scope.
         self.assertIn("scope: tests-workspace-lib\n", build)
-        self.assertNotIn("mode: save", build)
+        self.assertNotIn("scope: tests-workspace-lib\n          mode: save", build)
         save = steps["Save compiled test output"]
         self.assertIn("        if: success() && matrix.group == 'workspace-lib-1'\n", save)
         self.assertIn("scope: tests-workspace-lib\n          mode: save", save)

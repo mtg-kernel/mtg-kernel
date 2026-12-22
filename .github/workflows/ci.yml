@@ -130,6 +130,10 @@ jobs:
       # python, rules-limited, w5-tools, workflow, viewer, docs): only that scope's
       # jobs (tools/ci/ci_scope.py, docs/CI-SCOPES.md).
       checks: ${{ steps.checks.outputs.checks || 'all' }}
+      # The Windows workspace library build's compiled state: 'save' in a run
+      # on main, which leaves it; in a pull request the run on main to take it
+      # from; empty when there is none, and then the build is an ordinary one.
+      compiled_state: ${{ vars.MTG_CI_COMPILED_STATE != 'off' && (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'save' || steps.state.outputs.run) || '' }}
     steps:
       # Agents dispatch CI on pull request branches to get the Windows groups
       # that pull request runs skip. Running every group there repeated the
@@ -316,6 +320,20 @@ jobs:
           PYTHON_RELEVANT: ${{ steps.classify.outputs.python_relevant }}
           RUST_RELEVANT: ${{ steps.classify.outputs.rust_relevant }}
         run: python3 tools/ci/mac_route.py
+
+      # To build everything from nothing again, on main and in pull requests:
+      #   gh variable set MTG_CI_COMPILED_STATE -R mtg-kernel/mtg-kernel --body off
+      - name: Find the compiled state main left
+        id: state
+        timeout-minutes: 1
+        continue-on-error: true
+        if: github.event_name == 'pull_request' && vars.MTG_CI_COMPILED_STATE != 'off'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run=$(python3 tools/ci/shared_state.py compiled-state-workspace-lib-Windows-X64)
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+          echo "compiled state: ${run:-none, building everything}" | tee -a "$GITHUB_STEP_SUMMARY"
 
   # The run's plan, in its job name: read by tools/ci/pr_lookup.py pr-run (a
   # dispatch without inputs at a ready pull request's head decides from it
@@ -2535,8 +2553,20 @@ jobs:
   workspace-lib-build:
     name: Build shared workspace library tests (${{ matrix.os }})
     needs: detect-changes
+    permissions:
+      # To download the state from another run.
+      actions: read
+      contents: read
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
+      # mtg-kernel is one crate of about two million lines. From the state
+      # main left, rustc compiles only the pieces whose code changed. With 16
+      # pieces nearly every change is in all of them, with 4,096 each module
+      # has its own. The price: more time from nothing, and tests that take
+      # about a sixth longer (measured 2026-12-22, PR #1740). On Linux the
+      # tests lose more than the build gains, so its library has no state.
+      CARGO_PROFILE_RELEASE_INCREMENTAL: ${{ needs.detect-changes.outputs.compiled_state != '' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.detect-changes.outputs.compiled_state != '' && '4096' || '16' }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 120
     defaults:
@@ -2619,6 +2649,13 @@ jobs:
         with:
           scope: tests-workspace-lib
 
+      - name: Start from the compiled state of main
+        if: runner.os == 'Windows' && github.event_name == 'pull_request' && needs.detect-changes.outputs.compiled_state != ''
+        uses: ./.github/actions/compiled-state
+        with:
+          scope: workspace-lib
+          run: ${{ needs.detect-changes.outputs.compiled_state }}
+
       # Builds the library test binary with the same Cargo command the parts
       # use, then writes the names of its tests and runs none: the inventory
       # job compares the parts with it.
@@ -2653,6 +2690,14 @@ jobs:
           # Small, and the inventory job of a later rerun needs it.
           retention-days: 14
 
+      # After the uploads: the parts don't wait for it.
+      - name: Leave the compiled state for pull requests
+        if: runner.os == 'Windows' && needs.detect-changes.outputs.compiled_state == 'save'
+        uses: ./.github/actions/compiled-state
+        with:
+          scope: workspace-lib
+          mode: save
+
       - name: Report the hosted Linux runner's memory use
         if: always() && steps.memory_guard.outcome == 'success'
         uses: ./.github/actions/memory-guard
@@ -2671,6 +2716,9 @@ jobs:
     needs: [detect-changes, workspace-lib-build]
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
+      # As in the build: with other settings Cargo compiles the library again.
+      CARGO_PROFILE_RELEASE_INCREMENTAL: ${{ needs.detect-changes.outputs.compiled_state != '' }}
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ needs.detect-changes.outputs.compiled_state != '' && '4096' || '16' }}
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 90
     defaults:
@@ -2862,6 +2910,12 @@ jobs:
       # only on main, tags and manual runs, never for a pull request). The
       # same build is in every part. Save it just once per system, after
       # the tests so the save never delays the start of the other parts.
+      # A part that had to compile again also has a state of several GB, which
+      # would push every other entry out of that cache.
+      - name: Keep the compiled state out of the saved output
+        if: success() && matrix.group == 'workspace-lib-1'
+        run: rm -rf target/release/incremental
+
       - name: Save compiled test output
         if: success() && matrix.group == 'workspace-lib-1'
         uses: ./.github/actions/cargo-build-cache
