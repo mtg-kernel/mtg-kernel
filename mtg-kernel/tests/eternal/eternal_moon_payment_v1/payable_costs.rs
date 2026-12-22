@@ -1221,12 +1221,22 @@ fn issue1411_companion_never_counts_a_treasure_that_already_left() {
 
 /// Puts a Wild Growth on `land` without casting it.
 fn attach_growth(state: &mut GameState, actor: PlayerId, land: ObjectId) {
-    let growth = put(state, actor, "Wild Growth", Zone::Battlefield);
-    state.objects.get_mut(growth).v4.attached_to = Some(mtg_kernel::state::ObjectLinkV4 {
+    attach_aura(state, actor, land, "Wild Growth");
+}
+
+fn attach_blue_sprawl(state: &mut GameState, actor: PlayerId, land: ObjectId) {
+    let sprawl = attach_aura(state, actor, land, "Utopia Sprawl");
+    state.objects.get_mut(sprawl).v4.chosen_color = Some(U);
+}
+
+fn attach_aura(state: &mut GameState, actor: PlayerId, land: ObjectId, name: &str) -> ObjectId {
+    let aura = put(state, actor, name, Zone::Battlefield);
+    state.objects.get_mut(aura).v4.attached_to = Some(mtg_kernel::state::ObjectLinkV4 {
         object: land,
         zone_change_count: 0,
     });
-    state.objects.get_mut(land).attachments.push(growth);
+    state.objects.get_mut(land).attachments.push(aura);
+    aura
 }
 
 /// Ramosian Rally taps a creature instead of paying its mana cost, and
@@ -1279,26 +1289,32 @@ fn issue1413_rally_offers_no_creature_whose_mana_it_needs() {
     }
 }
 
-/// The offer of a cast with convoke or improvise lets Gaea's Cradle pay all
-/// the generic mana it can. After the player has chosen what to tap, the
-/// Mountain pays before Cradle, and one more green stays in the pool.
+/// The offer of a cast with convoke or improvise lets Tolarian Academy pay
+/// all the generic mana it can. After the player has chosen what to tap, the
+/// Mountain pays before Academy, and one more blue stays in the pool.
 #[test]
 fn issue1413_convoke_and_improvise_are_offered_only_if_they_can_finish() {
     use engine::CastMode;
     for (name, basic, others) in [
-        ("Knight-Errant of Eos", "Plains", 3),
-        ("Kappa Cannoneer", "Island", 4),
+        ("Knight-Errant of Eos", "Plains", 4),
+        ("Kappa Cannoneer", "Island", 5),
     ] {
         for actor in [P0, P1] {
-            for growths in [254, 253] {
+            for sprawls in [254, 253] {
                 let mut state = game(actor);
+                let opponent = actor.opponent();
+                // Yavimaya makes each land a Forest. If Academy only adds one
+                // green, the Sphere makes the spell cost too much.
+                for name in ["Yavimaya, Cradle of Growth", "Sphere of Resistance"] {
+                    put(&mut state, opponent, name, Zone::Battlefield);
+                }
                 let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
                 let grown = put(&mut state, actor, basic, Zone::Battlefield);
-                attach_growth(&mut state, actor, grown);
+                attach_blue_sprawl(&mut state, actor, grown);
                 let plain = put(&mut state, actor, basic, Zone::Battlefield);
-                let cradle = put(&mut state, actor, "Gaea's Cradle", Zone::Battlefield);
-                for _ in 0..growths {
-                    attach_growth(&mut state, actor, cradle);
+                let academy = put(&mut state, actor, "Tolarian Academy", Zone::Battlefield);
+                for _ in 0..sprawls {
+                    attach_blue_sprawl(&mut state, actor, academy);
                 }
                 let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
                 for _ in 0..others {
@@ -1308,10 +1324,10 @@ fn issue1413_convoke_and_improvise_are_offered_only_if_they_can_finish() {
                 let spell = put(&mut state, actor, name, Zone::Hand);
                 from_priority(state, actor, |game, _| {
                     cast(game, spell, &[]);
-                    // With 254 Growths there is room for one green, but two
+                    // With 254 Sprawls there is room for one blue, but two
                     // would stay if the Enforcer paid. So the player is not
                     // asked, and the spell is cast for its printed cost.
-                    if growths == 253 {
+                    if sprawls == 253 {
                         assert!(matches!(
                             next(game),
                             Decision::ChooseCastMode { player, options, .. }
@@ -1329,12 +1345,12 @@ fn issue1413_convoke_and_improvise_are_offered_only_if_they_can_finish() {
                     }
                     assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
                     assert_eq!(game.stack.last().unwrap().source, spell);
-                    assert_eq!(game.objects.get(enforcer).tapped, growths == 253);
-                    for land in [mountain, plain, cradle] {
+                    assert_eq!(game.objects.get(enforcer).tapped, sprawls == 253);
+                    for land in [mountain, plain, academy] {
                         assert!(game.objects.get(land).tapped);
                     }
                     assert!(!game.objects.get(grown).tapped);
-                    assert_eq!(game.players[actor.index()].mana_pool, [0, 0, 0, 0, 255, 0]);
+                    assert_eq!(game.players[actor.index()].mana_pool, [0, 255, 0, 0, 0, 0]);
                 });
             }
         }
