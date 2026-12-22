@@ -378,8 +378,12 @@ pub(crate) fn granted_ward_survives(state: &GameState, host: ObjectId, source: O
 
 /// The latest plain removal that surely takes the abilities of `host`: Unable
 /// to Scream, Witness Protection, Dress Down, or the effect of Tishana's
-/// Tidebinder, Azure Beastbinder, The Wondrous Wasp or Oko. A face-down `host`
-/// has none here, so that nothing depends on the card it hides.
+/// Tidebinder or Azure Beastbinder. A face-down `host` has none here, so that
+/// nothing depends on the card it hides.
+///
+/// The Wondrous Wasp and Oko don't count yet. The Wasp's record outlives its
+/// effect (#1502), and an infoset export doesn't renumber the time of Oko's
+/// (#1711).
 fn sure_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
     let live = state
         .objects
@@ -409,12 +413,6 @@ fn sure_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
         .iter()
         .filter(|bound| bound.host == link)
         .map(|bound| bound.timestamp);
-    let wasps = eternal
-        .c7c
-        .wasp_stings
-        .iter()
-        .filter(|sting| sting.target == link && wasp_surely_stayed(state, sting.wasp))
-        .map(|sting| sting.timestamp);
     let is_creature =
         crate::engine::object_has_type(state, host, crate::card_def::CardType::Creature);
     let dress_downs = eternal
@@ -423,14 +421,7 @@ fn sure_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
         .iter()
         .filter(|(dress, _)| is_creature && dress_down_applies(state, *dress))
         .filter_map(|(dress, _)| state.objects.get(dress.object).v4.layer_timestamp);
-    beastbinders
-        .chain(wasps)
-        .chain(dress_downs)
-        .chain(latest)
-        .chain(crate::eternal_e5a_v1::statics::removal_timestamp(
-            state, host,
-        ))
-        .max()
+    beastbinders.chain(dress_downs).chain(latest).max()
 }
 
 /// Whether `aura` is Unable to Scream or Witness Protection, is attached to
@@ -513,45 +504,6 @@ fn works_untouched_since_cast(state: &GameState, object: ObjectId) -> bool {
         }
     }
     untouched
-}
-
-/// Whether The Wondrous Wasp `wasp` is on the battlefield and surely hasn't
-/// phased out since it entered, which ends its effect for good (702.26f,
-/// #1502). In this card pool a permanent phases out only as a target or
-/// attached to one, and the Wasp is never attached. It phases in only as a
-/// turn begins.
-fn wasp_surely_stayed(state: &GameState, wasp: ObjectLinkV4) -> bool {
-    use crate::event::CommittedEvent as E;
-    use crate::event_history_v1::EventKindV1 as K;
-    if !on_battlefield(state, wasp) {
-        return false;
-    }
-    let (mut entered, mut targeted) = (false, false);
-    let kinds = [K::ZoneChange, K::CreateToken, K::Targeted, K::UpkeepBegan];
-    for (_, event) in state.engine.event_history.of_kinds_v2(&kinds) {
-        match event {
-            E::ZoneChange {
-                object,
-                to: Zone::Battlefield,
-                ..
-            }
-            | E::CreateToken { object, .. }
-                if *object == wasp.object =>
-            {
-                (entered, targeted) = (true, false);
-            }
-            E::Targeted {
-                target,
-                target_zone_change_count,
-                ..
-            } if *target == wasp.object && *target_zone_change_count == wasp.zone_change_count => {
-                targeted = true;
-            }
-            E::UpkeepBegan { .. } if targeted => return false,
-            _ => {}
-        }
-    }
-    entered
 }
 
 /// When `source` surely got the abilities it has now. `None` if the game

@@ -746,10 +746,12 @@ fn issue1600_a_woodland_copied_after_the_removal_gives_ward() {
     }
 }
 
-/// The Wondrous Wasp's effect ends for good when it phases out in the end step
-/// before its controller's turn, although `main` lets it come back (#1502).
+// ---- Removals that don't count ----------------------------------------------------------
+
+/// The game can keep The Wondrous Wasp's effect after it ended (#1502), so it
+/// takes no ward yet.
 #[test]
-fn issue1600_the_wasp_takes_the_granted_ward_until_it_phases_out() {
+fn issue1600_the_wondrous_wasp_leaves_the_granted_ward() {
     for me in SEATS {
         for grant in GRANTS {
             let them = me.opponent();
@@ -762,29 +764,27 @@ fn issue1600_the_wasp_takes_the_granted_ward_until_it_phases_out() {
             cast(&mut state, wasp, &[]);
             settle_onto(&mut state, Target::Object(creature));
             assert!(state.objects.get(creature).tapped, "the Wasp's trigger");
-            assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
-            play_to(&mut state, me, Step::End, me);
-            assert_eq!(bolt(&state, creature), NO_WARD, "{me:?} {grant:?}");
-            phase_out(&mut state, me, wasp);
-            assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
-            play_to(&mut state, them, Step::Main1, them);
-            assert!(in_play(&state, wasp), "phased in");
             assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
         }
     }
 }
 
-/// Oko's Elk has lost all abilities, so it only has the ward of a newer source.
+/// An export can change the order of Oko's effect and a source (#1711), so it
+/// takes no ward yet, neither of an older source nor of a newer one.
 #[test]
-fn issue1600_okos_elk_has_only_the_ward_of_a_newer_source() {
+fn issue1600_okos_elk_keeps_the_granted_ward() {
     for me in SEATS {
         let mut state = main_phase(me);
         let elves = put(&mut state, me, SQUELCHER.creature, Zone::Battlefield);
         enter_source(&mut state, me, SQUELCHER);
         elk(&mut state, me, elves);
-        assert_eq!(bolt(&state, elves), NO_WARD, "{me:?}");
-        enter_source(&mut state, me, SQUELCHER);
         assert_eq!(bolt(&state, elves), one_ward(SQUELCHER), "{me:?}");
+        enter_source(&mut state, me, SQUELCHER);
+        let both = Met {
+            wards: 2,
+            life_paid: 2 * SQUELCHER.life,
+        };
+        assert_eq!(bolt(&state, elves), both, "{me:?}");
     }
 }
 
@@ -796,8 +796,6 @@ fn elk(state: &mut GameState, me: PlayerId, target: ObjectId) {
     settled(state);
     assert!(engine::has_effective_subtype(state, target, Subtype::Elk));
 }
-
-// ---- Removals that don't count ----------------------------------------------------------
 
 /// The opponent sees the same face-down creature, so both games must ask for
 /// the same.

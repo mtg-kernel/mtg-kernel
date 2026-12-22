@@ -3049,6 +3049,139 @@ mod phased_out_tidebinder {
             }
         }
     }
+
+    fn in_play(state: &GameState, player: PlayerId, name: &str) -> ObjectId {
+        *state.players[player.index()]
+            .battlefield
+            .iter()
+            .find(|object| state.objects.get(**object).card_def == id(name))
+            .unwrap_or_else(|| panic!("{name} is in play"))
+    }
+
+    /// `player` casts Lightning Bolt at `target` and pays for each ward.
+    /// Returns how many asked.
+    fn wards_of_a_bolted(mut state: GameState, player: PlayerId, target: ObjectId) -> usize {
+        wait_for(&mut state, player, 0);
+        let bolt = hand_card(&state, player, id("Lightning Bolt"));
+        pool(&mut state, player, &[ManaColor::R], 0);
+        act(&mut state, Action::CastSpell(bolt));
+        choose(&mut state, Target::Object(target));
+        let mut asked = 0;
+        loop {
+            match advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+                Decision::CastSpellOrPass { .. } => act(&mut state, Action::Pass),
+                Decision::ChooseEffectBoolean { player: payer, .. } => {
+                    assert_eq!(payer, player);
+                    asked += 1;
+                    act(&mut state, Action::ChooseEffectBoolean(true));
+                }
+                other => panic!("unexpected decision: {other:?}"),
+            }
+        }
+        assert_eq!(state.objects.get(target).zone, Zone::Graveyard);
+        asked
+    }
+
+    /// Walking Ballista loses its abilities to the Tidebinder or to Azure
+    /// Beastbinder. Only a Hexing Squelcher that entered later gives it ward
+    /// (#1600). An export numbers all effect times anew, and must keep the
+    /// order of the removal and the Squelcher.
+    #[test]
+    fn issue1600_an_export_keeps_the_order_of_a_removal_and_a_ward() {
+        for owner in [P0, P1] {
+            for by_tidebinder in [true, false] {
+                for squelcher_is_newer in [true, false] {
+                    check_ward_after_an_export(owner, by_tidebinder, squelcher_is_newer);
+                }
+            }
+        }
+    }
+
+    fn check_ward_after_an_export(owner: PlayerId, by_tidebinder: bool, squelcher_is_newer: bool) {
+        const LANDS: [&str; 3] = ["Plains", "Swamp", "Forest"];
+        let rival = owner.opponent();
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[owner.index()] = vec![id("Walking Ballista"), id("Hexing Squelcher")];
+        lists[owner.index()].extend(LANDS.map(id));
+        lists[rival.index()] = vec![id("Tishana's Tidebinder"), id("Lightning Bolt")];
+        let mut draws = Vec::new();
+        for player in [P0, P1] {
+            draws.extend(vec![player; lists[player.index()].len()]);
+        }
+        for list in &mut lists {
+            list.extend([id("Island"); 4]);
+        }
+        let mut state = copy_game(&lists, &draws);
+        // The times of these entries are gone when the export is made.
+        for name in LANDS {
+            let land = enters(&mut state, owner, name);
+            propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(land, Zone::Graveyard),
+            );
+        }
+        let ballista = enters(&mut state, owner, "Walking Ballista");
+        state.objects.get_mut(ballista).counters.plus1_plus1 = 1;
+        if !squelcher_is_newer {
+            enters(&mut state, owner, "Hexing Squelcher");
+        }
+        let removed_at = if by_tidebinder {
+            wait_for(&mut state, owner, 0);
+            pool(&mut state, owner, &[], 4);
+            act(&mut state, Action::ActivateAbility(ballista, 0));
+            counter_with_tidebinder(&mut state, rival);
+            crate::standard_creatures_v1::removal_timestamp(&state, ballista).unwrap()
+        } else {
+            // The record that Azure Beastbinder's attack trigger makes.
+            let host = ObjectLinkV4 {
+                object: ballista,
+                zone_change_count: state.objects.get(ballista).zone_change_count,
+            };
+            let timestamp = crate::engine::next_timestamp(&mut state);
+            crate::eternal_sideboard_s1e_v1::s1e_state(&mut state)
+                .bound
+                .push(crate::eternal_sideboard_s1e_v1::BoundV1 {
+                    host,
+                    holder: rival,
+                    timestamp,
+                    creature: true,
+                });
+            timestamp
+        };
+        if squelcher_is_newer {
+            enters(&mut state, owner, "Hexing Squelcher");
+        }
+        wait_for(&mut state, P0, 0);
+
+        let wards = crate::eternal_lurrus_v1::granted_life_wards;
+        let expected = usize::from(squelcher_is_newer);
+        let at = format!("{owner:?}, Tidebinder {by_tidebinder}, newer {squelcher_is_newer}");
+        assert_eq!(wards(&state, ballista), expected, "{at}");
+        let asked = wards_of_a_bolted(state.clone(), rival, ballista);
+        assert_eq!(asked, expected, "{at}");
+        for viewer in [P0, P1] {
+            for (mode, export) in EXPORT_MODES {
+                let at = format!("{at}, {viewer:?}, {mode}");
+                let exported = export(&token_input(&state, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                    .state;
+                let ballista = in_play(&exported, owner, "Walking Ballista");
+                assert_eq!(wards(&exported, ballista), expected, "{at}");
+                if squelcher_is_newer {
+                    // With its old time the removal would look newer.
+                    let squelcher = in_play(&exported, owner, "Hexing Squelcher");
+                    let entered_at = exported.objects.get(squelcher).v4.layer_timestamp;
+                    assert!(entered_at.unwrap() < removed_at, "{at}");
+                }
+                // The other viewer doesn't know that hand.
+                if viewer == rival {
+                    let asked = wards_of_a_bolted(exported, rival, ballista);
+                    assert_eq!(asked, expected, "{at}");
+                }
+            }
+        }
+    }
 }
 
 #[cfg(any(
