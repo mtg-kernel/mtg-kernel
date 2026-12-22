@@ -2245,10 +2245,17 @@ mod fire_ice {
             .collect()
     }
 
+    /// Stomp lists both players first, then every creature.
+    fn stomp_menu(state: &GameState) -> Vec<Target> {
+        let mut menu = any_target_menu(state);
+        menu.rotate_right(2);
+        menu
+    }
+
     fn resolve_hand_stomp(state: &mut GameState, giant: ObjectId, choice: Option<u16>, paid: bool) {
         let opponent = state.objects.get(giant).owner.opponent();
         let target = Player(opponent);
-        let menu = any_target_menu(state);
+        let menu = stomp_menu(state);
         choose_second_target(state, giant, R, menu, target);
         let spent = if paid { (2, true) } else { (0, false) };
         finish_hand_cast(state, giant, Omen, R, &[target], choice, spent);
@@ -2430,7 +2437,7 @@ mod fire_ice {
         let caster = state.objects.get(giant).owner;
         pool(state, caster, &[R], 4);
         check_hand_offer(state, giant, &[R], true);
-        let menu = any_target_menu(state);
+        let menu = stomp_menu(state);
         choose_second_target(state, giant, R, menu, Player(caster.opponent()));
     }
 
