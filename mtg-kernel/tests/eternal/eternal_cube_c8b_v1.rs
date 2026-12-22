@@ -5221,6 +5221,10 @@ fn cube_copies_load_refuses_a_hidden_entry_copy_without_a_copy_that_hides_it() {
             save
         };
         assert!(!loads(&changed(&state)), "{actor:?}");
+        // Curie's copy would still be there.
+        let curie = "Curie, Emergent Intelligence";
+        put(&mut state, actor, curie, Zone::Hand);
+        assert!(!loads(&changed(&state)), "{actor:?}");
         put(&mut state, actor, "Assimilation Aegis", Zone::Hand);
         assert!(loads(&changed(&state)), "{actor:?}");
     }
@@ -6287,6 +6291,30 @@ fn cube_copies_chariots_copy_of_a_reflection_token_has_haste() {
     }
 }
 
+/// A returned Metamorph copies Reflection's token, and then Saheeli makes the token
+/// Llanowar Elves. Her copy hides the haste that the Metamorph has. The save loads.
+#[test]
+fn cube_copies_load_accepts_a_copied_reflection_token_under_saheelis_copy() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let token = reflection_copies(&mut state, actor, enforcer, 1)[0];
+        let metamorph = metamorph_returns_as(&mut state, actor, token);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, token, elves);
+        live_and_reloaded(state, |state| {
+            next(state);
+            shows_card(state, token, id("Llanowar Elves"));
+            assert!(!hasty(state, token));
+            shows_card(state, metamorph, id("Myr Enforcer"));
+            assert!(hasty(state, metamorph));
+            to_main_of(state, actor.opponent());
+            assert!(hasty(state, metamorph));
+            next(&mut reload(state));
+        });
+    }
+}
+
 /// A save from before copies had the haste loads, and its copies go on without
 /// it. A new copy of the token in that game has it.
 #[test]
@@ -6641,5 +6669,70 @@ fn cube_copies_reflection_token_copies_the_prototype_values() {
             assert!(hasty(state, copy));
             next(&mut reload(state));
         });
+    }
+}
+
+/// Cecil shows his back face, or Saheeli's copy of him does. An Assimilation Aegis with
+/// the opponent's Cecil covers that with the front face, which a returned Metamorph
+/// copies. The save loads, also once the back face shows again.
+#[test]
+fn cube_copies_load_accepts_a_copy_of_the_front_face_over_the_back() {
+    let name = "Cecil, Dark Knight";
+    for actor in [P0, P1] {
+        for copied_by_saheeli in [true, false] {
+            let opponent = actor.opponent();
+            let (mut state, saheeli) = with_saheeli(actor);
+            let cecil = put(&mut state, actor, name, Zone::Battlefield);
+            event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(cecil, 1));
+            let host = if copied_by_saheeli {
+                let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+                saheeli_copies(&mut state, saheeli, stone, cecil);
+                stone
+            } else {
+                cecil
+            };
+            let shows_face = |state: &GameState, object: ObjectId, face: u8| {
+                shows_card(state, object, id(name));
+                assert_eq!(state.objects.get(object).v4.face_index, face);
+            };
+            shows_face(&state, host, 1);
+            let exiled = put(&mut state, opponent, name, Zone::Battlefield);
+            let aegis = aegis_exiling(&mut state, actor, exiled);
+            equip_aegis(&mut state, actor, aegis, host, exiled);
+            shows_face(&state, host, 0);
+
+            // Saheeli's copy lasts only this turn. The legend rule leaves its
+            // controller one of the two.
+            let returner = if copied_by_saheeli { actor } else { opponent };
+            if returner == opponent {
+                to_main_of(&mut state, opponent);
+            }
+            let metamorph = put(&mut state, returner, "Phyrexian Metamorph", Zone::Graveyard);
+            let reanimate = put(&mut state, returner, "Reanimate", Zone::Hand);
+            pool(&mut state, returner, &[ManaColor::B], 0);
+            cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+            settle_with(&mut state, |_, decision| match decision {
+                Decision::ChooseLegendPermanent { .. } => Action::ChooseLegendPermanent(metamorph),
+                Decision::ChooseEffectTargets { legal_targets, .. }
+                    if legal_targets.contains(&Target::Object(host)) =>
+                {
+                    Action::ChooseEffectTarget(Target::Object(host))
+                }
+                other => first_answer(other),
+            });
+            live_and_reloaded(state, |state| {
+                next(state);
+                shows_face(state, metamorph, 0);
+                let leaves = ProposedEvent::zone_change(aegis, Zone::Graveyard);
+                event::propose_and_commit(state, leaves);
+                next(state);
+                *state = reload(state);
+                next(state);
+                shows_face(state, metamorph, 0);
+                if !copied_by_saheeli {
+                    shows_face(state, host, 1);
+                }
+            });
+        }
     }
 }
