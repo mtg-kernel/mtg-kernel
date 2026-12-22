@@ -2229,7 +2229,9 @@ fn empower(state: &mut GameState, token: ObjectId, amount: u8) {
 }
 
 /// Commandeer: offers a new target for slot `slot` of the spell
-/// `spell`, after `chosen` for the earlier slots. The current target stays
+/// `spell`, after `chosen` for the earlier slots. A slot without a legal target
+/// keeps its own and is not offered: that target may be in no zone, and then no
+/// player could be shown it. Otherwise the current target stays
 /// a candidate while it is still legal, so keeping it is a choice too. If it
 /// was already illegal or has come back as a new object, the player may finish
 /// instead, which keeps it. `kept` lists the earlier slots that kept a target
@@ -2238,18 +2240,26 @@ fn stage_retarget_slot(
     state: &mut GameState,
     continuation: &mut EffectContinuation,
     spell: StackItemId,
-    slot: u8,
-    chosen: Vec<Target>,
+    mut slot: u8,
+    mut chosen: Vec<Target>,
     kept: Vec<u8>,
     path: Vec<u16>,
 ) -> Result<bool, String> {
     let resolving = continuation.ctx.source;
-    let Some(menu) = crate::engine::spell_slot_menu_v1(state, spell, &chosen, resolving) else {
-        // The spell left the stack or has no more slots.
-        retarget_answered_slots(state, spell, &chosen, &kept, resolving)?;
-        return Ok(false);
+    let (candidates, min) = loop {
+        match crate::engine::spell_slot_menu_v1(state, spell, &chosen, resolving) {
+            Some(SpellSlotMenuV1::Keep(current)) => {
+                chosen.push(current);
+                slot = slot.saturating_add(1);
+            }
+            Some(menu) => break slot_prompt(menu),
+            None => {
+                // The spell left the stack or has no more slots.
+                retarget_answered_slots(state, spell, &chosen, &kept, resolving)?;
+                return Ok(false);
+            }
+        }
     };
-    let (candidates, min) = slot_prompt(menu);
     let bindings = candidates
         .iter()
         .filter_map(|target| match *target {
