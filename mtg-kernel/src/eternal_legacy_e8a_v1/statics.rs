@@ -162,27 +162,12 @@ fn regains_no_ability(state: &GameState, object: ObjectId) -> bool {
 
 /// Whether `object` is a card that shows its own front face: no token, not face
 /// down and no copy, whether it entered as one or became one. No running copy
-/// doesn't prove that yet: when two copy effects overlapped and both ended, the
-/// permanent can be left with a card that it isn't. So the definitions recorded
-/// for its copies in this stay must agree with the one it has now.
+/// doesn't prove that yet, see `standard_cards_v1::copies_left_the_wrong_card`.
 fn shows_its_own_front(state: &GameState, object: ObjectId) -> bool {
     state.objects.try_get(object).is_some_and(|live| {
-        !live.v4.is_token
-            && live.v4.face_down_v1.is_none()
-            && live.v4.face_index == 0
-            && crate::standard_cards_v1::archived_copy_printing(
-                state,
-                ObjectLinkV4 {
-                    object,
-                    zone_change_count: live.zone_change_count,
-                },
-                live.card_def,
-            ) == Some(live.card_def)
-    }) && !crate::standard_cards_v1::active_aegis_copy(state, object)
-        && !crate::eternal_vintage_v1::active_copy(state, object)
-        && !crate::eternal_legacy_e7a_v1::active_copy(state, object)
-        && !crate::eternal_cube_c8b_v1::active_copy(state, object)
-        && !crate::eternal_cube_c8c_v1::active_copy(state, object)
+        !live.v4.is_token && live.v4.face_down_v1.is_none() && live.v4.face_index == 0
+    }) && !crate::standard_cards_v1::is_a_copy(state, object)
+        && !crate::standard_cards_v1::copies_left_the_wrong_card(state, object)
 }
 
 /// Whether the card that `object` is now, copies included, is no land.

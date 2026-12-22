@@ -1425,80 +1425,174 @@ fn issue1519_a_dryad_arbor_keeps_a_set_type_as_a_vehicle_only_while_it_is_a_copy
     }
 }
 
-/// Saheeli made a Great Furnace a Dryad Arbor, and then Assimilation Aegis made it
-/// Llanowar Elves. Saheeli's copy ended first and Aegis was destroyed later. The
-/// game now takes the Furnace for a Dryad Arbor. That is an older fault and stays.
-/// By the rules it is a Great Furnace and taps for {R}. As a Vehicle under Blood
-/// Moon it does so only through the Moon's type, as before #1519. It taps by hand
-/// and pays for Lightning Bolt.
-#[test]
-fn issue1519_a_furnace_that_two_copies_left_as_an_arbor_keeps_its_red_mana() {
-    const AEGIS: &str = "Assimilation Aegis";
-    for actor in [P0, P1] {
-        let opponent = opponent_of(actor);
-        let mut state = game(actor);
-        let furnace = put(&mut state, actor, "Great Furnace", Zone::Battlefield);
-        let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
-        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
-        let aegis = put(&mut state, actor, AEGIS, Zone::Hand);
-        pool(&mut state, actor, &[ManaColor::W, ManaColor::U], 1);
-        cast(&mut state, aegis, &[]);
-        match settle(&mut state) {
-            Some(Decision::ChooseTargets { legal_targets, .. }) => {
-                assert!(legal_targets.contains(&Target::Object(elves)));
-            }
-            other => panic!("expected Aegis's target, got {other:?}"),
+/// Nissa animated `actor`'s land `name`. Saheeli made it a Dryad Arbor, and then
+/// Assimilation Aegis made it Llanowar Elves. Saheeli's copy ended first, and in
+/// `actor`'s next turn Aegis was destroyed. The game now takes the land for a Dryad
+/// Arbor. That is an older fault (#1211) and stays. Returns the land and the real
+/// Arbor. With `reload`, the game was saved while both copies ran.
+fn land_left_as_an_arbor(
+    actor: PlayerId,
+    name: &str,
+    reload: bool,
+) -> (GameState, ObjectId, ObjectId) {
+    let mut state = game(actor);
+    let land = put(&mut state, actor, name, Zone::Battlefield);
+    let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
+    let opponent = opponent_of(actor);
+    let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+    let aegis = put(&mut state, actor, "Assimilation Aegis", Zone::Hand);
+    pool(&mut state, actor, &[ManaColor::W, ManaColor::U], 1);
+    cast(&mut state, aegis, &[]);
+    match settle(&mut state) {
+        Some(Decision::ChooseTargets { legal_targets, .. }) => {
+            assert!(legal_targets.contains(&Target::Object(elves)));
         }
-        act(&mut state, Action::ChooseTarget(Target::Object(elves)));
-        settled(&mut state);
-        assert_eq!(state.objects.get(elves).zone, Zone::Exile);
+        other => panic!("expected Aegis's target, got {other:?}"),
+    }
+    act(&mut state, Action::ChooseTarget(Target::Object(elves)));
+    settled(&mut state);
+    assert_eq!(state.objects.get(elves).zone, Zone::Exile);
 
-        // Nissa's animation lasts, so Aegis stays attached through cleanup.
-        animate_with_nissa(&mut state, actor, furnace);
-        saheeli_copies(&mut state, actor, furnace, arbor);
-        settled(&mut state);
-        assert_eq!(state.objects.get(furnace).name, ARBOR);
-        pool(&mut state, actor, &[], 2);
-        act(&mut state, Action::ActivateAbility(aegis, 0));
-        act(&mut state, Action::ChooseTarget(Target::Object(furnace)));
-        settled(&mut state);
-        assert_eq!(state.objects.get(furnace).name, "Llanowar Elves");
+    // This animation lasts, so Aegis stays attached through cleanup.
+    animate_with_nissa(&mut state, actor, land);
+    if !engine::object_has_type(&state, land, CardType::Artifact) {
+        coat(&mut state, actor, land);
+    }
+    saheeli_copies(&mut state, actor, land, arbor);
+    settled(&mut state);
+    assert_eq!(state.objects.get(land).name, ARBOR);
+    pool(&mut state, actor, &[], 2);
+    act(&mut state, Action::ActivateAbility(aegis, 0));
+    act(&mut state, Action::ChooseTarget(Target::Object(land)));
+    settled(&mut state);
+    assert_eq!(state.objects.get(land).name, "Llanowar Elves");
+    if reload {
+        state = reload_mana_game(&state);
+    }
 
-        for mut both in [state.clone(), reload_mana_game(&state)] {
-            to_next_own_main(&mut both, actor);
-            let host = both.objects.get(aegis).v4.attached_to;
-            assert_eq!(host.unwrap().object, furnace);
-            let targets = [Target::Object(aegis)];
-            let disenchant = put(&mut both, actor, "Disenchant", Zone::Hand);
-            pool(&mut both, actor, &[ManaColor::W], 1);
-            cast(&mut both, disenchant, &targets);
-            settled(&mut both);
-            assert_eq!(both.objects.get(aegis).zone, Zone::Graveyard);
-            // The older fault: this should be a Great Furnace again.
-            assert_eq!(both.objects.get(furnace).name, ARBOR);
+    to_next_own_main(&mut state, actor);
+    let host = state.objects.get(aegis).v4.attached_to;
+    assert_eq!(host.unwrap().object, land);
+    let disenchant = put(&mut state, actor, "Disenchant", Zone::Hand);
+    pool(&mut state, actor, &[ManaColor::W], 1);
+    cast(&mut state, disenchant, &[Target::Object(aegis)]);
+    settled(&mut state);
+    assert_eq!(state.objects.get(aegis).zone, Zone::Graveyard);
+    assert_eq!(state.objects.get(land).name, ARBOR);
+    (state, land, arbor)
+}
 
-            for mut after in [both.clone(), reload_mana_game(&both)] {
-                let targets = [Target::Object(furnace)];
-                cast_from_pool(&mut after, actor, SWIFT, &[ManaColor::W], 0, &targets);
-                cast_setter(&mut after, actor, MOON);
-                // The real Arbor is a Mountain now and must not pay.
-                after.objects.get_mut(arbor).tapped = true;
-                for ready in [after.clone(), reload_mana_game(&after)] {
-                    check_set_vehicle(&ready, furnace, &[Subtype::Mountain], &[ManaColor::R]);
+/// The Vehicle `land` taps for one mana of `color` by hand, and alone pays for
+/// `name`.
+fn check_only_source(
+    state: &GameState,
+    actor: PlayerId,
+    land: ObjectId,
+    color: ManaColor,
+    (name, targets): (&str, &[Target]),
+) {
+    assert!(!engine::object_has_type(state, land, CardType::Land));
+    assert_offers(&mut state.clone(), land, &[color], name);
+    let mut by_hand = state.clone();
+    act(&mut by_hand, Action::ActivateManaAbility(land));
+    assert!(by_hand.objects.get(land).tapped);
+    assert_eq!(mana(&by_hand, actor, color), 1);
 
-                    let mut by_hand = ready.clone();
-                    act(&mut by_hand, Action::ActivateManaAbility(furnace));
-                    assert!(by_hand.objects.get(furnace).tapped);
-                    assert_eq!(mana(&by_hand, actor, ManaColor::R), 1);
+    let mut paid = state.clone();
+    let spell = put(&mut paid, actor, name, Zone::Hand);
+    cast(&mut paid, spell, targets);
+    next(&mut paid);
+    assert!(paid.objects.get(land).tapped);
+    settled(&mut paid);
+    assert_ne!(paid.objects.get(spell).zone, Zone::Hand);
+}
 
-                    let mut paid = ready;
-                    let bolt = put(&mut paid, actor, "Lightning Bolt", Zone::Hand);
-                    cast(&mut paid, bolt, &[Target::Player(opponent)]);
-                    settled(&mut paid);
-                    assert!(paid.objects.get(furnace).tapped);
-                    assert_eq!(paid.players[opponent.index()].life, 17);
+/// By the rules that land is a Great Furnace or a Treetop Village, and as a Vehicle
+/// it taps for its own {R} or {G}. The game finds that color only by accident: the
+/// Furnace has it from Blood Moon's type, and the Village from the Arbor it isn't.
+/// It keeps it, as before #1519, also after the card has left and come back.
+#[test]
+fn issue1519_a_land_that_two_copies_left_as_an_arbor_keeps_its_mana_as_a_vehicle() {
+    for actor in [P0, P1] {
+        let bolted = [Target::Player(opponent_of(actor))];
+        for (name, color, spell) in [
+            (
+                "Great Furnace",
+                ManaColor::R,
+                ("Lightning Bolt", &bolted[..]),
+            ),
+            ("Treetop Village", ManaColor::G, ("Llanowar Elves", &[][..])),
+        ] {
+            for reload in [false, true] {
+                let (mut state, land, arbor) = land_left_as_an_arbor(actor, name, reload);
+                if reload {
+                    state = reload_mana_game(&state);
+                }
+                let targets = [Target::Object(land)];
+                cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+                if name == "Great Furnace" {
+                    cast_setter(&mut state, actor, MOON);
+                }
+                // The real Arbor must not pay.
+                state.objects.get_mut(arbor).tapped = true;
+                for ready in [state.clone(), reload_mana_game(&state)] {
+                    check_only_source(&ready, actor, land, color, spell);
+                }
+
+                let basics = put(&mut state, actor, "Boomerang Basics", Zone::Hand);
+                pool(&mut state, actor, &[ManaColor::U], 0);
+                cast(&mut state, basics, &targets);
+                settled(&mut state);
+                assert_eq!(state.objects.get(land).zone, Zone::Hand);
+                act(&mut state, Action::PlayLand(land));
+                settled(&mut state);
+                assert_eq!(state.objects.get(land).zone, Zone::Battlefield);
+                assert_eq!(state.objects.get(land).name, ARBOR);
+                // The Village enters tapped. Life makes the real land a creature.
+                to_next_own_main(&mut state, actor);
+                cast_life(&mut state, actor);
+                cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+                state.objects.get_mut(arbor).tapped = true;
+                for ready in [state.clone(), reload_mana_game(&state)] {
+                    check_only_source(&ready, actor, land, color, spell);
                 }
             }
+        }
+    }
+}
+
+/// A real Dryad Arbor that was a copy of Llanowar Elves for a turn is itself again.
+/// As a Vehicle it has no land type from Blood Moon and no mana, also after it has
+/// left and come back.
+#[test]
+fn issue1519_a_dryad_arbor_that_was_a_copy_once_has_no_mana_as_a_vehicle() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        cast_setter(&mut state, actor, MOON);
+        let targets = [Target::Object(arbor)];
+        cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+        saheeli_copies(&mut state, actor, arbor, elves);
+        settled(&mut state);
+        assert_eq!(state.objects.get(arbor).name, "Llanowar Elves");
+        to_next_own_main(&mut state, actor);
+        assert_eq!(state.objects.get(arbor).name, ARBOR);
+        // The Elves must not pay in the checks below.
+        state.objects.get_mut(elves).tapped = true;
+        for mut after in [state.clone(), reload_mana_game(&state)] {
+            check_vehicle_without_mana(&mut after, arbor, "after the copy");
+        }
+
+        let basics = put(&mut state, actor, "Boomerang Basics", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 0);
+        cast(&mut state, basics, &targets);
+        settled(&mut state);
+        act(&mut state, Action::PlayLand(arbor));
+        settled(&mut state);
+        cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+        for mut after in [state.clone(), reload_mana_game(&state)] {
+            check_vehicle_without_mana(&mut after, arbor, "back again");
         }
     }
 }

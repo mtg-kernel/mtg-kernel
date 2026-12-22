@@ -3918,9 +3918,13 @@ pub(crate) fn mana_abilities_active(state: &GameState, object: ObjectId, def: &C
     }
     // A land that Swift Reconfiguration made a Vehicle lost its land types
     // (205.1a) and with them their mana (305.6). The card is asked first,
-    // because that is cheap and enough for every other permanent.
+    // because that is cheap and enough for every other permanent. If the game
+    // takes the permanent for a card that it isn't, its types prove nothing.
     #[cfg(feature = "eternal-fixtures")]
-    if has_basic_land_type(def) && !crate::engine::object_has_type(state, object, CardType::Land) {
+    if has_basic_land_type(def)
+        && !crate::engine::object_has_type(state, object, CardType::Land)
+        && !copies_left_the_wrong_card(state, object)
+    {
         return false;
     }
     #[cfg(feature = "eternal-fixtures")]
@@ -5877,6 +5881,39 @@ pub(crate) fn active_aegis_copy(state: &GameState, object: ObjectId) -> bool {
             .iter()
             .any(|copy| copy.host == (object, state.objects.get(object).zone_change_count))
     })
+}
+
+/// Whether a copy effect applies to `object` now, whether it entered as a copy or
+/// became one.
+pub(crate) fn is_a_copy(state: &GameState, object: ObjectId) -> bool {
+    active_aegis_copy(state, object)
+        || crate::eternal_vintage_v1::active_copy(state, object)
+        || crate::eternal_legacy_e7a_v1::active_copy(state, object)
+        || crate::eternal_cube_c8b_v1::active_copy(state, object)
+        || crate::eternal_cube_c8c_v1::active_copy(state, object)
+}
+
+/// Whether `object` is no copy and still has the definition of a card that it
+/// isn't. When two copies overlap and the earlier one ends first, the later one
+/// puts back what the earlier one had made of the permanent (#1211). The game
+/// doesn't correct that, also not when the permanent leaves and comes back. The
+/// first definition recorded for `object`, in this stay or an earlier one, is its
+/// own card: each copy records what it replaces before what it brings.
+///
+/// This may only keep a new rule from applying. It never says what `object` has.
+pub(crate) fn copies_left_the_wrong_card(state: &GameState, object: ObjectId) -> bool {
+    let first = state.standard_v1.as_ref().and_then(|standard| {
+        standard
+            .copied_card_defs
+            .iter()
+            .find(|&&(id, _, _)| id == object)
+    });
+    first.is_some_and(|&(_, _, own)| {
+        state
+            .objects
+            .try_get(object)
+            .is_some_and(|live| live.card_def != own)
+    }) && !is_a_copy(state, object)
 }
 
 /// Recover the physical definition in older, noncast saves without an exile-departure receipt.
