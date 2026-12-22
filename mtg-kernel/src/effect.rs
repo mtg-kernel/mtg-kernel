@@ -12176,8 +12176,7 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
                     let mut all = selected.clone();
                     all.extend(legal.iter().cloned());
                     let expected = standard_copy::candidates(&view, pending, choice)?;
-                    if all.len() != expected.len()
-                        || !all.iter().all(|x| expected.contains(x))
+                    if !standard_copy::same_candidates(&all, &expected)
                         || *chooser != pending.ctx.controller
                         || *path != choice.path
                         || *ordered

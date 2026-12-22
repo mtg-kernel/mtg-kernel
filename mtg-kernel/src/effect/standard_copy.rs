@@ -108,6 +108,21 @@ pub(super) fn candidates(
     })
     .collect())
 }
+/// Whether a saved menu holds exactly the `expected` candidates, each as
+/// often as expected, in any order.
+pub(super) fn same_candidates(
+    menu: &[EffectTargetCandidate],
+    expected: &[EffectTargetCandidate],
+) -> bool {
+    let count = |list: &[EffectTargetCandidate], candidate: &EffectTargetCandidate| {
+        list.iter().filter(|other| *other == candidate).count()
+    };
+    menu == expected
+        || (menu.len() == expected.len()
+            && menu
+                .iter()
+                .all(|candidate| count(menu, candidate) == count(expected, candidate)))
+}
 pub(super) fn stage(
     state: &mut GameState,
     pending: &mut EffectContinuation,
