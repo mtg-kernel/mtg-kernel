@@ -1,0 +1,195 @@
+name: Focused Rust tests
+
+# One build, then only the tests named in the input, on any branch. For a fix
+# in progress: show that a new test fails before the change and passes after
+# it, without the whole pull request set.
+#
+#   gh workflow run focused-tests.yml --ref BRANCH \
+#     -f suite=eternal_integration -f tests='issue1479_ eternal_premodern_p1b_v1::'
+#
+# This is not a merge check. A pull request still needs its own ci.yml run,
+# and a pass here says nothing about the tests it did not name.
+
+'on':
+  workflow_dispatch:
+    inputs:
+      suite:
+        description: Integration suite, or lib for the library tests
+        type: choice
+        options:
+          - eternal_integration
+          - standard_integration
+          - pauper_integration
+          - fdn_integration
+          - lib
+        default: eternal_integration
+      tests:
+        description: Parts of test names, separated by spaces. Each must match at least one test.
+        type: string
+        required: true
+      features:
+        description: Card catalog features. "usual" is the set ci.yml builds this suite with.
+        type: choice
+        options:
+          - usual
+          - none
+          - limited-fdn-fixtures
+          - standard-magezero-fixtures
+          - eternal-fixtures
+          - eternal-fixtures,m5-driver-fixtures
+        default: usual
+  # A change to this file runs it once on a small case.
+  pull_request:
+    paths:
+      - .github/workflows/focused-tests.yml
+
+run-name: "Focused tests: ${{ inputs.tests || 'self-test' }}"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # As in ci.yml: neither setting changes what a program computes.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_BUILD_JOBS: "4"
+
+jobs:
+  focused:
+    name: Focused tests (${{ inputs.suite || 'self-test' }}, opt-level ${{ matrix.opt }})
+    # The repository's numeric id, as in pinned-release-build.yml: a fork has
+    # another one.
+    if: >-
+      github.repository_id == '1303347549' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        opt: ["1", "3"]
+    env:
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.opt }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      # Compressed memory (zram): see the note at the first swap step of
+      # ci.yml (job rust-quality).
+      - name: Add swap space for the build
+        run: |
+          sudo modprobe zram
+          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
+          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
+          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
+          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
+          sudo mkswap /dev/zram0
+          sudo swapon -p 100 /dev/zram0
+
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+
+      - name: Guard the hosted Linux runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Install pinned Rust
+        run: |
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --no-self-update
+
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-tests-ubuntu-24.04-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-registry-tests-ubuntu-24.04-
+
+      # Inputs reach the shell only through the environment and are checked
+      # here: a typed test name may hold only what a Rust path can.
+      - name: Read the request
+        env:
+          SUITE: ${{ inputs.suite || 'eternal_integration' }}
+          FEATURES: ${{ inputs.features || 'usual' }}
+          TESTS: ${{ inputs.tests || 'eternal_premodern_p1b_v1::' }}
+        run: |
+          case "$SUITE" in
+            lib) target=--lib; usual=eternal-fixtures,m5-driver-fixtures ;;
+            eternal_integration) target="--test $SUITE"; usual=eternal-fixtures,m5-driver-fixtures ;;
+            standard_integration) target="--test $SUITE"; usual=standard-magezero-fixtures ;;
+            fdn_integration) target="--test $SUITE"; usual=limited-fdn-fixtures ;;
+            pauper_integration) target="--test $SUITE"; usual= ;;
+            *) echo "::error::unknown suite"; exit 1 ;;
+          esac
+          case "$FEATURES" in
+            usual) features=$usual ;;
+            none) features= ;;
+            *) features=$FEATURES ;;
+          esac
+          [[ "$features" =~ ^[a-z0-9,-]*$ ]] || { echo "::error::features may hold only a-z, 0-9, commas and hyphens"; exit 1; }
+          set -f
+          filters=($TESTS)
+          set +f
+          [ "${#filters[@]}" -gt 0 ] || { echo "::error::name at least one test filter"; exit 1; }
+          for filter in "${filters[@]}"; do
+            [[ "$filter" =~ ^[A-Za-z0-9_:]+$ ]] || { echo "::error::a test filter may hold only letters, digits, _ and :"; exit 1; }
+          done
+          {
+            echo "CARGO_ARGS=--release --locked -p mtg-kernel $target${features:+ --features $features}"
+            echo "FILTERS=${filters[*]}"
+          } >> "$GITHUB_ENV"
+          {
+            echo "Commit $(git rev-parse HEAD), suite $SUITE, features ${features:-none}"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the suite and list its tests
+        run: |
+          SECONDS=0
+          cargo test $CARGO_ARGS --no-run
+          echo "Build: $SECONDS s" | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo test $CARGO_ARGS -- --list --format terse > all-tests.txt
+          # A filter that matches nothing would pass without running a test.
+          missing=0
+          for filter in $FILTERS; do
+            count=$(grep -c -F -- "$filter" all-tests.txt || true)
+            echo "$filter: $count tests"
+            if [ "$count" -eq 0 ]; then
+              echo "::error::no test matches $filter"
+              missing=1
+            fi
+          done
+          exit "$missing"
+
+      # libtest matches parts of names, so the summary lists what really ran.
+      # Each filter gets its own process, as ci.yml gives each module one.
+      - name: Run the chosen tests
+        run: |
+          status=0
+          for filter in $FILTERS; do
+            code=0
+            cargo test $CARGO_ARGS -- "$filter" 2>&1 | tee focused.log || code=$?
+            [ "$code" -eq 0 ] || status=$code
+            {
+              echo
+              echo "$filter: exit $code"
+              echo '```'
+              grep -E '^test .* \.\.\. (ok|FAILED|ignored)|^test result:' focused.log || echo "no test reported a result"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$status"
+
+      - name: Report the hosted Linux runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report
