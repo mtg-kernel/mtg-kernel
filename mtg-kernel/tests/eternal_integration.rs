@@ -221,6 +221,8 @@ mod denial_owned_draws_v1;
 #[path = "eternal/text_color_change_v1.rs"]
 mod text_color_change_v1;
 
+#[path = "eternal/copy_chain_probe_v1.rs"]
+mod copy_chain_probe_v1;
 #[path = "eternal/popular_decks_v1.rs"]
 mod popular_decks_v1;
 #[path = "eternal/popular_w01_v1.rs"]
