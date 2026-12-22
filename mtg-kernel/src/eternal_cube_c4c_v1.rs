@@ -58,11 +58,9 @@
 #![cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 
 use crate::card_def::{CardType, DynamicValueDef, TargetSpec, CARD_DEFS};
-use crate::copy_entry_v1::ProvenanceV1;
 use crate::effect::{EffectContinuation, EffectFrame, EffectOp, ExecCtx, ObjectRef, PlayerRef};
 use crate::eternal_cards_v1::EternalOpV1;
 use crate::event::{self, CommittedEvent, ProposedEvent};
-use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Target, Zone};
@@ -578,13 +576,12 @@ fn armor_bonus_outlasts_removal(state: &GameState, object: ObjectId) -> bool {
     let Some(timestamp) = live.v4.animation_timestamp else {
         return false;
     };
-    let armor = link_of(state, object);
     live.v4.face_down_v1.is_none()
         && crate::continuous_characteristics_v1::granted_ability_survives(state, object, timestamp)
         && !crate::standard_cards_v1::had_card_def_matching(
             state,
             object,
-            armor.zone_change_count,
+            live.zone_change_count,
             |card| {
                 card != live.card_def
                     && CARD_DEFS
@@ -592,26 +589,8 @@ fn armor_bonus_outlasts_removal(state: &GameState, object: ObjectId) -> bool {
                         .is_some_and(|def| def.animation.is_some())
             },
         )
-        && state
-            .engine
-            .event_history
-            .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
-            .any(|(_, event)| {
-                let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
-                    return false;
-                };
-                matches!(
-                    journal.as_ref(),
-                    ProvenanceV1::LandAnimated {
-                        host,
-                        card_def,
-                        animation_timestamp,
-                        ..
-                    } if *host == armor
-                        && *card_def == live.card_def
-                        && *animation_timestamp == timestamp
-                )
-            })
+        && crate::engine::live_animation_record_v1(state, object)
+            .is_some_and(|(card, _)| card == live.card_def)
 }
 
 /// The "+1/+1 for each artifact and/or enchantment you control" of a

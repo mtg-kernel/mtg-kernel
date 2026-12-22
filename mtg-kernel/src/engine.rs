@@ -34568,28 +34568,81 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
     }
 }
 
-fn animation_expires_at_cleanup(object: &crate::state::GameObject) -> bool {
-    object.v4.animation_timestamp.is_some()
-        && card_def::CARD_DEFS[object.card_def as usize]
-            .animation
-            .is_some_and(|animation| animation.until_end_of_turn)
+/// The animation that the permanent `id` has now, as the history recorded it
+/// when the ability resolved: the card that was animated, and whether the
+/// animation is "until end of turn". `None` without an animation, or without a
+/// record of it (builds without the Eternal cards write none, and saves from
+/// before 2026-11-26 have none).
+pub(crate) fn live_animation_record_v1(state: &GameState, id: ObjectId) -> Option<(u16, bool)> {
+    let object = state.objects.try_get(id)?;
+    let timestamp = object.v4.animation_timestamp?;
+    let permanent = ObjectLinkV4 {
+        object: id,
+        zone_change_count: object.zone_change_count,
+    };
+    state
+        .engine
+        .event_history
+        .scan_for_v1(&[EventKindV1::CopyEntryProvenanceV1])
+        .iter()
+        .rev()
+        .find_map(|event| {
+            let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+                return None;
+            };
+            match journal.as_ref() {
+                crate::copy_entry_v1::ProvenanceV1::LandAnimated {
+                    host,
+                    card_def,
+                    until_end_of_turn,
+                    animation_timestamp,
+                    ..
+                } if *host == permanent && *animation_timestamp == timestamp => {
+                    Some((*card_def, *until_end_of_turn))
+                }
+                _ => None,
+            }
+        })
+}
+
+/// Whether the animation of the permanent `id` ends at this cleanup. Its
+/// record decides, because a copy effect can have changed the card since.
+/// Only without a record does the card that the permanent shows decide.
+fn animation_expires_at_cleanup(state: &GameState, id: ObjectId) -> bool {
+    state.objects.try_get(id).is_some_and(|object| {
+        object.v4.animation_timestamp.is_some()
+            && live_animation_record_v1(state, id).map_or_else(
+                || {
+                    card_def::CARD_DEFS[object.card_def as usize]
+                        .animation
+                        .is_some_and(|animation| animation.until_end_of_turn)
+                },
+                |(_, until_end_of_turn)| until_end_of_turn,
+            )
+    })
 }
 
 // Also used on a private copy for historical Pauper scorer inputs. Keep
 // these field updates separate from trigger, receipt and step processing.
 fn clear_cleanup_characteristics_v1(state: &mut GameState) {
+    let expired_animations: Vec<ObjectId> = state
+        .objects
+        .iter()
+        .map(|(id, _)| id)
+        .filter(|&id| animation_expires_at_cleanup(state, id))
+        .collect();
     for player in &mut state.players {
         player.poison_prevention_v1.0 = false;
     }
     // CR 514.2: damage is removed and effects with this duration end.
     // The caller owns the separately ordered discard obligation.
-    for (_, obj) in state.objects.iter_mut() {
+    for (id, obj) in state.objects.iter_mut() {
         obj.damage = 0;
         obj.v4.deathtouch_damage = false;
         obj.v4.temporary_base_pt_v1 = None;
         obj.v4.skrelv_grants_v1 = None;
         obj.v4.melira_protection_v1 = None;
-        if animation_expires_at_cleanup(obj) {
+        if expired_animations.contains(&id) {
             obj.v4.animation_timestamp = None;
         }
     }

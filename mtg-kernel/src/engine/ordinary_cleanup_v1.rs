@@ -299,11 +299,11 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
             && (has_expiring_toughness_bonus(state)
                 || crate::standard_cards_v1::has_expiring_crew(state)
                 || battlefield_objects(state)
-                    .filter_map(|id| state.objects.try_get(id))
+                    .filter_map(|id| Some((id, state.objects.try_get(id)?)))
                     // Vinestalk's 3/3 effect can outlast the attacking land.
-                    .any(|object| {
+                    .any(|(id, object)| {
                         object.v4.temporary_base_pt_v1.is_some()
-                            || animation_expires_at_cleanup(object)
+                            || animation_expires_at_cleanup(state, id)
                             // Tough Cookie stores its animation on the target artifact.
                             || object.v4.creature_upgrade.as_ref().is_some_and(|upgrade| {
                                 upgrade.temporary_creature.is_some()
