@@ -350,7 +350,10 @@ impl WalkerV1<'_> {
         match (stamps, value) {
             (StampsV1::Value | StampsV1::Last(_), Value::Null) => {}
             (StampsV1::Value, stamp) => found.push(stamp),
-            (StampsV1::Last(length), Value::Array(tuple)) if tuple.len() == length => {
+            (StampsV1::Last(length), Value::Array(tuple)) => {
+                if tuple.len() != length {
+                    return Err(wrong());
+                }
                 found.extend(tuple.last_mut());
             }
             (StampsV1::Rows(length), Value::Array(rows)) => {
