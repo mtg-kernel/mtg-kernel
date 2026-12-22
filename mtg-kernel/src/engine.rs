@@ -28109,16 +28109,26 @@ pub(crate) fn validate_pending_activation(
             "granted source-power activation requires a departure-capture successor".into(),
         );
     }
-    let expected_cauldron = if pending.full_text_activation_v1.is_empty() {
-        crate::standard_cards_v1::capture_cauldron_grant(
-            state,
-            pending.source,
-            pending.ability_index,
-        )
-    } else {
-        Default::default()
+    // The lookup above found a recorded grant by its donor and ability. Its
+    // index can have moved, but never names a printed ability. Without a
+    // record the index names no grant.
+    let cauldron_matches = match pending.cauldron_grant.0 {
+        Some(_) => {
+            pending.full_text_activation_v1.is_empty()
+                && usize::from(pending.ability_index) > def.activated_abilities.len()
+        }
+        None => {
+            !pending.full_text_activation_v1.is_empty()
+                || crate::standard_cards_v1::capture_cauldron_grant(
+                    state,
+                    pending.source,
+                    pending.ability_index,
+                )
+                .0
+                .is_none()
+        }
     };
-    if pending.cauldron_grant != expected_cauldron {
+    if !cauldron_matches {
         return Err("pending Cauldron grant changed".into());
     }
     // Immediate taps and hand special actions never create a pending
@@ -37332,16 +37342,20 @@ fn resolved_pending_activated_ability(
             .ok()
             .flatten();
     }
+    // An older save can hold another index for the same grant, so its donor
+    // and local ability identify it, never the index.
+    if let Some(grant) = pending.cauldron_grant.0 {
+        return crate::standard_cards_v1::cauldron_grant_ability(state, pending.source, grant);
+    }
     // The session needs the live definitions of immediate mana abilities,
     // but a restored announcement cannot put them on the stack.
     #[cfg(feature = "eternal-fixtures")]
-    if pending.cauldron_grant.0.is_none()
-        && (pending.ability_index == crate::eternal_vintage_v1::SAGA_MANA_INDEX
-            || crate::eternal_legacy_e8a_v1::statics::is_special_activation(
-                state,
-                pending.source,
-                pending.ability_index,
-            ))
+    if pending.ability_index == crate::eternal_vintage_v1::SAGA_MANA_INDEX
+        || crate::eternal_legacy_e8a_v1::statics::is_special_activation(
+            state,
+            pending.source,
+            pending.ability_index,
+        )
     {
         return None;
     }
@@ -38423,12 +38437,19 @@ pub(crate) fn pending_martyr_reveal_v1(state: &GameState) -> bool {
         .as_ref()
         .is_some_and(|pending| {
             state.objects.try_get(pending.source).is_some_and(|object| {
-                resolved_activated_ability(
-                    object.card_def,
-                    pending.ability_index,
-                    state,
-                    pending.source,
-                )
+                match pending.cauldron_grant.0 {
+                    Some(grant) => crate::standard_cards_v1::cauldron_grant_ability(
+                        state,
+                        pending.source,
+                        grant,
+                    ),
+                    None => resolved_activated_ability(
+                        object.card_def,
+                        pending.ability_index,
+                        state,
+                        pending.source,
+                    ),
+                }
                 .as_ref()
                 .is_some_and(crate::eternal_sideboard_s1d_v1::martyr::ability)
             })
@@ -40264,13 +40285,8 @@ fn finish_optional_activation_targets(state: &mut GameState) -> Result<(), Strin
             "optional activation targets cannot finish before an interactive discard".to_string(),
         );
     }
-    let ability = resolved_activated_ability(
-        state.objects.get(pending.source).card_def,
-        pending.ability_index,
-        state,
-        pending.source,
-    )
-    .expect("validate_pending_activation already confirmed this ability index resolves");
+    let ability = resolved_pending_activated_ability(state, &pending)
+        .expect("validate_pending_activation already confirmed this ability index resolves");
     if !activation_target_choices(pending.source, &ability, &pending.targets_chosen, state).1 {
         return Err(
             "the pending activation targets do not satisfy the Flagbearer requirement".into(),

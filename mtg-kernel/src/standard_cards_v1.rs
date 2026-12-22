@@ -6497,6 +6497,26 @@ pub(crate) fn capture_cauldron_grant(
     )
 }
 
+/// The ability of `grant` while `host` still has it, whatever its index is
+/// now. That index moves when an earlier Cauldron's grant is lost.
+pub(crate) fn cauldron_grant_ability(
+    state: &GameState,
+    host: ObjectId,
+    grant: crate::cauldron_grants_v1::CauldronGrantV1,
+) -> Option<crate::card_def::ActivatedAbilityDef> {
+    use crate::state::AbilitySourceContractV4;
+    if AbilitySourceContractV4::capture(state, host) != grant.host {
+        return None;
+    }
+    cauldron_granted_abilities(state, host)
+        .into_iter()
+        .find(|&(_, card, local, _)| {
+            local == grant.local_index
+                && AbilitySourceContractV4::capture(state, card) == grant.donor
+        })
+        .map(|(_, _, _, ability)| ability)
+}
+
 pub(crate) fn cauldron_activation_allowed(
     state: &GameState,
     host: ObjectId,
