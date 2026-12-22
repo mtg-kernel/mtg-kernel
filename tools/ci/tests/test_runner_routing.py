@@ -571,15 +571,37 @@ LIBRARY_BLOCKS = tuple(zip(LIBRARY_JOBS, LIBRARY_JOBS[1:] + ("python-env-build",
 
 
 class MatrixTests(unittest.TestCase):
+    def test_fixture_features_are_in_ci(self):
+        import tomllib
+
+        manifest = tomllib.loads((WORKFLOW.parents[2] / "mtg-kernel/Cargo.toml").read_text(encoding="utf-8"))
+        fixtures = {name for name in manifest["features"] if name.endswith("-fixtures")}
+        # Count literal build and test arguments, never comments, step names or lint alone.
+        build = re.compile(r"\s*(?:run: )?(?:cargo (?:build|test)|python3? python/tools/run_rust_\w+\.py) ")
+        workflow = WORKFLOW.read_text(encoding="utf-8").replace("\\\n", " ")
+        commands = "\n".join(line.partition("#")[0] for line in workflow.splitlines() if build.match(line))
+        covered = {feature for _, features in shared_build_settings(commands) for feature in features}
+        self.assertEqual(fixtures - covered, {
+            # The successor catalog changes the frozen Eternal layout. Its separate
+            # validation commands are documented in data/eternal_v1/README.md.
+            "eternal-anonymous-copy-fixtures",
+        })
+
     def test_a_pull_request_and_its_windows_complement_cover_every_group_once(self):
         block = job_block("rust-test-groups", "limited-build")
         groups = matrix_groups(block)
         exclude = block[block.index("        exclude:"):].splitlines()[0]
-        pull_request, complement = (set(re.findall(r'\{"os":"windows-2025","group":"([a-z0-9-]+)"\}', part))
-                                    for part in exclude.split("'windows-complement'"))
+        pull_request, complement, full = (json.loads(part) for part in re.findall(r"'(\[.*?\])'", exclude))
+        # Popular is Linux-only, even on main and in Windows-only dispatches.
+        def excluded(rows):
+            return {row["group"] for row in rows if row["os"] == "windows-2025"}
+
         self.assertEqual(len(groups), len(set(groups)))
+        self.assertIn("popular", groups)
+        self.assertEqual(excluded(full), {"popular"})
+        pull_request, complement = excluded(pull_request), excluded(complement)
         self.assertEqual(pull_request | complement, set(groups))
-        self.assertFalse(pull_request & complement)
+        self.assertEqual(pull_request & complement, {"popular"})
         # Windows runs the Eternal catalog on main and in the complement, never in a pull request's own run.
         self.assertEqual({group for group in groups if group.startswith("eternal")}, ETERNAL_GROUPS)
         self.assertLessEqual(ETERNAL_GROUPS, pull_request)
@@ -652,10 +674,26 @@ class MatrixTests(unittest.TestCase):
         for command in commands:
             self.assertEqual(WORKFLOW.read_text(encoding="utf-8").count(command), 1)
 
-    def test_the_split_eternal_groups_are_required(self):
+    def test_popular_lints_then_runs_both_test_targets_separately(self):
+        block = job_block("rust-test-groups", "limited-build")
+        steps = [step for step in block.split("\n      - name: ") if "if: matrix.group == 'popular'\n" in step]
+        lint, tests = steps
+        self.assertIn('CARGO_BUILD_JOBS: "1"', lint)
+        popular = "popular-202612-fixtures"
+        with_driver = f"{popular},m5-driver-fixtures"
+        self.assertEqual([line.strip() for line in lint.splitlines() if "cargo clippy" in line], [
+            f"cargo clippy --release --locked -p mtg-kernel --lib --features {popular} -- -D warnings",
+            f"cargo clippy --release --locked -p mtg-kernel --all-targets --features {with_driver} -- -D warnings",
+        ])
+        prefix = f"cargo test --release --locked -p mtg-kernel --features {with_driver} "
+        self.assertEqual([line.strip().split(" -- ", 1)[0] for line in tests.splitlines() if "cargo test" in line],
+                         [prefix + "--lib", prefix + "--test eternal_integration"])
+
+    def test_popular_and_the_split_eternal_groups_are_required(self):
         gate = job_block("rust-tests", "eternal-integration-build")
         report = WORKFLOW.read_text(encoding="utf-8").split("\n  post-merge-report:\n", 1)[1]
-        for group, job, following in (("eternal-clippy", "rust-test-groups", "limited-build"),
+        for group, job, following in (("popular", "rust-test-groups", "limited-build"),
+                                      ("eternal-clippy", "rust-test-groups", "limited-build"),
                                       ("eternal-examples", "rust-eternal-integration-parts", "eternal-integration-inventory")):
             with self.subTest(group=group):
                 block = job_block(job, following)

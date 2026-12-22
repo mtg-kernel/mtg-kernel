@@ -37,7 +37,7 @@ def workflow_step(step):
 
 
 # Job lists of the pull request run at the dispatched commit (see test_pr_lookup.py for real ones).
-LINUX_GROUPS = ("workspace-lib", "workspace-targets", "standard", "eternal", "eternal-clippy", "cuda", "native-store",
+LINUX_GROUPS = ("workspace-lib", "workspace-targets", "standard", "eternal", "eternal-clippy", "popular", "cuda", "native-store",
                 "trace", "saved-input", "limited-store")
 WHOLE_SET_JOBS = [{"name": "Detect changed paths", "status": "completed", "conclusion": "success"},
                   *({"name": f"Rust tests (ubuntu-24.04, {group})", "status": "in_progress", "conclusion": None}
