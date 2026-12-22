@@ -5447,15 +5447,18 @@ mod paradise_return_witness {
 
     /// #1616: both players' exports carry a return that is still due and who is
     /// due it, also while the opponent controls the land or it is phased out.
-    /// The imported game plays on to the untap step like the original.
+    /// The game in the payload plays on to the untap step like the original.
     #[test]
     fn both_views_export_while_a_paradise_is_due() {
         let paradise = card_id_by_name("Undiscovered Paradise").unwrap();
         let outcome = |mut game: GameState, player: PlayerId| {
             to_next_upkeep(&mut game, player);
-            let there = game.objects.iter().any(|(_, object)| {
+            // An export also keeps stand-ins for the land's earlier stays in
+            // the command zone. They aren't phased out.
+            let there = game.objects.iter().any(|(id, object)| {
                 object.card_def == paradise
-                    && matches!(object.zone, Zone::Battlefield | Zone::Command)
+                    && (object.zone == Zone::Battlefield
+                        || crate::state::object_is_phased_out(&game, id))
             });
             let left = SEATS.map(|seat| permanent_left_battlefield_this_turn(&game, seat));
             let eternal = game.eternal_v1.as_ref().unwrap();
@@ -5486,10 +5489,18 @@ mod paradise_return_witness {
                         assert_eq!(due(&exported.state), [player], "{at}");
                         let payload =
                             PayloadV1::new(&exported, &template, viewer, 0).expect("a payload");
-                        let imported = PayloadV1::from_bytes(&payload.to_bytes())
-                            .and_then(|payload| payload.import())
+                        let payload = PayloadV1::from_bytes(&payload.to_bytes())
                             .unwrap_or_else(|error| panic!("{at}: {error}"));
-                        let game = imported.game_state().clone();
+                        let mut imported = payload
+                            .import()
+                            .unwrap_or_else(|error| panic!("{at}: {error}"));
+                        super::resume_with(&mut imported, 0)
+                            .unwrap_or_else(|error| panic!("{at}: {error}"));
+                        // The import passes the windows without an action by
+                        // itself, so it is past the untap step already. The game
+                        // that the payload carries is still before it.
+                        let game: GameState = serde_json::from_value(payload.state).unwrap();
+                        assert_eq!(due(&game), [player], "{at}");
                         assert_eq!(outcome(game, player), expected, "{at}");
                     }
                 }
