@@ -998,12 +998,13 @@ fn issue1413_known_limitation_counterspell_does_not_skip_a_plain_island() {
             state.objects.get_mut(island).tapped = island_tapped;
             from_priority(state.clone(), actor, |game, _| {
                 if !island_tapped {
-                    // Known limitation, not correct play: Academy alone can
-                    // pay, as below, so Counterspell should be offered. The
-                    // payment taps the Island first, so Academy's other 254
-                    // blue and its two triggers need one slot too many. The
-                    // last try only skips lands that add extra mana, so it
-                    // keeps the Island. A wider search should change this.
+                    // Known limitation (#1518), not correct play: Academy
+                    // alone can pay, as below, so Counterspell should be
+                    // offered. The payment taps the Island first, so
+                    // Academy's other 254 blue and its two triggers need one
+                    // slot too many. The last try only skips lands that add
+                    // extra mana, so it keeps the Island. A wider search
+                    // should change this.
                     check_quotes(cost, actor, game, false, None);
                     assert!(!castable(game, counterspell));
                     reject_tap(game, Action::CastSpell(counterspell));
@@ -1094,9 +1095,11 @@ fn issue1411_shanna_offers_no_amount_that_leaves_no_room() {
         pass_until(&mut state, |s| {
             s.step == Step::End && s.stack.last().is_some_and(|item| item.source == shanna)
         });
-        // Three mana needs Academy's blue, and its triggers do not fit. Four
-        // would fit without the Island, but this menu has no gaps, so it
-        // still stops at two.
+        // Known limitation (#1517), not correct play: the player can pay all
+        // six, as Academy's green comes with four blue from its Sprawls. The
+        // payment does not count those four. Three mana then needs Academy's
+        // blue, and its triggers do not fit. Four would fit without the
+        // Island, but this menu has no gaps, so it still stops at two.
         assert_eq!(
             settle(&mut state),
             Some(Decision::ChooseEffectOption {
@@ -1195,10 +1198,10 @@ fn issue1411_companion_never_counts_a_treasure_that_already_left() {
                     next(&mut treasure_first);
                     assert_eq!(tapped_for(&treasure_first, land, U), Some(1));
 
-                    // Known limitation, not correct play: the player could
-                    // tap Academy, then the Treasure. The automatic payment
-                    // uses the Treasure first and would still count two
-                    // blue, so for now it does not offer this.
+                    // Known limitation (#1516), not correct play: the player
+                    // could tap Academy, then the Treasure. The automatic
+                    // payment uses the Treasure first and would still count
+                    // two blue, so for now it does not offer this.
                     assert!(!first_ability_offered(game, companion));
                     reject_tap(game, companion_action.clone());
 

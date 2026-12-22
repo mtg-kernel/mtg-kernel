@@ -668,7 +668,7 @@ pub(crate) fn pool_may_fill(_player: PlayerId, _state: &GameState) -> bool {
 /// with its last counter leaves when it is tapped, and under Mycosynth
 /// Lattice that is one artifact less for Tolarian Academy. So a last try
 /// taps the lands that leave after all others, when the counts no longer
-/// matter. Payments that the usual search finds keep their order.
+/// matter. Payments that the usual search finds keep their order (#1516).
 fn tap_leaving_lands_last(_state: &GameState, _plan: &mut PaymentPlan) {
     #[cfg(feature = "eternal-fixtures")]
     if last_resort::trying() {
@@ -688,7 +688,7 @@ fn tap_leaving_lands_last(_state: &GameState, _plan: &mut PaymentPlan) {
 /// payment the last try found, which must not be offered then. A Treasure
 /// that adds more mana when tapped (a creature with Badgermole Cub) counts
 /// too, as that mana needs room before the cost is paid. Payments that the
-/// usual search finds are not checked.
+/// usual search finds are not checked (#1516).
 #[cfg(feature = "eternal-fixtures")]
 pub(crate) fn last_try_needs_spent_treasures(
     player: PlayerId,
@@ -1959,8 +1959,9 @@ fn solve_with_tap_bonuses<T: PartialEq>(
 /// without one of the payers that added extra mana, up to the first tap
 /// that does not fit, earliest payer first. This does not find every
 /// payment: skipping a payer that adds nothing extra can also make room,
-/// because the next land then spends more of its own mana. `quote` returns
-/// a payment that fits, or one that does not and its first tap without room.
+/// because the next land then spends more of its own mana (#1518). `quote`
+/// returns a payment that fits, or one that does not and its first tap
+/// without room.
 #[cfg(feature = "eternal-fixtures")]
 fn skip_payers<T>(
     state: &GameState,

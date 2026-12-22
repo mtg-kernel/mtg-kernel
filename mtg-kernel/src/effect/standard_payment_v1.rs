@@ -16,7 +16,7 @@ fn maximum(state: &GameState, player: PlayerId) -> Result<u16, String> {
         let mid = low + (high - low) / 2 + 1;
         // The menu offers every amount up to the highest one, so leave out a
         // last try that can pay a high amount although a lower one stays
-        // unpayable.
+        // unpayable (#1517).
         if crate::mana::without_last_resort(|| plan(state, player, mid)).is_some() {
             low = mid
         } else {
