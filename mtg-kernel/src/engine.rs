@@ -42799,30 +42799,56 @@ fn finish_declaration_checkpoint_crossed_v1(
     stop_crossed_with_source_v1(state, source)
 }
 
+/// Records `attackers` as this turn's attackers after `earlier`, those of its
+/// earlier combats. No attacker at all leaves no record.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn record_attack_this_turn(
+    state: &mut GameState,
+    earlier: &[crate::state::ObjectLinkV4],
+    attackers: &[ObjectId],
+) {
+    let mut objects = earlier.to_vec();
+    for &object in attackers {
+        let binding = crate::state::ObjectLinkV4 {
+            object,
+            zone_change_count: state.objects.get(object).zone_change_count,
+        };
+        if !objects.contains(&binding) {
+            objects.push(binding);
+        }
+    }
+    state.creatures_attacked_turn_v1 =
+        (!objects.is_empty()).then(|| (state.turn_key_v1(), state.active_player, objects));
+}
+
 // Commit the validated declaration before the ordinary trigger/SBA checkpoint.
 // This is the production stage, not an externally selectable pause or callback.
 fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
+    // The creatures that attacked in this turn's earlier combats.
     #[cfg(feature = "standard-magezero-fixtures")]
-    if !attackers.is_empty() {
-        let mut objects = state
+    let attacked_before = if attackers.is_empty() {
+        Vec::new()
+    } else {
+        state
             .creatures_attacked_turn_v1
             .take()
             .filter(|(turn, active, _)| {
                 *turn == state.turn_key_v1() && *active == state.active_player
             })
-            .map_or_else(Vec::new, |(_, _, objects)| objects);
-        for &object in &attackers {
-            let binding = crate::state::ObjectLinkV4 {
-                object,
-                zone_change_count: state.objects.get(object).zone_change_count,
-            };
-            if !objects.contains(&binding) {
-                objects.push(binding);
-            }
-        }
-        state.creatures_attacked_turn_v1 =
-            Some((state.turn_key_v1(), state.active_player, objects));
+            .map_or_else(Vec::new, |(_, _, objects)| objects)
+    };
+    #[cfg(feature = "standard-magezero-fixtures")]
+    if !attackers.is_empty() {
+        record_attack_this_turn(state, &attacked_before, &attackers);
     }
+    #[cfg(feature = "eternal-fixtures")]
+    let declared: Vec<crate::state::ObjectLinkV4> = attackers
+        .iter()
+        .map(|&object| crate::state::ObjectLinkV4 {
+            object,
+            zone_change_count: state.objects.get(object).zone_change_count,
+        })
+        .collect();
     for &id in &attackers {
         // A crossing tap ends the declaration: no further tap, cost or
         // combat record (`step_bound_v1`).
@@ -42860,6 +42886,27 @@ fn commit_attack_declaration(state: &mut GameState, attackers: Vec<ObjectId>) {
             return;
         }
     }
+    // 508.1k: a creature that left the battlefield while the cost was paid (a
+    // Gemstone Mine sacrificed for its last counter) doesn't attack. The cost
+    // still counted it.
+    #[cfg(feature = "eternal-fixtures")]
+    let attackers = {
+        let remaining: Vec<ObjectId> = declared
+            .iter()
+            .filter(|link| {
+                state.objects.try_get(link.object).is_some_and(|live| {
+                    live.zone == Zone::Battlefield
+                        && live.zone_change_count == link.zone_change_count
+                        && live.controller == state.active_player
+                })
+            })
+            .map(|link| link.object)
+            .collect();
+        if remaining.len() != attackers.len() {
+            record_attack_this_turn(state, &attacked_before, &remaining);
+        }
+        remaining
+    };
     #[cfg(feature = "standard-magezero-fixtures")]
     crate::standard_cards_v1::record_attackers(state, attackers.len());
     state.engine.combat.attackers = attackers;
