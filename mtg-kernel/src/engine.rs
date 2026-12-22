@@ -20776,15 +20776,21 @@ fn most_permanents_v1(state: &GameState) -> usize {
     battlefields.sum::<usize>() + state.exile.len()
 }
 
+/// Whether `fits` holds for an upper limit of the permanents that can add
+/// mana to a tap. The number of all objects needs no count, so it comes first.
+fn surely_fits_v1(state: &GameState, fits: impl Fn(usize) -> bool) -> bool {
+    fits(state.objects.len()) || fits(most_permanents_v1(state))
+}
+
 /// Whether every color surely has room for all that one ability can make: a
 /// fixed amount or a count of permanents, and one more from each permanent.
 /// The largest fixed amount is four. A count of charge counters has no limit.
 fn pool_has_ample_room_v1(state: &GameState, player: PlayerId) -> bool {
-    let most = most_permanents_v1(state);
-    let needed = most + most.max(6);
-    let pool = &state.players[player.index()].mana_pool;
-    pool.iter()
-        .all(|&amount| usize::from(amount) + needed <= usize::from(u8::MAX))
+    let pool = state.players[player.index()].mana_pool;
+    let fullest = usize::from(pool.into_iter().max().unwrap_or(0));
+    surely_fits_v1(state, |most| {
+        fullest + most + most.max(6) <= usize::from(u8::MAX)
+    })
 }
 
 #[cfg(test)]
@@ -21389,11 +21395,14 @@ fn mana_payment_with_room<'a>(
     let cap = usize::from(u8::MAX);
     // Each permanent adds at most one mana to each tap. With that much room,
     // don't look for the ones that do.
-    let most = (usual.taps.len() + 1) * most_permanents_v1(state);
-    if (0..6).all(|index| {
-        usize::from(floating[index]) + usize::from(usual.surplus[index]) + incoming[index] + most
-            <= cap
-    }) {
+    let taps = usual.taps.len() + 1;
+    let fullest = (0..6)
+        .map(|index| {
+            usize::from(floating[index]) + usize::from(usual.surplus[index]) + incoming[index]
+        })
+        .max()
+        .unwrap_or(0);
+    if surely_fits_v1(state, |most| fullest + taps * most <= cap) {
         return Some(usual);
     }
     #[cfg(feature = "eternal-fixtures")]

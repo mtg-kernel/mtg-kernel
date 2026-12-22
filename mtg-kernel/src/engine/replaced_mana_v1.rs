@@ -626,8 +626,8 @@ impl Tap {
             pool[color.pool_index()] += amount;
         }
         let cap = usize::from(u8::MAX);
-        let most = most_permanents_v1(state);
-        if pool.iter().all(|&n| n + most <= cap) {
+        let fullest = pool.into_iter().max().unwrap_or(0);
+        if surely_fits_v1(state, |most| fullest + most <= cap) {
             return true;
         }
         // Most observers run only if the source survived its own cost.
