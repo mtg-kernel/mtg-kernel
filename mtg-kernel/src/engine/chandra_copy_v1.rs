@@ -87,20 +87,19 @@ pub(super) fn matches_cast(
         .v4
         .source_contract
         .ok_or("Chandra lost the original spell")?;
-    if state.objects.get(spell.source).zone_change_count == source.zone_change_count {
+    let id = spell.v4.stack_item_id;
+    if state.stack.iter().any(|row| row.v4.stack_item_id == id) {
         return Ok(authenticated_spell_cast_receipt(state, spell)?
             .is_some_and(|(_, player)| player == caster));
     }
 
     // The live caster record goes away with the spell. Its cast receipt, the
-    // cast marker right after it and its first move off the stack remain.
+    // cast marker right after it and the record of its departure remain.
     let history = &state.engine.event_history;
     let mut receipts = history
         .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
         .filter_map(|(at, event)| match event {
-            CommittedEvent::PublishedCastIdentityV1 { receipt }
-                if receipt.stack_item_id == spell.v4.stack_item_id =>
-            {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.stack_item_id == id => {
                 Some((at, receipt))
             }
             _ => None,
@@ -134,6 +133,17 @@ pub(super) fn matches_cast(
             Some(CommittedEvent::SpellCast { spell: cast, controller })
                 if *controller == caster && names_spell(*cast)
         );
+    if !cast_matches || !last_object_targets_match(state, spell) {
+        return Ok(false);
+    }
+    let live = state.objects.get(spell.source);
+    if live.zone_change_count == source.zone_change_count {
+        // A Prepare spell ceases to exist instead of moving. One record shows
+        // that it left, but none shows who controlled it last.
+        return Ok(ceased_prepare_cast_v1(state, spell.source, live)?
+            && detached_cast_publication_v1(state, spell.source)?.stack_item_id == id
+            && prepare_departures_v1(state, id).count() == 1);
+    }
     let last_controller =
         history
             .of_kinds_v2(&[EventKindV1::ZoneChange])
@@ -151,14 +161,32 @@ pub(super) fn matches_cast(
                 }
                 _ => None,
             });
-    Ok(cast_matches
-        && last_controller == Some(spell.controller)
-        && last_object_targets_match(state, spell))
+    Ok(last_controller == Some(spell.controller))
 }
 
 /// Whether an infoset export put `object` in place of an object of `owner`.
 fn is_placeholder_for(state: &GameState, object: ObjectId, owner: PlayerId) -> bool {
     is_infoset_template_v1(state, object) && state.objects.get(object).owner == owner
+}
+
+/// The same for a target, which can also be a token.
+fn is_target_placeholder_for(state: &GameState, object: ObjectId, owner: PlayerId) -> bool {
+    is_placeholder_for(state, object, owner)
+        || state.objects.try_get(object).is_some_and(|tomb| {
+            tomb.v4.is_token
+                && tomb.owner == owner
+                && card_def::CARD_DEFS
+                    .get(usize::from(tomb.card_def))
+                    .is_some()
+                && *tomb
+                    == crate::infoset_v1::export::template_object_v1(
+                        owner,
+                        tomb.card_def,
+                        Zone::Command,
+                        0,
+                    )
+                && !object_in_any_zone_list(state, object)
+        })
 }
 
 /// Each choice of a spell's targets records its stack and battlefield targets
@@ -216,6 +244,6 @@ fn last_object_targets_match(state: &GameState, spell: &StackItem) -> bool {
             .zip(expected)
             .all(|(&(_, target, count), (object, saved_count, owner))| {
                 (target, count) == (object, saved_count)
-                    || count == 0 && is_placeholder_for(state, target, owner)
+                    || count == 0 && is_target_placeholder_for(state, target, owner)
             })
 }
