@@ -4135,15 +4135,15 @@ fn reflection_copies(
         stifle_top(state, actor);
     }
     settled(state);
+    // Only the copies: Saheeli makes a Servo for the Stifle.
+    let model_card = state.objects.get(model).card_def;
     let mut tokens = state.players[actor.index()].battlefield.clone();
-    tokens.retain(|object| !before.contains(object));
+    tokens.retain(|object| {
+        !before.contains(object) && state.objects.get(*object).card_def == model_card
+    });
     assert_eq!(tokens.len(), count);
     for &token in &tokens {
         assert!(state.objects.get(token).v4.is_token);
-        assert_eq!(
-            state.objects.get(token).card_def,
-            state.objects.get(model).card_def
-        );
         assert!(hasty(state, token));
     }
     tokens
