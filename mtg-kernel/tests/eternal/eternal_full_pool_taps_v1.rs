@@ -452,6 +452,46 @@ fn issue1683_a_payment_can_still_make_room_for_the_added_green() {
     }
 }
 
+/// Arcane Laboratory allows no second spell this turn, but plotting a card
+/// isn't casting it. The Forest's tap has no room, so the plot is all that is
+/// left, and the engine still offers it. Whether a player is asked then is up
+/// to the rule for their priority windows (#1708).
+#[test]
+fn issue1683_a_plot_stays_when_the_last_mana_action_goes() {
+    for mut game in games() {
+        let forest = game.put("Forest");
+        game.enchant(GROWTH, forest);
+        game.put("Arcane Laboratory");
+        let paladin = game.put_for(game.player, "Spinewoods Paladin", Zone::Hand);
+        game.state.players[game.player.index()].spells_cast_this_turn = 1;
+        for (floating, tap) in [(253, true), (254, false), (255, false)] {
+            game.set_mana(&[(G, floating)]);
+            let mut copy = game.copy();
+            let Decision::CastSpellOrPass {
+                castable_spells,
+                mana_abilities,
+                land_drops,
+                activatable_abilities,
+                plot_actions,
+                ..
+            } = copy.next()
+            else {
+                panic!("priority");
+            };
+            assert!(castable_spells.is_empty());
+            assert_eq!(mana_abilities.contains(&forest), tap, "{floating}");
+            assert_eq!(mana_abilities.len(), usize::from(tap));
+            assert!(land_drops.is_empty());
+            assert!(activatable_abilities.is_empty());
+            assert_eq!(plot_actions, [paladin]);
+            copy.act(Action::PlotSpell(paladin));
+            assert_eq!(copy.mana(), pool(&[(G, floating - 4)]));
+            assert_eq!(copy.state.objects.get(paladin).zone, Zone::Exile);
+            copy.next();
+        }
+    }
+}
+
 /// Utopia Sprawl adds its chosen color, which need not be green.
 #[test]
 fn issue1683_utopia_sprawl_needs_room_for_its_chosen_color() {
