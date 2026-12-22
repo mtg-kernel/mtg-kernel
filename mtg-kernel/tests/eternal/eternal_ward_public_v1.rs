@@ -845,6 +845,17 @@ mod positions {
                 put(&mut state, owner, "Hexing Squelcher", Zone::Battlefield);
             }
             let elves = put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
+            Self::bolt_elves(state, payer, squelcher, elves, squelchers)
+        }
+
+        /// `payer` casts Lightning Bolt at `elves`, and `wards` triggers wait.
+        fn bolt_elves(
+            state: GameState,
+            payer: PlayerId,
+            squelcher: ObjectId,
+            elves: ObjectId,
+            wards: usize,
+        ) -> Self {
             let mut ward = Self {
                 state,
                 payer,
@@ -859,10 +870,11 @@ mod positions {
             assert_eq!(ward.state.priority_player, payer);
             assert_eq!(ward.state.stack[0].source, ward.bolt);
             ward.triggers = ward.state.stack[1..].to_vec();
-            assert_eq!(ward.triggers.len(), squelchers, "one per Squelcher");
+            assert_eq!(ward.triggers.len(), wards, "one per Squelcher");
             for trigger in &ward.triggers {
                 assert_eq!(trigger.kind, StackItemKind::TriggeredAbility);
-                assert_eq!((trigger.source, trigger.controller), (elves, owner));
+                let from = (trigger.source, trigger.controller);
+                assert_eq!(from, (elves, payer.opponent()));
             }
             ward
         }
@@ -974,31 +986,144 @@ mod positions {
         }
     }
 
+    /// Every waiting ward asks for its payment. Paying lets the Bolt kill the
+    /// Elves, and declining counters it.
+    fn check_payments(mut ward: SquelcherWard, pay: bool, at: &str) {
+        let life = ward.life();
+        let wards = ward.triggers.len();
+        let asked = play_until(&mut ward.state, pay, |state| state.stack.is_empty());
+        // Declining counters the Bolt, so nothing asks a second time.
+        assert_eq!(asked, if pay { wards } else { 1 }, "{at}");
+        let paid = if pay { 2 * wards as i32 } else { 0 };
+        assert_eq!(ward.life(), life - paid, "{at}");
+        let bolt = ward.state.objects.get(ward.bolt).zone;
+        assert_eq!(bolt, Zone::Graveyard, "{at}");
+        let elves = if pay {
+            Zone::Graveyard
+        } else {
+            Zone::Battlefield
+        };
+        assert_eq!(ward.state.objects.get(ward.elves).zone, elves, "{at}");
+    }
+
     /// An ability on the stack doesn't depend on what granted it (113.7a):
     /// the ward asks for its payment after Hexing Squelcher is gone.
     fn check_squelcher_ward(grantor: Grantor) {
         for payer in [P0, P1] {
             for pay in [true, false] {
                 let at = format!("{grantor:?}, {payer:?}, pay {pay}");
-                let mut ward = SquelcherWard::after(payer, grantor);
-                let life = ward.life();
-                let wards = ward.triggers.len();
-                let asked = play_until(&mut ward.state, pay, |state| state.stack.is_empty());
-                // Declining counters the Bolt, so nothing asks a second time.
-                assert_eq!(asked, if pay { wards } else { 1 }, "{at}");
-                let paid = if pay { 2 * wards as i32 } else { 0 };
-                assert_eq!(ward.life(), life - paid, "{at}");
+                check_payments(SquelcherWard::after(payer, grantor), pay, &at);
+            }
+        }
+    }
+
+    /// Resolves the stack, choosing `picks` in order when asked for a target.
+    fn settle_with(state: &mut GameState, picks: &[ObjectId]) {
+        let mut picks = picks.iter().map(|&pick| Target::Object(pick));
+        for _ in 0..60 {
+            let action = match next(state) {
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => {
+                    assert_eq!(picks.next(), None, "a choice was never asked");
+                    return;
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::OrderTriggers { pending, .. } => {
+                    Action::OrderTriggers((0..pending.len()).collect())
+                }
+                Decision::ChooseTargets { .. } => Action::ChooseTarget(picks.next().unwrap()),
+                Decision::ChooseEffectTargets { .. } => {
+                    Action::ChooseEffectTarget(picks.next().unwrap())
+                }
+                other => panic!("unexpected decision: {other:?}"),
+            };
+            act(state, action);
+        }
+        panic!("the stack never emptied");
+    }
+
+    /// Phyrexian Metamorph copies the only Squelcher. Assimilation Aegis then
+    /// turns that Squelcher into Llanowar Elves, so only Metamorph gives ward,
+    /// and it dies while the ward waits. No object is a Squelcher any more.
+    #[test]
+    fn issue1604_ward_from_a_metamorph_resolves_after_its_squelcher_was_covered() {
+        let printing = |state: &GameState, object: ObjectId| state.objects.get(object).card_def;
+        for payer in [P0, P1] {
+            for pay in [true, false] {
+                let at = format!("{payer:?}, pay {pay}");
+                let owner = payer.opponent();
+                let mut state = game();
+                state.active_player = owner;
+                state.priority_player = owner;
+                let original = put(&mut state, owner, "Hexing Squelcher", Zone::Battlefield);
+                let elves = put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
+                let model = put(&mut state, payer, "Llanowar Elves", Zone::Battlefield);
+
+                let metamorph = put(&mut state, owner, "Phyrexian Metamorph", Zone::Hand);
+                pool(&mut state, owner, &[ManaColor::U], 3);
+                act(&mut state, Action::CastSpell(metamorph));
+                settle_with(&mut state, &[original]);
+                assert_eq!(printing(&state, metamorph), id("Hexing Squelcher"));
+
+                let aegis = put(&mut state, owner, "Assimilation Aegis", Zone::Hand);
+                pool(&mut state, owner, &[ManaColor::W, ManaColor::U], 1);
+                act(&mut state, Action::CastSpell(aegis));
+                settle_with(&mut state, &[model]);
+                assert_eq!(state.objects.get(model).zone, Zone::Exile);
+                pool(&mut state, owner, &[ManaColor::W; 2], 0);
+                act(&mut state, Action::ActivateAbility(aegis, 0));
+                settle_with(&mut state, &[original]);
+                assert_eq!(printing(&state, original), id("Llanowar Elves"));
+
+                act(&mut state, Action::Pass);
+                let mut ward = SquelcherWard::bolt_elves(state, payer, metamorph, elves, 1);
+                let answer = ward.cast("Lightning Bolt", &[ManaColor::R], 0, Some(metamorph));
+                // As a Squelcher, Metamorph has the printed ward.
+                let asked = play_until(&mut ward.state, true, |state| {
+                    state.stack.iter().all(|item| item.source != answer)
+                });
+                assert_eq!(asked, 1, "{at}");
                 assert_eq!(
-                    ward.state.objects.get(ward.bolt).zone,
+                    ward.state.objects.get(metamorph).zone,
                     Zone::Graveyard,
                     "{at}"
                 );
-                let elves = if pay {
-                    Zone::Graveyard
+                let squelcher = id("Hexing Squelcher");
+                for (object, live) in ward.state.objects.iter() {
+                    assert_ne!(live.card_def, squelcher, "{at}: {object:?}");
+                }
+                ward.assert_waiting();
+                check_payments(ward, pay, &at);
+            }
+        }
+    }
+
+    /// An edited save in which no card ever was a Hexing Squelcher: the ward
+    /// can't be real, and the game stops. One Squelcher card anywhere is
+    /// enough for this check, even in the other player's hand.
+    #[test]
+    fn issue1604_a_ward_is_refused_in_a_game_without_any_squelcher() {
+        for payer in [P0, P1] {
+            for held in [false, true] {
+                let ward = SquelcherWard::after(payer, Grantor::Dies);
+                let mut state = ward.state.clone();
+                let other = id("Llanowar Elves");
+                let edited = state.objects.get_mut(ward.squelcher);
+                edited.card_def = other;
+                edited.name = CARD_DEFS[usize::from(other)].object_name.into();
+                edited.v4 = ObjectStateV4::from_card_def(other);
+                if held {
+                    put(&mut state, payer, "Hexing Squelcher", Zone::Hand);
+                }
+                for _ in 0..2 {
+                    engine::advance_until_decision(&mut state);
+                    engine::step(&mut state, Action::Pass).unwrap();
+                }
+                let decision = engine::advance_until_decision(&mut state);
+                if held {
+                    assert!(is_ward_boolean(&decision), "{decision:?}");
                 } else {
-                    Zone::Battlefield
-                };
-                assert_eq!(ward.state.objects.get(ward.elves).zone, elves, "{at}");
+                    assert!(matches!(decision, Decision::Halted { .. }), "{decision:?}");
+                }
             }
         }
     }
@@ -1051,16 +1176,7 @@ mod positions {
                     assert_eq!(ward.state.objects.get(ward.squelcher).zone, zone);
                     ward.assert_waiting();
                     ward.assert_payments_shown();
-                    let life = ward.life();
-                    let asked = play_until(&mut ward.state, pay, |state| state.stack.is_empty());
-                    assert_eq!(asked, 1, "{at}");
-                    assert_eq!(ward.life(), life - if pay { 2 } else { 0 }, "{at}");
-                    let elves = if pay {
-                        Zone::Graveyard
-                    } else {
-                        Zone::Battlefield
-                    };
-                    assert_eq!(ward.state.objects.get(ward.elves).zone, elves, "{at}");
+                    check_payments(ward, pay, &at);
                 }
             }
         }

@@ -1332,6 +1332,69 @@ mod departed {
         }
     }
 
+    /// Squelcher goes into its owner's library, and the hidden cards are dealt
+    /// again as a search does. The ward is still accepted, and the player who
+    /// searches sees the same position whatever was dealt.
+    #[test]
+    fn issue1604_a_ward_survives_a_new_deal_of_the_hidden_cards() {
+        use crate::kernel_native_search_opponent_v1::redeterminize_hidden_zones_v1;
+        use crate::policy_surface_v5::PolicySurfaceV5;
+        let seen = |state: &GameState, viewer: PlayerId| {
+            let mut state = state.clone();
+            let mut surface = PolicySurfaceV5::new();
+            let decision = surface.next_decision(&mut state).unwrap();
+            assert_eq!(decision.actor(&state), Some(viewer));
+            crate::rl::observe_policy_v8(&state, &surface, viewer, 0, 0, 0, 1).unwrap()
+        };
+        let printing = card_id_by_name("Hexing Squelcher").unwrap();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let theirs = [
+                "Hexing Squelcher",
+                "Llanowar Elves",
+                "Counterspell",
+                "Island",
+                "Island",
+            ];
+            let mine = ["Lightning Bolt", "Swords to Plowshares", "Island"];
+            let (mut state, _) = game(me, &mine, &theirs);
+            let [squelcher, elves] = ["Hexing Squelcher", "Llanowar Elves"].map(|name| {
+                let card = hand_card(&state, opponent, card_id_by_name(name).unwrap());
+                put(&mut state, card, Zone::Battlefield);
+                advance_until_decision(&mut state);
+                card
+            });
+            let red = [(ManaColor::R, 1)];
+            let aim = Target::Object(elves);
+            cast(&mut state, me, "Lightning Bolt", &red, aim);
+            put(&mut state, squelcher, Zone::Library);
+            float(&mut state, me, &[(ManaColor::W, 1)]);
+            float(&mut state, opponent, &[(ManaColor::U, 2)]);
+            for viewer in [me, opponent] {
+                let mut state = state.clone();
+                if viewer == opponent {
+                    pass(&mut state, 1);
+                }
+                let view = seen(&state, viewer);
+                assert_eq!(view.extensions.queued_ward_life_payments.len(), 1);
+                let mut moved = 0;
+                for seed in 0..8 {
+                    let at = format!("{me:?}, seen by {viewer:?}, seed {seed}");
+                    let mut dealt = state.clone();
+                    redeterminize_hidden_zones_v1(&mut dealt, viewer, seed).unwrap();
+                    moved += usize::from(dealt.objects.get(squelcher).card_def != printing);
+                    assert_eq!(seen(&dealt, viewer), view, "{at}");
+                    pass(&mut dealt, if viewer == me { 2 } else { 1 });
+                    act(&mut dealt, Action::ChooseEffectBoolean(true)).unwrap();
+                    pass_until_stack_empty(&mut dealt);
+                    assert_eq!(dealt.objects.get(elves).zone, Zone::Graveyard, "{at}");
+                    assert_eq!(dealt.players[me.index()].life, 18, "{at}");
+                }
+                assert!(moved > 0, "no deal gave Squelcher's place to another card");
+            }
+        }
+    }
+
     /// The same with Squelcher back in its owner's hand. The export deals that
     /// hand again from the decklist, and still plays on to the payment.
     #[test]
