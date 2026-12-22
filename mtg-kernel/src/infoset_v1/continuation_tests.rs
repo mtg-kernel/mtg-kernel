@@ -550,7 +550,9 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 /// passes until the stack is empty, and `Turns` until the main phase that many
 /// turns later. `Through` also answers every other choice, after it uses the
 /// card of the given name. `PassTurn` passes until the other player's first main
-/// phase. Only Eternal builds have the cards for the last seven.
+/// phase. `Aim` chooses the card of the given name wherever a spell can be aimed
+/// at it, passes until the stack is empty, and goes on as `PassTurn`. Only
+/// Eternal builds have the cards for the last eight.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -565,6 +567,7 @@ pub(super) enum Next {
     UntapLand,
     Through(Option<&'static str>),
     PassTurn,
+    Aim(&'static str),
 }
 
 /// Counts the turns of both players. `turn` counts rounds.
@@ -746,6 +749,31 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
             }
             panic!("{at}: the next turn never came");
         }
+        Next::Aim(name) => {
+            let id = card_id_by_name(name).unwrap();
+            let aimed = |a: &Semantic| match a {
+                Semantic::ChooseTarget { target, .. }
+                | Semantic::ChooseEffectTarget { target, .. } => match target {
+                    TargetRefV1::Object { object } => object.card_db_id == id,
+                    TargetRefV1::StackItem { source, .. } => source.card_db_id == id,
+                    TargetRefV1::Player { .. } => false,
+                },
+                _ => false,
+            };
+            for _ in 0..64 {
+                let menu = session
+                    .diagnostic_current_action_semantics()
+                    .unwrap_or_else(|| panic!("{at}: {:?}", session.current_response()));
+                let pass = menu.iter().position(|a| matches!(a, Semantic::Pass { .. }));
+                if pass.is_some() && session.game_state().stack.is_empty() {
+                    return play(session, Next::PassTurn, at);
+                }
+                let index = menu.iter().position(aimed).or(pass);
+                let index = index.unwrap_or(menu.len() - 1) as u32;
+                resume_with(session, index).unwrap_or_else(|error| panic!("{at}: {error}"));
+            }
+            panic!("{at}: the stack never emptied");
+        }
         Next::BoltToken => {
             let state = session.game_state();
             let token = sage_token(state);
@@ -776,8 +804,9 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
     }
 }
 
-/// What both players see after a step: the stack from the bottom up, each
-/// life total, and the names on each battlefield and in each graveyard.
+/// What both players see after a step: the stack from the bottom up, and for
+/// each player the life total, the number of cards in the hand and the library,
+/// and the names on the battlefield and in the graveyard.
 fn public_outcome(state: &GameState) -> Vec<Vec<String>> {
     let names = |ids: &[ObjectId]| -> Vec<String> {
         ids.iter()
@@ -788,7 +817,8 @@ fn public_outcome(state: &GameState) -> Vec<Vec<String>> {
     let stack: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
     let mut seen = vec![names(&stack)];
     for player in &state.players {
-        seen.push(vec![player.life.to_string()]);
+        let cards = [player.hand.len(), player.library.len()];
+        seen.push(vec![player.life.to_string(), format!("{cards:?}")]);
         for zone in [&player.battlefield, &player.graveyard] {
             let mut cards = names(zone);
             cards.sort_unstable();
@@ -2504,6 +2534,7 @@ mod gone_tokens {
         }
     }
 
+    /// Such a game exported before #1692 was repaired too. It has to stay so.
     #[test]
     fn issue1692_a_spell_names_a_token_that_paid_for_another() {
         let mine = [RALLY, OFFERING, "Mountain", "Swamp", "Island", "Swamp"];
@@ -2528,6 +2559,7 @@ mod gone_tokens {
         }
     }
 
+    /// Such a game exported before #1692 was repaired too. It has to stay so.
     #[test]
     fn issue1692_a_blood_token_is_the_source_of_its_waiting_ability() {
         const EPICURE: &str = "Voldaren Epicure";
@@ -2864,7 +2896,8 @@ mod row_hashes {
     use crate::eternal_cards_v1::owned_draws_v1::{knowledge, JournalV1};
     use crate::flat_policy_v6::tests::action_coverage::{relabeled_state_v1, renumbering_v1};
     use crate::infoset_v1::export::{
-        delayed_trigger_rows_v1, R1_DELAYED_TRIGGER_DETAIL, R2_DELAYED_TRIGGER_COPY_DETAIL,
+        delayed_trigger_rows_v1, R1_DELAYED_TRIGGER_DETAIL, R1_SAME_NAME_BATCH_DETAIL,
+        R1_SAME_NAME_HAND_DETAIL, R1_SAME_NAME_HAND_REVEAL_DETAIL, R2_DELAYED_TRIGGER_COPY_DETAIL,
     };
     use crate::state::{ObservationNoteKindV1 as Note, ObservationNoteV1, Step};
     use std::collections::BTreeMap;
@@ -3481,11 +3514,6 @@ mod row_hashes {
         }
     }
 
-    fn check_hidden_spell(state: &GameState, lists: &[Vec<u16>; 2], label: &str) {
-        let detail = R1_DELAYED_TRIGGER_DETAIL;
-        check_refused(state, lists, RefusalCodeV1::R1, detail, label);
-    }
-
     /// Arcane Denial counters a copy of Lightning Bolt. Until its triggers are
     /// done, its rows name the Bolt as the copy's parent.
     #[test]
@@ -3509,7 +3537,9 @@ mod row_hashes {
     }
 
     /// Portent or Arcane Denial goes back to the hand before its trigger. A
-    /// link to it would name a card in a hidden zone.
+    /// link to it would name a card in a hidden zone. The opponent's view is
+    /// refused by the tests that every live reference takes. After Portent it
+    /// is always refused, because the history names the cards its caster saw.
     #[test]
     fn issue1691_a_returned_spell_with_a_due_trigger_is_refused() {
         for me in [PlayerId::P0, PlayerId::P1] {
@@ -3531,16 +3561,32 @@ mod row_hashes {
                 step_until(&mut state, |state| {
                     state.objects.get(spell).zone == Zone::Hand
                 });
-                check_hidden_spell(&state, &lists, &format!("{me:?}, {name}"));
+                for (mode, export) in EXPORT_MODES {
+                    let opponent = if name == PORTENT && mode != "reveal_v4" {
+                        let detail = "a EternalOwnedDrawV1 event names a hidden object";
+                        (RefusalCodeV1::R2, detail)
+                    } else {
+                        after_a_return(mode)
+                    };
+                    let own = (RefusalCodeV1::R1, R1_DELAYED_TRIGGER_DETAIL);
+                    for (viewer, (code, detail)) in [(me, own), (me.opponent(), opponent)] {
+                        assert_export_refused(
+                            export(&token_input(&state, viewer, &lists)),
+                            code,
+                            detail,
+                            &format!("{me:?}, {name}, {mode}, {viewer:?}"),
+                        );
+                    }
+                }
             }
         }
     }
 
     /// Remand triggers Standstill again and returns the first spell to its
     /// owner's hand. The first trigger still waits below it. The second one has
-    /// made the sacrifice by then, so that is what the export refuses.
+    /// made the sacrifice by then, so that is what the export refuses (#1733).
     #[test]
-    fn issue1691_a_returned_spell_with_a_waiting_standstill_is_refused() {
+    fn issue1691_a_second_standstill_sacrifice_is_refused_before_its_returned_spell() {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (shots, lists) = standstill_shots(me, 0);
             let mut state = shots[0].1.clone();
@@ -3555,6 +3601,378 @@ mod row_hashes {
             assert_eq!(state.stack.len(), 1);
             let label = format!("{me:?}");
             check_refused(&state, &lists, RefusalCodeV1::R2, SACRIFICE_DETAIL, &label);
+        }
+    }
+
+    /// The code and the wording of a refusal in the export of this version.
+    type Refusal = fn(&str) -> (RefusalCodeV1, &'static str);
+
+    fn after_a_reveal(_: &str) -> (RefusalCodeV1, &'static str) {
+        (RefusalCodeV1::R1, R1_SAME_NAME_HAND_REVEAL_DETAIL)
+    }
+
+    /// Version 4 keeps only the reveals it can't explain, so it refuses a card
+    /// that went back to a hand for the equal cards there.
+    fn after_a_return(mode: &str) -> (RefusalCodeV1, &'static str) {
+        if mode == "reveal_v4" {
+            (RefusalCodeV1::R1, R1_SAME_NAME_HAND_DETAIL)
+        } else {
+            after_a_reveal(mode)
+        }
+    }
+
+    fn in_one_batch(_: &str) -> (RefusalCodeV1, &'static str) {
+        (RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL)
+    }
+
+    /// Two games differ only in which of two equal cards moved. `viewer` can't
+    /// tell, so both are refused in the same words, and the bridge reports
+    /// both the same way.
+    fn check_same_refusal(
+        games: [(GameState, [Vec<u16>; 2]); 2],
+        viewer: PlayerId,
+        label: &str,
+        refusal: Refusal,
+    ) {
+        use crate::agent_bridge_infoset_v1::export_refusal_subclass_v1;
+        for (mode, export) in EXPORT_MODES {
+            let (code, detail) = refusal(mode);
+            let reported = [0, 1].map(|which| {
+                let (state, lists) = &games[which];
+                let result = export(&token_input(state, viewer, lists));
+                let error = result.as_ref().err().map(export_refusal_subclass_v1);
+                let at = format!("{label}, {mode}, card {which}");
+                assert_export_refused(result, code, detail, &at);
+                error.unwrap()
+            });
+            assert_eq!(reported[0], reported[1], "{label}, {mode}");
+        }
+    }
+
+    /// `player` begins to cast the first Lightning Bolt in their hand and can't
+    /// pay for it. It goes back to the hand, and the other player has seen it.
+    /// Then `player` has priority again.
+    fn take_back_a_bolt(state: &mut GameState, player: PlayerId) {
+        float(state, player, &RED);
+        let bolt = hand_card(state, player, card_id_by_name(BOLT).unwrap());
+        act(state, Action::CastSpell(bolt)).unwrap();
+        let decision = advance_until_decision(state);
+        assert!(
+            matches!(decision, Decision::ChooseTargets { .. }),
+            "{decision:?}"
+        );
+        state.players[player.index()].mana_pool.fill(0);
+        act(
+            state,
+            Action::ChooseTarget(Target::Player(player.opponent())),
+        )
+        .unwrap();
+        advance_until_decision(state);
+        assert_eq!(state.objects.get(bolt).zone, Zone::Hand);
+        while state.priority_player != player {
+            pass(state, 1);
+        }
+    }
+
+    /// The opponent showed one of two Lightning Bolts when they took back its
+    /// cast. Then they cast that one or the other, and Arcane Denial counters
+    /// it. Without the Bolt that was taken back, this is the game of
+    /// `denial_shots`, which exports and plays on.
+    #[test]
+    fn issue1691_a_due_trigger_does_not_say_which_shown_card_was_cast() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let games = [0, 1].map(|which| {
+                let mine = [DENIAL, "Island", "Mountain", "Island", "Mountain"];
+                let theirs = [BOLT, BOLT, "Island", "Mountain", "Island", "Mountain"];
+                let (mut state, lists) = game(me, &mine, &theirs);
+                pass(&mut state, 1);
+                take_back_a_bolt(&mut state, me.opponent());
+                let bolt = Some(Target::Object(bolt_me(&mut state, me, which)));
+                cast(&mut state, me, (DENIAL, 0), &BLUE_AND_ONE, bolt);
+                settle(&mut state);
+                (state, lists)
+            });
+            check_same_refusal(games, me, &format!("{me:?}"), after_a_reveal);
+        }
+    }
+
+    /// Two Lightning Bolts leave the stack, and Arcane Denial counters one of
+    /// them. `mover` then takes the Bolt number `which` out of the graveyard.
+    fn one_bolt_moved(me: PlayerId, mover: &str, which: usize) -> (GameState, [Vec<u16>; 2]) {
+        let caster = me.opponent();
+        let mine = [DENIAL, "Island", "Mountain", "Island", "Mountain"];
+        let theirs = [BOLT, BOLT, mover, "Island", "Mountain", "Island"];
+        let (mut state, lists) = game(caster, &theirs, &mine);
+        let aim = Some(Target::Player(me));
+        let bolts = [0, 0].map(|first| cast(&mut state, caster, (BOLT, first), &RED, aim));
+        pass(&mut state, 1);
+        let aim = Some(Target::Object(bolts[1]));
+        cast(&mut state, me, (DENIAL, 0), &BLUE_AND_ONE, aim);
+        settle(&mut state);
+        let bolt = Target::Object(bolts[which]);
+        if mover == RETURNS {
+            let mana = [(ManaColor::U, 2), (ManaColor::C, 2)];
+            cast(&mut state, caster, (mover, 0), &mana, None);
+            loop {
+                match advance_until_decision(&mut state) {
+                    Decision::CastSpellOrPass { .. } => pass(&mut state, 1),
+                    Decision::ChooseTargets { .. } => break,
+                    other => panic!("{other:?}"),
+                }
+            }
+            act(&mut state, Action::ChooseTarget(bolt)).unwrap();
+        } else {
+            float(&mut state, caster, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+            let spell = hand_card(&state, caster, card_id_by_name(mover).unwrap());
+            act(&mut state, Action::CastSpell(spell)).unwrap();
+            for target in [Target::Player(caster), bolt] {
+                act(&mut state, Action::ChooseTarget(target)).unwrap();
+            }
+            let decision = advance_until_decision(&mut state);
+            if let Decision::ChooseTargets { can_finish, .. } = decision {
+                assert!(can_finish);
+                act(&mut state, Action::FinishEffectSelection).unwrap();
+            }
+        }
+        advance_until_decision(&mut state);
+        settle(&mut state);
+        let zones = bolts.map(|bolt| state.objects.get(bolt).zone);
+        let left = [Zone::Library, Zone::Hand][usize::from(mover == RETURNS)];
+        assert_eq!((zones[which], zones[1 - which]), (left, Zone::Graveyard));
+        (state, lists)
+    }
+
+    /// These exports have no decision marks, so nobody can tell the two Bolts
+    /// apart once both have left the stack. No refusal may say whether the
+    /// countered one is still in the graveyard.
+    #[test]
+    fn issue1691_a_due_trigger_does_not_say_which_of_two_cards_left_the_graveyard() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for (mover, refusal) in [
+                ("Krosan Reclamation", in_one_batch as Refusal),
+                (RETURNS, after_a_return as Refusal),
+            ] {
+                let games = [0, 1].map(|which| one_bolt_moved(me, mover, which));
+                check_same_refusal(games, me, &format!("{me:?}, {mover}"), refusal);
+            }
+        }
+    }
+
+    /// What happens to a waiting Arcane Denial whose target has left.
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Change {
+        Nothing,
+        Misdirection,
+        Commandeer,
+        /// Misdirection has moved it already, and Commandeer moves it back.
+        MovedBefore,
+    }
+
+    /// Lightning Bolt and Incinerate wait, and Arcane Denial above them names
+    /// one of the two. `removal` has taken that one from the stack. The spell
+    /// that changes the Denial waits on top.
+    fn gone_target(me: PlayerId, removal: &str, change: Change) -> (GameState, [Vec<u16>; 2]) {
+        const MISDIRECTION: &str = "Misdirection";
+        const COMMANDEER: &str = "Commandeer";
+        let mine = [
+            DENIAL,
+            removal,
+            MISDIRECTION,
+            "Island",
+            "Mountain",
+            "Island",
+            "Mountain",
+        ];
+        let theirs = [
+            BOLT, INCINERATE, COMMANDEER, "Island", "Mountain", "Island", "Mountain", "Island",
+        ];
+        let seven = [(ManaColor::U, 2), (ManaColor::C, 5)];
+        let opponent = me.opponent();
+        let (mut state, lists) = game(me, &mine, &theirs);
+        pass(&mut state, 1);
+        let aim = Some(Target::Player(me));
+        let bolt = cast(&mut state, opponent, (BOLT, 0), &RED, aim);
+        let mana = [(ManaColor::R, 1), (ManaColor::C, 1)];
+        let mut target = cast(&mut state, opponent, (INCINERATE, 0), &mana, aim);
+        pass(&mut state, 1);
+        let aim = Some(Target::Object(target));
+        let denial = cast(&mut state, me, (DENIAL, 0), &BLUE_AND_ONE, aim);
+        let aim = Some(Target::Object(denial));
+        if change == Change::MovedBefore {
+            cast(&mut state, me, (MISDIRECTION, 0), &seven, aim);
+            pass(&mut state, 2);
+            target = bolt;
+            act(
+                &mut state,
+                Action::ChooseEffectTarget(Target::Object(target)),
+            )
+            .unwrap();
+            advance_until_decision(&mut state);
+        }
+        let targets = &state.stack.last().unwrap().targets;
+        assert_eq!(*targets, [Target::Object(target)]);
+        let mana = [(ManaColor::U, 2)];
+        let gone = Some(Target::Object(target));
+        cast(&mut state, me, (removal, 0), &mana, gone);
+        pass(&mut state, 2);
+        assert_ne!(state.objects.get(target).zone, Zone::Stack);
+        assert_eq!(state.stack.last().unwrap().source, denial);
+        assert_eq!(state.stack.len(), 2);
+        match change {
+            Change::Nothing => {}
+            Change::Misdirection => {
+                cast(&mut state, me, (MISDIRECTION, 0), &seven, aim);
+            }
+            Change::Commandeer | Change::MovedBefore => {
+                pass(&mut state, 1);
+                cast(&mut state, opponent, (COMMANDEER, 0), &seven, aim);
+            }
+        }
+        float(&mut state, opponent, &RED);
+        (state, lists)
+    }
+
+    /// The history row of a waiting Arcane Denial keeps a target that has left
+    /// the stack. The rules compare the two when another spell changes the
+    /// Denial. It then counters the last spell, and at the next upkeep its two
+    /// triggers draw. If nothing changes it, it does nothing.
+    #[test]
+    fn issue1691_a_waiting_denial_whose_target_left_plays_on() {
+        let template = import_template();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for (change, next, life, draws) in [
+                (Change::Nothing, BOLT, 17, [0, 1]),
+                (Change::Misdirection, BOLT, 20, [1, 3]),
+                (Change::Commandeer, BOLT, 20, [0, 4]),
+                (Change::MovedBefore, INCINERATE, 20, [0, 4]),
+            ] {
+                let (state, lists) = gone_target(me, "Counterspell", change);
+                let at = format!("{me:?}, {change:?}");
+                let mut original = FastActorSessionV1::import_infoset_with_surface_v1(
+                    &template,
+                    state.clone(),
+                    0,
+                    None,
+                );
+                play(&mut original, Next::Aim(next), &at);
+                let end = original.game_state();
+                assert_eq!(end.players[me.index()].life, life, "{at}");
+                let drawn = [me, me.opponent()].map(|player| {
+                    let cards = |state: &GameState| state.players[player.index()].library.len();
+                    cards(&state) - cards(end)
+                });
+                assert_eq!(drawn, draws, "{at}");
+                check(&state, &lists, &at, Next::Aim(next));
+            }
+        }
+    }
+
+    /// Remand puts the target back into its owner's hand. The owner's view
+    /// plays on. The other view is refused, because the waiting Denial itself
+    /// names a card in a hidden hand.
+    #[test]
+    fn issue1691_a_waiting_denial_whose_target_returned_plays_on_for_its_owner() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for change in [Change::Nothing, Change::Misdirection, Change::Commandeer] {
+                let (state, lists) = gone_target(me, "Remand", change);
+                let at = format!("{me:?}, {change:?}");
+                check_returned(&state, &lists, me.opponent(), &at, Next::Aim(BOLT));
+            }
+        }
+    }
+
+    /// Arcane Denial waits above a copy of Lightning Bolt whose original was
+    /// countered. Its history row names both.
+    #[test]
+    fn issue1691_a_waiting_denial_on_a_copy_plays_on_after_the_original_left() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let mine = [DENIAL, "Counterspell", "Mountain", "Island", "Mountain"];
+            let theirs = [BOLT, "Island", "Mountain", "Island", "Mountain"];
+            let (mut state, lists) = game(me, &mine, &theirs);
+            pass(&mut state, 1);
+            let aim = Some(Target::Player(me));
+            let bolt = cast(&mut state, me.opponent(), (BOLT, 0), &RED, aim);
+            let (copy, row) = engine::copy_spell_for(&mut state, bolt, me.opponent()).unwrap();
+            engine::finish_spell_copy_targets(&mut state, row, None).unwrap();
+            pass(&mut state, 1);
+            let aim = Some(Target::Object(copy));
+            cast(&mut state, me, (DENIAL, 0), &BLUE_AND_ONE, aim);
+            let aim = Some(Target::Object(bolt));
+            cast(
+                &mut state,
+                me,
+                ("Counterspell", 0),
+                &[(ManaColor::U, 2)],
+                aim,
+            );
+            pass(&mut state, 2);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+            assert_eq!(state.stack.len(), 2);
+            float(&mut state, me.opponent(), &RED);
+            check(&state, &lists, &format!("{me:?}"), Next::Through(None));
+        }
+    }
+
+    /// Two Ragavans meet when one of them phases in, and the choice between them
+    /// comes before the trigger of the same upkeep is put on the stack. That
+    /// trigger is the initiative's, and the Hunter that gave it has died.
+    #[test]
+    fn issue1713_a_trigger_behind_the_legend_rule_plays_on() {
+        const RAGAVAN: &str = "Ragavan, Nimble Pilferer";
+        const HUNTER: &str = "Avenging Hunter";
+        const GATES: &str = "Talon Gates of Madara";
+        let mine = [
+            RAGAVAN, RAGAVAN, HUNTER, GATES, "Forest", "Mountain", "Forest", "Island", "Island",
+            "Island",
+        ];
+        let theirs = [
+            "Snuff Out",
+            BOLT,
+            "Island",
+            "Island",
+            "Mountain",
+            "Island",
+            "Mountain",
+        ];
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(me, &mine, &theirs);
+            propose_and_commit(&mut state, ProposedEvent::draw(me));
+            let first = cast(&mut state, me, (RAGAVAN, 0), &RED, None);
+            settle(&mut state);
+            let mana = [(ManaColor::G, 1), (ManaColor::C, 4)];
+            let hunter = cast(&mut state, me, (HUNTER, 0), &mana, None);
+            settle(&mut state);
+            pass(&mut state, 1);
+            let mana = [(ManaColor::B, 1), (ManaColor::C, 3)];
+            let aim = Some(Target::Object(hunter));
+            cast(&mut state, opponent, ("Snuff Out", 0), &mana, aim);
+            settle(&mut state);
+            assert_eq!(state.objects.get(hunter).zone, Zone::Graveyard);
+            let gates = hand_card(&state, me, card_id_by_name(GATES).unwrap());
+            act(&mut state, Action::PlayLand(gates)).unwrap();
+            advance_until_decision(&mut state);
+            act(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
+            advance_until_decision(&mut state);
+            settle(&mut state);
+            assert_eq!(state.objects.get(first).zone, Zone::Command);
+            cast(&mut state, me, (RAGAVAN, 0), &RED, None);
+            settle(&mut state);
+            for _ in 0..100 {
+                if state.pending_legend_rule_v1.is_some() {
+                    break;
+                }
+                step(&mut state);
+            }
+            let decision = advance_until_decision(&mut state);
+            assert!(
+                matches!(decision, Decision::ChooseLegendPermanent { .. }),
+                "{decision:?}"
+            );
+            assert!(state.stack.is_empty() && state.engine.pending_triggers.is_empty());
+            assert_eq!(engine::queued_triggers_v1(&state).count(), 1);
+            float(&mut state, opponent, &RED);
+            check(&state, &lists, &format!("{me:?}"), Next::Through(None));
         }
     }
 
