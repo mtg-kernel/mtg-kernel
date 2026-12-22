@@ -28,6 +28,7 @@ ISOLATED_CASES_ENV = "MTG_CI_RUST_LIB_ISOLATED_CASES"
 LIMITED_ONLY_ENV = "MTG_CI_RUST_LIB_LIMITED_ONLY"
 LIMITED_FEATURE = "limited-fdn-fixtures"
 DEFAULT_FILTER_TIMEOUT_SECONDS = 1800
+OUTPUT_DRAIN_SECONDS = 3
 # Limited-only cases that fail and are tracked in the named issue; skipped by
 # name until fixed.
 KNOWN_FAILURES_PATH = Path(__file__).with_name("rust_limited_only_known_failures.json")
@@ -433,6 +434,58 @@ def run_isolated_cases(executable: str, selected: list[str], timeout: int | None
     return next((row["returncode"] or 1 for row in ordered if row["status"] != "passed"), 0)
 
 
+def run_recorded_filter(command: list[str], timeout: int) -> subprocess.CompletedProcess:
+    """Record only passing libtest lines, never filter matches or ignored cases."""
+    from run_rust_integration_tests import TEST_LINE
+
+    sys.stdout.flush()
+    log = sys.stdout.buffer
+    lines = []
+    read_error = None
+    stopped = threading.Event()
+    # A helper can inherit stdout and outlive the test program. Only the
+    # reader closes the pipe: Popen.__exit__ could block on the reader's lock.
+    child = subprocess.Popen(command, cwd=REPO_ROOT / "mtg-kernel", stdout=subprocess.PIPE)
+
+    def copy_output():
+        nonlocal read_error
+        try:
+            with child.stdout as stream:
+                for raw in stream:
+                    if stopped.is_set():
+                        break
+                    log.write(raw)
+                    log.flush()
+                    if raw.startswith(b"test "):
+                        lines.append(raw)
+        except BaseException as error:
+            read_error = error
+            child.kill()
+
+    reader = threading.Thread(target=copy_output, daemon=True)
+    try:
+        reader.start()
+        child.wait(timeout=timeout)
+    except BaseException:
+        child.kill()
+        child.wait(timeout=10)
+        raise
+    finally:
+        if reader.ident is not None:
+            reader.join(OUTPUT_DRAIN_SECONDS)
+        stopped.set()
+    if read_error is not None:
+        raise read_error
+    result = subprocess.CompletedProcess(command, child.returncode, b"".join(lines))
+    if not result.returncode:
+        with (REPO_ROOT / "executed.txt").open("a", encoding="utf-8") as output:
+            for line in result.stdout.decode("utf-8", "replace").splitlines():
+                match = TEST_LINE.match(line)
+                if match and match[2] == "ok":
+                    print(match[1], file=output)
+    return result
+
+
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "--run":
         if len(sys.argv) != 3:
@@ -527,7 +580,10 @@ def main() -> int:
                 command.append("--nocapture")
             print(f"Running compiled test filter: {test_filter}", flush=True)
             try:
-                result = subprocess.run(command, check=False, timeout=filter_timeout)
+                if os.environ.get("MTG_CI_ETERNAL_BINARY"):
+                    result = run_recorded_filter(command, filter_timeout)
+                else:
+                    result = subprocess.run(command, check=False, timeout=filter_timeout)
                 returncode = result.returncode
             except subprocess.TimeoutExpired:
                 print(f"Compiled test filter timed out after {filter_timeout}s: {test_filter}", flush=True)
@@ -637,6 +693,11 @@ def main() -> int:
     environment[ISOLATED_CASES_ENV] = "1" if args.isolated_cases else "0"
     environment[LIMITED_ONLY_ENV] = str(selection) if workflow is not None else ""
     runner = [sys.executable, str(Path(__file__).resolve()), "--run"]
+    if binary := environment.get("MTG_CI_ETERNAL_BINARY"):
+        if args.features != "eternal-fixtures" or cargo_target or shard:
+            parser.error("The shared Eternal binary takes only Eternal library filters")
+        return subprocess.run([*runner, str(Path(binary).resolve(strict=True))],
+                              env=environment, cwd=REPO_ROOT / "mtg-kernel", check=False).returncode
     configuration = "target.'cfg(all())'.runner=" + json.dumps(runner)
     command = [
         "cargo", "test", "--release", "--locked", "--config", configuration,

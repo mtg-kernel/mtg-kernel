@@ -14,7 +14,7 @@ filter is a substring of its name (several filters are or-ed). A filter can thus
   with that module's child filters (`module::child::`, or the whole name of a test directly in it), and the
   units are formed again. Whole names are never split further.
 
-Units go longest first to the part whose simulated wall time grows least. The simulation is libtest's own
+Units go longest first to minimize the longest part, breaking ties by total work. The simulation is libtest's
 schedule: names in sorted order, each started when one of THREADS test threads frees, timed from
 rust_workspace_lib_seconds.json. The times only balance the parts; they never decide which test runs.
 
@@ -31,6 +31,7 @@ import json
 import platform
 import re
 from pathlib import Path
+from statistics import median
 from typing import Callable, Iterable
 
 SECONDS_PATH = Path(__file__).with_name("rust_workspace_lib_seconds.json")
@@ -150,7 +151,12 @@ def plan_parts(tests: list[str], count: int, weight: Callable[[str], float],
     walls = [0.0] * count
     for unit_filters, unit_tests in sorted(units, key=lambda unit: (-sum(map(weight, unit[1])), unit[0])):
         trial = [simulated_wall(members[part] + unit_tests, weight, threads) for part in range(count)]
-        target = min(range(count), key=lambda part: (trial[part], part))
+        # A long test sets a floor for the whole run. Among placements that
+        # finish by then, leave room for timing variation by spreading work
+        # across the parts, even those already running a long test.
+        longest = max(walls)
+        target = min(range(count), key=lambda part: (
+            max(longest, trial[part]), sum(map(weight, members[part])), part))
         members[target] += unit_tests
         filters[target] += unit_filters
         walls[target] = trial[target]
@@ -230,15 +236,44 @@ def table_entry(seconds: dict[str, float], source: str, threshold: float) -> dic
             "seconds": {name: round(value, 1) for name, value in sorted(seconds.items()) if value >= threshold}}
 
 
+def median_seconds(runs: list[Path], system: str) -> dict[str, float]:
+    """One directory of part logs per run, or one unsplit job log per run."""
+    samples: dict[str, list[float]] = {}
+    for run in runs:
+        parts = []
+        times = {}
+        for path in sorted(run.glob("*.log")) if run.is_dir() else [run]:
+            text = path.read_text(encoding="utf-8-sig", errors="replace")
+            job = re.search(r"Complete job name: Rust tests \((ubuntu|windows)-", text)
+            if job:
+                actual = "Linux" if job.group(1) == "ubuntu" else "Windows"
+                if actual != system:
+                    raise ValueError(f"{path} is a {actual} log, expected --system {system}")
+            if run.is_dir():
+                part = re.search(r"Running workspace library part (\d+)/(\d+):", text)
+                if not part or "test result: ok." not in text:
+                    raise ValueError(f"{path} is not a successful workspace library part")
+                parts.append(tuple(map(int, part.groups())))
+            measured = seconds_from_log(text.splitlines())
+            if times.keys() & measured.keys():
+                raise ValueError(f"Repeated tests in {run}")
+            times.update(measured)
+        if run.is_dir() and (not parts or sorted(parts) != [(i, len(parts)) for i in range(len(parts))]):
+            raise ValueError(f"{run} needs one log per part of a single run and system, got {parts}")
+        for name, seconds in times.items():
+            samples.setdefault(name, []).append(seconds)
+    return {name: median(values) for name, values in samples.items()}
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Refresh one system's times in rust_workspace_lib_seconds.json "
-                                                 "from a hosted job log of the unsplit workspace library tests")
-    parser.add_argument("log", type=Path)
+    parser = argparse.ArgumentParser(description="Refresh one system's median workspace library times")
+    parser.add_argument("runs", type=Path, nargs="+",
+                        help="One directory per run with all part logs for that system (*.log), or an unsplit job log")
     parser.add_argument("--system", required=True, choices=["Linux", "Windows"])
-    parser.add_argument("--source", required=True, help="Which job the log is, for the table")
+    parser.add_argument("--source", required=True, help="Run IDs for the table")
     parser.add_argument("--threshold", type=float, default=1.0)
     args = parser.parse_args()
-    seconds = seconds_from_log(args.log.read_text(encoding="utf-8", errors="replace").splitlines())
+    seconds = median_seconds(args.runs, args.system)
     table = json.loads(SECONDS_PATH.read_text(encoding="utf-8"))
     table["systems"][args.system] = table_entry(seconds, args.source, args.threshold)
     SECONDS_PATH.write_text(json.dumps(table, indent=1, sort_keys=True) + "\n", encoding="utf-8", newline="\n")

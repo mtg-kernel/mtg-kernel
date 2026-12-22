@@ -82,6 +82,7 @@ PATH_RULES: list[tuple[tuple[str, ...], str]] = [
       "python/tools/rust_workspace_lib_seconds.json", "python/tools/run_rust_lib_filters.py",
       "python/tools/rust_case_seconds.json", "python/tools/rust_case_timeout_seconds.json",
       "python/tools/rust_limited_only_known_failures.json",
+      "python/tools/run_rust_eternal_lib.py", "python/tools/rust_eternal_only_known_failures.json",
       "python/tools/rust_limited_shared_known_failures.json", "python/tools/run_rust_integration_tests.py",
       "python/tools/rust_integration_module_seconds.json", "python/tools/check_rust_integration_inventory.py",
       "python/tools/check_rust_integration_parts.py",
@@ -101,7 +102,7 @@ SCOPES: dict[str, dict] = {
     "w5-tools": {"jobs": [],
                  "summary": "nothing in ci.yml: w5-tools.yml runs its Linux (Python 3.11) and Windows unit jobs and "
                             "the cgroup acceptance on these paths"},
-    "python": {"jobs": ["python-env-build", "python-tests"],
+    "python": {"jobs": ["python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"],
                "summary": "the Python test binaries and shards, Linux and Windows"},
     "rules-limited": {"jobs": ["rust-quality", "limited-build", "rust-limited-groups"],
                       "summary": "formatting and Clippy, the shared Limited build and every Limited group, Linux "
@@ -324,6 +325,7 @@ RUST_RELEVANT_RULES: list[tuple[tuple[str, ...], bool]] = [
       "python/tools/rust_workspace_lib_seconds.json", "python/tools/run_rust_lib_filters.py",
       "python/tools/rust_case_seconds.json", "python/tools/rust_case_timeout_seconds.json",
       "python/tools/rust_limited_only_known_failures.json",
+      "python/tools/run_rust_eternal_lib.py", "python/tools/rust_eternal_only_known_failures.json",
       "python/tools/rust_limited_shared_known_failures.json", "python/tools/run_rust_integration_tests.py",
       "python/tools/rust_integration_module_seconds.json", "python/tools/check_rust_integration_inventory.py",
       "python/tools/check_rust_integration_parts.py", "python/tools/limited_muldrotha_session_v12.py",

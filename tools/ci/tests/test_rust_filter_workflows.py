@@ -20,6 +20,10 @@ def direct_tests(text):
 
 
 def whole_target(arguments):
+    # Only the two exact listing/build suffixes. A filter before either
+    # suffix must still pass the same guard as any other Cargo command.
+    arguments = arguments.removesuffix(" -- --list --format pretty --color never > limited-library-list.txt")
+    arguments = arguments.removesuffix(" --message-format=json-render-diagnostics > build.jsonl")
     words = iter(shlex.split(arguments))
     for word in words:
         if word in ("-p", "--package", "--features", "--test", "--bin", "--example"):
