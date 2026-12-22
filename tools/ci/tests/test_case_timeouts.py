@@ -11,12 +11,13 @@ sys.path.insert(0, str(TOOLS))
 import run_rust_lib_filters as runner  # noqa: E402
 
 # The named slow cases and their slowest observed passing run in seconds:
-# wide and liliana from main runs 2026-11-19..21; the disposed-Drake case
-# from CI run 47149309590 (job 144423704024) at 35635eba4.
+# wide and liliana from main runs 2026-11-19..21; the disposed-Drake seats
+# from the stage times of CI run 50755102080 (job 156633597308).
 SLOWEST_PASS = {
     "human_bo3_v1::next_five_v59::wide_tests::paid_wide_human_and_opponent_original_indices_native_parity_and_stale_restore_both_seats": 1697,
     "current_mixed_policy_v1::liliana::tests::paid_numeric_all_three_original_loyalty_roots_and_native_choice_restore_both_seats": 1750,
-    "rl_session::end_turn_v68::tests::genuine_paid_disposed_drake_erased_overlay_is_not_a_fresh_owner_binding_both_seats": 2733,
+    "rl_session::end_turn_v68::tests::genuine_paid_disposed_drake_erased_overlay_is_not_a_fresh_owner_binding_first_seat": 2300,
+    "rl_session::end_turn_v68::tests::genuine_paid_disposed_drake_erased_overlay_is_not_a_fresh_owner_binding_second_seat": 1575,
 }
 SLOW = set(SLOWEST_PASS)
 
