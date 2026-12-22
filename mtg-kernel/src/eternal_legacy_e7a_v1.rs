@@ -65,8 +65,9 @@ pub struct E7aStateV1 {
     /// battlefield (Thespian's Stage, Curie), with what they were.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<CopyRecordV1>,
-    /// Battlefield incarnations that were Thespian's Stage copies: their
-    /// retained ability resolves even after they leave.
+    /// Battlefield incarnations that are Thespian's Stage copies, or were when
+    /// they left: their retained ability resolves even after they leave.
+    /// Another copy with no end takes a permanent off this list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stage_hosts: Vec<ObjectLinkV4>,
     /// Maze of Ith: creatures whose combat damage, dealt and received, is
@@ -3432,7 +3433,8 @@ fn suspend(
 /// `object` is a Stage copy on the battlefield. No other copy has that
 /// exception, so while a newer one covers Stage's the ability is gone.
 /// The permanent need not be a Stage card: a Woodland that was a copy of
-/// Stage keeps the ability in the same way once it has used it.
+/// Stage keeps the ability in the same way once it has used it. A Stage card
+/// that became a copy through Curie's ability does not have it.
 pub(crate) fn retained_stage_ability(
     state: &GameState,
     object: ObjectId,
@@ -3444,17 +3446,25 @@ pub(crate) fn retained_stage_ability(
     {
         return None;
     }
-    let own = CARD_DEFS.get(usize::from(record.card_def))?;
-    if own.name != THESPIANS_STAGE && !e7a.stage_hosts.contains(&record.host) {
+    if !e7a.stage_hosts.contains(&record.host) {
         return None;
     }
     let stage = CARD_DEFS.get(usize::from(card_id_by_name(THESPIANS_STAGE)?))?;
     stage.activated_abilities.first().copied()
 }
 
+/// The host is no longer a Stage copy: another copy with no end replaced
+/// Stage's, so the ability it kept is gone.
+pub(crate) fn end_stage_copy(state: &mut GameState, host: ObjectLinkV4) {
+    if read_state(state).is_some_and(|e7a| e7a.stage_hosts.contains(&host)) {
+        e7a_state(state).stage_hosts.retain(|&link| link != host);
+    }
+}
+
 /// The retained ability of a stack item activated by a Stage copy, whose
 /// source contract names the copied definition: the ability one past the
-/// copied definition's own.
+/// copied definition's own. The source may have become another copy since.
+/// It then was both Stage and the copied card during this stay.
 pub(crate) fn retained_stage_ability_on_stack(
     state: &GameState,
     host: AbilitySourceContractV4,
@@ -3468,10 +3478,20 @@ pub(crate) fn retained_stage_ability_on_stack(
         object: host.source,
         zone_change_count: host.zone_change_count,
     };
-    if !read_state(state)?.stage_hosts.contains(&link) {
+    let stage = card_id_by_name(THESPIANS_STAGE)?;
+    let was = |definition| {
+        crate::standard_cards_v1::had_card_def(
+            state,
+            link.object,
+            link.zone_change_count,
+            definition,
+        )
+    };
+    let marked = read_state(state).is_some_and(|e7a| e7a.stage_hosts.contains(&link));
+    if !marked && !(was(stage) && was(host.card_def)) {
         return None;
     }
-    let stage = CARD_DEFS.get(usize::from(card_id_by_name(THESPIANS_STAGE)?))?;
+    let stage = CARD_DEFS.get(usize::from(stage))?;
     stage.activated_abilities.first().copied()
 }
 

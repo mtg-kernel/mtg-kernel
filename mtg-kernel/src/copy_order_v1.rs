@@ -18,7 +18,7 @@
 //! that already has two copies there plays as it did before.
 #![cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 
-use crate::card_def::CARD_DEFS;
+use crate::card_def::{CardType, CARD_DEFS};
 use crate::eternal_cards_v1::EternalStateV1;
 use crate::eternal_cube_c8b_v1::C8bCopyModsV1;
 use crate::ids::ObjectId;
@@ -116,9 +116,15 @@ fn recorded(state: &GameState, host: ObjectLinkV4) -> Vec<CopyKindV1> {
     let mut kinds = Vec::new();
     if let Some(eternal) = &state.eternal_v1 {
         if let Some(copy) = eternal.e7a.copies.iter().find(|copy| copy.host == host) {
-            let deeps = CARD_DEFS
-                .get(usize::from(copy.card_def))
-                .is_some_and(|def| def.name == "Echoing Deeps");
+            // Echoing Deeps enters as a copy of a land card. Curie's ability
+            // copies a creature card, also for an Echoing Deeps.
+            let definition = |id: u16| CARD_DEFS.get(usize::from(id));
+            let deeps = definition(copy.card_def).is_some_and(|def| def.name == "Echoing Deeps")
+                && state
+                    .objects
+                    .try_get(host.object)
+                    .and_then(|live| definition(live.card_def))
+                    .is_some_and(|def| def.has_type(CardType::Land));
             kinds.push(if eternal.c5c.woodland_copies.contains(&host) {
                 CopyKindV1::Woodland
             } else if eternal.e7a.stage_hosts.contains(&host) {
@@ -242,6 +248,9 @@ fn store(state: &mut GameState, host: ObjectLinkV4, copies: Vec<CopyKindV1>) {
 /// that kind. Otherwise the caller saves the permanent's look in a new one.
 pub(crate) fn start(state: &mut GameState, host: ObjectLinkV4, kind: CopyKindV1) -> bool {
     if kind.lasts() {
+        if kind != CopyKindV1::Stage {
+            crate::eternal_legacy_e7a_v1::end_stage_copy(state, host);
+        }
         return start_lasting(state, host);
     }
     let Some(mut copies) = layers(state, host) else {

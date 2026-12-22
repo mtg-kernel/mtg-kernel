@@ -2126,3 +2126,108 @@ fn cube_copies_old_save_of_a_stage_under_a_woodland_copy_plays_as_before() {
         assert_eq!(old.objects.get(stage).card_def, id("Thespian's Stage"));
     }
 }
+
+/// Uses Woodland's ability, which `land` has now, on a Curie card. Then
+/// Curie's ability exiles a Baleful Strix, so `land` is the Strix with no end.
+/// Whatever is on the stack stays there.
+fn becomes_the_strix_through_curie(state: &mut GameState, actor: PlayerId, land: ObjectId) {
+    let waiting = state.stack.len();
+    let resolve_newest = |state: &mut GameState| {
+        assert_eq!(state.stack.len(), waiting + 1);
+        act(state, Action::Pass);
+        act(state, Action::Pass);
+        priority(state);
+        assert_eq!(state.stack.len(), waiting);
+    };
+    let curie = "Curie, Emergent Intelligence";
+    let curie = put(state, actor, curie, Zone::Graveyard);
+    let strix = put(state, actor, "Baleful Strix", Zone::Battlefield);
+    pool(state, actor, &[ManaColor::G, ManaColor::G], 2);
+    activate(state, land, 0, &[Target::Object(curie)]);
+    finish_activation(state, &[]);
+    resolve_newest(state);
+    assert_eq!(
+        state.objects.get(land).card_def,
+        state.objects.get(curie).card_def
+    );
+    pool(state, actor, &[ManaColor::U], 1);
+    activate(state, land, 0, &[]);
+    finish_activation(state, &[strix]);
+    assert_eq!(zone(state, strix), Zone::Exile);
+    resolve_newest(state);
+    assert_eq!(state.objects.get(land).card_def, id("Baleful Strix"));
+}
+
+/// Thespian's Stage or Echoing Deeps is a Shifting Woodland, becomes Curie
+/// through its ability and then a Baleful Strix through hers. That copy has no
+/// end. It has Curie's draw and not the ability a Stage copy keeps.
+#[test]
+fn cube_copies_curie_copy_replaces_stages_and_echoing_deeps() {
+    for actor in [P0, P1] {
+        for own in ["Thespian's Stage", "Echoing Deeps"] {
+            let (mut state, land) = if own == "Thespian's Stage" {
+                let (state, stage, _) = stage_as_woodland(actor);
+                (state, stage)
+            } else {
+                let mut state = plains();
+                state.active_player = actor;
+                state.priority_player = actor;
+                for card in ["Shifting Woodland", "Baleful Strix", "Lightning Bolt"] {
+                    put(&mut state, actor, card, Zone::Graveyard);
+                }
+                let deeps = put(&mut state, actor, own, Zone::Hand);
+                next(&mut state);
+                act(&mut state, Action::PlayLand(deeps));
+                settle_option(&mut state, 1);
+                next_own_main(&mut state, actor);
+                (state, deeps)
+            };
+            assert_eq!(state.objects.get(land).card_def, id("Shifting Woodland"));
+            becomes_the_strix_through_curie(&mut state, actor, land);
+            let mut loaded = reload(&state);
+            for state in [&mut state, &mut loaded] {
+                let offered = offered_with_two_mana(state, land);
+                assert!(offered.is_empty(), "{actor:?} {own}: {offered:?}");
+                next_own_main(state, actor);
+                assert_eq!(state.objects.get(land).card_def, id("Baleful Strix"));
+                let offered = offered_with_two_mana(state, land);
+                assert!(offered.is_empty(), "{actor:?} {own}: {offered:?}");
+                let hand = state.players[actor.index()].hand.len();
+                attack_with(state, vec![land], |_, _| None);
+                let drawn = state.players[actor.index()].hand.len() - hand;
+                assert_eq!(drawn, 1, "{actor:?} {own}: Curie's draw");
+                event::propose_and_commit(state, ProposedEvent::zone_change(land, Zone::Graveyard));
+                assert_eq!(state.objects.get(land).card_def, id(own));
+            }
+            assert_eq!(
+                serde_json::to_vec(&state).unwrap(),
+                serde_json::to_vec(&loaded).unwrap()
+            );
+        }
+    }
+}
+
+/// Stage's kept ability is on the stack when the same permanent becomes the
+/// Strix through Curie's ability. It no longer has the ability, but the one on
+/// the stack resolves: it is a Stage copy again and keeps the ability.
+#[test]
+fn cube_copies_stages_ability_on_the_stack_resolves_after_a_curie_copy() {
+    for actor in [P0, P1] {
+        let (mut state, stage, _) = stage_as_woodland(actor);
+        let opponent = actor.opponent();
+        let island = put(&mut state, opponent, "Volcanic Island", Zone::Battlefield);
+        let kept = kept_ability_index(&state, stage);
+        pool(&mut state, actor, &[], 2);
+        activate(&mut state, stage, kept, &[Target::Object(island)]);
+        finish_activation(&mut state, &[]);
+        becomes_the_strix_through_curie(&mut state, actor, stage);
+        let offered = offered_with_two_mana(&state, stage);
+        assert!(offered.is_empty(), "{actor:?}: {offered:?}");
+        for mut state in [reload(&state), state] {
+            next(&mut state);
+            assert_eq!(state.stack.len(), 1);
+            settled(&mut state);
+            stage_copy_lasts_live_and_reloaded(state, actor, stage, "Thespian's Stage");
+        }
+    }
+}
