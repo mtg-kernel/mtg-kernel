@@ -2807,7 +2807,9 @@ mod row_hashes {
     use crate::eternal_cards_v1::owned_draws_v1::row_hashes::rebuild_v1;
     use crate::eternal_cards_v1::owned_draws_v1::{knowledge, JournalV1};
     use crate::flat_policy_v6::tests::action_coverage::{relabeled_state_v1, renumbering_v1};
-    use crate::infoset_v1::export::{delayed_trigger_rows_v1, R1_DELAYED_TRIGGER_DETAIL};
+    use crate::infoset_v1::export::{
+        delayed_trigger_rows_v1, R1_DELAYED_TRIGGER_DETAIL, R2_DELAYED_TRIGGER_COPY_DETAIL,
+    };
     use crate::state::{ObservationNoteKindV1 as Note, ObservationNoteV1, Step};
     use std::collections::BTreeMap;
 
@@ -3355,16 +3357,49 @@ mod row_hashes {
     }
 
     /// Both views are refused in every version.
-    fn check_hidden_spell(state: &GameState, lists: &[Vec<u16>; 2], label: &str) {
+    fn check_refused(
+        state: &GameState,
+        lists: &[Vec<u16>; 2],
+        code: RefusalCodeV1,
+        detail: &str,
+        label: &str,
+    ) {
         for (mode, export) in EXPORT_MODES {
             for viewer in [PlayerId::P0, PlayerId::P1] {
                 assert_export_refused(
                     export(&token_input(state, viewer, lists)),
-                    RefusalCodeV1::R1,
-                    R1_DELAYED_TRIGGER_DETAIL,
+                    code,
+                    detail,
                     &format!("{label}, {mode}, {viewer:?}"),
                 );
             }
+        }
+    }
+
+    fn check_hidden_spell(state: &GameState, lists: &[Vec<u16>; 2], label: &str) {
+        let detail = R1_DELAYED_TRIGGER_DETAIL;
+        check_refused(state, lists, RefusalCodeV1::R1, detail, label);
+    }
+
+    /// Arcane Denial counters a copy of Lightning Bolt. Until its triggers are
+    /// done, its rows name the Bolt as the copy's parent.
+    #[test]
+    fn issue1691_a_countered_copy_with_a_due_trigger_is_refused() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let mine = [DENIAL, "Island", "Mountain", "Island", "Mountain"];
+            let theirs = [BOLT, "Island", "Mountain", "Island", "Mountain"];
+            let (mut state, lists) = game(me, &mine, &theirs);
+            pass(&mut state, 1);
+            let aim = Some(Target::Player(me));
+            let bolt = cast(&mut state, me.opponent(), (BOLT, 0), &RED, aim);
+            let (copy, row) = engine::copy_spell_for(&mut state, bolt, me.opponent()).unwrap();
+            engine::finish_spell_copy_targets(&mut state, row, None).unwrap();
+            pass(&mut state, 1);
+            let aim = Some(Target::Object(copy));
+            cast(&mut state, me, (DENIAL, 0), &BLUE_AND_ONE, aim);
+            settle(&mut state);
+            let (code, detail) = (RefusalCodeV1::R2, R2_DELAYED_TRIGGER_COPY_DETAIL);
+            check_refused(&state, &lists, code, detail, &format!("{me:?}"));
         }
     }
 
