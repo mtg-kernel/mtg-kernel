@@ -41011,8 +41011,10 @@ pub(crate) fn spell_retarget_candidates_v1(
     )
     .into_iter()
     .filter(|target| {
-        !(*target == current.target() && target_is_still_there_v1(state, *current))
-            && *target != Target::Object(item.source)
+        if *target == current.target() && target_is_still_there_v1(state, *current) {
+            return false;
+        }
+        *target != Target::Object(item.source)
             && (!x_bounded
                 || !matches!(
                     target,
