@@ -74,7 +74,10 @@ fn permanent_card(object: ObjectId, state: &GameState) -> bool {
 /// there from the battlefield this turn.
 pub(crate) fn died_this_turn(state: &GameState, card: ObjectId) -> bool {
     let begins_at = crate::eternal_cards_v1::this_turn_begins_at(state);
-    state.engine.event_history[begins_at..]
+    state
+        .engine
+        .event_history
+        .range_v2(begins_at..)
         .iter()
         .rev()
         .find_map(|event| match event {

@@ -2447,7 +2447,10 @@ pub(crate) fn this_turn_begins_at(state: &GameState) -> usize {
 /// Revolt: whether a permanent left the battlefield under `player`'s
 /// control this turn.
 pub fn permanent_left_battlefield_this_turn(state: &GameState, player: PlayerId) -> bool {
-    state.engine.event_history[this_turn_begins_at(state)..]
+    state
+        .engine
+        .event_history
+        .range_v2(this_turn_begins_at(state)..)
         .iter()
         .any(|event| {
             matches!(

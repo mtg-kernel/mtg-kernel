@@ -699,7 +699,8 @@ pub(crate) mod statics {
     ) -> usize {
         let history = &state.engine.event_history;
         let start = crate::eternal_cards_v1::this_turn_begins_at(state);
-        history[start..]
+        history
+            .range_v2(start..)
             .iter()
             .filter(|event| {
                 let crate::event::CommittedEvent::ZoneChange { object, to, .. } = event else {
