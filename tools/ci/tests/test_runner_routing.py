@@ -739,7 +739,11 @@ class MatrixTests(unittest.TestCase):
             self.assertEqual(lto(limited, system, part="default-list"), "off")
             groups = job_block("rust-test-groups", "limited-build")
             for group in matrix_groups(groups):
-                self.assertEqual(lto(groups, system, group), "false" if group in ETERNAL_GROUPS else "off")
+                self.assertEqual(lto(groups, system, group), "false" if group == "eternal" else "off")
+        # The trainer shards restore the Linux workspace library's build cache, and its key includes the setting.
+        trainer = job_block("trainer-tests", "python-tools-tests")
+        self.assertIn("scope: tests-workspace-lib", trainer)
+        self.assertEqual(lto(trainer, "ubuntu-24.04"), lto(job_block(*LIBRARY_JOBS[:2]), "ubuntu-24.04"))
 
     def test_jobs_on_a_shared_build_use_its_features(self):
         # Other features or another profile make Cargo compile the whole library again. The job still passes, only
