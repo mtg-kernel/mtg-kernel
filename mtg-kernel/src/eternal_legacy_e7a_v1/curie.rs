@@ -17,13 +17,29 @@ fn base_power(state: &GameState, object: ObjectId) -> u32 {
         .max(0) as u32
 }
 
+/// Whether `object` has Curie's combat trigger: it shows Curie, or its newest
+/// copy comes from her ability, which keeps the trigger. A newer copy hides
+/// it.
 fn curie(state: &GameState, object: ObjectId) -> bool {
-    cfg!(feature = "eternal-fixtures")
-        && own_definition(state, object).is_some_and(|id| {
-            CARD_DEFS
-                .get(usize::from(id))
-                .is_some_and(|definition| definition.name == CURIE)
-        })
+    if !cfg!(feature = "eternal-fixtures") {
+        return false;
+    }
+    let named = |id: u16| {
+        CARD_DEFS
+            .get(usize::from(id))
+            .is_some_and(|definition| definition.name == CURIE)
+    };
+    match crate::copy_order_v1::curie_copy_is_newest(state, object) {
+        Some(newest) => {
+            newest
+                || state
+                    .objects
+                    .try_get(object)
+                    .is_some_and(|live| named(live.card_def))
+        }
+        // An older save goes by the card its copy record names, as before.
+        None => own_definition(state, object).is_some_and(named),
+    }
 }
 
 pub(crate) fn record_combat(state: &mut GameState, combat_at: usize) {

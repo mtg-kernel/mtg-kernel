@@ -169,6 +169,16 @@ pub(crate) fn top(state: &GameState, object: ObjectId) -> Option<CopyKindV1> {
     row(state, host)?.copies.last().copied()
 }
 
+/// Whether the newest copy on `object` comes from Curie's ability. `None` if
+/// an older save has two or more copies there without their order.
+pub(crate) fn curie_copy_is_newest(state: &GameState, object: ObjectId) -> Option<bool> {
+    let host = ObjectLinkV4 {
+        object,
+        zone_change_count: state.objects.try_get(object)?.zone_change_count,
+    };
+    Some(layers(state, host)?.last() == Some(&CopyKindV1::Curie))
+}
+
 /// The definition beneath every copy in `host`'s row, if it has one.
 pub(crate) fn lowest_printing(state: &GameState, host: ObjectLinkV4) -> Option<u16> {
     let lowest = *row(state, host)?.copies.first()?;

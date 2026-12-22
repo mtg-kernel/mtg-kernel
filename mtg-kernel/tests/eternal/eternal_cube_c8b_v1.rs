@@ -3072,10 +3072,22 @@ fn cube_copies_order_is_absent_from_other_saves_and_hashes() {
     assert_ne!(state.state_hash(), reversed.state_hash());
 }
 
+/// Attacks the opponent with `attacker`, unblocked, and plays on to `actor`'s
+/// second main phase. Returns how many cards `actor` drew.
+fn cards_drawn_attacking(state: &mut GameState, actor: PlayerId, attacker: ObjectId) -> usize {
+    let hand = state.players[actor.index()].hand.len();
+    let before = life(state, actor.opponent());
+    let power = engine::effective_power(state, attacker);
+    attack_with(state, vec![attacker], |_, _| None);
+    assert_eq!(state.active_player, actor);
+    assert_eq!(life(state, actor.opponent()), before - power);
+    state.players[actor.index()].hand.len() - hand
+}
+
 /// Saheeli makes Mind Stone a copy of Curie, or a Shifting Woodland becomes the
 /// Curie card in the graveyard. The permanent uses Curie's ability. That copy
 /// has no end, so it stays the Baleful Strix when the older copy would have
-/// ended.
+/// ended, and it keeps Curie's combat draw.
 #[test]
 fn cube_copies_curie_ability_from_a_temporary_copy_does_not_end_at_cleanup() {
     for actor in [P0, P1] {
@@ -3109,10 +3121,120 @@ fn cube_copies_curie_ability_from_a_temporary_copy_does_not_end_at_cleanup() {
                 to_next_main(state, actor);
                 assert_eq!(state.objects.get(host).card_def, id("Baleful Strix"));
                 assert_eq!(power_toughness(state, host), (1, 1));
+                assert_eq!(cards_drawn_attacking(state, actor, host), 1, "{own}");
                 event::propose_and_commit(state, ProposedEvent::zone_change(host, Zone::Graveyard));
                 assert_eq!(state.objects.get(host).card_def, id(own));
             });
         }
+    }
+}
+
+/// Shifting Woodland as Curie has all her abilities, so it draws cards equal
+/// to its base power of 1.
+#[test]
+fn cube_copies_woodland_as_curie_draws_on_combat_damage() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+        let curie = "Curie, Emergent Intelligence";
+        let curie = put(&mut state, actor, curie, Zone::Graveyard);
+        put(&mut state, actor, "Lightning Bolt", Zone::Graveyard);
+        put(&mut state, actor, "Island", Zone::Graveyard);
+        woodland_becomes(&mut state, actor, woodland, curie);
+        live_and_reloaded(state, |state| {
+            next(state);
+            assert_eq!(cards_drawn_attacking(state, actor, woodland), 1);
+            pass_until(state, |s| s.active_player != actor);
+            is_only_a_woodland(state, woodland);
+        });
+    }
+}
+
+/// Curie is a Baleful Strix through her own ability when Saheeli makes her a
+/// copy of Llanowar Elves. The newer copy has no combat draw. After it ends
+/// she is the Strix again and draws.
+#[test]
+fn cube_copies_saheeli_copy_hides_curies_draw_until_cleanup() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+        cast(&mut state, saheeli, &[]);
+        settled(&mut state);
+        let curie = "Curie, Emergent Intelligence";
+        let curie = put(&mut state, actor, curie, Zone::Battlefield);
+        let strix = put(&mut state, actor, "Baleful Strix", Zone::Battlefield);
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        assert!(activatable(&mut state, curie, 0));
+        act(&mut state, Action::ActivateAbility(curie, 0));
+        settle_choosing(&mut state, strix);
+        assert_eq!(state.objects.get(curie).card_def, id("Baleful Strix"));
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, curie, elves);
+        assert_eq!(
+            saved_orders(&state),
+            [(curie, vec!["Curie".to_owned(), "Saheeli".to_owned()])]
+        );
+        live_and_reloaded(state, |state| {
+            next(state);
+            assert_eq!(cards_drawn_attacking(state, actor, curie), 0, "{actor:?}");
+            to_next_main(state, actor);
+            assert_eq!(state.objects.get(curie).card_def, id("Baleful Strix"));
+            assert_eq!(cards_drawn_attacking(state, actor, curie), 1, "{actor:?}");
+        });
+    }
+}
+
+/// Llanowar Elves are the opponent's Curie through Assimilation Aegis and use
+/// her ability on Myr Enforcer. In response Disenchant destroys the Aegis, so
+/// they are the Elves again when they become the Enforcer. The copy still has
+/// Curie's combat draw.
+#[test]
+fn cube_copies_curie_ability_keeps_its_draw_after_the_aegis_leaves() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let curie = put(
+            &mut state,
+            actor.opponent(),
+            "Curie, Emergent Intelligence",
+            Zone::Battlefield,
+        );
+        let aegis = put(&mut state, actor, "Assimilation Aegis", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::W], 1);
+        cast(&mut state, aegis, &[]);
+        settle_choosing(&mut state, curie);
+        assert_eq!(zone(&state, curie), Zone::Exile);
+        pool(&mut state, actor, &[ManaColor::W; 2], 0);
+        activate(&mut state, aegis, 0, &[Target::Object(elves)]);
+        settled(&mut state);
+        assert_eq!(
+            state.objects.get(elves).card_def,
+            id("Curie, Emergent Intelligence")
+        );
+
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        assert!(activatable(&mut state, elves, 0));
+        act(&mut state, Action::ActivateAbility(elves, 0));
+        // The Enforcer is the only card that can pay.
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(zone(&state, enforcer), Zone::Exile);
+        let disenchant = put(&mut state, actor, "Disenchant", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W], 1);
+        cast(&mut state, disenchant, &[Target::Object(aegis)]);
+        pass_until(&mut state, |s| zone(s, aegis) == Zone::Graveyard);
+        assert_eq!(state.stack.len(), 1, "Curie's ability is still waiting");
+        assert_eq!(zone(&state, curie), Zone::Battlefield);
+        assert_eq!(state.objects.get(elves).card_def, id("Llanowar Elves"));
+        settled(&mut state);
+        assert_eq!(state.objects.get(elves).card_def, id("Myr Enforcer"));
+        live_and_reloaded(state, |state| {
+            next(state);
+            assert_eq!(cards_drawn_attacking(state, actor, elves), 4, "{actor:?}");
+            event::propose_and_commit(state, ProposedEvent::zone_change(elves, Zone::Graveyard));
+            assert_eq!(state.objects.get(elves).card_def, id("Llanowar Elves"));
+        });
     }
 }
 
