@@ -1802,10 +1802,9 @@ fn issue1216_targets(name: &str, owner: PlayerId) -> Vec<Target> {
 }
 
 /// `caster` casts Lotus Petal and dashes Ragavan, whose combat damage exiles
-/// the opponent's Storm spell `name`. `caster` casts that card, and the game
-/// plays on until its two Storm copies wait above it, with Brain Freeze's
-/// copies aimed at the same player again. Returns the game and the card.
-fn issue1216_storm_copies(caster: PlayerId, name: &str) -> (GameState, ObjectId) {
+/// the opponent's Storm spell `name`. `caster` casts that card, whose Storm
+/// trigger waits above it. Returns the game and the card.
+fn issue1216_storm_trigger(caster: PlayerId, name: &str) -> (GameState, ObjectId) {
     let owner = caster.opponent();
     let mut library = vec![name];
     library.extend(["Island"; 12]);
@@ -1856,7 +1855,17 @@ fn issue1216_storm_copies(caster: PlayerId, name: &str) -> (GameState, ObjectId)
     };
     assert_eq!((original.source, original.controller), (spell, caster));
     assert_eq!((storm.source, storm.controller), (spell, caster));
-    let trigger = storm.v4.stack_item_id;
+    (state, spell)
+}
+
+/// Plays `issue1216_storm_trigger` on until the two Storm copies wait above
+/// the card, with Brain Freeze's copies aimed at the same player again.
+/// Returns the game and the card.
+fn issue1216_storm_copies(caster: PlayerId, name: &str) -> (GameState, ObjectId) {
+    let owner = caster.opponent();
+    let targets = issue1216_targets(name, owner);
+    let (mut state, spell) = issue1216_storm_trigger(caster, name);
+    let trigger = state.stack[1].v4.stack_item_id;
 
     // Only Brain Freeze's copies ask for targets, and they ask `caster`.
     let choices = 2 * targets.len();
@@ -1939,9 +1948,9 @@ fn issue1216_assert_copies_are_the_casters(
 }
 
 /// The original and both copies resolved: three times 3 life for `caster`,
-/// or nine cards milled. The card is in its owner's graveyard. Each copy
-/// ceased to exist once and is in no zone, and its record keeps its own
-/// owner and its parent's.
+/// or three cards milled from each target of the original and of `copies`.
+/// The card is in its owner's graveyard. Each copy ceased to exist once and
+/// is in no zone, and its record keeps its own owner and its parent's.
 fn issue1216_assert_resolved(
     state: &GameState,
     caster: PlayerId,
@@ -1950,16 +1959,26 @@ fn issue1216_assert_resolved(
     copies: &[Issue1216Copy],
 ) {
     let owner = caster.opponent();
-    let (life, library) = if name == "Brain Freeze" {
-        (20, 3)
-    } else {
-        (29, 12)
+    let life = if name == "Brain Freeze" { 20 } else { 29 };
+    let mut targets = issue1216_targets(name, owner);
+    targets.extend(copies.iter().flat_map(|copy| copy.targets.iter().copied()));
+    let milled = |player: PlayerId| {
+        3 * targets
+            .iter()
+            .filter(|target| **target == Target::Player(player))
+            .count()
     };
     assert!(state.stack.is_empty());
     assert_eq!(state.players[caster.index()].life, life);
     assert_eq!(state.players[owner.index()].life, 18);
-    assert_eq!(state.players[caster.index()].library.len(), 13);
-    assert_eq!(state.players[owner.index()].library.len(), library);
+    assert_eq!(
+        state.players[caster.index()].library.len(),
+        13 - milled(caster)
+    );
+    assert_eq!(
+        state.players[owner.index()].library.len(),
+        12 - milled(owner)
+    );
     assert_eq!(zone(state, spell), Zone::Graveyard);
     assert!(state.players[owner.index()].graveyard.contains(&spell));
     for copy in copies {
@@ -1984,7 +2003,7 @@ fn issue1216_assert_resolved(
         }) || state.exile.contains(&copy.copy);
         assert!(!held, "a copy that left the stack is in no zone");
         let object = state.objects.get(copy.copy);
-        assert_eq!(object.owner, caster);
+        assert_eq!(object.owner, copy.owners[0]);
         let origin = object
             .spell_copy_origin
             .expect("a ceased copy keeps its parent's record");
@@ -2051,6 +2070,155 @@ fn issue1216_pilfered_weather_the_storm_copies_survive_a_json_reload_both_caster
 #[test]
 fn issue1216_pilfered_brain_freeze_copies_survive_a_json_reload_both_casters() {
     issue1216_reload_both_casters("Brain Freeze");
+}
+
+/// `caster` is asked for a new target for a Brain Freeze copy: either player,
+/// or none to keep its target.
+fn issue1216_assert_retarget_prompt(state: &mut GameState, caster: PlayerId, spell: ObjectId) {
+    let decision = next(state);
+    let Decision::ChooseEffectTargets {
+        player,
+        source,
+        legal_targets,
+        can_finish: true,
+        ..
+    } = &decision
+    else {
+        panic!("{decision:?}");
+    };
+    assert_eq!((*player, *source), (caster, spell));
+    assert_eq!(legal_targets.len(), 2);
+    for seat in [P0, P1] {
+        assert!(legal_targets.contains(&Target::Player(seat)));
+    }
+}
+
+/// `caster` cast the opponent's Brain Freeze, both Storm copies are made and
+/// the first one asks for a new target. Returns the game and the card.
+fn issue1216_first_retarget_prompt(caster: PlayerId) -> (GameState, ObjectId) {
+    let (mut state, spell) = issue1216_storm_trigger(caster, "Brain Freeze");
+    pass_until(&mut state, |state| {
+        state.stack.iter().any(|item| item.is_copy)
+    });
+    issue1216_assert_retarget_prompt(&mut state, caster, spell);
+    assert_eq!(issue1216_copies(&state).len(), 2);
+    (state, spell)
+}
+
+/// From the first retarget prompt, aims copy `moved` at `caster` and keeps
+/// the other copy's target. Checks both copies' targets, that `copy_owner`
+/// owns them and that the original still aims at the opponent. Returns the
+/// copies.
+fn issue1216_aim_one_copy_at_the_caster(
+    state: &mut GameState,
+    caster: PlayerId,
+    spell: ObjectId,
+    moved: usize,
+    copy_owner: PlayerId,
+) -> Vec<Issue1216Copy> {
+    let owner = caster.opponent();
+    for copy in 0..2 {
+        issue1216_assert_retarget_prompt(state, caster, spell);
+        let answer = if copy == moved {
+            Action::ChooseEffectTarget(Target::Player(caster))
+        } else {
+            Action::FinishEffectSelection
+        };
+        act(state, answer);
+    }
+    next(state);
+    assert!(state.engine.pending_effect.is_none());
+
+    assert_eq!(state.stack.len(), 3, "two copies above the original");
+    let original = &state.stack[0];
+    assert_eq!((original.source, original.is_copy), (spell, false));
+    assert_eq!(original.targets, [Target::Player(owner)]);
+    assert_eq!(
+        original.v4.target_contracts,
+        [StackTargetContractV4::Player(owner)]
+    );
+    let copies = issue1216_copies(state);
+    assert_eq!(copies.len(), 2);
+    for (index, copy) in copies.iter().enumerate() {
+        let aimed_at = if index == moved { caster } else { owner };
+        assert_eq!(copy.targets, [Target::Player(aimed_at)]);
+        assert_eq!(
+            copy.target_contracts,
+            [StackTargetContractV4::Player(aimed_at)]
+        );
+        assert_eq!(copy.owners, [copy_owner; 2]);
+        assert_eq!(copy.controllers, [caster; 3]);
+        assert_eq!(copy.parent, (spell, owner, caster));
+    }
+    copies
+}
+
+/// The caster mills three cards for the copy aimed at them, and the opponent
+/// six for the original and the other copy.
+fn issue1216_assert_one_copy_milled_the_caster(
+    state: &GameState,
+    caster: PlayerId,
+    spell: ObjectId,
+    copies: &[Issue1216Copy],
+) {
+    issue1216_assert_resolved(state, caster, "Brain Freeze", spell, copies);
+    assert_eq!(state.players[caster.index()].library.len(), 10);
+    assert_eq!(state.players[caster.opponent().index()].library.len(), 6);
+}
+
+/// Aiming either copy of a pilfered Brain Freeze at the caster changes
+/// neither the original nor the other copy, in play and after a reload.
+#[test]
+fn issue1216_aiming_one_pilfered_brain_freeze_copy_leaves_the_others() {
+    for caster in [P0, P1] {
+        for moved in [0, 1] {
+            let (mut state, spell) = issue1216_first_retarget_prompt(caster);
+            let copies =
+                issue1216_aim_one_copy_at_the_caster(&mut state, caster, spell, moved, caster);
+            let mut restored = issue1216_reloaded(&mut state);
+            for branch in [&mut state, &mut restored] {
+                settled(branch);
+                issue1216_assert_one_copy_milled_the_caster(branch, caster, spell, &copies);
+            }
+            assert_eq!(restored.state_hash(), state.state_hash());
+        }
+    }
+}
+
+/// A game saved before #1216 was fixed, at the first retarget prompt, loads,
+/// keeps the owner it recorded for the copies, and plays to the end.
+///
+/// The old code also made both copies before this prompt. It wrote the card's
+/// owner in two places, each copy's object and the source contract on its
+/// stack row, and nothing else saved at this point names a copy's owner. So
+/// that save is today's with those two owners put back.
+#[test]
+fn issue1216_older_save_at_the_first_retarget_prompt_keeps_its_copy_owner() {
+    for caster in [P0, P1] {
+        let owner = caster.opponent();
+        let (mut state, spell) = issue1216_first_retarget_prompt(caster);
+        let mut saved = state.clone();
+        for item in saved.stack.iter_mut().filter(|item| item.is_copy) {
+            saved.objects.get_mut(item.source).owner = owner;
+            item.v4.source_contract.as_mut().unwrap().owner = owner;
+        }
+        let mut older: GameState =
+            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        assert_eq!(next(&mut older), next(&mut state));
+        for copy in issue1216_copies(&older) {
+            assert_eq!(copy.owners, [owner; 2]);
+            assert_eq!(copy.controllers, [caster; 3]);
+        }
+
+        let copies = issue1216_aim_one_copy_at_the_caster(&mut older, caster, spell, 0, owner);
+        // It can be saved and loaded again while the copies wait.
+        let mut again = issue1216_reloaded(&mut older);
+        for branch in [&mut older, &mut again] {
+            settled(branch);
+            issue1216_assert_one_copy_milled_the_caster(branch, caster, spell, &copies);
+        }
+        assert_eq!(again.state_hash(), older.state_hash());
+    }
 }
 
 /// Both players' observations show each copy as its caster's, and the card
