@@ -997,15 +997,15 @@ jobs:
         run: |
           cargo test --release --locked -p mtg-kernel --features native-training-store-v2-production --test native_cli_platform_stub_v2
 
-      - name: Validate FDN profiles under the native Store feature
+      # One Cargo call for the whole group. As two steps with the same
+      # features, hosted Windows compiled the whole library again for the
+      # second one: 12 minutes in October and 31 to 54 in December, for two
+      # tests that take 0.01 seconds. On 2026-12-22 that took the job past
+      # its two-hour limit.
+      - name: Validate FDN profiles and ordinary departures under the native Store feature
         if: matrix.group == 'limited-store'
         run: |
-          python python/tools/run_rust_lib_filters.py --features "limited-fdn-fixtures native-training-store-v2-production" pre_fdn_profile prior_fdn_batch fdn_profile_record_round_trips fdn_dual_full_batch dual_engine_full_inventory_preserves_printing_ids fdn_ravenous_partial_batch_remains_readable_but_is_not_live effect::temporary_control_v1:: authority_of_the_consuls_v1:: rules_meaning_authority_v1:: rules_meaning_employment_v1:: rules_meaning_cerberus_v1:: frenzied_goblin_v1:: wildwood_scourge_v1:: rules_meaning_wildwood_v1:: frenzied_public_v1:: rl_session::frenzied_v15:: rl_session::wildwood_v16:: event::authority_visibility_tests:: rl_session::authority_v17:: employment_public_v1:: rl_session::employment_v18:: cerberus_capture_v1:: cerberus_public_v1:: rl_session::cerberus_v19::
-
-      - name: Validate ordinary departures under the native Store feature
-        if: matrix.group == 'limited-store'
-        run: |
-          python python/tools/run_rust_lib_filters.py --features "limited-fdn-fixtures native-training-store-v2-production" ordinary_departure_retains_color_proof actual_grant_source_still_requires_successor
+          python python/tools/run_rust_lib_filters.py --features "limited-fdn-fixtures native-training-store-v2-production" pre_fdn_profile prior_fdn_batch fdn_profile_record_round_trips fdn_dual_full_batch dual_engine_full_inventory_preserves_printing_ids fdn_ravenous_partial_batch_remains_readable_but_is_not_live effect::temporary_control_v1:: authority_of_the_consuls_v1:: rules_meaning_authority_v1:: rules_meaning_employment_v1:: rules_meaning_cerberus_v1:: frenzied_goblin_v1:: wildwood_scourge_v1:: rules_meaning_wildwood_v1:: frenzied_public_v1:: rl_session::frenzied_v15:: rl_session::wildwood_v16:: event::authority_visibility_tests:: rl_session::authority_v17:: employment_public_v1:: rl_session::employment_v18:: cerberus_capture_v1:: cerberus_public_v1:: rl_session::cerberus_v19:: ordinary_departure_retains_color_proof actual_grant_source_still_requires_successor
 
       - name: Test host-safe experimental CUDA feature surface
         if: matrix.group == 'cuda'
