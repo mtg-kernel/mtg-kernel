@@ -66,24 +66,28 @@ fn nonbasic_land(state: &GameState, object: ObjectId) -> bool {
 }
 
 /// The permanents named `name` (Urborg, Yavimaya) whose ability adds a land
-/// type to all lands. The effect applies in layer 4, so losing the ability to
-/// Dress Down in layer 6 doesn't stop it (613.6). Beside a land type setter
-/// it does: that one takes the ability away in layer 4 (305.7), and should
-/// also do so when Dress Down hit the setter as well (#1451).
+/// type to all lands, `receiver` among them. The effect applies in layer 4, so
+/// losing the ability to Dress Down in layer 6 doesn't stop it (613.6). Beside
+/// a land type setter it does: that one takes the ability away in layer 4
+/// (305.7), and should also do so when Dress Down hit the setter as well
+/// (#1451). A land that became a Vehicle should get nothing (#1519), so for it
+/// only a source that still has its ability counts, as before.
 pub(crate) fn land_type_sources<'a>(
     state: &'a GameState,
     name: &'static str,
+    receiver: ObjectId,
 ) -> impl Iterator<Item = ObjectId> + 'a {
     use crate::continuous_characteristics_v1::{adds_land_type, removal_timestamp};
     battlefield(state).filter(move |&object| {
         face_up_named(state, object, name)
             && adds_land_type(state, object)
             && (removal_timestamp(state, object).is_none()
-                || !battlefield(state).any(|setter| {
-                    [HARBINGER_OF_THE_SEAS, BLOOD_MOON, MAGUS_OF_THE_MOON]
-                        .iter()
-                        .any(|name| face_up_named(state, setter, name))
-                }))
+                || (crate::engine::object_has_type(state, receiver, CardType::Land)
+                    && !battlefield(state).any(|setter| {
+                        [HARBINGER_OF_THE_SEAS, BLOOD_MOON, MAGUS_OF_THE_MOON]
+                            .iter()
+                            .any(|name| face_up_named(state, setter, name))
+                    })))
     })
 }
 

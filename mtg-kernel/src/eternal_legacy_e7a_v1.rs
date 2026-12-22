@@ -3068,7 +3068,7 @@ pub(crate) fn is_extra_forest(state: &GameState, object: ObjectId) -> bool {
                 def.types_for_face(live.v4.face_index)
                     .contains(&CardType::Land)
             })
-    }) && crate::eternal_legacy_e8a_v1::statics::land_type_sources(state, YAVIMAYA)
+    }) && crate::eternal_legacy_e8a_v1::statics::land_type_sources(state, YAVIMAYA, object)
         .next()
         .is_some()
 }
@@ -3079,7 +3079,7 @@ pub(crate) fn extra_forest_timestamp(state: &GameState, object: ObjectId) -> Opt
     if !is_extra_forest(state, object) {
         return None;
     }
-    crate::eternal_legacy_e8a_v1::statics::land_type_sources(state, YAVIMAYA)
+    crate::eternal_legacy_e8a_v1::statics::land_type_sources(state, YAVIMAYA, object)
         .map(|yavimaya| state.objects.get(yavimaya).v4.layer_timestamp.unwrap_or(0))
         .max()
 }
