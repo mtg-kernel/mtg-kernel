@@ -2,6 +2,9 @@
 
 use super::*;
 use mtg_kernel::card_def::mana_color_mask;
+use mtg_kernel::effect::{
+    validate_pending_effect_choice, EffectTargetCandidate, PendingEffectChoice,
+};
 use mtg_kernel::standard_cards_v1::StandardTargetV1;
 use mtg_kernel::state::{AbilitySourceContractV4, StackTargetContractV4};
 use ManaColor::{G, R, U, W};
@@ -1124,6 +1127,17 @@ fn issue1454_recast_original_belongs_only_to_its_own_replicate_trigger() {
             assert_ne!(s.stack[3].v4.stack_item_id, first);
             assert!(s.objects.get(consign).zone_change_count > first_generation);
 
+            // The first trigger's menu while the second cast is on the stack.
+            // That cast always goes above the first trigger, so play never
+            // reaches this: a separate copy of the game moves the trigger up.
+            let mut early = s.clone();
+            let row = early.stack.remove(2);
+            early.stack.push(row);
+            assert_eq!(stack_target(&early, 4), first_replicate);
+            let menu = [trigger, burn_target, stack_target(&early, 3)];
+            expect_copy_menu(&mut early, reload, opponent, consign, &menu);
+            assert_eq!(zone(&early, consign), Zone::Stack);
+
             // The second trigger's copy counters the second cast.
             let menu = [trigger, burn_target, first_replicate, recast];
             expect_copy_menu(s, reload, opponent, consign, &menu);
@@ -1142,6 +1156,71 @@ fn issue1454_recast_original_belongs_only_to_its_own_replicate_trigger() {
             assert_eq!(zone(s, top), Zone::Library, "entry draw was countered");
             assert_eq!(s.players[player.index()].life, 17);
         });
+    }
+}
+
+/// Saves the game at its copy prompt with the menu changed by `change`, and
+/// loads it.
+fn with_saved_menu(
+    state: &GameState,
+    change: impl FnOnce(&mut Vec<EffectTargetCandidate>),
+) -> GameState {
+    let mut saved = state.clone();
+    let pending = saved.engine.pending_effect.as_mut().unwrap();
+    let Some(PendingEffectChoice::SelectTargets { legal, .. }) = pending.choice.as_mut() else {
+        panic!("expected the copy's target choice");
+    };
+    change(legal);
+    restored(&saved)
+}
+
+/// A save at the copy prompt loads only with every current candidate, each
+/// as often as the game offers it. Their order does not matter.
+#[test]
+fn issue1454_saved_copy_menu_needs_each_candidate_once() {
+    for player in [P0, P1] {
+        let opponent = player.opponent();
+        let mut state = with_sources(player, &[LATTICE]);
+        let (trigger, _) = beanstalk_entry(&mut state, player);
+        let consign = put(&mut state, opponent, "Consign to Memory", Zone::Hand);
+        let original = Target::Object(consign);
+        act(&mut state, Action::Pass);
+        replicate_consign(&mut state, consign, &[trigger], 1);
+        expect_copy_menu(&mut state, false, opponent, consign, &[trigger, original]);
+
+        let trigger_twice = with_saved_menu(&state, |menu| menu[1] = menu[0].clone());
+        let original_twice = with_saved_menu(&state, |menu| menu[0] = menu[1].clone());
+        // The menu this prompt had before the original was offered.
+        let trigger_only = with_saved_menu(&state, |menu| menu.truncate(1));
+        for mut changed in [trigger_twice, original_twice, trigger_only] {
+            assert_eq!(
+                validate_pending_effect_choice(&changed),
+                Err("copy target candidates changed".to_string())
+            );
+            let decision = engine::advance_until_decision(&mut changed);
+            assert!(
+                matches!(
+                    decision,
+                    Decision::Halted {
+                        mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                        ..
+                    }
+                ),
+                "{decision:?}"
+            );
+        }
+
+        let mut unchanged = with_saved_menu(&state, |_| {});
+        assert_eq!(next(&mut unchanged), next(&mut state));
+        let mut reordered = with_saved_menu(&state, |menu| menu.swap(0, 1));
+        assert_eq!(validate_pending_effect_choice(&reordered), Ok(()));
+        for branch in [&mut state, &mut unchanged, &mut reordered] {
+            act(branch, Action::ChooseEffectTarget(original));
+            settled(branch);
+            assert_eq!(zone(branch, consign), Zone::Graveyard);
+        }
+        assert_eq!(unchanged.state_hash(), state.state_hash());
+        assert_eq!(reordered.state_hash(), state.state_hash());
     }
 }
 
