@@ -567,6 +567,13 @@ mod last_resort {
         take(|work| &mut work.payer_sets, MAX_PAYER_SETS)
     }
 
+    /// Payer sets and symbol steps used so far under a shared limit.
+    #[cfg(test)]
+    pub(super) fn used() -> (u32, u32) {
+        WORK.get()
+            .map_or((0, 0), |work| (work.payer_sets, work.symbol_steps))
+    }
+
     fn take(count: fn(&mut Work) -> &mut u32, limit: u32) -> bool {
         let Some(mut work) = WORK.get() else {
             return false;
@@ -3691,6 +3698,157 @@ mod tests {
             assert_eq!(crate::engine::pay_plan(&mut state, player, &plan), 256);
             assert!(state.objects.get(mine).tapped);
             assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+        }
+    }
+
+    /// What `quote` finds, with the payer sets and symbol steps that its
+    /// last resort used.
+    #[cfg(feature = "eternal-fixtures")]
+    fn with_extra_work<T>(quote: impl FnOnce() -> T) -> (T, (u32, u32)) {
+        let _limit = share_limit();
+        let found = quote();
+        (found, last_resort::used())
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1413_quotes_without_a_full_pool_do_no_extra_work() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::state::Zone;
+        use ManaColor::{B, G, U, W};
+        let figure = Cost {
+            pips: &[Pip::Hybrid(G, W); 3],
+            generic: 3,
+            x_count: 0,
+        };
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(player);
+            for name in ["Zirda, the Dawnwaker", "Basalt Monolith"] {
+                put(&mut state, player, name, Zone::Battlefield);
+            }
+            let source = put(&mut state, player, "Figure of Fable", Zone::Battlefield);
+            for name in ["Island", "Swamp", "Tolarian Academy", "Island"] {
+                put(&mut state, player, name, Zone::Battlefield);
+            }
+            // No permanent here makes green or white. Blue and black are
+            // payable, but the ordinary board has too little mana for ten.
+            let payable = Cost {
+                pips: &[Pip::Colored(B), Pip::Colored(U)],
+                generic: 1,
+                x_count: 0,
+            };
+            let too_large = Cost {
+                generic: 10,
+                ..payable
+            };
+            for colorless in [0, 250, 255] {
+                state.players[player.index()].mana_pool = [0, 0, 0, 0, 0, colorless];
+                for (cost, paid) in [
+                    (&figure, false),
+                    (&payable, true),
+                    (&too_large, colorless != 0),
+                ] {
+                    let (found, work) = with_extra_work(|| {
+                        [
+                            can_pay(cost, 0, player, &state),
+                            can_pay_owned(cost.pips, cost.generic, player, &state),
+                            can_pay_spell(cost, 0, player, &state, false),
+                            can_pay_combined_spell(&[cost], 0, player, &state, false),
+                            plan_activation_mana_v1(cost, 0, player, &state, source, &[]),
+                        ]
+                        .map(|plan| plan.is_some())
+                    });
+                    assert_eq!(found, [paid; 5], "{cost:?} with {colorless} colorless");
+                    assert_eq!(work, (0, 0), "{cost:?} with {colorless} colorless");
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1413_extra_work_stops_at_its_limits() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::state::{ObjectLinkV4, Zone};
+        use ManaColor::{B, G, R, U, W};
+        for player in [PlayerId::P0, PlayerId::P1] {
+            // Eighteen Swamps, each with different triggers that add three to
+            // five green. Any two of them add at least six.
+            let mut state = ready_state_for(player);
+            let mut swamps = Vec::new();
+            for growths in 3..=5 {
+                for sprawls in [&[][..], &[W], &[U], &[B], &[R], &[W, U]] {
+                    let swamp = put(&mut state, player, "Swamp", Zone::Battlefield);
+                    let host = ObjectLinkV4 {
+                        object: swamp,
+                        zone_change_count: 0,
+                    };
+                    let auras =
+                        std::iter::repeat_n(None, growths).chain(sprawls.iter().copied().map(Some));
+                    for color in auras {
+                        let name = match color {
+                            None => "Wild Growth",
+                            Some(_) => "Utopia Sprawl",
+                        };
+                        let aura = put(&mut state, player, name, Zone::Battlefield);
+                        let link = &mut state.objects.get_mut(aura).v4;
+                        link.attached_to = Some(host);
+                        link.chosen_color = color;
+                        state.objects.get_mut(swamp).attachments.push(aura);
+                    }
+                    swamps.push(swamp);
+                }
+            }
+            let two_black = Cost {
+                pips: &[Pip::Colored(B); 2],
+                ..Cost::zero()
+            };
+            let quote = |state: &GameState| {
+                with_extra_work(|| can_pay_spell(&two_black, 0, player, state, false))
+            };
+            state.players[player.index()].mana_pool = [0, 0, 0, 0, 249, 0];
+            let (plan, work) = quote(&state);
+            assert_eq!(plan.unwrap().taps, [(swamps[0], B), (swamps[1], B)]);
+            assert_eq!(work, (0, 0));
+            // One green less room: no pair fits, and there are 153 pairs.
+            state.players[player.index()].mana_pool = [0, 0, 0, 0, 250, 0];
+            let (plan, (payer_sets, symbol_steps)) = quote(&state);
+            assert_eq!(plan, None);
+            assert_eq!(payer_sets, 128);
+            assert!((1..1_000).contains(&symbol_steps), "{symbol_steps}");
+
+            // Academy makes two blue, or one green with Yavimaya. Sixteen
+            // symbols need Academy's green, which leaves nothing for the
+            // generic mana. The lands alternate, so few orders are equal.
+            let mut state = ready_state_for(player);
+            for name in ["Tolarian Academy", "Yavimaya, Cradle of Growth"] {
+                put(&mut state, player, name, Zone::Battlefield);
+            }
+            for _ in 0..7 {
+                for name in ["Savannah", "Forest"] {
+                    put(&mut state, player, name, Zone::Battlefield);
+                }
+            }
+            for _ in 0..2 {
+                put(&mut state, player, "Myr Enforcer", Zone::Battlefield);
+            }
+            let sixteen = Cost {
+                pips: &[Pip::Hybrid(G, W); 16],
+                generic: 1,
+                x_count: 0,
+            };
+            let (plan, work) =
+                with_extra_work(|| can_pay_spell(&sixteen, 0, player, &state, false));
+            assert_eq!(plan, None);
+            assert_eq!(work, (0, 16_384));
+            let fifteen = Cost {
+                pips: &[Pip::Hybrid(G, W); 15],
+                ..sixteen
+            };
+            let (plan, (payer_sets, symbol_steps)) =
+                with_extra_work(|| can_pay_spell(&fifteen, 0, player, &state, false));
+            assert_eq!(plan.unwrap().taps.len(), 16);
+            assert_eq!((payer_sets, symbol_steps), (0, 0));
         }
     }
 
