@@ -113,6 +113,50 @@ fn anonymous_copy_values_contain_no_hidden_identity_before_any_entry_event() {
     }
 }
 
+/// Reflection of Kiki-Jiki and Blue Sun's Twilight copy this way (#1672). They aren't in this
+/// catalog, the only one with the nameless token.
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+#[test]
+fn a_token_copy_of_a_face_down_permanent_is_the_nameless_token() {
+    let mut copies = Vec::new();
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for doubled in [false, true] {
+            for hidden in [
+                "Llanowar Elves",
+                "Forest",
+                "Counterspell",
+                "Heraldic Banner",
+                "Banner of Kinship",
+            ] {
+                let mut state = crate::policy_observation_v6::tests::ready_state();
+                if doubled {
+                    put(&mut state, actor, "Doubling Season", Zone::Battlefield);
+                }
+                let original = put(&mut state, actor, hidden, Zone::Battlefield);
+                state.objects.get_mut(original).v4.face_down_v1 = Some(crate::state::FaceDownV1 {
+                    disguised: false,
+                    lookers: 1 << actor.index(),
+                    hidden_by: None,
+                    hidden_by_source: None,
+                });
+                crate::standard_cards_v1::create_token_copy(&mut state, original, actor);
+                let tokens = state.objects.iter().filter(|(_, live)| live.v4.is_token);
+                let names: Vec<_> = tokens
+                    .map(|(_, live)| CARD_DEFS[usize::from(live.card_def)].name)
+                    .collect();
+                copies.push((actor, doubled, hidden, names));
+            }
+        }
+    }
+    let nameless = |(_, doubled, _, names): &(PlayerId, bool, &str, Vec<&str>)| {
+        *names == vec![ANONYMOUS_BLUEPRINT; if *doubled { 2 } else { 1 }]
+    };
+    assert!(copies.iter().all(nameless), "{copies:#?}");
+}
+
 #[cfg(all(
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
