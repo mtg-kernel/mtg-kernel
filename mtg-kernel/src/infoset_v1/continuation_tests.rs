@@ -3354,6 +3354,61 @@ mod row_hashes {
         }
     }
 
+    /// Prints the digest of each export from before and after the repair for
+    /// games in which no delayed trigger is due. Written past the capture of
+    /// the test output, so that it shows in the log of a passing run.
+    #[test]
+    fn issue1691_exports_without_a_due_trigger_keep_their_bytes() {
+        use crate::infoset_v1::export_before as before;
+        use sha2::{Digest, Sha256};
+        use std::io::Write;
+        type Old = fn(
+            &before::ExportInputV1<'_>,
+        ) -> Result<before::InfosetV1, crate::infoset_v1::ExportErrorV1>;
+        let old: [Old; 4] = [
+            |input| before::export_v1(input, before::ExportOptionsV1::default()),
+            before::export_v2,
+            before::export_v3,
+            before::export_reveal_v4,
+        ];
+        let games: [(&str, Game, usize); 5] = [
+            ("Accumulated Knowledge waits", knowledge_shots, 0),
+            ("Portent waits", portent_shots, 0),
+            ("Arcane Denial finished", denial_shots, 3),
+            ("Standstill finished", standstill_shots, 1),
+            ("Bonder's Ornament finished", ornament_shots, 1),
+        ];
+        let mut out = String::new();
+        let mut same = true;
+        for (name, play, at) in games {
+            let (shots, lists) = play(PlayerId::P0, 0);
+            let state = &shots[at].1;
+            assert!(delayed_trigger_rows_v1(state).unwrap().is_empty());
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                for ((mode, new), old) in EXPORT_MODES.iter().zip(old) {
+                    let input = token_input(state, viewer, &lists);
+                    let before = before::ExportInputV1 {
+                        state: input.state,
+                        journal: input.journal,
+                        viewer,
+                        decklists: input.decklists,
+                        marks: None,
+                    };
+                    let before = old(&before).unwrap().bytes;
+                    let after = new(&input).unwrap().bytes;
+                    same &= before == after;
+                    let [before, after] = [before, after].map(|b| {
+                        let hex = Sha256::digest(b);
+                        hex.iter().map(|b| format!("{b:02x}")).collect::<String>()
+                    });
+                    out += &format!("DIGEST {name}, {viewer:?}, {mode}: {before} {after}\n");
+                }
+            }
+        }
+        std::io::stderr().write_all(out.as_bytes()).unwrap();
+        assert!(same);
+    }
+
     /// Both views are refused in every version.
     fn check_hidden_spell(state: &GameState, lists: &[Vec<u16>; 2], label: &str) {
         for (mode, export) in EXPORT_MODES {

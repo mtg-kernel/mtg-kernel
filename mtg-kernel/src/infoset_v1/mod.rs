@@ -27,6 +27,10 @@ pub(crate) mod rewrite;
 
 // Limited refuses all exports. Gate whole modules where possible. The mixed
 // modules keep their shared fixtures and independent projection and receipt tests.
+/// The export as it was before the repair, only to compare both.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[allow(dead_code)]
+mod export_before;
 #[cfg(test)]
 mod face_down;
 #[cfg(all(
