@@ -122,6 +122,11 @@ pub(crate) const R1_SAME_NAME_HAND_DETAIL: &str =
 pub(crate) const R1_DELAYED_TRIGGER_DETAIL: &str =
     "the history of a delayed trigger names a card that went to a hidden zone";
 
+/// R2's detail for Arcane Denial's trigger if it countered a spell copy. Its
+/// rows also name the copy's parent, and no export links that (#1691).
+pub(crate) const R2_DELAYED_TRIGGER_COPY_DETAIL: &str =
+    "the history of a delayed trigger names the parent of a spell copy";
+
 /// R1's detail when the reveal-triggered moves-without-events rule
 /// (amendment 43.8 sections 7 and 8) is the sole test refusing the unit:
 /// the wire subclass `same_name_hand_reveal`, ineligible by definition, not
@@ -1052,6 +1057,9 @@ pub(crate) fn delayed_trigger_rows_v1(
                 if paid != source || chosen != paid_at || !same_target {
                     return Err(disagree());
                 }
+                if countered.spell_copy_origin.is_some() {
+                    return Err(refuse(RefusalCodeV1::R2, R2_DELAYED_TRIGGER_COPY_DETAIL));
+                }
                 out.extend([
                     spell(at, source),
                     spell(*paid_at, countered),
@@ -1088,6 +1096,14 @@ pub(crate) fn delayed_trigger_rows_v1(
                         Some(E::SpellCast { spell, .. }) if *spell == cast.spell);
                 if !agree {
                     return Err(disagree());
+                }
+                // Both receipts then name Future Sight too, and no export links
+                // that. The import would stop at the trigger.
+                if cast.future_sight_overload.is_some() {
+                    return Err(refuse(
+                        RefusalCodeV1::R2,
+                        "the history of a delayed trigger names the Future Sight of an overload cast",
+                    ));
                 }
                 out.extend([at, receipt_at, *cast_at].map(|at| TriggerRowV1 {
                     at,
