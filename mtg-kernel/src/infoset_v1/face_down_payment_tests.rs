@@ -69,6 +69,13 @@ fn pay(state: &mut GameState, paid: ObjectId, aim: PlayerId) {
     assert!(matches!(zone, Zone::Graveyard | Zone::Exile));
 }
 
+/// [`pay`] for an ability, which goes on the stack only as its costs are paid.
+fn pay_for_ability(state: &mut GameState, paid: ObjectId, aim: PlayerId) {
+    let waiting = state.stack.len();
+    pay(state, paid, aim);
+    assert_eq!(state.stack.len(), waiting + 1);
+}
+
 /// The one payment of what was put on the stack last.
 fn payment(state: &GameState) -> PaidCostRefV4 {
     let [paid] = state.stack.last().unwrap().v4.paid_cost_refs[..] else {
@@ -187,7 +194,15 @@ fn bargain(me: PlayerId, face_down: bool) -> (GameState, [Vec<u16>; 2], ObjectId
     float(&mut state, me, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
     let spell = hand_card(&state, me, def(cards[1]));
     act(&mut state, Action::CastSpell(spell)).unwrap();
+    // A spell is on the stack before its costs are paid, and stays the top row.
+    let top = |state: &GameState| {
+        let row = state.stack.last().unwrap();
+        (state.stack.len(), row.source, row.v4.stack_item_id)
+    };
+    let waiting = top(&state);
+    assert_eq!(waiting.1, spell);
     pay(&mut state, paid, me);
+    assert_eq!(top(&state), waiting);
     (state, lists, spell)
 }
 
@@ -519,7 +534,7 @@ fn issue1622_an_open_repurposing_bay_search_keeps_its_number() {
             float(&mut state, me, &[(ManaColor::U, 2)]);
             drive(&mut state, |_, _| None);
             act(&mut state, Action::ActivateAbility(bay, 0)).unwrap();
-            pay(&mut state, trail, me);
+            pay_for_ability(&mut state, trail, me);
             assert!(payment(&state).face_down_v1.is_empty());
             let row = state.stack.last_mut().unwrap();
             row.v4.paid_cost_refs[0].face_down_v1 = FaceDownPaidV1(face_down);
@@ -581,7 +596,7 @@ mod eternal {
         });
         float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
         act(&mut state, Action::ActivateAbility(attackers[0], 0)).unwrap();
-        pay(&mut state, ring, me.opponent());
+        pay_for_ability(&mut state, ring, me.opponent());
         assert_eq!(!payment(&state).face_down_v1.is_empty(), face_down);
         (state, lists, ring)
     }
@@ -612,7 +627,7 @@ mod eternal {
         float(&mut state, me, &[(ManaColor::W, 1), (ManaColor::U, 1)]);
         drive(&mut state, |_, _| None);
         act(&mut state, Action::ActivateAbility(source, 0)).unwrap();
-        pay(&mut state, ring, me);
+        pay_for_ability(&mut state, ring, me);
         assert_eq!(!payment(&state).face_down_v1.is_empty(), face_down);
         state
     }
@@ -681,7 +696,7 @@ mod eternal {
                 float(&mut state, me, &[(ManaColor::U, 2)]);
                 let ability = last_ability(&mut state, source);
                 act(&mut state, Action::ActivateAbility(source, ability)).unwrap();
-                pay(&mut state, paid, me);
+                pay_for_ability(&mut state, paid, me);
                 let record = payment(&state);
                 assert_eq!((record.object, record.zone), (paid, Zone::Exile));
                 assert_eq!(record.mana_value(), Some(u16::from(!face_down)));
@@ -740,7 +755,7 @@ mod eternal {
             drive(&mut state, |_, _| None);
             let second = bombardiers(&state, me)[1];
             act(&mut state, Action::ActivateAbility(second, 0)).unwrap();
-            pay(&mut state, ring, me.opponent());
+            pay_for_ability(&mut state, ring, me.opponent());
             let marks = state
                 .stack
                 .iter()
