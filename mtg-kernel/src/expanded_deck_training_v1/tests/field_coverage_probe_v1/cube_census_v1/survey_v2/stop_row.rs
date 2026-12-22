@@ -8,9 +8,10 @@ mod tests;
 use super::*;
 use crate::card_def::CARD_DEFS;
 use crate::ids::ObjectId;
-use crate::rl::card_name;
+use crate::rl::{card_name, CardStableRefV1};
 use crate::rl_session::FastActorDecisionKindV1;
 use crate::state::GameState;
+use serde::Deserialize;
 
 /// Why a game stopped, in the words of section 5.3.
 #[derive(Debug)]
@@ -158,14 +159,12 @@ pub(super) fn stop_row(stop: &Stop, game: &Value, open: Open, last: [Value; 2]) 
     } else {
         last
     };
-    let names: Vec<&Value> = open
-        .refs
-        .iter()
-        .flat_map(|row| [&row["name"], &row["live_name"]])
-        .collect();
-    let cards: BTreeSet<&str> = names.iter().filter_map(|name| name.as_str()).collect();
-    let cards_complete =
-        open.whole && !open.menu.is_null() && names.iter().all(|name| !name.is_null());
+    let refs = open.refs.iter();
+    let names = refs.flat_map(|row| [&row["name"], &row["live_name"]]);
+    let cards: BTreeSet<&str> = names.filter_map(Value::as_str).collect();
+    // A null `live_name` only says that the object has left since.
+    let named = open.refs.iter().all(|row| !row["name"].is_null());
+    let cards_complete = open.whole && !open.menu.is_null() && named;
     json!({
         "index": game["index"],
         "seed": game["seed"],
@@ -254,19 +253,18 @@ fn find_references<'v>(value: &'v Value, path: &str, found: &mut Vec<(String, &'
 
 /// The name of the reference's card ID, and that of the live object. They
 /// differ for a face-down card, whose reference has the ID of a stand-in.
+///
+/// If only the second one is missing, the object has left since. A reference
+/// that cannot be read has neither, so its list is incomplete.
 fn names(card: &Value, state: &GameState) -> [Option<String>; 2] {
-    let number = |key: &str| {
-        card[key]
-            .as_u64()
-            .and_then(|number| u32::try_from(number).ok())
+    let Ok(card) = CardStableRefV1::deserialize(card) else {
+        return [None, None];
     };
-    let name = |id: u16| (usize::from(id) < CARD_DEFS.len()).then(|| card_name(id));
-    let id = number("card_db_id").and_then(|id| u16::try_from(id).ok());
-    let live = number("arena_id")
-        .and_then(|id| state.objects.try_get(ObjectId(id)))
-        .filter(|object| number("zone_change_count") == Some(object.zone_change_count));
+    let known = usize::from(card.card_db_id) < CARD_DEFS.len();
+    let live = state.objects.try_get(ObjectId(card.arena_id));
+    let live = live.filter(|object| object.zone_change_count == card.zone_change_count);
     [
-        id.and_then(name),
-        live.and_then(|object| name(object.card_def)),
+        known.then(|| card_name(card.card_db_id)),
+        live.map(|object| card_name(object.card_def)),
     ]
 }

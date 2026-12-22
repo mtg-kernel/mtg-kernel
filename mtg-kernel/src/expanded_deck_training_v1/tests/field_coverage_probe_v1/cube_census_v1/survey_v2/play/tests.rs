@@ -560,7 +560,8 @@ fn check_opening_ends(game: &Value, rows: &[Value], open: &Value) {
 /// the menus. Only the names are taken from the rows.
 fn check_cards(stop: &Value) {
     let mut refs = stop["refs"].as_array().unwrap().iter();
-    let mut names = Vec::new();
+    let mut cards: BTreeSet<&str> = BTreeSet::new();
+    let mut complete = !stop["menu"].is_null();
     for form in ["menu", "shown"] {
         let actions = stop[form].as_array().into_iter().flatten();
         for (index, action) in actions.enumerate() {
@@ -592,14 +593,14 @@ fn check_cards(stop: &Value) {
                     "live_name": row["live_name"],
                 });
                 assert_eq!(*row, due);
-                names.extend([&row["name"], &row["live_name"]]);
+                cards.extend(row["name"].as_str());
+                cards.extend(row["live_name"].as_str());
+                complete &= row["name"].is_string();
             }
         }
     }
     assert!(refs.next().is_none());
-    let cards: BTreeSet<&str> = names.iter().filter_map(|name| name.as_str()).collect();
     assert_eq!(stop["cards"], json!(cards));
-    let complete = !stop["menu"].is_null() && names.iter().all(|name| !name.is_null());
     assert_eq!(stop["cards_complete"], complete);
 }
 

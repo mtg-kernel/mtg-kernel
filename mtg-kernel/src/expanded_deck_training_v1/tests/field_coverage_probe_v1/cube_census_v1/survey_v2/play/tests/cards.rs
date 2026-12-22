@@ -81,23 +81,27 @@ fn issue1342_survey_play_last_choices() {
     assert_eq!(sourced["source"], source("Lightning Bolt"));
 }
 
-/// A name that is not found makes the list incomplete and hides nothing else.
+/// The same game with two wrong references. An ID without a name makes the
+/// list incomplete and hides nothing else. A card that is no longer there is
+/// ordinary.
 #[test]
 fn issue1342_survey_play_incomplete_cards() {
     type Break = fn(&mut CardStableRefV1);
     let bolt_name = json!("Lightning Bolt");
-    let cases: [(Break, [&Value; 2]); 2] = [
+    let cases: [(Break, [&Value; 2], bool); 2] = [
         (
             |card| card.card_db_id = u16::MAX,
             [&Value::Null, &bolt_name],
+            false,
         ),
         (
             |card| card.zone_change_count += 1,
             [&bolt_name, &Value::Null],
+            true,
         ),
     ];
     let cards = json!(["Island", "Lightning Bolt"]);
-    for (break_it, names) in cases {
+    for (break_it, names, complete) in cases {
         let seen = watch(
             &flat_v9_policy(),
             &game(0, json!({})),
@@ -119,7 +123,7 @@ fn issue1342_survey_play_incomplete_cards() {
         let first = &stop["refs"][0];
         assert_eq!([&first["name"], &first["live_name"]], names);
         assert_eq!(stop["cards"], cards);
-        assert_eq!(stop["cards_complete"], false);
+        assert_eq!(stop["cards_complete"], complete);
     }
 
     // The menu was read, and then what the player sees of it was not.
@@ -139,6 +143,7 @@ fn issue1342_survey_play_incomplete_cards() {
 
 /// The menu shows that both Guides have gone to the library. The player must
 /// not learn that and sees them as they were, so no live card fits that form.
+/// The list is complete all the same.
 #[test]
 fn issue1342_survey_play_hidden_cards() {
     let game = game(0, json!({}));
@@ -155,7 +160,7 @@ fn issue1342_survey_play_hidden_cards() {
         assert_eq!(row["live_name"].is_string(), live);
     }
     assert_eq!(stop["cards"], json!(["Guide of Souls"]));
-    assert_eq!(stop["cards_complete"], false);
+    assert_eq!(stop["cards_complete"], true);
 
     assert_eq!(seen.rows[0]["shown"].as_array().unwrap().len(), 18);
     let applied = &stop["last_applied"];

@@ -70,7 +70,7 @@ fn issue1342_survey_play_knows_the_opening_by_its_menu() {
 }
 
 /// The reference to a face-down card has the ID of a stand-in. Only the live
-/// object tells which card it is.
+/// object tells which card it is, as long as it is there.
 #[test]
 fn issue1342_survey_play_names_the_live_card() {
     let player = PlayerId(0);
@@ -83,4 +83,8 @@ fn issue1342_survey_play_names_the_live_card() {
     // The object has moved since, so it is no longer the same card.
     card["zone_change_count"] = json!(1);
     assert_eq!(names(&card, &state), [island, None]);
+    // Nothing can be looked up here, which is not the same as a card that has
+    // left.
+    card["arena_id"] = json!("made up");
+    assert_eq!(names(&card, &state), [None, None]);
 }
