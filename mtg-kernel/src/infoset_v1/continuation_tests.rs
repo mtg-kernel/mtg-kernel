@@ -3186,6 +3186,95 @@ mod copied_permanent {
         panic!("\n{}", rows.join("\n"));
     }
 
+    /// For hosted runs only, not for a pull request: a card waits for a
+    /// choice of its controller as it enters. Does the loaded game still ask?
+    #[test]
+    fn rows1560_of_waiting_entry_choices() {
+        fn asked(decision: &Decision) -> String {
+            match decision {
+                Decision::ChooseEffectOption { option_count, .. } => {
+                    format!("a choice of {option_count}")
+                }
+                other => format!("{other:?}").chars().take(24).collect(),
+            }
+        }
+        let me = PlayerId::P0;
+        let elves = "Llanowar Elves";
+        let image = "Phantasmal Image";
+        let free: &[(ManaColor, u8)] = &[];
+        let generic: &[(ManaColor, u8)] = &[(ManaColor::C, 3)];
+        let blue: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::C, 3)];
+        let spider: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
+        let mut rows = Vec::new();
+        for (name, mana, copies) in [
+            (image, blue, 0),
+            (image, blue, 1),
+            ("Superior Spider-Man", spider, 0),
+            ("Superior Spider-Man", spider, 1),
+            ("Phyrexian Metamorph", blue, 0),
+            ("Phyrexian Metamorph", blue, 1),
+            ("Mox Diamond", free, 0),
+            ("Mox Diamond", free, 1),
+            ("Painter's Servant", generic, 0),
+            ("Pithing Needle", generic, 0),
+            ("Steam Vents", free, 0),
+            ("Multiversal Passage", free, 0),
+        ] {
+            add_rows(&mut rows, &format!("{name}, {copies} copies"), |rows| {
+                let (mut state, lists) = deal(me, &[name, image], &[elves, elves]);
+                let theirs = in_hand(&state, me.opponent(), elves);
+                put(&mut state, theirs, Zone::Battlefield);
+                settle(&mut state, &[]);
+                if copies > 0 {
+                    let first = state.players[me.index()].hand[1];
+                    play_copy(&mut state, me, first, theirs);
+                }
+                if name == "Superior Spider-Man" {
+                    let dead = in_hand(&state, me.opponent(), elves);
+                    put(&mut state, dead, Zone::Graveyard);
+                    settle(&mut state, &[]);
+                }
+                let card = in_hand(&state, me, name);
+                float(&mut state, me, mana);
+                let land = matches!(name, "Steam Vents" | "Multiversal Passage");
+                let play = if land {
+                    Action::PlayLand(card)
+                } else {
+                    Action::CastSpell(card)
+                };
+                act(&mut state, play).unwrap();
+                let decision = loop {
+                    match advance_until_decision(&mut state) {
+                        Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
+                            act(&mut state, Action::Pass).unwrap();
+                        }
+                        other => break other,
+                    }
+                };
+                let mut results = std::collections::BTreeSet::new();
+                for viewer in BOTH {
+                    let input = token_input(&state, viewer, &lists);
+                    for (_, export) in EXPORT_MODES {
+                        results.insert(match export(&input) {
+                            Ok(mut out) => {
+                                let loaded = asked(&advance_until_decision(&mut out.state));
+                                format!("{viewer:?} loads {loaded}")
+                            }
+                            Err(error) => {
+                                format!("{viewer:?} {}", random::refusal(&error, &input))
+                            }
+                        });
+                    }
+                }
+                let decision = asked(&decision);
+                rows.push(format!(
+                    "ROW {name}, {copies} copies before, waits for {decision}: {results:?}"
+                ));
+            });
+        }
+        panic!("\n{}", rows.join("\n"));
+    }
+
     /// For hosted runs only, not for a pull request: which cards keep a
     /// record that names them in a hand, so that the opponent's exports
     /// refuse? In some rows the card was a copy.
@@ -3475,6 +3564,7 @@ mod copied_permanent {
         struct Tally {
             counts: BTreeMap<String, u64>,
             notes: Vec<String>,
+            firsts: BTreeMap<String, String>,
         }
 
         impl Tally {
@@ -3485,7 +3575,7 @@ mod copied_permanent {
             fn note(&mut self, text: String) {
                 self.add("notes");
                 if self.notes.len() < 14 {
-                    self.notes.push(text.chars().take(1_600).collect());
+                    self.notes.push(text.chars().take(4_000).collect());
                 }
             }
 
@@ -3496,6 +3586,9 @@ mod copied_permanent {
                 }
                 for note in &self.notes {
                     text += &format!("NOTE {}\n", note.replace('\n', " | "));
+                }
+                for (row, at) in &self.firsts {
+                    text += &format!("FIRST {at}: {row}\n");
                 }
                 panic!("{text}");
             }
@@ -3647,6 +3740,84 @@ mod copied_permanent {
                 marks: Some(&marks),
                 ..token_input(game.game_state(), viewer, lists)
             })
+        }
+
+        /// Where two exports differ: the labels first, then the states.
+        fn places(x: &InfosetV1, y: &InfosetV1) -> Vec<String> {
+            let parts = |out: &InfosetV1| -> Vec<serde_json::Value> {
+                out.bytes
+                    .splitn(3, |&byte| byte == b'\n')
+                    .skip(1)
+                    .map(|part| serde_json::from_slice(part).unwrap())
+                    .collect()
+            };
+            let (x, y) = (parts(x), parts(y));
+            let mut out = diffs(&x[0], &y[0], "labels".into(), 6);
+            out.extend(diffs(&x[1], &y[1], "state".into(), 12));
+            out
+        }
+
+        /// The history as `viewer` saw it: every object that they could see
+        /// then has its name and a number in the order of its first event.
+        /// Every other object is hidden.
+        fn public_history(state: &GameState, viewer: PlayerId) -> Vec<String> {
+            fn plain(
+                value: &mut serde_json::Value,
+                state: &GameState,
+                seen: &dyn Fn(ObjectId) -> bool,
+                numbers: &mut BTreeMap<ObjectId, usize>,
+            ) {
+                match value {
+                    serde_json::Value::String(text) => {
+                        let id = text.strip_prefix(OBJECT_ID_TAG_PREFIX_V1);
+                        let Some(id) = id.and_then(|id| id.parse().ok()).map(ObjectId) else {
+                            return;
+                        };
+                        *text = if seen(id) {
+                            let next = numbers.len();
+                            let number = *numbers.entry(id).or_insert(next);
+                            let card = own_card_v1(state, id);
+                            format!("{} {number}", CARD_DEFS[usize::from(card)].name)
+                        } else {
+                            "hidden".into()
+                        };
+                    }
+                    serde_json::Value::Object(map) => {
+                        map.retain(|key, _| {
+                            !key.contains("zone_change")
+                                && !key.contains("generation")
+                                && !key.contains("timestamp")
+                        });
+                        map.values_mut()
+                            .for_each(|value| plain(value, state, seen, numbers));
+                    }
+                    serde_json::Value::Array(values) => values
+                        .iter_mut()
+                        .for_each(|value| plain(value, state, seen, numbers)),
+                    _ => {}
+                }
+            }
+            let projection = project_v1(state, state.observation_journal.notes(), viewer);
+            let mut saved = tagged_value(state);
+            let events = saved["engine"]["event_history"].take();
+            let mut numbers = BTreeMap::new();
+            events
+                .as_array()
+                .into_iter()
+                .flatten()
+                .enumerate()
+                .map(|(e, event)| {
+                    let item = projection.event_items[e];
+                    let seen = |id: ObjectId| {
+                        projection.tracked_after(id, item)
+                            || (item > 0 && projection.tracked_after(id, item - 1))
+                            || projection.event_observed[e].contains(&id)
+                    };
+                    let mut event = event.clone();
+                    plain(&mut event, state, &seen, &mut numbers);
+                    event.to_string()
+                })
+                .collect()
         }
 
         /// What an export gives, in words.
@@ -3815,9 +3986,21 @@ mod copied_permanent {
                                 Ok(()) => {
                                     tally.add(format!("loaded with a copy, {mode}: plays on"));
                                 }
-                                Err(error) => tally.note(format!(
-                                    "seed {seed}, decision {at}, {viewer:?}, {mode}, loaded: {error}"
-                                )),
+                                Err(error) => {
+                                    let first = serde_json::to_value(&rows[0]).unwrap();
+                                    let source = first["source"]["arena_id"].as_u64();
+                                    let source = source.map(|id| {
+                                        let id = ObjectId(id as u32);
+                                        let object = state.objects.get(id);
+                                        (CARD_DEFS[usize::from(object.card_def)].name, object.zone)
+                                    });
+                                    tally.add(format!("loaded with a copy, {mode}: differs"));
+                                    tally.note(format!(
+                                        "seed {seed}, decision {at}, {viewer:?}, {mode}, loaded, \
+                                         {} of {source:?}: {error}",
+                                        first["action_kind"],
+                                    ));
+                                }
                             }
                         }
                     }
@@ -3869,6 +4052,7 @@ mod copied_permanent {
             tally.add(format!("{family}: pairs of games"));
             let [mut one, mut two] = games;
             let mut compared = 0;
+            let mut history = false;
             let mut end = "end of the game";
             for (at, chosen) in rows.iter().enumerate() {
                 let (FastActorResponseV1::Decision(d), FastActorResponseV1::Decision(e)) =
@@ -3898,21 +4082,58 @@ mod copied_permanent {
                             let [x, y] =
                                 [&one, &two].map(|game| export_now(game, viewer, lists, export));
                             let words = told(&x, &one, viewer, lists);
-                            tally.add(format!("{family}, {mode}: {words}"));
-                            if outcome(&x) != outcome(&y) {
-                                tally.add(format!("DIFFERENT, {family}, {mode}"));
-                                let values = [&x, &y].map(|out| match out {
-                                    Ok(out) => {
-                                        serde_json::from_slice(&out.bytes).unwrap_or_default()
-                                    }
-                                    Err(error) => serde_json::json!(short(error)),
-                                });
-                                let paths = diffs(&values[0], &values[1], String::new(), 5);
-                                tally.note(format!(
-                                    "DIFFERENT {family} {label}, {viewer:?}, {mode}, {at} later, \
-                                     {copies} copies: {paths:?}"
+                            if x.is_err() {
+                                let records = copied(one.game_state()).len();
+                                tally.firsts.entry(words.clone()).or_insert(format!(
+                                    "{family} {label}, {viewer:?}, {mode}, {at} later, {copies} \
+                                     copies, {records} permanents with a copy record"
                                 ));
                             }
+                            tally.add(format!("{family}, {mode}: {words}"));
+                            if outcome(&x) == outcome(&y) {
+                                continue;
+                            }
+                            let [a, b] =
+                                [&one, &two].map(|game| public_history(game.game_state(), viewer));
+                            if a != b {
+                                let at_event = (0..a.len().max(b.len()))
+                                    .find(|&e| a.get(e) != b.get(e))
+                                    .unwrap();
+                                let from = at_event.saturating_sub(3);
+                                let part = |events: &[String]| -> Vec<String> {
+                                    let events = events.iter().skip(from).take(8);
+                                    events
+                                        .map(|event| event.chars().take(180).collect())
+                                        .collect()
+                                };
+                                tally.note(format!(
+                                    "SEEN {family} {label}, {viewer:?}, {mode}, {at} later, the \
+                                     history differs at event {at_event} of {} and {}: {:#?} and \
+                                     {:#?}",
+                                    a.len(),
+                                    b.len(),
+                                    part(&a),
+                                    part(&b),
+                                ));
+                                history = true;
+                                break;
+                            }
+                            tally.add(format!("DIFFERENT, {family}, {mode}"));
+                            let paths = match (&x, &y) {
+                                (Ok(x), Ok(y)) => places(x, y),
+                                _ => vec![
+                                    told(&x, &one, viewer, lists),
+                                    told(&y, &two, viewer, lists),
+                                ],
+                            };
+                            tally.note(format!(
+                                "DIFFERENT {family} {label}, {viewer:?}, {mode}, {at} later, \
+                                 {copies} copies: {paths:?}"
+                            ));
+                        }
+                        if history {
+                            end = "the viewer saw a difference in the history";
+                            break;
                         }
                     }
                 }
@@ -3946,8 +4167,17 @@ mod copied_permanent {
 
         /// The three ways to change what the viewer can't see.
         fn pairs(tally: &mut Tally, seed: u64) {
+            pairs_of(tally, seed, COPIES);
+        }
+
+        /// The same without Urza's Saga, which stops most exports.
+        fn pairs_without_saga(tally: &mut Tally, seed: u64) {
+            pairs_of(tally, seed, &COPIES[..COPIES.len() - 1]);
+        }
+
+        fn pairs_of(tally: &mut Tally, seed: u64, deck: &[(&str, usize)]) {
             let viewer = BOTH[(seed / 2 % 2) as usize];
-            let (start, lists) = begin(COPIES, seed);
+            let (start, lists) = begin(deck, seed);
             let game = play(tally, &start, &lists, viewer, seed);
             tally.add("games");
             if !copied(game.end.game_state()).is_empty() {
@@ -4143,6 +4373,26 @@ mod copied_permanent {
         #[test]
         fn random1560_copies_part_2() {
             run(2, pairs);
+        }
+
+        #[test]
+        fn random1560_copies_part_3() {
+            run(6, pairs_without_saga);
+        }
+
+        #[test]
+        fn random1560_copies_part_4() {
+            run(7, pairs_without_saga);
+        }
+
+        #[test]
+        fn random1560_copies_part_5() {
+            run(8, pairs_without_saga);
+        }
+
+        #[test]
+        fn random1560_copies_part_6() {
+            run(9, pairs_without_saga);
         }
 
         #[test]
