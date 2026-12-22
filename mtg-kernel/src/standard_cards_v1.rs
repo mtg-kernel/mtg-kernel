@@ -5893,27 +5893,29 @@ pub(crate) fn is_a_copy(state: &GameState, object: ObjectId) -> bool {
         || crate::eternal_cube_c8c_v1::active_copy(state, object)
 }
 
-/// Whether `object`, which is no copy now, still has the definition of a card that
-/// it isn't. When two copies overlap and the earlier one ends first, the later one
-/// puts back what the earlier one had made of the permanent (#1211). The game
-/// doesn't correct that, also not when the permanent leaves and comes back. The
-/// first definition recorded for `object`, in this stay or an earlier one, is its
-/// own card: each copy records what it replaces before what it brings.
+/// Whether the copies recorded for `object` leave open which card it is, although
+/// none runs now (#1211):
+/// - It was a copy in this stay. When Shifting Woodland's copy ends, a lasting copy
+///   made by Thespian's Stage's ability ends with it, although it shouldn't.
+/// - It shows another card than its own. When two copies overlap and the earlier one
+///   ends first, the later one puts back what the earlier one had made of the
+///   permanent. The game doesn't correct that, also not when the permanent leaves
+///   and comes back. The first definition recorded for `object`, in this stay or an
+///   earlier one, is its own card: each copy records what it replaces before what it
+///   brings.
 ///
 /// This may only keep a new rule from applying. It never says what `object` has.
-pub(crate) fn copies_left_the_wrong_card(state: &GameState, object: ObjectId) -> bool {
-    let first = state.standard_v1.as_ref().and_then(|standard| {
-        standard
-            .copied_card_defs
-            .iter()
-            .find(|&&(id, _, _)| id == object)
-    });
-    first.is_some_and(|&(_, _, own)| {
-        state
-            .objects
-            .try_get(object)
-            .is_some_and(|live| live.card_def != own)
-    })
+pub(crate) fn copies_leave_its_card_open(state: &GameState, object: ObjectId) -> bool {
+    let (Some(live), Some(standard)) = (state.objects.try_get(object), &state.standard_v1) else {
+        return false;
+    };
+    let mut recorded = standard
+        .copied_card_defs
+        .iter()
+        .filter(|&&(id, _, _)| id == object);
+    let own = recorded.clone().next().map(|&(_, _, own)| own);
+    own.is_some_and(|own| own != live.card_def)
+        || recorded.any(|&(_, stay, _)| stay == live.zone_change_count)
 }
 
 /// Recover the physical definition in older, noncast saves without an exile-departure receipt.

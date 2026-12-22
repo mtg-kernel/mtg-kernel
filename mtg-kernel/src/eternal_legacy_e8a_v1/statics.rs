@@ -146,9 +146,7 @@ fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype
 /// Those keep the setter. What else the other cards say matters only as they
 /// enter or in the hand; a test lists them.
 fn regains_no_ability(state: &GameState, object: ObjectId) -> bool {
-    crate::eternal_e5a_v1::statics::elk_timestamp(state, object).is_some()
-        || crate::continuous_characteristics_v1::creature_override(state, object)
-            .is_some_and(|(characteristics, _)| characteristics.loses_abilities)
+    lost_all_abilities(state, object)
         || (shows_its_own_front(state, object)
             && definition(state, object).is_some_and(|def| {
                 (def.name == crate::eternal_cube_c2a_v1::MULTIVERSAL_PASSAGE
@@ -160,18 +158,35 @@ fn regains_no_ability(state: &GameState, object: ObjectId) -> bool {
             }))
 }
 
-/// Whether `object` is a card that shows its own front face: no token, not face
-/// down and no copy, whether it entered as one or became one. No running copy
-/// doesn't prove that yet, see `standard_cards_v1::copies_left_the_wrong_card`.
-///
-/// A copy can show the wrong card as well while another one still runs, or if the
-/// permanent it copied did (#1211). So the rules for land cards that are no lands
-/// (#1519) count only for a permanent that shows its own front.
+/// Whether Oko made `object` an Elk or an Aura such as Witness Protection took its
+/// abilities, whatever card it is.
+fn lost_all_abilities(state: &GameState, object: ObjectId) -> bool {
+    crate::eternal_e5a_v1::statics::elk_timestamp(state, object).is_some()
+        || crate::continuous_characteristics_v1::creature_override(state, object)
+            .is_some_and(|(characteristics, _)| characteristics.loses_abilities)
+}
+
+/// Whether `object` is a card that shows its own front face: not face down, no
+/// token and no copy, whether it entered as one or became one.
 pub(crate) fn shows_its_own_front(state: &GameState, object: ObjectId) -> bool {
-    state.objects.try_get(object).is_some_and(|live| {
-        !live.v4.is_token && live.v4.face_down_v1.is_none() && live.v4.face_index == 0
-    }) && !crate::standard_cards_v1::is_a_copy(state, object)
-        && !crate::standard_cards_v1::copies_left_the_wrong_card(state, object)
+    state
+        .objects
+        .try_get(object)
+        .is_some_and(|live| live.v4.face_down_v1.is_none() && live.v4.face_index == 0)
+        && !may_be_another_card(state, object)
+}
+
+/// Whether `object` can be another card than the one it shows (#1211): a copy, a
+/// token, or a permanent that was a copy. A copy can show the wrong card while
+/// another one still runs, or because the permanent it copied did. So the rules for
+/// land cards that are no lands (#1519) don't count for these yet.
+fn may_be_another_card(state: &GameState, object: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(object)
+        .is_some_and(|live| live.v4.is_token)
+        || crate::standard_cards_v1::is_a_copy(state, object)
+        || crate::standard_cards_v1::copies_leave_its_card_open(state, object)
 }
 
 /// Whether the card that `object` is now, copies included, is no land.
@@ -185,10 +200,13 @@ fn shows_nonland_card(state: &GameState, object: ObjectId) -> bool {
 /// Whether effects can add land types to `object`: it is a land now (205.3d). A
 /// land that Swift Reconfiguration made a Vehicle is none. But while such a
 /// Vehicle keeps a set land type, see `land_type_setter`, it keeps added ones as
-/// well: they can be all the mana it has of a color.
+/// well: they can be all the mana it has of a color. The same goes for one that can
+/// be another card, unless that card has no abilities now either.
 pub(crate) fn takes_land_types(state: &GameState, object: ObjectId) -> bool {
     crate::engine::object_has_type(state, object, CardType::Land)
-        || (!shows_nonland_card(state, object) && land_type_setter(state, object).is_some())
+        || (!shows_nonland_card(state, object)
+            && (land_type_setter(state, object).is_some()
+                || (may_be_another_card(state, object) && !lost_all_abilities(state, object))))
 }
 
 /// Harbinger of the Seas and the moons (305.7: such a land loses its land
