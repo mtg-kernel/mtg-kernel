@@ -18,6 +18,13 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 93 changes two things in builds with the Eternal cards. The waiting copy
+/// trigger of Chandra, Hope's Beacon now follows its spell: the copy gets the
+/// last targets that Misdirection or Commandeer gave the spell, even if the
+/// spell has left the stack, and the player who cast the spell keeps the copy
+/// (#1331). What a response draws no longer counts as Brainstorm's own draws,
+/// which could halt the game (#1177).
+///
 /// 92 ends the effect of Tishana's Tidebinder for good when it phases out
 /// (#1214), and accepts a life payment that was right when it was made even
 /// if the Tidebinder that held Bloodletter of Aclazotz has gone since
@@ -333,7 +340,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 92;
+pub const ENGINE_RULES_VERSION_V1: u32 = 93;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
