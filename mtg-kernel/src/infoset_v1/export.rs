@@ -900,6 +900,45 @@ fn live_storm_markers_v1(
     Ok(markers)
 }
 
+/// A spell cast by paying X life proves that payment again until it has
+/// resolved, so the payment and the receipt of the cast must name the spell.
+/// Both records come before the cast marker that starts the spell's span, and
+/// the usual rule links neither. Link those two records of that one cast, for
+/// as long as the span lasts. An earlier cast of the same card and a card
+/// that has left the stack get no link.
+fn live_life_payments_v1(
+    state: &GameState,
+    projection: &ProjectionV1,
+) -> BTreeSet<(usize, ObjectId)> {
+    use crate::event::CommittedEvent as E;
+    let history = &state.engine.event_history;
+    let mut links = BTreeSet::new();
+    for (at, event) in history.of_kinds_v2(&[crate::event_history_v1::EventKindV1::CastLifeXPaidV1])
+    {
+        let E::CastLifeXPaidV1 {
+            spell, stack_item, ..
+        } = event
+        else {
+            continue;
+        };
+        let Some(span) = projection.current_span(*spell) else {
+            continue;
+        };
+        let Some(receipt_at) = span.start_event.checked_sub(1) else {
+            continue;
+        };
+        let same_cast = matches!(history.get(receipt_at),
+            Some(E::PublishedCastIdentityV1 { receipt })
+                if receipt.spell == *spell && receipt.stack_item_id == *stack_item)
+            && matches!(history.get(span.start_event),
+                Some(E::SpellCast { spell: cast, .. }) if cast == spell);
+        if same_cast {
+            links.extend([(at, *spell), (receipt_at, *spell)]);
+        }
+    }
+    links
+}
+
 /// The exported state of one viewer at one decision.
 pub(crate) fn export_v1(
     input: &ExportInputV1<'_>,
@@ -2149,6 +2188,7 @@ fn export_versioned(
             && live_cast_origins.contains(&(r.object, r.generations.clone()))
     };
     let storm_markers = live_storm_markers_v1(state, &projection)?;
+    let life_payments = live_life_payments_v1(state, &projection);
     // Amendment 43.5's tombstones are `H:<e>:<k>`: e numbers past every
     // event and history-like record, k counts them in walk order.
     let paid_e = (state.engine.event_history.len() + record_count_v1(&tagged)) as u32;
@@ -2184,6 +2224,7 @@ fn export_versioned(
                     || linkable(&r)
                     || live_cast_origin(&r)
                     || matches!(r.class, ClassV1::Event(e) if storm_markers.contains(&(e, o)))
+                    || matches!(r.class, ClassV1::Event(e) if life_payments.contains(&(e, o)))
                     || (raw_history && !pin)
                 {
                     let g = r
@@ -2210,7 +2251,15 @@ fn export_versioned(
                         let seen = projection.tracked_after(o, item)
                             && item > 0
                             && projection.tracked_after(o, item - 1);
-                        if !event_kind_ok(e) && !seen {
+                        // The cast makes a spell that cost X life public right
+                        // after its payment. As in the cast receipt, a viewer
+                        // who had not seen the card gets an unnamed tombstone.
+                        let paid_life = matches!(
+                            &state.engine.event_history[e],
+                            crate::event::CommittedEvent::CastLifeXPaidV1 { spell, .. }
+                                if *spell == o
+                        );
+                        if !event_kind_ok(e) && !seen && !paid_life {
                             return Err(refuse(
                                 RefusalCodeV1::R2,
                                 format!(
