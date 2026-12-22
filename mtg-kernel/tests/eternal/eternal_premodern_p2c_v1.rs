@@ -2041,4 +2041,97 @@ mod revolt_counts_this_turns_untap_step {
             }
         }
     }
+
+    /// Wild Growth fell off `player`'s Undiscovered Paradise as it returned, and
+    /// it is their upkeep. One more card of theirs went from the battlefield to
+    /// the graveyard before that, in the opponent's end step. Returns Wild
+    /// Growth and that card.
+    fn wild_growth_fell_off(player: PlayerId) -> (GameState, ObjectId, ObjectId) {
+        let mut state = turn_of(player);
+        let old = put(&mut state, player, "Mishra's Bauble", Zone::Battlefield);
+        let paradise = put(
+            &mut state,
+            player,
+            "Undiscovered Paradise",
+            Zone::Battlefield,
+        );
+        let growth = put(&mut state, player, "Wild Growth", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::G], 0);
+        cast(&mut state, growth, &[Target::Object(paradise)]);
+        settled(&mut state);
+        assert_eq!(zone(&state, growth), Zone::Battlefield);
+        tap_paradise(&mut state, paradise);
+        to_end_step_of(&mut state, player.opponent());
+        leaves(&mut state, old, Zone::Graveyard);
+        to_upkeep_of(&mut state, player);
+        assert!(hand_contains(&state, player, paradise));
+        assert_eq!(zone(&state, growth), Zone::Graveyard);
+        (state, growth, old)
+    }
+
+    /// Samwise returns a permanent card that went from the battlefield to the
+    /// graveyard this turn (#1617).
+    #[test]
+    fn samwise_returns_an_aura_that_fell_off_in_the_untap_step() {
+        for player in SEATS {
+            let (mut state, growth, old) = wild_growth_fell_off(player);
+            // Whether Samwise, cast in this turn's main phase, gets it back.
+            let returned = |game: &GameState| {
+                let mut game = game.clone();
+                to_main_phase(&mut game);
+                let samwise = put(&mut game, player, "Samwise the Stouthearted", Zone::Hand);
+                pool(&mut game, player, &[ManaColor::W], 1);
+                cast(&mut game, samwise, &[]);
+                settle_with(&mut game, |_, decision| match decision {
+                    Decision::ChooseTargets { legal_targets, .. }
+                        if legal_targets.contains(&Target::Object(growth)) =>
+                    {
+                        assert!(!legal_targets.contains(&Target::Object(old)), "last turn");
+                        Action::ChooseTarget(Target::Object(growth))
+                    }
+                    other => first_answer(other),
+                });
+                assert_eq!(zone(&game, samwise), Zone::Battlefield);
+                assert_eq!(zone(&game, old), Zone::Graveyard);
+                hand_contains(&game, player, growth)
+            };
+            // Without the fix Wild Growth isn't offered.
+            assert!(returned(&state), "{player:?}");
+            assert!(returned(&reload(&state)), "{player:?}: reloaded");
+            to_upkeep_of(&mut state, player.opponent());
+            to_upkeep_of(&mut state, player);
+            assert!(!returned(&state), "{player:?}: two turns ago");
+        }
+    }
+
+    /// Ravenous Trap costs {0} if three cards went to an opponent's graveyard
+    /// this turn, from anywhere (#1617).
+    #[test]
+    fn ravenous_trap_counts_an_aura_that_fell_off_in_the_untap_step() {
+        for player in SEATS {
+            let other = player.opponent();
+            let (mut state, _, _) = wild_growth_fell_off(player);
+            // Whether `other` can cast it once `more` further cards went there.
+            let free = |game: &GameState, more: usize| {
+                let mut game = game.clone();
+                for _ in 0..more {
+                    let card = put(&mut game, player, "Mishra's Bauble", Zone::Battlefield);
+                    leaves(&mut game, card, Zone::Graveyard);
+                }
+                let trap = put(&mut game, other, "Ravenous Trap", Zone::Hand);
+                if game.active_player != other {
+                    act(&mut game, Action::Pass);
+                }
+                castable(&mut game, trap)
+            };
+            for game in [&state, &reload(&state)] {
+                // Without the fix it isn't.
+                assert!(free(game, 2), "{player:?}: Wild Growth is the third");
+                assert!(!free(game, 1), "{player:?}: one went there last turn");
+            }
+            to_upkeep_of(&mut state, other);
+            assert!(!free(&state, 2), "{player:?}: Wild Growth was last turn");
+            assert!(free(&state, 3), "{player:?}");
+        }
+    }
 }

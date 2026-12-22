@@ -692,16 +692,13 @@ pub(crate) mod statics {
     }
 
     /// Ravenous Trap: how many cards `player` owns that were put into a
-    /// graveyard from anywhere this turn (since the last upkeep began).
+    /// graveyard from anywhere this turn.
     pub(crate) fn opponent_cards_to_graveyard_this_turn(
         state: &GameState,
         player: PlayerId,
     ) -> usize {
         let history = &state.engine.event_history;
-        let start = history
-            .iter()
-            .rposition(|event| matches!(event, crate::event::CommittedEvent::UpkeepBegan { .. }))
-            .map_or(0, |index| index + 1);
+        let start = crate::eternal_cards_v1::this_turn_begins_at(state);
         history[start..]
             .iter()
             .filter(|event| {

@@ -169,9 +169,9 @@ fn tapped_since_last_untap_step(state: &GameState, land: ObjectId) -> bool {
 ///
 /// `UpkeepBegan` comes only after the untap step, so a witness that this turn
 /// has begun is recorded just before the land leaves, if it returns when it
-/// should. Revolt reads it
-/// (`eternal_cards_v1::permanent_left_battlefield_this_turn`). It is history
-/// only: no trigger sees it and it is no step.
+/// should. Revolt, Samwise the Stouthearted and Ravenous Trap read it
+/// (`eternal_cards_v1::this_turn_begins_at`). It is history only: no trigger
+/// sees it and it is no step.
 pub(crate) fn return_at_untap(state: &mut GameState, object: ObjectId) -> bool {
     let Some(p2c) = read_state(state) else {
         return false;
