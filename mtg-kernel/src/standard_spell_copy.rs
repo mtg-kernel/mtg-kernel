@@ -154,7 +154,100 @@ pub(crate) fn validate_copy_snapshot(state: &GameState, spell: &StackItem) -> Re
     Ok(())
 }
 
-pub(crate) fn copy_snapshot_legal_targets(
+/// Which spells a copy's new targets may name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CopyTargetScopeV1 {
+    /// The list as the copied spell itself would see it. Consign to Memory
+    /// leaves its own spell out of that list.
+    AsOriginal,
+    /// The same list, plus the copied spell while it is still on the stack
+    /// and colorless.
+    WithOriginal,
+}
+
+/// The scope for a copy of `spell` that `producer` makes as it resolves. A
+/// copy is its own object, so Consign to Memory's copy can target the
+/// original (#1454). Only the spell's own paid Replicate trigger gets the
+/// wider scope: that trigger is sourced by the spell, which Chandra, Hope's
+/// Beacon and Thousand-Year Storm are not.
+pub(crate) fn copy_target_scope_v1(producer: &StackItem, spell: &StackItem) -> CopyTargetScopeV1 {
+    let own_replicate = producer.kind == StackItemKind::TriggeredAbility
+        && producer.source == spell.source
+        && !spell.is_copy
+        && producer.v4.source_contract == spell.v4.source_contract
+        && spell.v4.source_contract.is_some_and(|source| {
+            card_def::CARD_DEFS
+                .get(usize::from(source.card_def))
+                .is_some_and(|def| crate::eternal_cards_v1::replicate_cost(def.name).is_some())
+        })
+        && producer
+            .inline_effect
+            .as_ref()
+            .and_then(own_spell_copy_snapshot)
+            .is_some_and(|(copied, copies)| {
+                copied == spell && usize::from(spell.v4.x_value) == copies
+            });
+    let excludes_itself = spell.v4.target_spec
+        == Some(TargetSpec::StandardV1(
+            crate::standard_cards_v1::StandardTargetV1::TriggeredAbilityOrColorlessSpellV1,
+        ));
+    if own_replicate && excludes_itself {
+        CopyTargetScopeV1::WithOriginal
+    } else {
+        CopyTargetScopeV1::AsOriginal
+    }
+}
+
+/// The stack position of the exact spell that `spell` records, while it is
+/// a colorless spell there: the same stack item, object and zone-change
+/// count, not a later cast of the same card.
+fn live_colorless_original_v1(state: &GameState, spell: &StackItem) -> Option<usize> {
+    let source = spell.v4.source_contract?;
+    let live = state.objects.try_get(spell.source)?;
+    if live.zone != Zone::Stack || live.zone_change_count != source.zone_change_count {
+        return None;
+    }
+    let position = state.stack.iter().position(|item| {
+        item.kind == StackItemKind::Spell
+            && item.source == spell.source
+            && item.v4.stack_item_id == spell.v4.stack_item_id
+    })?;
+    crate::eternal_e5a_v1::is_colorless(state, spell.source).then_some(position)
+}
+
+fn copy_snapshot_legal_targets(
+    state: &GameState,
+    spell: &StackItem,
+    controller: PlayerId,
+    prefix: &[Target],
+    scope: CopyTargetScopeV1,
+) -> Result<Vec<Target>, String> {
+    let mut legal = copy_snapshot_targets_as_original(state, spell, controller, prefix)?;
+    let original = Target::Object(spell.source);
+    if scope == CopyTargetScopeV1::WithOriginal && !prefix.contains(&original) {
+        if let Some(position) = live_colorless_original_v1(state, spell) {
+            // The list is in stack order. The original goes above every
+            // listed entry that is below it on the stack.
+            let below = &state.stack[..position];
+            let index = legal
+                .iter()
+                .take_while(|target| {
+                    below.iter().any(|item| match **target {
+                        Target::StackItem(id) => item.v4.stack_item_id == id,
+                        Target::Object(object) => {
+                            item.kind == StackItemKind::Spell && item.source == object
+                        }
+                        Target::Player(_) => false,
+                    })
+                })
+                .count();
+            legal.insert(index, original);
+        }
+    }
+    Ok(legal)
+}
+
+fn copy_snapshot_targets_as_original(
     state: &GameState,
     spell: &StackItem,
     controller: PlayerId,
@@ -236,6 +329,7 @@ fn copy_assignment_slot_legal(
     targets: &[Target],
     contracts: &[StackTargetContractV4],
     index: usize,
+    scope: CopyTargetScopeV1,
 ) -> Result<bool, String> {
     if !target_contract_matches_live(state, targets[index], contracts[index]) {
         return Ok(false);
@@ -267,7 +361,8 @@ fn copy_assignment_slot_legal(
             return Ok(false);
         }
         return Ok(
-            copy_snapshot_legal_targets(state, spell, controller, &[])?.contains(&targets[index])
+            copy_snapshot_legal_targets(state, spell, controller, &[], scope)?
+                .contains(&targets[index]),
         );
     }
     let prefix = if spec == TargetSpec::KickerControlledCreatures {
@@ -275,14 +370,34 @@ fn copy_assignment_slot_legal(
     } else {
         &targets[..index]
     };
-    Ok(copy_snapshot_legal_targets(state, spell, controller, prefix)?.contains(&targets[index]))
+    Ok(
+        copy_snapshot_legal_targets(state, spell, controller, prefix, scope)?
+            .contains(&targets[index]),
+    )
 }
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
 pub(crate) fn copy_snapshot_assignment_is_legal(
     state: &GameState,
     spell: &StackItem,
     controller: PlayerId,
     targets: &[Target],
     contracts: &[StackTargetContractV4],
+) -> Result<bool, String> {
+    let scope = CopyTargetScopeV1::AsOriginal;
+    copy_assignment_is_legal_in_scope(state, spell, controller, targets, contracts, scope)
+}
+
+fn copy_assignment_is_legal_in_scope(
+    state: &GameState,
+    spell: &StackItem,
+    controller: PlayerId,
+    targets: &[Target],
+    contracts: &[StackTargetContractV4],
+    scope: CopyTargetScopeV1,
 ) -> Result<bool, String> {
     validate_copy_snapshot(state, spell)?;
     if targets.iter().enumerate().any(|(i, t)| {
@@ -315,7 +430,8 @@ pub(crate) fn copy_snapshot_assignment_is_legal(
     for i in 0..targets.len() {
         let unchanged =
             targets[i] == spell.targets[i] && contracts[i] == spell.v4.target_contracts[i];
-        let now = copy_assignment_slot_legal(state, spell, controller, targets, contracts, i)?;
+        let now =
+            copy_assignment_slot_legal(state, spell, controller, targets, contracts, i, scope)?;
         if unchanged {
             // An unchanged illegal original may remain. New selections must not
             // make an originally legal unchanged target illegal.
@@ -326,6 +442,7 @@ pub(crate) fn copy_snapshot_assignment_is_legal(
                 &spell.targets,
                 &spell.v4.target_contracts,
                 i,
+                scope,
             )? && !now
             {
                 return Ok(false);
@@ -345,6 +462,17 @@ pub(crate) fn copy_snapshot_replacement_targets(
     controller: PlayerId,
     prefix: &[Target],
 ) -> Result<Vec<Target>, String> {
+    let scope = CopyTargetScopeV1::AsOriginal;
+    copy_replacement_targets_in_scope(state, spell, controller, prefix, scope)
+}
+
+pub(crate) fn copy_replacement_targets_in_scope(
+    state: &GameState,
+    spell: &StackItem,
+    controller: PlayerId,
+    prefix: &[Target],
+    scope: CopyTargetScopeV1,
+) -> Result<Vec<Target>, String> {
     // The different-controller relation depends on the final pair, not the
     // stale live arena slot of a retained first target. Final-set validation
     // below uses the exact native departure LKI for that original incarnation.
@@ -359,7 +487,7 @@ pub(crate) fn copy_snapshot_replacement_targets(
     } else {
         prefix
     };
-    copy_snapshot_legal_targets(state, spell, controller, prefix)
+    copy_snapshot_legal_targets(state, spell, controller, prefix, scope)
 }
 pub(crate) fn copy_snapshot_prefix_can_complete(
     state: &GameState,
@@ -367,6 +495,18 @@ pub(crate) fn copy_snapshot_prefix_can_complete(
     controller: PlayerId,
     prefix: &[Target],
     contracts: &[StackTargetContractV4],
+) -> Result<bool, String> {
+    let scope = CopyTargetScopeV1::AsOriginal;
+    copy_prefix_can_complete_in_scope(state, spell, controller, prefix, contracts, scope)
+}
+
+pub(crate) fn copy_prefix_can_complete_in_scope(
+    state: &GameState,
+    spell: &StackItem,
+    controller: PlayerId,
+    prefix: &[Target],
+    contracts: &[StackTargetContractV4],
+    scope: CopyTargetScopeV1,
 ) -> Result<bool, String> {
     validate_copy_snapshot(state, spell)?;
     if prefix.iter().enumerate().any(|(i, t)| {
@@ -388,7 +528,9 @@ pub(crate) fn copy_snapshot_prefix_can_complete(
         return Ok(false);
     }
     if prefix.len() == spell.targets.len() {
-        return copy_snapshot_assignment_is_legal(state, spell, controller, prefix, contracts);
+        return copy_assignment_is_legal_in_scope(
+            state, spell, controller, prefix, contracts, scope,
+        );
     }
     if spell.v4.target_spec == Some(TargetSpec::KickerControlledCreatures) {
         // Exact matching specialization: every replacement edge shares the
@@ -406,7 +548,7 @@ pub(crate) fn copy_snapshot_prefix_can_complete(
         }) {
             return Ok(false);
         }
-        let legal = copy_snapshot_legal_targets(state, spell, controller, &[])?;
+        let legal = copy_snapshot_legal_targets(state, spell, controller, &[], scope)?;
         for (i, target) in prefix.iter().enumerate() {
             if (*target != spell.targets[i] || contracts[i] != originals[i])
                 && (StackTargetContractV4::try_capture(state, *target).as_ref()
@@ -446,10 +588,10 @@ pub(crate) fn copy_snapshot_prefix_can_complete(
     let mut bindings = contracts.to_vec();
     selected.push(spell.targets[i]);
     bindings.push(spell.v4.target_contracts[i]);
-    if copy_snapshot_prefix_can_complete(state, spell, controller, &selected, &bindings)? {
+    if copy_prefix_can_complete_in_scope(state, spell, controller, &selected, &bindings, scope)? {
         return Ok(true);
     }
-    for target in copy_snapshot_replacement_targets(state, spell, controller, prefix)? {
+    for target in copy_replacement_targets_in_scope(state, spell, controller, prefix, scope)? {
         let Some(binding) = StackTargetContractV4::try_capture(state, target) else {
             continue;
         };
@@ -458,7 +600,8 @@ pub(crate) fn copy_snapshot_prefix_can_complete(
         }
         selected[i] = target;
         bindings[i] = binding;
-        if copy_snapshot_prefix_can_complete(state, spell, controller, &selected, &bindings)? {
+        if copy_prefix_can_complete_in_scope(state, spell, controller, &selected, &bindings, scope)?
+        {
             return Ok(true);
         }
     }
@@ -476,7 +619,20 @@ pub(crate) fn materialize_copy_snapshot(
     targets: Vec<Target>,
     contracts: Vec<StackTargetContractV4>,
 ) -> Result<(), crate::step_bound_v1::StopV1> {
-    materialize_copy_snapshot_owned(state, spell, controller, targets, contracts, None)
+    let scope = CopyTargetScopeV1::AsOriginal;
+    materialize_copy_in_scope(state, spell, controller, targets, contracts, scope)
+}
+
+/// [`materialize_copy_snapshot`] with the target scope of its producer.
+pub(crate) fn materialize_copy_in_scope(
+    state: &mut GameState,
+    spell: &StackItem,
+    controller: PlayerId,
+    targets: Vec<Target>,
+    contracts: Vec<StackTargetContractV4>,
+    scope: CopyTargetScopeV1,
+) -> Result<(), crate::step_bound_v1::StopV1> {
+    materialize_copy_snapshot_owned(state, spell, controller, targets, contracts, scope, None)
 }
 
 pub(crate) fn materialize_storm_copy_snapshot(
@@ -487,7 +643,9 @@ pub(crate) fn materialize_storm_copy_snapshot(
     contracts: Vec<StackTargetContractV4>,
     owner: effect::thousand_year_storm_v1::targets::CopyOwnerV1,
 ) -> Result<(), crate::step_bound_v1::StopV1> {
-    materialize_copy_snapshot_owned(state, spell, controller, targets, contracts, Some(owner))
+    let scope = CopyTargetScopeV1::AsOriginal;
+    let owner = Some(owner);
+    materialize_copy_snapshot_owned(state, spell, controller, targets, contracts, scope, owner)
 }
 
 fn materialize_copy_snapshot_owned(
@@ -496,6 +654,7 @@ fn materialize_copy_snapshot_owned(
     controller: PlayerId,
     targets: Vec<Target>,
     contracts: Vec<StackTargetContractV4>,
+    scope: CopyTargetScopeV1,
     owner: Option<effect::thousand_year_storm_v1::targets::CopyOwnerV1>,
 ) -> Result<(), crate::step_bound_v1::StopV1> {
     validate_copy_snapshot(state, spell)?;
@@ -508,7 +667,7 @@ fn materialize_copy_snapshot_owned(
     {
         return Err("copy target cardinality changed".into());
     }
-    if !copy_snapshot_assignment_is_legal(state, spell, controller, &targets, &contracts)? {
+    if !copy_assignment_is_legal_in_scope(state, spell, controller, &targets, &contracts, scope)? {
         return Err("copy final target assignment is not legal".into());
     }
     // Final validation needs the new object and stack membership. Build both
