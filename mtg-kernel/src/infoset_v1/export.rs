@@ -927,12 +927,11 @@ fn waiting_rows_v1(state: &GameState) -> impl Iterator<Item = &crate::state::Sta
         .chain(resolving.map(|p| &p.resolving_item))
 }
 
-/// The effects of triggers on the stack, resolving, or waiting to go there. A
-/// trigger can also wait behind another choice, such as one of the legend rule.
+/// The effects of triggers on the stack, resolving, or waiting to go there.
 fn waiting_effects_v1(state: &GameState) -> impl Iterator<Item = &crate::effect::EffectOp> + '_ {
     waiting_rows_v1(state)
         .filter_map(|row| row.inline_effect.as_ref())
-        .chain(crate::engine::queued_triggers_v1(state).map(|t| &t.effect))
+        .chain(state.engine.pending_triggers.iter().map(|t| &t.effect))
 }
 
 /// The waiting ability of a Bonder's Ornament is checked against its payment
@@ -945,21 +944,10 @@ fn live_ornament_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, O
         .flat_map(|(rows, ornament)| rows.map(|at| (at, ornament)))
 }
 
-/// A waiting Arcane Denial is checked against its last history row, and both
-/// name its target. The target may have left since. The waiting spell already
-/// shows everything these links show.
-fn live_denial_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
-    use crate::eternal_cards_v1::owned_draws_v1::denial::target_rows;
-    waiting_rows_v1(state).flat_map(|row| target_rows(state, row))
-}
-
 /// A waiting trigger of the monarch or the initiative names both its source and
 /// its exact history row, and that row holds the same binding once more. The
 /// source may have left since. Keep it in the row, or the two no longer agree
 /// after an import. The waiting trigger already shows everything this link shows.
-/// A binding could also name what its source is attached to, but no card makes
-/// a player the monarch from an attached permanent. The sources are creatures,
-/// Forth Eorlingas! and combat damage.
 fn live_designation_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
     use crate::effect::EffectOp::{ResolveInitiativeTrigger, ResolveMonarchTrigger};
     use crate::event::CommittedEvent::{InitiativeTrigger, MonarchTrigger};
@@ -1893,26 +1881,18 @@ fn export_versioned(
     // every other test still runs, on every reference it does not refuse,
     // and the export refuses with the reveal subclass only where it would
     // otherwise deliver (the end of this function).
-    // The rows of a delayed trigger will name their spells like a live
-    // reference, so they take the same tests in the same order (#1691).
-    // Whether V followed the spells comes after all of these. An error in the
-    // rows is reported there too.
-    let trigger_rows = delayed_trigger_rows_v1(state);
-    let row_spells: BTreeSet<(usize, ObjectId)> = trigger_rows
-        .iter()
-        .flatten()
-        .filter(|row| row.spell.is_some())
-        .map(|row| (row.at, row.object))
-        .collect();
-    let checked_refs: Vec<(RefV1, &'static str)> = refs
-        .iter()
-        .filter(|(r, region)| match r.class {
-            ClassV1::Event(e) => row_spells.contains(&(e, r.object)),
-            _ => *region == "live" && detached_paid(r).is_none(),
-        })
-        .map(|(r, _)| (r.clone(), "live"))
-        .collect();
-    let hand = same_name_hand_v1(state, &projection, &checked_refs, opp);
+    let checked_refs = (!detached_receipts.is_empty()).then(|| {
+        refs.iter()
+            .filter(|(r, _)| detached_paid(r).is_none())
+            .cloned()
+            .collect::<Vec<_>>()
+    });
+    let hand = same_name_hand_v1(
+        state,
+        &projection,
+        checked_refs.as_deref().unwrap_or(&refs),
+        opp,
+    );
     if hand.seam.is_some() {
         return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_HAND_DETAIL));
     }
@@ -1935,16 +1915,20 @@ fn export_versioned(
     };
 
     let bounds = projection.batch_bounds(input.marks);
-    for (r, _) in &checked_refs {
-        if !hand.reveal_refuses(r) && batch_twin_v1(state, &projection, &bounds, r).is_some() {
+    for (r, region) in &refs {
+        if *region == "live"
+            && detached_paid(r).is_none()
+            && !hand.reveal_refuses(r)
+            && batch_twin_v1(state, &projection, &bounds, r).is_some()
+        {
             return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
         }
     }
 
     // R1b (a name-level, public-event predicate), then R1 and R2. A
     // reference the reveal-triggered rule refused takes none of them.
-    for (r, _) in &checked_refs {
-        if hand.reveal_refuses(r) {
+    for (r, region) in &refs {
+        if *region != "live" || detached_paid(r).is_some() || hand.reveal_refuses(r) {
             continue;
         }
         for &g in &r.generations {
@@ -1984,8 +1968,12 @@ fn export_versioned(
             }
         }
     }
-    for (r, _) in &checked_refs {
-        if projection.tracked(r.object) || hand.reveal_refuses(r) {
+    for (r, region) in &refs {
+        if *region != "live"
+            || detached_paid(r).is_some()
+            || projection.tracked(r.object)
+            || hand.reveal_refuses(r)
+        {
             continue;
         }
         if pinned_untracked.contains(&r.object) || paid_tomb(r) {
@@ -2388,21 +2376,14 @@ fn export_versioned(
     };
     let mut continuation = continuation_links(state, &projection);
     // The rows of a delayed trigger keep a spell only if V followed it from the
-    // stack through public zones. The import would stop at any other row. A
-    // spell that the reveal rule refused has no span to follow: its rows stay
-    // unlinked, and the export is refused at its end.
+    // stack through public zones. The import would stop at any other row.
     let mut trigger_sources = Vec::new();
     let mut trigger_spells = BTreeSet::new();
-    for TriggerRowV1 { at, object, spell } in trigger_rows? {
+    for TriggerRowV1 { at, object, spell } in delayed_trigger_rows_v1(state)? {
         let Some(g) = spell else {
             trigger_sources.push((at, object));
             continue;
         };
-        let row = ClassV1::Event(at);
-        let mut refused = hand.reveal.iter();
-        if refused.any(|r| r.class == row && r.object == object) {
-            continue;
-        }
         let followed = projection.tracked_at(object, g).is_some_and(|span| {
             projection
                 .public_path_from_stack(state, object, span)
@@ -2412,6 +2393,14 @@ fn export_versioned(
             return Err(refuse(RefusalCodeV1::R1, R1_DELAYED_TRIGGER_DETAIL));
         }
         trigger_spells.insert((at, object));
+    }
+    // Nor may such a link say which of two equal cards the spell was, if V
+    // can't tell. This is the test every live reference takes.
+    if refs.iter().any(|(r, _)| {
+        matches!(r.class, ClassV1::Event(e) if trigger_spells.contains(&(e, r.object)))
+            && batch_twin_v1(state, &projection, &bounds, r).is_some()
+    }) {
+        return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
     }
     continuation.extend(trigger_spells);
     let linkable = |r: &RefV1| -> bool {
@@ -2581,7 +2570,6 @@ fn export_versioned(
     let mut waiting_markers = live_storm_markers_v1(state, &projection)?;
     waiting_markers.extend(live_designation_markers_v1(state));
     waiting_markers.extend(live_ornament_markers_v1(state));
-    waiting_markers.extend(live_denial_markers_v1(state));
     waiting_markers.extend(trigger_sources);
     let life_payments = if visibility_v2 {
         live_life_payments_v1(state, &projection)
