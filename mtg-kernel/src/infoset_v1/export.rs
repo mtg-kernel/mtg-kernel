@@ -3,8 +3,8 @@
 use super::ledger::{AllocationErrorV1, NameKeyV1, NamesV1};
 use super::pins::{allocate_pins, allocate_pins_independent_v4, PinCapacityV1, PinV1};
 use super::projection::{
-    ceased_copy_v1, is_public, live_outside_pool_v1, project_for_export, project_v1, ProjectionV1,
-    SpanV1,
+    ceased_copy_v1, is_public, known_own_card_v1, live_outside_pool_v1, own_card_v1,
+    project_for_export, project_v1, ProjectionV1, SpanV1,
 };
 use super::rewrite::{has_tag, tagged_value, ClassV1, RefV1, ResolvedV1, WalkerV1};
 use super::{ExportErrorV1, FaultCodeV1, HandleV1, RefusalCodeV1, INFOSET_SCHEMA_V1};
@@ -402,6 +402,12 @@ fn record_count_v1(tagged: &Value) -> usize {
     log + records
 }
 
+/// The number of the copy records ([`COPY_RECORDS_V1`]) among the history-like
+/// records: after the paid-cost tombstones, so no other tombstone moves.
+fn copy_record_v1(tagged: &Value) -> usize {
+    record_count_v1(tagged) + 1
+}
+
 /// An unknown hidden slot (step 3).
 #[derive(Clone, Copy, Debug)]
 struct SlotV1 {
@@ -486,7 +492,7 @@ fn invariants(
                     && o.spell_copy_origin.is_none()
                     && projection.tracked(*id)
             })
-            .map(|(_, o)| o.card_def);
+            .map(|(id, _)| own_card_v1(state, id));
         let mut deck = multiset(decklists[owner.index()].iter().copied());
         if let Err(d) = subtract(&mut deck, observed) {
             return Err(fault(
@@ -761,7 +767,7 @@ impl SameNameHandV1<'_> {
 
 /// Amendment 43.8's reveal-triggered rule for one live reference to an
 /// opponent-owned object.
-fn reveal_rule_v1(projection: &ProjectionV1, r: &RefV1, name: &str) -> bool {
+fn reveal_rule_v1(state: &GameState, projection: &ProjectionV1, r: &RefV1) -> bool {
     // Moves without committed events (an aborted cast back to the hand)
     // put a copy's native epochs ahead of the walk's, so a reference to
     // an earlier incarnation of it cannot be placed by the spans. The
@@ -772,6 +778,7 @@ fn reveal_rule_v1(projection: &ProjectionV1, r: &RefV1, name: &str) -> bool {
     // before its current span (or with none) refuses alike (43.7's
     // desync rule, triggered from V's transcript; Sol design review 1,
     // finding 2).
+    let name = card_name(own_card_v1(state, r.object));
     !r.membership
         && projection.revealed.iter().any(|d| card_name(*d) == name)
         && r.generations.iter().any(|&g| {
@@ -801,13 +808,7 @@ pub(crate) fn same_name_hand_v1<'a>(
     let opp_live =
         |r: &RefV1, region: &str| region == "live" && state.objects.get(r.object).owner == opp;
     for (r, region) in refs {
-        if opp_live(r, region)
-            && reveal_rule_v1(
-                projection,
-                r,
-                card_name(state.objects.get(r.object).card_def),
-            )
-        {
+        if opp_live(r, region) && reveal_rule_v1(state, projection, r) {
             out.reveal.push(r);
         }
     }
@@ -828,7 +829,7 @@ pub(crate) fn same_name_hand_v1<'a>(
         if !opp_live(r, region) || out.reveal_refuses(r) {
             continue;
         }
-        let name = card_name(state.objects.get(r.object).card_def);
+        let name = card_name(own_card_v1(state, r.object));
         // An epochless reference beside a reference to the same object at
         // an epoch V tracked, in the same item (a target and its target
         // contract), names that tracked incarnation: as that reference. The
@@ -1287,6 +1288,16 @@ fn export_versioned(
             }
         }
     }
+    if state
+        .objects
+        .iter()
+        .any(|(id, _)| known_own_card_v1(state, id).is_none())
+    {
+        return Err(refuse(
+            RefusalCodeV1::R2,
+            "several copies on one permanent leave its own card open",
+        ));
+    }
     let mut projection = project_for_export(state, input.journal, v, visibility_v2);
     if let Some(evidence) = &reveal_evidence_v4 {
         // The old guard treated every reveal as a possible event-less move.
@@ -1576,11 +1587,7 @@ fn export_versioned(
         let hit = r.class == ClassV1::Live
             && (hand.reveal_refuses(r)
                 || (state.objects.get(r.object).owner == opp
-                    && reveal_rule_v1(
-                        &projection,
-                        r,
-                        card_name(state.objects.get(r.object).card_def),
-                    )));
+                    && reveal_rule_v1(state, &projection, r)));
         if hit {
             reveal_used.set(true);
         }
@@ -1619,7 +1626,7 @@ fn export_versioned(
             // live reference across one links as 6.5 maps it.
             if let Some(end) = projection.lapse_after(r.object, span) {
                 let owner = state.objects.get(r.object).owner;
-                let def = state.objects.get(r.object).card_def;
+                let def = own_card_v1(state, r.object);
                 let joined = if is(MutantV1::L13) {
                     // v6: refuse only if the referenced copy itself is back.
                     projection.tracked(r.object)
@@ -1680,7 +1687,7 @@ fn export_versioned(
                         || ((is(MutantV1::L8) || is(MutantV1::L14))
                             && opp_hand_tracked.contains(id)))
             })
-            .map(|(_, o)| o.card_def)
+            .map(|(id, _)| own_card_v1(state, id))
             .collect()
     };
     let pinned_defs = |owner: PlayerId| -> Vec<u16> {
@@ -2187,6 +2194,19 @@ fn export_versioned(
             && r.class != ClassV1::Live
             && live_cast_origins.contains(&(r.object, r.generations.clone()))
     };
+    // A copy record of a permanent that has left keeps its link while a live
+    // reference names the same incarnation: an ability on the stack needs it.
+    let copy_record = copy_record_v1(&tagged);
+    let live_copy = |r: &RefV1| {
+        r.class == ClassV1::Record(copy_record)
+            && refs.iter().any(|(live, region)| {
+                *region == "live"
+                    && live.object == r.object
+                    && r.generations.iter().all(|g| live.generations.contains(g))
+                    && detached_paid(live).is_none()
+                    && !paid_tomb(live)
+            })
+    };
     let storm_markers = live_storm_markers_v1(state, &projection)?;
     let life_payments = live_life_payments_v1(state, &projection);
     // Amendment 43.5's tombstones are `H:<e>:<k>`: e numbers past every
@@ -2223,6 +2243,7 @@ fn export_versioned(
                 if r.class == ClassV1::Live
                     || linkable(&r)
                     || live_cast_origin(&r)
+                    || live_copy(&r)
                     || matches!(r.class, ClassV1::Event(e) if storm_markers.contains(&(e, o)))
                     || matches!(r.class, ClassV1::Event(e) if life_payments.contains(&(e, o)))
                     || (raw_history && !pin)
@@ -2318,7 +2339,7 @@ fn export_versioned(
                         _ => state.objects.get(o).owner,
                     };
                     let def = if named {
-                        state.objects.get(o).card_def
+                        own_card_v1(state, o)
                     } else {
                         unnamed_def(owner)
                     };
@@ -2713,6 +2734,7 @@ pub(crate) fn batch_twin_v1(
 ) -> Option<(u32, usize, Zone, ObjectId)> {
     let track = projection.objects.get(r.object.0 as usize)?;
     let o = state.objects.get(r.object);
+    let name = card_name(own_card_v1(state, r.object));
     for &g in &r.generations {
         let from_span = projection.span_of(r.object, g).map(|s| s.start_item);
         let ends = track
@@ -2733,7 +2755,7 @@ pub(crate) fn batch_twin_v1(
                 let other_obj = state.objects.get(id);
                 *i != r.object.0 as usize
                     && other_obj.owner == o.owner
-                    && card_name(other_obj.card_def) == card_name(o.card_def)
+                    && card_name(own_card_v1(state, id)) == name
                     && other.spans.iter().any(|s| {
                         s.end.is_some_and(|e| {
                             e.from == end.from
@@ -3081,6 +3103,13 @@ const HISTORY_RECORDS_V1: &[&str] = &[
     "creature_stats_lki_v1",
 ];
 
+/// Records of what a permanent was on the battlefield, inside state that is
+/// otherwise live. They stay when it leaves, so they are history-like too.
+const COPY_RECORDS_V1: [(&str, &str); 2] = [
+    ("/standard_v1/copied_card_defs", "copied_card_defs"),
+    ("/eternal_v1/e7a/stage_hosts", "stage_hosts"),
+];
+
 /// Fields rebuilt by the export instead of rewritten.
 const REBUILT_V1: &[&str] = &["objects", "library_knowledge", "hand_knowledge"];
 
@@ -3089,6 +3118,8 @@ fn rewrite_state(
     resolve: &mut dyn FnMut(RefV1) -> Result<ResolvedV1, ExportErrorV1>,
     ts: &mut dyn FnMut(u64) -> Option<u64>,
 ) -> Result<(), ExportErrorV1> {
+    let copy_record = ClassV1::Record(copy_record_v1(tagged));
+    let copies = COPY_RECORDS_V1.map(|(path, _)| tagged.pointer_mut(path).map(Value::take));
     let map = tagged
         .as_object_mut()
         .ok_or_else(|| refuse(RefusalCodeV1::R2, "state shape"))?;
@@ -3185,6 +3216,13 @@ fn rewrite_state(
         let walked = walker.walk(field, ClassV1::Live, k);
         walker.membership = false;
         walked?;
+    }
+    walker.slot = 0;
+    for ((path, name), rows) in COPY_RECORDS_V1.into_iter().zip(copies) {
+        if let (Some(at), Some(mut rows)) = (tagged.pointer_mut(path), rows) {
+            walker.walk(&mut rows, copy_record, name)?;
+            *at = rows;
+        }
     }
     Ok(())
 }
@@ -3413,7 +3451,7 @@ pub(crate) fn seam_refs_v1(state: &GameState, viewer: PlayerId) -> Vec<String> {
         out.push(format!(
             "refused by {branch}: object {} {} gens {:?} paid {} container {:?}",
             r.object.0,
-            card_name(state.objects.get(r.object).card_def),
+            card_name(own_card_v1(state, r.object)),
             r.generations,
             r.paid_cost,
             r.container,
@@ -3429,7 +3467,7 @@ pub(crate) fn seam_refs_v1(state: &GameState, viewer: PlayerId) -> Vec<String> {
         let Some(b) = seam_bound_v1(&projection, r) else {
             continue;
         };
-        let name = card_name(state.objects.get(r.object).card_def);
+        let name = card_name(own_card_v1(state, r.object));
         let seams: Vec<usize> = projection
             .seams
             .iter()

@@ -13,13 +13,30 @@ use super::ledger::SurvivorTreeV1;
 use crate::event::CommittedEvent;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{
-    GameState, ObservationNoteKindV1, ObservationNoteV1, StackItemKind, StackTargetContractV4,
-    Target, Zone,
+    GameState, ObjectLinkV4, ObservationNoteKindV1, ObservationNoteV1, StackItemKind,
+    StackTargetContractV4, Target, Zone,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
 pub(crate) fn is_public(zone: Zone) -> bool {
     !matches!(zone, Zone::Hand | Zone::Library)
+}
+
+/// The card that `id` is. A permanent that became a copy shows another card,
+/// but it uses up its own card in the decklist and is that card in every
+/// other zone. `None` if several copies on one permanent leave this open.
+pub(super) fn known_own_card_v1(state: &GameState, id: ObjectId) -> Option<u16> {
+    let object = state.objects.get(id);
+    let now = ObjectLinkV4 {
+        object: id,
+        zone_change_count: object.zone_change_count,
+    };
+    crate::standard_cards_v1::archived_copy_printing(state, now, object.card_def)
+}
+
+/// As [`known_own_card_v1`]. The export refuses a game where that is open.
+pub(super) fn own_card_v1(state: &GameState, id: ObjectId) -> u16 {
+    known_own_card_v1(state, id).unwrap_or(state.objects.get(id).card_def)
 }
 
 /// One maximal interval in which an object stays tracked (6.1). Items are
@@ -840,7 +857,7 @@ impl WalkV1<'_> {
             .expect("arena objects have owners")
     }
     fn card_def(&self, id: ObjectId) -> u16 {
-        self.state.objects.get(id).card_def
+        own_card_v1(self.state, id)
     }
 
     fn is_tracked_now(&self, id: ObjectId) -> bool {
@@ -905,7 +922,7 @@ impl WalkV1<'_> {
                     .map_or(o.zone, |(_, z)| *z);
                 if let (Some(before), Some(owner)) = (before, o.owner) {
                     if !is_public(before) {
-                        let card_def = self.state.objects.get(id).card_def;
+                        let card_def = self.card_def(id);
                         self.arrivals.push(ArrivalV1 {
                             item,
                             owner,
