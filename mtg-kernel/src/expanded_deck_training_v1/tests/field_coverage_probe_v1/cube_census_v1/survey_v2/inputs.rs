@@ -265,8 +265,9 @@ fn check_approvals(approvals: &[Approval], what: &str) -> Result<(), String> {
 }
 
 /// Only the reader applies the rules. The permit binds them, so a run must not
-/// start with a file that the reader will refuse.
-fn check_rules(bytes: &[u8]) -> Result<(), String> {
+/// start with a file that the reader will refuse. Whether a draft is enough
+/// depends on the purpose, see [`allow`].
+fn check_rules(bytes: &[u8]) -> Result<Status, String> {
     let rules: Rules = parse(bytes, "cube_survey_rules/v1", "rules")?;
     ensure(
         match rules.approval_sha256.as_deref() {
@@ -293,7 +294,8 @@ fn check_rules(bytes: &[u8]) -> Result<(), String> {
         ascending(&rules.screen_workers)
             && rules.screen_workers.iter().all(|n| (1..=64).contains(n)),
         "rules: screen_workers",
-    )
+    )?;
+    Ok(rules.status)
 }
 
 /// `(name, group)` in list order.
@@ -484,6 +486,7 @@ struct PermitFiles {
     /// Where the run folder goes.
     out_dir: PathBuf,
     files: DealFiles,
+    rules: Status,
     pool: Value,
     decks: Vec<u8>,
 }
@@ -514,11 +517,12 @@ impl PermitFiles {
             "cube_survey_pool/v1",
             "pool",
         )?;
-        check_rules(&permit.rules.read(path, "rules")?)?;
+        let rules = check_rules(&permit.rules.read(path, "rules")?)?;
         let decks = permit.decks.read(path, "decks")?;
         Ok(Self {
             out_dir,
             files,
+            rules,
             pool: serde_json::to_value(pool).map_err(err)?,
             decks,
             permit,
@@ -531,6 +535,7 @@ impl PermitFiles {
 fn allow(
     program: &Program<'_>,
     permit: &Permit,
+    rules: Status,
     files: &DealFiles,
 ) -> Result<Vec<AdmittedSeed>, String> {
     let deal = &files.deal;
@@ -554,6 +559,11 @@ fn allow(
         ensure(
             permit.source_commit.is_some() && permit.executable_sha256.is_some(),
             "a survey or confirmation names its commit and its executable",
+        )?;
+        // The reader never accepts such a run, and its numbers would be spent.
+        ensure(
+            rules == Status::Signed,
+            "a survey or confirmation needs signed rules, not a draft",
         )?;
         return program.lock.admit_reserved(deal.first, deal.count);
     }
@@ -782,11 +792,12 @@ pub(super) fn start(program: &Program<'_>, path: &Path, sha256: &str) -> Result<
         permit,
         out_dir,
         files,
+        rules,
         pool: given_pool,
         decks,
     } = PermitFiles::read(path, sha256)?;
     let deal = &files.deal;
-    let seeds = allow(program, &permit, &files)?;
+    let seeds = allow(program, &permit, rules, &files)?;
     let lines = deck_lines(deal, &seeds, &decks)?;
     let policy = measured_policy(program.base);
     ensure(
@@ -1367,6 +1378,61 @@ mod tests {
         }
     }
 
+    /// Makes a rehearsal from game 1000 up into a real run behind a made-up
+    /// boundary, with everything that it needs.
+    fn make_real(program: &mut Program<'_>, kit: &mut Kit, purpose: &str) {
+        program.hosted = false;
+        program.lock = CubeSeedLockV1::for_test(1000, &[]);
+        kit.deal["purpose"] = json!(purpose);
+        kit.deal["approvals"] = json!([approval("made up")]);
+        kit.permit["approvals"] = json!([approval("made up")]);
+        kit.permit["phase"] = json!("final");
+        kit.permit["source_commit"] = json!("0".repeat(40));
+        kit.permit["executable_sha256"] = json!(measure(&program.executable).unwrap().1);
+        let mut rules = decode("rules.json", &kit.files["rules.json"]);
+        rules["status"] = json!("signed");
+        rules["approval_sha256"] = json!("0".repeat(64));
+        kit.files.insert("rules.json", canonical(&rules));
+    }
+
+    /// The same run is accepted with signed rules and refused with a draft.
+    fn needs_signed_rules(purpose: &str) {
+        let base = flat_v9_policy();
+        let mut program = program(&base, &no_game);
+        let mut kit = Kit::made_up(&base, 1000, 1);
+        make_real(&mut program, &mut kit, purpose);
+        assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 1);
+        let draft = all(vec![
+            at("rules.json", "/status", Some(json!("draft"))),
+            at("rules.json", "/approval_sha256", Some(Value::Null)),
+        ]);
+        let refused = refusal(&program, &kit.write(&*draft));
+        assert_eq!(
+            refused,
+            "a survey or confirmation needs signed rules, not a draft"
+        );
+    }
+
+    #[test]
+    fn issue1342_survey_inputs_refuse_a_survey_with_draft_rules() {
+        needs_signed_rules("survey");
+    }
+
+    #[test]
+    fn issue1342_survey_inputs_refuse_a_confirmation_with_draft_rules() {
+        needs_signed_rules("confirmation");
+    }
+
+    #[test]
+    fn issue1342_survey_inputs_rehearse_with_draft_rules() {
+        let base = flat_v9_policy();
+        let program = program(&base, &no_game);
+        let kit = Kit::made_up(&base, 1000, 1);
+        let rules = decode("rules.json", &kit.files["rules.json"]);
+        assert_eq!(rules["status"], "draft");
+        assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 1);
+    }
+
     #[test]
     fn issue1342_survey_inputs_keep_every_game_on_its_side_of_the_lock() {
         let base = flat_v9_policy();
@@ -1381,14 +1447,7 @@ mod tests {
         let refused = refusal(&program, &kit.write(&*edit));
         assert!(!refused.starts_with("decks"), "{refused}");
 
-        // A survey behind a made-up boundary, with everything that it needs.
-        program.hosted = false;
-        program.lock = CubeSeedLockV1::for_test(1000, &[]);
-        kit.deal["purpose"] = json!("survey");
-        kit.deal["approvals"] = json!([approval("made up")]);
-        kit.permit["approvals"] = json!([approval("made up")]);
-        kit.permit["source_commit"] = json!("0".repeat(40));
-        kit.permit["executable_sha256"] = json!(measure(&program.executable).unwrap().1);
+        make_real(&mut program, &mut kit, "survey");
         assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 4);
         for (file, place, new) in [
             ("deal.json", "/approvals", json!([])),

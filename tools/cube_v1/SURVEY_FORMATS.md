@@ -257,7 +257,7 @@ While it plays, each worker writes its rows to its own file in a subfolder `part
 
 **Beside the folder** the launcher writes two files. `<out_dir>.log` is the program's complete output, in any form. `<out_dir>.exit.json`, schema `cube_survey_exit/v1`, has `permit_sha256`, `exit_code` (0 to 2^32 - 1) and `log_sha256`.
 
-**Starting the program.** The real entry is the ignored test `cube_survey_v2_run`. It reads the permit's path from `CUBE_SURVEY_V2_PERMIT` and its digest from `CUBE_SURVEY_V2_PERMIT_SHA256`. Before it makes the run folder it checks the permit's digest, every other digest, every format, section 3, the policy, the card database hash of the build against the card ID file and, if the permit names one, its own executable. A survey or confirmation is refused if `CI` or `GITHUB_ACTIONS` is set.
+**Starting the program.** The real entry is the ignored test `cube_survey_v2_run`. It reads the permit's path from `CUBE_SURVEY_V2_PERMIT` and its digest from `CUBE_SURVEY_V2_PERMIT_SHA256`. Before it makes the run folder it checks the permit's digest, every other digest, every format, section 3, the policy, the card database hash of the build against the card ID file and, if the permit names one, its own executable. A survey or confirmation is refused if `CI` or `GITHUB_ACTIONS` is set. It is also refused if the rules file's `status` is `draft`.
 
 ## 7. The rows
 
