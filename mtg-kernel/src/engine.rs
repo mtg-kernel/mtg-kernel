@@ -20647,7 +20647,7 @@ pub(crate) fn granted_tap_mana_choices(state: &GameState, source: ObjectId) -> V
 /// The colors for which a mana action of `source` uses a granted tap although
 /// the card also has a mana ability with a cost or amount of its own (#1651).
 /// The menu has one row for both. The window search, the human label and the
-/// decision graph ask this, so they name the ability that activation uses.
+/// decision graph ask this, so none of them takes one ability for the other.
 pub(crate) fn granted_taps_beside_printed_v1(
     state: &GameState,
     source: ObjectId,

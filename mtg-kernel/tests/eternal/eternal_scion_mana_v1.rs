@@ -262,7 +262,7 @@ fn issue1651_a_new_scion_can_be_sacrificed_for_colorless_mana() {
             for (made, scion) in (1..).zip(scions) {
                 assert!(game.state.objects.get(scion).summoning_sick, "{label}");
                 let action = Action::ActivateManaAbility(scion);
-                assert_eq!(game.taps(scion), [action.clone()], "{label}");
+                assert_eq!(game.taps(scion), std::slice::from_ref(&action), "{label}");
                 game.act(action);
                 assert_eq!(game.mana(), colorless(made), "{label}");
                 assert!(!game.battlefield(SCION).contains(&scion), "{label}");
@@ -287,7 +287,7 @@ fn issue1651_a_scion_makes_mana_like_a_spawn() {
                 assert!(game.taps(token).is_empty(), "{label}");
                 game.refuse(action.clone());
                 game.set_colorless(254);
-                assert_eq!(game.taps(token), [action.clone()], "{label}");
+                assert_eq!(game.taps(token), std::slice::from_ref(&action), "{label}");
                 game.act(action);
                 assert_eq!(game.mana(), colorless(255), "{label}");
                 assert!(game.battlefield(name).is_empty(), "{label}");
@@ -326,7 +326,7 @@ fn issue1651_a_copy_of_a_scion_has_its_ability() {
         assert_eq!(game.battlefield(SCION), [ring, scion], "{label}");
 
         let action = Action::ActivateManaAbility(ring);
-        assert_eq!(game.taps(ring), [action.clone()], "{label}");
+        assert_eq!(game.taps(ring), std::slice::from_ref(&action), "{label}");
         game.act(action);
         assert_eq!(game.mana(), colorless(1), "{label}");
         assert_eq!(game.battlefield(SCION), [scion], "{label}");
@@ -371,7 +371,7 @@ fn issue1651_a_tapped_saga_that_copies_a_scion_is_sacrificed() {
                 let action = Action::ActivateManaAbility(saga);
                 let mut made = colorless(0);
                 if !tapped && !new {
-                    assert_eq!(game.taps(saga), [action.clone()], "{label}");
+                    assert_eq!(game.taps(saga), std::slice::from_ref(&action), "{label}");
                     game.act(action.clone());
                     made = colorless(1);
                     made[green] = cubs;
@@ -379,7 +379,7 @@ fn issue1651_a_tapped_saga_that_copies_a_scion_is_sacrificed() {
                     assert!(game.state.objects.get(saga).tapped, "{label}");
                     assert!(game.battlefield(name).contains(&saga), "{label}");
                 }
-                assert_eq!(game.taps(saga), [action.clone()], "{label}");
+                assert_eq!(game.taps(saga), std::slice::from_ref(&action), "{label}");
                 game.act(action.clone());
                 made[ManaColor::C.pool_index()] += 1;
                 assert_eq!(game.mana(), made, "{label}");
@@ -421,7 +421,7 @@ fn issue1651_a_window_opens_for_a_sagas_tap_beside_a_scion() {
                 );
                 assert_eq!(saga.0 < token.0, saga_first, "{label}");
                 let action = Action::ActivateManaAbility(saga);
-                assert_eq!(game.taps(saga), [action.clone()], "{label}");
+                assert_eq!(game.taps(saga), std::slice::from_ref(&action), "{label}");
                 assert!(!game.castable(elves), "{label}");
 
                 let mut surface = HarnessSurfaceV2::new();
@@ -464,7 +464,7 @@ fn issue1651_a_tapped_urza_with_katilda_taps_an_artifact() {
             let own = Action::ActivateManaAbility(urza);
             let mut made = 0;
             if !tapped && !new {
-                assert_eq!(game.taps(urza), [own.clone()], "{label}");
+                assert_eq!(game.taps(urza), std::slice::from_ref(&own), "{label}");
                 game.act(own.clone());
                 made = 1;
                 assert_eq!(game.mana()[blue], made, "{label}");
@@ -472,7 +472,7 @@ fn issue1651_a_tapped_urza_with_katilda_taps_an_artifact() {
                 assert!(!game.state.objects.get(ring).tapped, "{label}");
             }
             let action = Action::ActivateManaAbilityWithCostTarget(urza, ManaColor::U, ring);
-            assert_eq!(game.taps(urza), [action.clone()], "{label}");
+            assert_eq!(game.taps(urza), std::slice::from_ref(&action), "{label}");
             game.refuse(own);
             game.act(action);
             assert_eq!(game.mana()[blue], made + 1, "{label}");
@@ -544,7 +544,7 @@ fn issue1651_a_scion_can_lose_its_ability() {
             assert!(game.taps(stung).is_empty(), "{label}");
             game.refuse(Action::ActivateManaAbility(stung));
             let action = Action::ActivateManaAbility(other);
-            assert_eq!(game.taps(other), [action.clone()], "{label}");
+            assert_eq!(game.taps(other), std::slice::from_ref(&action), "{label}");
 
             game.put_for(game.player.opponent(), "Cursed Totem", Zone::Battlefield);
             assert!(game.taps(other).is_empty(), "{label}");

@@ -1243,23 +1243,6 @@ fn mana_key(id: ObjectId, color: ManaColor) -> JavaUuid {
     ))
 }
 
-/// The key of a granted "{T}: Add" beside a mana ability of the card's own.
-fn granted_mana_key(id: ObjectId, color: ManaColor) -> JavaUuid {
-    ab_key(id, &format!("grantedmana:{}", color_symbol(color)))
-}
-
-/// Whether the graph can give a granted tap a node of its own. It still
-/// describes a face-down card by the card it hides (#1724). Before #1651 a
-/// decision that needs such a node had no graph, or one that pointed to the
-/// card's own ability. So that no new graph shows a hidden card, it gets none
-/// while any card is face down, on the battlefield, on the stack or in exile.
-fn names_granted_taps(state: &GameState) -> bool {
-    !state
-        .objects
-        .iter()
-        .any(|(_, object)| object.v4.face_down_v1.is_some())
-}
-
 /// An ability while its template is built: its leaves as text.
 struct AbB {
     tag: String,
@@ -1325,28 +1308,6 @@ fn keyword_abilities() -> &'static [AbT] {
                 let mut ab = AbB::new(text, text.to_string(), AbKind::Static, AbZone::Any).done();
                 ab.singleton = singleton.then(|| JavaUuid::of(&format!("ability:keyword:{text}")));
                 ab
-            })
-            .collect()
-    });
-    &TABLE
-}
-
-/// A granted "{T}: Add" of each color, worded like a card's plain tap.
-fn granted_taps() -> &'static [(ManaColor, AbT)] {
-    static TABLE: std::sync::LazyLock<Vec<(ManaColor, AbT)>> = std::sync::LazyLock::new(|| {
-        ManaColor::ALL
-            .into_iter()
-            .map(|color| {
-                let mut ab = AbB::new(
-                    format!("grantedmana:{}", color_symbol(color)),
-                    format!("{{T}}: Add {{{}}}.", color_symbol(color)),
-                    AbKind::Activated,
-                    AbZone::In(Zone::Battlefield),
-                );
-                ab.costs.push("{T}".into());
-                ab.mana_ability = true;
-                ab.act = Act::Mana;
-                (color, ab.done())
             })
             .collect()
     });
@@ -1884,17 +1845,6 @@ impl<'a> Enc<'a> {
             }
         }
         out.extend(t.tail.iter().map(instance));
-        if o.zone == Zone::Battlefield {
-            let granted = engine::granted_taps_beside_printed_v1(s, id);
-            if !granted.is_empty() && names_granted_taps(s) {
-                out.extend(
-                    granted_taps()
-                        .iter()
-                        .filter(|(color, _)| granted.contains(color))
-                        .map(|(_, ab)| instance(ab)),
-                );
-            }
-        }
         out
     }
 
@@ -2641,15 +2591,6 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
         PolicyActionV5::Surface(SurfaceAction::Action(a)) => Some(a),
         _ => None,
     };
-    let tap_key = |id: ObjectId, color: ManaColor| {
-        if !engine::granted_taps_beside_printed_v1(state, id).contains(&color) {
-            CandKey::Key(mana_key(id, color))
-        } else if names_granted_taps(state) {
-            CandKey::Key(granted_mana_key(id, color))
-        } else {
-            CandKey::Invalid
-        }
-    };
     match (&c.policy_action, &c.semantic) {
         (PolicyActionV5::ChooseAttackerInclusion { actor, include, .. }, _) => {
             return if *include {
@@ -2691,28 +2632,30 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
             Some(Action::ActivateLandTypeManaV1(..) | Action::ActivateReplacedManaAbilityV1(..)),
             _,
         ) => CandKey::Invalid,
-        (Some(Action::ActivateManaAbilityChoice(o, color)), _) => tap_key(*o, *color),
-        (Some(Action::ActivateManaAbilityWithCostTarget(o, color, _)), _)
+        // The same goes for a granted tap beside a mana ability of the card's
+        // own (#1651). Pointing to the card's ability would name the wrong one.
+        (Some(Action::ActivateManaAbilityChoice(o, color)), _)
+            if engine::granted_taps_beside_printed_v1(state, *o).contains(color) =>
+        {
+            CandKey::Invalid
+        }
+        (Some(Action::ActivateManaAbilityChoice(o, color)), _)
+        | (Some(Action::ActivateManaAbilityWithCostTarget(o, color, _)), _)
         | (Some(Action::ActivateManaAbilityWithTwoCostTargetsV1(o, color, _)), _) => {
             CandKey::Key(mana_key(*o, *color))
         }
-        (Some(Action::ActivateManaAbility(o)), semantic)
-            if !engine::granted_taps_beside_printed_v1(state, *o).is_empty() =>
-        {
-            // The one color that is offered can be the granted tap's, so the
-            // card doesn't tell which it is. A replacement can change the
-            // color, so the engine names the ability.
-            let S::ActivateManaAbility {
+        // An action without a color can be either one. A replacement can change
+        // the mana it makes, so the engine names the ability.
+        (
+            Some(Action::ActivateManaAbility(o)),
+            S::ActivateManaAbility {
                 mana_choice: Some(made),
                 ..
-            } = semantic
-            else {
-                return CandKey::Invalid;
-            };
+            },
+        ) if !engine::granted_taps_beside_printed_v1(state, *o).is_empty() => {
             match engine::mana_action_ability_v1(state, *o, *made) {
-                Some((_, true)) => tap_key(*o, *made),
                 Some((ability, false)) => CandKey::Key(mana_key(*o, ability)),
-                None => CandKey::Invalid,
+                _ => CandKey::Invalid,
             }
         }
         (Some(Action::ActivateManaAbility(o)), _) => {
@@ -3389,6 +3332,36 @@ pub(crate) mod tests {
         land_as_copy_of(state, actor, "Urza's Saga", original)
     }
 
+    /// Takes `action` with `targets` and lets it resolve.
+    #[cfg(feature = "eternal-fixtures")]
+    fn play_out(state: &mut GameState, action: Action, targets: &[ObjectId]) {
+        use crate::state::Target;
+        let mut targets = targets.iter().copied().map(Target::Object);
+        engine::issue_and_step_for_test(state, action).unwrap();
+        loop {
+            let next = match engine::advance_until_decision(state) {
+                Decision::ChooseTargets { .. } => Action::ChooseTarget(targets.next().unwrap()),
+                Decision::ChooseEffectTargets { .. } => {
+                    Action::ChooseEffectTarget(targets.next().unwrap())
+                }
+                // Multiversal Passage's basic land type, then its two life.
+                // The last options are Forest and to pay.
+                Decision::ChooseEffectOption { option_count, .. } => {
+                    Action::ChooseEffectOption(option_count - 1)
+                }
+                Decision::CastSpellOrPass { .. }
+                    if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
+                {
+                    break;
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                other => panic!("{other:?}"),
+            };
+            engine::issue_and_step_for_test(state, next).unwrap();
+        }
+        assert_eq!(targets.next(), None);
+    }
+
     /// `land`, played this turn, as a copy of `original` until the end of the
     /// turn: Liquimetal Coating makes it an artifact, Saheeli makes the copy,
     /// and Tuktuk Rubblefort gives it haste. Multiversal Passage enters
@@ -3401,7 +3374,6 @@ pub(crate) mod tests {
         original: ObjectId,
     ) -> ObjectId {
         use crate::policy_observation_v6::tests::put;
-        use crate::state::Target;
         let land = put(state, actor, land, Zone::Hand);
         let coating = put(state, actor, "Liquimetal Coating", Zone::Battlefield);
         put(state, actor, "Tuktuk Rubblefort", Zone::Battlefield);
@@ -3409,172 +3381,19 @@ pub(crate) mod tests {
         for color in [ManaColor::C, ManaColor::U, ManaColor::R] {
             state.players[actor.index()].mana_pool[color.pool_index()] = 1;
         }
-        for (action, targets) in [
-            (Action::PlayLand(land), vec![]),
-            (Action::ActivateAbility(coating, 0), vec![land]),
-            (Action::CastSpell(saheeli), vec![]),
-            (Action::ActivateAbility(saheeli, 0), vec![land, original]),
-        ] {
-            let mut targets = targets.into_iter().map(Target::Object);
-            engine::issue_and_step_for_test(state, action).unwrap();
-            loop {
-                let next = match engine::advance_until_decision(state) {
-                    Decision::ChooseTargets { .. } => Action::ChooseTarget(targets.next().unwrap()),
-                    Decision::ChooseEffectTargets { .. } => {
-                        Action::ChooseEffectTarget(targets.next().unwrap())
-                    }
-                    // The Passage's basic land type, then its two life. The
-                    // last options are Forest and to pay.
-                    Decision::ChooseEffectOption { option_count, .. } => {
-                        Action::ChooseEffectOption(option_count - 1)
-                    }
-                    Decision::CastSpellOrPass { .. }
-                        if state.stack.is_empty() && state.engine.pending_triggers.is_empty() =>
-                    {
-                        break;
-                    }
-                    Decision::CastSpellOrPass { .. } => Action::Pass,
-                    other => panic!("{actor:?}: {other:?}"),
-                };
-                engine::issue_and_step_for_test(state, next).unwrap();
-            }
-            assert_eq!(targets.next(), None);
-        }
+        play_out(state, Action::PlayLand(land), &[]);
+        play_out(state, Action::ActivateAbility(coating, 0), &[land]);
+        play_out(state, Action::CastSpell(saheeli), &[]);
+        play_out(
+            state,
+            Action::ActivateAbility(saheeli, 0),
+            &[land, original],
+        );
         let live = state.objects.get(land);
         assert_eq!(live.card_def, state.objects.get(original).card_def);
         assert!(!live.tapped);
         assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
         land
-    }
-
-    /// Urza's Saga keeps its first chapter's tap as a copy of a Scion or
-    /// Spawn. Its mana action names that tap while it can be tapped, and the
-    /// copied sacrifice afterwards (#1651).
-    #[cfg(feature = "eternal-fixtures")]
-    #[test]
-    fn issue1651_a_kept_tap_has_its_own_ability_node() {
-        use crate::policy_observation_v6::tests::{put, ready_state_for};
-        for actor in [PlayerId::P0, PlayerId::P1] {
-            for name in ["Eldrazi Scion Token", "Eldrazi Spawn Token"] {
-                let mut state = ready_state_for(actor);
-                let token = put(&mut state, actor, name, Zone::Battlefield);
-                let saga = saga_as_copy_of(&mut state, actor, token);
-                let label = format!("{actor:?}, {name}");
-                // The leaves of the ability that `source`'s mana action names.
-                let leaves = |state: &mut GameState, source: ObjectId| {
-                    let decision = PolicyDecisionV5::Surface(SurfaceDecision::Decision(
-                        engine::advance_until_decision(state),
-                    ));
-                    let candidates =
-                        crate::rl::core_policy_action_candidates_v5(&decision, state).unwrap();
-                    let row = candidates
-                        .iter()
-                        .position(|candidate| {
-                            matches!(
-                                &candidate.semantic,
-                                ActionSemanticV1::ActivateManaAbility { source: card, .. }
-                                    if card.arena_id == source.0
-                            )
-                        })
-                        .unwrap_or_else(|| panic!("{label}: not offered"));
-                    let surface = PolicySurfaceV5::new();
-                    let graph =
-                        encode_decision_v1(state, &surface, actor, &decision, &candidates, true)
-                            .unwrap_or_else(|| panic!("{label}: no graph"));
-                    let CandidateV1::Node(node) = graph.candidates[row] else {
-                        panic!("{label}: {:?}", graph.candidates[row]);
-                    };
-                    let names = &graph.debug.as_ref().unwrap().node_names;
-                    let edges = graph.edge_parent.iter().zip(&graph.edge_child);
-                    edges
-                        .filter(|(&parent, _)| parent == node as i32)
-                        .map(|(_, &child)| names[child as usize].clone())
-                        .collect::<Vec<_>>()
-                };
-                let tap = String::from("{T}: Add {C}.");
-                let sacrifice = format!("{name}#mana:C");
-                for (source, uses, not) in [(saga, &tap, &sacrifice), (token, &sacrifice, &tap)] {
-                    let found = leaves(&mut state, source);
-                    assert!(found.contains(uses), "{label}: {found:?}");
-                    assert!(!found.contains(not), "{label}: {found:?}");
-                }
-                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(saga))
-                    .unwrap();
-                assert!(state.objects.get(saga).tapped, "{label}");
-                let found = leaves(&mut state, saga);
-                assert!(found.contains(&sacrifice), "{label}: {found:?}");
-                assert!(!found.contains(&tap), "{label}: {found:?}");
-            }
-        }
-    }
-
-    /// The start of `actor`'s main phase. If `hidden` is a card, the opponent's
-    /// Abhorrent Oculus has manifested it.
-    #[cfg(feature = "eternal-fixtures")]
-    fn main_phase_beside_a_manifested_card(actor: PlayerId, hidden: Option<&str>) -> GameState {
-        use crate::policy_observation_v6::tests::{put, ready_state_for};
-        use crate::state::Target;
-        let owner = actor.opponent();
-        let mut state = ready_state_for(owner);
-        for _ in 0..8 {
-            put(&mut state, actor, "Forest", Zone::Library);
-        }
-        // The Oculus looks at the only two cards in its owner's library.
-        let looked = hidden.map(|name| {
-            put(&mut state, owner, "Abhorrent Oculus", Zone::Battlefield);
-            put(&mut state, owner, "Island", Zone::Library);
-            put(&mut state, owner, name, Zone::Library)
-        });
-        if looked.is_none() {
-            for _ in 0..8 {
-                put(&mut state, owner, "Island", Zone::Library);
-            }
-        }
-        for _ in 0..100 {
-            let action = match engine::advance_until_decision(&mut state) {
-                Decision::CastSpellOrPass { player, .. }
-                    if player == actor
-                        && state.active_player == actor
-                        && state.step == Step::Main1 =>
-                {
-                    let face_down = state
-                        .objects
-                        .iter()
-                        .find(|(_, object)| object.v4.face_down_v1.is_some())
-                        .map(|(id, object)| (id, object.zone));
-                    assert_eq!(face_down, looked.map(|card| (card, Zone::Battlefield)));
-                    return state;
-                }
-                Decision::CastSpellOrPass { .. } => Action::Pass,
-                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
-                Decision::ChooseEffectTargets { player, .. } => {
-                    assert_eq!(player, owner);
-                    Action::ChooseEffectTarget(Target::Object(looked.unwrap()))
-                }
-                other => panic!("{actor:?}: {other:?}"),
-            };
-            engine::issue_and_step_for_test(&mut state, action).unwrap();
-        }
-        panic!("{actor:?}: the turn never came");
-    }
-
-    /// `main_phase_beside_a_manifested_card` with Ancient Tomb for `actor` and
-    /// Yavimaya for the opponent, so the Tomb can also be tapped for {G}.
-    #[cfg(feature = "eternal-fixtures")]
-    fn tomb_beside_a_manifested_card(
-        actor: PlayerId,
-        hidden: Option<&str>,
-    ) -> (GameState, ObjectId) {
-        use crate::policy_observation_v6::tests::put;
-        let mut state = main_phase_beside_a_manifested_card(actor, hidden);
-        let tomb = put(&mut state, actor, "Ancient Tomb", Zone::Battlefield);
-        put(
-            &mut state,
-            actor.opponent(),
-            "Yavimaya, Cradle of Growth",
-            Zone::Battlefield,
-        );
-        (state, tomb)
     }
 
     /// The graphs of `state`, live and reloaded, and where each one points for
@@ -3647,75 +3466,104 @@ pub(crate) mod tests {
         }
     }
 
-    /// The graph names the card behind a face-down one (#1724). Before #1651 a
-    /// decision with this {G} tap had no graph, or, with 254 colorless mana,
-    /// one that pointed to the Tomb's own ability. Now it has none while a card
-    /// is face down. Without one it has a graph with a node for the tap.
+    /// Urza's Saga keeps its first chapter's tap as a copy of a Scion or
+    /// Spawn. The graph has no node for that tap, so there is no graph while
+    /// the mana action uses it. Afterwards the action is the copied sacrifice.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
-    fn issue1651_a_granted_tap_beside_a_face_down_card_gives_no_graph() {
-        use crate::policy_observation_v6::tests::put;
+    fn issue1651_a_kept_tap_gives_no_graph_until_it_is_used() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
         for actor in [PlayerId::P0, PlayerId::P1] {
-            // With 254 colorless mana only {G} fits, so the action names no
-            // color. Its graph is that of the {G} tap too.
-            for (colorless, implicit) in [(0, false), (254, true)] {
-                let position = |hidden: Option<&str>| {
-                    let (mut state, tomb) = tomb_beside_a_manifested_card(actor, hidden);
-                    let pool = &mut state.players[actor.index()].mana_pool;
-                    pool[ManaColor::C.pool_index()] = colorless;
-                    mana_row_graphs(&state, actor, tomb, ManaColor::G, implicit)
-                };
-                for hidden in ["Lotus Petal", "Sol Ring"] {
-                    for graph in position(Some(hidden)) {
-                        assert!(graph.is_none(), "{actor:?}, {hidden}, {colorless}");
-                    }
+            for name in ["Eldrazi Scion Token", "Eldrazi Spawn Token"] {
+                let mut state = ready_state_for(actor);
+                let token = put(&mut state, actor, name, Zone::Battlefield);
+                let saga = saga_as_copy_of(&mut state, actor, token);
+                let label = format!("{actor:?}, {name}");
+                for source in [saga, token] {
+                    let graphs = mana_row_graphs(&state, actor, source, ManaColor::C, true);
+                    assert!(graphs.iter().all(Option::is_none), "{label}");
                 }
-                let label = format!("{actor:?}, {colorless}");
-                check_row_ability(position(None), "{T}: Add {G}.", &label);
-            }
-
-            // Memory Jar exiles both hands face down.
-            let (mut state, tomb) = tomb_beside_a_manifested_card(actor, None);
-            let jar = put(&mut state, actor, "Memory Jar", Zone::Battlefield);
-            let hidden = put(&mut state, actor.opponent(), "Sol Ring", Zone::Hand);
-            let mut action = Action::ActivateAbility(jar, 0);
-            loop {
-                engine::issue_and_step_for_test(&mut state, action).unwrap();
-                match engine::advance_until_decision(&mut state) {
-                    Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
-                    Decision::CastSpellOrPass { .. } => action = Action::Pass,
-                    other => panic!("{actor:?}: {other:?}"),
+                engine::issue_and_step_for_test(&mut state, Action::ActivateManaAbility(saga))
+                    .unwrap();
+                assert!(state.objects.get(saga).tapped, "{label}");
+                for source in [saga, token] {
+                    let graphs = mana_row_graphs(&state, actor, source, ManaColor::C, true);
+                    check_row_ability(graphs, &format!("{name}#mana:C"), &label);
                 }
-            }
-            let card = state.objects.get(hidden);
-            assert_eq!(card.zone, Zone::Exile, "{actor:?}");
-            assert!(card.v4.face_down_v1.is_some(), "{actor:?}");
-            for graph in mana_row_graphs(&state, actor, tomb, ManaColor::G, false) {
-                assert!(graph.is_none(), "{actor:?}, Memory Jar");
             }
         }
     }
 
-    /// Multiversal Passage stays a Forest as a copy of a Scion. It has lost the
-    /// copied sacrifice, so its only mana is the Forest's {G}, although a Scion
-    /// makes {C}. Its action has to name that tap, and there is no graph while
-    /// a card is face down.
+    /// Yavimaya lets Ancient Tomb be tapped for {G}. The graph has no node for
+    /// that tap and must not name the Tomb's own ability instead. With 254
+    /// colorless mana only {G} fits, so the action names no color.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
-    fn issue1651_a_copy_with_only_a_granted_tap_names_its_own_color() {
-        use crate::policy_observation_v6::tests::put;
+    fn issue1651_a_granted_tap_gives_no_graph() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
         for actor in [PlayerId::P0, PlayerId::P1] {
-            for hidden in [None, Some("Lotus Petal"), Some("Sol Ring")] {
-                let mut state = main_phase_beside_a_manifested_card(actor, hidden);
-                let scion = put(&mut state, actor, "Eldrazi Scion Token", Zone::Battlefield);
-                let passage = land_as_copy_of(&mut state, actor, "Multiversal Passage", scion);
-                let label = format!("{actor:?}, {hidden:?}");
+            for (colorless, implicit) in [(0, false), (254, true)] {
+                let mut state = ready_state_for(actor);
+                let tomb = put(&mut state, actor, "Ancient Tomb", Zone::Battlefield);
+                put(
+                    &mut state,
+                    actor.opponent(),
+                    "Yavimaya, Cradle of Growth",
+                    Zone::Battlefield,
+                );
+                state.players[actor.index()].mana_pool[ManaColor::C.pool_index()] = colorless;
+                let graphs = mana_row_graphs(&state, actor, tomb, ManaColor::G, implicit);
+                assert!(graphs.iter().all(Option::is_none), "{actor:?}, {colorless}");
+            }
+        }
+    }
+
+    /// Abundant Growth gives Ancient Tomb five taps, so this decision has no
+    /// graph. With one, the action of the Mountain under Spreading Seas would
+    /// point to its {R}, although it makes {U}.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1651_granted_taps_bring_no_graph_for_another_land() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let mut state = ready_state_for(actor);
+            let tomb = put(&mut state, actor, "Ancient Tomb", Zone::Battlefield);
+            let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
+            let growth = put(&mut state, actor, "Abundant Growth", Zone::Hand);
+            let seas = put(&mut state, actor, "Spreading Seas", Zone::Hand);
+            // Each Aura draws a card.
+            for _ in 0..2 {
+                put(&mut state, actor, "Lightning Bolt", Zone::Library);
+            }
+            for color in [ManaColor::G, ManaColor::U, ManaColor::C] {
+                state.players[actor.index()].mana_pool[color.pool_index()] = 1;
+            }
+            play_out(&mut state, Action::CastSpell(growth), &[tomb]);
+            play_out(&mut state, Action::CastSpell(seas), &[mountain]);
+            assert!(!state.objects.get(tomb).tapped, "{actor:?}");
+            for (source, color, implicit) in
+                [(tomb, ManaColor::R, false), (mountain, ManaColor::U, true)]
+            {
+                let graphs = mana_row_graphs(&state, actor, source, color, implicit);
+                assert!(graphs.iter().all(Option::is_none), "{actor:?}, {color:?}");
+            }
+        }
+    }
+
+    /// Multiversal Passage stays a Forest as a copy of a Scion or Spawn. It has
+    /// lost the copied sacrifice, so its only mana is the Forest's {G}, and no
+    /// graph may name the sacrifice for it.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1651_a_copy_with_only_a_granted_tap_gives_no_graph() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for name in ["Eldrazi Scion Token", "Eldrazi Spawn Token"] {
+                let mut state = ready_state_for(actor);
+                let token = put(&mut state, actor, name, Zone::Battlefield);
+                let passage = land_as_copy_of(&mut state, actor, "Multiversal Passage", token);
                 let graphs = mana_row_graphs(&state, actor, passage, ManaColor::G, true);
-                if hidden.is_none() {
-                    check_row_ability(graphs, "{T}: Add {G}.", &label);
-                } else {
-                    assert!(graphs.iter().all(Option::is_none), "{label}");
-                }
+                assert!(graphs.iter().all(Option::is_none), "{actor:?}, {name}");
             }
         }
     }
@@ -3723,26 +3571,22 @@ pub(crate) mod tests {
     /// A replacement changes the mana that a row records, but not the ability
     /// that it uses. With 255 green mana Azorius Chancery can't be tapped for
     /// Yavimaya's {G}, and Damping Sphere turns its own {W}{U} into {C}. With
-    /// an empty pool and Contamination, its row is the granted tap, for {B}.
+    /// an empty pool and Contamination, its row is the granted tap, for {B},
+    /// so there is no graph.
     ///
     /// The pool is set by hand. In play, 31 Elves on both battlefields give it:
     /// seven Forests, then four Priests of Titania for 31 each, tapped twice
     /// with the help of four Quirion Rangers. 7 + 8 * 31 = 255.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
-    fn issue1651_a_replaced_tap_names_the_ability_it_uses() {
-        use crate::policy_observation_v6::tests::put;
+    fn issue1651_a_replaced_tap_names_only_the_cards_own_ability() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
         for actor in [PlayerId::P0, PlayerId::P1] {
-            for (replacement, green, made, leaf) in [
-                (
-                    "Damping Sphere",
-                    255,
-                    ManaColor::C,
-                    "Azorius Chancery#mana:W",
-                ),
-                ("Contamination", 0, ManaColor::B, "{T}: Add {B}."),
+            for (replacement, green, made) in [
+                ("Damping Sphere", 255, ManaColor::C),
+                ("Contamination", 0, ManaColor::B),
             ] {
-                let mut state = main_phase_beside_a_manifested_card(actor, None);
+                let mut state = ready_state_for(actor);
                 let land = put(&mut state, actor, "Azorius Chancery", Zone::Battlefield);
                 for name in ["Yavimaya, Cradle of Growth", replacement] {
                     put(&mut state, actor.opponent(), name, Zone::Battlefield);
@@ -3750,7 +3594,11 @@ pub(crate) mod tests {
                 state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = green;
                 let label = format!("{actor:?}, {replacement}");
                 let graphs = mana_row_graphs(&state, actor, land, made, true);
-                check_row_ability(graphs, leaf, &label);
+                if replacement == "Damping Sphere" {
+                    check_row_ability(graphs, "Azorius Chancery#mana:W", &label);
+                } else {
+                    assert!(graphs.iter().all(Option::is_none), "{label}");
+                }
 
                 // The same row adds that one mana.
                 let mut pool = state.players[actor.index()].mana_pool;
