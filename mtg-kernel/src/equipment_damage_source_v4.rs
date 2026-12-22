@@ -58,12 +58,26 @@ pub(crate) struct OwnerV4 {
     publication: u32,
 }
 fn enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) && *ENABLED.get_or_init(|| {
+        CARD_DEFS
+            .iter()
+            .any(|d| d.name == "Gorehorn Raider" && d.is_executable())
+    })
+}
+
+#[test]
+fn catalog_check_enabled_matches_plain_walk() {
+    let expected = cfg!(all(
         feature = "limited-fdn-fixtures",
         not(feature = "standard-magezero-fixtures")
     )) && CARD_DEFS
         .iter()
-        .any(|d| d.name == "Gorehorn Raider" && d.is_executable())
+        .any(|d| d.name == "Gorehorn Raider" && d.is_executable());
+    assert_eq!(enabled(), expected);
 }
 pub(crate) fn selected(item: &StackItem) -> bool {
     enabled()
