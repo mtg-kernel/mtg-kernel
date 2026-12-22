@@ -4295,3 +4295,256 @@ mod copied_permanent {
         }
     }
 }
+
+/// Throwaway probe, not for merging. It prints and asserts nothing.
+#[cfg(feature = "eternal-fixtures")]
+mod ornament_and_dredge_probe {
+    use super::*;
+
+    const ORNAMENT: &str = "Bonder's Ornament";
+    const BOLT: &str = "Lightning Bolt";
+    const RED: [(ManaColor, u8); 1] = [(ManaColor::R, 1)];
+
+    fn game(me: PlayerId, mine: &[&str], theirs: &[&str]) -> (GameState, [Vec<u16>; 2]) {
+        let ids = |names: &[&str]| -> Vec<u16> {
+            let id = |name: &&str| card_id_by_name(name).unwrap();
+            names.iter().map(id).collect()
+        };
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[me.index()] = ids(mine);
+        lists[me.opponent().index()] = ids(theirs);
+        let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+        (state, lists)
+    }
+
+    fn pass(state: &mut GameState, times: usize) {
+        for _ in 0..times {
+            act(state, Action::Pass).unwrap();
+            advance_until_decision(state);
+        }
+    }
+
+    fn step(state: &mut GameState) {
+        let action = match advance_until_decision(state) {
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+            Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+            Decision::OrderTriggers { pending, .. } => {
+                Action::OrderTriggers((0..pending.len()).collect())
+            }
+            Decision::ChooseEffectOption { option_count, .. } => {
+                Action::ChooseEffectOption(option_count - 1)
+            }
+            Decision::ChooseEffectTargets { legal_targets, .. } if !legal_targets.is_empty() => {
+                Action::ChooseEffectTarget(legal_targets[legal_targets.len() - 1])
+            }
+            Decision::ChooseEffectTargets { .. } => Action::FinishEffectSelection,
+            Decision::ChooseTargets { legal_targets, .. } => Action::ChooseTarget(legal_targets[0]),
+            Decision::Discard { count, choices, .. } => {
+                Action::Discard(choices[..count as usize].to_vec())
+            }
+            other => panic!("{other:?}"),
+        };
+        act(state, action).unwrap();
+        advance_until_decision(state);
+    }
+
+    fn step_until(state: &mut GameState, until: impl Fn(&GameState) -> bool) {
+        for _ in 0..200 {
+            if until(state) && state.engine.pending_effect.is_none() {
+                return;
+            }
+            step(state);
+        }
+        panic!("the game never got there");
+    }
+
+    fn settle(state: &mut GameState) {
+        step_until(state, |state| state.stack.is_empty());
+    }
+
+    fn cast(
+        state: &mut GameState,
+        player: PlayerId,
+        (name, which): (&str, usize),
+        mana: &[(ManaColor, u8)],
+        target: Option<Target>,
+    ) -> ObjectId {
+        float(state, player, mana);
+        let hand = state.players[player.index()].hand.iter().copied();
+        let named =
+            |id: &ObjectId| state.objects.get(*id).card_def == card_id_by_name(name).unwrap();
+        let card = hand.filter(named).nth(which).unwrap();
+        act(state, Action::CastSpell(card)).unwrap();
+        let mut decision = advance_until_decision(state);
+        if let Some(target) = target {
+            act(state, Action::ChooseTarget(target)).unwrap();
+            decision = advance_until_decision(state);
+        }
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { .. }),
+            "{name}: {decision:?}"
+        );
+        card
+    }
+
+    fn activate(state: &mut GameState, me: PlayerId, ornament: ObjectId) {
+        float(state, me, &[(ManaColor::C, 4)]);
+        act(state, Action::ActivateAbility(ornament, 0)).unwrap();
+        advance_until_decision(state);
+        assert_eq!(state.stack.last().unwrap().source, ornament);
+    }
+
+    fn probe_outcome(session: &mut FastActorSessionV1) -> String {
+        for _ in 0..64 {
+            let Some(menu) = session.diagnostic_current_action_semantics() else {
+                let text = format!("{:?}", session.current_response());
+                return format!("STOPS {}", text.chars().take(300).collect::<String>());
+            };
+            let pass = menu.iter().position(|a| matches!(a, Semantic::Pass { .. }));
+            let state = session.game_state();
+            if pass.is_some() && state.stack.is_empty() {
+                let seats = state.players.iter().flat_map(|p| &p.battlefield).copied();
+                let creature = crate::card_def::CardType::Creature;
+                let power: Vec<_> = seats
+                    .filter(|&id| engine::object_has_type(state, id, creature))
+                    .map(|id| engine::effective_power(state, id))
+                    .collect();
+                return format!("{:?}, power {power:?}", public_outcome(state));
+            }
+            let index = pass.unwrap_or(menu.len() - 1) as u32;
+            if let Err(error) = resume_with(session, index) {
+                return format!("STOPS {error}");
+            }
+        }
+        "the stack never emptied".into()
+    }
+
+    fn remove(state: &mut GameState, player: PlayerId, target: ObjectId, which: usize) {
+        let mana = [([ManaColor::W, ManaColor::U][which], 1), (ManaColor::C, 1)];
+        let name = ["Disenchant", "Echoing Truth"][which];
+        cast(
+            state,
+            player,
+            (name, 0),
+            &mana,
+            Some(Target::Object(target)),
+        );
+        float(state, player, &RED);
+        pass(state, 2);
+        assert_ne!(state.objects.get(target).zone, Zone::Battlefield);
+    }
+
+    fn ornament(me: PlayerId, which: usize) -> (GameState, [Vec<u16>; 2]) {
+        let mine = [
+            ORNAMENT, "Island", "Mountain", "Island", "Mountain", "Island",
+        ];
+        let theirs = ["Disenchant", "Echoing Truth", BOLT, "Island", "Mountain"];
+        let (mut state, lists) = game(me, &mine, &theirs);
+        let source = cast(&mut state, me, (ORNAMENT, 0), &[(ManaColor::C, 3)], None);
+        settle(&mut state);
+        activate(&mut state, me, source);
+        pass(&mut state, 1);
+        remove(&mut state, me.opponent(), source, which);
+        assert_eq!(state.stack.len(), 1);
+        (state, lists)
+    }
+
+    /// Divining Top draws while Stinkweed Imp is in the graveyard. With `which`
+    /// 1, Disenchant destroys the Top first.
+    fn dredge(me: PlayerId, which: usize) -> (GameState, [Vec<u16>; 2]) {
+        const TOP: &str = "Sensei's Divining Top";
+        const IMP: &str = "Stinkweed Imp";
+        let mut mine = vec![TOP, IMP, "Island"];
+        mine.resize(16, "Mountain");
+        let theirs = ["Disenchant", BOLT, "Island", "Island", "Mountain", "Island"];
+        let (mut state, lists) = game(me, &mine, &theirs);
+        let mana = [(ManaColor::B, 1), (ManaColor::C, 2)];
+        let imp = cast(&mut state, me, (IMP, 0), &mana, None);
+        settle(&mut state);
+        let top = cast(&mut state, me, (TOP, 0), &[(ManaColor::C, 1)], None);
+        settle(&mut state);
+        float(&mut state, me.opponent(), &RED);
+        pass(&mut state, 1);
+        let aim = Some(Target::Object(imp));
+        cast(&mut state, me.opponent(), (BOLT, 0), &RED, aim);
+        settle(&mut state);
+        assert_eq!(state.objects.get(imp).zone, Zone::Graveyard);
+        step_until(&mut state, |state| {
+            state.active_player == me
+                && state.priority_player == me
+                && state.step == crate::state::Step::Main1
+        });
+        act(&mut state, Action::ActivateAbility(top, 1)).unwrap();
+        advance_until_decision(&mut state);
+        if which == 1 {
+            float(&mut state, me.opponent(), &RED);
+            pass(&mut state, 1);
+            remove(&mut state, me.opponent(), top, 0);
+        }
+        for _ in 0..4 {
+            float(&mut state, me.opponent(), &RED);
+            if !matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ) {
+                break;
+            }
+            pass(&mut state, 1);
+        }
+        assert!(state.engine.pending_effect.is_some());
+        (state, lists)
+    }
+
+    #[test]
+    fn probe_ornament_and_dredge() {
+        use std::io::Write;
+        type Position = fn(PlayerId, usize) -> (GameState, [Vec<u16>; 2]);
+        let positions: [(&str, Position); 2] = [("Ornament", ornament), ("Dredge", dredge)];
+        let template = import_template();
+        let mut out = String::new();
+        for (name, position) in positions {
+            for (me, which) in [
+                (PlayerId::P0, 0),
+                (PlayerId::P0, 1),
+                (PlayerId::P1, 0),
+                (PlayerId::P1, 1),
+            ] {
+                let at = format!("PROBE {name}, {me:?}, {which}");
+                let Ok((state, lists)) = std::panic::catch_unwind(|| position(me, which)) else {
+                    out += &format!("{at}: the position was not reached\n");
+                    continue;
+                };
+                let mut original = FastActorSessionV1::import_infoset_with_surface_v1(
+                    &template,
+                    state.clone(),
+                    0,
+                    None,
+                );
+                let expected = probe_outcome(&mut original);
+                out += &format!("{at}: original {expected}\n");
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    for (mode, export) in EXPORT_MODES {
+                        let result = match export(&token_input(&state, viewer, &lists)) {
+                            Err(error) => format!("REFUSED {error:?}"),
+                            Ok(export) => {
+                                let payload = PayloadV1::new(&export, &template, viewer, 0);
+                                match payload.map(|payload| payload.import()) {
+                                    None => "ACCEPTED, NO PAYLOAD".into(),
+                                    Some(Err(error)) => format!("ACCEPTED, NOT LOADED {error}"),
+                                    Some(Ok(mut session)) => match probe_outcome(&mut session) {
+                                        seen if seen == expected => "ACCEPTED, same".into(),
+                                        seen => format!("ACCEPTED, DIFFERENT {seen}"),
+                                    },
+                                }
+                            }
+                        };
+                        out += &format!("{at}, {viewer:?}, {mode}: {result}\n");
+                    }
+                }
+            }
+        }
+        std::io::stderr().write_all(out.as_bytes()).unwrap();
+    }
+}
