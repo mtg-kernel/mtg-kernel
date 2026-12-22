@@ -547,8 +547,8 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 }
 
 /// The next choice a checked position offers, and how to answer it. `Settle`
-/// passes until the stack is empty. Only Eternal builds have the cards for the
-/// last three.
+/// passes until the stack is empty, and `Turns` until the main phase that many
+/// turns later. Only Eternal builds have the cards for the last four.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -557,6 +557,7 @@ pub(super) enum Next {
     Retarget,
     Target,
     Settle,
+    Turns(u32),
     KeepTargets,
     BoltToken,
 }
@@ -583,6 +584,31 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 answer(session, |a| matches!(a, Semantic::Pass { .. }), at);
             }
             panic!("{at}: the stack never emptied");
+        }
+        Next::Turns(turns) => {
+            let goal = session.game_state().turn + turns;
+            for _ in 0..200 {
+                let state = session.game_state();
+                let there = state.turn >= goal
+                    && state.step == crate::state::Step::Main1
+                    && state.stack.is_empty();
+                let menu = session.diagnostic_current_action_semantics().unwrap();
+                if there && menu.iter().any(|a| matches!(a, Semantic::Pass { .. })) {
+                    return;
+                }
+                // Nobody attacks, and nothing optional is targeted.
+                answer(
+                    session,
+                    |a| match a {
+                        Semantic::Pass { .. } | Semantic::FinishTargetSelection { .. } => true,
+                        Semantic::DeclareAttackers { attackers, .. } => attackers.is_empty(),
+                        Semantic::ChooseAttackerInclusion { include, .. } => !include,
+                        _ => false,
+                    },
+                    at,
+                );
+            }
+            panic!("{at}: turn {goal} never came");
         }
         Next::Payment => {
             answer(
@@ -1286,7 +1312,7 @@ mod life_payment {
     ];
 
     /// The decklists of a game in which `me` plays `mine`.
-    fn decks(me: PlayerId, mine: &[&str], theirs: &[&str]) -> [Vec<u16>; 2] {
+    pub(super) fn decks(me: PlayerId, mine: &[&str], theirs: &[&str]) -> [Vec<u16>; 2] {
         let ids = |names: &[&str]| -> Vec<u16> {
             names
                 .iter()
@@ -1300,7 +1326,7 @@ mod life_payment {
         lists
     }
 
-    fn in_hand(state: &GameState, player: PlayerId, name: &str) -> ObjectId {
+    pub(super) fn in_hand(state: &GameState, player: PlayerId, name: &str) -> ObjectId {
         hand_card(state, player, card_id_by_name(name).unwrap())
     }
 
@@ -1669,6 +1695,784 @@ mod life_payment {
                     }
                 }
             }
+        }
+    }
+}
+
+/// Permanents that became a copy of another card (#1560). Such a permanent
+/// shows the other card, but it still counts as its own card in its owner's
+/// decklist, and it is that card again once it leaves.
+#[cfg(feature = "eternal-fixtures")]
+mod copied_permanent {
+    use super::life_payment::{decks, in_hand};
+    use super::*;
+    use crate::card_def::CARD_DEFS;
+    use crate::infoset_v1::rewrite::{tagged_value, ClassV1, RefV1, ResolvedV1, WalkerV1};
+    use crate::state::Step;
+
+    const AEGIS: &str = "Assimilation Aegis";
+    const SAHEELI: &str = "Saheeli, Sublime Artificer";
+    const BOTH: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+    const BLUE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 1)];
+    const TWO: [(ManaColor, u8); 1] = [(ManaColor::C, 2)];
+
+    /// What makes the copy.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum By {
+        Woodland,
+        Stage,
+        Curie,
+        Saheeli,
+        AbsorbingMan,
+        Aegis,
+        Image,
+        Metamorph,
+    }
+
+    impl By {
+        /// The card that becomes a copy, and the card it then shows.
+        fn cards(self) -> [&'static str; 2] {
+            match self {
+                By::Woodland => ["Shifting Woodland", "Baleful Strix"],
+                By::Stage => ["Thespian's Stage", "Great Furnace"],
+                By::Curie => ["Curie, Emergent Intelligence", "Myr Enforcer"],
+                By::Saheeli => ["Sol Ring", "Llanowar Elves"],
+                By::AbsorbingMan => ["Absorbing Man", "Sol Ring"],
+                By::Aegis => ["Tolarian Terror", "Llanowar Elves"],
+                By::Image => ["Phantasmal Image", "Llanowar Elves"],
+                By::Metamorph => ["Phyrexian Metamorph", "Sol Ring"],
+            }
+        }
+    }
+
+    fn def(name: &str) -> u16 {
+        card_id_by_name(name).unwrap()
+    }
+
+    fn shown(state: &GameState, id: ObjectId) -> &'static str {
+        CARD_DEFS[usize::from(state.objects.get(id).card_def)].name
+    }
+
+    /// `me` starts, and each player holds the first five cards of their list.
+    /// Basic lands fill both lists up.
+    fn deal(me: PlayerId, mine: &[&str], theirs: &[&str]) -> (GameState, [Vec<u16>; 2]) {
+        fn fill<'a>(names: &[&'a str], land: &'a str) -> Vec<&'a str> {
+            let mut names = names.to_vec();
+            names.resize(12, land);
+            names
+        }
+        let lists = decks(me, &fill(mine, "Forest"), &fill(theirs, "Island"));
+        let draws = [&ALTERNATE_THREE[..], &ALTERNATE_THREE[..4]].concat();
+        (copy_game_starting(&lists, &draws, me), lists)
+    }
+
+    fn put(state: &mut GameState, object: ObjectId, zone: Zone) {
+        propose_and_commit(state, ProposedEvent::zone_change(object, zone));
+        assert_eq!(state.objects.get(object).zone, zone);
+    }
+
+    /// Passes, never attacks, and takes the first of `picks` that a choice
+    /// offers, or nothing.
+    fn reply(decision: &Decision, picks: &[ObjectId]) -> Action {
+        let pick = |legal: &[Target]| {
+            picks
+                .iter()
+                .map(|&id| Target::Object(id))
+                .find(|target| legal.contains(target))
+        };
+        match decision {
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+            Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+            // Phantasmal Image copies the first creature it can.
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+            Decision::ChooseTargets { legal_targets, .. } => {
+                pick(legal_targets).map_or(Action::FinishEffectSelection, Action::ChooseTarget)
+            }
+            Decision::ChooseEffectTargets { legal_targets, .. } => pick(legal_targets)
+                .map_or(Action::FinishEffectSelection, Action::ChooseEffectTarget),
+            other => panic!("no answer for {other:?}"),
+        }
+    }
+
+    /// Replies until a player has priority and `done` holds.
+    fn reply_until(state: &mut GameState, picks: &[ObjectId], done: impl Fn(&GameState) -> bool) {
+        for _ in 0..200 {
+            let decision = advance_until_decision(state);
+            if matches!(decision, Decision::CastSpellOrPass { .. }) && done(state) {
+                return;
+            }
+            act(state, reply(&decision, picks)).unwrap();
+        }
+        panic!("the game never got there");
+    }
+
+    fn settle(state: &mut GameState, picks: &[ObjectId]) {
+        reply_until(state, picks, |state| state.stack.is_empty());
+    }
+
+    /// Plays on to the main phase `turns` turns later.
+    fn pass_turns(state: &mut GameState, turns: u32, picks: &[ObjectId]) {
+        let goal = state.turn + turns;
+        reply_until(state, picks, |state| {
+            state.turn >= goal && state.step == Step::Main1 && state.stack.is_empty()
+        });
+    }
+
+    fn cast(
+        state: &mut GameState,
+        me: PlayerId,
+        spell: ObjectId,
+        mana: &[(ManaColor, u8)],
+        picks: &[ObjectId],
+    ) {
+        float(state, me, mana);
+        act(state, Action::CastSpell(spell)).unwrap();
+        settle(state, picks);
+    }
+
+    /// Uses the first ability of `source`.
+    fn activate(
+        state: &mut GameState,
+        me: PlayerId,
+        source: ObjectId,
+        mana: &[(ManaColor, u8)],
+        picks: &[ObjectId],
+    ) {
+        float(state, me, mana);
+        act(state, Action::ActivateAbility(source, 0)).unwrap();
+        settle(state, picks);
+    }
+
+    /// `me` plays `card` from their hand, and it becomes a copy of `donor`.
+    fn play_copy(state: &mut GameState, me: PlayerId, card: ObjectId, donor: ObjectId) {
+        match shown(state, card) {
+            "Thespian's Stage" => {
+                act(state, Action::PlayLand(card)).unwrap();
+                activate(state, me, card, &TWO, &[donor]);
+            }
+            "Phantasmal Image" => cast(state, me, card, &BLUE, &[]),
+            "Phyrexian Metamorph" => {
+                let mana = [(ManaColor::U, 1), (ManaColor::C, 3)];
+                cast(state, me, card, &mana, &[donor]);
+            }
+            other => panic!("{other} makes no copy of its own"),
+        }
+        assert_eq!(shown(state, card), shown(state, donor));
+    }
+
+    /// `me` exiles `donor` with Assimilation Aegis and equips `host`, which
+    /// becomes a copy of it. Returns the Aegis.
+    fn equip_aegis(
+        state: &mut GameState,
+        me: PlayerId,
+        host: ObjectId,
+        donor: ObjectId,
+    ) -> ObjectId {
+        let aegis = in_hand(state, me, AEGIS);
+        let mana = [(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 1)];
+        cast(state, me, aegis, &mana, &[donor]);
+        activate(state, me, aegis, &TWO, &[host, donor]);
+        assert_eq!(shown(state, host), shown(state, donor));
+        aegis
+    }
+
+    /// One permanent, `copy`, just after it became a copy, after the copy has
+    /// ended, and after the permanent went to a graveyard or a hand instead.
+    struct Positions {
+        games: Vec<(&'static str, GameState)>,
+        lists: [Vec<u16>; 2],
+        copy: ObjectId,
+    }
+
+    /// The positions of a copy by `by`. The deck of Shifting Woodland has
+    /// `strixes` Baleful Strixes.
+    fn copy_positions(by: By, me: PlayerId, strixes: usize) -> Positions {
+        let [own, other] = by.cards();
+        let mut mine = vec![own];
+        let mut theirs = vec!["Lightning Bolt"];
+        match by {
+            By::Woodland => {
+                mine.extend([other, "Lightning Bolt", "Island", "Forest"]);
+                mine.resize(4 + strixes, other);
+            }
+            By::Curie => mine.push(other),
+            By::Saheeli => mine.extend([other, SAHEELI]),
+            By::Aegis => {
+                mine.push(AEGIS);
+                theirs.push(other);
+            }
+            By::Stage | By::AbsorbingMan | By::Image | By::Metamorph => theirs.push(other),
+        }
+        let (mut state, lists) = deal(me, &mine, &theirs);
+        let holder = if mine.contains(&other) {
+            me
+        } else {
+            me.opponent()
+        };
+        let copy = in_hand(&state, me, own);
+        let donor = in_hand(&state, holder, other);
+        if by == By::Woodland {
+            for name in [other, "Lightning Bolt", "Island"] {
+                let card = in_hand(&state, me, name);
+                put(&mut state, card, Zone::Graveyard);
+            }
+        } else {
+            put(&mut state, donor, Zone::Battlefield);
+        }
+        if !matches!(by, By::Stage | By::Image | By::Metamorph) {
+            put(&mut state, copy, Zone::Battlefield);
+        }
+        let mut aegis = None;
+        match by {
+            By::Stage | By::Image | By::Metamorph => play_copy(&mut state, me, copy, donor),
+            By::Woodland => {
+                let mana = [(ManaColor::G, 2), (ManaColor::C, 2)];
+                activate(&mut state, me, copy, &mana, &[donor]);
+            }
+            By::Curie => activate(&mut state, me, copy, &BLUE, &[donor]),
+            By::Saheeli => {
+                let saheeli = in_hand(&state, me, SAHEELI);
+                let mana = [(ManaColor::U, 2), (ManaColor::C, 1)];
+                cast(&mut state, me, saheeli, &mana, &[]);
+                activate(&mut state, me, saheeli, &[], &[copy, donor]);
+            }
+            By::AbsorbingMan => pass_turns(&mut state, 2, &[donor]),
+            By::Aegis => aegis = Some(equip_aegis(&mut state, me, copy, donor)),
+        }
+        assert_eq!(shown(&state, copy), other);
+
+        let mut games = vec![("copied", state.clone())];
+        let mut ended = state.clone();
+        match by {
+            By::Woodland | By::Saheeli => pass_turns(&mut ended, 1, &[]),
+            By::AbsorbingMan => pass_turns(&mut ended, 2, &[]),
+            By::Aegis => put(&mut ended, aegis.unwrap(), Zone::Graveyard),
+            By::Stage | By::Curie | By::Image | By::Metamorph => {}
+        }
+        // The other copies last as long as the permanent.
+        if !matches!(by, By::Stage | By::Curie | By::Image | By::Metamorph) {
+            games.push(("ended", ended));
+        }
+        for (label, zone) in [
+            ("in a graveyard", Zone::Graveyard),
+            ("in a hand", Zone::Hand),
+        ] {
+            let mut left = state.clone();
+            put(&mut left, copy, zone);
+            games.push((label, left));
+        }
+        for (label, game) in &mut games {
+            settle(game, &[]);
+            let now = if *label == "copied" { other } else { own };
+            assert_eq!(shown(game, copy), now, "{by:?}, {label}");
+            // The opponent keeps a response, so that no pass is forced.
+            float(game, me.opponent(), &[(ManaColor::R, 1)]);
+        }
+        Positions { games, lists, copy }
+    }
+
+    /// The number that an export gives `object`, if it shows it.
+    fn number(out: &InfosetV1, object: ObjectId) -> Option<ObjectId> {
+        let n = out.tracked_natives.iter().position(|&id| id == object)? as u32;
+        let at = out.handles.iter().position(|h| *h == HandleV1::C { n })?;
+        Some(ObjectId(at as u32))
+    }
+
+    /// The saved rows of `copied_card_defs`: a permanent, its incarnation and
+    /// a card it was in that incarnation.
+    fn copied_cards(state: &GameState) -> Vec<(ObjectId, u32, u16)> {
+        let saved = serde_json::to_value(state).unwrap();
+        serde_json::from_value(saved["standard_v1"]["copied_card_defs"].clone()).unwrap()
+    }
+
+    /// What each export says about `copy`, a permanent that is or was a copy,
+    /// while nothing on the stack names it:
+    /// - A saved and reloaded game exports the same bytes.
+    /// - Each player's cards are exactly their decklist, if the copy counts
+    ///   as its own card.
+    /// - The records of what the permanent was name it as long as it is the
+    ///   same permanent. After that they name an unnamed placeholder.
+    /// - A placeholder for its cast or an earlier move shows its own card.
+    fn check_records(
+        state: &GameState,
+        lists: &[Vec<u16>; 2],
+        label: &str,
+        copy: ObjectId,
+        own: u16,
+    ) {
+        let saved = serde_json::to_vec(state).unwrap();
+        let mut reloaded: GameState = serde_json::from_slice(&saved).unwrap();
+        reloaded.observation_journal = state.observation_journal.clone();
+        reloaded.reveal_meaning_v3 = state.reveal_meaning_v3.clone();
+        let rows = copied_cards(state);
+        assert!(!rows.is_empty(), "{label}");
+        for (mode, export) in EXPORT_MODES {
+            for viewer in BOTH {
+                let at = format!("{label}, {mode}, {viewer:?}");
+                let out = export(&token_input(state, viewer, lists)).unwrap();
+                let again = export(&token_input(&reloaded, viewer, lists)).unwrap();
+                assert!(out.bytes == again.bytes, "{at}: the reloaded game differs");
+                let handle = |id: ObjectId| &out.handles[id.0 as usize];
+
+                let new_copy = number(&out, copy);
+                for owner in BOTH {
+                    let mut cards: Vec<u16> = Vec::new();
+                    for (id, card) in out.state.objects.iter() {
+                        let placeholder = matches!(handle(id), HandleV1::H { .. });
+                        if card.owner == owner && !card.v4.is_token && !placeholder {
+                            let is_copy = Some(id) == new_copy;
+                            cards.push(if is_copy { own } else { card.card_def });
+                        }
+                    }
+                    let mut deck = lists[owner.index()].clone();
+                    cards.sort_unstable();
+                    deck.sort_unstable();
+                    assert_eq!(cards, deck, "{at}: the cards of {owner:?}");
+                }
+
+                let new_rows = copied_cards(&out.state);
+                assert_eq!(rows.len(), new_rows.len(), "{at}");
+                for (&(object, incarnation, card), &new) in rows.iter().zip(&new_rows) {
+                    let live = state.objects.get(object);
+                    if live.zone == Zone::Battlefield && live.zone_change_count == incarnation {
+                        let object = number(&out, object).unwrap();
+                        let incarnation = out.state.objects.get(object).zone_change_count;
+                        assert_eq!(new, (object, incarnation, card), "{at}");
+                    } else {
+                        let (object, incarnation, new_card) = new;
+                        assert_eq!((incarnation, new_card), (0, card), "{at}");
+                        let handle = handle(object);
+                        let unnamed = matches!(handle, HandleV1::H { named: false, .. });
+                        assert!(unnamed, "{at}: {handle:?}");
+                    }
+                }
+
+                let history = &state.engine.event_history;
+                for (old, new) in history.iter().zip(&out.state.engine.event_history) {
+                    let (old, new) = match (old, new) {
+                        (
+                            CommittedEvent::SpellCast { spell: old, .. },
+                            CommittedEvent::SpellCast { spell: new, .. },
+                        ) => (*old, *new),
+                        (
+                            CommittedEvent::ZoneChange { object: old, .. },
+                            CommittedEvent::ZoneChange { object: new, .. },
+                        ) => (*old, *new),
+                        _ => continue,
+                    };
+                    if old == copy && matches!(handle(new), HandleV1::H { named: true, .. }) {
+                        assert_eq!(out.state.objects.get(new).card_def, own, "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Both players get every export of every position, and each export plays
+    /// on like the original game. A failure lists every refusal.
+    fn check_copy(by: By, strixes: usize) {
+        for me in BOTH {
+            let Positions { games, lists, copy } = copy_positions(by, me, strixes);
+            let mut refused = Vec::new();
+            for (label, state) in &games {
+                for (mode, export) in EXPORT_MODES {
+                    for viewer in BOTH {
+                        if let Err(error) = export(&token_input(state, viewer, &lists)) {
+                            refused.push(format!("{label}, {mode}, {viewer:?}: {error:?}"));
+                        }
+                    }
+                }
+            }
+            assert!(
+                refused.is_empty(),
+                "{by:?}, {me:?}, {strixes} in the deck:\n{}",
+                refused.join("\n")
+            );
+            for (label, state) in &games {
+                let at = format!("{by:?}, {me:?}, {label}");
+                // Absorbing Man stays a copy until his controller's next turn.
+                let longer = by == By::AbsorbingMan && *label == "copied";
+                check(state, &lists, &at, Next::Turns(1 + u32::from(longer)));
+                check_records(state, &lists, &at, copy, def(by.cards()[0]));
+            }
+        }
+    }
+
+    #[test]
+    fn issue1560_shifting_woodland_as_baleful_strix_exports_and_resumes() {
+        check_copy(By::Woodland, 1);
+        check_copy(By::Woodland, 2);
+    }
+
+    #[test]
+    fn issue1560_a_copy_by_thespians_stage_exports_and_resumes() {
+        check_copy(By::Stage, 1);
+    }
+
+    #[test]
+    fn issue1560_a_copy_by_curie_exports_and_resumes() {
+        check_copy(By::Curie, 1);
+    }
+
+    #[test]
+    fn issue1560_a_copy_by_saheeli_exports_and_resumes() {
+        check_copy(By::Saheeli, 1);
+    }
+
+    #[test]
+    fn issue1560_a_copy_by_absorbing_man_exports_and_resumes() {
+        check_copy(By::AbsorbingMan, 1);
+    }
+
+    #[test]
+    fn issue1560_a_copy_by_assimilation_aegis_exports_and_resumes() {
+        check_copy(By::Aegis, 1);
+    }
+
+    #[test]
+    fn issue1560_a_copy_by_phantasmal_image_exports_and_resumes() {
+        check_copy(By::Image, 1);
+    }
+
+    #[test]
+    fn issue1560_a_copy_by_phyrexian_metamorph_exports_and_resumes() {
+        check_copy(By::Metamorph, 1);
+    }
+
+    /// `state` has one ability of `source` on the stack. It exports, and in
+    /// every export the ability resolves as in the original game. Returns the
+    /// original game after that.
+    fn check_waiting(
+        mut state: GameState,
+        lists: &[Vec<u16>; 2],
+        label: &str,
+        me: PlayerId,
+        source: ObjectId,
+    ) -> GameState {
+        advance_until_decision(&mut state);
+        let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+        assert_eq!(waiting, [source], "{label}");
+        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+        check(&state, lists, label, Next::Settle);
+        settle(&mut state, &[]);
+        state
+    }
+
+    /// Tolarian Terror deals combat damage as a copy of Cecil, Dark Knight.
+    /// Cecil's trigger still costs its controller life after the copy ended.
+    #[test]
+    fn issue1560_a_trigger_of_an_ended_copy_exports_and_resolves() {
+        for me in BOTH {
+            let [own, cecil] = ["Tolarian Terror", "Cecil, Dark Knight"];
+            let (mut state, lists) = deal(me, &[own, AEGIS], &["Lightning Bolt", cecil]);
+            let terror = in_hand(&state, me, own);
+            let cecil = in_hand(&state, me.opponent(), cecil);
+            for creature in [terror, cecil] {
+                put(&mut state, creature, Zone::Battlefield);
+            }
+            // The Terror can attack two turns later.
+            pass_turns(&mut state, 2, &[]);
+            let aegis = equip_aegis(&mut state, me, terror, cecil);
+            loop {
+                let decision = advance_until_decision(&mut state);
+                let action = match &decision {
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![terror]),
+                    _ if !state.stack.is_empty() => break,
+                    _ => reply(&decision, &[]),
+                };
+                act(&mut state, action).unwrap();
+            }
+            let dealt = 20 - state.players[me.opponent().index()].life;
+            assert!(dealt > 0);
+            put(&mut state, aegis, Zone::Graveyard);
+            advance_until_decision(&mut state);
+            assert_eq!(shown(&state, terror), own);
+            let after = check_waiting(state, &lists, "Cecil's trigger waits", me, terror);
+            assert_eq!(after.players[me.index()].life, 20 - dealt);
+        }
+    }
+
+    /// Phantasmal Image enters as Thraben Inspector and leaves again before
+    /// the Inspector's trigger resolves. Its controller still gets the Clue.
+    #[test]
+    fn issue1560_a_trigger_of_a_departed_copy_exports_and_resolves() {
+        for me in BOTH {
+            let [own, inspector] = ["Phantasmal Image", "Thraben Inspector"];
+            let (mut state, lists) = deal(me, &[own], &["Lightning Bolt", inspector]);
+            let inspector = in_hand(&state, me.opponent(), inspector);
+            put(&mut state, inspector, Zone::Battlefield);
+            settle(&mut state, &[]);
+            let image = in_hand(&state, me, own);
+            float(&mut state, me, &BLUE);
+            act(&mut state, Action::CastSpell(image)).unwrap();
+            reply_until(&mut state, &[], |state| {
+                state.objects.get(image).zone == Zone::Battlefield
+            });
+            assert_eq!(shown(&state, image), shown(&state, inspector));
+            for zone in [Zone::Graveyard, Zone::Hand] {
+                let mut left = state.clone();
+                put(&mut left, image, zone);
+                let label = format!("the Inspector's trigger waits, {zone:?}");
+                let after = check_waiting(left, &lists, &label, me, image);
+                let mine = &after.players[me.index()].battlefield;
+                assert_eq!(mine.len(), 1, "{label}: one Clue");
+            }
+        }
+    }
+
+    /// Thespian's Stage is a copy of Great Furnace and uses the ability it
+    /// kept. That ability stays valid after the Stage went back to its hand.
+    #[test]
+    fn issue1560_the_kept_ability_of_a_departed_stage_exports_and_resolves() {
+        for me in BOTH {
+            let [own, furnace] = By::Stage.cards();
+            let (mut state, lists) = deal(me, &[own], &["Lightning Bolt", furnace]);
+            let furnace = in_hand(&state, me.opponent(), furnace);
+            put(&mut state, furnace, Zone::Battlefield);
+            let stage = in_hand(&state, me, own);
+            play_copy(&mut state, me, stage, furnace);
+            pass_turns(&mut state, 2, &[]);
+            float(&mut state, me, &TWO);
+            act(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
+            act(&mut state, Action::ChooseTarget(Target::Object(furnace))).unwrap();
+            advance_until_decision(&mut state);
+            for zone in [Zone::Battlefield, Zone::Graveyard, Zone::Hand] {
+                let mut left = state.clone();
+                if zone != Zone::Battlefield {
+                    put(&mut left, stage, zone);
+                }
+                let label = format!("the kept ability waits, {zone:?}");
+                let after = check_waiting(left, &lists, &label, me, stage);
+                assert_eq!(after.objects.get(stage).zone, zone);
+            }
+        }
+    }
+
+    /// Absorbing Man is a copy of Goblin Bombardment and pays for its ability
+    /// with himself. The ability still deals its damage.
+    #[test]
+    fn issue1560_a_copy_that_pays_for_its_own_ability_exports_and_resolves() {
+        for me in BOTH {
+            let [man, bombardment] = ["Absorbing Man", "Goblin Bombardment"];
+            let (mut state, lists) = deal(me, &[man, bombardment], &["Lightning Bolt"]);
+            let [man, bombardment] = [man, bombardment].map(|name| in_hand(&state, me, name));
+            for card in [man, bombardment] {
+                put(&mut state, card, Zone::Battlefield);
+            }
+            pass_turns(&mut state, 2, &[bombardment]);
+            assert_eq!(shown(&state, man), "Goblin Bombardment");
+            let face = Target::Player(me.opponent());
+            act(&mut state, Action::ActivateAbility(man, 0)).unwrap();
+            act(&mut state, Action::ChooseTarget(face)).unwrap();
+            advance_until_decision(&mut state);
+            assert_eq!(state.objects.get(man).zone, Zone::Graveyard);
+            let after = check_waiting(state, &lists, "the damage waits", me, man);
+            assert_eq!(after.players[me.opponent().index()].life, 19);
+        }
+    }
+
+    /// Two games that look the same to a viewer export the same bytes. The
+    /// opponent does not learn which of two cards in hand became the copy, how
+    /// often it had moved, or whether the one that went back to the hand is
+    /// the one played next. The owner learns nothing of the opponent's cards.
+    #[test]
+    fn issue1560_a_copy_shows_neither_player_a_hidden_card() {
+        for by in [By::Stage, By::Image] {
+            for me in BOTH {
+                let [own, other] = by.cards();
+                let both = [own, own, "Swamp", "Mountain", "Plains"];
+                let one = [own, "Plains", "Forest", "Swamp", "Mountain", own];
+                let theirs = ["Lightning Bolt", other, "Swamp", "Mountain", "Plains"];
+                let others = [
+                    "Island",
+                    other,
+                    "Mountain",
+                    "Island",
+                    "Swamp",
+                    "Lightning Bolt",
+                    "Plains",
+                ];
+                let lists = deal(me, &both, &theirs).1;
+                // The first card goes back into the library and is drawn
+                // again. `first` and `second` say whether that card is the
+                // one that becomes a copy, and later becomes a copy again.
+                let world = |mine: &[&str], theirs: &[&str], first: bool, second: bool| {
+                    let (mut state, _) = deal(me, mine, theirs);
+                    let redrawn = state.players[me.index()].hand[0];
+                    put(&mut state, redrawn, Zone::Library);
+                    propose_and_commit(&mut state, ProposedEvent::draw(me));
+                    assert_eq!(state.objects.get(redrawn).zone, Zone::Hand);
+                    let card = |state: &GameState, is_redrawn: bool| -> ObjectId {
+                        *state.players[me.index()]
+                            .hand
+                            .iter()
+                            .find(|&&id| shown(state, id) == own && (id == redrawn) == is_redrawn)
+                            .unwrap()
+                    };
+                    let donor = in_hand(&state, me.opponent(), other);
+                    put(&mut state, donor, Zone::Battlefield);
+                    let copy = card(&state, first);
+                    play_copy(&mut state, me, copy, donor);
+                    let mut seen = vec![("copied", state.clone())];
+                    put(&mut state, copy, Zone::Hand);
+                    settle(&mut state, &[]);
+                    seen.push(("back in hand", state.clone()));
+                    pass_turns(&mut state, 2, &[]);
+                    let copy = card(&state, second);
+                    play_copy(&mut state, me, copy, donor);
+                    seen.push(("copied again", state));
+                    seen
+                };
+                let same_to_opponent = vec![
+                    world(&both, &theirs, false, false),
+                    world(&both, &theirs, false, true),
+                    world(&both, &theirs, true, false),
+                    world(&both, &theirs, true, true),
+                    world(&one, &theirs, true, true),
+                ];
+                let same_to_me = vec![
+                    world(&both, &theirs, false, false),
+                    world(&both, &others, false, false),
+                ];
+                for (viewer, worlds) in [(me.opponent(), same_to_opponent), (me, same_to_me)] {
+                    for (position, (when, first)) in worlds[0].iter().enumerate() {
+                        for (mode, export) in EXPORT_MODES {
+                            let at = format!("{by:?}, {when}, {mode}, owner {me:?}, {viewer:?}");
+                            let bytes = |state: &GameState| {
+                                export(&token_input(state, viewer, &lists))
+                                    .unwrap_or_else(|error| panic!("{at}: {error:?}"))
+                                    .bytes
+                            };
+                            let first = bytes(first);
+                            for (index, world) in worlds.iter().enumerate() {
+                                assert!(
+                                    bytes(&world[position].1) == first,
+                                    "{at} can tell game {index} from game 0"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Krosan Reclamation shuffles a former copy into its owner's library.
+    /// The records of the old copy don't follow the card there, into the hand
+    /// that draws it, or onto the battlefield when it is a copy again.
+    #[test]
+    fn issue1560_old_copy_records_do_not_follow_their_card() {
+        for me in BOTH {
+            let [own, other] = By::Image.cards();
+            let reclamation = "Krosan Reclamation";
+            let (mut state, lists) = deal(me, &[own, reclamation], &["Lightning Bolt", other]);
+            let image = in_hand(&state, me, own);
+            let donor = in_hand(&state, me.opponent(), other);
+            let reclamation = in_hand(&state, me, reclamation);
+            put(&mut state, donor, Zone::Battlefield);
+            play_copy(&mut state, me, image, donor);
+            put(&mut state, image, Zone::Graveyard);
+            float(&mut state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+            act(&mut state, Action::CastSpell(reclamation)).unwrap();
+            act(&mut state, Action::ChooseTarget(Target::Player(me))).unwrap();
+            settle(&mut state, &[image]);
+            let check_now = |state: &GameState, when: &str| {
+                let mut state = state.clone();
+                float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                check(&state, &lists, when, Next::Priority);
+                check_records(&state, &lists, when, image, def(own));
+            };
+            assert_eq!(state.objects.get(image).zone, Zone::Library);
+            check_now(&state, "shuffled away");
+            while state.objects.get(image).zone == Zone::Library {
+                propose_and_commit(&mut state, ProposedEvent::draw(me));
+            }
+            check_now(&state, "drawn again");
+            play_copy(&mut state, me, image, donor);
+            check_now(&state, "copied again");
+        }
+    }
+
+    /// A copy uses up its own card, not the one it shows. If the owner's
+    /// decklist has no Shifting Woodland, the export names that card.
+    #[test]
+    fn issue1560_a_copy_needs_its_own_card_in_the_decklist() {
+        for me in BOTH {
+            for strixes in [1, 2] {
+                let Positions {
+                    games, mut lists, ..
+                } = copy_positions(By::Woodland, me, strixes);
+                for card in &mut lists[me.index()] {
+                    if *card == def("Shifting Woodland") {
+                        *card = def("Forest");
+                    }
+                }
+                let expected = ExportErrorV1::Fault {
+                    code: FaultCodeV1::I4,
+                    detail: format!(
+                        "{} copies of Shifting Woodland observed exceed the decklist",
+                        me.0
+                    ),
+                };
+                for (mode, export) in EXPORT_MODES {
+                    for viewer in BOTH {
+                        let result = export(&token_input(&games[0].1, viewer, &lists));
+                        let error = result.map(|out| out.sha256).unwrap_err();
+                        assert_eq!(error, expected, "{mode}, {viewer:?}, {strixes} Strixes");
+                    }
+                }
+            }
+        }
+    }
+
+    /// The export knows the tuples of the copy records by their names, and
+    /// what each position means. It still refuses the same tuple under
+    /// another name, and another shape under theirs.
+    #[test]
+    fn issue1560_only_the_named_copy_records_hold_tuples() {
+        let walk = |mut value: serde_json::Value, parent: &str| {
+            let mut resolve = |found: RefV1| -> Result<ResolvedV1, ExportErrorV1> {
+                assert_eq!(found.object, ObjectId(7));
+                assert_eq!(found.generations, [3]);
+                Ok(Some((1, vec![5])))
+            };
+            let mut timestamp = |_: u64| -> Option<u64> { None };
+            let walked = WalkerV1 {
+                resolve: &mut resolve,
+                timestamp: &mut timestamp,
+                slot: 0,
+                check_pairs: true,
+                self_object: None,
+                item_self_paid: None,
+                container: None,
+                container_seq: None,
+                seq_next: 0,
+                membership: false,
+                turn_scoped: false,
+                announcing: false,
+                in_cast_origin_route: false,
+            }
+            .walk(&mut value, ClassV1::Live, parent);
+            walked.map(|()| value)
+        };
+        let object = ObjectId(7);
+        for parent in ["crewed_creatures", "copied_card_defs"] {
+            let pair = tagged_value(&[(object, 3_u32)]);
+            assert!(walk(pair, parent).is_err(), "{parent}");
+        }
+        for parent in ["aegis", "host"] {
+            let triple = tagged_value(&(object, 3_u32, 9_u16));
+            assert!(walk(triple, parent).is_err(), "{parent}");
+            let turned = tagged_value(&(3_u32, object));
+            assert!(walk(turned, parent).is_err(), "{parent}");
+        }
+        let row = tagged_value(&[(object, 3_u32, 9_u16)]);
+        let walked = walk(row, "copied_card_defs");
+        assert_eq!(walked, Ok(serde_json::json!([[1, 5, 9]])));
+        for parent in ["aegis", "host"] {
+            let walked = walk(tagged_value(&(object, 3_u32)), parent);
+            assert_eq!(walked, Ok(serde_json::json!([1, 5])), "{parent}");
         }
     }
 }
