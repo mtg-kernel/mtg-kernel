@@ -5569,7 +5569,8 @@ fn saves_copied_haste(state: &GameState) -> bool {
         .contains("\"added_haste\"")
 }
 
-/// The save of `state` as it was before copies had the haste, loaded.
+/// The save of `state` as it was before copies had the haste, loaded. A copy
+/// without any other exception had no row and no values in its receipts.
 fn loaded_without_copied_haste(state: &GameState) -> GameState {
     fn remove(value: &mut Value) {
         match value {
@@ -5584,6 +5585,22 @@ fn loaded_without_copied_haste(state: &GameState) -> GameState {
     assert!(saves_copied_haste(state));
     let mut save = serde_json::to_value(state).unwrap();
     remove(&mut save);
+    let none = serde_json::json!({});
+    let mods = &mut save["eternal_v1"]["c8b"]["copy_mods"];
+    mods.as_array_mut().unwrap().retain(|row| row[1] != none);
+    for event in save["engine"]["event_history"].as_array_mut().unwrap() {
+        let Some(entry) = event.get_mut("MeddlingMageEntryV1") else {
+            continue;
+        };
+        for row in ["NoncastCopyPrepared", "MetamorphCopied"] {
+            if let Some(row) = entry["journal"].get_mut(row) {
+                let copy = row["copy"].as_object_mut().unwrap();
+                if copy.get("values").is_some_and(|v| v["mods"] == none) {
+                    copy.remove("values");
+                }
+            }
+        }
+    }
     let mut old: GameState = serde_json::from_value(save).unwrap();
     assert!(matches!(next(&mut old), Decision::CastSpellOrPass { .. }));
     assert!(!saves_copied_haste(&old));
