@@ -20722,7 +20722,8 @@ pub(crate) fn available_mana_ability_choices_into(
 
 /// What a list of colors does with one that has no room in the pool because
 /// of the {G} that Badgermole Cub adds when the source is sacrificed for its
-/// own mana (#1619).
+/// own mana (#1619), or because the ability's own mana cost can't make room
+/// for what it adds (#1661).
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OutputRoomV1 {
     /// Leave it out.
@@ -21278,9 +21279,10 @@ fn is_lotus_petal_cost(def: &card_def::CardDef, cost: ManaAbilityCostDef) -> boo
 /// little, one that spends more floating mana of the full color. None if
 /// neither does. The list of colors and the activation both ask this.
 ///
-/// It covers a creature that is tapped and sacrificed for its own mana, for
-/// which Badgermole Cub adds {G} (#1619). Any other ability gets `usual`,
-/// and the caller's own checks decide.
+/// It covers a source that is tapped and sacrificed for its own mana, where
+/// Badgermole Cub adds {G} for a creature (#1619), and paid abilities like
+/// Prophetic Prism's (#1661). Any other ability gets `usual`, and the
+/// caller's own checks decide. That includes the paid ability of a land.
 #[allow(clippy::too_many_arguments)]
 fn mana_payment_with_room<'a>(
     player: PlayerId,
@@ -21293,76 +21295,85 @@ fn mana_payment_with_room<'a>(
     state: &GameState,
 ) -> Option<std::borrow::Cow<'a, mana::PaymentPlan>> {
     let usual = std::borrow::Cow::Borrowed(usual);
-    #[cfg(not(feature = "eternal-fixtures"))]
-    {
-        let _ = (player, source, def, ability, mana_cost, color, state);
-        Some(usual)
+    let sacrificed = ability.cost == ManaAbilityCostDef::TapAndSacrificeSelf
+        || is_lotus_petal_cost(def, ability.cost);
+    let paid = mana_cost.generic != 0 && !object_has_type(state, source, CardType::Land);
+    if !sacrificed && !paid {
+        return Some(usual);
+    }
+    let mut incoming = [0; 6];
+    if let ManaAbilityAmountDef::FixedColorsV1(colors) = ability.amount {
+        for color in colors {
+            incoming[color.pool_index()] += 1;
+        }
+    } else {
+        let Ok(amount) =
+            rich_mana_ability_amount_for_source_v1(ability.amount, player, source, state)
+        else {
+            return Some(usual);
+        };
+        incoming[color.pool_index()] = usize::from(amount);
+    }
+    let made = incoming.iter().sum::<usize>();
+    // Mana that nothing makes triggers nothing (106.12a). The menu for
+    // replaced mana checks its own output.
+    if made == 0 || tap_output_will_be_replaced(state, source, ability.cost, made >= 2) {
+        return Some(usual);
+    }
+    let floating = state.players[player.index()].mana_pool;
+    let cap = usize::from(u8::MAX);
+    // Each permanent adds at most one mana to each tap. With that much room,
+    // don't look for the ones that do.
+    let permanents = state
+        .players
+        .iter()
+        .map(|seat| seat.battlefield.len())
+        .sum::<usize>();
+    let most = (usual.taps.len() + 1) * permanents;
+    if (0..6).all(|index| {
+        usize::from(floating[index]) + usize::from(usual.surplus[index]) + incoming[index] + most
+            <= cap
+    }) {
+        return Some(usual);
     }
     #[cfg(feature = "eternal-fixtures")]
-    {
-        if ability.cost != ManaAbilityCostDef::TapAndSacrificeSelf
-            && !is_lotus_petal_cost(def, ability.cost)
-        {
-            return Some(usual);
-        }
-        let mut incoming = [0; 6];
-        if let ManaAbilityAmountDef::FixedColorsV1(colors) = ability.amount {
-            for color in colors {
-                incoming[color.pool_index()] += 1;
-            }
+    let left = {
+        let bonus = if sacrificed {
+            replaced_mana_v1::departed_tap_bonus(state, state, player, source)
+        } else if mana_ability_cost_taps_source(ability.cost) {
+            crate::eternal_pauper_e6b_v1::tap_bonus(state, source, true)
         } else {
-            let Ok(amount) =
-                rich_mana_ability_amount_for_source_v1(ability.amount, player, source, state)
-            else {
-                return Some(usual);
-            };
-            incoming[color.pool_index()] = usize::from(amount);
-        }
-        let made = incoming.iter().sum::<usize>();
-        // Mana that nothing makes triggers nothing (106.12a). The menu for
-        // replaced mana checks its own output.
-        if made == 0 || tap_output_will_be_replaced(state, source, ability.cost, made >= 2) {
-            return Some(usual);
-        }
-        let floating = state.players[player.index()].mana_pool;
-        let cap = usize::from(u8::MAX);
-        // Each permanent adds at most one mana to each tap. With that much
-        // room, don't look for the ones that do.
-        let permanents = state
-            .players
-            .iter()
-            .map(|seat| seat.battlefield.len())
-            .sum::<usize>();
-        let most = (usual.taps.len() + 1) * permanents;
-        if (0..6).all(|index| {
-            usize::from(floating[index])
-                + usize::from(usual.surplus[index])
-                + incoming[index]
-                + most
-                <= cap
-        }) {
-            return Some(usual);
-        }
-        let bonus = replaced_mana_v1::departed_tap_bonus(state, state, player, source);
-        if bonus == [0; 6] {
+            [0; 6]
+        };
+        if !paid && bonus == [0; 6] {
             return Some(usual);
         }
         for (amount, extra) in incoming.iter_mut().zip(bonus) {
             *amount += extra;
         }
-        if replaced_mana_v1::pool_after_payment(state, player, &usual)
-            .into_iter()
-            .zip(incoming)
-            .all(|(amount, extra)| amount + extra <= cap)
-        {
+        replaced_mana_v1::pool_after_payment(state, player, &usual)
+    };
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let left: [usize; 6] = {
+        if !paid {
             return Some(usual);
         }
-        if !mana_cost.pips.is_empty() {
-            return None;
-        }
-        mana::pay_generic_with_room(mana_cost.generic, floating, incoming)
-            .map(std::borrow::Cow::Owned)
+        std::array::from_fn(|index| {
+            usize::from(floating[index]) + usize::from(usual.surplus[index])
+                - usize::from(usual.pool_used[index])
+        })
+    };
+    if left
+        .into_iter()
+        .zip(incoming)
+        .all(|(amount, extra)| amount + extra <= cap)
+    {
+        return Some(usual);
     }
+    if !mana_cost.pips.is_empty() {
+        return None;
+    }
+    mana::pay_generic_with_room(mana_cost.generic, floating, incoming).map(std::borrow::Cow::Owned)
 }
 
 /// Whether a mana ability's cost has the tap symbol: the source is "tapped
