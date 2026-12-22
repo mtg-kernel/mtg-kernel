@@ -673,15 +673,16 @@ fn actual_finalized_publication_requires_unique_original_row_until_real_departur
     }
 }
 
-/// This spell keeps its sacrifice twice: with the other payments and in its
-/// own record of the mandatory cost. Loading compares the two. A sacrificed
-/// face-down creature is marked in both (#1622).
+/// This spell doesn't read the mana value of what it was paid with, so a
+/// sacrificed face-down creature isn't marked (#1622). The spell keeps its
+/// sacrifice twice: with the other payments and in its own record of the
+/// mandatory cost. Loading compares the two, so a mark in only one is refused.
 #[cfg(all(
     feature = "limited-fdn-fixtures",
     not(feature = "standard-magezero-fixtures")
 ))]
 #[test]
-fn issue1622_a_face_down_sacrifice_is_marked_in_both_records() {
+fn issue1622_a_face_down_sacrifice_for_eaten_alive_is_not_marked() {
     for actor in [PlayerId::P0, PlayerId::P1] {
         for face_down in [true, false] {
             let mut state = ready(actor);
@@ -717,14 +718,14 @@ fn issue1622_a_face_down_sacrifice_is_marked_in_both_records() {
                     panic!("one payment");
                 };
                 assert_eq!(paid.object, own);
-                assert_eq!(!paid.face_down_v1.is_empty(), face_down);
+                assert!(paid.face_down_v1.is_empty());
                 let binding = item.v4.source_contract.unwrap().finalized_cast_binding;
                 let mandatory = binding.unwrap().mandatory_additional_cost.unwrap();
                 assert_eq!(mandatory.paid_creature, Some(paid));
                 if face_down {
                     let mut edited = restore(&game);
                     let item = edited.stack.last_mut().unwrap();
-                    item.v4.paid_cost_refs[0].face_down_v1 = Default::default();
+                    item.v4.paid_cost_refs[0].face_down_v1 = crate::state::FaceDownPaidV1(true);
                     refuses(&mut edited, Action::Pass);
                 }
                 resolve(&mut game, spell);

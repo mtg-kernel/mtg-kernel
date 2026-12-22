@@ -285,8 +285,9 @@ fn hash_of(value: &impl Hash) -> u64 {
     hasher.finish()
 }
 
-/// Every other payment keeps its bytes and its hash. A face-down one says so
-/// with one more field, which an older version ignores.
+/// Every other payment keeps its bytes and its hash. A face-down one that a
+/// reader of the mana value was paid with says so in one more field, which an
+/// older version ignores.
 #[test]
 fn issue1622_only_a_face_down_payment_changes_bytes_and_hash() {
     for me in SEATS {
@@ -322,9 +323,9 @@ fn issue1622_only_a_face_down_payment_changes_bytes_and_hash() {
     }
 }
 
-/// A cost sacrifices or exiles the permanent, which puts it into a graveyard
-/// or exile. A save that marks a payment anywhere else is refused. Only the
-/// record itself counts, not where the card is now.
+/// A marked payment was sacrificed or exiled, which puts it into a graveyard or
+/// exile. A save that marks a payment anywhere else is refused. Only the record
+/// itself counts, not where the card is now.
 #[test]
 fn issue1622_a_save_marks_only_payments_in_a_graveyard_or_exile() {
     for me in SEATS {
@@ -868,6 +869,391 @@ mod eternal {
             let expected = life(&older, target) - 3;
             pass_until_stack_empty(&mut older);
             assert_eq!(life(&older, target), expected);
+        }
+    }
+
+    fn reloaded(state: &GameState) -> GameState {
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+    }
+
+    /// The mark follows what is paid for, not whose ability it is. Agatha's
+    /// Soul Cauldron lends Krark-Clan Shaman's ability, which doesn't read the
+    /// mana value, to Oswald Fiddlebender, and Oswald's to the Shaman.
+    #[test]
+    fn issue1622_a_borrowed_ability_decides_if_the_sacrifice_is_marked() {
+        const OSWALD: &str = "Oswald Fiddlebender";
+        const SHAMAN: &str = "Krark-Clan Shaman";
+        for me in SEATS {
+            for (host, lender) in [(OSWALD, SHAMAN), (SHAMAN, OSWALD)] {
+                let (mut state, _) = game(me, &["Island"; 5]);
+                put(&mut state, me, "Mycosynth Lattice", Zone::Battlefield);
+                let host = put(&mut state, me, host, Zone::Battlefield);
+                let [cauldron, donor] = ["Agatha's Soul Cauldron", lender]
+                    .map(|name| put(&mut state, me, name, Zone::Hand));
+                let entry = ProposedEvent::zone_change(cauldron, Zone::Battlefield);
+                propose_and_commit(&mut state, entry);
+                lend(&mut state, cauldron, donor, host);
+                let ring = put(&mut state, me, "Sol Ring", Zone::Library);
+                enter(&mut state, me, ring, true);
+                float(&mut state, me, &[(ManaColor::W, 1)]);
+                let ability = last_ability(&mut state, host);
+                act(&mut state, Action::ActivateAbility(host, ability)).unwrap();
+                pay_for_ability(&mut state, ring, me);
+                let reads = lender == OSWALD;
+                assert_eq!(!payment(&state).face_down_v1.is_empty(), reads);
+                assert_eq!(payment(&reloaded(&state)), payment(&state));
+                if reads {
+                    let [one, _] = ["Nihil Spellbomb", "Ichor Wellspring"]
+                        .map(|name| put(&mut state, me, name, Zone::Library));
+                    searching(&mut state, one);
+                    find(&mut state, one);
+                }
+            }
+        }
+    }
+
+    /// Games in which the owner puts cards that reach a graveyard together in
+    /// an order (404.3), as in the registered Premodern games. The question
+    /// comes in the middle of an operation. A save there is replayed from the
+    /// start of that operation, and must match exactly.
+    mod ordered_graveyards {
+        use super::*;
+        use crate::engine::RuntimeRulesV1;
+
+        const VIGILANTE: &str = "Nantuko Vigilante";
+        const FLARE: &str = "Essence Flare";
+        const BOMBARDMENT: &str = "Goblin Bombardment";
+        const MARKET: &str = "High Market";
+        const THERAPY: &str = "Cabal Therapy";
+        const BARGAIN: &str = "Reckoner's Bargain";
+
+        /// The mark of a payment as a save writes it. A face-down permanent has
+        /// a field of the same name, but that one holds an object.
+        const WRITTEN: &str = r#""face_down_v1":true"#;
+
+        /// `by` is asked which of their two Essence Flares goes first.
+        struct Question {
+            state: GameState,
+            by: PlayerId,
+            /// What was paid for.
+            source: ObjectId,
+            vigilante: ObjectId,
+            flares: [ObjectId; 2],
+        }
+
+        /// `me` casts Nantuko Vigilante. In `by`'s main phase it is enchanted
+        /// with two Essence Flares, and `me` sacrifices it for `name`. That
+        /// leaves both Auras without a creature (704.5m).
+        fn ask(me: PlayerId, by: PlayerId, name: &str, face_down: bool) -> Question {
+            let mut lists = [Vec::new(), Vec::new()];
+            lists[me.index()].extend([VIGILANTE, name]);
+            lists[by.index()].extend([FLARE, FLARE]);
+            let lists = lists.map(|mut names| {
+                names.resize(8, "Island");
+                names.into_iter().map(def).collect::<Vec<_>>()
+            });
+            let mut state = GameState::new_from_libraries_with_graveyard_order_v1(
+                &lists[0],
+                &lists[1],
+                crate::rl::card_name,
+                1622,
+                me,
+            );
+            assert_eq!(
+                state.engine.runtime_rules,
+                RuntimeRulesV1::OWNER_ORDERED_GRAVEYARD_V1
+            );
+            for player in SEATS {
+                for _ in 0..4 {
+                    propose_and_commit(&mut state, ProposedEvent::draw(player));
+                }
+            }
+            main_phase_of(&mut state, me);
+
+            let vigilante = hand_card(&state, me, def(VIGILANTE));
+            let mode = if face_down {
+                float(&mut state, me, &[(ManaColor::C, 3)]);
+                CastMode::Alternative
+            } else {
+                float(&mut state, me, &[(ManaColor::G, 1), (ManaColor::C, 3)]);
+                CastMode::Normal
+            };
+            cast(&mut state, vigilante, mode, None);
+            let live = state.objects.get(vigilante);
+            assert_eq!(live.v4.face_down_v1.is_some(), face_down);
+            let source = hand_card(&state, me, def(name));
+            match name {
+                BOMBARDMENT => {
+                    float(&mut state, me, &[(ManaColor::R, 1), (ManaColor::C, 1)]);
+                    cast(&mut state, source, CastMode::Normal, None);
+                }
+                MARKET => act(&mut state, Action::PlayLand(source)).unwrap(),
+                THERAPY => {
+                    let entry = ProposedEvent::zone_change(source, Zone::Graveyard);
+                    propose_and_commit(&mut state, entry);
+                }
+                _ => {}
+            }
+
+            main_phase_of(&mut state, by);
+            let flares = [0, 1].map(|_| {
+                let flare = hand_card(&state, by, def(FLARE));
+                float(&mut state, by, &[(ManaColor::U, 1)]);
+                cast(&mut state, flare, CastMode::Normal, Some(vigilante));
+                flare
+            });
+            assert_ne!(flares[0], flares[1]);
+            if by != me {
+                act(&mut state, Action::Pass).unwrap();
+            }
+            drive(&mut state, |_, decision| {
+                assert!(matches!(
+                    decision,
+                    Decision::CastSpellOrPass { player, .. } if *player == me
+                ));
+                None
+            });
+
+            let action = match name {
+                BOMBARDMENT | MARKET => Action::ActivateAbility(source, 0),
+                _ => Action::CastSpell(source),
+            };
+            if name == BARGAIN {
+                float(&mut state, me, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+            }
+            act(&mut state, action).unwrap();
+            let target = Target::Player(me.opponent());
+            drive(&mut state, |_, decision| match decision {
+                Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(target)),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert!(candidates.contains(&vigilante));
+                    Some(Action::ChooseCostTarget(vigilante))
+                }
+                Decision::ChooseEffectTargets { .. } => None,
+                other => panic!("unexpected choice: {other:?}"),
+            });
+            let question = Question {
+                state,
+                by,
+                source,
+                vigilante,
+                flares,
+            };
+            question.is_asked(&mut question.state.clone());
+            question
+        }
+
+        /// Passes until `player` has priority in their own main phase.
+        fn main_phase_of(state: &mut GameState, player: PlayerId) {
+            drive(state, |state, decision| match decision {
+                Decision::CastSpellOrPass { player: now, .. }
+                    if state.step == Step::Main1
+                        && state.active_player == player
+                        && *now == player =>
+                {
+                    None
+                }
+                Decision::CastSpellOrPass { .. } => Some(Action::Pass),
+                Decision::DeclareAttackers { .. } => Some(Action::DeclareAttackers(Vec::new())),
+                other => panic!("unexpected choice: {other:?}"),
+            });
+        }
+
+        /// Casts `card` and lets it resolve, which leaves it on the battlefield.
+        fn cast(state: &mut GameState, card: ObjectId, mode: CastMode, aim: Option<ObjectId>) {
+            act(state, Action::CastSpell(card)).unwrap();
+            drive(state, |state, decision| match decision {
+                Decision::ChooseCastMode { .. } => Some(Action::ChooseCastMode(mode)),
+                Decision::ChooseTargets { .. } => {
+                    aim.map(|aim| Action::ChooseTarget(Target::Object(aim)))
+                }
+                Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => Some(Action::Pass),
+                _ => None,
+            });
+            assert!(state.stack.is_empty());
+            assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
+        }
+
+        fn text(state: &GameState) -> String {
+            serde_json::to_string(state).unwrap()
+        }
+
+        /// `state` was edited, so its replay differs, and the game stops.
+        fn stops(state: &GameState) {
+            assert!(matches!(
+                advance_until_decision(&mut reloaded(state)),
+                Decision::Halted {
+                    mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    ..
+                }
+            ));
+        }
+
+        impl Question {
+            /// The driver asks `by` to choose between exactly the two Flares.
+            fn is_asked(&self, game: &mut GameState) {
+                let Decision::ChooseEffectTargets {
+                    player,
+                    legal_targets,
+                    can_finish,
+                    ..
+                } = advance_until_decision(game)
+                else {
+                    panic!("the owner puts the Auras in an order");
+                };
+                assert_eq!(player, self.by);
+                assert!(!can_finish);
+                assert_eq!(legal_targets.len(), 2);
+                for flare in self.flares {
+                    assert!(legal_targets.contains(&Target::Object(flare)));
+                }
+            }
+
+            /// There is one payment, and each record of it agrees on the mark.
+            fn check_payment(&self, game: &GameState, marked: bool) {
+                let mut rows = game.stack.iter().filter(|row| row.source == self.source);
+                let v4 = &rows.next().expect("it waits").v4;
+                assert!(rows.next().is_none());
+                let [paid] = v4.paid_cost_refs[..] else {
+                    panic!("one payment");
+                };
+                assert_eq!((paid.object, paid.zone), (self.vigilante, Zone::Graveyard));
+                assert_eq!(!paid.face_down_v1.is_empty(), marked);
+                // Bombardment writes the payment down a second time.
+                let second = v4.bombardment_lki_v1.0.map(|second| second.cost);
+                let is_bombardment = game.objects.get(self.source).card_def == def(BOMBARDMENT);
+                assert_eq!(second, is_bombardment.then_some(paid));
+                let sacrifices = game.engine.event_history.iter().filter(|event| {
+                    matches!(event, CommittedEvent::Sacrificed { object, .. }
+                        if *object == self.vigilante)
+                });
+                assert_eq!(sacrifices.count(), 1, "it is paid only once");
+            }
+
+            /// Answers with each Flare first, in the live game and in its save,
+            /// both after the driver asked again and right away. Each game is
+            /// saved once more, plays on, and passes `check` at its end.
+            fn both_orders(&self, marked: bool, check: impl Fn(&GameState)) {
+                self.check_payment(&self.state, marked);
+                let saved = reloaded(&self.state);
+                assert_eq!(text(&saved), text(&self.state));
+                assert_eq!(saved.state_hash(), self.state.state_hash());
+                let [one, two] = self.flares;
+                for (first, second) in [(one, two), (two, one)] {
+                    for (game, asks) in [
+                        (&self.state, true),
+                        (&self.state, false),
+                        (&saved, true),
+                        (&saved, false),
+                    ] {
+                        let mut game = game.clone();
+                        if asks {
+                            self.is_asked(&mut game);
+                        }
+                        let answer = Action::ChooseEffectTarget(Target::Object(first));
+                        engine::step(&mut game, answer).unwrap();
+                        let decision = advance_until_decision(&mut game);
+                        assert!(
+                            matches!(decision, Decision::CastSpellOrPass { .. }),
+                            "{decision:?}"
+                        );
+                        self.check_payment(&game, marked);
+                        let yard = &game.players[self.by.index()].graveyard;
+                        assert!(yard.ends_with(&[first, second]), "{yard:?}");
+                        let again = reloaded(&game);
+                        assert_eq!(text(&again), text(&game));
+                        for mut game in [game, again] {
+                            drive(&mut game, |state, decision| match decision {
+                                Decision::CastSpellOrPass { .. } if !state.stack.is_empty() => {
+                                    Some(Action::Pass)
+                                }
+                                Decision::CastSpellOrPass { .. } => None,
+                                // Cabal Therapy asks for a name.
+                                Decision::ChooseEffectOption { .. } => {
+                                    Some(Action::ChooseEffectOption(0))
+                                }
+                                other => panic!("unexpected choice: {other:?}"),
+                            });
+                            assert!(game.stack.is_empty());
+                            assert_eq!(game.engine.halted, None);
+                            check(&game);
+                        }
+                    }
+                }
+            }
+        }
+
+        /// Goblin Bombardment doesn't read the mana value, so its payment isn't
+        /// marked, and a save from before #1622 is replayed to the same game.
+        /// Such a save is modeled here: this version makes it, and writes no
+        /// mark. All three cards are in registered Premodern decks. A face-up
+        /// Vigilante is the unchanged neighbour.
+        #[test]
+        fn issue1622_an_older_save_goes_on_in_the_middle_of_a_graveyard_order() {
+            for me in SEATS {
+                for face_down in [true, false] {
+                    let by = me.opponent();
+                    let question = ask(me, by, BOMBARDMENT, face_down);
+                    assert!(!text(&question.state).contains(WRITTEN));
+                    let left = life(&question.state, by) - 1;
+                    question.both_orders(false, |game| {
+                        assert_eq!(life(game, by), left, "one damage");
+                        let source = game.objects.get(question.source);
+                        assert_eq!(source.zone, Zone::Battlefield);
+                    });
+
+                    // The comparison is as strict as before: a mark that the
+                    // replay doesn't write stops the game.
+                    let mut edited = question.state.clone();
+                    let v4 = &mut edited.stack.last_mut().unwrap().v4;
+                    v4.paid_cost_refs[0].face_down_v1 = FaceDownPaidV1(true);
+                    let paid = v4.paid_cost_refs[0];
+                    v4.bombardment_lki_v1.0.as_mut().unwrap().cost = paid;
+                    stops(&edited);
+                }
+            }
+        }
+
+        /// The two other costs in registered Premodern decks that sacrifice any
+        /// creature for something on the stack. Neither reads its mana value.
+        /// Cabal Therapy is a sorcery, so there the Auras are the caster's own.
+        #[test]
+        fn issue1622_other_premodern_sacrifices_are_not_marked() {
+            for me in SEATS {
+                for face_down in [true, false] {
+                    for (name, by, gained) in [(MARKET, me.opponent(), 1), (THERAPY, me, 0)] {
+                        let question = ask(me, by, name, face_down);
+                        assert!(!text(&question.state).contains(WRITTEN));
+                        let expected = life(&question.state, me) + gained;
+                        question.both_orders(false, |game| {
+                            assert_eq!(life(game, me), expected, "{name}");
+                        });
+                    }
+                }
+            }
+        }
+
+        /// Reckoner's Bargain does read the mana value. Its mark is in the save
+        /// too, and the replay writes the same one. This card is in no
+        /// registered Premodern deck.
+        #[test]
+        fn issue1622_a_reader_keeps_its_mark_through_a_graveyard_order() {
+            for me in SEATS {
+                for face_down in [true, false] {
+                    let question = ask(me, me.opponent(), BARGAIN, face_down);
+                    assert_eq!(text(&question.state).contains(WRITTEN), face_down);
+                    let printed =
+                        crate::card_def::CARD_DEFS[usize::from(def(VIGILANTE))].mana_value;
+                    let gained = if face_down { 0 } else { i32::from(printed) };
+                    let expected = life(&question.state, me) + gained;
+                    question.both_orders(face_down, |game| {
+                        assert_eq!(life(game, me), expected);
+                    });
+                    if face_down {
+                        stops(&unmarked(&question.state));
+                    }
+                }
+            }
         }
     }
 }

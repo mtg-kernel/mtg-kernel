@@ -44459,7 +44459,12 @@ fn finalize_owned_cast_in_scope(
     );
     paid_cost_refs.extend(chosen_creature_cost);
     // No spell's cost exiles a permanent.
-    face_down.mark_payments(state, &[], &mut paid_cost_refs);
+    face_down.mark_payments(
+        state,
+        || cast_effect(def, cast_method, pending.mode_chosen.unwrap_or(0)),
+        &[],
+        &mut paid_cost_refs,
+    );
     let selected_target_spec = if cast_method == CastMethodV4::Omen {
         if let Some(adventure) = supported_adventure(def) {
             adventure.target_spec
@@ -45545,20 +45550,26 @@ impl FaceDownPayersV1 {
         }
     }
 
-    /// Marks each payment that is one of these stays, sacrificed by this cost
-    /// or among the stays it says to exile (`exiled`), and recorded right after
-    /// the move that ended the stay. A tapped, returned or later moved
-    /// permanent isn't marked. Being in exile alone proves nothing: a
-    /// replacement can exile what a cost returns.
+    /// Marks each payment that is one of these stays and was recorded right
+    /// after the move that ended the stay, in two cases. The cost sacrificed
+    /// it, and what the cost was paid for (`paid_for`) reads a paid mana value
+    /// ([`reads_paid_mana_value`]). Or it is among the stays the cost says to
+    /// exile (`exiled`), whatever that was paid for. A tapped, returned or
+    /// later moved permanent isn't marked. Being in exile alone proves nothing:
+    /// a replacement can exile what a cost returns.
     fn mark_payments(
         &self,
         state: &GameState,
+        paid_for: impl FnOnce() -> Option<EffectOp>,
         exiled: &[ObjectLinkV4],
         paid_cost_refs: &mut [PaidCostRefV4],
     ) {
         if self.stays.is_empty() {
             return;
         }
+        // A new reader of a paid mana value has to be added to
+        // `reads_paid_mana_value`, or it reads the printed card again.
+        let marks_sacrifices = paid_for().is_some_and(|effect| reads_paid_mana_value(&effect));
         for paid in paid_cost_refs {
             let Some(stay) = self.stays.iter().find(|stay| {
                 stay.object == paid.object
@@ -45578,11 +45589,68 @@ impl FaceDownPayersV1 {
                     })
             };
             if (paid.zone == Zone::Exile && exiled.contains(stay))
-                || (sacrifice_destination(paid.zone) && sacrificed())
+                || (marks_sacrifices && sacrifice_destination(paid.zone) && sacrificed())
             {
                 paid.face_down_v1 = crate::state::FaceDownPaidV1(true);
             }
         }
+    }
+}
+
+/// Whether this effect, or any part of it, reads the mana value of a permanent
+/// that was sacrificed to pay for it.
+fn reads_paid_mana_value(op: &EffectOp) -> bool {
+    use crate::eternal_cards_v1::EternalOpV1;
+    use crate::eternal_e9b_v1::E9bOpV1;
+    use crate::eternal_legacy_e9a_v1::E9aOpV1;
+    use crate::standard_cards_v1::StandardOpV1;
+    match op {
+        // The readers: Reckoner's Bargain, Repurposing Bay, Broadside
+        // Bombardiers and Oswald Fiddlebender.
+        EffectOp::GainLifeEqualToPaidCostManaValue { .. }
+        | EffectOp::StandardV1(
+            StandardOpV1::SearchArtifactWithManaValueOneMoreThanSacrificed
+            | StandardOpV1::EternalV1(
+                EternalOpV1::E9aV1(E9aOpV1::BombardiersBoastV1)
+                | EternalOpV1::E9bV1(E9bOpV1::OswaldSearchV1),
+            ),
+        ) => true,
+        // Every effect that carries another one.
+        EffectOp::Sequence(ops) | EffectOp::Choice { options: ops, .. } => {
+            ops.iter().any(reads_paid_mana_value)
+        }
+        EffectOp::Conditional { then, else_, .. } => {
+            reads_paid_mana_value(then) || reads_paid_mana_value(else_)
+        }
+        EffectOp::MayPayCostThen {
+            then, otherwise, ..
+        } => reads_paid_mana_value(then) || otherwise.as_deref().is_some_and(reads_paid_mana_value),
+        EffectOp::MayExileFromPlayersGraveyardMatchingThen { then, .. }
+        | EffectOp::MayPayManaThen { then, .. }
+        | EffectOp::LookAtTopMayRevealThen { then, .. }
+        | EffectOp::BindEntrantOutgrowsSourceThen { then }
+        | EffectOp::IfEntrantOutgrowsSourceThen { then, .. }
+        | EffectOp::MayDiscardCardOtherwiseV1 { unpaid: then, .. }
+        | EffectOp::MaySacrificeNonlandOtherwiseV1 { unpaid: then, .. } => {
+            reads_paid_mana_value(then)
+        }
+        _ => false,
+    }
+}
+
+/// The effect of a spell that is being cast, in the form and mode it was cast
+/// with: what its resolution will run.
+fn cast_effect(
+    def: &card_def::CardDef,
+    cast_method: CastMethodV4,
+    mode_chosen: u8,
+) -> Option<EffectOp> {
+    if cast_method == CastMethodV4::Omen {
+        supported_adventure(def)
+            .map(|adventure| (adventure.effect)())
+            .or_else(|| supported_omen(def).map(|omen| (omen.effect)()))
+    } else {
+        def.printed_mode_effect(mode_chosen)
     }
 }
 
@@ -45731,9 +45799,12 @@ fn push_paid_activation_in_scope(
         .map(|object| PaidCostRefV4::capture(state, object))
         .collect();
     let exiled = exiled_by_activation_cost(&pending, &frozen);
-    frozen
-        .face_down
-        .mark_payments(state, &exiled, &mut paid_cost_refs);
+    frozen.face_down.mark_payments(
+        state,
+        || Some((frozen.ability.effect)()),
+        &exiled,
+        &mut paid_cost_refs,
+    );
     // Station counts the tapped creature's power as the ability resolves, or
     // as it last existed on the battlefield (702.184a and its rulings): the
     // record is refreshed as last-known information if the creature leaves.
