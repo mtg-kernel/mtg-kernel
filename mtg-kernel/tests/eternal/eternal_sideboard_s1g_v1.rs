@@ -1273,9 +1273,10 @@ mod phasing {
     }
 
     /// Sol Ring becomes a copy of Alpine Moon until end of turn and phases out.
-    /// It returns as Sol Ring. The game asks for a name when a permanent becomes
-    /// a copy (#1715). It still does for a later copy, which doesn't get the
-    /// name that was chosen for the earlier one.
+    /// It returns as Sol Ring. A later copy doesn't get the old name, because its
+    /// abilities aren't linked to that choice (607.5). The game asks for a name
+    /// again, as before. By the rules a permanent that becomes a copy without
+    /// entering has no name to choose (607.5a, #1715).
     #[test]
     fn issue1542_a_later_copy_of_alpine_moon_does_not_take_the_old_name() {
         for owner in SEATS {
