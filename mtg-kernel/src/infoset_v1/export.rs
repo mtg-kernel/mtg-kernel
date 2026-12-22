@@ -1243,6 +1243,8 @@ fn export_versioned(
             "Eternal opening actions are unavailable in this infoset export",
         ));
     }
+    // An entry's `original_sha256` covers the whole game, hidden cards
+    // included, and stays in the history. Blank it before lifting this refusal.
     if crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_successor(state) {
         return Err(refuse(
             RefusalCodeV1::R3,
@@ -2646,6 +2648,8 @@ fn export_versioned(
         out.land_entries_this_turn_v1 = None;
     }
     crate::effect::refresh_binding_fingerprints_v1(&mut out);
+    crate::eternal_cards_v1::owned_draws_v1::row_hashes::rebuild_v1(state, &mut out)
+        .map_err(|error| refuse(RefusalCodeV1::R2, error))?;
     static_assertions(&out, &handles, v)?;
     // Lead ruling 19: every other test passed, so the reveal-triggered rule
     // is the sole refusing test: ineligible by definition, not C5.

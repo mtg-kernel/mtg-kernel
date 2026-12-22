@@ -1,4 +1,5 @@
 //! The paid physical Bonder activation owns both APNAP draw instructions.
+use super::row_hashes::{rebuilt, WorldsV1};
 use super::{
     completed_attempts, has_started, record, start_instruction, InstructionV1, JournalV1, SourceV1,
     StartedV1,
@@ -108,6 +109,35 @@ fn recipe(item: &StackItem) -> Option<AbilitySourceContractV4> {
 
 fn fingerprint(item: &StackItem) -> Option<[u8; 32]> {
     Some(Sha256::digest(serde_json::to_vec(item).ok()?).into())
+}
+
+/// `selected` reads the row's hash while the ability waits, and the copy
+/// record's only as long as the Ornament hasn't left either.
+pub(super) fn rebuild_hashes(
+    worlds: &WorldsV1,
+    paid: &PaidV1,
+    new: &mut PaidV1,
+) -> Result<(), String> {
+    let waiting = worlds.waiting(paid.item);
+    new.stack_sha256 = match waiting {
+        Some(waiting) => rebuilt(paid.stack_sha256, waiting.map(fingerprint))?,
+        None => [0; 32],
+    };
+    let left = |source: AbilitySourceContractV4| {
+        let live = worlds.native.objects.try_get(source.source);
+        live.is_none_or(|live| live.zone_change_count > source.zone_change_count)
+    };
+    if let OriginalSourceV1::Metamorph { copy_sha256, .. } = &mut new.original {
+        if waiting.is_none() || left(paid.source) {
+            *copy_sha256 = [0; 32];
+        } else if original_source(worlds.native, paid.source) == Some(paid.original) {
+            new.original = original_source(worlds.out, new.source)
+                .ok_or("an exported Ornament lost its copy record")?;
+        } else {
+            return Err("a copied Ornament no longer fits its stored hash".into());
+        }
+    }
+    Ok(())
 }
 
 /// Called only after the actual activation has paid and published its stack row.
