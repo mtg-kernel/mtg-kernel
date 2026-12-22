@@ -472,6 +472,44 @@ fn issue1724_paying_for_ward_does_not_name_the_face_down_creature() {
     });
 }
 
+/// Viridian Longbow's ability stands after the printed ones: index 0 on an
+/// Island, 1 on a Mogg Fanatic. Only a player who may look gets the index.
+#[test]
+fn issue1724_a_granted_ability_does_not_count_the_hidden_cards_own() {
+    check(&["Island", "Mogg Fanatic"], |blind, card| {
+        let looker = blind.opponent();
+        let mut play = manifested(blind, card);
+        let bow = play.put(looker, "Viridian Longbow", Zone::Battlefield);
+        play.reach_main_phase(looker);
+        play.mana(looker, &[(ManaColor::C, 3)]);
+        play.act(Action::ActivateAbility(bow, 0));
+        play.aim(Target::Object(play.card));
+        play.settle(looker);
+        let index = u8::from(card == "Mogg Fanatic");
+        let Decision::CastSpellOrPass {
+            activatable_abilities,
+            ..
+        } = play.next()
+        else {
+            panic!("expected priority");
+        };
+        assert!(
+            activatable_abilities.contains(&(play.card, index)),
+            "{activatable_abilities:?}"
+        );
+        play.act(Action::ActivateAbility(play.card, index));
+        play.look("aiming the granted ability", looker, true);
+        play.aim(Target::Player(blind));
+        play.look_both("the granted ability on the stack", (looker, true), false);
+        let item = play.state.stack.last().unwrap();
+        assert_eq!(
+            stack_rule_sub(&play.state, looker, item),
+            format!("{card}#activated{index}")
+        );
+        play
+    });
+}
+
 #[test]
 fn issue1724_an_attacking_manifested_creature_looks_the_same_to_the_opponent() {
     check(&["Island", "Lotus Petal"], |blind, card| {
@@ -593,10 +631,11 @@ fn issue1724_a_foretold_card_looks_the_same_to_the_opponent() {
     });
 }
 
-/// Here the owner is the player who may not look.
+/// Here the owner is the player who may not look. The full run finds this
+/// test by `popular_`.
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
-fn issue1724_a_card_taken_by_outrageous_robbery_looks_the_same_to_its_owner() {
+fn issue1724_popular_a_card_taken_by_outrageous_robbery_looks_the_same_to_its_owner() {
     check(&["Island", "Lotus Petal"], |blind, card| {
         let looker = blind.opponent();
         let mut play = Play::new(looker);

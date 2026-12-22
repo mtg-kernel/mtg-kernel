@@ -695,6 +695,16 @@ fn seen_source_name<'a>(state: &'a GameState, viewer: PlayerId, item: &StackItem
     hidden_source_name(state, viewer, item).unwrap_or_else(|| card_name(state, item.source))
 }
 
+/// The name of an activated ability. A granted ability's index counts the
+/// printed abilities before it, so a hidden card's index is left out.
+fn activated_sub(name: &str, index: u8, hidden: bool) -> String {
+    if hidden {
+        format!("{name}#activated")
+    } else {
+        format!("{name}#activated{index}")
+    }
+}
+
 /// The substitute for the rules text of the ability an object is using now
 /// (XMage `source.getRule()`): `card#spell`, `card#activated i`,
 /// `card#triggered`, by what the kernel has pending or on the stack.
@@ -706,7 +716,8 @@ fn rule_sub(state: &GameState, viewer: PlayerId, id: ObjectId) -> String {
         .as_ref()
         .filter(|a| a.source == id)
     {
-        return format!("{name}#activated{}", a.ability_index);
+        let hidden = hidden_name(state, viewer, id).is_some();
+        return activated_sub(name, a.ability_index, hidden);
     }
     if state
         .engine
@@ -733,9 +744,10 @@ fn stack_rule_sub(state: &GameState, viewer: PlayerId, item: &StackItem) -> Stri
     let name = seen_source_name(state, viewer, item);
     match item.kind {
         StackItemKind::Spell => format!("{name}#spell"),
-        StackItemKind::ActivatedAbility => format!(
-            "{name}#activated{}",
-            item.v4.activated_ability_index.unwrap_or(0)
+        StackItemKind::ActivatedAbility => activated_sub(
+            name,
+            item.v4.activated_ability_index.unwrap_or(0),
+            hidden_source_name(state, viewer, item).is_some(),
         ),
         StackItemKind::TriggeredAbility => format!("{name}#triggered"),
         StackItemKind::MadnessOffer => format!("{name}#madness"),
