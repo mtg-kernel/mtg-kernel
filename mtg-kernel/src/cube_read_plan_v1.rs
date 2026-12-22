@@ -8995,6 +8995,8 @@ pub fn accept_plan_execution(
     Ok(receipt)
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod hand_rule_tests;
 #[cfg(test)]
 mod m5_a2_api_tests;
 #[cfg(test)]

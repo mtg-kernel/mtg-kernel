@@ -365,7 +365,7 @@ fn a3_write_conformance_plan_trees() {
 }
 
 /// A store tree as `{"files": {path: text}, "dirs": [empty folders]}`.
-fn dump_tree(root: &Path) -> Value {
+pub(super) fn dump_tree(root: &Path) -> Value {
     fn walk(
         root: &Path,
         dir: &Path,
