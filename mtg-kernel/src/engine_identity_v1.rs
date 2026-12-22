@@ -18,6 +18,14 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 94 makes day and night follow the turn that was really taken last, not a
+/// turn skipped with Time Vault. Daybound permanents turn over before Winter
+/// Orb or Winter Moon asks for a land and as they phase in, and what triggers
+/// then waits for the upkeep (#1559). Lotus Petal makes mana only while it is
+/// untapped and not a summoning-sick creature, so the menu no longer offers
+/// it otherwise (#1618). In builds with the Eternal cards, Skateboard no
+/// longer taps a tapped permanent again (#1490).
+///
 /// 93 changes two things in builds with the Eternal cards. The waiting copy
 /// trigger of Chandra, Hope's Beacon now follows its spell: the copy gets the
 /// last targets that Misdirection or Commandeer gave the spell, even if the
@@ -340,7 +348,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 93;
+pub const ENGINE_RULES_VERSION_V1: u32 = 94;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
