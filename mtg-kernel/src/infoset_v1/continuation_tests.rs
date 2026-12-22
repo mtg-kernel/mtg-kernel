@@ -3069,6 +3069,111 @@ mod copied_permanent {
         rows.push(format!("ROW {label} fails: {}", text.replace('\n', " | ")));
     }
 
+    /// For hosted runs only, not for a pull request: other records with an
+    /// object and a number, in games that get there by legal plays.
+    #[test]
+    fn rows1560_of_other_records_in_play() {
+        let me = PlayerId::P0;
+        let elves = "Llanowar Elves";
+        let note = |rows: &mut Vec<String>, at: &str, state: &GameState, lists: &[Vec<u16>; 2]| {
+            let mut results = std::collections::BTreeSet::new();
+            for viewer in BOTH {
+                let input = token_input(state, viewer, lists);
+                for (_, export) in EXPORT_MODES {
+                    results.insert(match export(&input) {
+                        Ok(_) => "exports".to_string(),
+                        Err(error) => random::refusal(&error, &input),
+                    });
+                }
+            }
+            rows.push(format!("ROW {at}: {results:?}"));
+        };
+        let mut rows = Vec::new();
+        add_rows(&mut rows, "Night Nurse", |rows| {
+            // The first five cards are drawn. Night Nurse stays in the library.
+            let nurse = "Night Nurse, Healer of Heroes";
+            let mine = [elves, "Forest", "Forest", "Forest", "Forest", nurse];
+            let (mut state, lists) = deal(me, &mine, &["Lightning Bolt"]);
+            let target = in_hand(&state, me, elves);
+            put(&mut state, target, Zone::Battlefield);
+            settle(&mut state, &[]);
+            note(rows, "Night Nurse in the library", &state, &lists);
+            reply_until(&mut state, &[], |state| {
+                state.priority_player == me.opponent()
+            });
+            let bolt = in_hand(&state, me.opponent(), "Lightning Bolt");
+            let red = [(ManaColor::R, 1)];
+            cast(&mut state, me.opponent(), bolt, &red, &[target]);
+            assert_eq!(state.objects.get(target).zone, Zone::Graveyard);
+            note(rows, "the same, a creature died", &state, &lists);
+            pass_turns(&mut state, 2, &[]);
+            note(rows, "the same, two turns later", &state, &lists);
+        });
+        add_rows(&mut rows, "Stormchaser's Talent", |rows| {
+            let talent = "Stormchaser's Talent";
+            let (mut state, lists) = deal(me, &[talent], &["Lightning Bolt"]);
+            let talent = in_hand(&state, me, talent);
+            cast(&mut state, me, talent, &[(ManaColor::U, 1)], &[]);
+            note(rows, "Stormchaser's Talent, level 1", &state, &lists);
+            let level = [(ManaColor::U, 1), (ManaColor::C, 3)];
+            activate(&mut state, me, talent, &level, &[]);
+            note(rows, "Stormchaser's Talent, level 2", &state, &lists);
+            put(&mut state, talent, Zone::Graveyard);
+            pass_turns(&mut state, 2, &[]);
+            note(rows, "the same, two turns after it left", &state, &lists);
+        });
+        add_rows(&mut rows, "Smuggler's Copter", |rows| {
+            let copter = "Smuggler's Copter";
+            let (mut state, lists) = deal(me, &[copter, elves], &["Lightning Bolt"]);
+            let cards = [copter, elves].map(|name| in_hand(&state, me, name));
+            for card in cards {
+                put(&mut state, card, Zone::Battlefield);
+            }
+            settle(&mut state, &[]);
+            note(rows, "Smuggler's Copter", &state, &lists);
+            activate(&mut state, me, cards[0], &[], &cards[1..]);
+            note(rows, "Smuggler's Copter, crewed", &state, &lists);
+            pass_turns(&mut state, 1, &[]);
+            note(rows, "the same, one turn later", &state, &lists);
+        });
+        add_rows(&mut rows, "Six", |rows| {
+            let (mut state, lists) = deal(me, &["Six", elves], &["Lightning Bolt"]);
+            let [six, card, land] = ["Six", elves, "Forest"].map(|name| in_hand(&state, me, name));
+            put(&mut state, six, Zone::Battlefield);
+            put(&mut state, card, Zone::Graveyard);
+            settle(&mut state, &[]);
+            note(rows, "Six", &state, &lists);
+            float(&mut state, me, &[(ManaColor::G, 1)]);
+            act(&mut state, Action::CastSpell(card)).unwrap();
+            advance_until_decision(&mut state);
+            act(&mut state, Action::ChooseCostTarget(land)).unwrap();
+            settle(&mut state, &[]);
+            assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
+            note(rows, "Six, a card was cast with retrace", &state, &lists);
+            pass_turns(&mut state, 2, &[]);
+            note(rows, "the same, two turns later", &state, &lists);
+        });
+        add_rows(&mut rows, "Unearth", |rows| {
+            let (mut state, lists) = deal(me, &["Unearth"], &["Lightning Bolt"]);
+            let unearth = in_hand(&state, me, "Unearth");
+            activate(&mut state, me, unearth, &TWO, &[]);
+            assert_eq!(state.objects.get(unearth).zone, Zone::Graveyard);
+            note(rows, "Unearth was cycled", &state, &lists);
+            pass_turns(&mut state, 1, &[]);
+            note(rows, "the same, one turn later", &state, &lists);
+        });
+        add_rows(&mut rows, "Brainstorm", |rows| {
+            let (mut state, lists) = deal(me, &["Brainstorm"], &["Lightning Bolt"]);
+            let brainstorm = in_hand(&state, me, "Brainstorm");
+            let hand = state.players[me.index()].hand.clone();
+            cast(&mut state, me, brainstorm, &[(ManaColor::U, 1)], &hand[1..]);
+            note(rows, "Brainstorm has resolved", &state, &lists);
+            pass_turns(&mut state, 1, &[]);
+            note(rows, "the same, one turn later", &state, &lists);
+        });
+        panic!("\n{}", rows.join("\n"));
+    }
+
     /// For hosted runs only, not for a pull request: which cards keep a
     /// record that names them in a hand, so that the opponent's exports
     /// refuse? In some rows the card was a copy.
