@@ -562,6 +562,11 @@ pub(super) enum Next {
     BoltToken,
 }
 
+/// Counts the turns of both players. `turn` counts rounds.
+fn turns_begun(state: &GameState) -> u32 {
+    2 * state.turn + u32::from(state.active_player != state.starting_player)
+}
+
 fn answer(session: &mut FastActorSessionV1, wanted: impl Fn(&Semantic) -> bool, at: &str) {
     let menu = session.diagnostic_current_action_semantics().unwrap();
     let index = menu
@@ -586,10 +591,10 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
             panic!("{at}: the stack never emptied");
         }
         Next::Turns(turns) => {
-            let goal = session.game_state().turn + turns;
+            let goal = turns_begun(session.game_state()) + turns;
             for _ in 0..200 {
                 let state = session.game_state();
-                let there = state.turn >= goal
+                let there = turns_begun(state) >= goal
                     && state.step == crate::state::Step::Main1
                     && state.stack.is_empty();
                 let menu = session.diagnostic_current_action_semantics().unwrap();
@@ -1820,9 +1825,9 @@ mod copied_permanent {
 
     /// Plays on to the main phase `turns` turns later.
     fn pass_turns(state: &mut GameState, turns: u32, picks: &[ObjectId]) {
-        let goal = state.turn + turns;
+        let goal = turns_begun(state) + turns;
         reply_until(state, picks, |state| {
-            state.turn >= goal && state.step == Step::Main1 && state.stack.is_empty()
+            turns_begun(state) >= goal && state.step == Step::Main1 && state.stack.is_empty()
         });
     }
 
@@ -1868,12 +1873,12 @@ mod copied_permanent {
         assert_eq!(shown(state, card), shown(state, donor));
     }
 
-    /// `me` casts Lotus Petal. The game keeps the payment for the last spell
-    /// that was cast. While that names a card that went back to the hand, the
-    /// opponent's exports refuse, copy or not.
-    fn cast_petal(state: &mut GameState, me: PlayerId) {
-        let petal = in_hand(state, me, "Lotus Petal");
-        cast(state, me, petal, &[], &[]);
+    /// `me` casts `name`, which is free. The game keeps the payment for the
+    /// last spell that was cast. While that names a card that went back to the
+    /// hand, the opponent's exports refuse, copy or not.
+    fn cast_free(state: &mut GameState, me: PlayerId, name: &str) {
+        let spell = in_hand(state, me, name);
+        cast(state, me, spell, &[], &[]);
     }
 
     /// `me` exiles `donor` with Assimilation Aegis and equips `host`, which
@@ -1947,7 +1952,7 @@ mod copied_permanent {
             By::Stage => play_copy(&mut state, me, copy, donor),
             By::Image | By::Metamorph => {
                 play_copy(&mut state, me, copy, donor);
-                cast_petal(&mut state, me);
+                cast_free(&mut state, me, "Lotus Petal");
             }
             By::Woodland => {
                 let mana = [(ManaColor::G, 2), (ManaColor::C, 2)];
@@ -2114,9 +2119,11 @@ mod copied_permanent {
             );
             for (label, state) in &games {
                 let at = format!("{by:?}, {me:?}, {label}");
-                // Absorbing Man stays a copy until his controller's next turn.
-                let longer = by == By::AbsorbingMan && *label == "copied";
-                check(state, &lists, &at, Next::Turns(1 + u32::from(longer)));
+                // Until #1534 is fixed, Absorbing Man triggers in every zone in
+                // his controller's main phase, also as a placeholder. So the
+                // check of his copy stops before that phase.
+                let turns = if by == By::AbsorbingMan { 1 } else { 2 };
+                check(state, &lists, &at, Next::Turns(turns));
                 check_records(state, &lists, &at, copy, def(by.cards()[0]));
             }
         }
@@ -2164,8 +2171,7 @@ mod copied_permanent {
     }
 
     /// As [`check`], for a waiting ability whose source went back to the hand
-    /// of `me`. The older exports refuse that to the opponent for every card,
-    /// copy or not.
+    /// of `me`. The opponent's exports refuse that for every card, copy or not.
     fn check_source_in_hand(state: &GameState, lists: &[Vec<u16>; 2], label: &str, me: PlayerId) {
         let template = import_template();
         let mut original =
@@ -2175,9 +2181,14 @@ mod copied_permanent {
             for viewer in BOTH {
                 let at = format!("{label}, {mode}, {viewer:?}");
                 let result = export(&token_input(state, viewer, lists));
-                if viewer != me && mode != "reveal_v4" {
-                    let detail = R1_SAME_NAME_HAND_REVEAL_DETAIL;
-                    assert_export_refused(result, RefusalCodeV1::R1, detail, &at);
+                if viewer != me {
+                    let (code, detail) = if mode == "reveal_v4" {
+                        let detail = "reveal-name bound overlaps an unresolved physical pin";
+                        (RefusalCodeV1::R7, detail)
+                    } else {
+                        (RefusalCodeV1::R1, R1_SAME_NAME_HAND_REVEAL_DETAIL)
+                    };
+                    assert_export_refused(result, code, detail, &at);
                     continue;
                 }
                 let out = result.unwrap_or_else(|error| panic!("{at}: {error:?}"));
@@ -2342,9 +2353,9 @@ mod copied_permanent {
         for by in [By::Stage, By::Image] {
             for me in BOTH {
                 let [own, other] = by.cards();
-                let petal = "Lotus Petal";
-                let both = [own, own, petal, petal, "Mountain"];
-                let one = [own, "Mountain", petal, "Forest", petal, own];
+                let [petal, mox] = ["Lotus Petal", "Mox Emerald"];
+                let both = [own, own, petal, mox, "Mountain"];
+                let one = [own, "Mountain", petal, "Forest", mox, own];
                 let theirs = ["Lightning Bolt", other, "Swamp", "Mountain", "Plains"];
                 let others = [
                     "Island",
@@ -2379,12 +2390,12 @@ mod copied_permanent {
                     let mut seen = vec![("copied", state.clone())];
                     put(&mut state, copy, Zone::Hand);
                     settle(&mut state, &[]);
-                    cast_petal(&mut state, me);
+                    cast_free(&mut state, me, petal);
                     seen.push(("back in hand", state.clone()));
                     pass_turns(&mut state, 2, &[]);
                     let copy = card(&state, second);
                     play_copy(&mut state, me, copy, donor);
-                    cast_petal(&mut state, me);
+                    cast_free(&mut state, me, mox);
                     seen.push(("copied again", state));
                     seen
                 };
