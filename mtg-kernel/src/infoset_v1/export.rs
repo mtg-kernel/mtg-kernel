@@ -3105,9 +3105,12 @@ const HISTORY_RECORDS_V1: &[&str] = &[
 
 /// Records of what a permanent was on the battlefield, inside state that is
 /// otherwise live. They stay when it leaves, so they are history-like too.
-const COPY_RECORDS_V1: [(&str, &str); 2] = [
+/// So does the last one, the colors of mana spent on a Phyrexian Metamorph
+/// (it may copy a sunburst artifact). A game without a copy keeps that live.
+const COPY_RECORDS_V1: [(&str, &str); 3] = [
     ("/standard_v1/copied_card_defs", "copied_card_defs"),
     ("/eternal_v1/e7a/stage_hosts", "stage_hosts"),
+    ("/eternal_v1/lurrus/colors_spent", "colors_spent"),
 ];
 
 /// Fields rebuilt by the export instead of rewritten.
@@ -3119,7 +3122,9 @@ fn rewrite_state(
     ts: &mut dyn FnMut(u64) -> Option<u64>,
 ) -> Result<(), ExportErrorV1> {
     let copy_record = ClassV1::Record(copy_record_v1(tagged));
-    let copies = COPY_RECORDS_V1.map(|(path, _)| tagged.pointer_mut(path).map(Value::take));
+    let copied = tagged.pointer(COPY_RECORDS_V1[0].0).is_some();
+    let copies = COPY_RECORDS_V1
+        .map(|(path, _)| tagged.pointer_mut(path).filter(|_| copied).map(Value::take));
     let map = tagged
         .as_object_mut()
         .ok_or_else(|| refuse(RefusalCodeV1::R2, "state shape"))?;
