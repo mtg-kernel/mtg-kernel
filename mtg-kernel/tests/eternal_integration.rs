@@ -105,6 +105,8 @@ mod eternal_moon_payment_v1;
 mod eternal_opening_v1;
 #[path = "eternal/eternal_outside_game_v1.rs"]
 mod eternal_outside_game_v1;
+#[path = "eternal/eternal_paid_mana_room_v1.rs"]
+mod eternal_paid_mana_room_v1;
 #[path = "eternal/eternal_pauper_e1_v1.rs"]
 mod eternal_pauper_e1_v1;
 #[path = "eternal/eternal_pauper_e6a_v1.rs"]

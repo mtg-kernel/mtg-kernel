@@ -809,3 +809,42 @@ fn issue1619_an_echo_payment_spends_floating_green_to_make_room() {
         }
     }
 }
+
+/// A creature that is tapped for a paid ability stays, and the Cub adds {G}
+/// for it too. Its {1} makes room in the same way (#1661).
+#[test]
+fn issue1661_a_paid_tap_makes_room_for_the_cubs_green() {
+    let (green, colorless) = (ManaColor::G, ManaColor::C);
+    for name in ["Prophetic Prism", "Giant's Boulder"] {
+        for mut game in games() {
+            game.put(CUB, Zone::Battlefield);
+            let rock = game.put(name, Zone::Battlefield);
+            game.animate(rock);
+            for (floating, color, left) in [
+                (100, green, Some((102, 0))),
+                (254, ManaColor::W, Some((255, 0))),
+                (254, green, Some((255, 1))),
+                (255, ManaColor::W, Some((255, 1))),
+                (255, green, None),
+            ] {
+                game.set_mana(game.player, &[(green, floating), (colorless, 1)]);
+                let label = format!("{name}, {floating} green, {color:?}, {}", game.label());
+                let action = Action::ActivateManaAbilityChoice(rock, color);
+                assert_eq!(game.taps(rock).contains(&action), left.is_some(), "{label}");
+                let Some((green_left, colorless_left)) = left else {
+                    game.refuse(action);
+                    continue;
+                };
+                let mut copy = game.copy();
+                copy.act(action);
+                let mut expected = pool(&[(green, green_left), (colorless, colorless_left)]);
+                if color != green {
+                    expected[color.pool_index()] = 1;
+                }
+                assert_eq!(copy.mana(), expected, "{label}");
+                assert!(copy.state.objects.get(rock).tapped, "{label}");
+                copy.next();
+            }
+        }
+    }
+}
