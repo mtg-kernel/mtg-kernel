@@ -1006,11 +1006,11 @@ fn main() -> ExitCode {
         }
     }
     if let [flag, path, interval] = argv.as_slice() {
-        if flag == d9::D9_FLAG {
+        if let Some(rule) = d9::d9_worker(flag) {
             return match interval
                 .parse()
                 .map_err(|e| format!("{e}"))
-                .and_then(|ms| d9::run_d9_worker(path.into(), Duration::from_millis(ms)))
+                .and_then(|ms| d9::run_d9_worker(path.into(), Duration::from_millis(ms), rule))
             {
                 Ok(()) => ExitCode::SUCCESS,
                 Err(e) => {
