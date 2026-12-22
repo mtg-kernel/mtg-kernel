@@ -476,7 +476,7 @@ pub(super) fn validate_idle(
     }
     validate_native_progress(
         state,
-        &pending.ctx,
+        pending,
         ProgressV1 {
             started_at,
             completed: attempts,
