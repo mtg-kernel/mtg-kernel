@@ -4,7 +4,7 @@ use super::*;
 use mtg_kernel::card_def::{mana_colors_mask, Keywords, TargetSpec};
 use ManaColor::{B, G, R, U, W};
 
-fn main_phase(player: PlayerId) -> GameState {
+pub(super) fn main_phase(player: PlayerId) -> GameState {
     let mut state = islands();
     if player == P1 {
         opponents_main_phase(&mut state);
