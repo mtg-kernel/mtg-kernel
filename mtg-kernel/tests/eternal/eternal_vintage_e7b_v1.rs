@@ -1723,6 +1723,380 @@ fn own_weather_the_storm_copy_belongs_to_its_owner_and_controller() {
     assert!(!held, "a copy that left the stack is in no zone");
 }
 
+// ---- Pilfered Storm copies: either caster, saved games, both views (#1216) ------
+
+/// What a Storm copy waiting on the stack says about itself: its owner on
+/// the object and on its stack row's source contract; its controller on the
+/// object, on that contract and on the row; its parent with the parent's
+/// owner and controller; and its targets.
+#[derive(Debug, PartialEq)]
+struct Issue1216Copy {
+    copy: ObjectId,
+    stack_item_id: StackItemId,
+    owners: [PlayerId; 2],
+    controllers: [PlayerId; 3],
+    parent: (ObjectId, PlayerId, PlayerId),
+    targets: Vec<Target>,
+    target_contracts: Vec<StackTargetContractV4>,
+}
+
+/// The copies on the stack, in stack order.
+fn issue1216_copies(state: &GameState) -> Vec<Issue1216Copy> {
+    state
+        .stack
+        .iter()
+        .filter(|item| item.is_copy)
+        .map(|item| {
+            let object = state.objects.get(item.source);
+            let contract = item.v4.source_contract.expect("the copy's source contract");
+            let origin = object
+                .spell_copy_origin
+                .expect("a Storm copy records its parent");
+            Issue1216Copy {
+                copy: item.source,
+                stack_item_id: item.v4.stack_item_id,
+                owners: [object.owner, contract.owner],
+                controllers: [object.controller, contract.controller, item.controller],
+                parent: (origin.parent, origin.parent_owner, origin.parent_controller),
+                targets: item.targets.clone(),
+                target_contracts: item.v4.target_contracts.clone(),
+            }
+        })
+        .collect()
+}
+
+/// Every cast, its receipt, and each Storm trigger's placement and batch,
+/// with their history positions, and the spells each player cast this turn.
+fn issue1216_casts(state: &GameState) -> (Vec<(usize, CommittedEvent)>, [u16; 2]) {
+    let casts = state
+        .engine
+        .event_history
+        .iter()
+        .enumerate()
+        .filter(|(_, event)| {
+            matches!(
+                event,
+                CommittedEvent::SpellCast { .. }
+                    | CommittedEvent::PublishedCastIdentityV1 { .. }
+                    | CommittedEvent::StormTriggerPlacedV1 { .. }
+                    | CommittedEvent::StormCopiesCreatedV1 { .. }
+            )
+        })
+        .map(|(at, event)| (at, event.clone()))
+        .collect();
+    let counts = state
+        .players
+        .each_ref()
+        .map(|player| player.spells_cast_this_turn);
+    (casts, counts)
+}
+
+/// The targets of the Storm spell `name`: its owner for Brain Freeze, none
+/// for Weather the Storm.
+fn issue1216_targets(name: &str, owner: PlayerId) -> Vec<Target> {
+    if name == "Brain Freeze" {
+        vec![Target::Player(owner)]
+    } else {
+        Vec::new()
+    }
+}
+
+/// `caster` casts Lotus Petal and dashes Ragavan, whose combat damage exiles
+/// the opponent's Storm spell `name`. `caster` casts that card, and the game
+/// plays on until its two Storm copies wait above it, with Brain Freeze's
+/// copies aimed at the same player again. Returns the game and the card.
+fn issue1216_storm_copies(caster: PlayerId, name: &str) -> (GameState, ObjectId) {
+    let owner = caster.opponent();
+    let mut library = vec![name];
+    library.extend(["Island"; 12]);
+    let mut state = game(&library);
+    state.active_player = caster;
+    state.priority_player = caster;
+    let petal = put(&mut state, caster, "Lotus Petal", Zone::Hand);
+    let ragavan = put(&mut state, caster, "Ragavan, Nimble Pilferer", Zone::Hand);
+    cast(&mut state, petal, &[]);
+    settled(&mut state);
+    pool(&mut state, caster, &[ManaColor::R], 1);
+    cast(&mut state, ragavan, &[]);
+    settle_with(&mut state, |_, decision| match decision {
+        Decision::ChooseCastMode { .. } => Action::ChooseCastMode(CastMode::Alternative),
+        other => first_answer(other),
+    });
+    let spell = state.players[owner.index()].library[0];
+    assert_eq!(name_of(&state, spell), name);
+    attack_with(&mut state, vec![ragavan], |_, _| None);
+    assert_eq!(state.players[owner.index()].life, 18);
+    assert_eq!(zone(&state, spell), Zone::Exile);
+
+    let color = if name == "Brain Freeze" {
+        ManaColor::U
+    } else {
+        ManaColor::G
+    };
+    let targets = issue1216_targets(name, owner);
+    pool(&mut state, caster, &[color], 1);
+    cast(&mut state, spell, &targets);
+    next(&mut state);
+    assert_eq!(mana(&state, caster, color), 0);
+    assert_eq!(mana(&state, caster, ManaColor::C), 0);
+    let object = state.objects.get(spell);
+    assert_eq!(
+        (object.owner, object.controller, object.zone),
+        (owner, caster, Zone::Stack)
+    );
+    assert!(state.engine.event_history.iter().any(|event| matches!(
+        event,
+        CommittedEvent::PublishedCastIdentityV1 { receipt }
+            if receipt.spell == spell
+                && (receipt.owner, receipt.controller) == (owner, caster)
+                && receipt.origin_zone == Zone::Exile
+    )));
+    let [original, storm] = state.stack.as_slice() else {
+        panic!("expected {name} under its Storm trigger");
+    };
+    assert_eq!((original.source, original.controller), (spell, caster));
+    assert_eq!((storm.source, storm.controller), (spell, caster));
+    let trigger = storm.v4.stack_item_id;
+
+    // Only Brain Freeze's copies ask for targets, and they ask `caster`.
+    let choices = 2 * targets.len();
+    let mut prompts = 0;
+    run_until(
+        &mut state,
+        |state| {
+            let finalized = state
+                .engine
+                .event_history
+                .iter()
+                .filter(|event| matches!(event, CommittedEvent::StormCopyTargetsFinalizedV1 { .. }))
+                .count();
+            state.stack.iter().any(|item| item.is_copy)
+                && finalized == choices
+                && state.engine.pending_effect.is_none()
+        },
+        |_, decision| match decision {
+            Decision::ChooseEffectTargets {
+                player,
+                source,
+                legal_targets,
+                can_finish: true,
+                ..
+            } if *player == caster
+                && *source == spell
+                && legal_targets.contains(&Target::Player(owner)) =>
+            {
+                prompts += 1;
+                Some(Action::ChooseEffectTarget(Target::Player(owner)))
+            }
+            Decision::ChooseEffectTargets { .. } => panic!("{decision:?}"),
+            _ => None,
+        },
+    );
+    assert_eq!(prompts, choices, "one target choice for each copy");
+    assert_eq!(state.stack.len(), 3, "two copies above the original");
+    assert_eq!(state.stack[0].source, spell);
+    let (casts, counts) = issue1216_casts(&state);
+    assert_eq!(counts[caster.index()], 3);
+    assert_eq!(counts[owner.index()], 0);
+    let made: Vec<_> = casts
+        .iter()
+        .filter_map(|(_, event)| match event {
+            CommittedEvent::StormCopiesCreatedV1 {
+                trigger, copies, ..
+            } => Some((*trigger, copies.clone())),
+            _ => None,
+        })
+        .collect();
+    let waiting: Vec<_> = issue1216_copies(&state)
+        .iter()
+        .map(|copy| copy.stack_item_id)
+        .collect();
+    assert_eq!(made, [(trigger, waiting)]);
+    (state, spell)
+}
+
+/// Both copies belong to `caster` and are controlled by `caster`, while
+/// their parent `spell` stays the opponent's card.
+fn issue1216_assert_copies_are_the_casters(
+    copies: &[Issue1216Copy],
+    caster: PlayerId,
+    name: &str,
+    spell: ObjectId,
+) {
+    let owner = caster.opponent();
+    let targets = issue1216_targets(name, owner);
+    assert_eq!(copies.len(), 2, "one copy for each earlier spell");
+    for copy in copies {
+        assert_eq!(copy.owners, [caster; 2], "{caster:?} owns each {name} copy");
+        assert_eq!(copy.controllers, [caster; 3]);
+        assert_eq!(copy.parent, (spell, owner, caster));
+        assert_eq!(copy.targets, targets);
+        assert_eq!(
+            copy.target_contracts,
+            vec![StackTargetContractV4::Player(owner); targets.len()]
+        );
+    }
+}
+
+/// The original and both copies resolved: three times 3 life for `caster`,
+/// or nine cards milled. The card is in its owner's graveyard. Each copy
+/// ceased to exist once and is in no zone, and its record keeps its own
+/// owner and its parent's.
+fn issue1216_assert_resolved(
+    state: &GameState,
+    caster: PlayerId,
+    name: &str,
+    spell: ObjectId,
+    copies: &[Issue1216Copy],
+) {
+    let owner = caster.opponent();
+    let (life, library) = if name == "Brain Freeze" {
+        (20, 3)
+    } else {
+        (29, 12)
+    };
+    assert!(state.stack.is_empty());
+    assert_eq!(state.players[caster.index()].life, life);
+    assert_eq!(state.players[owner.index()].life, 18);
+    assert_eq!(state.players[caster.index()].library.len(), 13);
+    assert_eq!(state.players[owner.index()].library.len(), library);
+    assert_eq!(zone(state, spell), Zone::Graveyard);
+    assert!(state.players[owner.index()].graveyard.contains(&spell));
+    for copy in copies {
+        let ceased = state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    CommittedEvent::SpellCopyCeasedV1 { copy: c, stack_item_id: s }
+                        if *c == copy.copy && *s == copy.stack_item_id
+                )
+            })
+            .count();
+        assert_eq!(ceased, 1);
+        let held = state.players.iter().any(|seat| {
+            seat.library.contains(&copy.copy)
+                || seat.hand.contains(&copy.copy)
+                || seat.battlefield.contains(&copy.copy)
+                || seat.graveyard.contains(&copy.copy)
+        }) || state.exile.contains(&copy.copy);
+        assert!(!held, "a copy that left the stack is in no zone");
+        let object = state.objects.get(copy.copy);
+        assert_eq!(object.owner, caster);
+        let origin = object
+            .spell_copy_origin
+            .expect("a ceased copy keeps its parent's record");
+        assert_eq!((origin.parent, origin.parent_owner), (spell, owner));
+    }
+}
+
+/// Saves `state` as JSON and loads it. The first decision after loading runs
+/// the saved-game checks, so the loaded game must ask what the live one
+/// asks, with the same copies, casts and state.
+fn issue1216_reloaded(state: &mut GameState) -> GameState {
+    let mut restored: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    assert_eq!(next(&mut restored), next(state));
+    assert_eq!(issue1216_copies(&restored), issue1216_copies(state));
+    assert_eq!(issue1216_casts(&restored), issue1216_casts(state));
+    assert_eq!(restored.state_hash(), state.state_hash());
+    restored
+}
+
+/// P1 casts P0's `name`, the mirror of the pilfered P0 tests above.
+fn issue1216_p1_casts(name: &str) {
+    let (mut state, spell) = issue1216_storm_copies(P1, name);
+    let copies = issue1216_copies(&state);
+    issue1216_assert_copies_are_the_casters(&copies, P1, name, spell);
+    settled(&mut state);
+    issue1216_assert_resolved(&state, P1, name, spell, &copies);
+}
+
+/// For either caster, a game saved while the copies wait loads unchanged and
+/// plays on as the live game does. A game saved after they ceased to exist
+/// loads unchanged too.
+fn issue1216_reload_both_casters(name: &str) {
+    for caster in [P0, P1] {
+        let (mut state, spell) = issue1216_storm_copies(caster, name);
+        let mut restored = issue1216_reloaded(&mut state);
+        let copies = issue1216_copies(&restored);
+        issue1216_assert_copies_are_the_casters(&copies, caster, name, spell);
+        for branch in [&mut state, &mut restored] {
+            settled(branch);
+            issue1216_assert_resolved(branch, caster, name, spell, &copies);
+        }
+        assert_eq!(restored.state_hash(), state.state_hash());
+        let after = issue1216_reloaded(&mut restored);
+        issue1216_assert_resolved(&after, caster, name, spell, &copies);
+    }
+}
+
+#[test]
+fn issue1216_p1_owns_the_copies_of_a_pilfered_weather_the_storm() {
+    issue1216_p1_casts("Weather the Storm");
+}
+
+#[test]
+fn issue1216_p1_owns_and_retargets_the_copies_of_a_pilfered_brain_freeze() {
+    issue1216_p1_casts("Brain Freeze");
+}
+
+#[test]
+fn issue1216_pilfered_weather_the_storm_copies_survive_a_json_reload_both_casters() {
+    issue1216_reload_both_casters("Weather the Storm");
+}
+
+#[test]
+fn issue1216_pilfered_brain_freeze_copies_survive_a_json_reload_both_casters() {
+    issue1216_reload_both_casters("Brain Freeze");
+}
+
+/// Both players' observations show each copy as its caster's, and the card
+/// it copies as the opponent's, in the live game and after a reload.
+#[test]
+fn issue1216_both_players_see_the_caster_own_each_pilfered_storm_copy() {
+    use mtg_kernel::{
+        rl::{observe_v2, PlayerSeatV1},
+        surface_v2::HarnessSurfaceV2,
+    };
+
+    for name in ["Weather the Storm", "Brain Freeze"] {
+        for caster in [P0, P1] {
+            let (mut state, spell) = issue1216_storm_copies(caster, name);
+            let restored = issue1216_reloaded(&mut state);
+            let seat = PlayerSeatV1::from(caster);
+            let card_owner = PlayerSeatV1::from(caster.opponent());
+            // Arena id, is it a copy, owner, controller, controller of the row.
+            let mut expected = vec![(spell.0, false, card_owner, seat, seat)];
+            for copy in issue1216_copies(&state) {
+                expected.push((copy.copy.0, true, seat, seat, seat));
+            }
+            for world in [&state, &restored] {
+                for viewer in [P0, P1] {
+                    let seen = observe_v2(world, &HarnessSurfaceV2::default(), viewer, 0).unwrap();
+                    let rows: Vec<_> = seen
+                        .projection
+                        .stack
+                        .iter()
+                        .map(|row| {
+                            (
+                                row.source.arena_id,
+                                row.is_copy,
+                                row.source.owner,
+                                row.source.controller,
+                                row.controller,
+                            )
+                        })
+                        .collect();
+                    assert_eq!(rows, expected, "{caster:?} cast {name}, {viewer:?} looks");
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn carnivorous_cultivator_enters_prepared_and_its_enroot_copy_is_cast_from_exile() {
     let copies = |state: &GameState| {
