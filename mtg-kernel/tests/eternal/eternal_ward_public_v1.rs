@@ -1035,6 +1035,37 @@ mod positions {
         }
     }
 
+    /// Hexing Squelcher goes back to its owner's hand or library, so only its
+    /// owner may know where it is. Both players still see the payment.
+    #[test]
+    fn issue1604_ward_resolves_after_hexing_squelcher_went_to_a_hidden_zone() {
+        for payer in [P0, P1] {
+            for zone in [Zone::Hand, Zone::Library] {
+                for pay in [true, false] {
+                    let at = format!("{zone:?}, {payer:?}, pay {pay}");
+                    let mut ward = SquelcherWard::new(payer, 1);
+                    propose_and_commit(
+                        &mut ward.state,
+                        ProposedEvent::zone_change(ward.squelcher, zone),
+                    );
+                    assert_eq!(ward.state.objects.get(ward.squelcher).zone, zone);
+                    ward.assert_waiting();
+                    ward.assert_payments_shown();
+                    let life = ward.life();
+                    let asked = play_until(&mut ward.state, pay, |state| state.stack.is_empty());
+                    assert_eq!(asked, 1, "{at}");
+                    assert_eq!(ward.life(), life - if pay { 2 } else { 0 }, "{at}");
+                    let elves = if pay {
+                        Zone::Graveyard
+                    } else {
+                        Zone::Battlefield
+                    };
+                    assert_eq!(ward.state.objects.get(ward.elves).zone, elves, "{at}");
+                }
+            }
+        }
+    }
+
     /// The Elves leave as well. The ward is still theirs, from when they were
     /// on the battlefield.
     #[test]

@@ -1331,4 +1331,37 @@ mod departed {
             }
         }
     }
+
+    /// The same with Squelcher back in its owner's hand. The export deals that
+    /// hand again from the decklist, and still plays on to the payment.
+    #[test]
+    fn issue1604_a_ward_exports_after_its_grantor_went_to_a_hand() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(
+                me,
+                &["Lightning Bolt", "Swords to Plowshares", "Island"],
+                &["Hexing Squelcher", "Llanowar Elves", "Counterspell"],
+            );
+            let [squelcher, elves] = ["Hexing Squelcher", "Llanowar Elves"].map(|name| {
+                let card = hand_card(&state, opponent, card_id_by_name(name).unwrap());
+                put(&mut state, card, Zone::Battlefield);
+                advance_until_decision(&mut state);
+                card
+            });
+            let red = [(ManaColor::R, 1)];
+            let aim = Target::Object(elves);
+            let bolt = cast(&mut state, me, "Lightning Bolt", &red, aim);
+            put(&mut state, squelcher, Zone::Hand);
+            // Both players keep a response, so that no pass is forced.
+            float(&mut state, me, &[(ManaColor::W, 1)]);
+            float(&mut state, opponent, &[(ManaColor::U, 2)]);
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [bolt, elves]);
+            for pay in [true, false] {
+                let label = format!("Squelcher in hand, {me:?}, pay {pay}");
+                check(&state, &lists, &label, Next::Ward { pay });
+            }
+        }
+    }
 }
