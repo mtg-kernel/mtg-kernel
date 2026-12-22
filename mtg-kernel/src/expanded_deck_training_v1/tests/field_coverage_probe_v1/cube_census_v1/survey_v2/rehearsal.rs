@@ -661,8 +661,8 @@ fn issue1342_survey_rehearsal_remakes_the_committed_run() {
     if !differ.is_empty() {
         print_files(&own);
         panic!(
-            "{SAMPLE_RUN} differs in {differ:?}. If that is meant, replace the whole folder \
-             by the files that a Linux job printed above (see `print_files`)"
+            "{SAMPLE_RUN} differs in {differ:?}. If that is meant, replace the whole folder, \
+             as the last section of tools/cube_v1/SURVEY_RUNBOOK.md says"
         );
     }
 }

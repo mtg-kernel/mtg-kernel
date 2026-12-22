@@ -64,3 +64,24 @@ The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY
    ```
 
 **If a run fails:** the launcher exits with 1, and `<run>.log` beside the run folder says why. Exit code 2 means that it started nothing. No tool repeats a run or overwrites a file. Keep the folder, and start again from step 1 with a new `R`.
+
+## The committed sample run
+
+`tests/fixtures/survey_run_v1` is one finished run with made-up cards. The test `issue1342_survey_rehearsal_remakes_the_committed_run` makes it again. If a change to the cards, the engine or the policy's input is meant to alter these games, that test fails and prints the new files. Save the log of a CI job on x86-64 Linux as `job.log`, and replace the whole folder:
+
+```bash
+S=tools/cube_v1/tests/fixtures/survey_run_v1
+rm -r "$S"
+python -I -B - job.log "$S" <<'EOF'
+import base64, gzip, json, pathlib, re, sys
+log = pathlib.Path(sys.argv[1]).read_text(encoding="utf-8", errors="replace")
+packed = "".join(re.findall(r"survey_run_v1:([A-Za-z0-9+/=]+)", log))
+for name, text in json.loads(gzip.decompress(base64.b64decode(packed))).items():
+    path = pathlib.Path(sys.argv[2], name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(text.encode("utf-8"))
+EOF
+git add -f "$S"
+```
+
+The `-f` is for `run.log`, which `.gitignore` would leave out.
