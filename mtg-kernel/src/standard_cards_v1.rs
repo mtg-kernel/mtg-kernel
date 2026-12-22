@@ -3160,8 +3160,8 @@ fn token_copy_form(state: &GameState, original: ObjectId) -> Option<(u16, u8)> {
         .map(|nameless| (nameless, 0))
 }
 
-/// With `shows_exceptions` the token is created with the face it copies. Turning
-/// it over afterwards would take away the types and the name it copied.
+/// The token is created with the face it copies (CR 707.8a). It never turns over.
+/// `shows_exceptions` tells whether the copy effects on `original` added more than haste.
 fn create_staged_token_copy(
     state: &mut GameState,
     original: ObjectId,
@@ -3197,6 +3197,7 @@ fn create_staged_token_copy(
         || copied_nightmare
         || has_grant
         || shows_exceptions
+        || (face != 0 && CARD_DEFS[usize::from(card_def)].transform_face.is_some())
     {
         let mut proposal = ProposedEvent::create_token(card_def, controller);
         if let ProposedEvent::CreateToken(token) = &mut proposal {
@@ -3236,13 +3237,6 @@ fn create_staged_token_copy(
         });
     if let Some(token) = created {
         state.objects.get_mut(token).v4.is_token = true;
-        if face != 0 && CARD_DEFS[card_def as usize].transform_face.is_some() {
-            event::try_propose_and_commit(state, ProposedEvent::transform_in_place(token, face))?;
-        }
-        // The copy's entry face is part of its creation: Staff of the
-        // Storyteller (Vintage Cube wave C3c) reads its creature status now.
-        #[cfg(feature = "eternal-fixtures")]
-        crate::eternal_cube_c3c_v1::token_face_initialized(state, token);
     }
     Ok(created)
 }

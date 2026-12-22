@@ -11,7 +11,7 @@ use mtg_kernel::card_def::{
 use mtg_kernel::engine::{self, Action, Decision, OptionalCostChoice};
 use mtg_kernel::eternal_cards_v1::EternalStateV1;
 use mtg_kernel::eternal_cube_c8b_v1::C8bStateV1;
-use mtg_kernel::event::{self, ProposedEvent};
+use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::limited_session_v1::{CustomCardCountV1, CustomDeckV1};
 use mtg_kernel::mana::ManaColor;
@@ -6912,6 +6912,57 @@ fn cube_copies_reflection_token_of_a_back_face_has_what_a_copy_added() {
             assert!(has_subtype(state, token, Subtype::Illusion), "{actor:?}");
             coating_targets(state, actor, token);
             assert!(!on_battlefield(state, token), "{actor:?}");
+        });
+    }
+}
+
+/// A token copy of a transformed permanent is created with its back face up (CR
+/// 707.8a): Reflection of Kiki-Jiki copies another one, or a Phantasmal Image of
+/// it. No permanent transforms, and Spider-Woman sees a creature enter. The front
+/// face, an enchantment, would have entered untapped.
+#[test]
+fn cube_copies_token_of_a_back_face_enters_with_it_up() {
+    for (actor, count, through_image, spider) in [P0, P1].into_iter().flat_map(|actor| {
+        [1, 2].into_iter().flat_map(move |count| {
+            [(true, true), (true, false), (false, true), (false, false)]
+                .map(|(image, spider)| (actor, count, image, spider))
+        })
+    }) {
+        let mut state = main_phase_of(actor);
+        let fable = "Fable of the Mirror-Breaker";
+        let mut model = put(&mut state, actor, fable, Zone::Battlefield);
+        event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(model, 1));
+        settled(&mut state);
+        if through_image {
+            model = copy_with(&mut state, actor, model, "Phantasmal Image", model);
+        }
+        if count == 2 {
+            elspeth_enters(&mut state, actor);
+        }
+        if spider {
+            let woman = "Spider-Woman, Stunning Savior";
+            put(&mut state, actor.opponent(), woman, Zone::Battlefield);
+        }
+        let tokens = reflection_copies(&mut state, actor, model, count);
+        let turned = state.engine.event_history.iter().any(|event| {
+            matches!(event, CommittedEvent::Transformed { object, .. } if tokens.contains(object))
+        });
+        assert!(!turned, "{actor:?} {count} {through_image}");
+        live_and_reloaded(state, |state| {
+            next(state);
+            for &token in &tokens {
+                let live = state.objects.get(token);
+                assert_eq!((live.v4.face_index, live.tapped), (1, spider));
+                assert_eq!(live.counters, Default::default());
+                let name = engine::effective_name(state, token);
+                assert_eq!(name, "Reflection of Kiki-Jiki");
+                assert!(has_subtype(state, token, Subtype::Goblin));
+                let illusion = has_subtype(state, token, Subtype::Illusion);
+                assert_eq!(illusion, through_image);
+            }
+            to_main_of(state, actor.opponent());
+            assert!(tokens.iter().all(|&token| !on_battlefield(state, token)));
+            next(&mut reload(state));
         });
     }
 }
