@@ -601,11 +601,13 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 if there && menu.iter().any(|a| matches!(a, Semantic::Pass { .. })) {
                     return;
                 }
-                // Nobody attacks, and nothing optional is targeted.
+                // Nobody attacks, nothing optional is targeted, and a creature
+                // enters as a copy of the first one offered.
                 answer(
                     session,
                     |a| match a {
                         Semantic::Pass { .. } | Semantic::FinishTargetSelection { .. } => true,
+                        Semantic::ChooseEffectOption { option_index, .. } => *option_index == 1,
                         Semantic::DeclareAttackers { attackers, .. } => attackers.is_empty(),
                         Semantic::ChooseAttackerInclusion { include, .. } => !include,
                         _ => false,
@@ -1826,6 +1828,26 @@ mod copied_permanent {
         reply_until(state, picks, |state| state.stack.is_empty());
     }
 
+    /// Casts `spell` and replies until a player has to choose what a creature
+    /// that has entered copies.
+    fn cast_to_copy_choice(
+        state: &mut GameState,
+        me: PlayerId,
+        spell: ObjectId,
+        mana: &[(ManaColor, u8)],
+        picks: &[ObjectId],
+    ) {
+        float(state, me, mana);
+        act(state, Action::CastSpell(spell)).unwrap();
+        loop {
+            let decision = advance_until_decision(state);
+            if matches!(decision, Decision::ChooseEffectOption { .. }) {
+                return;
+            }
+            act(state, reply(&decision, picks)).unwrap();
+        }
+    }
+
     /// Plays on to the main phase `turns` turns later.
     fn pass_turns(state: &mut GameState, turns: u32, picks: &[ObjectId]) {
         let goal = turns_begun(state) + turns;
@@ -2397,6 +2419,48 @@ mod copied_permanent {
         }
     }
 
+    /// After a first copy, Phantasmal Image or Superior Spider-Man enters, and
+    /// its controller has to choose what it copies. The engine finds this
+    /// choice, and what triggers on an entry, in the events it hasn't read
+    /// yet. Show and Tell puts the opponent's Inspector in at the same time.
+    #[test]
+    fn issue1560_a_later_copy_still_chooses_and_triggers_in_every_export() {
+        let [stage, furnace] = By::Stage.cards();
+        let [inspector, clue] = ["Thraben Inspector", "Clue Token"];
+        let [image, show, man] = ["Phantasmal Image", "Show and Tell", "Superior Spider-Man"];
+        let three: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::C, 2)];
+        let four: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
+        for me in BOTH {
+            for (own, spell, mana, from) in [
+                (image, image, &BLUE[..], Zone::Battlefield),
+                (image, show, three, Zone::Hand),
+                (man, man, four, Zone::Graveyard),
+            ] {
+                let theirs = ["Lightning Bolt", furnace, inspector];
+                let (mut state, lists) = deal(me, &[stage, own, show], &theirs);
+                let [first, copy, spell] =
+                    [stage, own, spell].map(|name| in_hand(&state, me, name));
+                let [furnace, donor] =
+                    [furnace, inspector].map(|name| in_hand(&state, me.opponent(), name));
+                put(&mut state, furnace, Zone::Battlefield);
+                play_copy(&mut state, me, first, furnace);
+                if from != Zone::Hand {
+                    put(&mut state, donor, from);
+                    settle(&mut state, &[]);
+                }
+                cast_to_copy_choice(&mut state, me, spell, mana, &[copy, donor]);
+                assert_eq!(state.objects.get(copy).zone, Zone::Battlefield);
+                let label = format!("{own} waits for its choice, Inspector from {from:?}");
+                check(&state, &lists, &label, Next::Turns(2));
+                settle(&mut state, &[]);
+                assert_eq!(shown(&state, copy), inspector, "{label}");
+                let mine = state.players[me.index()].battlefield.iter();
+                let clues = mine.filter(|&&id| shown(&state, id) == clue).count();
+                assert_eq!(clues, 1, "{label}");
+            }
+        }
+    }
+
     /// Two games that look the same to a viewer export the same bytes. The
     /// opponent does not learn which of two cards in hand became the copy, how
     /// often it had moved, or whether the one that went back to the hand is
@@ -2447,6 +2511,11 @@ mod copied_permanent {
                     seen.push(("back in hand", state.clone()));
                     pass_turns(&mut state, 2, &[]);
                     let copy = card(&state, second);
+                    if by == By::Image {
+                        let mut choice = state.clone();
+                        cast_to_copy_choice(&mut choice, me, copy, &BLUE, &[]);
+                        seen.push(("chooses again", choice));
+                    }
                     play_copy(&mut state, me, copy, donor);
                     cast_free(&mut state, me, mox);
                     seen.push(("copied again", state));
