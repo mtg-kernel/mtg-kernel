@@ -515,31 +515,38 @@ fn tutor_marker_sees_partial_randomizations() {
     assert_eq!((facts.status, facts.depth), (TutorStatusV1::Invalidated, 0));
 }
 
+/// The answers to Time Vault's question.
+#[cfg(feature = "eternal-fixtures")]
+const SKIP: u16 = 0;
+#[cfg(feature = "eternal-fixtures")]
+const TAKE: u16 = 1;
+
+/// Plays on without doing anything until Time Vault asks `player`.
+#[cfg(feature = "eternal-fixtures")]
+fn vault_asks_v1(state: &mut GameState, player: PlayerId) {
+    use crate::engine::Decision;
+    for _ in 0..64 {
+        let action = match engine::advance_until_decision(state) {
+            Decision::ChooseEffectOption { player: asked, .. } => {
+                assert_eq!(asked, player);
+                return;
+            }
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+            Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+            other => panic!("unexpected decision {other:?}"),
+        };
+        engine::issue_and_step_for_test(state, action).unwrap();
+    }
+    panic!("Time Vault never asked");
+}
+
 /// #1583. Time Vault asks between two turns. The record counts a turn only
 /// once it begins: not at the question, not after a skip, and once after the
 /// player takes it. A land from the turn before keeps that turn's stamp.
 #[cfg(feature = "eternal-fixtures")]
 #[test]
 fn a_turn_counts_once_time_vault_lets_it_begin() {
-    use crate::engine::Decision;
-    fn asks(state: &mut GameState, player: PlayerId) {
-        for _ in 0..64 {
-            let action = match engine::advance_until_decision(state) {
-                Decision::ChooseEffectOption { player: asked, .. } => {
-                    assert_eq!(asked, player);
-                    return;
-                }
-                Decision::CastSpellOrPass { .. } => Action::Pass,
-                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
-                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
-                other => panic!("unexpected decision {other:?}"),
-            };
-            engine::issue_and_step_for_test(state, action).unwrap();
-        }
-        panic!("Time Vault never asked");
-    }
-    const SKIP: u16 = 0;
-    const TAKE: u16 = 1;
     for starter in [P0, P1] {
         let other = starter.opponent();
         for answers in [&[TAKE][..], &[SKIP, TAKE]] {
@@ -553,7 +560,7 @@ fn a_turn_counts_once_time_vault_lets_it_begin() {
             assert_eq!((before.turn_sequence, entered_v1(&state, land)), (1, 0));
             let mut player = other;
             for &answer in answers {
-                asks(&mut state, player);
+                vault_asks_v1(&mut state, player);
                 assert_eq!(*history_v1(&state), before, "a question begins no turn");
                 assert_eq!(entered_v1(&state, land), 0);
                 let mut reloaded: GameState =
@@ -586,6 +593,121 @@ fn a_turn_counts_once_time_vault_lets_it_begin() {
             assert_eq!(state.step, crate::state::Step::Main1);
             assert_eq!(state.active_player, player);
             assert_eq!(history_v1(&state).turn_sequence, 2);
+        }
+    }
+}
+
+/// #1583. The record can also start while Time Vault asks. Then it starts with
+/// the last turn that began, and not with the turn in question: it goes on like
+/// a record that was there all along.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_record_started_at_time_vaults_question_counts_the_turns_that_began() {
+    use crate::mana::ManaColor;
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum ExtraTurn {
+        None,
+        /// The last turn before the question was an extra turn.
+        Taken,
+        /// The question is about an extra turn.
+        Next,
+    }
+    fn turns(state: &GameState) -> (u32, [u32; 2], Option<PlayerId>, Option<PlayerId>) {
+        let history = history_v1(state);
+        (
+            history.turn_sequence,
+            history.turns_begun,
+            history.previous_active,
+            history.current_active,
+        )
+    }
+    fn cast_time_walk(state: &mut GameState, player: PlayerId) {
+        let walk = put(state, player, "Time Walk", Zone::Hand);
+        state.players[player.index()].mana_pool[ManaColor::U.pool_index()] = 2;
+        engine::issue_and_step_for_test(state, Action::CastSpell(walk)).unwrap();
+    }
+    /// Answers the question and lets the next turn begin.
+    fn answer_and_begin(game: &mut GameState, answer: u16) {
+        engine::issue_and_step_for_test(game, Action::ChooseEffectOption(answer)).unwrap();
+        // After a skipped turn the next player's Vault may ask as well.
+        if let engine::Decision::ChooseEffectOption { .. } = engine::advance_until_decision(game) {
+            engine::issue_and_step_for_test(game, Action::ChooseEffectOption(TAKE)).unwrap();
+        }
+    }
+    for starter in [P0, P1] {
+        for (rounds, extra) in [
+            (1, ExtraTurn::None),
+            (2, ExtraTurn::None),
+            (3, ExtraTurn::None),
+            (4, ExtraTurn::None),
+            (1, ExtraTurn::Taken),
+            (2, ExtraTurn::Taken),
+            (1, ExtraTurn::Next),
+            (2, ExtraTurn::Next),
+        ] {
+            let mut state = game_v1(starter);
+            let vaults =
+                [P0, P1].map(|player| put(&mut state, player, "Time Vault", Zone::Battlefield));
+            let mut last = starter;
+            for _ in 1..rounds {
+                last = last.opponent();
+                advance_to_next_main_for(&mut state, last);
+            }
+            if extra == ExtraTurn::Taken {
+                cast_time_walk(&mut state, last);
+                advance_to_next_main_for(&mut state, last);
+            }
+            for vault in vaults {
+                state.objects.get_mut(vault).tapped = true;
+            }
+            let land = play_land_v1(&mut state, last);
+            if extra == ExtraTurn::Next {
+                cast_time_walk(&mut state, last);
+            }
+            let began = rounds + u32::from(extra == ExtraTurn::Taken);
+            let mut asked = if extra == ExtraTurn::Next {
+                last
+            } else {
+                last.opponent()
+            };
+            // The record starts at the first question, or at the next one after
+            // a skipped turn.
+            for skipped in 0..2 {
+                if skipped == 1 {
+                    engine::issue_and_step_for_test(&mut state, Action::ChooseEffectOption(SKIP))
+                        .unwrap();
+                    asked = asked.opponent();
+                }
+                vault_asks_v1(&mut state, asked);
+                let mut started = state.clone();
+                started.flat_v9_history_v1 = None;
+                let mut reloaded: GameState =
+                    serde_json::from_slice(&serde_json::to_vec(&started).unwrap()).unwrap();
+                for late in [&mut started, &mut reloaded] {
+                    let case = format!("{starter:?} {rounds} {extra:?} {skipped}");
+                    enable_v1(late);
+                    assert_eq!(turns(late).0, began, "{case}");
+                    assert_eq!(turns(late), turns(&state), "{case}");
+                    assert_eq!(entered_v1(late, land), 0, "{case}");
+                    for answer in [SKIP, TAKE] {
+                        let player = if answer == SKIP {
+                            asked.opponent()
+                        } else {
+                            asked
+                        };
+                        let mut games = [state.clone(), late.clone()];
+                        for game in &mut games {
+                            answer_and_begin(game, answer);
+                            assert_eq!(game.active_player, player, "{case} {answer}");
+                            assert_eq!(entered_v1(game, land), 1, "{case} {answer}");
+                        }
+                        let [always, late] = games.each_ref().map(turns);
+                        assert_eq!(late, always, "{case} {answer}");
+                        assert_eq!(late.0, began + 1, "{case} {answer}");
+                        assert_eq!((late.2, late.3), (Some(last), Some(player)), "{case}");
+                    }
+                }
+            }
         }
     }
 }
