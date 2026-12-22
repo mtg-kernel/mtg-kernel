@@ -4,6 +4,7 @@ import hashlib
 import io
 import json
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -24,6 +25,9 @@ def encode(value):
 
 def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+SHIPPED_KNOWN_COUNT = len(c.KNOWN)
 
 
 class RebuildTests(unittest.TestCase):
@@ -54,18 +58,22 @@ class RebuildTests(unittest.TestCase):
         data = encode(self.config)
         self.deal.write_bytes(transform(data) if transform else data)
 
-    def run_tool(self, *args, status=0, digest=None):
+    def run_tool(self, *args, reason=None, digest=None):
         err = io.StringIO()
         with contextlib.redirect_stderr(err):
             actual = rebuild.main([str(self.deal), digest or sha(self.deal), str(self.out), *args])
-        self.assertEqual(actual, status, err.getvalue())
-        if status:
-            self.assertTrue(err.getvalue())
+        self.assertEqual(actual, 2 if reason else 0, err.getvalue())
+        if reason:
+            self.assertEqual(err.getvalue().strip(), reason)
+            self.assertFalse(list(self.base.glob(".rebuild-*")))
             self.assertFalse(self.out.exists())
 
     def test_vectors_and_isolated_command(self):
         subprocess.run([sys.executable, "-I", "-B", TOOLS / "survey_rebuild.py",
                         self.deal, sha(self.deal), self.out], check=True, cwd=self.base)
+        ordinary = self.base / "ordinary"
+        ordinary.mkdir()
+        self.assertEqual(stat.S_IMODE(self.out.stat().st_mode), stat.S_IMODE(ordinary.stat().st_mode))
         for name in ("pool.json", "decks.jsonl"):
             self.assertEqual((self.out / name).read_bytes(), (FIXTURE / name).read_bytes())
         report = json.loads((self.out / "rebuild.json").read_bytes())
@@ -87,6 +95,7 @@ class RebuildTests(unittest.TestCase):
         result = subprocess.run([sys.executable, "-I", "-B", TOOLS / "survey_rebuild.py",
                                  self.deal, sha(self.deal), self.out], capture_output=True)
         self.assertEqual(result.returncode, 2)
+        self.assertEqual(result.stderr.strip(), b"file_set: output exists")
         self.assertEqual(json.loads((self.out / "rebuild.json").read_bytes()), report)
 
     def test_overlap_and_exact_names(self):
@@ -113,14 +122,14 @@ class RebuildTests(unittest.TestCase):
         self.small()
         self.ids[0]["is_land"] = self.ids[25]["is_land"] = False
         self.write()
-        self.run_tool(status=2)
+        self.run_tool(reason="format: no playable pair")
         self.ids[25]["is_land"] = True
         self.write()
-        self.run_tool(status=2)
+        self.run_tool(reason="format: no playable pair")
         self.ids[0]["is_land"] = True
         self.config["count"] = 2
         self.write()
-        self.run_tool(status=2)
+        self.run_tool(reason="format: repeated pair at index 1")
         self.config["count"] = 1
         self.write()
         self.run_tool()
@@ -130,17 +139,26 @@ class RebuildTests(unittest.TestCase):
         self.out = self.base / "next"
         self.config["first"] += 1
         self.write()
-        self.run_tool("--earlier", str(report), sha(report), status=2)
+        self.run_tool("--earlier", str(report), sha(report), reason="format: repeated pair at index 0")
         self.reset()
-        self.run_tool("--earlier", str(report), "0" * 64, status=2)
+        self.run_tool("--earlier", str(report), "0" * 64, reason="digest: rebuild.json")
         self.run_tool("--earlier", str(report), sha(report))
         self.assertEqual(json.loads((self.out / "rebuild.json").read_bytes())["earlier"], [sha(report)])
         self.out = self.base / "last"
         prior = json.loads(report.read_bytes())
-        for edit in (dict(games=2), dict(pairs=["X"]), dict(extra=0),
-                     dict(pairs=prior["pairs"] * 2, games=2), dict(earlier=[None])):
-            report.write_bytes(encode(prior | edit))
-            self.run_tool("--earlier", str(report), sha(report), status=2)
+        for change, detail in (
+            (dict(games=2), "earlier pairs"), (dict(pairs=["X"]), "bad hex digits"),
+            (dict(extra=0), "expected keys deal_sha256 pool_sha256 decks_sha256 games "
+             "reference_card_ids_sha256 pairs earlier"),
+            (dict(pairs=prior["pairs"] * 2, games=2), "earlier pairs"),
+            (dict(pairs=prior["pairs"] * 2), "earlier pairs"),
+            (dict(earlier=[None]), "expected text"), (dict(earlier={}), "expected array"),
+            (dict(deal_sha256="0"), "bad hex digits"),
+            (dict(reference_card_ids_sha256="0"), "bad hex digits"),
+        ):
+            with self.subTest(change=change):
+                report.write_bytes(encode(prior | change))
+                self.run_tool("--earlier", str(report), sha(report), reason="format: " + detail)
 
     def test_second_table(self):
         self.small()
@@ -148,12 +166,15 @@ class RebuildTests(unittest.TestCase):
         other = self.files["other.json"] = copy.deepcopy(self.files["ids.json"])
         for row in other["cards"]:
             row["card_id"] += 5
-        for change in (dict(card_id=90), dict(card_id=6), dict(is_land=False),
-                       dict(has_definition=False, card_id=None), dict(name="Other")):
+        for change, detail in (
+            (dict(card_id=90), "different ID order"), (dict(card_id=6), "duplicate card ID"),
+            (dict(is_land=False), "land mismatch"),
+            (dict(has_definition=False, card_id=None), "missing ID"), (dict(name="Other"), "ID file order"),
+        ):
             old = other["cards"][0]
             other["cards"][0] = old | change
             self.write()
-            self.run_tool(status=2)
+            self.run_tool(reason="format: " + detail)
             other["cards"][0] = old
         self.write()
         self.run_tool()
@@ -162,7 +183,7 @@ class RebuildTests(unittest.TestCase):
 
     def test_shipped_lock_inputs(self):
         self.assertEqual(len(json.loads(c.PUBLIC_LIST.read_bytes())["cards"]), 540)
-        self.assertEqual(len(c.KNOWN), 207)
+        self.assertEqual(SHIPPED_KNOWN_COUNT, 207)
 
     def test_lock(self):
         self.small()
@@ -175,70 +196,95 @@ class RebuildTests(unittest.TestCase):
         with patch.object(c, "PUBLIC_LIST", public):
             overlap(26)
             self.write()
-            self.run_tool(status=2)
+            self.run_tool(reason="lock: public list overlap")
             overlap(25)
             for purpose, first, count in (("rehearsal", 4999, 2), ("survey", 5002, 3),
                                           ("confirmation", 4999, 1)):
                 self.config.update(purpose=purpose, first=first, count=count,
                                    approvals=[dict(name="a", sha256="1" * 64)])
                 self.write()
-                self.run_tool(status=2)
+                reason = "reserved range" if purpose == "rehearsal" else "unavailable range"
+                self.run_tool(reason="lock: " + reason)
             self.config.update(first=1000, count=1, purpose="rehearsal")
             self.write()
             self.run_tool()
 
     def test_noncanonical_and_digests(self):
-        for edit in (lambda b: b + b"\n", lambda b: b"\xef\xbb\xbf" + b,
-                     lambda b: b.replace(b"1000,", b"1e3,"),
-                     lambda b: b.replace(b"1000,", b"1000.0,"),
-                     lambda b: b.replace(b"1000,", b"-0,"),
-                     lambda b: b.replace(b"1000,", b"01000,"),
-                     lambda b: b.replace(b"1000,", b"+1000,"),
-                     lambda b: b.replace(b"1000,", b"1000, "),
-                     lambda b: b.replace(b"list", b"l\\u0069st"),
-                     lambda b: b'{"first":1000,' + b[1:], lambda b: b"\xff",
-                     lambda b: json.dumps(self.config, separators=(",", ":"), sort_keys=False)
-                     .replace('"count":8,', '').replace('{"approvals"', '{"count":8,"approvals"').encode()):
+        for detail, edit in (
+            ("noncanonical JSON", lambda b: b + b"\n"),
+            ("invalid JSON", lambda b: b"\xef\xbb\xbf" + b),
+            ("invalid JSON number", lambda b: b.replace(b"1000,", b"1e3,")),
+            ("invalid JSON number", lambda b: b.replace(b"1000,", b"1000.0,")),
+            ("noncanonical JSON", lambda b: b.replace(b"1000,", b"-0,")),
+            ("invalid JSON", lambda b: b.replace(b"1000,", b"01000,")),
+            ("invalid JSON", lambda b: b.replace(b"1000,", b"+1000,")),
+            ("noncanonical JSON", lambda b: b.replace(b"1000,", b"1000, ")),
+            ("noncanonical JSON", lambda b: b.replace(b"list", b"l\\u0069st")),
+            ("duplicate key", lambda b: b'{"first":1000,' + b[1:]),
+            ("invalid JSON", lambda b: b"\xff"),
+            ("noncanonical JSON", lambda b: b.replace(b'"count":8,', b'')
+             .replace(b'{"approvals"', b'{"count":8,"approvals"')),
+        ):
             self.write(transform=edit)
-            self.run_tool(status=2)
+            self.run_tool(reason="format: " + detail)
         self.write({"list.json": b'{"extra":1,"extra":2,' + encode(self.files["list.json"])[1:]})
-        self.run_tool(status=2)
+        self.run_tool(reason="format: duplicate key")
         self.write()
-        self.run_tool(status=2, digest="0" * 64)
+        self.run_tool(reason="digest: deal.json", digest="0" * 64)
         (self.base / "list.json").write_bytes(b"[]")
-        self.run_tool(status=2)
+        self.run_tool(reason="digest: list.json")
         (self.base / "list.json").unlink()
-        self.run_tool(status=2)
+        self.run_tool(reason="format: FileNotFoundError reading or writing deal")
 
     def test_bad_inputs(self):
         approval = dict(name="a", sha256="1" * 64)
-        for change in (dict(schema="bad"), dict(count=0), dict(count=100001), dict(first=-1),
-                       dict(first=True), dict(purpose="bad"), dict(max_policy_steps=0),
-                       dict(max_physical_decisions=False), dict(extra=1), dict(approvals=[approval] * 2),
-                       dict(approvals=[approval | dict(name="z"), approval]),
-                       dict(approvals=[approval | dict(sha256="A" * 64)]), dict(purpose="survey"),
-                       dict(cube_list=None), dict(reference_card_ids={}),
-                       *(dict(cube_list=dict(path=p, sha256="0" * 64)) for p in
-                         ("", ".", "..", "/a", "a//b", "a/../b", "a/./b", "a:b", "a\\b"))):
+        for change, detail in (
+            (dict(schema="bad"), "expected deal schema"),
+            (dict(count=0), "integer out of range"), (dict(count=100001), "integer out of range"),
+            (dict(first=-1), "integer out of range"), (dict(first=True), "integer out of range"),
+            (dict(purpose="bad"), "invalid value"), (dict(max_policy_steps=0), "integer out of range"),
+            (dict(max_physical_decisions=False), "integer out of range"),
+            (dict(extra=1), "expected keys purpose first count max_physical_decisions max_policy_steps "
+             "cube_list gaps removals card_ids reference_card_ids approvals"),
+            (dict(approvals=[approval] * 2), "approvals"),
+            (dict(approvals=[approval | dict(name="z"), approval]), "approvals"),
+            (dict(approvals=[approval | dict(sha256="A" * 64)]), "bad hex digits"),
+            (dict(purpose="survey"), "approvals"),
+            (dict(cube_list=None), "expected keys path sha256"),
+            (dict(reference_card_ids={}), "expected keys path sha256"),
+            *((dict(cube_list=dict(path=p, sha256=self.config["cube_list"]["sha256"])), "invalid relative path")
+              for p in ("", ".", "..", "/a", "a//b", "a/../b", "./list.json", "a:b", "a\\b")),
+        ):
             self.deal.write_bytes(encode(self.config | change))
-            self.run_tool(status=2)
-        for edit in (
-            lambda: self.rows[0].update(name="Plains"), lambda: self.rows[0].update(group="Other"),
-            lambda: self.rows[0].update(name=self.rows[1]["name"]),
-            lambda: self.ids[0].update(card_id=None), lambda: self.ids[0].update(card_id=65536),
-            lambda: self.ids[0].update(card_id=True), lambda: self.ids[0].update(is_land=0),
-            lambda: self.ids[0].update(has_definition=False),
-            lambda: self.ids[0].update(has_definition=False, card_id=None),
-            lambda: self.ids[-1].update(has_definition=False, card_id=None),
-            lambda: self.ids[-1].update(is_land=False), lambda: self.ids.reverse(),
-            lambda: self.ids[0].update(card_id=self.ids[-1]["card_id"]),
-            lambda: self.files["ids.json"].update(kernel_carddb_hash="A" * 16),
-            lambda: self.files["gaps.json"].update(partial=["unknown"]),
-            lambda: self.files["removals.json"].reverse(),
-            lambda: self.files["removals.json"].append("unknown"),
-            lambda: self.files["removals.json"].append(self.files["removals.json"][-1]),
+            self.run_tool(reason="format: " + detail)
+        for detail, edit in (
+            ("card names", lambda: self.rows[0].update(name="Plains")),
+            ("unknown group", lambda: self.rows[0].update(group="Other")),
+            ("card names", lambda: self.rows[0].update(name=self.rows[1]["name"])),
+            ("integer out of range", lambda: self.ids[0].update(card_id=None)),
+            ("integer out of range", lambda: self.ids[0].update(card_id=65536)),
+            ("integer out of range", lambda: self.ids[0].update(card_id=True)),
+            ("invalid value", lambda: self.ids[0].update(is_land=0)),
+            ("invalid value", lambda: self.ids[0].update(has_definition=False)),
+            ("missing ID", lambda: self.ids[0].update(has_definition=False, card_id=None)),
+            ("missing ID", lambda: self.ids[-1].update(has_definition=False, card_id=None)),
+            ("basic is not land", lambda: self.ids[-1].update(is_land=False)),
+            ("ID file order", lambda: self.ids.reverse()),
+            ("duplicate card ID", lambda: self.ids[0].update(card_id=self.ids[-1]["card_id"])),
+            ("bad hex digits", lambda: self.files["ids.json"].update(kernel_carddb_hash="A" * 16)),
+            ("gap outside list", lambda: self.files["gaps.json"].update(partial=["unknown"])),
+            ("removals", lambda: self.files["removals.json"].reverse()),
+            ("removals", lambda: self.files["removals.json"].append("unknown")),
+            ("removals", lambda: self.files["removals.json"].append(self.files["removals.json"][-1])),
         ):
             self.reset()
             edit()
             self.write()
-            self.run_tool(status=2)
+            self.run_tool(reason="format: " + detail)
+
+    def test_duplicate_omitted_id(self):
+        omitted = self.files["removals.json"][0]
+        row = next(r for r in self.ids if r["name"] == omitted)
+        row.update(card_id=self.ids[-1]["card_id"], has_definition=True)
+        self.write()
+        self.run_tool(reason="format: duplicate card ID")

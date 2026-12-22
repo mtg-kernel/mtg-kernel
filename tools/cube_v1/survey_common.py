@@ -162,10 +162,13 @@ def card_ids(obj, names):
     hex_digits(obj["kernel_carddb_hash"], 16)
     cards = array(obj["cards"])
     check([c["name"] for c in cards] == names + BASICS, "format", "ID file order")
+    seen = set()
     for row in cards:
         check(type(row["is_land"]) is bool and type(row["has_definition"]) is bool)
         if row["has_definition"]:
-            number(row["card_id"], 0, 65535)
+            ident = number(row["card_id"], 0, 65535)
+            check(ident not in seen, "format", "duplicate card ID")
+            seen.add(ident)
         else:
             check(row["card_id"] is None)
     return {r["name"]: r for r in cards}
@@ -204,7 +207,7 @@ def make_pool(rows, files):
             name = item["name"]
             row = table[name]
             ident = row["card_id"]
-            check(ident is not None and ident not in used, "format", "missing or duplicate ID")
+            check(ident is not None, "format", "missing ID")
             check(row["is_land"] == ids[name]["is_land"], "format", "land mismatch")
             used[ident] = name
         return [used[k] for k in sorted(used)]

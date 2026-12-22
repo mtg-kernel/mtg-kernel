@@ -4,7 +4,8 @@ import argparse
 import hashlib
 import os
 import sys
-import tempfile
+import shutil
+import uuid
 from pathlib import Path
 
 if __package__:
@@ -56,8 +57,10 @@ def rebuild(path, sha, out, earlier):
     seen = set()
     for report, previous in earlier:
         seen.update(prior_pairs(report, previous))
-    with tempfile.TemporaryDirectory(dir=out.parent) as temp:
-        stage = Path(temp)
+    # Use the parent's normal access rules for the published directory.
+    stage = out.parent / f".rebuild-{uuid.uuid4().hex}"
+    stage.mkdir()
+    try:
         pool = c.encode(data.pool)
         (stage / "pool.json").write_bytes(pool)
         pairs, decks_sha = write_decks(stage / "decks.jsonl", data, seen)
@@ -69,6 +72,9 @@ def rebuild(path, sha, out, earlier):
         (stage / "rebuild.json").write_bytes(c.encode(report))
         c.check(not os.path.lexists(out), "file_set", "output exists")
         stage.rename(out)
+    except BaseException:
+        shutil.rmtree(stage)
+        raise
 
 
 def main(argv=None):
