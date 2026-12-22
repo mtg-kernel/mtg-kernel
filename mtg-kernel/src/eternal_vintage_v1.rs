@@ -1238,6 +1238,7 @@ pub(crate) fn enter_as_copy(
     let creature_grant = crate::copy_entry_v1::creature_grant(state, copied.object);
     let copied_prototyped =
         crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, copied.object);
+    let copied_haste = crate::copy_entry_v1::copiable_haste(state, copied.object);
     use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::MetamorphCopyV1;
     match MetamorphCopyV1::capture(state, ctx, copied) {
         Ok(Some(copy)) => {
@@ -1288,6 +1289,9 @@ pub(crate) fn enter_as_copy(
     creature_grant.install_on_copy(state, host);
     if copied_prototyped {
         crate::eternal_pauper_pf2c_v1::note_prototyped_entry(state, host);
+    }
+    if copied_haste {
+        crate::eternal_cube_c8b_v1::note_copied_haste(state, host);
     }
     crate::standard_cards_v1::note_copied_definitions(
         state,

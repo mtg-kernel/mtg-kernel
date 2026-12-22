@@ -3109,6 +3109,22 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
     original: ObjectId,
     controller: PlayerId,
 ) -> Result<Option<ObjectId>, BoundCrossedV1> {
+    let haste = crate::copy_entry_v1::copiable_haste(state, original);
+    if haste {
+        crate::eternal_cube_c8b_v1::stage_token_haste(state);
+    }
+    let created = create_staged_token_copy(state, original, controller);
+    if haste {
+        crate::eternal_cube_c8b_v1::unstage_token_haste(state);
+    }
+    created
+}
+
+fn create_staged_token_copy(
+    state: &mut GameState,
+    original: ObjectId,
+    controller: PlayerId,
+) -> Result<Option<ObjectId>, BoundCrossedV1> {
     step_bound_v1::crossed_v1(state)?;
     let live = state.objects.get(original);
     let (card_def, face) = (live.card_def, live.v4.face_index);
@@ -5256,11 +5272,37 @@ pub(crate) fn discard_chosen(
     count
 }
 
+/// Whether `link` is or was a token that Reflection of Kiki-Jiki created. Sneak
+/// Attack marks its creature in the same list, but that is a card.
+pub(crate) fn is_reflection_token(state: &GameState, link: crate::state::ObjectLinkV4) -> bool {
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        standard
+            .hasty_copies
+            .contains(&(link.object, link.zone_change_count))
+    }) && state
+        .objects
+        .try_get(link.object)
+        .is_some_and(|live| live.v4.is_token)
+}
+
+/// Whether Reflection of Kiki-Jiki created a token in this game.
+pub(crate) fn has_had_reflection_token(state: &GameState) -> bool {
+    state.standard_v1.as_ref().is_some_and(|standard| {
+        standard.hasty_copies.iter().any(|&(object, _)| {
+            state
+                .objects
+                .try_get(object)
+                .is_some_and(|live| live.v4.is_token)
+        })
+    })
+}
+
 /// Whether `object` has haste from Reflection of Kiki-Jiki or Sneak Attack.
 /// Reflection's token is a copy "except it has haste". That is part of the
 /// token's own copiable values (CR 707.9), so a later copy effect on the token
-/// covers it. Sneak Attack's creature is a card that gained haste, and it
-/// keeps it. An older save without the order of its copies keeps it too.
+/// covers it, and an effect that removes its abilities removes it. Sneak
+/// Attack's creature is a card that gained haste, and it keeps it. An older
+/// save without the order of its copies keeps it too.
 #[cfg(feature = "standard-magezero-fixtures")]
 pub(crate) fn has_copied_haste(state: &GameState, object: ObjectId) -> bool {
     let Some(standard) = state.standard_v1.as_ref() else {
@@ -5272,8 +5314,11 @@ pub(crate) fn has_copied_haste(state: &GameState, object: ObjectId) -> bool {
                 .hasty_copies
                 .contains(&(object, live.zone_change_count))
             && !(live.v4.is_token
-                && crate::copy_order_v1::copies(state, object)
-                    .is_some_and(|copies| !copies.is_empty()))
+                && (crate::copy_order_v1::copies(state, object)
+                    .is_some_and(|copies| !copies.is_empty())
+                    || !crate::continuous_characteristics_v1::printed_abilities_active(
+                        state, object,
+                    )))
     })
 }
 

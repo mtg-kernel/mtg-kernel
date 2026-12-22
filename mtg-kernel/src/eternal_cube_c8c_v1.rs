@@ -140,10 +140,13 @@ pub struct AbsorbingCopyV1 {
     /// and color (718.3b-c).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub copied_prototype: bool,
+    /// The copied permanent had the haste of Reflection of Kiki-Jiki's token.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copied_haste: bool,
 }
 
-/// `copied_prototype` counts only when it is set, so every other copy keeps its
-/// state hash.
+/// `copied_prototype` and `copied_haste` count only when they are set, so every
+/// other copy keeps its state hash.
 impl std::hash::Hash for AbsorbingCopyV1 {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.host.hash(state);
@@ -157,6 +160,9 @@ impl std::hash::Hash for AbsorbingCopyV1 {
         self.added_artifact.hash(state);
         if self.copied_prototype {
             b"copied-prototype/v1".hash(state);
+        }
+        if self.copied_haste {
+            b"copied-haste/v1".hash(state);
         }
     }
 }
@@ -1042,6 +1048,14 @@ pub(crate) fn absorbing_copy_is_prototyped(state: &GameState, object: ObjectId) 
     }) && is_absorbing_copy(state, object)
 }
 
+/// Whether `object` is an Absorbing Man copy that copied the haste of
+/// Reflection of Kiki-Jiki's token.
+pub(crate) fn absorbing_copy_has_haste(state: &GameState, object: ObjectId) -> bool {
+    absorbing_copy_index(state, object).is_some_and(|index| {
+        read_state(state).is_some_and(|c8c| c8c.absorbing_copies[index].copied_haste)
+    }) && is_absorbing_copy(state, object)
+}
+
 /// Alias used by `event.rs` departure handling.
 pub(crate) fn active_copy(state: &GameState, object: ObjectId) -> bool {
     cfg!(feature = "eternal-fixtures") && absorbing_copy_index(state, object).is_some()
@@ -1095,6 +1109,7 @@ fn become_absorbing_copy(
     let copied_face = target_live.v4.face_index;
     let copied_card = &CARD_DEFS[usize::from(copied_def)];
     let copied_prototype = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, target);
+    let copied_haste = crate::copy_entry_v1::copiable_haste(state, target);
     let copied_color_mask = crate::eternal_pauper_pf2c_v1::prototype_color_mask(state, target)
         .unwrap_or_else(|| mana_colors_mask(copied_card.colors_for_face(copied_face)));
     let copied_adds_artifact = crate::eternal_cube_c8b_v1::adds_artifact(state, target)
@@ -1131,6 +1146,7 @@ fn become_absorbing_copy(
         entry.until_turn_of = until_turn_of;
         entry.added_artifact = copied_adds_artifact;
         entry.copied_prototype = copied_prototype;
+        entry.copied_haste = copied_haste;
     } else {
         let live = state.objects.get_mut(host);
         let record = AbsorbingCopyV1 {
@@ -1144,6 +1160,7 @@ fn become_absorbing_copy(
             orig_ward_generic: live.v4.ward_generic,
             added_artifact: copied_adds_artifact,
             copied_prototype,
+            copied_haste,
         };
         c8c_state(state).absorbing_copies.push(record);
     }

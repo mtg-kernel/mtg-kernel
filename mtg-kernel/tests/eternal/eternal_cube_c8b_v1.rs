@@ -5481,3 +5481,335 @@ fn cube_copies_kappa_turned_up_under_two_copies_shows_its_ward_afterwards() {
         });
     }
 }
+
+// ---- Copies of Reflection of Kiki-Jiki's token --------------------------------------------
+
+/// The ways to copy a permanent in the tests below.
+const COPIERS: [&str; 5] = [
+    "Phantasmal Image",
+    "Phyrexian Metamorph",
+    "Reanimate",
+    "Saheeli",
+    "Springheart Nantuko",
+];
+
+/// `actor` copies their creature `model` with `copier` and gets the copy: a
+/// cast Image or Metamorph, a Metamorph returned with Reanimate, a Mind Stone
+/// through Saheeli, or Nantuko's token.
+fn copy_with(
+    state: &mut GameState,
+    actor: PlayerId,
+    saheeli: ObjectId,
+    copier: &str,
+    model: ObjectId,
+) -> ObjectId {
+    let copy = match copier {
+        "Phantasmal Image" => {
+            let image = put(state, actor, copier, Zone::Hand);
+            let mut creatures = [P0, P1]
+                .map(|seat| state.players[seat.index()].battlefield.clone())
+                .concat();
+            creatures.retain(|&object| has_type(state, object, CardType::Creature));
+            let at = creatures.iter().position(|&object| object == model);
+            pool(state, actor, &[ManaColor::U], 1);
+            cast(state, image, &[]);
+            settle_option(state, u16::try_from(at.unwrap() + 1).unwrap());
+            image
+        }
+        "Phyrexian Metamorph" => {
+            let metamorph = put(state, actor, copier, Zone::Hand);
+            pool(state, actor, &[ManaColor::U], 3);
+            cast(state, metamorph, &[]);
+            settle_choosing(state, model);
+            metamorph
+        }
+        "Reanimate" => {
+            let metamorph = put(state, actor, "Phyrexian Metamorph", Zone::Graveyard);
+            let reanimate = put(state, actor, copier, Zone::Hand);
+            pool(state, actor, &[ManaColor::B], 0);
+            cast(state, reanimate, &[Target::Object(metamorph)]);
+            settle_choosing(state, model);
+            metamorph
+        }
+        "Saheeli" => {
+            let stone = put(state, actor, "Mind Stone", Zone::Battlefield);
+            saheeli_copies(state, saheeli, stone, model);
+            stone
+        }
+        "Springheart Nantuko" => {
+            let nantuko = put(state, actor, copier, Zone::Hand);
+            pool(state, actor, &[ManaColor::G], 1);
+            cast_mode(state, nantuko, 1, &[Target::Object(model)]);
+            settled(state);
+            let before = state.players[actor.index()].battlefield.clone();
+            let forest = put(state, actor, "Forest", Zone::Hand);
+            pool(state, actor, &[ManaColor::G], 1);
+            next(state);
+            act(state, Action::PlayLand(forest));
+            settle_option(state, 0);
+            let mut created = state.players[actor.index()].battlefield.clone();
+            created.retain(|&object| object != forest && !before.contains(&object));
+            assert_eq!(created.len(), 1);
+            created[0]
+        }
+        other => panic!("unknown copier {other}"),
+    };
+    assert_eq!(zone(state, copy), Zone::Battlefield);
+    assert_eq!(
+        state.objects.get(copy).card_def,
+        state.objects.get(model).card_def
+    );
+    copy
+}
+
+/// Whether the save of `state` names a copied haste.
+fn saves_copied_haste(state: &GameState) -> bool {
+    serde_json::to_string(state)
+        .unwrap()
+        .contains("\"added_haste\"")
+}
+
+/// The save of `state` as it was before copies had the haste, loaded.
+fn loaded_without_copied_haste(state: &GameState) -> GameState {
+    fn remove(value: &mut Value) {
+        match value {
+            Value::Object(fields) => {
+                fields.remove("added_haste");
+                fields.values_mut().for_each(remove);
+            }
+            Value::Array(rows) => rows.iter_mut().for_each(remove),
+            _ => {}
+        }
+    }
+    assert!(saves_copied_haste(state));
+    let mut save = serde_json::to_value(state).unwrap();
+    remove(&mut save);
+    let mut old: GameState = serde_json::from_value(save).unwrap();
+    assert!(matches!(next(&mut old), Decision::CastSpellOrPass { .. }));
+    assert!(!saves_copied_haste(&old));
+    old
+}
+
+/// #1609: Reflection of Kiki-Jiki's token is a copy "except it has haste".
+/// That is one of its copiable values (CR 707.9a), so a copy of the token has
+/// haste too. The copy isn't sacrificed at the end step. A copy of the
+/// creature that Reflection copied has no haste, and its save is as before.
+#[test]
+fn cube_copies_copy_of_a_reflection_token_has_haste() {
+    for (actor, copier) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| COPIERS.map(|copier| (actor, copier)))
+    {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let token = reflection_copies(&mut state, actor, enforcer, 1)[0];
+        assert!(!saves_copied_haste(&state));
+
+        let mut other = state.clone();
+        let plain = copy_with(&mut other, actor, saheeli, copier, enforcer);
+        assert!(!hasty(&other, plain), "{actor:?} {copier}");
+        assert!(!saves_copied_haste(&other), "{actor:?} {copier}");
+
+        let copy = copy_with(&mut state, actor, saheeli, copier, token);
+        live_and_reloaded(state, |state| {
+            assert!(hasty(state, copy), "{actor:?} {copier}");
+            let keywords = engine::effective_keywords(state, copy, Keywords::HASTE);
+            assert!(keywords.has(Keywords::HASTE), "{actor:?} {copier}");
+            to_main_of(state, actor.opponent());
+            let battlefield = &state.players[actor.index()].battlefield;
+            assert!(!battlefield.contains(&token), "{actor:?} {copier}");
+            assert!(battlefield.contains(&copy), "{actor:?} {copier}");
+            // Saheeli's copy ended with the turn.
+            let ended = copier == "Saheeli";
+            let shown = if ended { "Mind Stone" } else { "Myr Enforcer" };
+            assert_eq!(state.objects.get(copy).card_def, id(shown));
+            assert_eq!(hasty(state, copy), !ended, "{actor:?} {copier}");
+            next(&mut reload(state));
+        });
+    }
+}
+
+/// Esika's Chariot copies Reflection's token as it attacks. The new token has
+/// haste and stays after the end step.
+#[test]
+fn cube_copies_chariots_copy_of_a_reflection_token_has_haste() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let chariot = put(&mut state, actor, "Esika's Chariot", Zone::Battlefield);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let token = reflection_copies(&mut state, actor, enforcer, 1)[0];
+        activate(&mut state, chariot, 0, &[]);
+        settle_choosing(&mut state, enforcer);
+        attack_with(&mut state, vec![chariot], |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert_eq!(legal_targets, &[Target::Object(token)]);
+                Some(Action::ChooseTarget(Target::Object(token)))
+            }
+            _ => None,
+        });
+        let mut copies = named(&state, actor, "Myr Enforcer");
+        copies.retain(|&object| object != enforcer && object != token);
+        assert_eq!(copies.len(), 1);
+        live_and_reloaded(state, |state| {
+            assert!(hasty(state, copies[0]));
+            to_main_of(state, actor.opponent());
+            assert_eq!(named(state, actor, "Myr Enforcer"), [enforcer, copies[0]]);
+            assert!(hasty(state, copies[0]));
+        });
+    }
+}
+
+/// A save from before copies had the haste loads, and its copies go on without
+/// it. A new copy of the token in that game has it.
+#[test]
+fn cube_copies_older_save_of_a_reflection_tokens_copy_plays_on() {
+    for (actor, copier) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| COPIERS.map(|copier| (actor, copier)))
+    {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let token = reflection_copies(&mut state, actor, enforcer, 1)[0];
+        let copy = copy_with(&mut state, actor, saheeli, copier, token);
+        assert!(hasty(&state, copy));
+        live_and_reloaded(loaded_without_copied_haste(&state), |state| {
+            assert!(!hasty(state, copy), "{actor:?} {copier}");
+            assert!(hasty(state, token));
+            let new = copy_with(state, actor, saheeli, "Reanimate", token);
+            assert!(hasty(state, new), "{actor:?} {copier}");
+            assert!(!hasty(state, copy), "{actor:?} {copier}");
+            next(&mut reload(state));
+            to_main_of(state, actor.opponent());
+            assert_eq!(zone(state, copy), Zone::Battlefield, "{actor:?} {copier}");
+            assert!(!hasty(state, copy), "{actor:?} {copier}");
+            assert!(hasty(state, new), "{actor:?} {copier}");
+        });
+    }
+}
+
+/// The copied haste belongs to the copy. While Phyrexian Metamorph shows a
+/// newer copy it has no haste, and it is back when that copy ends.
+#[test]
+fn cube_copies_newer_copy_hides_the_copied_haste() {
+    for (actor, copier, through_aegis) in [P0, P1].into_iter().flat_map(|actor| {
+        [
+            (actor, "Phyrexian Metamorph", false),
+            (actor, "Phyrexian Metamorph", true),
+            (actor, "Reanimate", false),
+            (actor, "Reanimate", true),
+        ]
+    }) {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let token = reflection_copies(&mut state, actor, enforcer, 1)[0];
+        let copy = copy_with(&mut state, actor, saheeli, copier, token);
+        if through_aegis {
+            let opponent = actor.opponent();
+            let fanatic = put(&mut state, opponent, "Mogg Fanatic", Zone::Battlefield);
+            let aegis = aegis_exiling(&mut state, actor, fanatic);
+            equip_aegis(&mut state, actor, aegis, copy, fanatic);
+            live_and_reloaded(state, |state| {
+                assert!(!hasty(state, copy), "{actor:?} {copier}");
+                disenchant_by(state, actor, aegis);
+                assert_eq!(state.objects.get(copy).card_def, id("Myr Enforcer"));
+                assert!(hasty(state, copy), "{actor:?} {copier}");
+            });
+        } else {
+            let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+            saheeli_copies(&mut state, saheeli, copy, elves);
+            live_and_reloaded(state, |state| {
+                assert!(!hasty(state, copy), "{actor:?} {copier}");
+                to_main_of(state, actor.opponent());
+                assert_eq!(state.objects.get(copy).card_def, id("Myr Enforcer"));
+                assert!(hasty(state, copy), "{actor:?} {copier}");
+            });
+        }
+    }
+}
+
+/// Oko's +1 makes the token, or a copy of it, a 3/3 Elk without abilities, so
+/// it has no haste.
+#[test]
+fn cube_copies_elk_loses_the_haste_of_a_reflection_token() {
+    for (actor, copied) in [(P0, false), (P0, true), (P1, false), (P1, true)] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let mut elk = reflection_copies(&mut state, actor, enforcer, 1)[0];
+        if copied {
+            elk = copy_with(&mut state, actor, saheeli, "Phyrexian Metamorph", elk);
+        }
+        assert!(hasty(&state, elk));
+        let oko = put(&mut state, actor, "Oko, Thief of Crowns", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::U], 1);
+        cast(&mut state, oko, &[]);
+        settled(&mut state);
+        activate(&mut state, oko, 1, &[Target::Object(elk)]);
+        settled(&mut state);
+        live_and_reloaded(state, |state| {
+            assert_eq!(power_toughness(state, elk), (3, 3));
+            assert!(!hasty(state, elk), "{actor:?} {copied}");
+            let keywords = engine::effective_keywords(state, elk, Keywords::HASTE);
+            assert!(!keywords.has(Keywords::HASTE), "{actor:?} {copied}");
+        });
+    }
+}
+
+/// Sneak Attack's creature gained its haste, so a copy of it has none.
+#[test]
+fn cube_copies_copy_of_sneak_attacks_creature_has_no_haste() {
+    for (actor, copier) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| COPIERS.map(|copier| (actor, copier)))
+    {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let sneak = put(&mut state, actor, "Sneak Attack", Zone::Battlefield);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 0);
+        activate(&mut state, sneak, 0, &[]);
+        settle_choosing(&mut state, enforcer);
+        assert!(hasty(&state, enforcer));
+        let copy = copy_with(&mut state, actor, saheeli, copier, enforcer);
+        live_and_reloaded(state, |state| {
+            assert!(!hasty(state, copy), "{actor:?} {copier}");
+            assert!(!saves_copied_haste(state), "{actor:?} {copier}");
+        });
+    }
+}
+
+/// Without a copied haste, the exceptions of a copy keep the hash of the
+/// fields they had before.
+#[cfg(not(feature = "popular-202612-fixtures"))]
+#[test]
+fn cube_copies_hash_changes_only_with_a_copied_haste() {
+    use mtg_kernel::eternal_cube_c8b_v1::C8bCopyModsV1;
+    use std::collections::hash_map::DefaultHasher;
+
+    fn hashed(value: &impl Hash) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+    let mut mods = C8bCopyModsV1 {
+        added_artifact: true,
+        added_subtypes: vec![Subtype::Human.stable_id()],
+        override_name: Some("Absorbing Man".to_owned()),
+        base_pt: Some((4, 4)),
+        added_creature: true,
+        added_legendary: true,
+        added_vigilance: true,
+        ..Default::default()
+    };
+    let before = hashed(&(
+        mods.added_artifact,
+        &mods.added_subtypes,
+        &mods.override_name,
+        mods.base_pt,
+        mods.illusion_sacrifice,
+        mods.added_creature,
+        mods.added_legendary,
+        mods.added_vigilance,
+    ));
+    assert_eq!(hashed(&mods), before);
+    mods.added_haste = true;
+    assert_ne!(hashed(&mods), before);
+}

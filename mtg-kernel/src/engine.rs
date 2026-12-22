@@ -36084,6 +36084,10 @@ pub fn has_effective_keyword(state: &GameState, id: ObjectId, kw: Keywords) -> b
     {
         return true;
     }
+    if printed_active && kw == Keywords::HASTE && crate::eternal_cube_c8b_v1::adds_haste(state, id)
+    {
+        return true;
+    }
     let bestow_mask = if cfg!(feature = "eternal-fixtures") {
         Keywords(Keywords::REACH.0 | Keywords::TRAMPLE.0 | Keywords::FLYING.0 | Keywords::HASTE.0)
     } else {
@@ -36456,6 +36460,10 @@ fn effective_keywords_unchecked(state: &GameState, id: ObjectId, wanted: Keyword
             || crate::eternal_cube_c8b_v1::adds_vigilance(state, id))
     {
         found = found | Keywords::VIGILANCE;
+    }
+    if printed_active && asks(Keywords::HASTE) && crate::eternal_cube_c8b_v1::adds_haste(state, id)
+    {
+        found = found | Keywords::HASTE;
     }
     let bestowed = if cfg!(feature = "eternal-fixtures") {
         Keywords(Keywords::REACH.0 | Keywords::TRAMPLE.0 | Keywords::FLYING.0 | Keywords::HASTE.0)

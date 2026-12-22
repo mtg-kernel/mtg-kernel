@@ -4005,3 +4005,86 @@ fn cube_copies_aegis_copy_hides_absorbing_mans_prototype_values() {
         }
     }
 }
+
+/// #1609: Absorbing Man copies the token that Reflection of Kiki-Jiki made in
+/// `actor`'s upkeep. "Except it has haste" is one of its copiable values (CR
+/// 707.9a), so he has haste until his copy ends, and so has a Metamorph that
+/// copies him. A save from before that loads, and he goes on without haste.
+#[test]
+fn cube_copies_absorbing_man_copies_a_reflection_tokens_haste() {
+    let hasty = |state: &GameState, object: ObjectId| {
+        let has = engine::has_effective_keyword(state, object, Keywords::HASTE);
+        let all = engine::effective_keywords(state, object, Keywords::HASTE);
+        assert_eq!(all.has(Keywords::HASTE), has);
+        has
+    };
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let mut state = plains();
+        state.active_player = opponent;
+        state.priority_player = opponent;
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let fable = "Fable of the Mirror-Breaker";
+        let fable = put(&mut state, actor, fable, Zone::Battlefield);
+        event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+        settled(&mut state);
+        pass_until(&mut state, |s| {
+            s.active_player == actor && s.step == Step::Upkeep
+        });
+        pool(&mut state, actor, &[], 1);
+        activate(&mut state, fable, 0, &[Target::Object(enforcer)]);
+        settled(&mut state);
+        let mut tokens = named(&state, actor, "Myr Enforcer");
+        tokens.retain(|&object| object != enforcer);
+        assert_eq!(tokens.len(), 1);
+        run_until(
+            &mut state,
+            |s| s.step == Step::Main1 && s.stack.is_empty() && s.engine.pending_triggers.is_empty(),
+            |_, decision| match decision {
+                Decision::ChooseTargets { .. } => {
+                    Some(Action::ChooseTarget(Target::Object(tokens[0])))
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(state.active_player, actor);
+        assert_eq!(state.objects.get(man).card_def, id("Myr Enforcer"));
+        assert_eq!(engine::effective_name(&state, man), "Absorbing Man");
+        assert!(hasty(&state, man));
+
+        let mut save = serde_json::to_value(&state).unwrap();
+        let copies = &mut save["eternal_v1"]["c8c"]["absorbing_copies"];
+        let copy = copies[0].as_object_mut().unwrap();
+        assert_eq!(copy.remove("copied_haste"), Some(Value::Bool(true)));
+        let old: GameState = serde_json::from_value(save).unwrap();
+        live_and_reloaded(old, actor, |state| {
+            next(state);
+            assert_eq!(state.objects.get(man).card_def, id("Myr Enforcer"));
+            assert!(!hasty(state, man));
+        });
+
+        live_and_reloaded(state, actor, |state| {
+            let battlefield = &state.players[actor.index()].battlefield;
+            assert!(!battlefield.contains(&tokens[0]));
+            assert!(hasty(state, man));
+            pass_until(state, |s| s.step == Step::Main1);
+            let metamorph = put(state, opponent, "Phyrexian Metamorph", Zone::Graveyard);
+            let reanimate = put(state, opponent, "Reanimate", Zone::Hand);
+            pool(state, opponent, &[ManaColor::B], 0);
+            cast(state, reanimate, &[Target::Object(metamorph)]);
+            settle_choosing(state, man);
+            assert_eq!(engine::effective_name(state, metamorph), "Absorbing Man");
+            assert!(hasty(state, metamorph));
+            next(&mut reload(state));
+            // His own copy ends as his controller's turn begins.
+            pass_until(state, |s| {
+                s.active_player == actor && s.step == Step::Upkeep
+            });
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            assert!(!hasty(state, man));
+            assert!(hasty(state, metamorph));
+            next(&mut reload(state));
+        });
+    }
+}

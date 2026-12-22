@@ -90,7 +90,7 @@ const SAHEELI_TARGET: TargetSpec = TargetSpec::StandardV1(
 /// Spider-Man: Spider, Human, Hero), overridden name and base P/T (Superior
 /// Spider-Man), and Phantasmal Image's granted becomes-target sacrifice
 /// triggered ability.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct C8bCopyModsV1 {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -109,6 +109,10 @@ pub struct C8bCopyModsV1 {
     pub added_legendary: bool,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub added_vigilance: bool,
+    /// The copied permanent was Reflection of Kiki-Jiki's token, or a copy of
+    /// it, whose haste is one of its copiable values (707.9a).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub added_haste: bool,
     #[cfg(feature = "popular-202612-fixtures")]
     #[serde(
         default,
@@ -117,7 +121,35 @@ pub struct C8bCopyModsV1 {
     pub creature_grant_v1: crate::copy_entry_v1::CreatureGrantV1,
 }
 
+/// `added_haste` counts only when it is set, so every other copy keeps its
+/// state hash.
+impl std::hash::Hash for C8bCopyModsV1 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.added_artifact.hash(state);
+        self.added_subtypes.hash(state);
+        self.override_name.hash(state);
+        self.base_pt.hash(state);
+        self.illusion_sacrifice.hash(state);
+        self.added_creature.hash(state);
+        self.added_legendary.hash(state);
+        self.added_vigilance.hash(state);
+        #[cfg(feature = "popular-202612-fixtures")]
+        self.creature_grant_v1.hash(state);
+        if self.added_haste {
+            b"added-haste/v1".hash(state);
+        }
+    }
+}
+
 impl C8bCopyModsV1 {
+    /// Only the haste of Reflection of Kiki-Jiki's token.
+    fn haste() -> Self {
+        Self {
+            added_haste: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         #[cfg(feature = "popular-202612-fixtures")]
         if !self.creature_grant_v1.is_empty() {
@@ -131,6 +163,7 @@ impl C8bCopyModsV1 {
             && !self.added_creature
             && !self.added_legendary
             && !self.added_vigilance
+            && !self.added_haste
     }
 
     pub(crate) fn merge_subtypes(&mut self, extra: &[Subtype]) {
@@ -1097,6 +1130,37 @@ pub(crate) fn adds_vigilance(state: &GameState, object: ObjectId) -> bool {
         && active_copy_mods(state, object).is_some_and(|mods| mods.added_vigilance)
 }
 
+/// Whether `object` has haste in Layer 1 by copying Reflection of Kiki-Jiki's
+/// token or a copy of it.
+pub(crate) fn adds_haste(state: &GameState, object: ObjectId) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && (crate::eternal_cube_c8c_v1::absorbing_copy_has_haste(state, object)
+            || active_copy_mods(state, object).is_some_and(|mods| mods.added_haste))
+}
+
+/// Battlefield permanent `object` copied the haste of Reflection of
+/// Kiki-Jiki's token. Its other exceptions of a copy effect stay.
+pub(crate) fn note_copied_haste(state: &mut GameState, object: ObjectId) {
+    let link = live_link(state, object);
+    let copy_mods = &mut c8b_state(state).copy_mods;
+    match copy_mods.iter_mut().find(|(host, _)| *host == link) {
+        Some((_, mods)) => mods.added_haste = true,
+        None => copy_mods.push((link, C8bCopyModsV1::haste())),
+    }
+}
+
+/// Stages the haste for the tokens that the next event creates.
+pub(crate) fn stage_token_haste(state: &mut GameState) {
+    c8b_state(state).pending_token_mods = Some(C8bCopyModsV1::haste());
+}
+
+/// Ends `stage_token_haste`.
+pub(crate) fn unstage_token_haste(state: &mut GameState) {
+    if let Some(eternal) = state.eternal_v1.as_mut() {
+        eternal.c8b.pending_token_mods = None;
+    }
+}
+
 /// Layer 1 copy-added Legendary supertype propagated from an Absorbing Man
 /// copy.
 pub(crate) fn copy_supertypes(state: &GameState, object: ObjectId) -> Option<&'static [Supertype]> {
@@ -1353,6 +1417,11 @@ pub(crate) fn apply_pending_token_mods(state: &mut GameState, object: ObjectId) 
         return;
     };
     if mods.is_empty() {
+        return;
+    }
+    // Haste changes nothing about how the token looks.
+    if mods == C8bCopyModsV1::haste() {
+        note_copied_haste(state, object);
         return;
     }
     let Some(live) = state.objects.try_get(object) else {
