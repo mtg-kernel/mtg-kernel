@@ -132,13 +132,18 @@ fn return_metamorph(
 
 // ---- Playing on, with a save and a load before every answer ------------------------
 
-/// Gives the same answer to the game and to its saved and loaded copy.
+/// Gives the same answer to the game and to its saved and loaded copy. Both play on to the
+/// next decision, because an answer takes effect only then.
 fn answer(state: &mut GameState, action: Action) {
     let mut loaded: GameState =
         serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
     assert_eq!(next(&mut loaded), next(state));
     act(&mut loaded, action.clone());
     act(state, action);
+    assert_eq!(
+        engine::advance_until_decision(&mut loaded),
+        engine::advance_until_decision(state)
+    );
     assert_eq!(loaded.state_hash(), state.state_hash());
 }
 
@@ -530,7 +535,7 @@ fn an_older_save_of_the_choice_never_gives_the_hidden_card() {
         );
 
         let mut loaded: GameState = serde_json::from_value(save).unwrap();
-        act(
+        answer(
             &mut loaded,
             Action::ChooseEffectTarget(Target::Object(game.original)),
         );
