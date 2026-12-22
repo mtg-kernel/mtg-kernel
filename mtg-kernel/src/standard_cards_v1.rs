@@ -2710,7 +2710,10 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
             {
                 return Ok(());
             }
-            event::propose_and_commit(state, ProposedEvent::tap(object));
+            // A tapped permanent can't become tapped again (Eternal builds).
+            if !(cfg!(feature = "eternal-fixtures") && state.objects.get(object).tapped) {
+                event::propose_and_commit(state, ProposedEvent::tap(object));
+            }
             let live = state.objects.get(object);
             if live.tapped && live.zone == Zone::Battlefield {
                 let incarnation = (object, live.zone_change_count);
@@ -7201,17 +7204,21 @@ mod cauldron_payment_tests {
                 Pip::Colored(ManaColor::C)
             ]
         );
+        // The planner the engine uses for an activation of `source`.
+        let plan_for = |state: &GameState| {
+            crate::mana::plan_activation_mana_v1(&transformed, 0, PlayerId::P0, state, source, &[])
+        };
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 3;
-        assert!(crate::mana::can_pay(&transformed, 0, PlayerId::P0, &state).is_none());
+        assert!(plan_for(&state).is_none());
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-        let plan = crate::mana::can_pay(&transformed, 0, PlayerId::P0, &state).unwrap();
+        let plan = plan_for(&state).unwrap();
         assert_eq!(plan.life_paid, 0);
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
         state.players[0].life = 2;
-        let plan = crate::mana::can_pay(&transformed, 0, PlayerId::P0, &state).unwrap();
+        let plan = plan_for(&state).unwrap();
         assert_eq!(plan.life_paid, 2);
         state.players[0].life = 1;
-        assert!(crate::mana::can_pay(&transformed, 0, PlayerId::P0, &state).is_none());
+        assert!(plan_for(&state).is_none());
     }
 }

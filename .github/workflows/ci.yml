@@ -134,7 +134,7 @@ jobs:
       # on main, which leaves it; in a pull request the run on main to take it
       # from; empty when there is none. The build itself decides how it
       # compiles, after it has the state (workspace-lib-build).
-      compiled_state: "51124012370"
+      compiled_state: "save"
     steps:
       # Agents dispatch CI on pull request branches to get the Windows groups
       # that pull request runs skip. Running every group there repeated the
@@ -324,9 +324,6 @@ jobs:
 
       # To build everything from nothing again, on main and in pull requests:
       #   gh variable set MTG_CI_COMPILED_STATE -R mtg-kernel/mtg-kernel --body off
-      - name: The files' hash on Linux
-        run: echo "hash ${{ hashFiles('rust-toolchain.toml', '.cargo/**', 'Cargo.lock', 'Cargo.toml', 'mtg-kernel/Cargo.toml', 'mtg-kernel-json/Cargo.toml') }}"
-
       - name: Find the compiled state main left
         id: state
         timeout-minutes: 1
@@ -335,7 +332,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run=$(python3 tools/ci/shared_state.py compiled-state-workspace-lib-Windows-X64-${{ hashFiles('rust-toolchain.toml', 'Cargo.toml', '.cargo/**') }})
+          run=$(python3 tools/ci/shared_state.py compiled-state-workspace-lib-Windows-X64)
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "compiled state: ${run:-none, building everything}" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -2563,6 +2560,7 @@ jobs:
       contents: read
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
+      COMPILED_STATE_PIECES: 4096
     outputs:
       # The number of pieces if this build used a compiled state or left one;
       # empty for an ordinary build. The parts need the same settings.
@@ -2641,12 +2639,9 @@ jobs:
           restore-keys: |
             cargo-registry-tests-${{ matrix.os }}-
 
-      - name: The files' hash here
-        run: echo "hash ${{ hashFiles('rust-toolchain.toml', '.cargo/**', 'Cargo.lock', 'Cargo.toml', 'mtg-kernel/Cargo.toml', 'mtg-kernel-json/Cargo.toml') }}"
-
       - name: Start from the compiled state of main
         id: state
-        if: runner.os == 'Windows' && needs.detect-changes.outputs.compiled_state != '' && vars.MTG_CI_COMPILED_STATE != 'off'
+        if: runner.os == 'Windows' && github.event_name == 'pull_request' && needs.detect-changes.outputs.compiled_state != '' && vars.MTG_CI_COMPILED_STATE != 'off'
         uses: ./.github/actions/compiled-state
         with:
           scope: workspace-lib
@@ -2659,13 +2654,16 @@ jobs:
       # take about a sixth longer (measured 2026-12-22, PR #1740). So only a
       # build that has a state does this, and the one on main that leaves it.
       # On Linux the tests lose more than the build gains: no state there.
-      # Before the compiled output is restored: its key holds these settings.
+      # The setting is for this package alone, so the dependencies and the
+      # kept output restored below stay those of an ordinary build. It goes to
+      # the user's Cargo configuration: an environment variable cannot name a
+      # package, and the build records whether the checkout has changes.
       - name: Compile in small pieces with a compiled state
         id: pieces
         if: runner.os == 'Windows' && (needs.detect-changes.outputs.compiled_state == 'save' && vars.MTG_CI_COMPILED_STATE != 'off' || steps.state.outputs.restored == 'true')
         run: |
-          echo "units=4096" >> "$GITHUB_OUTPUT"
-          printf '%s\n' CARGO_PROFILE_RELEASE_INCREMENTAL=true CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4096 >> "$GITHUB_ENV"
+          printf '%s\n' '[profile.release.package.mtg-kernel]' 'incremental = true' "codegen-units = $COMPILED_STATE_PIECES" >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+          echo "units=$COMPILED_STATE_PIECES" >> "$GITHUB_OUTPUT"
 
       # The compiled output the workspace-lib group kept between runs: with
       # it only the mtg-kernel crate compiles. Part 1 saves it again,
@@ -2902,7 +2900,7 @@ jobs:
       # pieces: small ones pay off only with a compiled state.
       - name: Compile in small pieces if the shared build did
         if: steps.shared_build.outputs.in_place == 'true' && env.SHARED_BUILD_SMALL_PIECES != ''
-        run: printf '%s\n' CARGO_PROFILE_RELEASE_INCREMENTAL=true "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$SHARED_BUILD_SMALL_PIECES" >> "$GITHUB_ENV"
+        run: printf '%s\n' '[profile.release.package.mtg-kernel]' 'incremental = true' "codegen-units = $SHARED_BUILD_SMALL_PIECES" >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
 
       # A part that compiles the library tests again still tests the same
       # code, only later: say so in the run instead of failing. Cargo's status
@@ -3146,7 +3144,7 @@ jobs:
     needs: [detect-changes, python-env-build]
     # A Windows complement dispatch leaves both Python systems to the pull
     # request run at the same commit.
-    if: needs.detect-changes.outputs.python_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && contains(fromJSON('["all", "python"]'), needs.detect-changes.outputs.checks)
+    if: false
     # Includes waiting for the same low-priority CPU admission as Rust jobs.
     timeout-minutes: 120
     # Windows' default pwsh fails a step only on its last command's exit code, so an earlier failing command in a

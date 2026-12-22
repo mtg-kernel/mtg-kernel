@@ -9,7 +9,8 @@ A pull request, a fork's included, can upload an artifact of any name, and a for
 run on main can build another branch's code (focused-tests.yml does), and a pushed tag called main looks like the branch
 in the API. So an artifact counts only if its run is one of ci.yml, started by a push, at a commit in the history of
 this repository's main. Only such a run's own jobs can put an artifact into it, so the build downloads by name from that
-run.
+run. (A tag called main at such a commit passes this check. Its run has main's own ci.yml, which leaves a state only for
+the branch.)
 
 Reads GH_TOKEN (actions: read, contents: read), GITHUB_API_URL and GITHUB_REPOSITORY. Any error exits non-zero, and the
 pull request then builds without a state.
