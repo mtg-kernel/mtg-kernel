@@ -4127,12 +4127,24 @@ fn public_summary(s: &FastActorSessionV1) -> serde_json::Value {
 }
 
 /// Events committed since `from`, up to the next turn, with every object
-/// named by its definition.
+/// named by its definition. Standard and Eternal builds also mark each new
+/// main phase, combat and end step. How far the turn has gone can depend on
+/// a hidden hand, so those marks are left out and every build compares the
+/// same events.
 pub(crate) fn public_events(s: &FastActorSessionV1, from: usize) -> serde_json::Value {
+    use crate::event::CommittedEvent;
     let st = s.game_state();
     let events: Vec<_> = st.engine.event_history[from.min(st.engine.event_history.len())..]
         .iter()
-        .take_while(|e| !matches!(e, crate::event::CommittedEvent::UpkeepBegan { .. }))
+        .take_while(|e| !matches!(e, CommittedEvent::UpkeepBegan { .. }))
+        .filter(|e| {
+            !matches!(
+                e,
+                CommittedEvent::BeginningPrecombatMainV1 { .. }
+                    | CommittedEvent::BeginningOfCombat { .. }
+                    | CommittedEvent::BeginningEndStep { .. }
+            )
+        })
         .cloned()
         .collect();
     let mut v = super::rewrite::tagged_value(&events);
