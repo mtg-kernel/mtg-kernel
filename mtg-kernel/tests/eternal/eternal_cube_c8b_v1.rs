@@ -6806,7 +6806,8 @@ fn cube_copies_reflection_token_has_what_a_copy_added() {
 /// Mockingbird's copy is also a Bird with flying, and so is Reflection's token of it.
 /// Nothing records what the token copied, so a load accepts that on a copy of the
 /// token because a Mockingbird is in the game. The same holds for a token of
-/// Phantasmal Image as that Mockingbird.
+/// Phantasmal Image as that Mockingbird. A Phyrexian Metamorph that was cast gets the
+/// haste in addition to them.
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
 fn popular_load_accepts_a_copy_of_reflections_token_of_mockingbird() {
@@ -6814,7 +6815,8 @@ fn popular_load_accepts_a_copy_of_reflections_token_of_mockingbird() {
         ["Mockingbird", "Phantasmal Image"]
             .into_iter()
             .flat_map(move |model| {
-                ["Phantasmal Image", "Reanimate"].map(|copier| (actor, model, copier))
+                ["Phantasmal Image", "Phyrexian Metamorph", "Reanimate"]
+                    .map(|copier| (actor, model, copier))
             })
     }) {
         let mut state = main_phase_of(actor);
@@ -7082,6 +7084,28 @@ fn cube_copies_load_refuses_a_tokens_exception_without_its_card() {
             (another, !another),
             "{actor:?}: {decision:?}"
         );
+    }
+}
+
+/// No card in this game makes a token copy without a receipt, so a token has no
+/// additions. A copy of it loads, also with cards around that can add something.
+#[test]
+fn cube_copies_load_accepts_a_copy_of_a_token_that_copied_nothing() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        for name in ["Phantasmal Image", "Superior Spider-Man"] {
+            put(&mut state, actor, name, Zone::Library);
+        }
+        let servo = ProposedEvent::create_token(id("Servo Token"), actor);
+        event::propose_and_commit(&mut state, servo);
+        settled(&mut state);
+        let servo = named(&state, actor, "Servo Token")[0];
+        let copy = metamorph_returns_as(&mut state, actor, servo);
+        live_and_reloaded(state, |state| {
+            next(state);
+            assert_eq!(named(state, actor, "Servo Token"), [servo, copy]);
+            assert!(!saves_exceptions(state, copy));
+        });
     }
 }
 
