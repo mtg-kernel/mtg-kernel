@@ -10,6 +10,7 @@
 use super::{ExportErrorV1, RefusalCodeV1};
 use crate::ids::{ObjectId, ObjectIdTaggingV1, OBJECT_ID_TAG_PREFIX_V1};
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 
 /// Where a reference sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -445,7 +446,10 @@ impl WalkerV1<'_> {
                 }
             }
         }
-        // Object-keyed maps.
+        // Object-keyed maps (planeswalkers' loyalty, a copy choice's values).
+        // Each value is walked here and nowhere else: a resolved id is a plain
+        // number, which a second walk could not pair with its generation.
+        let mut keyed: BTreeSet<String> = BTreeSet::new();
         let tagged_keys: Vec<String> = map
             .keys()
             .filter(|k| parse_tag_str(k).is_some())
@@ -453,11 +457,18 @@ impl WalkerV1<'_> {
             .collect();
         for k in tagged_keys {
             let object = parse_tag_str(&k).expect("filtered");
+            // A loyalty entry links its planeswalker with the generation. The
+            // key names that same permanent, not a card that was in a hand.
+            let link = &map[&k]["permanent"];
+            let generation = (parse_tag(&link["object"]) == Some(object))
+                .then(|| link["zone_change_count"].as_u64())
+                .flatten()
+                .and_then(|g| u32::try_from(g).ok());
             let r = RefV1 {
                 class,
                 slot: self.next_slot(),
                 object,
-                generations: Vec::new(),
+                generations: generation.into_iter().collect(),
                 paid_cost: false,
                 detached_paid_v4: None,
                 cast_receipt: false,
@@ -471,17 +482,16 @@ impl WalkerV1<'_> {
             };
             let mut inner = map.remove(&k).expect("present");
             self.walk(&mut inner, class, parent)?;
-            match (self.resolve)(r)? {
-                Some((id, _)) => {
-                    map.insert(id.to_string(), inner);
-                }
-                None => {
-                    map.insert(k, inner);
-                }
-            }
+            let k = (self.resolve)(r)?.map_or(k, |(id, _)| id.to_string());
+            map.insert(k.clone(), inner);
+            keyed.insert(k);
         }
         // Timestamps and nested values.
-        let keys: Vec<String> = map.keys().cloned().collect();
+        let keys: Vec<String> = map
+            .keys()
+            .filter(|k| !keyed.contains(*k))
+            .cloned()
+            .collect();
         for k in keys {
             let v = map.get_mut(&k).expect("present");
             if parse_tag(v).is_some() || (v.is_number() && is_generation_key(&k)) {

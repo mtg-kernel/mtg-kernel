@@ -18,6 +18,20 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 91 stops Mana Short, Gigadrowse and the tap effect that Rishadan Port
+/// shares with five other cards from tapping a tapped permanent again
+/// (#1479). Dispatch, Sewer-veillance Cam, Rejoinder and Greatsword of Tyr
+/// no longer tap a tapped creature again (#1492). Disruptor Flute and
+/// Anointed Peacekeeper compare the chosen name with the spell being cast
+/// (#1484). Omniscience and Aluren no longer offer to waive a bestow cost
+/// (#1485). A Replicate copy of Consign to Memory may target its original
+/// while the original is colorless (#1454). Storm copies belong to the
+/// player who cast the spell (#1216).
+///
+/// 90 stops Debt to the Deathless, Last Breath, Return to Dust, Suspend,
+/// Overencumbered and Ghost Vacuum at the event that crosses the step
+/// limit, before their next operation (#1133).
+///
 /// 89 uses the chosen printed spell form when offering and paying for
 /// hand casts with Omniscience, including Ice (#1481).
 ///
@@ -306,7 +320,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 89;
+pub const ENGINE_RULES_VERSION_V1: u32 = 91;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

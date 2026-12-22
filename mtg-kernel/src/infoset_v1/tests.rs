@@ -1369,6 +1369,107 @@ fn retraced_highway_robbery_exports_after_relic_exiles_the_discarded_land() {
     }
 }
 
+/// #1552: the engine keeps loyalty in a map keyed by the planeswalker, and
+/// each entry names that planeswalker again. With one on the battlefield, or
+/// one on each side, both viewers export in every mode. In the original game
+/// and in each imported one, Oko then goes up to six and makes a Food.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn issue1552_games_with_planeswalkers_export_and_resume() {
+    use crate::card_def::{card_id_by_name, CARD_DEFS};
+    use crate::engine::{advance_until_decision, Decision};
+    use crate::event::{propose_and_commit, ProposedEvent};
+    use crate::planeswalker_v1::loyalty;
+    use crate::rl::ActionSemanticV1;
+    use crate::state::Zone;
+
+    const OKO: &str = "Oko, Thief of Crowns";
+    const WRENN: &str = "Wrenn and Six";
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    // Uses Oko's first ability, then lists every permanent of both
+    // players with its loyalty.
+    let go_up = |session: &mut FastActorSessionV1, player: PlayerId, at: &str| {
+        let oko = *session.game_state().players[player.index()]
+            .battlefield
+            .iter()
+            .find(|&&card| session.game_state().objects.get(card).card_def == id(OKO))
+            .unwrap_or_else(|| panic!("{at}: Oko is in play"));
+        let mut answer = |wanted: &dyn Fn(&ActionSemanticV1) -> bool| {
+            let menu = session.diagnostic_current_action_semantics().unwrap();
+            let index = menu
+                .iter()
+                .position(wanted)
+                .unwrap_or_else(|| panic!("{at}: {menu:?}"));
+            resume_with(session, index as u32).unwrap_or_else(|error| panic!("{at}: {error}"));
+            session.game_state().stack.is_empty()
+        };
+        let mut resolved = answer(&|action| {
+            matches!(action, ActionSemanticV1::ActivateAbility { source, ability_index: 0, .. }
+                if source.arena_id == oko.0)
+        });
+        while !resolved {
+            resolved = answer(&|action| matches!(action, ActionSemanticV1::Pass { .. }));
+        }
+        let state = session.game_state();
+        assert_eq!(loyalty(state, oko), Some(6), "{at}");
+        [PlayerId::P0, PlayerId::P1].map(|player| {
+            let mut seen: Vec<_> = state.players[player.index()]
+                .battlefield
+                .iter()
+                .map(|&card| {
+                    let def = usize::from(state.objects.get(card).card_def);
+                    (CARD_DEFS[def].name, loyalty(state, card))
+                })
+                .collect();
+            seen.sort_unstable();
+            seen
+        })
+    };
+    let template = import_template();
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let opponent = me.opponent();
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[me.index()] = vec![id(OKO), id("Island"), id("Island")];
+        lists[opponent.index()] = vec![id(WRENN), id("Island"), id("Island")];
+        let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+        for (player, name) in [(me, OKO), (opponent, WRENN)] {
+            let walker = hand_card(&state, player, id(name));
+            propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(walker, Zone::Battlefield),
+            );
+            assert!(matches!(
+                advance_until_decision(&mut state),
+                Decision::CastSpellOrPass { player, .. } if player == me
+            ));
+            let at = format!("{me:?}, after {name}");
+            let mut original = FastActorSessionV1::import_infoset_with_surface_v1(
+                &template,
+                state.clone(),
+                0,
+                None,
+            );
+            let expected = go_up(&mut original, me, &at);
+            assert_eq!(expected[me.index()].len(), 2, "{at}: Oko and the Food");
+            let wrenn = (name == WRENN).then_some((WRENN, Some(3)));
+            assert!(expected[opponent.index()].iter().copied().eq(wrenn), "{at}");
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("{at}, {mode}, {viewer:?}");
+                    let exported = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let payload =
+                        PayloadV1::new(&exported, &template, viewer, 0).expect("a payload");
+                    let mut imported = PayloadV1::from_bytes(&payload.to_bytes())
+                        .and_then(|payload| payload.import())
+                        .unwrap_or_else(|error| panic!("{at}: {error}"));
+                    assert_eq!(go_up(&mut imported, me, &at), expected, "{at}");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(feature = "eternal-fixtures")]
 const REANIMATED_HAWK_OFFER: crate::engine::Decision =
     crate::engine::Decision::ChooseOptionalCost {
@@ -2929,8 +3030,21 @@ fn released_exports_are_unchanged_by_the_hand_token_fix() {
         }
     }
 
+    // Standard and Eternal builds record the start of each precombat main
+    // phase in the history, and an export keeps that record.
+    let main_phases = |state: &crate::state::GameState| {
+        let mut count = 0;
+        for event in &state.engine.event_history {
+            count += usize::from(matches!(
+                event,
+                CommittedEvent::BeginningPrecombatMainV1 { .. }
+            ));
+        }
+        count
+    };
     let mut game = sha2::Sha256::new();
     let mut decisions = 0;
+    let mut marked = 0;
     play(["CawGates", "Faeries"], 3, 300, |s, _| {
         let state = s.game_state();
         for event in &state.engine.event_history {
@@ -2957,13 +3071,31 @@ fn released_exports_are_unchanged_by_the_hand_token_fix() {
                 decklists: [&lists[0], &lists[1]],
                 marks: Some(&marks),
             };
-            for (_, export) in &EXPORT_MODES {
-                fold(&mut game, &export(&input));
+            for (mode, export) in &EXPORT_MODES {
+                let result = export(&input);
+                if let Ok(x) = &result {
+                    let kept = main_phases(&x.state);
+                    assert_eq!(kept, main_phases(state), "{mode}: main phases");
+                    marked += usize::from(kept > 0);
+                }
+                fold(&mut game, &result);
             }
         }
         decisions += 1;
     });
     let game = format!("{:x}", game.finalize());
+
+    assert!(decisions > 20, "{decisions} decisions");
+    if cfg!(feature = "standard-magezero-fixtures") {
+        // The digests were recorded in the default build. An export with a
+        // main phase record has other bytes, so they can't match here. The
+        // test above checks the issue's own scenario in this build: every
+        // mode exports both views, with the token's owner holding no cards.
+        assert!(marked > 0, "an export keeps a main phase record");
+        assert_ne!(game, RELEASED_GAME_DIGEST_751);
+        return;
+    }
+    assert_eq!(marked, 0, "the default build records no main phase");
 
     let mut scenario = sha2::Sha256::new();
     for actor in [PlayerId::P0, PlayerId::P1] {
@@ -2975,8 +3107,6 @@ fn released_exports_are_unchanged_by_the_hand_token_fix() {
         }
     }
     let scenario = format!("{:x}", scenario.finalize());
-
-    assert!(decisions > 20, "{decisions} decisions");
     assert_eq!(
         (game.as_str(), scenario.as_str()),
         (RELEASED_GAME_DIGEST_751, RELEASED_SCENARIO_DIGEST_751),
@@ -3819,12 +3949,24 @@ fn public_summary(s: &FastActorSessionV1) -> serde_json::Value {
 }
 
 /// Events committed since `from`, up to the next turn, with every object
-/// named by its definition.
+/// named by its definition. Standard and Eternal builds also mark each new
+/// main phase, combat and end step. How far the turn has gone can depend on
+/// a hidden hand, so those marks are left out and every build compares the
+/// same events.
 pub(crate) fn public_events(s: &FastActorSessionV1, from: usize) -> serde_json::Value {
+    use crate::event::CommittedEvent;
     let st = s.game_state();
     let events: Vec<_> = st.engine.event_history[from.min(st.engine.event_history.len())..]
         .iter()
-        .take_while(|e| !matches!(e, crate::event::CommittedEvent::UpkeepBegan { .. }))
+        .take_while(|e| !matches!(e, CommittedEvent::UpkeepBegan { .. }))
+        .filter(|e| {
+            !matches!(
+                e,
+                CommittedEvent::BeginningPrecombatMainV1 { .. }
+                    | CommittedEvent::BeginningOfCombat { .. }
+                    | CommittedEvent::BeginningEndStep { .. }
+            )
+        })
         .cloned()
         .collect();
     let mut v = super::rewrite::tagged_value(&events);
@@ -4614,6 +4756,7 @@ fn discard_payloads_import_at_the_live_discard_point() {
 fn r3_refuses_only_the_opponents_library_search() {
     use crate::effect::library_choice_search_v2::plan_future_v3;
     let (mut own, mut own_exported, mut opponent) = (0u32, 0u32, 0u32);
+    let mut undercity = 0u32;
     let mut own_refusals: std::collections::BTreeMap<String, u32> = Default::default();
     for (decks, seed) in [
         (["CawGates", "Faeries"], 61u64),
@@ -4628,6 +4771,23 @@ fn r3_refuses_only_the_opponents_library_search() {
             let own_plan = matches!(plan_future_v3(st, v), Ok(Some(_)));
             let opponent_plan = matches!(plan_future_v3(st, v.opponent()), Ok(Some(_)));
             let x = export_at(s, v, ExportOptionsV1::default());
+            // Eternal builds bind an Undercity room to the ability that is
+            // resolving, and the export refuses that before it looks at the
+            // room's own library search (Secret Entrance).
+            let bound_room = cfg!(feature = "eternal-fixtures")
+                && crate::eternal_cards_v1::e3::dungeons::occurrences::undercity_requires_successor(
+                    st,
+                );
+            if bound_room && (own_plan || opponent_plan) {
+                own += u32::from(own_plan);
+                undercity += 1;
+                assert!(
+                    matches!(&x, Err(ExportErrorV1::Refused { code: RefusalCodeV1::R3, detail })
+                        if detail == "Bound Undercity rooms are unavailable in this infoset export"),
+                    "{decks:?}: a bound Undercity room refuses R3"
+                );
+                return;
+            }
             if own_plan {
                 own += 1;
                 match &x {
@@ -4656,6 +4816,11 @@ fn r3_refuses_only_the_opponents_library_search() {
         "library searches: {own} of V's own ({own_exported} exported, refusals {own_refusals:?}), {opponent} of the opponent's"
     );
     assert!(own > 0, "V's own library searches witnessed");
+    assert_eq!(
+        undercity > 0,
+        cfg!(feature = "eternal-fixtures"),
+        "only Eternal builds bind the room: {undercity}"
+    );
 }
 
 /// Amendment 43.9, cut 2 (R2): a live optional-cost reshape and the madness

@@ -205,6 +205,10 @@ fn counter_values(state: &GameState, id: ObjectId) -> Result<CountersV63, String
     })
 }
 fn form(state: &GameState, id: ObjectId) -> Result<public::FormV1, String> {
+    crate::continuous_source_frame_v1::with_frame(state, || form_unframed(state, id))
+}
+// The body of the function above, run inside its source-list frame.
+fn form_unframed(state: &GameState, id: ObjectId) -> Result<public::FormV1, String> {
     let o = state.objects.get(id);
     let base_power = crate::engine::effective_base_power(state, id);
     let base_toughness = crate::engine::effective_base_toughness(state, id);
@@ -239,14 +243,7 @@ fn form(state: &GameState, id: ObjectId) -> Result<public::FormV1, String> {
         base_toughness,
         power: pt.map(|p| p.0),
         toughness: pt.map(|p| p.1),
-        keyword_bits: (0..u32::BITS).fold(0, |bits, bit| {
-            let k = Keywords(1u32 << bit);
-            if crate::engine::has_effective_keyword(state, id, k) {
-                bits | k.0
-            } else {
-                bits
-            }
-        }),
+        keyword_bits: crate::engine::effective_keywords(state, id, Keywords(u32::MAX)).0,
         ward_generic: if o.v4.face_down_v1.is_some_and(|f| f.disguised) && !removed {
             2
         } else if active {

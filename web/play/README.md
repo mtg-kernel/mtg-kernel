@@ -20,7 +20,7 @@ On iPhone, open the page in Safari and use Share and Add to Home Screen. On Andr
 - A destination only passes quiet priority windows. It stops for a spell or ability on the stack, a battlefield or life change, combat decisions, other required choices, or the first decision at or after the destination. The engine skips a phase if you have no choice there. Tap **Stop** to cancel. The game menu also offers optional mana-only auto-pass. Turn it off to float mana.
 - The game menu lets you exit or concede. An interrupted game can be resumed from the same browser, which keeps one active game and the 100 latest results. Clear history preserves the active game. Clearing site data removes both. If storage is unavailable the page warns that progress only lasts in the tab.
 
-The service worker caches static files under the Play scope. It waits for older tabs to close before replacing a version. A changed engine may no longer be able to replay an older save. If replay fails, the game remains saved until you explicitly end it.
+The service worker caches static files under the Play scope. It waits for older tabs to close before replacing a version, then removes the older files. If the whole browser closed first, they go on the next visit to Play or with the next update. A changed engine may no longer be able to replay an older save. If replay fails, the game remains saved until you explicitly end it.
 
 ## Runtime
 
@@ -42,7 +42,7 @@ Run from the repository root with its pinned Rust toolchain and Python, Node 24.
 rustup target add wasm32-wasip1
 python web/play/build.py --out web/play/dist
 node web/play/smoke.mjs web/play/dist --local
-node --test web/play/save.test.mjs
+node --test web/play/save.test.mjs web/play/sw.test.mjs
 python -m unittest discover -s site/scripts -p test_assemble.py
 python web/engine/materialize_release.py
 python site/scripts/assemble.py --play-dist web/play/dist --out web/play/target/site
@@ -50,9 +50,11 @@ npm ci --prefix viewer
 (cd viewer && npx playwright install chromium webkit)
 node web/play/browser.mjs web/play/target/site
 node web/play/browser.mjs web/play/target/site webkit
+node web/play/update.mjs web/play/target/site
+node web/play/update.mjs web/play/target/site webkit
 ```
 
-Use `--archive PATH` to reuse a verified copy of the public ZIP or `--wasm PATH` to package a module already built from this source. Set `PLAY_SCREENSHOTS` to a scratch directory for layout evidence. The browser test also accepts the deployed Play URL in place of the assembled directory. It uses a fresh context and exercises real touch input, storage and a reload with the network disabled.
+Use `--archive PATH` to reuse a verified copy of the public ZIP or `--wasm PATH` to package a module already built from this source. Set `PLAY_SCREENSHOTS` to a scratch directory for layout evidence. The browser test also accepts the deployed Play URL in place of the assembled directory. It uses a fresh context and exercises real touch input, storage and a reload with the network disabled. The update test serves the assembled directory as three releases. It checks which files stay stored, that the saved game resumes, and that Play works offline after each update.
 
 The Viewer workflow includes Decision Studio, the spectator release and Play in the same checked artifact. Only the default branch publishes it. The homepage alone can still be assembled without `--play-dist`.
 

@@ -997,14 +997,17 @@ pub(crate) fn execute(op: &E6bOpV1, ctx: &ExecCtx, state: &mut GameState) {
                 }
             }
             if let Some(target) = bound_battlefield_target(ctx, state, 0) {
-                if crate::engine::effect_target_is_legal(
-                    state,
-                    ctx.source,
-                    ctx.controller,
-                    TargetSpec::StandardV1(StandardTargetV1::UpToOneOpponentCreatureV1),
-                    &ctx.targets,
-                    0,
-                ) {
+                // A tapped creature can't become tapped again.
+                if !state.objects.get(target).tapped
+                    && crate::engine::effect_target_is_legal(
+                        state,
+                        ctx.source,
+                        ctx.controller,
+                        TargetSpec::StandardV1(StandardTargetV1::UpToOneOpponentCreatureV1),
+                        &ctx.targets,
+                        0,
+                    )
+                {
                     event::propose_and_commit(state, ProposedEvent::tap(target));
                 }
             }
