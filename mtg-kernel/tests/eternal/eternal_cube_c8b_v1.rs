@@ -5004,7 +5004,8 @@ fn cube_copies_metamorph_copies_a_tyrants_token_under_a_stage_copy_next_turn() {
 }
 
 /// The permanent beneath and whether Saheeli's copy has ended, for the two tests below.
-const COVERED_SAHEELI_COPIES: [(&str, bool); 1] = [("Superior Spider-Man", false)];
+const COVERED_SAHEELI_COPIES: [(&str, bool); 2] =
+    [("Superior Spider-Man", false), ("Vaultborn Tyrant", true)];
 
 /// Applies `change` to the two receipts that `save` has of Metamorph's copy.
 fn change_metamorph_receipts(save: &mut Value, change: impl Fn(&mut Value)) {

@@ -2046,6 +2046,25 @@ fn unrecorded_copy_possible(state: &GameState, link: ObjectLinkV4) -> bool {
         || in_game("Curie, Emergent Intelligence")
 }
 
+/// The card that `link` entered as, if it left a receipt as an entry copy or a
+/// token copy before `before`.
+fn recorded_entry_card(state: &GameState, link: ObjectLinkV4, before: usize) -> Option<u16> {
+    state.engine.event_history[..before].iter().find_map(|ev| {
+        let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
+            return None;
+        };
+        match journal.as_ref() {
+            ProvenanceV1::EntryCopyApplied { host, values, .. } if *host == link => {
+                Some(values.card_def)
+            }
+            ProvenanceV1::TokenCopyCreated { token, values, .. } if *token == link => {
+                Some(values.card_def)
+            }
+            _ => None,
+        }
+    })
+}
+
 /// Whether `link`, which entered as a copy, showed `card_def` before `before`
 /// only through a newer copy, which hid what its entry copy adds. Thespian's
 /// Stage, Shifting Woodland, Curie and Assimilation Aegis leave no receipt of
@@ -2064,17 +2083,7 @@ fn newer_copy_hid_entry_copy(
     {
         return false;
     }
-    let entered_as = state.engine.event_history[..before]
-        .iter()
-        .find_map(|ev| {
-            let event::CommittedEvent::CopyEntryProvenanceV1 { journal } = ev else {
-                return None;
-            };
-            let ProvenanceV1::EntryCopyApplied { host, values, .. } = journal.as_ref() else {
-                return None;
-            };
-            (*host == link).then_some(values.card_def)
-        })
+    let entered_as = recorded_entry_card(state, link, before)
         .or_else(|| noncast_entry_link(state, link, before).map(|copy| copy.copied.card_def))
         .or_else(|| {
             // A Metamorph that was cast has no receipt either. Its history
@@ -2363,14 +2372,15 @@ fn donor_def_and_face_match(
                 (*token == donor).then_some((*create_at, values))
             })
         {
-            if tok_values.card_def != card_def
+            if (tok_values.card_def != card_def
                 || face_after_transforms_between(
                     state,
                     donor.object,
                     tok_values.face_index,
                     tok_create_at + 1,
                     at,
-                ) != Some(face_index)
+                ) != Some(face_index))
+                && !newer_copy_hid_entry_copy(state, donor, card_def, at, depth + 1)
             {
                 return false;
             }
@@ -4160,10 +4170,10 @@ pub(crate) fn validate_completed_copy(
         let Some(expected_mods) = authenticated_mods_for_link(state, donor_link, entry, 0) else {
             return false;
         };
-        if mods != &expected_mods
-            && (mods != &default_mods
-                || !newer_copy_hid_entry_copy(state, donor_link, copy.copied.card_def, entry, 0))
-        {
+        let hidden = newer_copy_hid_entry_copy(state, donor_link, copy.copied.card_def, entry, 0);
+        // If a receipt names another card, a newer copy hid every exception.
+        let proven = hidden && recorded_entry_card(state, donor_link, entry).is_some();
+        if (mods != &expected_mods || proven) && (mods != &default_mods || !hidden) {
             return false;
         }
 
