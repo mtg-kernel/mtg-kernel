@@ -32483,24 +32483,40 @@ fn dropping_held_row_v1<T>(state: &mut GameState, work: impl FnOnce(&mut GameSta
 
 /// A resolving spell stays on the stack until it has resolved (CR 608.2n), but
 /// its row is taken off to run it. If another item there targets the spell,
-/// keep the row for that item's target check (#1346).
+/// keep the row for that item's target check (#1346). A target that names
+/// another controller for the spell is real only if Commandeer changed it.
+/// Otherwise nothing is kept, and the check refuses the game.
 fn hold_resolving_row_v1(state: &mut GameState, row: &StackItem) {
     let Some(source) = row.v4.source_contract else {
         return;
     };
-    let names_it = |contract: &StackTargetContractV4| {
-        matches!(
-            *contract,
-            StackTargetContractV4::Object { object, zone: Zone::Stack, zone_change_count, .. }
-                if (object, zone_change_count) == (source.source, source.zone_change_count)
-        )
-    };
-    let targeted = row.kind == StackItemKind::Spell
-        && state
-            .stack
-            .iter()
-            .any(|item| item.v4.target_contracts.iter().any(names_it));
-    if targeted {
+    if row.kind != StackItemKind::Spell {
+        return;
+    }
+    let mut named = state
+        .stack
+        .iter()
+        .flat_map(|item| &item.v4.target_contracts)
+        .filter_map(|contract| match *contract {
+            StackTargetContractV4::Object {
+                object,
+                controller,
+                zone: Zone::Stack,
+                zone_change_count,
+                ..
+            } if (object, zone_change_count) == (source.source, source.zone_change_count) => {
+                Some(controller)
+            }
+            _ => None,
+        })
+        .peekable();
+    if named.peek().is_none() {
+        return;
+    }
+    let live = state.objects.get(source.source).controller;
+    if named.all(|controller| controller == live)
+        || crate::eternal_vintage_e7b_v1::spell_caster(state, row).is_some()
+    {
         let row = std::sync::Arc::new(row.clone());
         state.engine.event_history.set_held_row_v1(Some(row));
     }
