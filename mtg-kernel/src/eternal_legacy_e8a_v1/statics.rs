@@ -13,6 +13,7 @@ use super::{
     VALGAVOTHS_LAIR, WIGHT_OF_THE_RELIQUARY, WISHCLAW_TALISMAN,
 };
 use crate::card_def::{CardType, Subtype, Supertype, CARD_DEFS};
+use crate::eternal_legacy_e9a_v1::{BLOOD_MOON, MAGUS_OF_THE_MOON};
 use crate::event::{self, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
@@ -61,6 +62,47 @@ fn nonbasic_land(state: &GameState, object: ObjectId) -> bool {
                         .contains(&CardType::Land)
                         && !def.supertypes.contains(&Supertype::Basic)
                 })
+    })
+}
+
+/// The permanents named `name` (Urborg, Yavimaya) whose ability adds a land
+/// type to all lands. The effect applies in layer 4, so losing the ability to
+/// Dress Down in layer 6 doesn't stop it (613.6). Beside a land type setter
+/// it does: that one takes the ability away in layer 4 (305.7), and should
+/// also do so when Dress Down hit the setter as well (#1451).
+pub(crate) fn land_type_sources<'a>(
+    state: &'a GameState,
+    name: &'static str,
+) -> impl Iterator<Item = ObjectId> + 'a {
+    use crate::continuous_characteristics_v1::{adds_land_type, removal_timestamp};
+    battlefield(state).filter(move |&object| {
+        face_up_named(state, object, name)
+            && adds_land_type(state, object)
+            && (removal_timestamp(state, object).is_none()
+                || !battlefield(state).any(|setter| {
+                    [HARBINGER_OF_THE_SEAS, BLOOD_MOON, MAGUS_OF_THE_MOON]
+                        .iter()
+                        .any(|name| face_up_named(state, setter, name))
+                }))
+    })
+}
+
+/// The permanents both players have on the battlefield.
+fn battlefield(state: &GameState) -> impl Iterator<Item = ObjectId> + '_ {
+    [PlayerId::P0, PlayerId::P1]
+        .into_iter()
+        .flat_map(|player| state.players[player.index()].battlefield.iter().copied())
+}
+
+/// Whether `object` is a face-up `name`, with or without its abilities.
+fn face_up_named(state: &GameState, object: ObjectId, name: &str) -> bool {
+    state.objects.try_get(object).is_some_and(|live| {
+        live.zone == Zone::Battlefield
+            && live.v4.face_index == 0
+            && live.v4.face_down_v1.is_none()
+            && CARD_DEFS
+                .get(usize::from(live.card_def))
+                .is_some_and(|def| def.name == name && def.is_executable())
     })
 }
 
@@ -206,7 +248,13 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
         return COLORS.to_vec();
     }
     if let Some((_, _, color)) = land_type_setter(state, object) {
-        return vec![color];
+        // The mana ability comes with the land type, whichever effect set it.
+        // Dress Down takes it from a creature in layer 6 (305.6, 613.1).
+        return if crate::eternal_legacy_e7a_v1::removal_timestamp(state, object).is_none() {
+            vec![color]
+        } else {
+            Vec::new()
+        };
     }
     if active_named(state, object, VALGAVOTHS_LAIR) {
         if let Some(color) = state.objects.get(object).v4.chosen_color {

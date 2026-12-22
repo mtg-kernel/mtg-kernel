@@ -2991,9 +2991,14 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
     // its abilities either (wave S1m), nor does an Invasion Submersible's
     // after its exhaust ability (wave S1q), nor an animated land's or
     // artifact's, which a resolved ability gave it (Celestial Colonnade).
+    // For a printed land, ask what it is now: Life, Zoetic Glyph and others
+    // make lands creatures too. That query never asks about a land's own
+    // abilities, so it doesn't come back here. It could for other permanents
+    // (two Opalescences, Volrath's Shapeshifter).
     if live.zone != Zone::Battlefield {
         return None;
     }
+    let dress_down = active_dress_down_timestamp(state, Some(object))?;
     let is_creature = match crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
         state,
         object,
@@ -3002,19 +3007,18 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
         Some(answer) => answer,
         None => {
             CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
-                def.types_for_face(live.v4.face_index)
-                    .contains(&CardType::Creature)
+                let types = def.types_for_face(live.v4.face_index);
+                types.contains(&CardType::Creature)
                     || (live.v4.animation_timestamp.is_some() && def.animation.is_some())
+                    || (types.contains(&CardType::Land)
+                        && crate::engine::object_has_type(state, object, CardType::Creature))
             }) || crate::eternal_sideboard_s1m_v1::stationed(state, object)
                 || crate::eternal_sideboard_s1q_v1::animated(state, object)
                 || crate::eternal_cube_c9a_v1::is_earthbent(state, object)
                 || crate::eternal_cube_c9c_v1::nissa_animated_timestamp(state, object).is_some()
         }
     };
-    if !is_creature {
-        return None;
-    }
-    active_dress_down_timestamp(state, Some(object))
+    is_creature.then_some(dress_down)
 }
 
 /// Existing Dress Down effects also apply to a prospective creature entry
@@ -3051,7 +3055,9 @@ pub(crate) fn is_extra_forest(state: &GameState, object: ObjectId) -> bool {
                 def.types_for_face(live.v4.face_index)
                     .contains(&CardType::Land)
             })
-    }) && any_active(state, YAVIMAYA)
+    }) && crate::eternal_legacy_e8a_v1::statics::land_type_sources(state, YAVIMAYA)
+        .next()
+        .is_some()
 }
 
 /// The timestamp of the latest Yavimaya, Cradle of Growth whose ability
@@ -3060,7 +3066,7 @@ pub(crate) fn extra_forest_timestamp(state: &GameState, object: ObjectId) -> Opt
     if !is_extra_forest(state, object) {
         return None;
     }
-    active_permanents(state, YAVIMAYA, None)
+    crate::eternal_legacy_e8a_v1::statics::land_type_sources(state, YAVIMAYA)
         .map(|yavimaya| state.objects.get(yavimaya).v4.layer_timestamp.unwrap_or(0))
         .max()
 }
