@@ -2265,6 +2265,14 @@ fn absorbed_again_after(state: &GameState, link: ObjectLinkV4, after: usize) -> 
     })
 }
 
+/// Whether Absorbing Man's copy on `link` is another one now than at `at`: he has
+/// copied something since, or the copy he had then has ended.
+fn absorbing_copy_changed_since(state: &GameState, link: ObjectLinkV4, at: usize) -> bool {
+    absorbed_again_after(state, link, at)
+        || (has_unexpired_absorbing_before(state, link, at)
+            && !crate::eternal_cube_c8c_v1::active_copy(state, link.object))
+}
+
 /// Payment may be inspected after the host has left. Require a copy that
 /// was still active at payment and validate its original target and form.
 pub(crate) fn absorbing_form_at_payment(
@@ -4248,16 +4256,21 @@ pub(crate) fn validate_completed_copy(
                 };
                 let donor_was_absorbing =
                     link_had_name(state, donor_link, crate::eternal_cube_c8c_v1::ABSORBING_MAN);
+                let absorbs_anew = absorbing_copy_changed_since(state, donor_link, entry);
                 // A copy effect may have hidden a prototyped permanent's
-                // values from the Metamorph, or may hide them only now. And
-                // Absorbing Man may have copied another Golem since.
+                // values from the Metamorph, or may hide them only now. One
+                // without a receipt never has such values itself.
                 if prototyped != live_vals.prototyped
-                    && !absorbed_again_after(state, donor_link, entry)
+                    && !absorbs_anew
+                    && (prototyped || !maybe_covered)
                     && !crate::eternal_pauper_pf2c_v1::has_prototype_mark(state, copy.copied.source)
                 {
                     return false;
                 }
-                if donor_was_absorbing {
+                // If the Metamorph can have copied something else than what shows
+                // now, only `copied_additions` says what that can have been.
+                let compares = !absorbs_anew && !maybe_covered;
+                if compares && donor_was_absorbing {
                     #[cfg(feature = "popular-202612-fixtures")]
                     if mods.creature_grant_v1 != live_vals.mods.creature_grant_v1 {
                         return false;
@@ -4272,7 +4285,7 @@ pub(crate) fn validate_completed_copy(
                     {
                         return false;
                     }
-                } else if mods != &live_vals.mods && !maybe_covered {
+                } else if compares && mods != &live_vals.mods {
                     return false;
                 }
                 if !crate::eternal_cube_c8c_v1::is_absorbing_copy(state, copy.copied.source)
