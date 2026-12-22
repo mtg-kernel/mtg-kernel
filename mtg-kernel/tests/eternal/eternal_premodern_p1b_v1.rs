@@ -856,6 +856,60 @@ fn issue1479_rishadan_port_taps_the_city_again_after_it_untaps() {
 }
 
 #[test]
+fn issue1479_harrier_strix_does_not_tap_a_tapped_city_again() {
+    for player in [P0, P1] {
+        let mut state = islands();
+        state.active_player = player;
+        state.priority_player = player;
+        let city = put(&mut state, player, "City of Brass", Zone::Battlefield);
+        let strix = put(&mut state, player, "Harrier Strix", Zone::Hand);
+        act_and_reload(
+            &mut state,
+            Action::ActivateManaAbilityChoice(city, ManaColor::U),
+        );
+        settled(&mut state);
+        assert_eq!(state.players[player.index()].life, 19);
+        assert!(castable(&mut state, strix));
+        act_and_reload(&mut state, Action::CastSpell(strix));
+        assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+        match settle(&mut state) {
+            Some(Decision::ChooseTargets { legal_targets, .. }) => {
+                assert!(legal_targets.contains(&Target::Object(city)));
+            }
+            other => panic!("expected the enters trigger's target, got {other:?}"),
+        }
+        act_and_reload(&mut state, Action::ChooseTarget(Target::Object(city)));
+        settled(&mut state);
+        let events: Vec<CommittedEvent> = state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    CommittedEvent::Tap { .. } | CommittedEvent::Damage { .. }
+                )
+            })
+            .cloned()
+            .collect();
+        assert_eq!(
+            events,
+            [
+                CommittedEvent::Tap { object: city },
+                CommittedEvent::Damage {
+                    source: city,
+                    target: Target::Player(player),
+                    amount: 1,
+                },
+            ]
+        );
+        assert_eq!(state.players[player.index()].life, 19);
+        assert!(state.objects.get(city).tapped);
+        assert_eq!(zone(&state, strix), Zone::Battlefield);
+    }
+}
+
+#[test]
 fn serras_sanctum_adds_white_for_each_enchantment() {
     let mut state = islands();
     let sanctum = put(&mut state, P0, "Serra's Sanctum", Zone::Battlefield);
