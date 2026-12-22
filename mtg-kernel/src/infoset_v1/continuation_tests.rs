@@ -1514,6 +1514,91 @@ mod life_payment {
         check_life_spell("Vicious Rivalry", &mana);
     }
 
+    /// While the spell waits, the exported payment names the spell itself, so
+    /// a loaded game proves it as strictly as the original does. It refuses a
+    /// payment that names a placeholder, another player, another amount or
+    /// another cast.
+    #[test]
+    fn issue1532_an_altered_life_payment_is_refused() {
+        fn payment(state: &mut GameState) -> &mut CommittedEvent {
+            let mut events = state.engine.event_history.iter_mut();
+            events
+                .find(|event| matches!(event, CommittedEvent::CastLifeXPaidV1 { .. }))
+                .unwrap()
+        }
+        let wrong = "spell X disagrees with its additional life payment";
+        let changes: [(fn(&mut GameState), &str); 4] = [
+            (
+                |state| {
+                    let owner = state.objects.get(state.stack[0].source).owner;
+                    let (placeholder, _) = state
+                        .objects
+                        .iter()
+                        .find(|(_, card)| card.owner == owner && card.zone == Zone::Command)
+                        .unwrap();
+                    if let CommittedEvent::CastLifeXPaidV1 { spell, .. } = payment(state) {
+                        *spell = placeholder;
+                    }
+                },
+                wrong,
+            ),
+            (
+                |state| {
+                    if let CommittedEvent::CastLifeXPaidV1 { player, .. } = payment(state) {
+                        *player = player.opponent();
+                    }
+                },
+                wrong,
+            ),
+            (
+                |state| {
+                    if let CommittedEvent::CastLifeXPaidV1 { amount, .. } = payment(state) {
+                        *amount += 1;
+                    }
+                },
+                wrong,
+            ),
+            (
+                |state| {
+                    if let CommittedEvent::CastLifeXPaidV1 { stack_item, .. } = payment(state) {
+                        stack_item.0 += 1;
+                    }
+                },
+                "spell lost its additional life payment",
+            ),
+        ];
+        let template = import_template();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let goblin = "Goblin Piledriver";
+            let lists = decks(
+                me,
+                &[DELUGE, goblin, "Swamp", "Swamp", "Swamp", "Swamp"],
+                &THEIRS,
+            );
+            let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+            let red = [(ManaColor::R, 1), (ManaColor::C, 1)];
+            // The receipt of this older cast names a placeholder in an export.
+            cast_and_resolve(&mut state, me, goblin, &red);
+            let spell = in_hand(&state, me, DELUGE);
+            pay_life(&mut state, me, spell, &DELUGE_MANA, 2);
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("caster {me:?}, {mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let payload =
+                        PayloadV1::new(&out, &template, viewer, 0).expect("fresh surface");
+                    if let Err(error) = payload.import() {
+                        panic!("{at}: {error}");
+                    }
+                    for (change, expected) in changes {
+                        refuse_altered(payload.clone(), out.state.clone(), change, expected);
+                    }
+                }
+            }
+        }
+    }
+
     /// Games that look the same to a viewer export the same bytes. The
     /// opponent does not learn which of two copies the life paid for, how
     /// often that copy had moved, or whether the caster holds the other. The

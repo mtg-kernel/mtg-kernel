@@ -5293,6 +5293,39 @@ pub(crate) enum CommonProjectionScopeV42 {
     KaitoV75,
 }
 
+impl CommonProjectionScopeV42 {
+    /// Whether the card families of one complete observation share its first
+    /// common build. No wildcard arm: a new scope has to choose, because one that
+    /// is left out repeats the whole build and state check for every family.
+    fn shares_common_build(self) -> bool {
+        match self {
+            Self::ExistingV40
+            | Self::FullAjaniV42
+            | Self::FullFaebloomV43
+            | Self::DivineV44
+            | Self::HunterV45
+            | Self::EatenV46
+            | Self::PandaV47
+            | Self::SeasonV48
+            | Self::ConquerorV49
+            | Self::FakeV50 => false,
+            Self::RavenousV51
+            | Self::PreparedV57
+            | Self::NextFiveV59
+            | Self::GraveyardReturnV61
+            | Self::CallV62
+            | Self::EndTurnV68
+            | Self::GenesisWaveV69
+            | Self::VivienV70
+            | Self::MuldrothaV71
+            | Self::TinybonesV72
+            | Self::LilianaV73
+            | Self::ChandraV74
+            | Self::KaitoV75 => true,
+        }
+    }
+}
+
 /// Classification of a caller-declared mainboard, never cast permission or a
 /// replacement for Full preflight. No hidden native zones are inspected here.
 pub(crate) fn require_declared_cards_for_scope(
@@ -5477,10 +5510,8 @@ impl<'a> BorrowedCommonObservationV42<'a> {
         physical: u64,
         substep: (u32, u32),
     ) -> bool {
-        matches!(
-            self.scope,
-            CommonProjectionScopeV42::RavenousV51 | CommonProjectionScopeV42::PreparedV57
-        ) && self.scope == request.0
+        self.scope.shares_common_build()
+            && self.scope == request.0
             && std::ptr::eq(self.state, request.1)
             && std::ptr::eq(self.surface, surface)
             && self.actor == actor
@@ -5549,6 +5580,8 @@ fn common_family_observation_storage_with_proof(
     substep: (u32, u32),
     conqueror_proof: Option<&crate::conqueror_public_v49::ValidatedStateV49<'_>>,
 ) -> Result<PolicyObservationStorageV6> {
+    #[cfg(test)]
+    TEST_COMMON_FAMILY_BUILDS.with(|builds| builds.set(builds.get().saturating_add(1)));
     let (scope, state) = request;
     if !matches!(
         scope,
@@ -16926,6 +16959,22 @@ thread_local! {
     static TEST_VISIBLE_PROJECTION_HASH_V5_CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static TEST_POLICY_V5_OBSERVATIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
     static TEST_POLICY_V5_STABLE_ACTIONS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static TEST_COMMON_FAMILY_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Runs `body` and counts the full common builds this thread made in it.
+#[cfg(all(
+    test,
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+pub(crate) fn test_counting_common_family_builds<T>(body: impl FnOnce() -> T) -> (T, u64) {
+    let before = TEST_COMMON_FAMILY_BUILDS.with(std::cell::Cell::get);
+    let value = body();
+    (
+        value,
+        TEST_COMMON_FAMILY_BUILDS.with(std::cell::Cell::get) - before,
+    )
 }
 
 #[cfg(test)]
@@ -18315,6 +18364,22 @@ fn neutral_face_down_projection_does_not_select_hidden_tutelage_or_aberration() 
 mod borrowed_common_observation_v42_tests {
     use super::*;
 
+    const SHARING_SCOPES: [CommonProjectionScopeV42; 13] = [
+        CommonProjectionScopeV42::PreparedV57,
+        CommonProjectionScopeV42::RavenousV51,
+        CommonProjectionScopeV42::NextFiveV59,
+        CommonProjectionScopeV42::GraveyardReturnV61,
+        CommonProjectionScopeV42::CallV62,
+        CommonProjectionScopeV42::EndTurnV68,
+        CommonProjectionScopeV42::GenesisWaveV69,
+        CommonProjectionScopeV42::VivienV70,
+        CommonProjectionScopeV42::MuldrothaV71,
+        CommonProjectionScopeV42::TinybonesV72,
+        CommonProjectionScopeV42::LilianaV73,
+        CommonProjectionScopeV42::ChandraV74,
+        CommonProjectionScopeV42::KaitoV75,
+    ];
+
     fn same_result(
         left: Result<PolicyObservationStorageV6>,
         right: Result<PolicyObservationStorageV6>,
@@ -18371,10 +18436,8 @@ mod borrowed_common_observation_v42_tests {
                     (0, 1),
                 ),
             );
-            for scope in [
-                CommonProjectionScopeV42::PreparedV57,
-                CommonProjectionScopeV42::RavenousV51,
-            ] {
+            for scope in SHARING_SCOPES {
+                assert!(scope.shares_common_build());
                 let frame = BorrowedCommonObservationV42::build(
                     (scope, &state),
                     &surface,
@@ -18453,7 +18516,61 @@ mod borrowed_common_observation_v42_tests {
                         ),
                     );
                 }
+                // Two valid requests that differ only in the substep index.
+                let first_of_two = BorrowedCommonObservationV42::build(
+                    (scope, &state),
+                    &surface,
+                    actor,
+                    3,
+                    7,
+                    (0, 2),
+                )
+                .unwrap();
+                for (substep, reused) in [((0, 2), true), ((1, 2), false)] {
+                    assert_eq!(
+                        first_of_two.matches((scope, &state), &surface, actor, 3, 7, substep),
+                        reused
+                    );
+                    same_result(
+                        common_family_observation_storage_from_borrowed(
+                            (scope, &state),
+                            &surface,
+                            actor,
+                            3,
+                            7,
+                            substep,
+                            Some(&first_of_two),
+                        ),
+                        common_family_observation_storage_scoped(
+                            (scope, &state),
+                            &surface,
+                            actor,
+                            3,
+                            7,
+                            substep,
+                        ),
+                    );
+                }
                 assert_eq!(original, serde_json::to_vec(&state).unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn one_complete_assembly_builds_the_common_view_once_in_every_sharing_scope_both_seats() {
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            let state = crate::extra_turn_v1::tests::ready(actor);
+            let surface = PolicySurfaceV5::new();
+            for scope in SHARING_SCOPES {
+                crate::akroma_family_public_v40::assert_shared_build_equals_full_rebuild(
+                    &state,
+                    &surface,
+                    actor,
+                    3,
+                    7,
+                    (0, 1),
+                    scope,
+                );
             }
         }
     }

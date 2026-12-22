@@ -847,3 +847,42 @@ fn native_pt_prefix_refuses_overflow_and_uses_public_face_down_form_both_seats()
         assert_eq!(views[0], views[1]);
     }
 }
+
+/// One battlefield lists the objects that can supply each kind of continuous
+/// effect once, instead of scanning every object for each card and keyword.
+#[test]
+fn one_battlefield_lists_each_continuous_source_once_both_seats() {
+    use crate::continuous_source_frame_v1::tallied;
+    let scope = crate::optional_trigger_public_v1::CounterScopeV61::Legacy;
+    let memorial = crate::controlled_creature_grants_v1::MEMORIAL.keywords.0;
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, _) = paid(actor, false);
+        for player in [actor, actor.opponent()] {
+            for _ in 0..3 {
+                put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+            }
+        }
+        put(&mut state, actor, "Akroma's Memorial", Zone::Battlefield);
+        let (framed, tally) = tallied(|| battlefield(&state, scope).unwrap());
+        assert_eq!(tally.unframed, 0);
+        // Five kinds of source, one of them listed for each player.
+        assert!((1..=6).contains(&tally.collected), "{tally:?}");
+        let (scanned, scans) = tallied(|| battlefield_unframed(&state, scope).unwrap());
+        assert_eq!(framed, scanned);
+        assert!(scans.unframed > tally.collected, "{scans:?}");
+        for (seat, cards) in framed.iter().enumerate() {
+            for card in cards {
+                let id = ObjectId(card.reference.incarnation.object);
+                let one_by_one = (0..u32::BITS)
+                    .map(|bit| Keywords(1 << bit))
+                    .filter(|keyword| engine::has_effective_keyword(&state, id, *keyword))
+                    .fold(0, |bits, keyword| bits | keyword.0);
+                assert_eq!(card.form.keyword_bits, one_by_one);
+                assert_eq!(
+                    card.form.keyword_bits & memorial == memorial,
+                    seat == actor.index() && card.form.types.contains(&CardType::Creature)
+                );
+            }
+        }
+    }
+}
