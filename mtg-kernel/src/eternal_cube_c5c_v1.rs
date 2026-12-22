@@ -421,6 +421,12 @@ pub(crate) fn invalid_necromancy_aura(state: &GameState, id: ObjectId) -> Option
     Some(!valid)
 }
 
+/// Whether `host` became a copy through Shifting Woodland's ability this
+/// turn and that copy has not ended.
+pub(crate) fn is_woodland_copy(state: &GameState, host: ObjectLinkV4) -> bool {
+    read_state(state).is_some_and(|c5c| c5c.woodland_copies.contains(&host))
+}
+
 /// The beginning of a cleanup step: Shifting Woodland copies end ("until end
 /// of turn"), and a Necromancy cast at instant speed this turn is sacrificed
 /// by a trigger ("at the beginning of the next cleanup step").

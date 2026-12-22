@@ -3421,14 +3421,17 @@ fn suspend(
 
 /// Thespian's Stage keeps "{2}, {T}: This land becomes a copy of target
 /// land, except it has this ability" while it is a copy: the ability, if
-/// `object` is a Stage copy on the battlefield.
+/// `object` is a Stage copy on the battlefield. Shifting Woodland's copy has
+/// no such exception, so while that is the newer one the ability is gone.
 pub(crate) fn retained_stage_ability(
     state: &GameState,
     object: ObjectId,
 ) -> Option<crate::card_def::ActivatedAbilityDef> {
-    let index = copy_index(state, object)?;
-    let own = read_state(state)?.copies[index].card_def;
-    let def = CARD_DEFS.get(usize::from(own))?;
+    let record = &read_state(state)?.copies[copy_index(state, object)?];
+    if crate::eternal_cube_c5c_v1::is_woodland_copy(state, record.host) {
+        return None;
+    }
+    let def = CARD_DEFS.get(usize::from(record.card_def))?;
     if def.name != THESPIANS_STAGE {
         return None;
     }

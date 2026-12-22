@@ -1868,3 +1868,87 @@ fn c5c_decks_finish_and_replay_through_public_sessions_both_seats() {
         );
     }
 }
+
+// ---- Shifting Woodland and Thespian's Stage --------------------------------------------
+
+/// The same game after a save and a load.
+fn reload(state: &GameState) -> GameState {
+    serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+}
+
+/// Where the menu lists the ability a Stage copy keeps: after the abilities
+/// of the card it now shows.
+fn kept_ability_index(state: &GameState, land: ObjectId) -> u8 {
+    let shown = &CARD_DEFS[state.objects.get(land).card_def as usize];
+    u8::try_from(shown.activated_abilities.len()).unwrap()
+}
+
+/// The abilities of `source` its controller could use now with {2} more.
+fn offered_with_two_mana(state: &GameState, source: ObjectId) -> Vec<u8> {
+    let mut probe = state.clone();
+    let player = probe.objects.get(source).controller;
+    pool(&mut probe, player, &[], 2);
+    priority(&mut probe)
+        .1
+        .into_iter()
+        .filter(|&(object, _)| object == source)
+        .map(|(_, index)| index)
+        .collect()
+}
+
+/// Plays through the opponent's turn to `actor`'s next first main phase.
+fn next_own_main(state: &mut GameState, actor: PlayerId) {
+    pass_until(state, |state| state.active_player == actor.opponent());
+    pass_until(state, |state| {
+        state.active_player == actor && state.step == Step::Main1
+    });
+}
+
+/// `actor`'s Thespian's Stage has been a copy of the opponent's Shifting
+/// Woodland since last turn and is untapped in `actor`'s main phase, with
+/// delirium. Returns the Stage and the Baleful Strix card in the graveyard.
+fn stage_as_woodland(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    let mut state = plains();
+    state.active_player = actor;
+    state.priority_player = actor;
+    let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+    let model = put(
+        &mut state,
+        actor.opponent(),
+        "Shifting Woodland",
+        Zone::Battlefield,
+    );
+    let strix = put(&mut state, actor, "Baleful Strix", Zone::Graveyard);
+    put(&mut state, actor, "Lightning Bolt", Zone::Graveyard);
+    put(&mut state, actor, "Island", Zone::Graveyard);
+    pool(&mut state, actor, &[], 2);
+    activate(&mut state, stage, 0, &[Target::Object(model)]);
+    settled(&mut state);
+    next_own_main(&mut state, actor);
+    assert_eq!(state.objects.get(stage).card_def, id("Shifting Woodland"));
+    assert!(!state.objects.get(stage).tapped);
+    (state, stage, strix)
+}
+
+/// Stage's copy keeps Stage's ability. Woodland's copy says nothing of the
+/// kind, so once Stage is a copy that way, the ability is gone.
+#[test]
+fn cube_copies_stage_loses_its_kept_ability_to_a_woodland_copy() {
+    for actor in [P0, P1] {
+        let (mut state, stage, strix) = stage_as_woodland(actor);
+        assert_eq!(
+            offered_with_two_mana(&state, stage),
+            [kept_ability_index(&state, stage)],
+            "{actor:?}: Stage's own copy keeps it"
+        );
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+        activate(&mut state, stage, 0, &[Target::Object(strix)]);
+        settled(&mut state);
+        for state in [reload(&state), state] {
+            assert_eq!(state.objects.get(stage).card_def, id("Baleful Strix"));
+            assert!(!state.objects.get(stage).tapped);
+            let offered = offered_with_two_mana(&state, stage);
+            assert!(offered.is_empty(), "{actor:?}: {offered:?}");
+        }
+    }
+}
