@@ -1,0 +1,283 @@
+name: Focused Rust tests
+
+# One build, then only the tests named in the input, on any branch of this
+# repository. For a fix in progress: see its new tests run without the whole
+# pull request set. A second job runs Clippy with the same card features. The
+# usual draft pull request run lints no Standard or Eternal code.
+#
+#   gh workflow run focused-tests.yml -f branch=BRANCH \
+#     -f suite=eternal_integration -f tests='issue1479_ eternal_premodern_p1b_v1::'
+#
+# Starting a run needs write access. The branch needs no copy of this file,
+# only the memory-guard action, which main has had since 2026-11-16. The first
+# job looks up the branch's commit. Both other jobs test that commit, and so
+# does a rerun of either. The summary names it.
+#
+# A name runs every test whose path contains it. The run fails if a name
+# matches no test, or only ignored ones. An ignored test among others is
+# skipped, and the summary lists it as ignored.
+#
+# This is not a merge check. A pull request still needs its own ci.yml run,
+# and a pass here says nothing about the tests it did not name. This build is
+# less optimized than the one in ci.yml, so a test near a time or stack limit
+# can end differently here.
+
+'on':
+  workflow_dispatch:
+    inputs:
+      # The branch under test does not need this file. It is a branch name
+      # and nothing else: a commit or a pull request ref could be code from a
+      # fork.
+      branch:
+        description: Branch of this repository to test. Empty tests the branch the run starts from.
+        type: string
+      suite:
+        description: Integration suite, or lib for the library tests
+        type: choice
+        options:
+          - eternal_integration
+          - standard_integration
+          - pauper_integration
+          - fdn_integration
+          - lib
+        default: eternal_integration
+      tests:
+        description: Parts of test names, separated by spaces. Each must run at least one test.
+        type: string
+        required: true
+      features:
+        description: Card features. "usual" is what ci.yml builds the suite with. For lib that is the Eternal library; "none" is the default one.
+        type: choice
+        options:
+          - usual
+          - none
+          - limited-fdn-fixtures
+          - standard-magezero-fixtures
+          - eternal-fixtures
+          - eternal-fixtures,m5-driver-fixtures
+          # "usual" never includes the December cards.
+          - popular-202612-fixtures
+          - popular-202612-fixtures,m5-driver-fixtures
+          - popular-202612-fixtures,eternal-anonymous-copy-fixtures
+        default: usual
+  # A pull request that changes this file runs it on a small case.
+  pull_request:
+    paths:
+      - .github/workflows/focused-tests.yml
+
+run-name: "Focused tests: ${{ inputs.tests || 'self-test' }}${{ inputs.branch && format(' on {0}', inputs.branch) || '' }}"
+
+permissions:
+  contents: read
+
+# A run started from main tests another branch's code, which must not be able
+# to change the cache that main uses.
+cache-mode: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # None of these changes what the engine computes. The first two are as in
+  # ci.yml. Level 1 builds the Eternal suite in 16 minutes, level 3 in 26.
+  CARGO_PROFILE_RELEASE_LTO: "false"
+  CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+  CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
+  CARGO_BUILD_JOBS: "4"
+
+jobs:
+  # Once for both jobs, so a push in between can't give them different code.
+  commit:
+    name: Find the commit to test
+    # The repository's numeric id, as in pinned-release-build.yml: a fork has
+    # another one.
+    if: >-
+      github.repository_id == '1303347549' &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      sha: ${{ steps.find.outputs.sha }}
+    steps:
+      - name: Read the branch
+        id: find
+        shell: bash
+        env:
+          BRANCH: ${{ inputs.branch }}
+        run: |
+          sha=$GITHUB_SHA
+          if [ -n "$BRANCH" ]; then
+            # ls-remote also lists refs that only end in this name, so compare
+            # the whole ref.
+            export REF="refs/heads/$BRANCH"
+            sha=$(git ls-remote "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$REF" |
+              awk '{ name = $0; sub(/^[^\t]*\t/, "", name) } name == ENVIRON["REF"] { print $1 }')
+          fi
+          [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::this repository has no such branch"; exit 1; }
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+  focused:
+    name: Focused ${{ matrix.task }} (${{ inputs.suite || 'self-test' }})
+    needs: commit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [tests, clippy]
+    defaults:
+      run:
+        shell: bash
+    env:
+      COMMIT: ${{ needs.commit.outputs.sha }}
+    steps:
+      # Without a commit the checkout would take the branch this run started
+      # from. Its code must not run, or pass as the branch under test.
+      - name: Require the commit that was looked up
+        run: |
+          [ -n "$COMMIT" ] || { echo "::error::no commit was looked up"; exit 1; }
+
+      # Compressed memory (zram): see the note at the first swap step of
+      # ci.yml (job rust-quality).
+      - name: Add swap space for the build
+        run: |
+          sudo modprobe zram
+          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
+          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
+          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
+          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
+          sudo mkswap /dev/zram0
+          sudo swapon -p 100 /dev/zram0
+
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ env.COMMIT }}
+          persist-credentials: false
+
+      - name: Check that it is that commit
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
+
+      - name: Guard the hosted Linux runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Install pinned Rust
+        run: |
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --component clippy --no-self-update
+
+      - name: Restore the cargo registry
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-tests-ubuntu-24.04-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-registry-tests-ubuntu-24.04-
+
+      # Inputs reach the shell only through the environment and are checked
+      # here: a typed test name may hold only what a Rust path can.
+      - name: Read the request
+        env:
+          SUITE: ${{ inputs.suite || 'eternal_integration' }}
+          FEATURES: ${{ inputs.features || 'usual' }}
+          TESTS: ${{ inputs.tests || 'eternal_premodern_p1b_v1::' }}
+        run: |
+          case "$SUITE" in
+            lib) target=--lib; usual=eternal-fixtures,m5-driver-fixtures ;;
+            eternal_integration) target="--test $SUITE"; usual=eternal-fixtures,m5-driver-fixtures ;;
+            standard_integration) target="--test $SUITE"; usual=standard-magezero-fixtures ;;
+            fdn_integration) target="--test $SUITE"; usual=limited-fdn-fixtures ;;
+            pauper_integration) target="--test $SUITE"; usual= ;;
+            *) echo "::error::unknown suite"; exit 1 ;;
+          esac
+          case "$FEATURES" in
+            usual) features=$usual ;;
+            none) features= ;;
+            *) features=$FEATURES ;;
+          esac
+          [[ "$features" =~ ^([a-z][a-z0-9,-]*)?$ ]] || { echo "::error::features may hold only a-z, 0-9, commas and hyphens"; exit 1; }
+          set -f
+          filters=($TESTS)
+          set +f
+          [ "${#filters[@]}" -gt 0 ] || { echo "::error::name at least one test filter"; exit 1; }
+          for filter in "${filters[@]}"; do
+            [[ "$filter" =~ ^[A-Za-z0-9_:]+$ ]] || { echo "::error::a test filter may hold only letters, digits, _ and :"; exit 1; }
+          done
+          {
+            echo "TARGET=$target"
+            echo "CARGO_ARGS=--release --locked -p mtg-kernel${features:+ --features=$features}"
+            echo "FILTERS=${filters[*]}"
+          } >> "$GITHUB_ENV"
+          {
+            echo "${{ matrix.task }}: commit $(git rev-parse HEAD), suite $SUITE, features ${features:-none}"
+            echo
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build the suite and list its tests
+        if: matrix.task == 'tests'
+        run: |
+          SECONDS=0
+          cargo test $CARGO_ARGS $TARGET --no-run
+          echo "Build: $SECONDS s" | tee -a "$GITHUB_STEP_SUMMARY"
+          cargo test $CARGO_ARGS $TARGET -- --list --format terse | sed -n 's/: test$//p' > all-tests.txt
+          refused=0
+          for filter in $FILTERS; do
+            grep -F -- "$filter" all-tests.txt > matched.txt || true
+            echo "$filter: $(wc -l < matched.txt) tests"
+            # A filter that matches nothing would pass without running a test.
+            if [ ! -s matched.txt ]; then
+              echo "::error::no test matches $filter"
+              refused=1
+            fi
+            # These two play whole Cube games for a measurement. They are run
+            # on purpose, never by a filter that happens to include them.
+            if grep -E '(^|::)(cube_coverage_census_v1|cube_json_limited_fast_engine_windows_parity_v1)$' matched.txt; then
+              echo "::error::$filter would start a Cube game measurement; name a narrower filter"
+              refused=1
+            fi
+          done
+          exit "$refused"
+
+      # libtest matches parts of names, so the summary lists what really ran.
+      # Each filter gets its own process, as ci.yml gives each module one.
+      - name: Run the chosen tests
+        if: matrix.task == 'tests'
+        run: |
+          status=0
+          for filter in $FILTERS; do
+            code=0
+            cargo test $CARGO_ARGS $TARGET -- "$filter" 2>&1 | tee focused.log || code=$?
+            # An ignored test matches its filter without running.
+            if [ "$code" -eq 0 ] && ! grep -qE '^test result: .* [1-9][0-9]* passed;' focused.log; then
+              echo "::error::every test that matches $filter is ignored with these features"
+              code=1
+            fi
+            [ "$code" -eq 0 ] || status=$code
+            {
+              echo
+              echo "$filter: exit $code"
+              echo '```'
+              grep -E '^test .* \.\.\. (ok|FAILED|ignored)|^test result:' focused.log || echo "no test reported a result"
+              echo '```'
+            } >> "$GITHUB_STEP_SUMMARY"
+          done
+          exit "$status"
+
+      # One whole-crate check at a time, library first: see the note at the
+      # Eternal Clippy commands in ci.yml.
+      - name: Run Clippy with the same features
+        if: matrix.task == 'clippy'
+        run: |
+          export CARGO_BUILD_JOBS=2
+          cargo clippy $CARGO_ARGS --lib -- -D warnings
+          cargo clippy $CARGO_ARGS --all-targets -- -D warnings
+
+      - name: Report the hosted Linux runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report

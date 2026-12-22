@@ -1423,11 +1423,20 @@ pub(crate) fn drive_uniform_attempt_with_options(
 }
 
 /// One in-process client Swiss attempt. The runner already chose the physical
-/// chairs, episode and both streams, including any retry. Keep the projection
-/// in sync with the ordinary typed pilot in cube_seat_v1::uniform_attempt.
+/// chairs, episode and both streams, including any retry.
 pub(crate) fn drive_client_swiss_attempt_v2(
     spec: &crate::cube_seat_v1::AttemptSpec<'_>,
     caps: &GameCaps,
+) -> (crate::cube_seat_v1::AttemptOutcome, CubeDealtResetV2) {
+    drive_by_name_attempt_v2(spec, caps, true, false)
+}
+
+/// One uniform attempt under the by-name rule, with what its reset selected.
+pub(crate) fn drive_by_name_attempt_v2(
+    spec: &crate::cube_seat_v1::AttemptSpec<'_>,
+    caps: &GameCaps,
+    typed: bool,
+    sample_pilot_path: bool,
 ) -> (crate::cube_seat_v1::AttemptOutcome, CubeDealtResetV2) {
     let setup = GameSetup {
         decks: spec.decks,
@@ -1437,23 +1446,18 @@ pub(crate) fn drive_client_swiss_attempt_v2(
         action_seed: spec.action_seed,
     };
     let mut reset = CubeDealtResetV2::Unconfirmed;
-    let (decisions, end, tally) =
-        drive_uniform_attempt(&setup, caps, true, false, Some(&mut reset));
-    let outcome = crate::cube_seat_v1::AttemptOutcome {
-        decisions,
-        physical_decisions: tally.physical_decisions,
-        policy_steps: tally.policy_steps,
-        end,
-        last_action_source: tally.last_action_source,
-        first_player_seat: tally.first_player_seat,
-        last_acting_seat: if decisions == 0 {
-            None
-        } else {
-            tally.last_acting_seat
-        },
-        pilot_sample: tally.pilot_sample,
-    };
-    (outcome, reset)
+    let driven = drive_uniform_attempt(&setup, caps, typed, sample_pilot_path, Some(&mut reset));
+    (crate::cube_seat_v1::attempt_outcome(driven), reset)
+}
+
+impl From<CubeDealtResetV2> for crate::cube_seat_v1::ByNameReset {
+    fn from(reset: CubeDealtResetV2) -> Self {
+        match reset {
+            CubeDealtResetV2::ConfirmedByNameV2 => Self::ConfirmedByNameV2,
+            CubeDealtResetV2::OpeningWorkBound => Self::OpeningWorkBound,
+            CubeDealtResetV2::Unconfirmed => Self::Unconfirmed,
+        }
+    }
 }
 
 /// The caller owns the reset result across unwinding, just like the tally.

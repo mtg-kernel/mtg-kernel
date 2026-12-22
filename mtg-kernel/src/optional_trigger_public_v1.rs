@@ -687,6 +687,10 @@ pub(crate) fn checked_form(state: &GameState, id: ObjectId) -> Result<FormV1, St
     form_inner(state, id, true)
 }
 fn form_inner(state: &GameState, id: ObjectId, checked: bool) -> Result<FormV1, String> {
+    crate::continuous_source_frame_v1::with_frame(state, || form_unframed(state, id, checked))
+}
+// The body of the function above, run inside its source-list frame.
+fn form_unframed(state: &GameState, id: ObjectId, checked: bool) -> Result<FormV1, String> {
     let live = state.objects.get(id);
     let (base_power, base_toughness) = if checked {
         (
@@ -704,14 +708,7 @@ fn form_inner(state: &GameState, id: ObjectId, checked: bool) -> Result<FormV1, 
     };
     let printed = crate::continuous_characteristics_v1::printed_abilities_active(state, id);
     let removed = crate::continuous_characteristics_v1::removal_timestamp(state, id).is_some();
-    let keyword_bits = (0..u32::BITS).fold(0, |bits, bit| {
-        let keyword = Keywords(1_u32 << bit);
-        if crate::engine::has_effective_keyword(state, id, keyword) {
-            bits | keyword.0
-        } else {
-            bits
-        }
-    });
+    let keyword_bits = crate::engine::effective_keywords(state, id, Keywords(u32::MAX)).0;
     Ok(FormV1 {
         names: crate::engine::effective_names(state, id)
             .into_iter()

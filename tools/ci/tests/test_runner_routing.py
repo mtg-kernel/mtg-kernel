@@ -627,6 +627,17 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("if: matrix.group == 'native-store-1' || (matrix.group == 'native-store' && runner.os == 'Linux')",
                       stub)
 
+    def test_limited_store_compiles_its_library_once(self):
+        # As two Cargo calls, hosted Windows compiled the whole library twice and the job passed its two-hour limit.
+        block = job_block("rust-test-groups", "limited-build")
+        steps = [step for step in block.split("\n      - name: ") if "if: matrix.group == 'limited-store'\n" in step]
+        calls = [line for step in steps for line in step.splitlines()
+                 if re.search(r"\bcargo |run_rust_\w+\.py ", line)]
+        self.assertEqual(len(calls), 1, "limited-store must run all its filters in one Cargo call")
+        for test_filter in ("prior_fdn_batch", "ordinary_departure_retains_color_proof",
+                            "actual_grant_source_still_requires_successor"):
+            self.assertIn(test_filter, calls[0].split())
+
     def test_the_eternal_catalog_runs_each_integration_suite_once(self):
         def calls(block, suite):
             return [line.strip() for line in block.splitlines()
