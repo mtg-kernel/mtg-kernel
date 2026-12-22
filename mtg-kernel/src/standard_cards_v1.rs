@@ -3067,7 +3067,7 @@ pub(crate) fn try_create_token_copy(
     controller: PlayerId,
 ) -> Result<Option<ObjectId>, BoundCrossedV1> {
     step_bound_v1::crossed_v1(state)?;
-    if state.objects.get(original).v4.face_down_v1.is_none()
+    if !is_face_down_permanent(state, original)
         && !crate::linked_aura_operation_v1::locally_owned(state)
         && (crate::heraldic_banner_v1::owns_definition(state.objects.get(original).card_def)
             || crate::banner_of_kinship_v1::entry::owns_entry_definition(
@@ -3137,12 +3137,19 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
     created
 }
 
+/// Whether `object` is face down on the battlefield. A permanent that has left copies as it
+/// last was there (CR 608.2h), also if its card is now face down in exile.
+fn is_face_down_permanent(state: &GameState, object: ObjectId) -> bool {
+    let live = state.objects.get(object);
+    live.zone == Zone::Battlefield && live.v4.face_down_v1.is_some()
+}
+
 /// The definition and face of a token copy of `original`. A face-down permanent copies as a
 /// creature without a name, never as the hidden card (CR 707.2, 708.2a). `None` if the catalog
 /// doesn't have that token.
 fn token_copy_form(state: &GameState, original: ObjectId) -> Option<(u16, u8)> {
-    let live = state.objects.get(original);
-    if live.v4.face_down_v1.is_none() {
+    if !is_face_down_permanent(state, original) {
+        let live = state.objects.get(original);
         return Some((live.card_def, live.v4.face_index));
     }
     crate::card_def::card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
