@@ -3,6 +3,8 @@
 //! `play_game(base, game, ledger)` is the only entry. What the live parts show
 //! goes into a `Record` at once, so a panic cannot take it away again.
 
+mod tests;
+
 use super::stop_row::{stop_row, Open, Stop};
 use super::*;
 
