@@ -33,13 +33,14 @@ const prefix = "mtgk-play-" + play + "-";
 const cache = number => prefix + "release-" + number;
 const older = play + "older-caches";
 // The second name belongs to a copy of Play in the folder "-beta".
-const unrelated = { "someone-elses-cache": 1, [prefix + "beta/-release-1"]: 1 };
+const kept = [site + "kept"];
+const unrelated = { "someone-elses-cache": kept, [prefix + "beta/-release-1"]: kept };
 
 const profile = await mkdtemp(join(tmpdir(), "play-update-"));
 const launch = () => engine.launchPersistentContext(profile, {
   viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
 });
-let context, page, hand, size;
+let context, page, hand, files;
 const errors = [];
 const button = name => page.getByRole("button", { name, exact: true });
 const cards = () => page.locator(".hand-grid .card").allTextContents();
@@ -51,17 +52,20 @@ async function open() {
   await page.goto(play);
 }
 
-// The number of files in every cache of this origin, by name. A version's list
-// of older caches is not a file.
+// The files in every cache of this origin, by name. A version's list of older
+// caches is not a file.
 const stored = tab => tab.evaluate(async older => {
-  const counts = {};
+  const found = {};
   for (const name of await caches.keys()) {
     const entries = await (await caches.open(name)).keys();
-    counts[name] = entries.filter(request => request.url !== older).length;
+    found[name] = entries.map(request => request.url).filter(url => url !== older).sort();
   }
-  return counts;
+  return found;
 }, older);
-const holding = (...numbers) => ({ ...unrelated, ...Object.fromEntries(numbers.map(number => [cache(number), size])) });
+const holding = (...numbers) => ({ ...unrelated, ...Object.fromEntries(numbers.map(number => [cache(number), files])) });
+const store = names => page.evaluate(async ({ names, url }) => {
+  for (const name of names) await (await caches.open(name)).put(url, new Response("kept"));
+}, { names, url: kept[0] });
 
 // Wait on the names alone. Opening a cache by name would create it again if
 // the worker had just removed it.
@@ -117,12 +121,11 @@ try {
   await button("Start game").tap();
   await button("Keep 7").waitFor();
   hand = await cards();
+  assert.equal(hand.length, 7);
   await page.waitForFunction(() => !!navigator.serviceWorker.controller);
-  size = (await stored(page))[cache(1)];
-  assert(size > 15, "the first release should be stored for offline play");
-  await page.evaluate(async names => {
-    for (const name of names) await (await caches.open(name)).put("/kept", new Response("kept"));
-  }, Object.keys(unrelated));
+  files = (await stored(page))[cache(1)];
+  assert(files.length > 15, "the first release should be stored for offline play");
+  await store(Object.keys(unrelated));
   assert.deepEqual(await stored(page), holding(1));
 
   // An older worker that takes over during the download removes the new files.
@@ -157,12 +160,10 @@ try {
 
   // The cleanup is over, so files that come later stay. That holds for a newer
   // release and for an older one that the site went back to.
-  await page.evaluate(async names => {
-    for (const name of names) await (await caches.open(name)).put("/kept", new Response("kept"));
-  }, [cache(2), cache(4)]);
+  await store([cache(2), cache(4)]);
   await page.reload();
   await resumes(3);
-  assert.deepEqual(await stored(page), { ...holding(3), [cache(2)]: 1, [cache(4)]: 1 }, "later files should stay");
+  assert.deepEqual(await stored(page), { ...holding(3), [cache(2)]: kept, [cache(4)]: kept }, "later files should stay");
   assert.deepEqual(errors, []);
   console.log(engine.name(), "failed update, second try, handover, browser restart, saved game and offline files passed.");
 } finally {

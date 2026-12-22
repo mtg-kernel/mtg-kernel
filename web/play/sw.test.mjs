@@ -14,7 +14,7 @@ function browser() {
   const stored = new Map();
   // The browser's list of versions stays empty unless a test fills it, so the
   // other tests show what is safe even before an update appears there. `during`
-  // lets a test do something while an install downloads or writes its own list.
+  // lets a test do something, or fail, at one step of an install or a cleanup.
   const registration = { scope, installing: null, waiting: null };
   const world = { stored, registration, during: {} };
   const pause = async step => {
@@ -43,7 +43,10 @@ function browser() {
     },
     async has(name) { return stored.has(name); },
     async keys() { return [...stored.keys()]; },
-    async delete(name) { return stored.delete(name); },
+    async delete(name) {
+      await pause("delete");
+      return stored.delete(name);
+    },
   };
 
   world.worker = version => {
@@ -106,6 +109,19 @@ test("a version that took over without an activate event cleans up on the first 
   assert.deepEqual(world.versions(), ["b"]);
 });
 
+test("a cleanup that failed or had to wait is done on a later visit", async () => {
+  const { world, b } = await waiting();
+  world.registration.installing = {};
+  await b.activate();
+  assert.deepEqual(world.versions(), ["a", "b"], "another version is installing");
+  world.registration.installing = null;
+  world.during.delete = () => { throw new Error("busy"); };
+  await assert.rejects(b.opens(), /busy/);
+  assert.deepEqual(world.versions(), ["a", "b"]);
+  await b.opens();
+  assert.deepEqual(world.versions(), ["b"]);
+});
+
 test("a version keeps every file that is stored after its own install", async () => {
   const { world, b } = await waiting();
   const c = world.worker("c");
@@ -154,16 +170,25 @@ test("a version that comes back keeps its files while the browser lists it", asy
 
 test("a failed return to the running version doesn't cost the waiting one its files", async () => {
   const { world, a, b } = await waiting();
+  world.registration.waiting = {};
   world.during.download = () => { throw new Error("offline"); };
   await assert.rejects(world.worker("a").install(), /offline/);
   await a.opens();
   assert(world.complete("a") && world.complete("b"));
+  world.registration.waiting = null;
   await b.activate();
   assert.deepEqual(world.versions(), ["b"]);
 });
 
+test("an install that can't store its list downloads nothing", async () => {
+  const { world } = await waiting();
+  world.during.list = () => { throw new Error("full"); };
+  await assert.rejects(world.worker("c").install(), /full/);
+  assert(!world.complete("c"));
+});
+
 test("an install fails if an older version removed its files, and works the next time", async () => {
-  for (const step of ["download", "list"]) {
+  for (const step of ["list", "download"]) {
     const { world } = await waiting();
     const c = world.worker("c");
     world.during[step] = () => world.oldActivate("b");

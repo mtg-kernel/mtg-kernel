@@ -16,13 +16,14 @@ const files = [
 self.addEventListener("install", event => {
   event.waitUntil((async () => {
     const cache = await caches.open(key);
-    await cache.addAll(files.map(url => new Request(url, { cache: "reload" })));
     // Versions install one at a time, so every other Play cache is older. A copy
     // of Play in a folder below this one can share the prefix, but its folder
     // name puts a slash in the rest of the name.
     const names = (await caches.keys()).filter(name => name.startsWith(prefix) &&
       name !== key && !name.slice(prefix.length).includes("/"));
+    // The list goes first. If there is no room for it, nothing is downloaded.
     await cache.put(older, new Response(JSON.stringify(names)));
+    await cache.addAll(files.map(url => new Request(url, { cache: "reload" })));
     // An older version that took over meanwhile may have removed this cache. Then
     // fail, so that the browser installs this version again later.
     if (!await caches.has(key)) throw new Error("The new files were removed.");
@@ -31,7 +32,8 @@ self.addEventListener("install", event => {
 
 // Only the version in charge calls this. It removes what was there before it, so
 // a newer version's files are not on its list. The site can go back to a version
-// that is. So use the list once, and not while another version installs or waits.
+// that is. So the list goes once those files are gone, and it isn't used while
+// another version installs or waits.
 async function removeOldFiles() {
   const cache = await caches.open(key);
   const names = await (await cache.match(older))?.json();
