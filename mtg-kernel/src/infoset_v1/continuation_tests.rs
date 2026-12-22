@@ -1780,19 +1780,19 @@ mod departed {
     }
 
     /// The game goes on above the Bolt after the token ceased: its owner
-    /// casts Accumulated Knowledge and draws a card from the library.
+    /// casts Union of the Third Path and draws a card from the library.
     fn check_departed_target_later(zone: Zone) {
-        const KNOWLEDGE: &str = "Accumulated Knowledge";
+        const UNION: &str = "Union of the Third Path";
         for me in [PlayerId::P0, PlayerId::P1] {
-            let (mut state, lists, [_, bolt]) = departed_target(me, KNOWLEDGE, zone);
+            let (mut state, lists, [_, bolt]) = departed_target(me, UNION, zone);
             let waiting = |state: &GameState| -> Vec<ObjectId> {
                 state.stack.iter().map(|row| row.source).collect()
             };
-            float(&mut state, me, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
-            let knowledge = hand_card(&state, me, card_id_by_name(KNOWLEDGE).unwrap());
-            act(&mut state, Action::CastSpell(knowledge)).unwrap();
+            float(&mut state, me, &[(ManaColor::W, 1), (ManaColor::C, 2)]);
+            let union = hand_card(&state, me, card_id_by_name(UNION).unwrap());
+            act(&mut state, Action::CastSpell(union)).unwrap();
             advance_until_decision(&mut state);
-            assert_eq!(waiting(&state), [bolt, knowledge]);
+            assert_eq!(waiting(&state), [bolt, union]);
             let label = format!("{zone:?}, {me:?}, a spell was cast");
             check(&state, &lists, &label, Next::Settle);
             pass(&mut state, 2);
