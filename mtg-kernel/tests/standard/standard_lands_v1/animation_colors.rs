@@ -202,22 +202,22 @@ impl Replay {
 
 struct Cauldron {
     artifact: ObjectId,
-    surge: ObjectId,
+    donor: ObjectId,
 }
 
 impl Cauldron {
     fn put(state: &mut GameState, player: PlayerId) -> Self {
         Self {
             artifact: put(state, player, "Agatha's Soul Cauldron", Zone::Battlefield),
-            surge: put(state, player, "Surge Engine", Zone::Graveyard),
+            donor: put(state, player, "Surge Engine", Zone::Graveyard),
         }
     }
 
     fn grant(&self, game: &mut Replay, land: ObjectId) {
-        game.activate(self.artifact, 0, &[], Some(self.surge));
+        game.activate(self.artifact, 0, &[], Some(self.donor));
         assert!(game.live.objects.get(self.artifact).tapped);
         game.pass_both();
-        assert_eq!(game.live.objects.get(self.surge).zone, Zone::Exile);
+        assert_eq!(game.live.objects.get(self.donor).zone, Zone::Exile);
         game.target(self.artifact, land);
         game.pass_both();
         assert_eq!(game.live.objects.get(land).counters.plus1_plus1, 1);
@@ -237,7 +237,7 @@ impl Cauldron {
         game.activate(land, printed as u8 + 2, &[C, C, U], None);
         let grant = game.live.stack.last().unwrap().v4.cauldron_grant.0.unwrap();
         assert_eq!(grant.host.source, land);
-        assert_eq!((grant.donor.source, grant.local_index), (self.surge, 1));
+        assert_eq!((grant.donor.source, grant.local_index), (self.donor, 1));
         game.pass_both();
         game.colors(land, &[U]);
     }
@@ -369,22 +369,33 @@ fn skrelv_allows_blue_vinestalk_to_block_until_it_turns_green_again() {
     }
 }
 
-/// An animated Reef with more paid activations on the stack. Collector's Cage
+/// An animated land with more paid activations on the stack. Collector's Cage
 /// has just put Witness Protection on it in response.
-struct PendingReef {
+struct PendingLand {
     game: Replay,
-    reef: ObjectId,
+    land: ObjectId,
     aura: ObjectId,
     attached: u64,
 }
 
-/// `waiting` of those activations are on the stack.
-fn reef_pending_under_witness(
+fn reef_pending_under_witness(state: GameState, player: PlayerId, waiting: usize) -> PendingLand {
+    land_pending_under_witness(
+        state,
+        player,
+        ("Restless Reef", REEF_MANA, &[U, B]),
+        waiting,
+    )
+}
+
+/// The land called `name` costs `cost` to animate, which gives it `colors` and
+/// power 4. `waiting` of those activations are on the stack.
+fn land_pending_under_witness(
     mut state: GameState,
     player: PlayerId,
+    (name, cost, colors): (&str, &[ManaColor], &[ManaColor]),
     waiting: usize,
-) -> PendingReef {
-    let reef = put(&mut state, player, "Restless Reef", Zone::Battlefield);
+) -> PendingLand {
+    let land = put(&mut state, player, name, Zone::Battlefield);
     let one = put(&mut state, player, "Gingerbrute", Zone::Battlefield);
     let two = put(&mut state, player, "Gingerbrute", Zone::Battlefield);
     let cage = put(&mut state, player, "Collector's Cage", Zone::Hand);
@@ -410,39 +421,39 @@ fn reef_pending_under_witness(
     assert_eq!(game.live.objects.get(aura).zone, Zone::Exile);
     assert!(game.live.objects.get(aura).v4.face_down_v1.is_some());
 
-    game.animate(reef, REEF_MANA, &[]);
-    game.colors(reef, &[U, B]);
-    let first = game.live.objects.get(reef).v4.animation_timestamp.unwrap();
+    game.animate(land, cost, &[]);
+    game.colors(land, colors);
+    let first = game.live.objects.get(land).v4.animation_timestamp.unwrap();
     for _ in 0..waiting {
-        game.activate(reef, 0, REEF_MANA, None);
-        game.colors(reef, &[U, B]);
+        game.activate(land, 0, cost, None);
+        game.colors(land, colors);
     }
     let pending = game.live.stack.last().unwrap().v4.stack_item_id;
     game.activate(cage, 0, &[C], Some(two));
     assert!(game.live.objects.get(cage).tapped);
     game.pass_both();
     assert_eq!(
-        [one, two, reef].map(|id| engine::effective_power(&game.live, id)),
+        [one, two, land].map(|id| engine::effective_power(&game.live, id)),
         [1, 2, 4]
     );
     assert!(
         matches!(game.decision, Decision::ChooseEffectBoolean { source, .. } if source == cage)
     );
     game.act(Action::ChooseEffectBoolean(true));
-    game.target(aura, reef);
+    game.target(aura, land);
     assert_eq!(game.live.stack.len(), waiting + 1);
     assert_eq!(game.live.stack[waiting].kind, StackItemKind::Spell);
     assert_eq!(game.live.stack[waiting].source, aura);
     game.pass_both();
     assert_eq!(game.live.stack.len(), waiting);
     assert_eq!(game.live.stack[waiting - 1].v4.stack_item_id, pending);
-    assert!(game.live.objects.get(reef).attachments.contains(&aura));
+    assert!(game.live.objects.get(land).attachments.contains(&aura));
     let attached = game.live.objects.get(aura).v4.layer_timestamp.unwrap();
     assert!(attached > first);
-    game.colors(reef, &[G, W]);
-    PendingReef {
+    game.colors(land, &[G, W]);
+    PendingLand {
         game,
-        reef,
+        land,
         aura,
         attached,
     }
@@ -451,9 +462,9 @@ fn reef_pending_under_witness(
 #[test]
 fn pending_reef_animation_sets_blue_black_after_hidden_witness_protection() {
     for player in [PlayerId::P0, PlayerId::P1] {
-        let PendingReef {
+        let PendingLand {
             mut game,
-            reef,
+            land: reef,
             aura,
             attached,
         } = reef_pending_under_witness(ready_at(player, Step::Main1), player, 1);
@@ -479,9 +490,9 @@ fn issue1442_later_reef_activation_keeps_deathtouch_and_shark_over_witness_prote
             "Gurmag Angler",
             Zone::Battlefield,
         );
-        let PendingReef {
+        let PendingLand {
             mut game,
-            reef,
+            land: reef,
             aura,
             attached,
         } = reef_pending_under_witness(state, player, 1);
@@ -579,7 +590,11 @@ fn issue1442_a_later_tidebinder_takes_deathtouch_from_a_reef_over_witness_protec
         let mut state = ready_at(player, Step::Main1);
         let angler = put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
         let tidebinder = put(&mut state, opponent, "Tishana's Tidebinder", Zone::Hand);
-        let PendingReef { mut game, reef, .. } = reef_pending_under_witness(state, player, 2);
+        let PendingLand {
+            mut game,
+            land: reef,
+            ..
+        } = reef_pending_under_witness(state, player, 2);
         let check = |game: &Replay, deathtouch: bool| {
             for state in [&game.live, &game.restored] {
                 assert_eq!(
@@ -625,6 +640,105 @@ fn issue1442_a_later_tidebinder_takes_deathtouch_from_a_reef_over_witness_protec
             assert_eq!(state.objects.get(reef).zone, Zone::Graveyard);
             assert_eq!(state.objects.get(angler).zone, Zone::Battlefield);
             assert_eq!(state.objects.get(angler).damage, 4);
+        }
+    }
+}
+
+/// Soulstone Sanctuary's later animation gives it every creature type over
+/// Witness Protection. Kellan's ability, borrowed later still, replaces them
+/// all (CR 613.7), so Kaito's emblem no longer counts it as a Ninja and four
+/// damage kills it.
+#[test]
+fn issue1442_kellans_later_types_replace_an_animation_over_witness_protection() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let opponent = player.opponent();
+        let mut state = ready_at(player, Step::Main1);
+        let kaito = put(&mut state, player, "Kaito, Bane of Nightmares", Zone::Hand);
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(kaito, Zone::Battlefield),
+        );
+        let cauldron = Cauldron {
+            artifact: put(&mut state, player, "Agatha's Soul Cauldron", Zone::Hand),
+            donor: put(
+                &mut state,
+                player,
+                "Kellan, Planar Trailblazer",
+                Zone::Graveyard,
+            ),
+        };
+        let burst = put(&mut state, opponent, "Burst Lightning", Zone::Hand);
+        // +1: an emblem with "Ninjas you control get +1/+1."
+        next(&mut state);
+        for action in [
+            Action::ActivateAbility(kaito, 0),
+            Action::Pass,
+            Action::Pass,
+        ] {
+            engine::step(&mut state, action).unwrap();
+            next(&mut state);
+        }
+        assert!(state.stack.is_empty());
+
+        let PendingLand {
+            mut game,
+            land,
+            aura,
+            ..
+        } = land_pending_under_witness(
+            state,
+            player,
+            ("Soulstone Sanctuary", &[C, C, C, C], &[]),
+            1,
+        );
+        let check = |game: &Replay, subtypes: &[Subtype], size: i32| {
+            for state in [&game.live, &game.restored] {
+                assert_eq!(state.objects.get(land).attachments, [aura]);
+                for &subtype in subtypes {
+                    assert!(engine::has_effective_subtype(state, land, subtype));
+                }
+                assert_eq!(engine::effective_power(state, land), size);
+                assert_eq!(engine::effective_toughness(state, land), size);
+            }
+        };
+        check(&game, &[Subtype::Citizen], 1);
+        game.pass_both();
+        assert!(game.live.stack.is_empty());
+        // 3/3, and +1/+1 as a Ninja.
+        check(&game, &[Subtype::Scout, Subtype::Ninja], 4);
+
+        // The Cauldron is newer than Witness Protection, so its grant stays.
+        game.float(player, &[C, C]);
+        game.act(Action::CastSpell(cauldron.artifact));
+        game.pass_both();
+        assert_eq!(
+            game.live.objects.get(cauldron.artifact).zone,
+            Zone::Battlefield
+        );
+        cauldron.grant(&mut game, land);
+        check(&game, &[Subtype::Scout, Subtype::Ninja], 5);
+
+        let printed = CARD_DEFS[game.live.objects.get(land).card_def as usize]
+            .activated_abilities
+            .len();
+        game.activate(land, printed as u8 + 1, &[C, R], None);
+        game.pass_both();
+        let detective = [Subtype::Human, Subtype::Faerie, Subtype::Detective];
+        check(&game, &detective, 4);
+        for state in [&game.live, &game.restored] {
+            assert_eq!(engine::effective_subtype_ids(state, land).len(), 3);
+        }
+
+        game.act(Action::Pass);
+        game.float(opponent, &[C, C, C, C, R]);
+        game.act(Action::CastSpell(burst));
+        assert!(matches!(game.decision, Decision::ChooseKicker { spell, .. } if spell == burst));
+        game.act(Action::ChooseKicker(true));
+        game.target(burst, land);
+        assert_eq!(pool(&game.live, opponent), [0; 6]);
+        game.resolve_spell(burst);
+        for state in [&game.live, &game.restored] {
+            assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
         }
     }
 }

@@ -705,18 +705,20 @@ fn issue1496_an_elk_that_was_a_charmed_island_is_no_mountain() {
     }
 }
 
-/// Swift Reconfiguration on `actor`'s creature land, which is `types` and
-/// taps for `colors`. As a Vehicle it has no land type and taps for `own`
-/// only. Once the Aura is gone it is a land with its types again.
+/// Swift Reconfiguration on `actor`'s animated Elemental land, which has the
+/// added `land_type`, taps for `colors` and is animated with `own`. As a
+/// Vehicle it is no land but keeps the type and the mana. Once the Aura is
+/// gone it is a land again.
 fn check_reconfigured(
     mut state: GameState,
     actor: PlayerId,
     land: ObjectId,
-    (types, colors): (&[Subtype], &[ManaColor]),
+    (land_type, colors): (Subtype, &[ManaColor]),
     own: &[ManaColor],
     what: &str,
 ) {
-    check_land(&mut state, land, types, colors, what);
+    let types = [Subtype::Elemental, land_type];
+    check_land(&mut state, land, &types, colors, what);
     let targets = [Target::Object(land)];
     let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
     for mut branch in [state.clone(), reload_mana_game(&state)] {
@@ -731,8 +733,8 @@ fn check_reconfigured(
                 "{what}: {card_type:?}"
             );
         }
-        check_subtypes(&branch, land, &[Subtype::Vehicle], what);
-        assert_offers(&mut branch, land, own, what);
+        check_subtypes(&branch, land, &[Subtype::Vehicle, land_type], what);
+        assert_offers(&mut branch, land, colors, what);
 
         // Its own animation is still there to activate.
         let mut funded = branch.clone();
@@ -740,14 +742,14 @@ fn check_reconfigured(
         assert!(first_ability_offered(&mut funded, land), "{what}");
 
         remove_setter(&mut branch, actor, swift);
-        check_land(&mut branch, land, types, colors, what);
+        check_land(&mut branch, land, &types, colors, what);
     }
 }
 
-/// An animated land that becomes a Vehicle keeps its own abilities and
-/// nothing that came with an added land type.
+/// By the rules an animated land that becomes a Vehicle loses an added land
+/// type and its mana. It keeps them here, as before #1496.
 #[test]
-fn issue1496_a_reconfigured_creature_land_keeps_only_its_own_mana() {
+fn issue1496_a_reconfigured_creature_land_keeps_added_land_types_as_before() {
     for actor in [P0, P1] {
         for (name, own, generic) in [
             (TAR_PIT, [ManaColor::U, ManaColor::B], 1),
@@ -761,9 +763,8 @@ fn issue1496_a_reconfigured_creature_land_keeps_only_its_own_mana() {
                 settled(&mut state);
                 assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
                 let (land_type, colors) = give_land_type(&mut state, actor, land, &own, source);
-                let types = [Subtype::Elemental, land_type];
                 let what = format!("{name}, {source}");
-                check_reconfigured(state, actor, land, (&types, &colors), &own, &what);
+                check_reconfigured(state, actor, land, (land_type, &colors), &own, &what);
             }
         }
     }
@@ -798,6 +799,51 @@ fn issue1496_harbinger_leaves_a_reconfigured_dual_land_only_blue() {
                 let elves = put(&mut branch, actor, "Llanowar Elves", Zone::Hand);
                 assert!(!castable(&mut branch, elves), "{what}");
             }
+        }
+    }
+}
+
+/// Harbinger makes a Creeping Tar Pit an Island, and a later Compass adds
+/// Swamp. As a Vehicle it keeps both colors, as before #1496. By the rules it
+/// has them too, from its own ability. A game saved while Deathrite Shaman's
+/// target is chosen, with that land to pay for it, plays on.
+#[test]
+fn issue1496_a_reconfigured_land_keeps_the_mana_of_harbinger_and_compass() {
+    use ManaColor::{B, U};
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let mut state = game(actor);
+        let tar_pit = put(&mut state, actor, TAR_PIT, Zone::Battlefield);
+        let shaman = put(&mut state, actor, "Deathrite Shaman", Zone::Battlefield);
+        let [bolt, _] = ["Lightning Bolt", "Brainstorm"]
+            .map(|name| put(&mut state, opponent, name, Zone::Graveyard));
+        pool(&mut state, actor, &[U, B], 1);
+        act(&mut state, Action::ActivateAbility(tar_pit, 0));
+        settled(&mut state);
+        cast_setter(&mut state, actor, HARBINGER);
+        compass_adds(&mut state, actor, tar_pit, 2);
+        let targets = [Target::Object(tar_pit)];
+        cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            assert!(!engine::object_has_type(&branch, tar_pit, CardType::Land));
+            assert_offers(&mut branch, tar_pit, &[U, B], "a Vehicle");
+            check_payment(&branch, tar_pit, U, true, "a Vehicle");
+
+            // {B}, {T}: exile an instant or sorcery card, 2 life lost.
+            act(&mut branch, Action::ActivateAbility(shaman, 1));
+            match next(&mut branch) {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert_eq!(legal_targets.len(), 2);
+                }
+                other => panic!("expected Deathrite Shaman's target, got {other:?}"),
+            }
+            let mut loaded = reload_mana_game(&branch);
+            act(&mut loaded, Action::ChooseTarget(Target::Object(bolt)));
+            settled(&mut loaded);
+            assert!(loaded.objects.get(tar_pit).tapped);
+            assert_eq!(loaded.objects.get(bolt).zone, Zone::Exile);
+            assert_eq!(loaded.players[opponent.index()].life, 18);
         }
     }
 }
@@ -865,6 +911,53 @@ fn issue1540_a_lair_that_enters_with_opalescence_still_chooses_under_dress_down(
                 assert_eq!(state.objects.get(object).zone, Zone::Battlefield);
             }
             assert!(engine::object_has_type(&state, lair, CardType::Creature));
+            assert_eq!(state.objects.get(lair).v4.chosen_color, Some(ManaColor::B));
+        }
+    }
+}
+
+/// Blood Moon returned together with the Lair, so the Lair still has to choose
+/// its color (614.12). It is asked once Blood Moon is gone. Life and Dress Down
+/// don't take that question away.
+#[test]
+fn issue1540_a_lair_that_returned_with_blood_moon_still_chooses_under_dress_down() {
+    for actor in [P0, P1] {
+        for reload in [false, true] {
+            let mut state = game(actor);
+            let [moon, lair] =
+                [MOON, LAIR].map(|name| put(&mut state, actor, name, Zone::Graveyard));
+            let replenish = put(&mut state, actor, "Replenish", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::W], 3);
+            cast(&mut state, replenish, &[]);
+            settled(&mut state);
+            cast_life(&mut state, actor);
+            cast_dress_down(&mut state, actor);
+            assert!(engine::object_has_type(&state, lair, CardType::Creature));
+            assert_eq!(state.objects.get(lair).v4.chosen_color, None);
+
+            let disenchant = put(&mut state, actor, "Disenchant", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::W], 1);
+            cast(&mut state, disenchant, &[Target::Object(moon)]);
+            if reload {
+                next(&mut state);
+                state = reload_mana_game(&state);
+            }
+            match settle(&mut state) {
+                Some(Decision::ChooseEffectOption {
+                    player,
+                    source,
+                    option_count,
+                }) => assert_eq!((player, source, option_count), (actor, lair, 5)),
+                other => panic!("expected the Lair's color, got {other:?}"),
+            }
+            assert_eq!(state.objects.get(moon).zone, Zone::Graveyard);
+            if reload {
+                state = reload_mana_game(&state);
+            }
+            // Black, in WUBRG order.
+            act(&mut state, Action::ChooseEffectOption(2));
+            settled(&mut state);
+            assert_eq!(state.objects.get(lair).zone, Zone::Battlefield);
             assert_eq!(state.objects.get(lair).v4.chosen_color, Some(ManaColor::B));
         }
     }
