@@ -519,10 +519,10 @@ pub(crate) fn named_creature_entry_matches(
             link.zone_change_count,
             Some,
         ) != Some(physical.card_def)
-        || !state
+        || state
             .objects
             .try_get(donor.object)
-            .is_some_and(|live| live.zone_change_count >= donor.zone_change_count)
+            .is_none_or(|live| live.zone_change_count < donor.zone_change_count)
     {
         return false;
     }
