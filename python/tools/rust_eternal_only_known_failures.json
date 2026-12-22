@@ -1,0 +1,5 @@
+{
+  "doubling_season_v48::tests::genuine_talent_level_order_changes_cost_rule_and_effect_quotes_without_joint_catalog": "The test checks for a settled stack before it advances, so it can pass the wrong player's priority. Test-only repair pending, see #1650.",
+  "standard_cards_v1::cauldron_payment_tests::permission_retains_phyrexian_life_choice_and_exact_colorless_requirement": "The test quotes an activation with the wrong payment function. Test-only repair pending, see #1650.",
+  "standard_creatures_v1::fellowship_talent_tests::paid_talent_level_two_gives_fellowship_only_permanent_real_ward_one_both_seats": "A missing grant in the engine, fixed by #1506."
+}

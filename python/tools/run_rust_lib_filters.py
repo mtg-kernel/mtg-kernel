@@ -433,6 +433,27 @@ def run_isolated_cases(executable: str, selected: list[str], timeout: int | None
     return next((row["returncode"] or 1 for row in ordered if row["status"] != "passed"), 0)
 
 
+def run_recorded_filter(command: list[str], timeout: int) -> subprocess.CompletedProcess:
+    """Record only passing libtest lines, never filter matches or ignored cases."""
+    from run_rust_integration_tests import TEST_LINE
+
+    try:
+        result = subprocess.run(command, cwd=REPO_ROOT / "mtg-kernel", stdout=subprocess.PIPE, timeout=timeout)
+    except subprocess.TimeoutExpired as error:
+        sys.stdout.buffer.write(error.stdout or b"")
+        sys.stdout.buffer.flush()
+        raise
+    sys.stdout.buffer.write(result.stdout)
+    sys.stdout.buffer.flush()
+    if not result.returncode:
+        with (REPO_ROOT / "executed.txt").open("a", encoding="utf-8") as output:
+            for line in result.stdout.decode("utf-8", "replace").splitlines():
+                match = TEST_LINE.match(line)
+                if match and match[2] == "ok":
+                    print(match[1], file=output)
+    return result
+
+
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "--run":
         if len(sys.argv) != 3:
@@ -527,7 +548,10 @@ def main() -> int:
                 command.append("--nocapture")
             print(f"Running compiled test filter: {test_filter}", flush=True)
             try:
-                result = subprocess.run(command, check=False, timeout=filter_timeout)
+                if os.environ.get("MTG_CI_ETERNAL_BINARY"):
+                    result = run_recorded_filter(command, filter_timeout)
+                else:
+                    result = subprocess.run(command, check=False, timeout=filter_timeout)
                 returncode = result.returncode
             except subprocess.TimeoutExpired:
                 print(f"Compiled test filter timed out after {filter_timeout}s: {test_filter}", flush=True)
@@ -637,6 +661,11 @@ def main() -> int:
     environment[ISOLATED_CASES_ENV] = "1" if args.isolated_cases else "0"
     environment[LIMITED_ONLY_ENV] = str(selection) if workflow is not None else ""
     runner = [sys.executable, str(Path(__file__).resolve()), "--run"]
+    if binary := environment.get("MTG_CI_ETERNAL_BINARY"):
+        if args.features != "eternal-fixtures" or cargo_target or shard:
+            parser.error("The shared Eternal binary takes only Eternal library filters")
+        return subprocess.run([*runner, str(Path(binary).resolve(strict=True))],
+                              env=environment, cwd=REPO_ROOT / "mtg-kernel", check=False).returncode
     configuration = "target.'cfg(all())'.runner=" + json.dumps(runner)
     command = [
         "cargo", "test", "--release", "--locked", "--config", configuration,
