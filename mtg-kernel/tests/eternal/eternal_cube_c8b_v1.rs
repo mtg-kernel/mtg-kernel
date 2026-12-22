@@ -6201,6 +6201,45 @@ fn popular_load_accepts_a_copy_of_reflections_token_of_mockingbird() {
     }
 }
 
+/// A Phyrexian Metamorph that was cast copies a Mockingbird, so it is a Bird with
+/// flying as well as an artifact. A load accepts both on a copy of the Metamorph,
+/// also after the Metamorph has died.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn popular_load_accepts_a_copy_of_a_cast_metamorph_of_mockingbird() {
+    for (actor, copier) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| ["Phantasmal Image", "Reanimate"].map(|copier| (actor, copier)))
+    {
+        let mut state = main_phase_of(actor);
+        put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        let bird = put(&mut state, actor, "Mockingbird", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 0);
+        cast(&mut state, bird, &[]);
+        settle_option(&mut state, 1);
+        let metamorph = copy_with(&mut state, actor, bird, "Phyrexian Metamorph", bird);
+        let is_artifact_bird = |state: &GameState, object: ObjectId| {
+            assert_eq!(state.objects.get(object).card_def, id("Llanowar Elves"));
+            assert!(has_type(state, object, CardType::Artifact), "{copier}");
+            assert!(has_subtype(state, object, Subtype::Bird), "{copier}");
+            assert!(keyword(state, object, Keywords::FLYING), "{copier}");
+        };
+        live_and_reloaded(state, |state| {
+            is_artifact_bird(state, metamorph);
+            let copy = copy_with(state, actor, metamorph, copier, metamorph);
+            is_artifact_bird(state, copy);
+            next(&mut reload(state));
+            let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
+            pool(state, actor, &[ManaColor::R], 0);
+            cast(state, bolt, &[Target::Object(metamorph)]);
+            settled(state);
+            assert!(!on_battlefield(state, metamorph), "{actor:?} {copier}");
+            is_artifact_bird(state, copy);
+            next(&mut reload(state));
+        });
+    }
+}
+
 /// Phantasmal Image is a copy of a Reflection of Kiki-Jiki, and another one copies
 /// the Image. The token enters with the back face up, and it is an Illusion.
 #[test]
