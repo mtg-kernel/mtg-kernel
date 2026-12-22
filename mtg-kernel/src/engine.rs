@@ -15279,7 +15279,7 @@ fn validate_optional_additional_paid_refs(
                 || paid.visible_to_mask != 0b11
                 || !card_def::CARD_DEFS
                     .get(usize::from(paid.card_def))
-                    .is_some_and(has_permanent_card_type)
+                    .is_some_and(may_have_been_a_permanent)
             {
                 return Err("invalid blight payment".into());
             }
@@ -15293,19 +15293,10 @@ fn validate_optional_additional_paid_refs(
             let def = card_def::CARD_DEFS
                 .get(paid.card_def as usize)
                 .ok_or("Bargain paid permanent definition is missing")?;
-            // The sacrifice was an artifact, enchantment or token as it left
-            // the battlefield. In the eternal catalog any permanent card may
-            // have been an artifact then: Liquimetal Coating makes one an
-            // artifact (wave S1b) and Mycosynth Lattice every one (wave
-            // S1f), and the provenance keeps no record of its types.
-            let eligible = def.is_token
-                || def.has_type(CardType::Artifact)
-                || def.has_type(CardType::Enchantment)
-                || (cfg!(feature = "eternal-fixtures") && has_permanent_card_type(def));
             if paid.controller != controller
                 || !sacrifice_destination(paid.zone)
                 || paid.visible_to_mask != 0b11
-                || !eligible
+                || !may_have_been_a_permanent(def)
             {
                 return Err("Bargain paid provenance is not one eligible sacrifice".to_string());
             }
@@ -15322,11 +15313,7 @@ fn validate_optional_additional_paid_refs(
             if paid.controller != controller
                 || !sacrifice_destination(paid.zone)
                 || paid.visible_to_mask != 0b11
-                || !(def.has_type(CardType::Creature)
-                    || def
-                        .transform_face
-                        .as_ref()
-                        .is_some_and(|face| face.types.contains(&CardType::Creature)))
+                || !may_have_been_a_permanent(def)
             {
                 return Err("Casualty paid provenance is not one eligible sacrifice".to_string());
             }
@@ -15340,6 +15327,16 @@ fn validate_optional_additional_paid_refs(
 /// Leyline of the Void or Rest in Peace moves it there instead.
 fn sacrifice_destination(zone: Zone) -> bool {
     matches!(zone, Zone::Graveyard | Zone::Exile)
+}
+
+/// Whether a permanent paid for an optional cost may have been this card. The
+/// offer looked at its types on the battlefield, and the payment keeps no
+/// record of them. They needn't be the printed ones: an animated land is a
+/// creature, and Mycosynth Lattice makes everything an artifact. In the
+/// eternal catalog a face-down permanent may even hide a card that is no
+/// permanent card (#1621).
+fn may_have_been_a_permanent(def: &card_def::CardDef) -> bool {
+    cfg!(feature = "eternal-fixtures") || has_permanent_card_type(def)
 }
 
 /// Whether either face of `def` has a permanent card type.
