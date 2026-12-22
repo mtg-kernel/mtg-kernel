@@ -25,7 +25,7 @@ pub(crate) use creature::{
     CreatureGrantV1, CreatureOfferV1, CreatureRosterV1,
 };
 #[cfg(feature = "popular-202612-fixtures")]
-use creature::{creature_inherited_values, entry_rule_for_link};
+use creature::{creature_grants_in_game, creature_inherited_values, entry_rule_for_link};
 
 #[cfg(feature = "popular-202612-fixtures")]
 pub(crate) fn has_creature_copy_rule(name: &str) -> bool {
@@ -2880,6 +2880,13 @@ fn unrecorded_token_mods(state: &GameState) -> Vec<C8bCopyModsV1> {
     {
         for mut mods in all.clone() {
             mods.added_artifact = true;
+            all.push(mods);
+        }
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    for grant in creature_grants_in_game(state) {
+        for mut mods in all.clone() {
+            grant.apply(&mut mods);
             all.push(mods);
         }
     }

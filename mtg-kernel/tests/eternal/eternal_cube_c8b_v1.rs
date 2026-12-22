@@ -6154,6 +6154,53 @@ fn cube_copies_reflection_token_has_what_a_copy_added() {
     }
 }
 
+/// Mockingbird's copy is also a Bird with flying, and so is Reflection's token of it.
+/// Nothing records what the token copied, so a load accepts that on a copy of the
+/// token because a Mockingbird is in the game. The same holds for a token of
+/// Phantasmal Image as that Mockingbird.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn popular_load_accepts_a_copy_of_reflections_token_of_mockingbird() {
+    for (actor, model, copier) in [P0, P1].into_iter().flat_map(|actor| {
+        ["Mockingbird", "Phantasmal Image"]
+            .into_iter()
+            .flat_map(move |model| {
+                ["Phantasmal Image", "Reanimate"].map(|copier| (actor, model, copier))
+            })
+    }) {
+        let mut state = main_phase_of(actor);
+        put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        let bird = put(&mut state, actor, "Mockingbird", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 0);
+        cast(&mut state, bird, &[]);
+        settle_option(&mut state, 1);
+        let illusion = model == "Phantasmal Image";
+        let copied = if illusion {
+            copy_with(&mut state, actor, bird, model, bird)
+        } else {
+            bird
+        };
+        let token = reflection_copies(&mut state, actor, copied, 1)[0];
+        let is_bird = |state: &GameState, object: ObjectId| {
+            assert_eq!(state.objects.get(object).card_def, id("Llanowar Elves"));
+            assert!(has_subtype(state, object, Subtype::Bird), "{model}");
+            assert!(keyword(state, object, Keywords::FLYING), "{model}");
+            assert!(hasty(state, object), "{model}");
+        };
+        live_and_reloaded(state, |state| {
+            is_bird(state, token);
+            assert_eq!(has_subtype(state, token, Subtype::Illusion), illusion);
+            let copy = copy_with(state, actor, token, copier, token);
+            is_bird(state, copy);
+            next(&mut reload(state));
+            to_main_of(state, actor.opponent());
+            assert!(!on_battlefield(state, token), "{actor:?} {model}");
+            is_bird(state, copy);
+            next(&mut reload(state));
+        });
+    }
+}
+
 /// Phantasmal Image is a copy of a Reflection of Kiki-Jiki, and another one copies
 /// the Image. The token enters with the back face up, and it is an Illusion.
 #[test]
