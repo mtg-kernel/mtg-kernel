@@ -420,6 +420,9 @@ fn chrome_mox_without_an_imprint_adds_nothing() {
 
 // ---- Misdirection ----------------------------------------------------------------------
 
+#[path = "eternal_legacy_e3_v1/mutual_targets.rs"]
+mod mutual_targets;
+
 #[test]
 fn misdirection_pitches_a_blue_card_and_redirects_a_single_target_spell() {
     let mut state = islands();
