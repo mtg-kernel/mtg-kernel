@@ -1,3 +1,10 @@
+#![cfg(any(
+    feature = "eternal-fixtures",
+    all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )
+))]
 use super::*;
 use crate::policy_observation_v6::tests::put;
 

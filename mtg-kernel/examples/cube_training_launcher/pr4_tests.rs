@@ -90,6 +90,10 @@ impl RingPilot {
 }
 
 impl GamePilot for RingPilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         self.play_sampled(spec, caps)
     }
@@ -182,6 +186,39 @@ fn m5_calibration_runs_are_v_n_and_need_their_entry_before_any_write() {
     });
     assert!(error.contains("Full mode on the Gate 2 census"), "{error}");
     assert!(!root.0.join("m5-calibration").exists());
+}
+
+/// By-name pods can't be stored (#1342): the stage refuses a by-name pilot
+/// before it plays a game or makes its folder.
+#[test]
+fn issue1342_closed_calibration_refuses_a_by_name_pilot() {
+    struct ByName;
+    impl GamePilot for ByName {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::ByNameV2
+        }
+
+        fn play(&self, _: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
+            panic!("a refused pilot was asked to play")
+        }
+
+        fn prepare_attempt(&self) -> Option<AttemptOutcome> {
+            panic!("a refused pilot was asked to get ready")
+        }
+    }
+    let root = Scratch::new();
+    let (_, mut spec) = m5_certified_fixture(&root.0);
+    let entry = calibration_entry(&spec, "v1");
+    with_entry(&root.0, &mut spec, "m5_calibration", entry);
+    let plan = calibration_plan(&calibrate_args(&root.0, "v1"), &spec).unwrap();
+    let error = m5_unchanged(&root.0, || {
+        let refused = calibrate::apply(&plan, &root.0, 1, "host-a", &ByName);
+        refused.unwrap_err().to_string()
+    });
+    assert!(
+        error.contains("by-name pods can't be stored yet, see #1342"),
+        "{error}"
+    );
 }
 
 #[test]

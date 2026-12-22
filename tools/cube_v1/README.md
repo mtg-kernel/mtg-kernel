@@ -2,6 +2,13 @@
 
 For a local human draft, deck build and three Swiss rounds, see the [Manabrew Cube client](../manabrew_cube/README.md).
 
+The [Cube survey formats](SURVEY_FORMATS.md) define two offline checks.
+
+- `python -I -B tools/cube_v1/survey_rebuild.py DEAL SHA256 OUT_DIR [--earlier REPORT SHA256 ...]` rebuilds the pool and decks and rejects repeated deck pairs.
+- `python -I -B tools/cube_v1/survey_reader.py MODE --out VERDICT --run PERMIT SHA256 [--run PERMIT SHA256 ...]` verifies a screen, survey or confirmation. Clean, refused and void results exit with 0, 2 and 3 respectively.
+
+The [runbook](SURVEY_RUNBOOK.md) has the steps of a survey from the deal file to the verdict. `survey_launch.py` starts one run of the survey program.
+
 Offline input tools for cube self-play training configs:
 
 1. **Export kernel card ids** (requires `eternal-fixtures`):

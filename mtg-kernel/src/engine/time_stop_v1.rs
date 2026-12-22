@@ -1538,6 +1538,10 @@ pub(crate) fn source_sha256_v1() -> &'static str {
                 ),
                 ("mtg-kernel/Cargo.toml", include_str!("../../Cargo.toml")),
                 (
+                    "mtg-kernel-json/src/lib.rs",
+                    include_str!("../../../mtg-kernel-json/src/lib.rs"),
+                ),
+                (
                     "mtg-kernel/src/akroma_family_public_v40.rs",
                     include_str!("../akroma_family_public_v40.rs"),
                 ),
