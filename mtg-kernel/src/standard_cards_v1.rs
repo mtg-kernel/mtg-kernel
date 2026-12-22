@@ -2650,6 +2650,13 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
             }
             try_gain_control(state, object, ctx.controller)?;
             if ctx.x_value >= 5 {
+                if token_copy_form(state, object).is_none() {
+                    state.engine.halted = Some((
+                        crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                        ctx.source,
+                    ));
+                    return Ok(());
+                }
                 try_create_token_copy(state, object, ctx.controller)?;
             }
         }
@@ -2899,22 +2906,17 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
             {
                 return Ok(());
             }
+            let Some((definition, face)) = token_copy_form(state, object) else {
+                state.engine.halted = Some((
+                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                    ctx.source,
+                ));
+                return Ok(());
+            };
             if crate::doubling_season_v48::requires_successor(state)
                 || (cfg!(feature = "eternal-fixtures")
                     && crate::eternal_cube_c9c_v1::token_doubler_count(state, ctx.controller) > 0)
             {
-                let live = state.objects.get(object);
-                let (definition, face) = if live.v4.face_down_v1.is_some() {
-                    let Some(anonymous) = crate::card_def::card_id_by_name(
-                        crate::self_reflection_v1::ANONYMOUS_BLUEPRINT,
-                    )
-                    .filter(|id| crate::self_reflection_v1::anonymous_blueprint_is_exact(*id)) else {
-                        return Ok(());
-                    };
-                    (anonymous, 0)
-                } else {
-                    (live.card_def, live.v4.face_index)
-                };
                 let source = ctx.ability_source_contract.unwrap_or_else(|| {
                     crate::state::AbilitySourceContractV4::capture(state, ctx.source)
                 });
@@ -3065,15 +3067,14 @@ pub(crate) fn try_create_token_copy(
     controller: PlayerId,
 ) -> Result<Option<ObjectId>, BoundCrossedV1> {
     step_bound_v1::crossed_v1(state)?;
-    if !crate::linked_aura_operation_v1::locally_owned(state)
+    if state.objects.get(original).v4.face_down_v1.is_none()
+        && !crate::linked_aura_operation_v1::locally_owned(state)
         && (crate::heraldic_banner_v1::owns_definition(state.objects.get(original).card_def)
             || crate::banner_of_kinship_v1::entry::owns_entry_definition(
                 state.objects.get(original).card_def,
             ))
     {
-        if state.objects.get(original).zone != Zone::Battlefield
-            || state.objects.get(original).v4.face_down_v1.is_some()
-        {
+        if state.objects.get(original).zone != Zone::Battlefield {
             return Ok(None);
         }
         let source = crate::state::AbilitySourceContractV4::capture(state, original);
@@ -3136,14 +3137,28 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
     created
 }
 
+/// The definition and face of a token copy of `original`. A face-down permanent copies as a
+/// creature without a name, never as the hidden card (CR 707.2, 708.2a). `None` if the catalog
+/// doesn't have that token.
+fn token_copy_form(state: &GameState, original: ObjectId) -> Option<(u16, u8)> {
+    let live = state.objects.get(original);
+    if live.v4.face_down_v1.is_none() {
+        return Some((live.card_def, live.v4.face_index));
+    }
+    crate::card_def::card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
+        .filter(|id| crate::self_reflection_v1::anonymous_blueprint_is_exact(*id))
+        .map(|nameless| (nameless, 0))
+}
+
 fn create_staged_token_copy(
     state: &mut GameState,
     original: ObjectId,
     controller: PlayerId,
 ) -> Result<Option<ObjectId>, BoundCrossedV1> {
     step_bound_v1::crossed_v1(state)?;
-    let live = state.objects.get(original);
-    let (card_def, face) = (live.card_def, live.v4.face_index);
+    let Some((card_def, face)) = token_copy_form(state, original) else {
+        return Ok(None);
+    };
     let Ok(copied_abilities) = event::copiable_token_abilities_v1(state, original) else {
         return Ok(None);
     };
@@ -3164,19 +3179,6 @@ fn create_staged_token_copy(
         || copied_nightmare
         || has_grant
     {
-        let (card_def, face) = if live.v4.face_down_v1.is_some() {
-            let Some(anonymous) =
-                crate::card_def::card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
-            else {
-                return Ok(None);
-            };
-            if !crate::self_reflection_v1::anonymous_blueprint_is_exact(anonymous) {
-                return Ok(None);
-            }
-            (anonymous, 0)
-        } else {
-            (card_def, face)
-        };
         let mut proposal = ProposedEvent::create_token(card_def, controller);
         if let ProposedEvent::CreateToken(token) = &mut proposal {
             token.entry_face_index = (face != 0).then_some(face);
