@@ -3335,6 +3335,58 @@ mod day_and_night_as_a_turn_begins {
         every_case(After::SkippedExtra, false);
     }
 
+    /// `owner` takes an extra turn, and then the opponent skips their regular
+    /// one. So `owner` has the next turn as well, and it looks at the extra
+    /// turn, not at the player who skipped.
+    #[test]
+    fn an_extra_turn_before_a_skipped_one_counts() {
+        for owner in SEATS {
+            for (before, own, theirs, after) in CASES {
+                let other = owner.opponent();
+                let case = (owner, before, own, theirs);
+                let mut state = turn_of(owner);
+                let extra = put(&mut state, owner, "Time Vault", Zone::Battlefield);
+                let skipped = put(&mut state, other, "Time Vault", Zone::Battlefield);
+                state.objects.get_mut(skipped).tapped = true;
+                let liberator = put(&mut state, owner, "Outland Liberator", Zone::Battlefield);
+                let begun = SEATS.map(|player| upkeeps(&state, player));
+                takes_an_extra_turn(&mut state, owner, extra);
+                run_until(&mut state, |_, decision| {
+                    matches!(decision, Decision::ChooseEffectOption { .. })
+                });
+                act(&mut state, Action::ChooseEffectOption(1));
+
+                // The extra turn.
+                run_until(&mut state, |state, decision| {
+                    priority_for(owner)(state, decision) && state.step == Step::Main1
+                });
+                assert_eq!(state.active_player, owner);
+                assert_eq!(upkeeps(&state, owner), begun[owner.index()] + 1);
+                make_it(&mut state, before);
+                cast_rings(&mut state, owner, own);
+                cast_bolts(&mut state, other, theirs);
+                // The routine answer is to skip the turn.
+                to_end_step(&mut state, owner);
+                let cast = |player: PlayerId| state.players[player.index()].spells_cast_this_turn;
+                assert_eq!((cast(owner), cast(other)), (own, theirs), "{case:?}");
+                let turned = transforms(&state, liberator);
+
+                in_step(&mut state, |game| {
+                    run_until(game, upkeep_of(owner));
+                    assert!(!game.objects.get(skipped).tapped, "a turn was skipped");
+                    assert_eq!(upkeeps(game, owner), begun[owner.index()] + 2, "{case:?}");
+                    assert_eq!(upkeeps(game, other), begun[other.index()], "{case:?}");
+                    // Without the fix this is what the other player's spells
+                    // would make it.
+                    assert_eq!(game.day_night_v1, Some(after), "{case:?}");
+                    shows(game, liberator, after);
+                    let expected = turned + usize::from(before != after);
+                    assert_eq!(transforms(game, liberator), expected, "{case:?}");
+                });
+            }
+        }
+    }
+
     /// The turn after the skipped one has no untap step. It stays as it was.
     #[test]
     fn stasis_keeps_day_or_night_after_a_skipped_turn() {
@@ -3533,6 +3585,90 @@ mod day_and_night_as_a_turn_begins {
                 shows(game, cathar, Day);
             });
         }
+    }
+
+    /// At night `player` has Moonrage Brute, Delver of Secrets and an
+    /// Undiscovered Paradise that returns in their next untap step. That step
+    /// also makes it day. Nothing goes on the stack in it, so in the upkeep
+    /// `player` puts Brutal Cathar's trigger and Delver's in order. No land
+    /// choice is needed. With `after_a_skip` the turn before was their own, and
+    /// the opponent skipped one in between.
+    fn cathar_and_delver_wait_together(after_a_skip: bool) {
+        for player in SEATS {
+            let other = player.opponent();
+            let before = if after_a_skip { player } else { other };
+            let mut state = turn_of(before);
+            let paradise = put(
+                &mut state,
+                player,
+                "Undiscovered Paradise",
+                Zone::Battlefield,
+            );
+            let [cathar, delver] = ["Brutal Cathar", "Delver of Secrets"]
+                .map(|name| put(&mut state, player, name, Zone::Battlefield));
+            let victims = two_victims(&mut state, player);
+            if after_a_skip {
+                let vault = put(&mut state, other, "Time Vault", Zone::Battlefield);
+                state.objects.get_mut(vault).tapped = true;
+            }
+            make_it(&mut state, Night);
+            cast_rings(&mut state, before, 2);
+            run_until(&mut state, priority_for(player));
+            act(
+                &mut state,
+                Action::ActivateManaAbilityChoice(paradise, ManaColor::R),
+            );
+            to_end_step(&mut state, before);
+            shows(&state, cathar, Night);
+            assert_eq!(state.objects.get(paradise).zone, Zone::Battlefield);
+            let begun = upkeeps(&state, player);
+
+            in_step(&mut state, |game| {
+                let decision = run_until(game, |state, decision| {
+                    matches!(
+                        decision,
+                        Decision::OrderTriggers { .. } | Decision::ChooseTargets { .. }
+                    ) || upkeep_of(player)(state, decision)
+                });
+                assert_eq!(game.objects.get(paradise).zone, Zone::Hand);
+                shows(game, cathar, Day);
+                // Without the fix Brutal Cathar asks for its target in the
+                // untap step.
+                assert_eq!((game.active_player, game.step), (player, Step::Upkeep));
+                assert_eq!(upkeeps(game, player), begun + 1);
+                let Decision::OrderTriggers {
+                    player: asked,
+                    pending,
+                } = decision
+                else {
+                    panic!("expected both triggers, got {decision:?}");
+                };
+                assert_eq!(asked, player);
+                let sources = pending
+                    .iter()
+                    .map(|trigger| trigger.source)
+                    .collect::<Vec<_>>();
+                assert_eq!(sources.len(), 2, "{sources:?}");
+                assert!(sources.contains(&cathar) && sources.contains(&delver));
+            });
+            in_step(&mut state, |game| {
+                act(game, Action::OrderTriggers(vec![1, 0]));
+                cathar_exiles_one(game, player, victims);
+            });
+        }
+    }
+
+    /// Two spells in the opponent's turn make it day. No turn is skipped.
+    #[test]
+    fn brutal_cathar_waits_when_undiscovered_paradise_returns() {
+        cathar_and_delver_wait_together(false);
+    }
+
+    /// `player`'s own two spells make it day, because the turn in between was
+    /// skipped.
+    #[test]
+    fn brutal_cathar_waits_when_paradise_returns_after_a_skipped_turn() {
+        cathar_and_delver_wait_together(true);
     }
 
     /// It is `time` when `player`'s Brutal Cathar phases out. While it is away
