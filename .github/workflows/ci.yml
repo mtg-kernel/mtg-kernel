@@ -629,6 +629,9 @@ jobs:
             printf '%s\n' "$cargo_bin" >> "$GITHUB_PATH"
           fi
 
+      - name: Give the Windows compiler a faster heap
+        uses: ./.github/actions/windows-compiler-heap
+
       - name: Install pinned Rust in a fresh toolchain directory
         shell: bash
         env:
@@ -933,6 +936,9 @@ jobs:
         id: memory_guard
         uses: ./.github/actions/memory-guard
 
+      - name: Give the Windows compiler a faster heap
+        uses: ./.github/actions/windows-compiler-heap
+
       - name: Install pinned Rust in a fresh toolchain directory
         env:
           RUSTUP_HOME: ${{ runner.temp }}/fdn-rustup
@@ -1016,20 +1022,23 @@ jobs:
 
       # Keep Cargo's fingerprints and dep-info with the outputs, so the
       # Limited groups reuse them only through Cargo's own freshness checks.
+      # The servers are 49 programs with the same library in each. A 2 GiB
+      # window lets zstd store it once: 645 MB instead of 1,973 (2026-12-22).
       - name: Package the shared Limited ${{ matrix.part }}
         if: matrix.part != 'default-list'
         run: |
-          tar -cf limited-${{ matrix.part }}.tar --exclude=release/incremental -C target release
-          ls -l limited-${{ matrix.part }}.tar
+          tar -cf - --exclude=release/incremental -C target release | zstd -q -T0 -3 --long=31 -o limited-${{ matrix.part }}.tar.zst
+          ls -l limited-${{ matrix.part }}.tar.zst
 
       - name: Upload the shared Limited ${{ matrix.part }}
         if: matrix.part != 'default-list'
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: limited-build-${{ matrix.os }}-${{ matrix.part }}-${{ github.run_attempt }}
-          path: limited-${{ matrix.part }}.tar
+          path: limited-${{ matrix.part }}.tar.zst
+          if-no-files-found: error
           retention-days: 1
-          compression-level: 1
+          compression-level: 0
 
       - name: Report the hosted Linux runner's memory use
         if: always() && steps.memory_guard.outcome == 'success'
@@ -1174,6 +1183,9 @@ jobs:
             printf '%s\n' "$cargo_bin" >> "$GITHUB_PATH"
           fi
 
+      - name: Give the Windows compiler a faster heap
+        uses: ./.github/actions/windows-compiler-heap
+
       - name: Install pinned Rust in a fresh toolchain directory
         shell: bash
         env:
@@ -1236,13 +1248,16 @@ jobs:
             cargo-registry-tests-${{ matrix.os }}-
 
       # Self-hosted runners keep their own persistent target directories.
+      # The model and Limited-only groups start only the library's test
+      # program. They leave out the servers, 6 GB unpacked: that download
+      # alone took one to six minutes in each of these jobs (2026-12-22).
       - name: Download the shared Limited build
         if: runner.environment == 'github-hosted'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           # A partial retry keeps successful producer artifacts from the prior
           # attempt. Every match belongs to this run and its immutable head.
-          pattern: limited-build-${{ matrix.os }}-*
+          pattern: limited-build-${{ matrix.os }}-${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only')) && 'tests-' || '' }}*
           merge-multiple: false
           path: ${{ runner.temp }}/shared-limited-build
 
@@ -1252,6 +1267,8 @@ jobs:
       # toolchain differ is still rebuilt as usual.
       - name: Unpack the shared Limited build as current output
         if: runner.environment == 'github-hosted'
+        env:
+          PARTS: ${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only')) && 'tests' || 'binaries tests' }}
         run: |
           staging="${RUNNER_TEMP:?}/shared-limited-build"
           if [ "$RUNNER_OS" = Windows ]; then
@@ -1260,10 +1277,10 @@ jobs:
           mkdir -p target
           # Keep attempts in separate directories to avoid concurrent writes
           # to the same tar file. Select the newest available attempt per part.
-          for part in binaries tests; do
-            archive=$(find "$staging" -mindepth 2 -maxdepth 2 -type f -path "*/limited-build-*-$part-*/limited-$part.tar" | sort -V | tail -n 1)
+          for part in $PARTS; do
+            archive=$(find "$staging" -mindepth 2 -maxdepth 2 -type f -path "*/limited-build-*-$part-*/limited-$part.tar.zst" | sort -V | tail -n 1)
             test -n "$archive" || { echo "Missing shared Limited $part artifact" >&2; exit 1; }
-            tar -xf "$archive" -C target
+            zstd -dc --long=31 "$archive" | tar -xf - -C target
           done
           rm -rf -- "$staging"
           stamp=$(date +%s)
@@ -1645,6 +1662,9 @@ jobs:
         id: memory_guard
         uses: ./.github/actions/memory-guard
 
+      - name: Give the Windows compiler a faster heap
+        uses: ./.github/actions/windows-compiler-heap
+
       - name: Install pinned Rust in a fresh toolchain directory
         env:
           RUSTUP_HOME: ${{ runner.temp }}/fdn-rustup
@@ -1783,6 +1803,9 @@ jobs:
       - name: Guard the hosted Linux runner's memory
         id: memory_guard
         uses: ./.github/actions/memory-guard
+
+      - name: Give the Windows compiler a faster heap
+        uses: ./.github/actions/windows-compiler-heap
 
       - name: Install pinned Rust in a fresh toolchain directory
         env:
@@ -2170,6 +2193,9 @@ jobs:
         id: memory_guard
         uses: ./.github/actions/memory-guard
 
+      - name: Give the Windows compiler a faster heap
+        uses: ./.github/actions/windows-compiler-heap
+
       - name: Install pinned Rust in a fresh toolchain directory
         env:
           RUSTUP_HOME: ${{ runner.temp }}/fdn-rustup
@@ -2217,21 +2243,22 @@ jobs:
       # Keep Cargo's fingerprints and dep-info with the outputs, so the parts
       # reuse them only through Cargo's own freshness checks. The commit this
       # job built goes into the archive: a part re-stamps the files as newer
-      # than its checkout, which is sound only for the same sources.
+      # than its checkout, which is sound only for the same sources. Packed
+      # like the Limited servers: 1,037 MB instead of 2,768 (2026-12-22).
       - name: Package the shared Eternal integration build
         run: |
           git rev-parse HEAD > target/release/mtg-ci-build-commit
-          tar -cf eternal-integration.tar --exclude=release/incremental -C target release
-          ls -l eternal-integration.tar
+          tar -cf - --exclude=release/incremental -C target release | zstd -q -T0 -3 --long=31 -o eternal-integration.tar.zst
+          ls -l eternal-integration.tar.zst
 
       - name: Upload the shared Eternal integration build
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: eternal-integration-build-${{ matrix.os }}-${{ github.run_attempt }}
-          path: eternal-integration.tar
+          path: eternal-integration.tar.zst
           if-no-files-found: error
           retention-days: 1
-          compression-level: 1
+          compression-level: 0
 
       - name: Upload the Eternal integration test list
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -2317,6 +2344,9 @@ jobs:
         id: memory_guard
         uses: ./.github/actions/memory-guard
 
+      - name: Give the Windows compiler a faster heap
+        uses: ./.github/actions/windows-compiler-heap
+
       - name: Install pinned Rust in a fresh toolchain directory
         env:
           RUSTUP_HOME: ${{ runner.temp }}/fdn-rustup
@@ -2372,13 +2402,13 @@ jobs:
           # Attempts keep separate directories; take the newest.
           archive=
           if [ -d "$staging" ]; then
-            archive=$(find "$staging" -mindepth 2 -maxdepth 2 -type f -path "*/eternal-integration-build-*/eternal-integration.tar" | sort -V | tail -n 1)
+            archive=$(find "$staging" -mindepth 2 -maxdepth 2 -type f -path "*/eternal-integration-build-*/eternal-integration.tar.zst" | sort -V | tail -n 1)
           fi
           if [ -z "$archive" ]; then
             echo "::warning::No shared Eternal integration build to unpack: this part compiles the suite itself."
             exit 0
           fi
-          tar -xf "$archive" -C target
+          zstd -dc --long=31 "$archive" | tar -xf - -C target
           rm -rf -- "$staging"
           # Only a build of this checkout's commit may be stamped as current.
           built=$(cat target/release/mtg-ci-build-commit 2>/dev/null || true)
@@ -2550,6 +2580,9 @@ jobs:
         id: memory_guard
         uses: ./.github/actions/memory-guard
 
+      - name: Give the Windows compiler a faster heap
+        uses: ./.github/actions/windows-compiler-heap
+
       - name: Install pinned Rust in a fresh toolchain directory
         env:
           RUSTUP_HOME: ${{ runner.temp }}/fdn-rustup
@@ -2720,6 +2753,9 @@ jobs:
       - name: Guard the hosted Linux runner's memory
         id: memory_guard
         uses: ./.github/actions/memory-guard
+
+      - name: Give the Windows compiler a faster heap
+        uses: ./.github/actions/windows-compiler-heap
 
       - name: Install pinned Rust in a fresh toolchain directory
         env:
@@ -2969,6 +3005,9 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
 
+      - name: Give the Windows compiler a faster heap
+        uses: ./.github/actions/windows-compiler-heap
+
       - name: Install pinned Rust in a fresh toolchain directory
         env:
           RUSTUP_HOME: ${{ runner.temp }}/fdn-rustup
@@ -3093,6 +3132,9 @@ jobs:
             echo "Adding the Cargo directory to PATH: $cargo_bin"
             printf '%s\n' "$cargo_bin" >> "$GITHUB_PATH"
           fi
+
+      - name: Give the Windows compiler a faster heap
+        uses: ./.github/actions/windows-compiler-heap
 
       - name: Install pinned Rust in a fresh toolchain directory
         shell: bash
