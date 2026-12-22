@@ -481,9 +481,12 @@ mod last_resort {
     /// The extra work done so far, shared by all alternatives of a quote.
     #[derive(Clone, Copy, Default)]
     struct Work {
+        payer_sets: u32,
         symbol_steps: u32,
     }
 
+    /// Each set leaves out some of the lands and other payers.
+    const MAX_PAYER_SETS: u32 = 128;
     /// Each step tries to pay one mana symbol, or the generic mana.
     const MAX_SYMBOL_STEPS: u32 = 16_384;
 
@@ -558,6 +561,10 @@ mod last_resort {
     /// Whether the symbol search may go on. Only the last try is limited.
     pub(super) fn take_symbol_step() -> bool {
         !trying() || take(|work| &mut work.symbol_steps, MAX_SYMBOL_STEPS)
+    }
+
+    pub(super) fn take_payer_set() -> bool {
+        take(|work| &mut work.payer_sets, MAX_PAYER_SETS)
     }
 
     fn take(count: fn(&mut Work) -> &mut u32, limit: u32) -> bool {
@@ -1694,7 +1701,38 @@ fn solve_with_tap_bonuses<T: PartialEq>(
                 rank: TapRank::GenericRetry,
             })
         };
+        let source_for = |sources: &[ManaSource], id: ObjectId| {
+            sources.iter().enumerate().position(|(i, source)| {
+                !source.choices.is_empty()
+                    && _choices.map_or(source.id == id, |aliases| {
+                        !aliases.convoke[i] && aliases.aliases[i] == id
+                    })
+            })
+        };
+        // The solver has restored physical ids and removed Convoke taps.
+        let record_grants = |sources: &[ManaSource], plan: &mut PaymentPlan| {
+            for (i, source) in sources.iter().enumerate() {
+                if source.granted_colors == 0 {
+                    continue;
+                }
+                let id = _choices.map_or(source.id, |aliases| aliases.aliases[i]);
+                if plan.taps.iter().any(|&(tapped, color)| {
+                    tapped == id && source.granted_colors & (1 << color.pool_index()) != 0
+                }) {
+                    plan.granted_taps.push(id);
+                }
+            }
+        };
+        let overflow = |sources: &[ManaSource], plan: &mut PaymentPlan| {
+            let max_yield = sources
+                .iter()
+                .fold(1u8, |most, s| most.max(s.yield_per_tap));
+            overflowing_tap(_state, _player, plan, max_yield, |id, color| {
+                source_for(sources, id).map_or(1, |index| sources[index].yield_for(color))
+            })
+        };
         let mut redirected = None;
+        let mut overflowed = false;
         let mut different_overflow = false;
         // Preserve the original payer and grant search, including its first
         // successful redirect. Only if all fail, replay once skipping the
@@ -1708,34 +1746,8 @@ fn solve_with_tap_bonuses<T: PartialEq>(
             let mut rank = TapRank::Normal;
             loop {
                 while let Some((mut plan, payment)) = solve(&sources, cost) {
-                    // The solver has restored physical ids and removed Convoke taps.
-                    let mut max_yield = 1;
-                    for (i, source) in sources.iter().enumerate() {
-                        max_yield = max_yield.max(source.yield_per_tap);
-                        if source.granted_colors == 0 {
-                            continue;
-                        }
-                        let id = _choices.map_or(source.id, |aliases| aliases.aliases[i]);
-                        if plan.taps.iter().any(|&(tapped, color)| {
-                            tapped == id && source.granted_colors & (1 << color.pool_index()) != 0
-                        }) {
-                            plan.granted_taps.push(id);
-                        }
-                    }
-                    let source_for = |id| {
-                        sources.iter().enumerate().find(|(i, source)| {
-                            !source.choices.is_empty()
-                                && _choices.map_or(source.id == id, |aliases| {
-                                    !aliases.convoke[*i] && aliases.aliases[*i] == id
-                                })
-                        })
-                    };
-                    let overflow = |plan: &mut PaymentPlan| {
-                        overflowing_tap(_state, _player, plan, max_yield, |id, color| {
-                            source_for(id).map_or(1, |(_, source)| source.yield_for(color))
-                        })
-                    };
-                    let Some(mut full) = overflow(&mut plan) else {
+                    record_grants(&sources, &mut plan);
+                    let Some(mut full) = overflow(&sources, &mut plan) else {
                         return Some(TapSolution {
                             plan,
                             extra: payment,
@@ -1746,9 +1758,11 @@ fn solve_with_tap_bonuses<T: PartialEq>(
                             },
                         });
                     };
+                    overflowed = true;
+                    last_resort::missed();
                     if generic != 0 && redirected.is_none() {
                         if let Some(mut retry) = redirect(&sources, &plan, &payment) {
-                            match overflow(&mut retry.plan) {
+                            match overflow(&sources, &mut retry.plan) {
                                 None if alternate => return Some(retry),
                                 None => redirected = Some(retry),
                                 Some(other) if alternate => full = other,
@@ -1758,7 +1772,7 @@ fn solve_with_tap_bonuses<T: PartialEq>(
                     }
                     // At most two removals per source per pass. A grant-only
                     // retry has yield one and cannot be deferred again.
-                    let (index, _) = source_for(full)?;
+                    let index = source_for(&sources, full)?;
                     let source = &mut sources.to_mut()[index];
                     if !plan.granted_taps.contains(&full) {
                         if let Some(grant) = source.grants_after_overflow(_state, full) {
@@ -1778,8 +1792,166 @@ fn solve_with_tap_bonuses<T: PartialEq>(
                 rank = TapRank::RecoveredGrant;
             }
         }
-        redirected
+        if redirected.is_some() || !overflowed || _redirect_pool.is_none() || !last_resort::trying()
+        {
+            return redirected;
+        }
+        skip_payers(_state, sources, _choices, |sources| {
+            let (mut plan, extra) = solve(sources, cost)?;
+            record_grants(sources, &mut plan);
+            let Some(mut full) = overflow(sources, &mut plan) else {
+                return Some(Ok(TapSolution {
+                    plan,
+                    extra,
+                    rank: TapRank::GenericRetry,
+                }));
+            };
+            if generic != 0 {
+                if let Some(mut retry) = redirect(sources, &plan, &extra) {
+                    match overflow(sources, &mut retry.plan) {
+                        None => return Some(Ok(retry)),
+                        Some(other) => full = other,
+                    }
+                }
+            }
+            Some(Err((plan, full)))
+        })
     }
+}
+
+/// As a last resort, an earlier payer may be the one to skip: a land with
+/// two triggers can leave no room for the next land, while two lands with
+/// one trigger each fit. For each payment that does not fit, try again
+/// without one of the payers that added extra mana, up to the first tap
+/// that does not fit, earliest payer first. A payment that fits must do
+/// without at least one of them. `quote` returns a payment that fits, or
+/// one that does not and its first tap without room.
+#[cfg(feature = "eternal-fixtures")]
+fn skip_payers<T>(
+    state: &GameState,
+    sources: &[ManaSource],
+    choices: Option<&SpellSourceChoicesV1>,
+    quote: impl Fn(&[ManaSource]) -> Option<Result<TapSolution<T>, (PaymentPlan, ObjectId)>>,
+) -> Option<TapSolution<T>> {
+    struct Payer {
+        id: ObjectId,
+        card_def: u16,
+        /// It can also pay by convoking or improvising.
+        twin: bool,
+        /// Its one-mana ability if the larger one leaves no room.
+        grant: Option<ManaSource>,
+        /// What its triggers add to a granted tap and to a printed one.
+        bonus: [[usize; 6]; 2],
+        /// The first payer that is the same in every respect above.
+        group: usize,
+    }
+    let same_grant = |a: &Option<ManaSource>, b: &Option<ManaSource>| match (a, b) {
+        (Some(a), Some(b)) => a.same_payment_options(b),
+        (None, None) => true,
+        _ => false,
+    };
+    let mut payers = Vec::<Option<Payer>>::with_capacity(sources.len());
+    for (i, source) in sources.iter().enumerate() {
+        if source.choices.is_empty() || choices.is_some_and(|choices| choices.convoke[i]) {
+            payers.push(None);
+            continue;
+        }
+        let id = choices.map_or(source.id, |choices| choices.aliases[i]);
+        let mut payer = Payer {
+            id,
+            card_def: state.objects.get(id).card_def,
+            twin: choices.is_some_and(|choices| {
+                choices.aliases.iter().filter(|&&alias| alias == id).count() > 1
+            }),
+            grant: source.grants_after_overflow(state, id),
+            bonus: [false, true]
+                .map(|printed| crate::eternal_pauper_e6b_v1::tap_bonus(state, id, printed)),
+            group: i,
+        };
+        let same = payers
+            .iter()
+            .zip(sources)
+            .position(|(other, other_source)| {
+                other.as_ref().is_some_and(|other| {
+                    !payer.twin
+                        && !other.twin
+                        && payer.card_def == other.card_def
+                        && payer.bonus == other.bonus
+                        && source.same_payment_options(other_source)
+                        && same_grant(&payer.grant, &other.grant)
+                })
+            });
+        payer.group = same.unwrap_or(i);
+        payers.push(Some(payer));
+    }
+
+    // How many payers of each group may use their full ability, and how
+    // many of the others may use their one-mana grant. Lowering a number
+    // skips many equal payers at once.
+    let mut pending = vec![vec![[usize::MAX; 2]; sources.len()]];
+    let mut tried = Vec::new();
+    while let Some(limits) = pending.pop() {
+        if tried.contains(&limits) {
+            continue;
+        }
+        if !last_resort::take_payer_set() {
+            return None;
+        }
+        let mut left = limits.clone();
+        let mut allowed = sources.to_vec();
+        let mut use_grant = vec![0; sources.len()];
+        for (i, payer) in payers.iter().enumerate() {
+            let Some(payer) = payer else {
+                continue;
+            };
+            let [full, granted] = &mut left[payer.group];
+            if *full > 0 {
+                *full -= 1;
+                continue;
+            }
+            use_grant[i] = 1;
+            match &payer.grant {
+                Some(grant) if *granted > 0 => {
+                    *granted -= 1;
+                    allowed[i] = grant.clone();
+                }
+                _ => allowed[i].choices.clear(),
+            }
+        }
+        let missed = match quote(&allowed) {
+            Some(Ok(solution)) => return Some(solution),
+            Some(Err(missed)) => Some(missed),
+            None => None,
+        };
+        if let Some((plan, full)) = missed {
+            let mut used = Vec::<([usize; 2], usize)>::new();
+            for &(id, color) in &plan.taps {
+                let i = payers
+                    .iter()
+                    .position(|payer| payer.as_ref().is_some_and(|payer| payer.id == id))?;
+                let payer = payers[i].as_ref()?;
+                let printed = !plan.granted_taps.contains(&id);
+                if payer.bonus[usize::from(printed)] != [0; 6] || allowed[i].yield_for(color) > 1 {
+                    let key = [payer.group, use_grant[i]];
+                    match used.iter_mut().find(|(other, _)| *other == key) {
+                        Some((_, count)) => *count += 1,
+                        None => used.push((key, 1)),
+                    }
+                }
+                if id == full {
+                    break;
+                }
+            }
+            // The last one added is tried first.
+            for ([group, grant], count) in used.into_iter().rev() {
+                let mut fewer = limits.clone();
+                fewer[group][grant] = count - 1;
+                pending.push(fewer);
+            }
+        }
+        tried.push(limits);
+    }
+    None
 }
 
 /// Triggered mana is added at the tap, outside the solver's ordinary
