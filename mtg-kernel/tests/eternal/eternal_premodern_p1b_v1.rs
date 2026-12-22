@@ -7,10 +7,13 @@ use mtg_kernel::card_def::{
 };
 use mtg_kernel::engine::{self, Action, Decision, OptionalCostChoice};
 use mtg_kernel::eternal_premodern_p1b_v1::statics as p1b;
-use mtg_kernel::event::{self, ProposedEvent};
+use mtg_kernel::event::{self, CommittedEvent, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
-use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::state::{
+    AbilitySourceContractV4, GameObject, GameState, ObjectStateV4, StackItemKind, Step, Target,
+    Zone,
+};
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
@@ -483,6 +486,373 @@ fn city_of_brass_still_deals_damage_after_leaving_before_its_trigger_is_collecte
     settled(&mut state);
     assert_eq!(zone(&state, city), Zone::Graveyard);
     assert_eq!(state.players[0].life, 19);
+}
+
+/// An effect that taps City of Brass (issue 1479).
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum TapEffect {
+    ManaShort,
+    Gigadrowse,
+    RishadanPort,
+}
+
+/// `defender`'s first main phase, with an untapped City of Brass and Forest.
+/// The opponent has `source` and the Islands that pay for it.
+struct TapScene {
+    state: GameState,
+    effect: TapEffect,
+    defender: PlayerId,
+    city: ObjectId,
+    forest: ObjectId,
+    source: ObjectId,
+    islands: Vec<ObjectId>,
+}
+
+/// Takes `action` in the game and in a JSON reload of it. Both must offer the
+/// same decisions and reach the same state.
+fn act_and_reload(state: &mut GameState, action: Action) -> Decision {
+    let before = next(state);
+    let mut reloaded: GameState =
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    assert_eq!(next(&mut reloaded), before);
+    act(state, action.clone());
+    act(&mut reloaded, action);
+    let after = next(state);
+    assert_eq!(next(&mut reloaded), after);
+    assert_eq!(*state, reloaded);
+    after
+}
+
+impl TapScene {
+    fn new(effect: TapEffect, defender: PlayerId) -> Self {
+        let mut state = islands();
+        state.active_player = defender;
+        state.priority_player = defender;
+        let city = put(&mut state, defender, "City of Brass", Zone::Battlefield);
+        let forest = put(&mut state, defender, "Forest", Zone::Battlefield);
+        // Gigadrowse could be replicated once, so not replicating is a choice.
+        let (name, from, lands) = match effect {
+            TapEffect::ManaShort => ("Mana Short", Zone::Hand, 3),
+            TapEffect::Gigadrowse => ("Gigadrowse", Zone::Hand, 2),
+            TapEffect::RishadanPort => ("Rishadan Port", Zone::Battlefield, 1),
+        };
+        let caster = defender.opponent();
+        let source = put(&mut state, caster, name, from);
+        let islands = (0..lands)
+            .map(|_| put(&mut state, caster, "Island", Zone::Battlefield))
+            .collect();
+        TapScene {
+            state,
+            effect,
+            defender,
+            city,
+            forest,
+            source,
+            islands,
+        }
+    }
+
+    /// The defender, who has priority, taps the City for black mana.
+    fn tap_city_for_mana(&mut self) {
+        act_and_reload(
+            &mut self.state,
+            Action::ActivateManaAbilityChoice(self.city, ManaColor::B),
+        );
+        assert!(self.state.objects.get(self.city).tapped);
+        assert_eq!(mana(&self.state, self.defender, ManaColor::B), 1);
+    }
+
+    /// The defender passes, then the opponent pays for the effect.
+    fn use_effect(&mut self) {
+        let caster = self.defender.opponent();
+        act_and_reload(&mut self.state, Action::Pass);
+        assert_eq!(self.state.priority_player, caster);
+        let (action, kind) = if self.effect == TapEffect::RishadanPort {
+            assert!(activatable(&mut self.state, self.source, 0));
+            (
+                Action::ActivateAbility(self.source, 0),
+                StackItemKind::ActivatedAbility,
+            )
+        } else {
+            assert!(castable(&mut self.state, self.source));
+            (Action::CastSpell(self.source), StackItemKind::Spell)
+        };
+        let target = if self.effect == TapEffect::ManaShort {
+            Target::Player(self.defender)
+        } else {
+            Target::Object(self.city)
+        };
+        let mut decision = act_and_reload(&mut self.state, action);
+        loop {
+            let answer = match decision {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&target), "{legal_targets:?}");
+                    Action::ChooseTarget(target)
+                }
+                Decision::ChooseEffectOption { option_count, .. } => {
+                    assert_eq!(self.effect, TapEffect::Gigadrowse);
+                    assert_eq!(option_count, 2, "replicate it zero times or once");
+                    Action::ChooseEffectOption(0)
+                }
+                Decision::CastSpellOrPass { player, .. } => {
+                    assert_eq!(player, caster);
+                    break;
+                }
+                other => panic!("unexpected choice: {other:?}"),
+            };
+            decision = act_and_reload(&mut self.state, answer);
+        }
+
+        assert_eq!(self.state.stack.len(), 1);
+        let item = self.state.stack.last().unwrap();
+        assert_eq!((item.source, item.kind), (self.source, kind));
+        assert_eq!(item.controller, caster);
+        assert_eq!(item.targets, [target]);
+        let paid = self
+            .islands
+            .iter()
+            .filter(|&&land| self.state.objects.get(land).tapped)
+            .count();
+        let cost = if self.effect == TapEffect::ManaShort {
+            3
+        } else {
+            1
+        };
+        assert_eq!(paid, cost);
+        assert_eq!(self.state.players[caster.index()].mana_pool, [0; 6]);
+        // The Port's own cost is the only tap of the source.
+        let is_port = self.effect == TapEffect::RishadanPort;
+        assert_eq!(self.state.objects.get(self.source).tapped, is_port);
+        assert_eq!(self.taps_of_source(), usize::from(is_port));
+    }
+
+    fn taps_of_source(&self) -> usize {
+        let tap = CommittedEvent::Tap {
+            object: self.source,
+        };
+        let history = &self.state.engine.event_history;
+        history.iter().filter(|event| **event == tap).count()
+    }
+
+    /// Both players pass until the stack is empty. Returns how many of the
+    /// City's triggers were on the stack.
+    fn resolve(&mut self) -> usize {
+        let city = AbilitySourceContractV4::capture(&self.state, self.city);
+        let mut triggers = Vec::new();
+        for _ in 0..16 {
+            let decision = next(&mut self.state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "{decision:?}"
+            );
+            for item in &self.state.stack {
+                if item.kind != StackItemKind::TriggeredAbility {
+                    continue;
+                }
+                assert_eq!(item.source, self.city);
+                assert_eq!(item.controller, self.defender);
+                assert_eq!(item.v4.ability_source_contract, Some(city));
+                if !triggers.contains(&item.v4.stack_item_id) {
+                    triggers.push(item.v4.stack_item_id);
+                }
+            }
+            if self.state.stack.is_empty() {
+                assert!(self.state.engine.pending_triggers.is_empty());
+                return triggers.len();
+            }
+            act_and_reload(&mut self.state, Action::Pass);
+        }
+        panic!("the stack never emptied");
+    }
+
+    fn city_tap(&self) -> CommittedEvent {
+        CommittedEvent::Tap { object: self.city }
+    }
+
+    fn city_damage(&self) -> CommittedEvent {
+        CommittedEvent::Damage {
+            source: self.city,
+            target: Target::Player(self.defender),
+            amount: 1,
+        }
+    }
+
+    /// The Forest's tap, which only Mana Short causes.
+    fn forest_tap(&self) -> Option<CommittedEvent> {
+        (self.effect == TapEffect::ManaShort).then_some(CommittedEvent::Tap {
+            object: self.forest,
+        })
+    }
+
+    /// Checks every tap of the defender's lands and all damage this game, in
+    /// order, then the defender's life, lands and black mana.
+    fn check(&self, expected: Vec<CommittedEvent>, life: i32, black: u8) {
+        let events: Vec<CommittedEvent> = self
+            .state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| match event {
+                CommittedEvent::Tap { object } => *object == self.city || *object == self.forest,
+                CommittedEvent::Damage { .. } => true,
+                _ => false,
+            })
+            .cloned()
+            .collect();
+        assert_eq!(events, expected);
+        assert_eq!(
+            self.taps_of_source(),
+            usize::from(self.effect == TapEffect::RishadanPort)
+        );
+        let seat = &self.state.players[self.defender.index()];
+        assert_eq!(seat.life, life);
+        let mut pool = [0; 6];
+        pool[ManaColor::B.pool_index()] = black;
+        assert_eq!(seat.mana_pool, pool);
+        let caster = self.defender.opponent();
+        assert_eq!(self.state.players[caster.index()].life, 20);
+        assert!(self.state.objects.get(self.city).tapped);
+        assert_eq!(zone(&self.state, self.city), Zone::Battlefield);
+        assert_eq!(
+            self.state.objects.get(self.forest).tapped,
+            self.effect == TapEffect::ManaShort
+        );
+    }
+
+    /// The City's floating mana, which only Mana Short empties.
+    fn floating(&self) -> u8 {
+        u8::from(self.effect != TapEffect::ManaShort)
+    }
+}
+
+/// The City was tapped for mana and its trigger resolved before the effect.
+fn check_already_tapped_city(effect: TapEffect) {
+    for defender in [P0, P1] {
+        let mut scene = TapScene::new(effect, defender);
+        scene.tap_city_for_mana();
+        assert_eq!(scene.resolve(), 1);
+        assert_eq!(scene.state.players[defender.index()].life, 19);
+        scene.use_effect();
+        assert_eq!(scene.resolve(), 0, "the City did not become tapped again");
+        let mut events = vec![scene.city_tap(), scene.city_damage()];
+        events.extend(scene.forest_tap());
+        scene.check(events, 19, scene.floating());
+    }
+}
+
+/// The City is tapped for mana while the effect waits on the stack.
+fn check_city_tapped_in_response(effect: TapEffect) {
+    for defender in [P0, P1] {
+        let mut scene = TapScene::new(effect, defender);
+        scene.use_effect();
+        assert!(!scene.state.objects.get(scene.city).tapped);
+        act_and_reload(&mut scene.state, Action::Pass);
+        assert_eq!(scene.state.priority_player, defender);
+        scene.tap_city_for_mana();
+        assert_eq!(scene.state.stack.len(), 2);
+        assert_eq!(scene.resolve(), 1, "only the mana ability tapped the City");
+        let mut events = vec![scene.city_tap(), scene.city_damage()];
+        events.extend(scene.forest_tap());
+        scene.check(events, 19, scene.floating());
+    }
+}
+
+/// Control: the effect taps an untapped City.
+fn check_untapped_city(effect: TapEffect) {
+    for defender in [P0, P1] {
+        let mut scene = TapScene::new(effect, defender);
+        scene.use_effect();
+        assert_eq!(scene.resolve(), 1);
+        let mut events = vec![scene.city_tap()];
+        events.extend(scene.forest_tap());
+        events.push(scene.city_damage());
+        scene.check(events, 19, 0);
+    }
+}
+
+/// Control: the effect taps a City that untapped after making mana.
+fn check_city_after_untapping(effect: TapEffect) {
+    for defender in [P0, P1] {
+        let mut scene = TapScene::new(effect, defender);
+        scene.tap_city_for_mana();
+        assert_eq!(scene.resolve(), 1);
+        let turn = scene.state.turn;
+        run_until(
+            &mut scene.state,
+            |state| {
+                state.turn > turn && state.active_player == defender && state.step == Step::Main1
+            },
+            |_, _| None,
+        );
+        assert!(!scene.state.objects.get(scene.city).tapped);
+        assert_eq!(scene.state.players[defender.index()].life, 19);
+        scene.use_effect();
+        assert_eq!(scene.resolve(), 1);
+        let mut events = vec![scene.city_tap(), scene.city_damage(), scene.city_tap()];
+        events.extend(scene.forest_tap());
+        events.push(scene.city_damage());
+        scene.check(events, 18, 0);
+    }
+}
+
+#[test]
+fn issue1479_mana_short_does_not_tap_a_tapped_city_again() {
+    check_already_tapped_city(TapEffect::ManaShort);
+}
+
+#[test]
+fn issue1479_gigadrowse_does_not_tap_a_tapped_city_again() {
+    check_already_tapped_city(TapEffect::Gigadrowse);
+}
+
+#[test]
+fn issue1479_rishadan_port_does_not_tap_a_tapped_city_again() {
+    check_already_tapped_city(TapEffect::RishadanPort);
+}
+
+#[test]
+fn issue1479_mana_short_finds_the_city_tapped_in_response() {
+    check_city_tapped_in_response(TapEffect::ManaShort);
+}
+
+#[test]
+fn issue1479_gigadrowse_finds_the_city_tapped_in_response() {
+    check_city_tapped_in_response(TapEffect::Gigadrowse);
+}
+
+#[test]
+fn issue1479_rishadan_port_finds_the_city_tapped_in_response() {
+    check_city_tapped_in_response(TapEffect::RishadanPort);
+}
+
+#[test]
+fn issue1479_mana_short_taps_an_untapped_city_once() {
+    check_untapped_city(TapEffect::ManaShort);
+}
+
+#[test]
+fn issue1479_gigadrowse_taps_an_untapped_city_once() {
+    check_untapped_city(TapEffect::Gigadrowse);
+}
+
+#[test]
+fn issue1479_rishadan_port_taps_an_untapped_city_once() {
+    check_untapped_city(TapEffect::RishadanPort);
+}
+
+#[test]
+fn issue1479_mana_short_taps_the_city_again_after_it_untaps() {
+    check_city_after_untapping(TapEffect::ManaShort);
+}
+
+#[test]
+fn issue1479_gigadrowse_taps_the_city_again_after_it_untaps() {
+    check_city_after_untapping(TapEffect::Gigadrowse);
+}
+
+#[test]
+fn issue1479_rishadan_port_taps_the_city_again_after_it_untaps() {
+    check_city_after_untapping(TapEffect::RishadanPort);
 }
 
 #[test]
