@@ -1114,8 +1114,9 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
         // Sage's target check reads both the receipt and its adjacent
         // marker. A receipt names *two* epochs, including the pre-stack
         // generation, so the normal current-span test cannot carry it. The
-        // finished export authenticates the receipt against the token's
-        // origin (`stack_continuation_assertions`) and refuses another one.
+        // finished export authenticates the receipt of the token's own
+        // parent cast (`stack_continuation_assertions`) and refuses another
+        // one. A copy that still waits needs none, and its export holds none.
         if !object.v4.is_token {
             continue;
         }
