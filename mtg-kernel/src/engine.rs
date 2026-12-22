@@ -13036,6 +13036,7 @@ fn payable_activation_cost_object_candidates(
 /// Deterministic mana-solver bridge for resolution-time optional payments.
 /// The owned color list lives in serializable `EffectOp` state; this helper
 /// materializes the borrowed `Cost` shape used by the ordinary cast payer.
+#[derive(Clone)]
 struct EffectManaPlan {
     /// Floating mana that this cost spends before the first Treasure, to make
     /// room for the mana that Treasures leave. `ordinary` no longer has it.
@@ -13069,6 +13070,12 @@ fn effect_mana_plan(
             treasures: vec![],
         });
     }
+    #[cfg(feature = "eternal-fixtures")]
+    let (crowded, first_treasure) = {
+        let taps = pips.len() + usize::from(generic);
+        let crowded = replaced_mana_v1::cubs_may_overflow(state, player, &sources, taps);
+        (crowded, sources.len())
+    };
     let mut treasure_ids = Vec::new();
     for &id in &state.players[player.index()].battlefield {
         if sources.iter().any(|source| source.id == id) {
@@ -13112,6 +13119,14 @@ fn effect_mana_plan(
             tablet_double: false,
         });
     }
+    // A Treasure that brings a Cub back makes each one after it add {G} too.
+    // Where that might not fit, such Treasures go last (#1619).
+    #[cfg(feature = "eternal-fixtures")]
+    if crowded {
+        sources[first_treasure..].sort_by_cached_key(|treasure| {
+            replaced_mana_v1::cubs_after_sacrifice(state, player, treasure.id)
+        });
+    }
     let plan = mana::can_pay_owned_from_sources(
         &pips,
         generic,
@@ -13130,34 +13145,44 @@ fn effect_mana_plan(
             ordinary.taps.push((id, color));
         }
     }
-    #[cfg(not(feature = "eternal-fixtures"))]
-    let first = [0; 6];
-    // The planner sets this flag when everything fits only after the floating
+    #[cfg_attr(not(feature = "eternal-fixtures"), allow(unused_mut))]
+    let mut plan = EffectManaPlan {
+        first: [0; 6],
+        ordinary,
+        treasures,
+    };
+    // The planner sets its flag when everything fits only after the floating
     // mana is spent. If the Treasures need that room, spend it before them.
     // It is part of this cost either way (#1619).
     #[cfg(feature = "eternal-fixtures")]
-    let first = {
-        let mut first = [0; 6];
-        let mut pool = state.players[player.index()].mana_pool;
-        if ordinary.tap_bonus_needs_wide_commit
-            && !replaced_mana_v1::treasures_fit(state, player, pool, &treasures)
-        {
-            for (index, used) in ordinary.pool_used.iter_mut().enumerate() {
-                first[index] = pool[index].min(*used);
-                pool[index] -= first[index];
-                *used -= first[index];
-            }
-            if !replaced_mana_v1::treasures_fit(state, player, pool, &treasures) {
-                return None;
-            }
+    if (crowded || plan.ordinary.tap_bonus_needs_wide_commit)
+        && !payment_completes(state, player, &plan)
+    {
+        let pool = state.players[player.index()].mana_pool;
+        for (index, used) in plan.ordinary.pool_used.iter_mut().enumerate() {
+            plan.first[index] = pool[index].min(*used);
+            *used -= plan.first[index];
         }
-        first
-    };
-    Some(EffectManaPlan {
-        first,
-        ordinary,
-        treasures,
-    })
+        if !payment_completes(state, player, &plan) {
+            return None;
+        }
+    }
+    Some(plan)
+}
+
+/// Whether `plan` can be paid to its end. This pays it on a copy, because
+/// each sacrificed Treasure can change what the next one adds.
+#[cfg(feature = "eternal-fixtures")]
+fn payment_completes(state: &GameState, player: PlayerId, plan: &EffectManaPlan) -> bool {
+    let mut copy = state.clone();
+    let paid = crate::step_bound_v1::PreviewMeterV1::detached().run(&mut copy, |copy| {
+        commit_effect_mana_plan(player, plan.clone(), copy)
+    });
+    match paid {
+        Ok(paid) => paid && copy.engine.halted.is_none(),
+        // The real payment reports its own crossing.
+        Err(_) => true,
+    }
 }
 
 pub(crate) fn can_pay_effect_mana(
@@ -13224,6 +13249,16 @@ fn pay_effect_mana_v1(
     let Some(plan) = effect_mana_plan(player, colored, generic, state, nonartifact_cast) else {
         return Ok(false);
     };
+    commit_effect_mana_plan(player, plan, state)
+}
+
+/// Commits `plan` on the state it was made for, as `pay_effect_mana_v1`
+/// documents.
+fn commit_effect_mana_plan(
+    player: PlayerId,
+    plan: EffectManaPlan,
+    state: &mut GameState,
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
     // Spending floating mana writes no event, here as in `pay_plan`.
     let floating = &mut state.players[player.index()].mana_pool;
     for (amount, spent) in floating.iter_mut().zip(plan.first) {
@@ -20748,6 +20783,13 @@ fn mana_ability_choices_into(
     Vec::new()
 }
 
+/// An upper limit for the permanents that see a source leave to pay its own
+/// cost. Its departure can bring back cards that it exiled.
+fn most_permanents_v1(state: &GameState) -> usize {
+    let battlefields = state.players.iter().map(|seat| seat.battlefield.len());
+    battlefields.sum::<usize>() + state.exile.len()
+}
+
 #[cfg(test)]
 thread_local! {
     static MANA_CHOICE_RECOUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
@@ -20772,10 +20814,9 @@ pub(crate) fn single_mana_choice_v1(
     }
     // Each permanent adds at most one {G}, and an ability that sacrifices its
     // own source makes at most three mana.
-    let seat = &state.players[player.index()];
-    let green = usize::from(seat.mana_pool[ManaColor::G.pool_index()]);
+    let green = state.players[player.index()].mana_pool[ManaColor::G.pool_index()];
     if !cfg!(feature = "eternal-fixtures")
-        || green + seat.battlefield.len() + 3 <= usize::from(u8::MAX)
+        || usize::from(green) + most_permanents_v1(state) + 3 <= usize::from(u8::MAX)
     {
         return true;
     }
@@ -21324,12 +21365,7 @@ fn mana_payment_with_room<'a>(
     let cap = usize::from(u8::MAX);
     // Each permanent adds at most one mana to each tap. With that much room,
     // don't look for the ones that do.
-    let permanents = state
-        .players
-        .iter()
-        .map(|seat| seat.battlefield.len())
-        .sum::<usize>();
-    let most = (usual.taps.len() + 1) * permanents;
+    let most = (usual.taps.len() + 1) * most_permanents_v1(state);
     if (0..6).all(|index| {
         usize::from(floating[index]) + usize::from(usual.surplus[index]) + incoming[index] + most
             <= cap
@@ -21339,7 +21375,7 @@ fn mana_payment_with_room<'a>(
     #[cfg(feature = "eternal-fixtures")]
     let left = {
         let bonus = if sacrificed {
-            replaced_mana_v1::departed_tap_bonus(state, state, player, source)
+            replaced_mana_v1::sacrificed_tap_bonus(state, player, source)
         } else if mana_ability_cost_taps_source(ability.cost) {
             crate::eternal_pauper_e6b_v1::tap_bonus(state, source, true)
         } else {

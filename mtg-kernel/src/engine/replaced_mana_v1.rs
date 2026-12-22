@@ -470,41 +470,66 @@ pub(crate) fn arena_exert_output(state: &GameState, source: ObjectId) -> (ManaCo
 
 /// Badgermole Cub's {G} for a source that leaves as part of its own {T}
 /// cost (#1619). `before` still has the source on the battlefield. The Cubs
-/// are counted in `state`, where the rest of the cost may already be paid.
-pub(super) fn departed_tap_bonus(
+/// are counted in `after`, where the cost is paid.
+fn departed_tap_bonus(
     before: &GameState,
-    state: &GameState,
+    after: &GameState,
     player: PlayerId,
     source: ObjectId,
 ) -> [usize; 6] {
     let mut bonus = [0; 6];
     if object_has_type(before, source, CardType::Creature) {
         bonus[ManaColor::G.pool_index()] =
-            crate::eternal_cube_c9a_v1::badgermole_sacrifice_mana(state, player, source);
+            crate::eternal_cube_c9a_v1::badgermole_sacrifice_mana(after, player, source);
     }
     bonus
 }
 
-/// Whether `pool` has room for these Treasures, sacrificed in this order by
-/// a payment during an effect. Each adds one mana, which is spent at once,
-/// and the Cubs' {G}, which stays.
-pub(super) fn treasures_fit(
+/// `departed_tap_bonus` before the source is sacrificed. That can bring a
+/// Cub back: The Wondrous Wasp's sting ends, or a card returns from exile.
+pub(super) fn sacrificed_tap_bonus(
     state: &GameState,
     player: PlayerId,
-    pool: [u8; 6],
-    treasures: &[(ObjectId, ManaColor)],
+    source: ObjectId,
+) -> [usize; 6] {
+    if crate::eternal_cube_c9a_v1::possible_cubs(state) == 0
+        || !object_has_type(state, source, CardType::Creature)
+    {
+        return [0; 6];
+    }
+    let mut bonus = [0; 6];
+    bonus[ManaColor::G.pool_index()] = cubs_after_sacrifice(state, player, source);
+    bonus
+}
+
+/// How many of `player`'s Cubs have their ability once `source` is
+/// sacrificed for its own mana.
+pub(super) fn cubs_after_sacrifice(state: &GameState, player: PlayerId, source: ObjectId) -> usize {
+    let after = preview_sacrifice(state, source, source);
+    let after = after.as_ref().unwrap_or(state);
+    crate::eternal_cube_c9a_v1::badgermole_sacrifice_mana(after, player, source)
+}
+
+/// Whether green mana might not fit during a payment with at most `taps`
+/// taps, if every Cub that could be there adds {G} to each. `sources` are the
+/// ones that are only tapped.
+pub(super) fn cubs_may_overflow(
+    state: &GameState,
+    player: PlayerId,
+    sources: &[mana::ManaSource],
+    taps: usize,
 ) -> bool {
-    let mut pool = pool.map(usize::from);
-    treasures.iter().all(|&(id, color)| {
-        pool[color.pool_index()] += 1;
-        let bonus = departed_tap_bonus(state, state, player, id);
-        for (amount, extra) in pool.iter_mut().zip(bonus) {
-            *amount += extra;
-        }
-        let fits = pool.iter().all(|&amount| amount <= usize::from(u8::MAX));
-        pool[color.pool_index()] -= 1;
-        fits
-    })
+    let cubs = crate::eternal_cube_c9a_v1::possible_cubs(state);
+    if cubs == 0 {
+        return false;
+    }
+    let green = ManaColor::G.pool_index();
+    let own = sources.iter().map(|source| {
+        let bonus = crate::eternal_pauper_e6b_v1::tap_bonus(state, source.id, true);
+        usize::from(source.yield_per_tap) + bonus[green]
+    });
+    let floating = state.players[player.index()].mana_pool[green];
+    usize::from(floating) + own.sum::<usize>() + taps * cubs > usize::from(u8::MAX)
 }
 
 impl Tap {
@@ -556,31 +581,25 @@ impl Tap {
             pool[color.pool_index()] += amount;
         }
         let cap = usize::from(u8::MAX);
-        // Most observers run only if the source survived its own cost.
-        // Badgermole Cub still sees a creature that was tapped for mana.
-        if self.cost == ManaAbilityCostDef::TapAndSacrificeSelf || target == Some(source) {
-            let bonus = if self.ignores_cub {
-                [0; 6]
-            } else {
-                departed_tap_bonus(before, state, player, source)
-            };
-            return pool
-                .into_iter()
-                .zip(bonus)
-                .all(|(n, extra)| n + extra <= cap);
-        }
-        let permanents = state
-            .players
-            .iter()
-            .map(|p| p.battlefield.len())
-            .sum::<usize>();
-        if pool.iter().all(|&n| n + permanents <= cap) {
+        let most = most_permanents_v1(state);
+        if pool.iter().all(|&n| n + most <= cap) {
             return true;
         }
-        crate::eternal_pauper_e6b_v1::tap_bonus(state, source, printed)
-            .into_iter()
-            .zip(pool)
-            .all(|(extra, current)| current + extra <= cap)
+        // Most observers run only if the source survived its own cost.
+        // Badgermole Cub still sees a creature that was tapped for mana.
+        let sacrificed = self.cost == ManaAbilityCostDef::TapAndSacrificeSelf;
+        let bonus = if self.ignores_cub && (sacrificed || target == Some(source)) {
+            [0; 6]
+        } else if sacrificed {
+            sacrificed_tap_bonus(state, player, source)
+        } else if target == Some(source) {
+            departed_tap_bonus(before, state, player, source)
+        } else {
+            crate::eternal_pauper_e6b_v1::tap_bonus(state, source, printed)
+        };
+        pool.into_iter()
+            .zip(bonus)
+            .all(|(n, extra)| n + extra <= cap)
     }
 }
 
