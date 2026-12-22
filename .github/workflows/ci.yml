@@ -829,6 +829,7 @@ jobs:
             engine::t17_r15_a2_tests::eternal::upkeep_initiative_ \
             engine::t17_r15_a2_tests::eternal::galvanic_relay_exile_ \
             engine::t17_r15_a2_tests::eternal::highway_robbery_discard_ \
+            engine::t17_r15_a2_tests::eternal::paradise_return_ \
             engine::t17_r17_w1_tests::land_checkpoint_ \
             engine::t17_r13_preview_tests::quoted_target_walk_ \
             engine::t17_r13_preview_tests::deprive_detached_ \
