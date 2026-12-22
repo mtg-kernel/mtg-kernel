@@ -2053,8 +2053,9 @@ mod bloodletter_payments {
     }
 
     /// Nothing is recorded for a permanent that is no Bloodletter, or while no
-    /// spell with a life payment is on the stack, and a save that has such a
-    /// record is refused.
+    /// spell with a life payment is on the stack. A save with a record that has
+    /// no such spell is refused. One that names another permanent loads, because
+    /// a Bloodletter can become something else, and the record changes nothing.
     #[test]
     fn only_a_bloodletter_is_recorded_and_only_while_a_paid_spell_waits() {
         for active in SEATS {
@@ -2091,7 +2092,84 @@ mod bloodletter_payments {
                     history_len: history_len(&state),
                 };
                 rows(&mut state).push(ended);
-                assert!(refused(&state), "paid: {paid}");
+                assert_eq!(refused(&state), !paid);
+            }
+        }
+    }
+
+    /// Shifting Woodland is a copy of Bloodletter of Aclazotz when the
+    /// Tidebinder counters one of its abilities and phases out. Its older
+    /// activations then make it a Forest, and a Bloodletter again, without
+    /// moving it. The game can be saved and loaded each time. (Woodland's own
+    /// controller paid for Fire Covenant, on their own turn, before all this.)
+    #[test]
+    fn a_permanent_that_stops_being_a_bloodletter_keeps_a_loadable_record() {
+        for active in SEATS {
+            let mut state = start(active);
+            let woodland = put(&mut state, active, "Shifting Woodland", Zone::Battlefield);
+            // Four card types, for delirium.
+            let [letter, forest, ring, _] = [
+                "Bloodletter of Aclazotz",
+                "Forest",
+                "Sol Ring",
+                "Lightning Bolt",
+            ]
+            .map(|name| put(&mut state, active, name, Zone::Graveyard));
+            let victim = put(
+                &mut state,
+                active.opponent(),
+                "Wall of Roots",
+                Zone::Battlefield,
+            );
+            let covenant = pay(&mut state, active, victim, 1);
+            // The last activation resolves first.
+            let [_, _, countered, _] = [letter, forest, ring, letter].map(|card| {
+                run_until(&mut state, priority_for(active));
+                pool(&mut state, active, &[ManaColor::G, ManaColor::G], 2);
+                act(&mut state, Action::ActivateAbility(woodland, 0));
+                choose(&mut state, Target::Object(card));
+                next(&mut state);
+                let ability = state.stack.last().expect("the ability waits");
+                assert_eq!(ability.source, woodland);
+                ability.v4.stack_item_id
+            });
+            let becomes = |state: &mut GameState, name: &str| {
+                run_until(state, |state, _| {
+                    state.objects.get(woodland).card_def == id(name)
+                });
+            };
+            becomes(&mut state, "Bloodletter of Aclazotz");
+            let tidebinder = tidebinder_counters(&mut state, active.opponent(), countered);
+            assert_eq!(tidebinder_links(&state, woodland).len(), 1);
+            end(&mut state, End::PhasesOut, active, tidebinder);
+            let [ended] = rows(&mut state)[..] else {
+                panic!("one record");
+            };
+            assert_eq!(ended.host, tidebinder_incarnation(&state, woodland));
+            assert!(!refused(&state));
+
+            becomes(&mut state, "Forest");
+            assert_eq!(ended.host, tidebinder_incarnation(&state, woodland));
+            assert_eq!(rows(&mut state)[..], [ended]);
+            // It is no Bloodletter now, and the save must still load.
+            assert!(!refused(&state));
+
+            let mut again = state.clone();
+            becomes(&mut again, "Bloodletter of Aclazotz");
+            assert_eq!(rows(&mut again)[..], [ended]);
+            assert!(!refused(&again));
+
+            let board = Board {
+                caster: active,
+                letter: woodland,
+                victim,
+                tidebinder,
+                covenant,
+            };
+            for state in [state, again] {
+                let mut state = resolves(state, &board);
+                assert!(rows(&mut state).is_empty());
+                assert!(!refused(&state));
             }
         }
     }

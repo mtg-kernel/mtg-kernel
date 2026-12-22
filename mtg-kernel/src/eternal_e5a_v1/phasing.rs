@@ -100,7 +100,9 @@ impl PhasedOutV1 {
 /// the stack (`engine::validate_cast_life_x`). So it is written only for a
 /// Bloodletter, and only while a spell with a recorded life payment is on the
 /// stack. It goes when the Bloodletter moves, when the last such spell leaves
-/// the stack, and when the Tidebinder phases in.
+/// the stack, and when the Tidebinder phases in. It stays, and explains
+/// nothing, while the permanent is a copy of something else (Shifting
+/// Woodland), which is no move.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct EndedSuppressionV1 {
@@ -333,10 +335,11 @@ pub(crate) fn phased_out_with(state: &GameState, object: ObjectLinkV4) -> Vec<Ob
 }
 
 /// Checks a loaded game's `ended_suppressions` before anything reads them.
-/// Each row names a Tidebinder that is phased out and a Bloodletter that has
-/// not moved since. A spell paid for before the row is still on the stack. The
-/// row was written no later than the end of the history and in the order the
-/// effects ended, and its effect is over: none like it is still recorded.
+/// Each row names a Tidebinder that is phased out and a permanent that has not
+/// moved since. It was a Bloodletter then but need not be one now. A spell paid
+/// for before the row is still on the stack. The row was written no later than
+/// the end of the history and in the order the effects ended, and its effect is
+/// over: none like it is still recorded.
 pub(crate) fn validate_ended_suppressions(state: &GameState) -> Result<(), String> {
     let rows = ended_suppressions(state);
     let history_len = state.engine.event_history.len() as u64;
@@ -345,10 +348,8 @@ pub(crate) fn validate_ended_suppressions(state: &GameState) -> Result<(), Strin
         if phased_out_with(state, row.source).is_empty() {
             return Err("an ended ability loss names a source that is not phased out".into());
         }
-        if !crate::state::battlefield_incarnation_holds(state, row.host)
-            || !is_bloodletter(state, row.host.object)
-        {
-            return Err("an ended ability loss names no Bloodletter that is still there".into());
+        if !crate::state::battlefield_incarnation_holds(state, row.host) {
+            return Err("an ended ability loss names a permanent that is no longer there".into());
         }
         if !paid_spell_on_the_stack(state, row.history_len) {
             return Err("an ended ability loss has no paid spell left to explain".into());
