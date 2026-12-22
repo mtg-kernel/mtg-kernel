@@ -1024,12 +1024,13 @@ fn copy_birth(state: &GameState, id: ObjectId, span: &SpanV1) -> bool {
         )
 }
 
-/// Whether `span` is a spell copy's time on the stack and the copy is gone:
-/// it ceased there, or in the zone that Remand, for example, moved it to. No
-/// card there can be mistaken for it. A copy that became a token entered the
-/// battlefield as a card does, and does not count.
+/// Whether `span` is a spell copy's time on the stack that ended when the
+/// copy ceased to exist there. The copy moved to no other zone, so nothing
+/// that left the stack can be mistaken for it. A copy that became a token
+/// moved, and does not count.
 fn ceased_copy(state: &GameState, id: ObjectId, span: &SpanV1) -> bool {
-    copy_birth(state, id, span) && !state.objects.get(id).v4.is_token && ceased_copy_v1(state, id)
+    let object = state.objects.get(id);
+    object.zone == Zone::Stack && object.zone_change_count == 0 && copy_birth(state, id, span)
 }
 
 /// Whether the spell copy `id`, or the token it became, ceased and nothing
@@ -1106,12 +1107,9 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
         };
         // The live origin already discloses this stack incarnation. Follow
         // it only through moves V saw from one public zone to another.
-        if projection
-            .public_path_from_stack(state, parent, span)
-            .is_none()
-        {
+        let Some(path) = projection.public_path_from_stack(state, parent, span) else {
             continue;
-        }
+        };
         links.insert((at, parent));
         // Sage's target check reads both the receipt and its adjacent
         // marker. A receipt names *two* epochs, including the pre-stack
@@ -1121,13 +1119,17 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
         if !object.v4.is_token {
             continue;
         }
-        let Some(receipt_at) = span.start_event.checked_sub(1) else {
-            continue;
-        };
-        if let Some(E::PublishedCastIdentityV1 { receipt }) = history.get(receipt_at) {
-            if receipt.spell == parent && receipt.stack_zone_change_count == g {
-                links.insert((receipt_at, parent));
-                links.insert((span.start_event, parent));
+        // The engine takes a later cast of the same card without a receipt
+        // for a forged one, so each cast on the path keeps its own.
+        for cast in path {
+            let Some(receipt_at) = cast.start_event.checked_sub(1) else {
+                continue;
+            };
+            if let Some(E::PublishedCastIdentityV1 { receipt }) = history.get(receipt_at) {
+                if receipt.spell == parent && receipt.stack_zone_change_count == cast.start_gen {
+                    links.insert((receipt_at, parent));
+                    links.insert((cast.start_event, parent));
+                }
             }
         }
     }

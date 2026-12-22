@@ -1700,7 +1700,7 @@ impl WalkV1<'_> {
                     // search mark is cleared as the ordinary path clears it
                     // for a reveal outside a search run (the token's own zone
                     // move already cleared it). For an export the same holds
-                    // once a spell copy, or the token it became, has ceased.
+                    // once a token that was a spell copy has ceased.
                     self.search_mark = None;
                     self.settle(&[]);
                     return;
