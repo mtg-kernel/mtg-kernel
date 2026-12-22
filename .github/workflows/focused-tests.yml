@@ -76,9 +76,9 @@ cache-mode: read
 
 env:
   CARGO_TERM_COLOR: always
-  # None of these changes what the engine computes. The first two are as in
-  # ci.yml. Level 1 builds the Eternal suite in 16 minutes, level 3 in 26.
-  CARGO_PROFILE_RELEASE_LTO: "false"
+  # Use the ci.yml defaults for LTO and parallel codegen, even for Eternal.
+  # Level 1 builds the Eternal suite in 16 minutes, level 3 in 26.
+  CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   CARGO_PROFILE_RELEASE_OPT_LEVEL: "1"
   CARGO_BUILD_JOBS: "4"
