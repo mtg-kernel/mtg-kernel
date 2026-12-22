@@ -8,7 +8,7 @@
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
 use mtg_kernel::effect::{EffectBooleanChoicePurpose, EffectOp};
 use mtg_kernel::engine::{self, Action, Decision};
-use mtg_kernel::ids::{ObjectId, PlayerId};
+use mtg_kernel::ids::{ObjectId, PlayerId, StackItemId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
 use mtg_kernel::state::{
@@ -218,6 +218,36 @@ impl Sages {
         self.owner.opponent()
     }
 
+    /// `owner` casts another Sage, which copies itself too. Returns its token.
+    fn copy_another(&mut self) -> ObjectId {
+        let owner = self.owner;
+        let before = self.state.players[owner.index()].battlefield.clone();
+        let card = cast(&mut self.state, owner, SAGE, (&[ManaColor::W], 2), &[]);
+        resolve(&mut self.state, card);
+        let mut sages = self.state.players[owner.index()].battlefield.clone();
+        sages.retain(|sage| *sage != card && !before.contains(sage));
+        let [token] = sages[..] else {
+            panic!("expected one new token: {sages:?}");
+        };
+        assert!(self.state.objects.get(token).v4.is_token);
+        token
+    }
+
+    /// `owner` casts Swords to Plowshares at `sage`, and it resolves.
+    fn exile(&mut self, sage: ObjectId) {
+        let targets = [Target::Object(sage)];
+        let mana: Mana = (&[ManaColor::W], 0);
+        let swords = cast(
+            &mut self.state,
+            self.owner,
+            "Swords to Plowshares",
+            mana,
+            &targets,
+        );
+        resolve(&mut self.state, swords);
+        assert_ne!(self.state.objects.get(sage).zone, Zone::Battlefield);
+    }
+
     /// `owner` casts `name` at `host`, and it resolves.
     fn enchant(&mut self, name: &str, mana: Mana, host: ObjectId) {
         let targets = [Target::Object(host)];
@@ -356,6 +386,7 @@ impl Waiting {
             "zone": serde_json::to_value(live.zone).unwrap(),
             "zone_change_count": live.zone_change_count});
         let targets = [Target::Object(host)];
+        let below = sages.state.stack.len();
         let spell = cast(
             &mut sages.state,
             payer,
@@ -371,7 +402,7 @@ impl Waiting {
             host_shown,
             life,
         };
-        waiting.assert_trigger_waits(2);
+        waiting.assert_trigger_waits(below + 2);
         waiting
     }
 
@@ -555,22 +586,74 @@ fn issue1696_the_ward_of_a_copied_sage_resolves_after_the_sage_left() {
     }
 }
 
-/// The token's owner counters the Bolt while the ward waits above it. The
-/// ward has nothing left to counter and asks for no payment.
+/// The original Sage is exiled before the opponent's spell. Its token still
+/// has ward.
+#[test]
+fn issue1696_a_copied_sage_has_ward_after_the_original_left() {
+    for owner in [P0, P1] {
+        for ward in [SHELTERED_BY_GHOSTS, HEXING_SQUELCHER] {
+            for answer in ANSWERS {
+                let mut sages = Sages::new(owner);
+                let (card, token) = (sages.card, sages.token);
+                sages.exile(card);
+                let can_pay = answer != Answer::CannotPay;
+                let mut waiting = Waiting::new(sages, token, &ward, can_pay);
+                let at = format!("{owner:?}'s Sage, {answer:?}");
+                assert_eq!(waiting.finish(answer), usize::from(can_pay), "{at}");
+                waiting.assert_paid(answer);
+                let sage = waiting.sages.state.objects.get(token);
+                let dead = sage.zone != Zone::Battlefield;
+                assert_eq!(dead, answer == Answer::Pays, "{at}: the Bolt resolved");
+            }
+        }
+    }
+}
+
+/// Two Sages have copied themselves. Only the token that the Bolt targets
+/// asks for its ward, and only that one dies.
+#[test]
+fn issue1696_of_two_copied_sages_the_targeted_one_has_ward() {
+    for owner in [P0, P1] {
+        for second in [false, true] {
+            let mut sages = Sages::new(owner);
+            let (first, other) = (sages.token, sages.copy_another());
+            let (host, spared) = if second {
+                (other, first)
+            } else {
+                (first, other)
+            };
+            let mut waiting = Waiting::new(sages, host, &HEXING_SQUELCHER, true);
+            let at = format!("{owner:?}, the second one: {second}");
+            assert_eq!(waiting.finish(Answer::Pays), 1, "{at}");
+            waiting.assert_paid(Answer::Pays);
+            let objects = &waiting.sages.state.objects;
+            assert_ne!(objects.get(host).zone, Zone::Battlefield, "{at}");
+            let spared = objects.get(spared);
+            assert_eq!((spared.zone, spared.damage), (Zone::Battlefield, 0), "{at}");
+        }
+    }
+}
+
+/// The token's owner counters `spell` while the ward waits above it.
+fn counter(state: &mut GameState, owner: PlayerId, spell: ObjectId) {
+    let counterspell = cast(
+        state,
+        owner,
+        "Counterspell",
+        (&[ManaColor::U, ManaColor::U], 0),
+        &[Target::Object(spell)],
+    );
+    resolve(state, counterspell);
+    assert_eq!(state.objects.get(spell).zone, Zone::Graveyard);
+}
+
+/// The Bolt is countered. The ward has nothing left to counter and asks for
+/// no payment.
 fn after_counterspell(owner: PlayerId, ward: &Ward) -> Waiting {
     let sages = Sages::new(owner);
     let token = sages.token;
     let mut waiting = Waiting::new(sages, token, ward, true);
-    let counterspell = cast(
-        &mut waiting.sages.state,
-        owner,
-        "Counterspell",
-        (&[ManaColor::U, ManaColor::U], 0),
-        &[Target::Object(waiting.spell)],
-    );
-    resolve(&mut waiting.sages.state, counterspell);
-    let spell = waiting.sages.state.objects.get(waiting.spell);
-    assert_eq!(spell.zone, Zone::Graveyard);
+    counter(&mut waiting.sages.state, owner, waiting.spell);
     waiting.assert_trigger_waits(1);
     waiting
 }
@@ -589,14 +672,36 @@ fn issue1696_the_ward_of_a_copied_sage_does_nothing_after_the_spell_left() {
     }
 }
 
-/// The ward's record of the permanent it belongs to.
-fn ward_record(state: &mut GameState) -> &mut StackTargetContractV4 {
+/// The ward's records of the permanent it belongs to and of the spell that
+/// targeted it.
+fn ward_records(state: &mut GameState) -> (&mut StackTargetContractV4, &mut StackItemId) {
     match &mut state.stack.last_mut().unwrap().inline_effect {
         Some(
-            EffectOp::CounterUnlessPaysGeneric { ward_target, .. }
-            | EffectOp::CounterUnlessPaysLifeWithChoice { ward_target, .. },
-        ) => ward_target,
+            EffectOp::CounterUnlessPaysGeneric {
+                ward_target,
+                targeting_stack_item,
+                ..
+            }
+            | EffectOp::CounterUnlessPaysLifeWithChoice {
+                ward_target,
+                targeting_stack_item,
+                ..
+            },
+        ) => (ward_target, targeting_stack_item),
         other => panic!("expected a ward trigger, got {other:?}"),
+    }
+}
+
+fn ward_record(state: &mut GameState) -> &mut StackTargetContractV4 {
+    ward_records(state).0
+}
+
+fn generation(record: &mut StackTargetContractV4) -> &mut u32 {
+    match record {
+        StackTargetContractV4::Object {
+            zone_change_count, ..
+        } => zone_change_count,
+        other => panic!("expected a permanent, got {other:?}"),
     }
 }
 
@@ -627,12 +732,12 @@ fn assert_refused(mut state: GameState, what: &str) {
     panic!("{what}: the game never stopped");
 }
 
-/// A ward whose record doesn't belong to its permanent stops the game, with
-/// its target on the stack and after that target was countered.
+/// A ward whose record doesn't belong to its permanent stops the game: while
+/// the Bolt waits, after it was countered, and after the token left.
 #[test]
 fn issue1696_a_ward_record_of_another_permanent_is_refused() {
     type Change = fn(&mut GameState, &Sages);
-    let changes: [(&str, Change); 7] = [
+    let changes: [(&str, Change); 9] = [
         ("a record without the copied spell", |state, _| {
             *copied_from(ward_record(state)) = None;
         }),
@@ -651,13 +756,16 @@ fn issue1696_a_ward_record_of_another_permanent_is_refused() {
             *object = sages.card;
         }),
         ("a record of a later token", |state, _| {
-            let StackTargetContractV4::Object {
-                zone_change_count, ..
-            } = ward_record(state)
-            else {
-                panic!("expected a permanent");
-            };
-            *zone_change_count += 1;
+            *generation(ward_record(state)) += 1;
+        }),
+        ("a record of the token as a spell", |state, _| {
+            *generation(ward_record(state)) = 0;
+        }),
+        ("a ward from the token as a spell", |state, _| {
+            let ward = state.stack.last_mut().unwrap();
+            let source = ward.v4.ability_source_contract.as_mut().unwrap();
+            source.zone_change_count = 0;
+            *generation(ward_record(state)) = 0;
         }),
         ("a record of the other player's token", |state, _| {
             let StackTargetContractV4::Object { controller, .. } = ward_record(state) else {
@@ -683,12 +791,14 @@ fn issue1696_a_ward_record_of_another_permanent_is_refused() {
         for ward in [SHELTERED_BY_GHOSTS, HEXING_SQUELCHER] {
             let sages = Sages::new(owner);
             let token = sages.token;
+            let bolt_waits = Waiting::new(sages.clone(), token, &ward, true);
+            let mut token_left = bolt_waits.clone();
+            token_left.sages.exile(token);
+            token_left.assert_trigger_waits(2);
             for (at, waiting) in [
-                (
-                    "the Bolt waits",
-                    Waiting::new(sages.clone(), token, &ward, true),
-                ),
+                ("the Bolt waits", bolt_waits),
                 ("the Bolt is gone", after_counterspell(owner, &ward)),
+                ("the token is gone", token_left),
             ] {
                 for (what, change) in changes {
                     let mut state = waiting.sages.state.clone();
@@ -704,6 +814,48 @@ fn issue1696_a_ward_record_of_another_permanent_is_refused() {
             let mut state = Waiting::new(sages, card, &ward, true).sages.state;
             *copied_from(ward_record(&mut state)) = origin;
             assert_refused(state, "the Sage card's ward as a copy's");
+        }
+    }
+}
+
+/// Every record here is genuine, but of another Sage token or another spell.
+/// The ward must belong to the token that its own spell targets, also after
+/// that spell was countered.
+#[test]
+fn issue1696_a_ward_of_another_sage_or_another_spell_is_refused() {
+    for owner in [P0, P1] {
+        let mut sages = Sages::new(owner);
+        let other = sages.copy_another();
+        let (token, payer) = (sages.token, sages.payer());
+        // This Bolt is aimed at the player. It waits below the other one.
+        let face = [Target::Player(owner)];
+        let elsewhere = cast(&mut sages.state, payer, BOLT.0, BOLT.1, &face);
+        let elsewhere_id = sages.state.stack.last().unwrap().v4.stack_item_id;
+        let waiting = Waiting::new(sages, token, &HEXING_SQUELCHER, true);
+        for gone in [false, true] {
+            let mut another_sage = waiting.sages.state.clone();
+            if gone {
+                counter(&mut another_sage, owner, waiting.spell);
+            }
+            let origin = another_sage.objects.get(other).spell_copy_origin;
+            assert!(origin.is_some());
+            let ward = another_sage.stack.last_mut().unwrap();
+            ward.source = other;
+            ward.v4.ability_source_contract.as_mut().unwrap().source = other;
+            let record = ward_record(&mut another_sage);
+            *copied_from(record) = origin;
+            let StackTargetContractV4::Object { object, .. } = record else {
+                panic!("expected a permanent");
+            };
+            *object = other;
+            assert_refused(another_sage, &format!("another Sage, Bolt gone: {gone}"));
+
+            let mut another_spell = waiting.sages.state.clone();
+            if gone {
+                counter(&mut another_spell, owner, elsewhere);
+            }
+            *ward_records(&mut another_spell).1 = elsewhere_id;
+            assert_refused(another_spell, &format!("another spell, gone: {gone}"));
         }
     }
 }

@@ -1464,6 +1464,71 @@ mod departed {
         }
     }
 
+    /// The opponent aims Lightning Bolt at `me`'s Sage token, and the ward that
+    /// Hexing Squelcher gives the token waits above it. Exports play on to the
+    /// payment, also after the token left. If the Bolt was countered, the ward
+    /// asks for nothing.
+    #[test]
+    fn issue1696_the_ward_of_a_sage_token_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(
+                me,
+                &["Lightning Bolt", SAGE, "Hexing Squelcher"],
+                &["Lightning Bolt", "Counterspell", "Swords to Plowshares"],
+            );
+            float(&mut state, opponent, &[(ManaColor::R, 1)]);
+            let squelcher = hand_card(&state, me, card_id_by_name("Hexing Squelcher").unwrap());
+            let sage = hand_card(&state, me, card_id_by_name(SAGE).unwrap());
+            cast_sage_until_its_token_enters(&mut state, me, sage);
+            pass_until_stack_empty(&mut state);
+            let token = sage_token(&state);
+            put(&mut state, squelcher, Zone::Battlefield);
+            advance_until_decision(&mut state);
+            pass(&mut state, 1);
+            let red = [(ManaColor::R, 1)];
+            let aim = Target::Object(token);
+            let bolt = cast(&mut state, opponent, "Lightning Bolt", &red, aim);
+            // The opponent keeps a response, so that no pass is forced later.
+            float(&mut state, opponent, &[(ManaColor::W, 1)]);
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [bolt, token]);
+
+            let mut countered = state.clone();
+            let blue = [(ManaColor::U, 2)];
+            let aim = Target::Object(bolt);
+            cast(&mut countered, opponent, "Counterspell", &blue, aim);
+            pass(&mut countered, 2);
+            assert_eq!(countered.objects.get(bolt).zone, Zone::Graveyard);
+            assert_eq!(countered.stack.len(), 1, "the ward");
+            let label = format!("the Bolt is gone, {me:?}");
+            check(&countered, &lists, &label, Next::Settle);
+
+            let mut left = state.clone();
+            put(&mut left, token, Zone::Exile);
+            sba_fixed_point(&mut left);
+            assert!(ceased_copy_v1(&left, token));
+            for (at, state) in [("in play", &state), ("gone", &left)] {
+                for pay in [true, false] {
+                    let label = format!("token {at}, {me:?}, pay {pay}");
+                    check(state, &lists, &label, Next::Ward { pay });
+                    // The same answers in the game itself.
+                    let mut state = state.clone();
+                    let life = state.players[opponent.index()].life;
+                    pass(&mut state, 2);
+                    act(&mut state, Action::ChooseEffectBoolean(pay)).unwrap();
+                    pass_until_stack_empty(&mut state);
+                    let paid = life - state.players[opponent.index()].life;
+                    assert_eq!(paid, if pay { 2 } else { 0 }, "{label}");
+                    let survives = at == "in play" && !pay;
+                    let in_play = &state.players[me.index()].battlefield;
+                    assert_eq!(in_play.contains(&token), survives, "{label}");
+                    assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard, "{label}");
+                }
+            }
+        }
+    }
+
     /// `me` has Chandra in play and casts `name`, and she copies it. Stops at
     /// the choice the copy asks for while it resolves, and returns the
     /// original spell. The other player holds a Lightning Bolt and its mana.
