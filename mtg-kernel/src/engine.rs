@@ -20621,13 +20621,20 @@ pub(crate) fn two_object_mana_cost_choices(
     result
 }
 
-pub(crate) fn granted_tap_mana_choices(state: &GameState, source: ObjectId) -> Vec<ManaColor> {
+/// The colors of `source`'s granted tap abilities, if it can be tapped. If
+/// not, a printed ability of the same color may still work, such as the
+/// sacrifice of a tapped Urza's Saga that is a copy of a Scion (#1651).
+fn payable_granted_mana_colors(state: &GameState, source: ObjectId) -> Vec<ManaColor> {
     let object = state.objects.get(source);
     let definition = &card_def::CARD_DEFS[usize::from(object.card_def)];
     if object.tapped || creature_summoning_sick(state, source, definition) {
         return Vec::new();
     }
-    let colors = crate::standard_legends_v1::katilda_mana_colors(state, source);
+    crate::standard_legends_v1::katilda_mana_colors(state, source)
+}
+
+pub(crate) fn granted_tap_mana_choices(state: &GameState, source: ObjectId) -> Vec<ManaColor> {
+    let colors = payable_granted_mana_colors(state, source);
     #[cfg(feature = "eternal-fixtures")]
     if !colors.is_empty()
         && crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
@@ -20765,7 +20772,7 @@ fn unreplaced_mana_cost_targets(
     let primary = mana_ability_cost_targets(player, source, state);
     if !primary.is_empty() {
         // A plain grant does not inherit the cost of another ability.
-        return if crate::standard_legends_v1::katilda_mana_colors(state, source).contains(&choice) {
+        return if payable_granted_mana_colors(state, source).contains(&choice) {
             Vec::new()
         } else {
             primary
@@ -21556,17 +21563,9 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         }
         return activate_granted_tap_v1(state, player, source, output, checkpoint);
     }
-    if cost_targets.len() != 2
-        && crate::standard_legends_v1::katilda_mana_colors(state, source).contains(&choice)
-    {
+    if cost_targets.len() != 2 && payable_granted_mana_colors(state, source).contains(&choice) {
         if cost_target.is_some() {
             return Err("Katilda's granted mana has no other cost target".into());
-        }
-        if printed_pair_cost
-            && (state.objects.get(source).tapped
-                || creature_summoning_sick(state, source, definition))
-        {
-            return Err("granted tap mana source cannot tap".into());
         }
         return activate_granted_tap_v1(state, player, source, output, checkpoint);
     }
@@ -22033,11 +22032,14 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     }
     #[cfg(feature = "popular-202612-fixtures")]
     let ability_index = if tablet_double { 1 } else { ability_index };
-    if !empty_tap {
+    // A source sacrificed as a copy of another card is itself again now. Its
+    // own rule for the mana it makes doesn't apply (#1651).
+    let same_card = state.objects.get(source).card_def == card_def;
+    if !empty_tap && same_card {
         crate::standard_cards_v1::record_floating_mana(state, player, source, output);
     }
     #[cfg(feature = "eternal-fixtures")]
-    if !replaced_output {
+    if !replaced_output && same_card {
         crate::eternal_vintage_v1::restrict_produced_mana(state, player, source, output);
     }
     #[cfg(feature = "popular-202612-fixtures")]
@@ -22046,12 +22048,13 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     {
         crate::popular_w05_v1::restrict_produced_mana(state, player, source, output);
     }
-    // The Mightstone and Weakstone's restricted mana (wave C3c).
     #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_cube_c3c_v1::restrict_produced_mana(state, player, source, output);
-    // A Powerstone token's restricted mana (wave S1q).
-    #[cfg(feature = "eternal-fixtures")]
-    crate::eternal_sideboard_s1q_v1::restrict_produced_mana(state, player, source, output);
+    if same_card {
+        // The Mightstone and Weakstone's restricted mana (wave C3c).
+        crate::eternal_cube_c3c_v1::restrict_produced_mana(state, player, source, output);
+        // A Powerstone token's restricted mana (wave S1q).
+        crate::eternal_sideboard_s1q_v1::restrict_produced_mana(state, player, source, output);
+    }
     // Pentad Prism's cost: the charge counter it removes (wave C2c).
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_cube_c2c_v1::note_mana_ability_used(state, source);
