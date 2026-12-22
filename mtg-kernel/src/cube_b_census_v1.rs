@@ -9,7 +9,8 @@
 //! - Dealt games: each episode of a `tools/cube_v1/deal.py` schedule plays
 //!   its two selected decks once, in schedule order, from the episode's
 //!   `seed` ([`play_seeded_game_tallied`]). Logical index: the episode's
-//!   position in the schedule.
+//!   position in the schedule. A schedule with a `seed` reserved for the Cube
+//!   survey (`cube_seed_guard_v1`) is refused as a whole.
 //!
 //! [`seed`] is `deal.py`'s `seed`. [`stop_kind`] ports the stop-kind
 //! normaliser of the earlier census (`census_summary.py`, `cause_of`); the
@@ -26,6 +27,7 @@ use crate::cube_draft_v1::{
     uniform_draft_and_build, CubeDraftError, CubePool, Deck, GameCaps, GameEnd, GameRecord,
     GameTally, SeedStream, POD_GAMES, SEATS,
 };
+use crate::cube_seed_guard_v1::{CubeSeedLockV1, CUBE_RESERVED_FROM_V1, CUBE_SEED_LOCK_V1};
 use serde::Serialize;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -51,6 +53,8 @@ pub const STACK_OVERFLOW_EXIT_CODE: u32 = 0xC000_00FD;
 /// Characters of a panic or session error message the stop kind keeps.
 const MESSAGE_CHARS: usize = 160;
 const SEED_MASK: u64 = (1 << 63) - 1;
+// So no number that `seed` makes is reserved for the Cube survey.
+const _: () = assert!(SEED_MASK < CUBE_RESERVED_FROM_V1);
 
 // ---------------------------------------------------------------------------
 // Seeds
@@ -585,8 +589,17 @@ fn check_legacy_hand_profile(value: &Value, label: &str) -> Result<(), String> {
 /// [{"episodes": [{"episode": {...}}, ...]}, ...]}`). Refuses a schedule
 /// whose `kernel_carddb_hash` is missing or is not `carddb_hash`, and an
 /// episode whose session caps are not `caps`' (A2.1: every run passes the
-/// same caps).
+/// same caps) or whose `seed` is reserved for the Cube survey.
 pub fn parse_dealt_schedule(
+    text: &str,
+    carddb_hash: &str,
+    caps: &GameCaps,
+) -> Result<DealtSchedule, String> {
+    parse_locked_schedule(&CUBE_SEED_LOCK_V1, text, carddb_hash, caps)
+}
+
+fn parse_locked_schedule(
+    lock: &CubeSeedLockV1<'_>,
     text: &str,
     carddb_hash: &str,
     caps: &GameCaps,
@@ -632,6 +645,8 @@ pub fn parse_dealt_schedule(
             let seed = episode["seed"]
                 .as_u64()
                 .ok_or_else(|| format!("{label}: no integer seed"))?;
+            lock.admit_open(seed, 1)
+                .map_err(|error| format!("{label}: {error}"))?;
             for (key, cap) in [
                 ("max_physical_decisions", caps.max_physical_decisions),
                 ("max_policy_steps", caps.max_policy_steps),
@@ -718,5 +733,49 @@ impl DealtEpisode {
     pub fn death(&self, index: u64, death: ProcessDeath) -> GameLine {
         let decks = [&self.decks[0], &self.decks[1]];
         death_line(self.placement(index), [0, 1], decks, death)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn issue1342_seed_lock_refuses_a_whole_dealt_schedule() {
+        let lock = CubeSeedLockV1::for_test(100, &[(104, 104)]);
+        let island = crate::card_def::card_id_by_name("Island").unwrap();
+        let deck = json!({"mainboard": vec![island; 40]});
+        let game = |seed: u64| {
+            json!({"episode": {
+                "id": format!("game-{seed}"),
+                "seed": seed,
+                "starting_player": 0,
+                "max_physical_decisions": A2_CAPS.max_physical_decisions,
+                "max_policy_steps": A2_CAPS.max_policy_steps,
+                "selected": [deck, deck],
+            }})
+        };
+        // Only the last of the three games changes.
+        let parse = |last: u64| {
+            let schedule = json!({
+                "schema": "cube_deal_schedule/v1",
+                "kernel_carddb_hash": "made-up",
+                "iterations": [
+                    {"episodes": [game(98), game(99)]},
+                    {"episodes": [game(last)]},
+                ],
+            });
+            parse_locked_schedule(&lock, &schedule.to_string(), "made-up", &A2_CAPS)
+        };
+        for last in [97, 104] {
+            let schedule = parse(last).unwrap();
+            let seeds: Vec<u64> = schedule.episodes.iter().map(|game| game.seed).collect();
+            assert_eq!(seeds, [98, 99, last]);
+        }
+        for last in [100, 103, 105] {
+            let error = parse(last).unwrap_err();
+            let start = format!("iteration 1 episode 0: game number {last} refused: ");
+            assert!(error.starts_with(&start), "{error}");
+        }
     }
 }

@@ -27,7 +27,14 @@
 //! function of the game seed (`DEAL_STREAM`), so one seed replays its deal.
 //!
 //! Game `i` uses seed `first_seed + i`; the starting player is the seed's
-//! low bit. Runtime rules default to none (the trainer's default rules:
+//! low bit. All seeds of a run pass `cube_seed_guard_v1` before its first
+//! deck, here and in the paired check (`MTG_KERNEL_CUBE_PARITY_*`). Seeds
+//! from 2^63 up are reserved for the Cube survey, except the few that these
+//! tests already used. So the default first seed is good for 200 games here
+//! and for 4 in the paired check. A longer run needs a first seed below 2^63,
+//! and has at most 100,000 games.
+//!
+//! Runtime rules default to none (the trainer's default rules:
 //! `resolution-boundary-v1` refuses any game with a Delve card, which the
 //! cube has); London v1 with learned mulligans on both seats, as the probe.
 //!
@@ -46,7 +53,8 @@
 //!
 //! Environment (census test only):
 //!   MTG_KERNEL_CUBE_CENSUS_GAMES         games (default 4; the coordinator
-//!                                        runs at least 2,000)
+//!                                        runs at least 2,000, from a first
+//!                                        seed below 2^63)
 //!   MTG_KERNEL_CUBE_CENSUS_FIRST_SEED    seed of game 0 (default `SEED_BASE_CUBE`)
 //!   MTG_KERNEL_CUBE_CENSUS_REPLAY_SEED   run only this seed and print its full row
 //!   MTG_KERNEL_CUBE_CENSUS_THREADS       worker threads (default 1)
@@ -63,6 +71,7 @@ mod hand_confirmation;
 mod survey_v2;
 
 use super::*;
+use crate::cube_seed_guard_v1::{AdmittedSeed, CUBE_SEED_LOCK_V1};
 use crate::rl::{
     DiscardResumeSemanticV2, PendingEffectChoiceSemanticV4, PlayPermissionExpiryV2, TargetRefV1,
 };
@@ -319,7 +328,8 @@ fn shuffle<T>(items: &mut [T], rng: &mut SplitMix64) {
 }
 
 /// Both seats' decks for one seed (module doc: deal rule).
-fn deal_pair_v1(pool: &CubePoolV1, seed: u64) -> Result<[DealtDeckV1; 2], String> {
+fn deal_pair_v1(pool: &CubePoolV1, seed: AdmittedSeed) -> Result<[DealtDeckV1; 2], String> {
+    let seed = seed.get();
     let mut rng = SplitMix64::seed(seed ^ DEAL_STREAM);
     let mut used = BTreeSet::new();
     let mut decks = Vec::with_capacity(2);
@@ -386,6 +396,11 @@ fn deal_pair_v1(pool: &CubePoolV1, seed: u64) -> Result<[DealtDeckV1; 2], String
         });
     }
     Ok([decks.remove(0), decks.remove(0)])
+}
+
+/// One number that a test names itself.
+fn open_seed_v1(seed: u64) -> AdmittedSeed {
+    CUBE_SEED_LOCK_V1.admit_open(seed, 1).unwrap()[0]
 }
 
 /// Every clause of the deal rule, checked against the pool.
@@ -1057,7 +1072,7 @@ mod engine_windows_pair_v1 {
         })
     }
 
-    pub(super) fn play(pool: &CubePoolV1, index: usize, seed: u64) -> Value {
+    pub(super) fn play(pool: &CubePoolV1, index: usize, seed: AdmittedSeed) -> Value {
         play_until(
             pool,
             index,
@@ -1072,7 +1087,7 @@ mod engine_windows_pair_v1 {
     fn play_until(
         pool: &CubePoolV1,
         index: usize,
-        seed: u64,
+        seed: AdmittedSeed,
         schema_version: u32,
         mut stop_before: impl FnMut(u64, &RlSessionDecisionV1, &FastActorSessionV1) -> bool,
     ) -> Value {
@@ -1082,7 +1097,9 @@ mod engine_windows_pair_v1 {
         } else {
             (PlayerId::P1, PlayerSeatV1::P1)
         };
-        let decks = match deal_pair_v1(pool, seed) {
+        let dealt = deal_pair_v1(pool, seed);
+        let seed = seed.get();
+        let decks = match dealt {
             Ok(decks) => decks,
             Err(error) => {
                 return stopped(index, seed, starting_seat, "error", 0, None, "deal", error)
@@ -1463,6 +1480,7 @@ mod engine_windows_pair_v1 {
             (113, 13_888_764_959_167_348_849, P1, 2),
             (216, 13_888_764_959_167_348_952, P0, 4),
         ] {
+            let admitted = open_seed_v1(seed);
             for schema in [
                 LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
                 LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1,
@@ -1472,7 +1490,7 @@ mod engine_windows_pair_v1 {
                 // Stop at the bad prompt on 5 and 6. On 7 compare and play
                 // the starter's upkeep priority and two more paired decisions.
                 let end = if legacy { upkeep } else { upkeep + 3 };
-                let row = play_until(&pool, index, seed, schema, |n, decision, fast| {
+                let row = play_until(&pool, index, admitted, schema, |n, decision, fast| {
                     assert_eq!(decision.step, n, "seed {seed}, schema {schema}");
                     if n == 0 {
                         assert_eq!(decision.acting_player, starter);
@@ -1533,6 +1551,20 @@ mod engine_windows_pair_v1 {
     }
 }
 
+/// The game numbers of one run. A replay number stands for the whole run.
+#[cfg(feature = "eternal-fixtures")]
+fn run_seeds_v1(
+    lock: &crate::cube_seed_guard_v1::CubeSeedLockV1<'_>,
+    first: u64,
+    games: usize,
+    replay: Option<u64>,
+) -> Result<Vec<AdmittedSeed>, String> {
+    match replay {
+        Some(seed) => lock.admit_open(seed, 1),
+        None => lock.admit_open(first, games as u64),
+    }
+}
+
 #[test]
 #[cfg(feature = "eternal-fixtures")]
 fn cube_json_limited_fast_engine_windows_parity_v1() {
@@ -1553,20 +1585,22 @@ fn cube_json_limited_fast_engine_windows_parity_v1() {
     let first_seed =
         env_u64("MTG_KERNEL_CUBE_PARITY_FIRST_SEED").unwrap_or(SEED_BASE_CUBE + 0x10_0000);
     let threads = env_usize("MTG_KERNEL_CUBE_PARITY_THREADS", 1).max(1);
+    let seeds = run_seeds_v1(&CUBE_SEED_LOCK_V1, first_seed, games, None)
+        .unwrap_or_else(|error| panic!("{error}"));
     let (pool, _) = load_cube_pool_v1();
     let mut results: Vec<(usize, Value)> = std::thread::scope(|scope| {
         let handles: Vec<_> = (0..threads)
             .map(|thread| {
-                let pool = &pool;
+                let (pool, seeds) = (&pool, &seeds);
                 scope.spawn(move || {
                     let mut rows = Vec::new();
                     for index in (thread..games).step_by(threads) {
-                        let seed = first_seed.wrapping_add(index as u64);
+                        let seed = seeds[index];
                         let row = match catch_unwind(AssertUnwindSafe(|| play(pool, index, seed))) {
                             Ok(row) => row,
                             Err(payload) => stopped(
                                 index,
-                                seed,
+                                seed.get(),
                                 index % 2,
                                 "panic",
                                 0,
@@ -1644,17 +1678,14 @@ fn cube_coverage_census_v1() {
     let runtime_rules = std::env::var("MTG_KERNEL_CUBE_CENSUS_RUNTIME_RULES")
         .ok()
         .filter(|rules| rules != "none");
-    let seeds: Vec<u64> = match replay {
-        Some(seed) => vec![seed],
-        None => (0..games as u64)
-            .map(|i| first_seed.wrapping_add(i))
-            .collect(),
-    };
+    let seeds = run_seeds_v1(&CUBE_SEED_LOCK_V1, first_seed, games, replay)
+        .unwrap_or_else(|error| panic!("{error}"));
     // Deal every game before playing any: a deal the rule refuses stops the
     // census here, not halfway through.
     let mut dealt = Vec::with_capacity(seeds.len());
-    for &seed in &seeds {
-        let decks = deal_pair_v1(&pool, seed).unwrap_or_else(|error| panic!("deal: {error}"));
+    for &admitted in &seeds {
+        let decks = deal_pair_v1(&pool, admitted).unwrap_or_else(|error| panic!("deal: {error}"));
+        let seed = admitted.get();
         check_deal_v1(&pool, &decks).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
         let lists = [0, 1].map(|seat| deck_list(&decks[seat], &pool, seed, seat));
         let episode: ExpandedEpisodeV1 = serde_json::from_value(census_episode_json_v1(
@@ -1754,7 +1785,7 @@ fn cube_coverage_census_v1() {
             "deal_stream": format!("{DEAL_STREAM:016x}"),
         },
         "deck_format": CUBE_DECK_FORMAT,
-        "first_seed": seeds[0],
+        "first_seed": seeds[0].get(),
         "replay_seed": replay,
         "threads": threads,
         "select": "uniform",
@@ -1788,9 +1819,9 @@ fn cube_coverage_census_v1() {
 fn cube_list_deals_under_the_rule_v1() {
     let (pool, _) = load_cube_pool_v1();
     assert!(pool.report["pool_nonland_spells"].as_u64().unwrap() > 300);
-    for i in 0..200 {
-        let seed = SEED_BASE_CUBE.wrapping_add(i);
-        let decks = deal_pair_v1(&pool, seed).unwrap();
+    for admitted in CUBE_SEED_LOCK_V1.admit_open(SEED_BASE_CUBE, 200).unwrap() {
+        let seed = admitted.get();
+        let decks = deal_pair_v1(&pool, admitted).unwrap();
         check_deal_v1(&pool, &decks).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
         for id in decks.iter().flat_map(|d| d.spells.iter().chain(&d.lands)) {
             let def = &crate::card_def::CARD_DEFS[usize::from(*id)];
@@ -1922,13 +1953,13 @@ fn cube_deal_keeps_the_rule_and_replays_from_its_seed_v1() {
     let lookup = |name: &str| ids.get(name).copied();
     let pool = cube_pool_v1(&cube, &empty_gaps(), &BTreeSet::new(), &lookup).unwrap();
     let mut pairs_seen = BTreeSet::new();
-    for i in 0..64 {
-        let seed = SEED_BASE_CUBE.wrapping_add(i);
-        let decks = deal_pair_v1(&pool, seed).unwrap();
+    for admitted in CUBE_SEED_LOCK_V1.admit_open(SEED_BASE_CUBE, 64).unwrap() {
+        let seed = admitted.get();
+        let decks = deal_pair_v1(&pool, admitted).unwrap();
         check_deal_v1(&pool, &decks).unwrap_or_else(|error| panic!("seed {seed}: {error}"));
         assert_eq!(
             decks,
-            deal_pair_v1(&pool, seed).unwrap(),
+            deal_pair_v1(&pool, admitted).unwrap(),
             "same seed, same deal"
         );
         for (seat, deck) in decks.iter().enumerate() {
@@ -1947,12 +1978,12 @@ fn cube_deal_keeps_the_rule_and_replays_from_its_seed_v1() {
     }
     assert!(pairs_seen.len() >= 8, "colour pairs vary with the seed");
     assert_ne!(
-        deal_pair_v1(&pool, 1).unwrap(),
-        deal_pair_v1(&pool, 2).unwrap()
+        deal_pair_v1(&pool, open_seed_v1(1)).unwrap(),
+        deal_pair_v1(&pool, open_seed_v1(2)).unwrap()
     );
 
     // The checker refuses each broken clause.
-    let decks = deal_pair_v1(&pool, 7).unwrap();
+    let decks = deal_pair_v1(&pool, open_seed_v1(7)).unwrap();
     let mut shared = decks.clone();
     shared[1].spells[0] = shared[0].spells[0];
     assert!(check_deal_v1(&pool, &shared).is_err());
@@ -1987,7 +2018,7 @@ fn cube_deal_keeps_the_rule_and_replays_from_its_seed_v1() {
     let (thin, thin_ids) = synthetic_cube(3, 100);
     let thin_lookup = |name: &str| thin_ids.get(name).copied();
     let thin_pool = cube_pool_v1(&thin, &empty_gaps(), &BTreeSet::new(), &thin_lookup).unwrap();
-    assert!(deal_pair_v1(&thin_pool, 1).is_err());
+    assert!(deal_pair_v1(&thin_pool, open_seed_v1(1)).is_err());
 
     // The census episode is the trainer's wire form under the switch as set.
     let lists = [0, 1].map(|seat| deck_list(&decks[seat], &pool, 7, seat));
@@ -2006,6 +2037,50 @@ fn cube_deal_keeps_the_rule_and_replays_from_its_seed_v1() {
         Some(EpisodeRuntimeRulesV1::LossTerminalV1)
     );
     assert!(episode.selected[0].sideboard.is_empty());
+}
+
+/// Under a made-up lock and a made-up pool, a run deals all of its games or
+/// none.
+#[test]
+#[cfg(feature = "eternal-fixtures")]
+fn issue1342_seed_lock_refuses_a_run_before_its_first_deck() {
+    let (cube, ids) = synthetic_cube(12, 3);
+    let lookup = |name: &str| ids.get(name).copied();
+    let pool = cube_pool_v1(&cube, &empty_gaps(), &BTreeSet::new(), &lookup).unwrap();
+    let lock = crate::cube_seed_guard_v1::CubeSeedLockV1::for_test(100, &[(104, 104)]);
+    // The numbers that became decks, in order.
+    let deal_run = |first: u64, games: usize, replay: Option<u64>| {
+        let mut dealt = Vec::new();
+        let result = run_seeds_v1(&lock, first, games, replay).map(|seeds| {
+            for seed in seeds {
+                deal_pair_v1(&pool, seed).unwrap();
+                dealt.push(seed.get());
+            }
+        });
+        (result, dealt)
+    };
+    for (first, games, replay, numbers) in [
+        (97, 3, None, vec![97, 98, 99]),
+        (104, 1, None, vec![104]),
+        // A replay deals its own number only, whatever the range is.
+        (98, 4, Some(7), vec![7]),
+        (98, 4, Some(104), vec![104]),
+    ] {
+        assert_eq!(deal_run(first, games, replay), (Ok(()), numbers));
+    }
+    for (first, games, replay, refused) in [
+        (98, 4, None, "100"),
+        (104, 2, None, "105"),
+        (0, 4, Some(101), "101"),
+        // The old survey went on from 0 here.
+        (u64::MAX, 2, None, "2^64"),
+    ] {
+        let (result, dealt) = deal_run(first, games, replay);
+        let error = result.unwrap_err();
+        let start = format!("game number {refused} refused: ");
+        assert!(error.starts_with(&start), "{error}, not {refused}");
+        assert!(dealt.is_empty(), "{dealt:?}");
+    }
 }
 
 #[test]
