@@ -332,7 +332,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          run=$(python3 tools/ci/shared_state.py compiled-state-workspace-lib-Windows-X64-${{ hashFiles('rust-toolchain.toml', '.cargo/**', 'Cargo.lock', 'Cargo.toml', 'mtg-kernel/Cargo.toml', 'mtg-kernel-json/Cargo.toml') }})
+          run=$(python3 tools/ci/shared_state.py compiled-state-workspace-lib-Windows-X64)
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "compiled state: ${run:-none, building everything}" | tee -a "$GITHUB_STEP_SUMMARY"
 
@@ -2560,6 +2560,7 @@ jobs:
       contents: read
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
+      COMPILED_STATE_PIECES: 4096
     outputs:
       # The number of pieces if this build used a compiled state or left one;
       # empty for an ordinary build. The parts need the same settings.
@@ -2653,13 +2654,16 @@ jobs:
       # take about a sixth longer (measured 2026-12-22, PR #1740). So only a
       # build that has a state does this, and the one on main that leaves it.
       # On Linux the tests lose more than the build gains: no state there.
-      # Before the compiled output is restored: its key holds these settings.
+      # The setting is for this package alone, so the dependencies and the
+      # kept output restored below stay those of an ordinary build. It goes to
+      # the user's Cargo configuration: an environment variable cannot name a
+      # package, and the build records whether the checkout has changes.
       - name: Compile in small pieces with a compiled state
         id: pieces
         if: runner.os == 'Windows' && (needs.detect-changes.outputs.compiled_state == 'save' && vars.MTG_CI_COMPILED_STATE != 'off' || steps.state.outputs.restored == 'true')
         run: |
-          echo "units=4096" >> "$GITHUB_OUTPUT"
-          printf '%s\n' CARGO_PROFILE_RELEASE_INCREMENTAL=true CARGO_PROFILE_RELEASE_CODEGEN_UNITS=4096 >> "$GITHUB_ENV"
+          printf '%s\n' '[profile.release.package.mtg-kernel]' 'incremental = true' "codegen-units = $COMPILED_STATE_PIECES" >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
+          echo "units=$COMPILED_STATE_PIECES" >> "$GITHUB_OUTPUT"
 
       # The compiled output the workspace-lib group kept between runs: with
       # it only the mtg-kernel crate compiles. Part 1 saves it again,
@@ -2896,7 +2900,7 @@ jobs:
       # pieces: small ones pay off only with a compiled state.
       - name: Compile in small pieces if the shared build did
         if: steps.shared_build.outputs.in_place == 'true' && env.SHARED_BUILD_SMALL_PIECES != ''
-        run: printf '%s\n' CARGO_PROFILE_RELEASE_INCREMENTAL=true "CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$SHARED_BUILD_SMALL_PIECES" >> "$GITHUB_ENV"
+        run: printf '%s\n' '[profile.release.package.mtg-kernel]' 'incremental = true' "codegen-units = $SHARED_BUILD_SMALL_PIECES" >> "${CARGO_HOME:-$HOME/.cargo}/config.toml"
 
       # A part that compiles the library tests again still tests the same
       # code, only later: say so in the run instead of failing. Cargo's status

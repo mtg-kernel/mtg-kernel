@@ -1,13 +1,14 @@
 """The compiled state the Windows workspace library build on main leaves for pull requests
-(.github/actions/compiled-state): which run it may come from, which runs use it, that every failure ends in an ordinary
-build, and that the build and the parts that run its tests agree on the settings Cargo compares (it compiles everything
-again when one differs)."""
+(.github/actions/compiled-state): which run it may come from, which runs use it, that every failure and every other
+compiler setting ends in an ordinary build, and that the build and the parts that run its tests agree on the settings
+Cargo compares (it compiles everything again when one differs)."""
 import json
 import os
 import re
 import subprocess
 import sys
 import tempfile
+import tomllib
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -56,6 +57,22 @@ def head(name):
 def steps(name):
     """{step name: its text} of the job, in order."""
     return {step.split("\n", 1)[0]: step for step in job(name).split("\n      - name: ")[1:]}
+
+
+def script(step):
+    """What the step runs."""
+    one_line = re.search(r"^ +run: (?!\|)(.+)$", step, re.MULTILINE)
+    if one_line:
+        return one_line[1]
+    indent, body = re.search(r"^( +)run: \|\n((?:\1  .*\n|\n)+)", step.rstrip() + "\n", re.MULTILINE).groups()
+    return "\n".join(text[len(indent) + 2:] for text in body.splitlines())
+
+
+def bash(text, cwd, **env):
+    """Runs a step's script as GitHub does, without the settings of the machine that runs these tests."""
+    usual = {name: value for name, value in os.environ.items() if not name.startswith(("CARGO", "RUSTFLAGS"))}
+    return subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", text], cwd=cwd,
+                          env={**usual, **env}, capture_output=True, text=True)
 
 
 def line(step, key):
@@ -137,28 +154,30 @@ class NewestRunTests(unittest.TestCase):
         self.assertEqual((printed, len(asked)), (("",), 1 + shared_state.MOST_RUNS_ASKED))
 
 
+def action_steps():
+    """{step name: its text} of the action, in order."""
+    return {step.split("\n", 1)[0]: step for step in ACTION.split("\n    - name: ")[1:]}
+
+
 @unittest.skipUnless(STEP_TOOLS, "runs the step's own bash, tar and zstd")
 class UnpackTests(unittest.TestCase):
     """The unpacking step's own script on good, damaged and missing archives."""
 
-    def unpack(self, prepare, free=90_000):
+    def unpack(self, prepare, free=90_000, settings="LTO=off\n"):
         """(the step's outputs, the files under target/release) after `prepare(folder of the archive)`, with `free` MB."""
-        step = ACTION.split("    - name: Unpack the state\n", 1)[1].split("\n    - name: ", 1)[0]
-        self.assertIn("      continue-on-error: true\n", step)
-        script = "\n".join(text[8:] for text in step.split("      run: |\n", 1)[1].splitlines())
         with tempfile.TemporaryDirectory() as folder:
             here = Path(folder)
             (here / "work").mkdir()
             (here / "temp" / "compiled-state").mkdir(parents=True)
+            (here / "temp" / "compiled-state-settings.txt").write_text(settings)
             (here / "outputs").touch()
             (here / "bin").mkdir()
             (here / "bin" / "df").write_text(f"#!/bin/sh\necho Filesystem\necho disk 150000 {150_000 - free} {free} 9% /\n")
             (here / "bin" / "df").chmod(0o755)
             prepare(here / "temp" / "compiled-state")
-            done = subprocess.run(["bash", "--noprofile", "--norc", "-eo", "pipefail", "-c", script], cwd=here / "work",
-                                  env={**os.environ, "RUNNER_TEMP": str(here / "temp"), "RUNNER_OS": "Linux",
-                                       "PATH": f"{here / 'bin'}{os.pathsep}{os.environ['PATH']}",
-                                       "GITHUB_OUTPUT": str(here / "outputs")}, capture_output=True, text=True)
+            done = bash(script(action_steps()["Unpack the state"]), here / "work", RUNNER_TEMP=str(here / "temp"),
+                        RUNNER_OS="Linux", PATH=f"{here / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                        GITHUB_OUTPUT=str(here / "outputs"))
             self.assertEqual(done.returncode, 0, done.stderr)
             self.assertFalse((here / "temp" / "compiled-state").exists(), "the archive is gone afterwards")
             release = here / "work" / "target" / "release"
@@ -174,6 +193,7 @@ class UnpackTests(unittest.TestCase):
                 (source / name).write_bytes(os.urandom(200_000))
             tops = " ".join(sorted({name.split("/")[0] for name in names}))
             subprocess.run(f"tar -cf - -C '{source}' {tops} | zstd -q -o '{folder}/state.tar.zst'", shell=True, check=True)
+            (folder / "settings.txt").write_text("LTO=off\n")
             if cut:
                 (folder / "state.tar.zst").write_bytes((folder / "state.tar.zst").read_bytes()[:cut])
         return prepare
@@ -193,6 +213,82 @@ class UnpackTests(unittest.TestCase):
         # A build that runs out of space would fail.
         self.assertEqual(self.unpack(self.archive("incremental/a/x.bin"), free=19_999), ("", []))
 
+    def test_what_main_packs_a_pull_request_unpacks(self):
+        def packed(folder):
+            release = folder.parent / "main" / "target" / "release"
+            (release / "incremental" / "a").mkdir(parents=True)
+            (release / "incremental" / "a" / "x.bin").write_bytes(os.urandom(200_000))
+            (release / "other").touch()
+            done = bash(script(action_steps()["Pack the state"]), folder.parent / "main", RUNNER_TEMP=str(folder.parent),
+                        RUNNER_OS="Linux")
+            self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(self.unpack(packed), ("restored=true\n", ["incremental/a/x.bin"]))
+
+    def test_a_state_of_other_settings_or_of_unknown_ones_is_not_used(self):
+        self.assertEqual(self.unpack(self.archive("incremental/a/x.bin"), settings="LTO=thin\n"), ("", []))
+
+        def without_a_list(folder):
+            self.archive("incremental/a/x.bin")(folder)
+            (folder / "settings.txt").unlink()
+        self.assertEqual(self.unpack(without_a_list), ("", []))
+
+
+@unittest.skipUnless(STEP_TOOLS, "runs the steps' own bash")
+class SettingsTests(unittest.TestCase):
+    """The scripts that say what a state depends on and that set the small pieces."""
+    FILES = ("Cargo.lock", "Cargo.toml", "mtg-kernel/Cargo.toml", "mtg-kernel-json/Cargo.toml",
+             "python/tools/run_rust_workspace_tests.py")
+
+    def listed(self, compiler="rustc 1", files=None, **env):
+        """The list the step writes, or None if it fails. `files`: other contents, None for a missing file."""
+        with tempfile.TemporaryDirectory() as folder:
+            here = Path(folder)
+            for name, text in {**dict.fromkeys(self.FILES, "as on main"), **(files or {})}.items():
+                if text is not None:
+                    (here / name).parent.mkdir(parents=True, exist_ok=True)
+                    (here / name).write_text(text)
+            (here / "bin").mkdir()
+            (here / "bin" / "rustc").write_text(f"#!/bin/sh\n[ \"$1\" = -vV ] && echo '{compiler}'\n")
+            (here / "bin" / "rustc").chmod(0o755)
+            done = bash(script(action_steps()["List what a state depends on"]), here, RUNNER_TEMP=folder,
+                        PATH=f"{here / 'bin'}{os.pathsep}{os.environ['PATH']}",
+                        **{"CARGO_PROFILE_RELEASE_LTO": "off", "COMPILED_STATE_PIECES": "4096", **env})
+            return (here / "compiled-state-settings.txt").read_text() if done.returncode == 0 else None
+
+    def test_every_setting_that_makes_a_state_useless_is_in_its_list(self):
+        usual = self.listed()
+        self.assertIn("\nCARGO_PROFILE_RELEASE_LTO=off\nCOMPILED_STATE_PIECES=4096\n", usual)
+        self.assertEqual(self.listed(OTHER="1", files={"mtg-kernel/src/lib.rs": "changed"}), usual)
+        for more in ({"CARGO_PROFILE_RELEASE_LTO": "thin"}, {"CARGO_PROFILE_RELEASE_CODEGEN_UNITS": "16"},
+                     {"COMPILED_STATE_PIECES": "256"}, {"RUSTFLAGS": "-Copt-level=2"}, {"CARGO_INCREMENTAL": "0"},
+                     {"CARGO_BUILD_RUSTFLAGS": "-g"}, {"CARGO_ENCODED_RUSTFLAGS": "-g"}, {"compiler": "rustc 2"},
+                     {"files": {".cargo/config.toml": "[build]"}}, *({"files": {name: "changed"}} for name in self.FILES)):
+            with self.subTest(more=more):
+                self.assertNotIn(self.listed(**more), (usual, None))
+        # An incomplete list is none.
+        self.assertIsNone(self.listed(files={"Cargo.lock": None}))
+        crates = re.findall(r'path = "\.\./([a-z-]+)"', (ROOT / "mtg-kernel" / "Cargo.toml").read_text(encoding="utf-8"))
+        self.assertLessEqual({f"{crate}/Cargo.toml" for crate in crates}, set(self.FILES))
+        for name in self.FILES:
+            self.assertTrue((ROOT / name).is_file(), name)
+
+    def test_the_build_and_its_parts_set_small_pieces_for_this_package_alone(self):
+        for step, variable in ((steps("workspace-lib-build")[SMALL], "COMPILED_STATE_PIECES"),
+                               (steps("rust-workspace-lib-parts")[SMALL_IN_PARTS], "SHARED_BUILD_SMALL_PIECES")):
+            for own_folder in (False, True):
+                with self.subTest(variable=variable, own_folder=own_folder), tempfile.TemporaryDirectory() as folder:
+                    cargo = Path(folder) / ("elsewhere" if own_folder else ".cargo")
+                    cargo.mkdir()
+                    (cargo / "config.toml").write_text("[net]\nretry = 3\n")
+                    done = bash(script(step), folder, HOME=folder, GITHUB_OUTPUT=f"{folder}/outputs", **{variable: "4096"},
+                                **({"CARGO_HOME": str(cargo)} if own_folder else {}))
+                    self.assertEqual(done.returncode, 0, done.stderr)
+                    self.assertEqual(tomllib.loads((cargo / "config.toml").read_text()), {
+                        "net": {"retry": 3},
+                        "profile": {"release": {"package": {"mtg-kernel": {"incremental": True, "codegen-units": 4096}}}}})
+        self.assertEqual(tomllib.loads((ROOT / "mtg-kernel" / "Cargo.toml").read_text(encoding="utf-8"))["package"]["name"],
+                         "mtg-kernel")
+
 
 class WorkflowTests(unittest.TestCase):
     def state(self, event, ref="refs/heads/topic", found="", switch=""):
@@ -203,7 +299,8 @@ class WorkflowTests(unittest.TestCase):
 
     def test_only_main_leaves_a_state_and_only_a_pull_request_takes_one(self):
         self.assertEqual(self.state("push", "refs/heads/main"), "save")
-        self.assertEqual(self.state("push", "refs/tags/v1"), "")
+        # Also not a tag that is called main.
+        self.assertEqual(self.state("push", "refs/tags/main"), "")
         self.assertEqual(self.state("workflow_dispatch", "refs/heads/main"), "")
         self.assertEqual(self.state("pull_request", "refs/pull/1/merge", "123"), "123")
         self.assertEqual(self.state("pull_request", "refs/pull/1/merge"), "")
@@ -232,18 +329,18 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(line(leave, "mode"), "save")
         self.assertEqual(line(take, "scope"), line(leave, "scope"))
         # The action checks again before it packs anything.
-        self.assertIn("if: inputs.mode == 'save' && github.event_name == 'push' && github.ref == 'refs/heads/main'\n",
-                      ACTION)
+        self.assertEqual(line(action_steps()["Pack the state"], "if"),
+                         "inputs.mode == 'save' && github.event_name == 'push' && github.ref == 'refs/heads/main'"
+                         " && steps.settings.outcome == 'success'")
 
     def test_no_step_of_the_action_can_fail_a_build(self):
-        each = ACTION.split("\n    - name: ")[1:]
-        self.assertEqual(len(each), 4)
-        for step in each:
-            with self.subTest(step=step.split("\n", 1)[0]):
+        each = action_steps()
+        self.assertEqual(len(each), 5)
+        for name, step in each.items():
+            with self.subTest(step=name):
                 self.assertIn("\n      continue-on-error: true\n", step)
 
     def test_the_build_takes_the_state_first_and_leaves_it_after_the_uploads(self):
-        # The key of the compiled output holds the settings, so they are chosen before it is restored.
         names = ["Start from the compiled state of main", SMALL, "Cache compiled test output",
                  "Build the workspace library tests and list them", "Upload the workspace library test list",
                  "Leave the compiled state for pull requests"]
@@ -263,23 +360,30 @@ class WorkflowTests(unittest.TestCase):
 
     def test_the_action_says_what_its_own_steps_did_with_the_run_it_was_given(self):
         self.assertIn("    value: ${{ steps.unpack.outputs.restored }}\n", ACTION)
-        each = {step.split("\n", 1)[0]: step for step in ACTION.split("\n    - name: ")[1:]}
+        each = action_steps()
+        self.assertEqual(line(each["List what a state depends on"], "id"), "settings")
+        self.assertEqual(line(each["List what a state depends on"], "if"), "inputs.mode == 'save' || inputs.run != ''")
+        self.assertEqual(line(each["Unpack the state"], "if"),
+                         "inputs.mode == 'restore' && inputs.run != '' && steps.settings.outcome == 'success'")
         self.assertEqual(line(each["Unpack the state"], "id"), "unpack")
         self.assertIn(">> \"$GITHUB_OUTPUT\"\n", each["Unpack the state"])
         self.assertEqual(line(each["Download the state main left"], "run-id"), "inputs.run")
         self.assertEqual(line(each["Upload the state"], "if"), "inputs.mode == 'save' && steps.pack.outcome == 'success'")
         self.assertEqual(line(each["Pack the state"], "id"), "pack")
+        # Up and down between the same folders, with the list beside the archive.
+        for name in ("Download the state main left", "Upload the state"):
+            self.assertIn("\n        path: ${{ runner.temp }}/compiled-state\n", each[name])
+        for name in ("Unpack the state", "Pack the state"):
+            self.assertIn('\n        state="$RUNNER_TEMP/compiled-state"\n', each[name])
 
     def test_the_parts_take_over_the_settings_of_the_build(self):
         small = steps("workspace-lib-build")[SMALL]
-        (units,) = re.findall(r'^ +echo "units=(\d+)" >> "\$GITHUB_OUTPUT"$', small, re.MULTILINE)
-        # With fewer, rustc merges the modules' pieces and compiles nearly everything again after most changes.
-        self.assertEqual(units, "4096")
-        (settings,) = re.findall(r"^ +(printf '%s\\n' .+ >> \"\$GITHUB_ENV\")$", small, re.MULTILINE)
-        self.assertEqual(settings, "printf '%s\\n' CARGO_PROFILE_RELEASE_INCREMENTAL=true "
-                                   f'CARGO_PROFILE_RELEASE_CODEGEN_UNITS={units} >> "$GITHUB_ENV"')
-        self.assertEqual(line(small, "id"), "pieces")
         build, parts = head("workspace-lib-build"), head("rust-workspace-lib-parts")
+        # With fewer, rustc merges the modules' pieces and compiles nearly everything again after most changes.
+        self.assertEqual(line(build, "COMPILED_STATE_PIECES"), "4096")
+        settings, output = script(small).splitlines()
+        self.assertEqual(output, 'echo "units=$COMPILED_STATE_PIECES" >> "$GITHUB_OUTPUT"')
+        self.assertEqual(line(small, "id"), "pieces")
         self.assertEqual(line(build, "small_pieces"), "steps.pieces.outputs.units")
         # An output has one value for all of a job's matrix, so the matrix has one system.
         self.assertEqual(line(build, "os"), "[windows-2025]")
@@ -294,8 +398,7 @@ class WorkflowTests(unittest.TestCase):
         unpack = steps_of_parts["Unpack the shared workspace library build as current output"]
         self.assertEqual(line(unpack, "id"), "shared_build")
         self.assertTrue(unpack.rstrip().endswith('echo "in_place=true" >> "$GITHUB_OUTPUT"'))
-        self.assertEqual(line(taken, "run"), settings.replace(
-            f"CARGO_PROFILE_RELEASE_CODEGEN_UNITS={units}", '"CARGO_PROFILE_RELEASE_CODEGEN_UNITS=$SHARED_BUILD_SMALL_PIECES"'))
+        self.assertEqual(script(taken), settings.replace("$COMPILED_STATE_PIECES", "$SHARED_BUILD_SMALL_PIECES"))
         order = list(steps_of_parts)
         self.assertEqual([order.index(name) - order.index(SMALL_IN_PARTS) for name in (
             "Unpack the shared workspace library build as current output", "Check that Cargo reuses the shared build")],
@@ -328,17 +431,15 @@ class WorkflowTests(unittest.TestCase):
         scope = line(steps("workspace-lib-build")["Leave the compiled state for pull requests"], "scope")
         for key, value in (("inputs.scope", scope), ("runner.os", "Windows"), ("runner.arch", "X64")):
             name = name.replace("${{ %s }}" % key, value)
+        self.assertEqual(name, "compiled-state-workspace-lib-Windows-X64")
         self.assertEqual(re.findall(r"tools/ci/shared_state\.py (.+)\)$", WORKFLOW, re.MULTILINE), [name])
-        # rustc uses no state of another compiler, of other settings or of other dependencies.
-        (files,) = re.findall(r"-\$\{\{ hashFiles\((.+)\) \}\}$", name)
-        files = re.findall(r"'([^']+)'", files)
-        manifests = {"Cargo.toml"} | {f"{member}/Cargo.toml" for member in re.findall(
-            r'path = "\.\./([a-z-]+)"', (ROOT / "mtg-kernel" / "Cargo.toml").read_text(encoding="utf-8"))}
-        self.assertEqual(set(files), {"rust-toolchain.toml", ".cargo/**", "Cargo.lock", "mtg-kernel/Cargo.toml"} | manifests)
-        # Asked for on Linux and given on Windows, so their bytes must be the same on both.
-        attributes = (ROOT / ".gitattributes").read_text(encoding="utf-8")
-        for pattern in ("*.toml", "*.lock"):
-            self.assertIn(f"\n{pattern} text eol=lf\n", attributes)
+
+    def test_an_ordinary_build_still_starts_from_the_output_main_kept(self):
+        # Its key holds these variables, so main's small pieces must not be among them.
+        kept = (ROOT / ".github" / "actions" / "cargo-build-cache" / "action.yml").read_text(encoding="utf-8")
+        self.assertIn("${CARGO_PROFILE_RELEASE_INCREMENTAL:-}", kept)
+        for step in (steps("workspace-lib-build")[SMALL], steps("rust-workspace-lib-parts")[SMALL_IN_PARTS]):
+            self.assertNotIn("GITHUB_ENV", step)
 
 
 if __name__ == "__main__":

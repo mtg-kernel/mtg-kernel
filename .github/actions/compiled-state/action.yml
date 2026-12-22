@@ -20,32 +20,46 @@ runs:
   using: composite
   steps:
     # mtg-kernel is one crate of about two million lines, and every build used
-    # to compile it from nothing. With CARGO_PROFILE_RELEASE_INCREMENTAL=true
+    # to compile it from nothing. With `incremental = true` in its profile
     # rustc keeps what it computed in target/release/incremental, checks each
     # piece against the sources by content, and redoes only what changed.
     # That does not change what a program computes.
     #
     # Only runs on main save a state, and they always build from nothing: a
-    # wrong state could mislead one pull request run, never main. rustc
-    # itself uses no state of another compiler, of other settings or of other
-    # dependencies, and then compiles everything in small pieces, which takes
-    # longer than an ordinary build. So the name holds the files that choose
-    # them.
+    # wrong state could mislead one pull request run, never main.
     #
-    # Nothing here may fail a build. A state that is missing, expired or
-    # damaged only means that the output `restored` is not true.
+    # Nothing here may fail a build. A state that is missing, expired, damaged
+    # or not for this build only means that the output `restored` is not true.
+    #
+    # rustc itself uses no state of another compiler, of other settings or of
+    # other dependencies. It then compiles everything in small pieces, which
+    # takes longer than an ordinary build. So a state comes with this list,
+    # and a build with another list does not take it.
+    - name: List what a state depends on
+      id: settings
+      if: inputs.mode == 'save' || inputs.run != ''
+      continue-on-error: true
+      shell: bash
+      run: |
+        {
+          rustc -vV
+          env | grep -E '^(CARGO_PROFILE_|CARGO_INCREMENTAL=|CARGO_BUILD_RUSTFLAGS=|CARGO_ENCODED_RUSTFLAGS=|RUSTFLAGS=|COMPILED_STATE_)' | sort
+          sha256sum Cargo.lock Cargo.toml mtg-kernel/Cargo.toml mtg-kernel-json/Cargo.toml python/tools/run_rust_workspace_tests.py
+          cat .cargo/config.toml 2> /dev/null || echo "no .cargo/config.toml"
+        } > "$RUNNER_TEMP/compiled-state-settings.txt"
+        cat "$RUNNER_TEMP/compiled-state-settings.txt"
     - name: Download the state main left
       if: inputs.mode == 'restore' && inputs.run != ''
       continue-on-error: true
       uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
       with:
-        name: compiled-state-${{ inputs.scope }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**', 'Cargo.lock', 'Cargo.toml', 'mtg-kernel/Cargo.toml', 'mtg-kernel-json/Cargo.toml') }}
+        name: compiled-state-${{ inputs.scope }}-${{ runner.os }}-${{ runner.arch }}
         path: ${{ runner.temp }}/compiled-state
         run-id: ${{ inputs.run }}
         github-token: ${{ github.token }}
     - name: Unpack the state
       id: unpack
-      if: inputs.mode == 'restore' && inputs.run != ''
+      if: inputs.mode == 'restore' && inputs.run != '' && steps.settings.outcome == 'success'
       continue-on-error: true
       shell: bash
       run: |
@@ -57,29 +71,34 @@ runs:
         free=$(df -Pm . | awk 'NR == 2 { print $4 }')
         echo "$free MB free"
         # Only the state's own folder, whatever else the archive may hold.
-        if [ "$free" -ge 20000 ] && zstd -dc "$state/state.tar.zst" | tar -xf - -C target/release incremental; then
+        if diff "$state/settings.txt" "$RUNNER_TEMP/compiled-state-settings.txt" && [ "$free" -ge 20000 ] &&
+          zstd -dc "$state/state.tar.zst" | tar -xf - -C target/release incremental; then
           echo "restored=true" >> "$GITHUB_OUTPUT"
         else
-          echo "::warning::no usable compiled state, or no space for it; compiling everything"
+          echo "::warning::no compiled state for this build, or no space for it; compiling everything"
           rm -rf target/release/incremental
         fi
         rm -rf "$state"
     - name: Pack the state
       id: pack
-      if: inputs.mode == 'save' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      if: inputs.mode == 'save' && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.settings.outcome == 'success'
       continue-on-error: true
       shell: bash
       run: |
+        state="$RUNNER_TEMP/compiled-state"
+        if [ "$RUNNER_OS" = Windows ]; then state=$(cygpath -u "$state"); fi
+        mkdir -p "$state"
+        cp "$RUNNER_TEMP/compiled-state-settings.txt" "$state/settings.txt"
         du -sm target/release/incremental
-        tar -cf - -C target/release incremental | zstd -T0 -3 -q -o state.tar.zst
-        ls -l state.tar.zst
+        tar -cf - -C target/release incremental | zstd -T0 -3 -q -o "$state/state.tar.zst"
+        ls -l "$state"
     - name: Upload the state
       if: inputs.mode == 'save' && steps.pack.outcome == 'success'
       continue-on-error: true
       uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
       with:
-        name: compiled-state-${{ inputs.scope }}-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('rust-toolchain.toml', '.cargo/**', 'Cargo.lock', 'Cargo.toml', 'mtg-kernel/Cargo.toml', 'mtg-kernel-json/Cargo.toml') }}
-        path: state.tar.zst
+        name: compiled-state-${{ inputs.scope }}-${{ runner.os }}-${{ runner.arch }}
+        path: ${{ runner.temp }}/compiled-state
         if-no-files-found: error
         overwrite: true
         retention-days: 2
