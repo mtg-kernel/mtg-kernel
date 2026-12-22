@@ -858,7 +858,7 @@ fn issue1621_a_blighted_creature_may_be_a_land_or_already_dead() {
 
 // ---- Mycosynth Lattice: colors --------------------------------------------------
 
-// ---- Stolen payments, and paid spells that change hands (#1645) --------------------
+// ---- Payments that end up elsewhere, and paid spells that change hands (#1645) -----
 
 /// `thief` casts Dominate and gains control of the opponent's `creature`,
 /// which costs one mana.
@@ -985,8 +985,42 @@ fn issue1645_a_sacrifice_by_the_other_player_is_still_no_payment() {
     }
 }
 
+/// Blightsteel Colossus is shuffled into its owner's library instead. It was
+/// sacrificed all the same, and nobody knows where it is now.
 #[test]
-fn issue1645_a_bargained_spell_can_be_commandeered() {
+fn issue1654_a_payment_may_be_shuffled_into_a_library() {
+    for player in [P0, P1] {
+        for owner in [P0, P1] {
+            for casualty in [false, true] {
+                let mut state = main_phase_of(player);
+                let colossus = put(&mut state, owner, "Blightsteel Colossus", Zone::Battlefield);
+                if owner != player {
+                    give_control(&mut state, colossus, player);
+                }
+                let spell = if casualty {
+                    let bolt = put(&mut state, player, "Lightning Bolt", Zone::Hand);
+                    pool(&mut state, player, &[ManaColor::R], 0);
+                    cast(&mut state, bolt, &[Target::Player(player.opponent())]);
+                    let counter = put(&mut state, player, "Make Disappear", Zone::Hand);
+                    pool(&mut state, player, &[ManaColor::U], 1);
+                    cast_paying(&mut state, counter, Some(Target::Object(bolt)), colossus);
+                    assert_eq!(state.stack.len(), 3, "the casualty trigger");
+                    counter
+                } else {
+                    bargained_beseech(&mut state, player, colossus)
+                };
+                assert!(state.players[owner.index()].library.contains(&colossus));
+                let item = state.stack.iter().find(|item| item.source == spell);
+                let paid = item.unwrap().v4.paid_cost_refs[0];
+                assert!(!paid.visible_to(P0) && !paid.visible_to(P1));
+                resolves(&state, spell);
+            }
+        }
+    }
+}
+
+#[test]
+fn issue1655_a_bargained_spell_can_be_commandeered() {
     for player in [P0, P1] {
         let mut state = main_phase_of(player);
         let furnace = put(&mut state, player, "Great Furnace", Zone::Battlefield);
@@ -998,7 +1032,7 @@ fn issue1645_a_bargained_spell_can_be_commandeered() {
 
 /// The casualty trigger waits above the spell and keeps its own controller.
 #[test]
-fn issue1645_a_spell_with_casualty_can_be_commandeered() {
+fn issue1655_a_spell_with_casualty_can_be_commandeered() {
     for player in [P0, P1] {
         let mut state = main_phase_of(player);
         let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
@@ -1017,7 +1051,7 @@ fn issue1645_a_spell_with_casualty_can_be_commandeered() {
 
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
-fn issue1645_a_spell_with_blight_can_be_commandeered() {
+fn issue1655_a_spell_with_blight_can_be_commandeered() {
     for player in [P0, P1] {
         let mut state = main_phase_of(player);
         let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
