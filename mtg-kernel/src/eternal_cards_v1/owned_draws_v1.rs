@@ -1248,11 +1248,12 @@ pub(crate) fn initial_hand_len(state: &GameState, player: PlayerId, start: usize
 
 fn validate_native_progress(
     state: &GameState,
-    ctx: &ExecCtx,
+    pending: &EffectContinuation,
     progress: ProgressV1,
     started: StartedV1,
     attempts: u32,
 ) -> Result<(), String> {
+    let ctx = &pending.ctx;
     if matches!(
         started.instruction,
         InstructionV1::Room {
@@ -1328,7 +1329,8 @@ fn validate_native_progress(
         | InstructionV1::Outcome { .. }
         | InstructionV1::StagedRootV1 { .. } => true,
         InstructionV1::FixedRoot { player, count, .. } => {
-            eternal_vintage_v1::is_coveted_jewel_entry_draw(ctx, player, count)
+            pending.resolving_item.kind == StackItemKind::ActivatedAbility
+                || eternal_vintage_v1::is_coveted_jewel_entry_draw(ctx, player, count)
         }
         _ => false,
     };
@@ -1539,7 +1541,7 @@ pub(crate) fn validate(state: &GameState, pending: &EffectContinuation) -> Resul
     }
     let (progress, started, attempts) =
         progress(state, pending).ok_or("Eternal draw lost its native start")?;
-    validate_native_progress(state, &pending.ctx, progress, started, attempts)?;
+    validate_native_progress(state, pending, progress, started, attempts)?;
     let (path, remaining) = match dredge::draw_stage(pending) {
         Some(stage) => stage,
         // The staged next attempt waits for a miracle reveal.
