@@ -2931,7 +2931,7 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                         copied_nightmare_v1: copied_nightmare,
                         #[cfg(feature = "popular-202612-fixtures")]
                         creature_grant_v1: crate::copy_entry_v1::creature_grant(state, object),
-                        haste_until_end_of_turn: true,
+                        // Its haste comes with the delayed sacrifice.
                         sacrifice_at_end_step: Some(source),
                         copied_end_step_sacrifices_v1: match event::copiable_token_abilities_v1(
                             state, object,
@@ -5256,7 +5256,11 @@ pub(crate) fn discard_chosen(
     count
 }
 
-/// Whether `object` is a token copy that has haste from its copy effect.
+/// Whether `object` has haste from Reflection of Kiki-Jiki or Sneak Attack.
+/// Reflection's token is a copy "except it has haste". That is part of the
+/// token's own copiable values (CR 707.9), so a later copy effect on the token
+/// covers it. Sneak Attack's creature is a card that gained haste, and it
+/// keeps it. An older save without the order of its copies keeps it too.
 #[cfg(feature = "standard-magezero-fixtures")]
 pub(crate) fn has_copied_haste(state: &GameState, object: ObjectId) -> bool {
     let Some(standard) = state.standard_v1.as_ref() else {
@@ -5267,6 +5271,9 @@ pub(crate) fn has_copied_haste(state: &GameState, object: ObjectId) -> bool {
             && standard
                 .hasty_copies
                 .contains(&(object, live.zone_change_count))
+            && !(live.v4.is_token
+                && crate::copy_order_v1::copies(state, object)
+                    .is_some_and(|copies| !copies.is_empty()))
     })
 }
 

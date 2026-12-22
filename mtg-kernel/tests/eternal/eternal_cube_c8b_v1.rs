@@ -3644,3 +3644,109 @@ fn cube_copies_cauldron_as_aegis_does_not_offer_the_cauldrons_card() {
         });
     }
 }
+
+/// Whether `object` has haste.
+fn hasty(state: &GameState, object: ObjectId) -> bool {
+    engine::has_effective_keyword(state, object, Keywords::HASTE)
+}
+
+/// Reflection of Kiki-Jiki (the back of Fable of the Mirror-Breaker) copies
+/// `model`, and `count` hasty tokens of it are created.
+fn reflection_copies(
+    state: &mut GameState,
+    actor: PlayerId,
+    model: ObjectId,
+    count: usize,
+) -> Vec<ObjectId> {
+    let fable = "Fable of the Mirror-Breaker";
+    let fable = put(state, actor, fable, Zone::Battlefield);
+    event::propose_and_commit(state, ProposedEvent::transform_in_place(fable, 1));
+    settled(state);
+    let before = state.players[actor.index()].battlefield.clone();
+    pool(state, actor, &[], 1);
+    activate(state, fable, 0, &[Target::Object(model)]);
+    settled(state);
+    let mut tokens = state.players[actor.index()].battlefield.clone();
+    tokens.retain(|object| !before.contains(object));
+    assert_eq!(tokens.len(), count);
+    for &token in &tokens {
+        assert!(state.objects.get(token).v4.is_token);
+        assert_eq!(
+            state.objects.get(token).card_def,
+            state.objects.get(model).card_def
+        );
+        assert!(hasty(state, token));
+    }
+    tokens
+}
+
+/// "Except it has haste" belongs to the token's own copiable values, so a
+/// later Saheeli or Aegis copy hides the haste, and it is back when that copy
+/// ends (CR 707.9). "Sacrifice it at the beginning of the next end step" is a
+/// delayed trigger and applies whatever the token is by then. With Elspeth,
+/// Storm Slayer the same holds for each of the two tokens.
+#[test]
+fn cube_copies_later_copy_hides_a_reflection_tokens_haste_but_not_its_sacrifice() {
+    for actor in [P0, P1] {
+        for count in [1, 2] {
+            for through_aegis in [false, true] {
+                let (mut state, saheeli) = with_saheeli(actor);
+                if count == 2 {
+                    let elspeth = put(&mut state, actor, "Elspeth, Storm Slayer", Zone::Hand);
+                    pool(&mut state, actor, &[ManaColor::W; 2], 3);
+                    cast(&mut state, elspeth, &[]);
+                    settled(&mut state);
+                }
+                let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+                let tokens = reflection_copies(&mut state, actor, enforcer, count);
+                let token = tokens[0];
+                assert!(!hasty(&state, enforcer));
+                if through_aegis {
+                    let opponent = actor.opponent();
+                    let fanatic = put(&mut state, opponent, "Mogg Fanatic", Zone::Battlefield);
+                    let aegis = aegis_exiling(&mut state, actor, fanatic);
+                    equip_aegis(&mut state, actor, aegis, token, fanatic);
+                    assert!(!hasty(&state, token));
+                    let mut ended = state.clone();
+                    disenchant_by(&mut ended, actor, aegis);
+                    assert_eq!(ended.objects.get(token).card_def, id("Myr Enforcer"));
+                    assert!(hasty(&ended, token));
+                } else {
+                    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+                    saheeli_copies(&mut state, saheeli, token, elves);
+                }
+                live_and_reloaded(state, |state| {
+                    assert!(!hasty(state, token));
+                    assert!(tokens[1..].iter().all(|&other| hasty(state, other)));
+                    pass_until(state, |s| s.active_player != actor);
+                    let battlefield = &state.players[actor.index()].battlefield;
+                    assert!(tokens.iter().all(|token| !battlefield.contains(token)));
+                    assert!(battlefield.contains(&enforcer));
+                });
+            }
+        }
+    }
+}
+
+/// Sneak Attack's creature gains haste. That is no part of a copy, so a later
+/// copy doesn't hide it.
+#[test]
+fn cube_copies_sneak_attacks_creature_keeps_its_haste_as_a_copy() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let sneak = put(&mut state, actor, "Sneak Attack", Zone::Battlefield);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Hand);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        pool(&mut state, actor, &[ManaColor::R], 0);
+        activate(&mut state, sneak, 0, &[]);
+        settle_choosing(&mut state, enforcer);
+        assert_eq!(zone(&state, enforcer), Zone::Battlefield);
+        assert!(hasty(&state, enforcer));
+        saheeli_copies(&mut state, saheeli, enforcer, elves);
+        live_and_reloaded(state, |state| {
+            assert!(hasty(state, enforcer));
+            pass_until(state, |s| s.active_player != actor);
+            assert_eq!(zone(state, enforcer), Zone::Graveyard);
+        });
+    }
+}
