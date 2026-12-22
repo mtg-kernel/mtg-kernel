@@ -2718,6 +2718,18 @@ mod copied_permanent {
     /// `viewer` has lost sight of one of two equal cards. Each export after
     /// version 1 refuses all of `games` in the same words.
     fn check_lost(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
+        if (1..=8).any(crate::infoset_v1::export::off1743::off) {
+            for (index, game) in games.iter().enumerate() {
+                for (mode, export) in &EXPORT_MODES[1..] {
+                    let result = export(&token_input(game, viewer, lists));
+                    let result = match result {
+                        Ok(out) => format!("exports {}", &out.sha256[..8]),
+                        Err(error) => format!("{error:?}"),
+                    };
+                    println!("ROW {label}, viewer {viewer:?}, game {index}, {mode}: {result}");
+                }
+            }
+        }
         for game in games {
             let known = modes(game, lists, label).iter();
             for &(mode, export) in known.filter(|(mode, _)| *mode != "v1") {
@@ -3783,6 +3795,75 @@ mod copied_permanent {
                 check(&state, &lists, "played again", Next::Turns(2));
             }
         }
+    }
+
+    /// For hosted runs only, not for a pull request. Runs each test with one
+    /// rule off and always fails, to print which test notices.
+    fn witness1743(rules: std::ops::RangeInclusive<u32>) {
+        use crate::infoset_v1::export::off1743::set;
+        const TESTS: [(&str, fn()); 6] = [
+            (
+                "two equal cards",
+                issue1560_no_export_tells_which_of_two_equal_cards_was_cast,
+            ),
+            (
+                "only new exports",
+                issue1532_a_lost_equal_card_refuses_only_new_exports,
+            ),
+            (
+                "two forests",
+                issue1560_no_export_tells_which_of_two_forests_became_a_copy,
+            ),
+            (
+                "in a library",
+                issue1560_a_lost_equal_card_in_a_library_refuses_both_views,
+            ),
+            (
+                "without an equal one",
+                issue1560_a_lost_card_without_an_equal_one_keeps_its_exports,
+            ),
+            (
+                "two copies",
+                issue1560_two_copies_on_one_permanent_are_refused,
+            ),
+        ];
+        let mut lines = Vec::new();
+        for rule in rules {
+            for (name, test) in TESTS {
+                println!("ROW ---- rule {rule} off, {name}");
+                set(rule);
+                let result = std::panic::catch_unwind(test);
+                set(0);
+                let line = match result {
+                    Ok(()) => "passes".to_string(),
+                    Err(error) => {
+                        let text = error
+                            .downcast_ref::<String>()
+                            .cloned()
+                            .or_else(|| error.downcast_ref::<&str>().map(|s| s.to_string()))
+                            .unwrap_or_default();
+                        format!("FAILS: {}", text.replace('\n', " "))
+                    }
+                };
+                lines.push(format!("WITNESS rule {rule} off, {name}: {line}"));
+            }
+        }
+        panic!("\n{}", lines.join("\n"));
+    }
+
+    #[test]
+    fn witness1743_part_1() {
+        witness1743(0..=2);
+    }
+
+    #[test]
+    fn witness1743_part_2() {
+        witness1743(3..=5);
+    }
+
+    #[test]
+    fn witness1743_part_3() {
+        witness1743(6..=8);
     }
 
     /// Saheeli makes a Thespian's Stage that is a copy of Great Furnace a copy

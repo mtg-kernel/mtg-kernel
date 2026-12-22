@@ -131,6 +131,20 @@ pub(crate) const R2_LOST_EQUAL_CARD_DETAIL: &str =
     "one of two equal cards has left the viewer's sight in a game with a copy on a permanent \
      or with life paid for a spell";
 
+/// For hosted runs only, not for a pull request: switches one rule off.
+pub(crate) mod off1743 {
+    use std::cell::Cell;
+    thread_local!(static RULE: Cell<u32> = const { Cell::new(0) });
+    pub(crate) fn off(rule: u32) -> bool {
+        RULE.with(Cell::get) == rule
+    }
+    #[cfg(test)]
+    pub(crate) fn set(rule: u32) {
+        RULE.with(|now| now.set(rule));
+    }
+}
+use off1743::off;
+
 fn refuse(code: RefusalCodeV1, detail: impl Into<String>) -> ExportErrorV1 {
     ExportErrorV1::refuse(code, detail)
 }
@@ -954,9 +968,12 @@ fn unseen_or_waiting_payment_v1(state: &GameState, projection: &ProjectionV1) ->
     use crate::event::CommittedEvent as E;
     let kinds = [crate::event_history_v1::EventKindV1::CastLifeXPaidV1];
     let mut payments = state.engine.event_history.of_kinds_v2(&kinds);
-    payments.any(|(at, event)| {
-        matches!(event, E::CastLifeXPaidV1 { spell, .. } if !projection.tracked_across(*spell, at))
-    }) || !live_life_payments_v1(state, projection).is_empty()
+    (!off(1)
+        && payments.any(|(at, event)| {
+            matches!(event, E::CastLifeXPaidV1 { spell, .. }
+                if !projection.tracked_across(*spell, at))
+        }))
+        || (!off(2) && !live_life_payments_v1(state, projection).is_empty())
 }
 
 /// The exported state of one viewer at one decision.
@@ -1322,6 +1339,7 @@ fn export_versioned(
         .objects
         .iter()
         .any(|(id, _)| known_own_card_v1(state, id).is_none())
+        && !off(6)
     {
         return Err(refuse(
             RefusalCodeV1::R2,
@@ -1339,7 +1357,8 @@ fn export_versioned(
             .clone_from(&evidence.possible_eventless_moves);
     }
     // Version 1 refuses all these games, with or without equal cards.
-    if visibility_v2
+    if (visibility_v2 || off(8))
+        && !off(7)
         && (copy_record_field_v1(state).is_some()
             || unseen_or_waiting_payment_v1(state, &projection))
         && lost_equal_card_v1(state, &projection, input.decklists)
@@ -3184,7 +3203,18 @@ fn lost_equal_card_v1(
     let saved = state.standard_v1.iter();
     let copies = saved.flat_map(|saved| saved.saved_copy_printings_v1());
     let were_copies: BTreeSet<&str> = copies
-        .map(|(host, ..)| card_name(own_card_v1(state, host)))
+        .map(|(host, ..)| {
+            if off(5) {
+                return card_name(state.objects.get(host).card_def);
+            }
+            card_name(own_card_v1(state, host))
+        })
+        .collect();
+    let hosts: BTreeSet<ObjectId> = state
+        .standard_v1
+        .iter()
+        .flat_map(|saved| saved.saved_copy_printings_v1())
+        .map(|(host, ..)| host)
         .collect();
     state.objects.iter().any(|(id, object)| {
         let spans = &projection.objects[id.0 as usize].spans;
@@ -3192,7 +3222,12 @@ fn lost_equal_card_v1(
             return false;
         }
         let card = &CARD_DEFS[usize::from(own_card_v1(state, id))];
-        if card.supertypes.contains(&Supertype::Basic) && !were_copies.contains(card.name) {
+        let counts = if off(4) {
+            hosts.contains(&id)
+        } else {
+            !off(3) && were_copies.contains(card.name)
+        };
+        if card.supertypes.contains(&Supertype::Basic) && !counts {
             return false;
         }
         let deck = decklists[object.owner.index()];
