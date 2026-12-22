@@ -11,6 +11,7 @@
 
 use mtg_kernel::card_def::{card_id_by_name, CardType, Keywords, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision};
+use mtg_kernel::event::CommittedEvent;
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{
@@ -149,13 +150,52 @@ fn assert_copy(state: &GameState, metamorph: ObjectId, name: &str) {
 /// The next decision, which must not be a halt.
 fn next(state: &mut GameState) -> Decision {
     let decision = engine::advance_until_decision(state);
-    assert!(
-        !matches!(decision, Decision::Halted { .. }),
-        "the game stopped: {decision:?}\nreason: {:?}\nlast event: {:?}",
-        engine::step(&mut state.clone(), Action::Pass),
-        state.engine.event_history.last(),
-    );
+    if matches!(decision, Decision::Halted { .. }) {
+        let stack: Vec<_> = state
+            .stack
+            .iter()
+            .map(|item| card(state, item.source))
+            .collect();
+        panic!(
+            "the game stopped: {decision:?}\nin {:?}'s {:?}, on the stack: {stack:?}\nlast event: {:?}\nreason: {}",
+            state.active_player,
+            state.step,
+            state.engine.event_history.last(),
+            reason(state),
+        );
+    }
     decision
+}
+
+/// Why the game stopped. The driver doesn't say, but the refusal of an answer
+/// does. To get a decision to answer, this hides the two records of a returned
+/// Metamorph's copy while the driver runs, and then puts them back.
+fn reason(stopped: &GameState) -> String {
+    if stopped.engine.halted.is_some() {
+        return "the last event was refused as it happened".into();
+    }
+    let mut state = stopped.clone();
+    let mut hidden = Vec::new();
+    for (at, event) in state.engine.event_history.iter_mut().enumerate() {
+        if matches!(event, CommittedEvent::MeddlingMageEntryV1 { .. }) {
+            let nothing = CommittedEvent::LifeGain {
+                player: P0,
+                amount: 0,
+            };
+            hidden.push((at, std::mem::replace(event, nothing)));
+        }
+    }
+    let decision = engine::advance_until_decision(&mut state);
+    if matches!(decision, Decision::Halted { .. }) {
+        return "not the records of a returned Metamorph's copy".into();
+    }
+    for (at, record) in hidden {
+        state.engine.event_history[at] = record;
+    }
+    match engine::step(&mut state, default_answer(&decision)) {
+        Ok(()) => "none, the answer was taken".into(),
+        Err(refusal) => refusal,
+    }
 }
 
 /// Answers the next decision with `action`.
