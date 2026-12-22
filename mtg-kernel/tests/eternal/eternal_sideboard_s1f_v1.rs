@@ -1305,6 +1305,93 @@ fn issue1645_a_stolen_payment_may_be_cast_again() {
     }
 }
 
+/// The sacrificed card is cast again, and the game takes that cast back: with
+/// one red mana, Snapcaster Mage's flashback offers Dead // Gone but can't
+/// finish the cast. The card moves to the stack and back without a move in the
+/// history. The payment still counts, also if Make Disappear was countered and
+/// only its waiting casualty trigger knows it.
+#[test]
+fn issue1645_a_payment_may_be_cast_again_and_taken_back() {
+    for owner in [P0, P1] {
+        for (stolen, countered) in [(true, true), (true, false), (false, true), (false, false)] {
+            let label = format!("{owner:?}, stolen: {stolen}, countered: {countered}");
+            let (mut state, split) = manifested(owner, "Dead // Gone");
+            let player = if stolen { owner.opponent() } else { owner };
+            if stolen {
+                give_control(&mut state, split, player);
+                act(&mut state, Action::Pass);
+            }
+            let counter = casualty_spell(&mut state, player, split);
+            assert_eq!(zone(&state, split), Zone::Graveyard, "{label}");
+            if stolen {
+                act(&mut state, Action::Pass);
+            }
+            if countered {
+                let answer = put(&mut state, owner, "Counterspell", Zone::Hand);
+                pool(&mut state, owner, &[ManaColor::U; 2], 0);
+                cast(&mut state, answer, &[Target::Object(counter)]);
+                pass_until(&mut state, |s| zone(s, counter) == Zone::Graveyard);
+            }
+            let waiting = state.stack.len();
+            assert_eq!(waiting, if countered { 2 } else { 3 }, "{label}");
+
+            let mage = put(&mut state, owner, "Snapcaster Mage", Zone::Hand);
+            pool(&mut state, owner, &[ManaColor::U], 1);
+            cast(&mut state, mage, &[]);
+            run_until(
+                &mut state,
+                |s| {
+                    zone(s, mage) == Zone::Battlefield
+                        && s.stack.len() == waiting
+                        && s.engine.pending_triggers.is_empty()
+                },
+                |_, decision| match decision {
+                    Decision::ChooseTargets { .. } => {
+                        Some(Action::ChooseTarget(Target::Object(split)))
+                    }
+                    _ => None,
+                },
+            );
+
+            let generation = state.objects.get(split).zone_change_count;
+            pool(&mut state, owner, &[ManaColor::R], 0);
+            cast(&mut state, split, &[]);
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(zone(&state, split), Zone::Graveyard, "{label}");
+            let back = state.objects.get(split).zone_change_count;
+            assert_eq!(back, generation + 2, "{label}: taken back");
+            assert_eq!(state.stack.len(), waiting, "{label}");
+            assert_eq!(taken_back(&state, split).len(), 1, "{label}");
+            resolves(&state, counter);
+
+            // Only a stolen payment needs the record of the two moves.
+            let mut other = restored(&state);
+            let at = taken_back(&other, split)[0];
+            let mut history = other
+                .engine
+                .event_history
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>();
+            history.remove(at);
+            other.engine.event_history = history.into();
+            assert_eq!(halts(other), stolen, "{label}: without the record");
+        }
+    }
+}
+
+/// The places in the history where the game took back a cast of `card`.
+fn taken_back(state: &GameState, card: ObjectId) -> Vec<usize> {
+    let events = state.engine.event_history.iter().enumerate();
+    events
+        .filter(|(_, event)| {
+            matches!(event, CommittedEvent::PaidCostCardCastAbortedV1 { restored }
+                if restored.object == card)
+        })
+        .map(|(at, _)| at)
+        .collect()
+}
+
 /// Rest in Peace exiles the stolen permanent. It was sacrificed all the same.
 #[test]
 fn issue1645_a_stolen_payment_may_be_exiled() {

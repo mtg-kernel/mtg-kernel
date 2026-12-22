@@ -44784,9 +44784,47 @@ fn abort_cast(state: &mut GameState, pending: PendingCast, cast_method: CastMeth
     reset_priority(state);
 }
 
+/// Every payment that something still waiting refers to. It is recorded with a
+/// spell or an ability on the stack, or with a trigger that isn't there yet.
+/// Either can also keep a whole spell that it will copy, with that spell's
+/// payments: a casualty or replicate trigger does, also after the spell itself
+/// left the stack (#1645).
+fn waiting_payments_v1(state: &GameState) -> Vec<&PaidCostRefV4> {
+    fn collect<'a>(
+        paid: &mut Vec<&'a PaidCostRefV4>,
+        refs: &'a [PaidCostRefV4],
+        effect: Option<&'a EffectOp>,
+    ) {
+        paid.extend(refs);
+        match effect {
+            Some(EffectOp::CopySpellSnapshot { spell }) => {
+                collect(paid, &spell.v4.paid_cost_refs, spell.inline_effect.as_ref());
+            }
+            Some(EffectOp::Sequence(ops)) => {
+                for op in ops {
+                    collect(paid, &[], Some(op));
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut paid = Vec::new();
+    for item in &state.stack {
+        collect(
+            &mut paid,
+            &item.v4.paid_cost_refs,
+            item.inline_effect.as_ref(),
+        );
+    }
+    for trigger in queued_triggers_v1(state) {
+        collect(&mut paid, &trigger.paid_cost_refs, Some(&trigger.effect));
+    }
+    paid
+}
+
 /// Issue #1030 (CR 400.7): an aborted cast moves its card to the stack and
 /// back, two zone changes that commit no `ZoneChange` or `SpellCast` event.
-/// Record the restored incarnation when a stack payment or a retained
+/// Record the restored incarnation when a waiting payment or a retained
 /// copy-producer publication (#1107) needs to reconstruct these moves.
 /// Harvester's reversal since `rollback_from` already covers both moves.
 fn record_paid_cost_card_cast_abort_v1(
@@ -44794,12 +44832,9 @@ fn record_paid_cost_card_cast_abort_v1(
     spell: ObjectId,
     rollback_from: usize,
 ) {
-    let paid = state.stack.iter().any(|item| {
-        item.v4
-            .paid_cost_refs
-            .iter()
-            .any(|card| card.object == spell)
-    });
+    let paid = waiting_payments_v1(state)
+        .iter()
+        .any(|card| card.object == spell);
     let reversed = state
         .engine
         .event_history
