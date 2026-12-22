@@ -783,7 +783,6 @@ jobs:
             deluge_spends_both_mine_units_and_keeps_the_unused_tablet_unit_restricted \
             ranger_captain_bars_stomp_but_leaves_the_giant_through_breach
 
-      # Reuse the binary built for the native samples above.
       # The library tests and all other targets are disjoint, so the two
       # halves of the workspace suite run as parallel jobs: this group runs
       # every target but the library's unit tests, which run in
@@ -1788,11 +1787,7 @@ jobs:
       matrix:
         os: ${{ fromJSON(needs.detect-changes.outputs.scope == 'pr' && '["ubuntu-24.04"]' || needs.detect-changes.outputs.scope == 'full' && '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}
         group:
-          - eternal-infoset
           - eternal
-        exclude:
-          - os: windows-2025
-            group: eternal-infoset
     runs-on: ${{ matrix.os }}
     steps: &eternal-steps
       - name: Add swap space for the heavy builds
@@ -1881,7 +1876,11 @@ jobs:
 
       - name: Use the newest build of this commit
         run: |
-          archive=$(find builds -name eternal-lib.tar | sort -V | tail -n 1)
+          archive=$(find builds -name eternal-lib.tar 2>/dev/null | sort -V | tail -n 1) || archive=
+          if [ ! -s "$archive" ]; then
+            echo "::error::The Eternal test archive is missing or expired. Re-run all jobs."
+            exit 1
+          fi
           tar -xf "$archive"
           test "$(cat commit)" = "$(git rev-parse HEAD)"
           binary=eternal-tests
@@ -2005,6 +2004,8 @@ jobs:
             gloom_rain_stops_at_payment_before_sacrificing_or_adding_mana \
             tower_stops_at_the_real_sacrifice_or_return_before_adding_the_quoted_mana \
             conditional_tap_1325:: \
+            eternal_e5a_v1::phasing:: \
+            phased_out_tidebinder:: \
             cube_land_type_tap_and_paid_tap_bind_different_rows_on_both_seats \
             replaced_mana_tap_refuses_the_whole_frozen_and_cube_decision \
             replaced_mana_tap_keeps_the_window_to_sacrifice_and_reanimate \
@@ -2022,7 +2023,7 @@ jobs:
       # features. Linux only, because it is long. The Windows job runs just the
       # infoset tests named in its own two steps below and in the Storm step.
       - name: Check infoset exports with the Eternal catalog
-        if: matrix.group == 'eternal-infoset' && runner.os == 'Linux'
+        if: matrix.group == 'eternal' && runner.os == 'Linux'
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures infoset_v1::
 
@@ -2031,8 +2032,8 @@ jobs:
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures --nocapture infoset_v1::fixtures::l8_bound_copies_
 
-      # Shared library tests that once failed in this build, because they
-      # assumed a smaller card catalog (#1129, #1171).
+      # Shared tests with Eternal branches or past assumptions about a smaller
+      # card catalog (#1129, #1171).
       - name: Check shared library tests with the Eternal catalog
         if: matrix.group == 'eternal'
         run: |
@@ -2041,7 +2042,12 @@ jobs:
             engine::anytarget_planeswalker_tests::anytarget_recipient_scope_matches_catalog_precedence_and_existing_order \
             limited_match_v1::tests::closed_list_v2_rejects_rules_only_reset_outside_foundations \
             spellbench_scorer_v1::tests::ready_record_carries_exactly_the_values_the_bot_pins \
-            spellbench_scorer_v1::tests::ready_record_names_the_v4_identity_and_selection
+            spellbench_scorer_v1::tests::ready_record_names_the_v4_identity_and_selection \
+            engine::tests::copy_departure_order_counts_every_spell_target_kind \
+            priority_action_windows_v1::tests::a_gated_window_with_only_lands_to_tap_is_passed_for_an_action_seat \
+            priority_action_windows_v1::tests::an_inert_board_of_autopay_sources_searches_nothing \
+            priority_action_windows_v1::tests::exhausting_exactly_64_activations_does_not_offer_the_window \
+            sphinx_lore_public_v1::mountain_cost_tests::mountain_sacrifices_publish_the_same_filtered_cost_kind
 
       - name: Check live and archived optional-cost offers in infoset exports
         if: matrix.group == 'eternal' && runner.os == 'Windows'
@@ -2100,8 +2106,12 @@ jobs:
         env:
           RUST_MIN_STACK: "16777216"
         run: |
-          default=$(find lists -name default-library-list.json | sort -V | tail -n 1)
-          limited=$(find lists -name limited-library-list.txt | sort -V | tail -n 1)
+          default=$(find lists -name default-library-list.json 2>/dev/null | sort -V | tail -n 1) || default=
+          limited=$(find lists -name limited-library-list.txt 2>/dev/null | sort -V | tail -n 1) || limited=
+          if [ ! -s "$default" ] || [ ! -s "$limited" ]; then
+            echo "::error::A default or Limited library list is missing or expired. Re-run all jobs."
+            exit 1
+          fi
           python python/tools/run_rust_eternal_lib.py --remaining "$default" "$limited"
 
       - name: Upload the tests that passed in this part
@@ -2121,7 +2131,7 @@ jobs:
           mode: report
 
   # Only the remaining tests need the default and Limited lists. Do not
-  # hold catalog or infoset checks behind the slowest Limited build.
+  # hold named checks behind the slowest Limited build.
   rust-eternal-lib-rest:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, eternal-lib-build, limited-build]

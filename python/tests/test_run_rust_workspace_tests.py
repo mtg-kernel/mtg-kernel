@@ -48,7 +48,7 @@ class WorkspacePartsTests(unittest.TestCase):
         self.assertEqual(workspace.named_targets(metadata), ["--test", "plain", "--bench", "speed"])
 
     def test_only_the_lib_part_selects_the_library_unit_tests(self):
-        self.assertEqual(workspace.PARTS["lib"], ["--lib"])
+        self.assertEqual(workspace.PARTS["lib"], ["--exclude", "mtg-kernel-json", "--lib"])
         self.assertFalse(LIBRARY_TEST_FLAGS & set(workspace.PARTS["targets"]))
 
     def run_part(self, part):
@@ -74,7 +74,8 @@ class WorkspacePartsTests(unittest.TestCase):
 
     def test_the_lib_part_selects_only_the_library(self):
         command = self.run_part("lib")
-        self.assertEqual(command[command.index("--workspace") + 1:], ["--lib", "--no-fail-fast"])
+        self.assertEqual(command[command.index("--workspace") + 1:],
+                         ["--exclude", "mtg-kernel-json", "--lib", "--no-fail-fast"])
 
 
 
@@ -438,7 +439,8 @@ class LibraryRunnerTests(unittest.TestCase):
         self.assertEqual(check[-1], "--no-run")
         self.assertEqual(listing, check[:-1])
         self.assertEqual(listing, part)
-        self.assertEqual(listing[listing.index("--workspace"):], ["--workspace", "--lib"])
+        self.assertEqual(listing[listing.index("--workspace"):],
+                         ["--workspace", "--exclude", "mtg-kernel-json", "--lib"])
         self.assertEqual(listing_env[workspace.LIST_ENV], str(Path("tests.json").resolve()))
         self.assertEqual(json.loads(part_env[workspace.SHARD_ENV]), [3, 4])
         self.assertEqual(part_env[workspace.EXECUTED_ENV], str(Path("executed.json").resolve()))

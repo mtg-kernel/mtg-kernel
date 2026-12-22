@@ -437,14 +437,34 @@ def run_recorded_filter(command: list[str], timeout: int) -> subprocess.Complete
     """Record only passing libtest lines, never filter matches or ignored cases."""
     from run_rust_integration_tests import TEST_LINE
 
-    try:
-        result = subprocess.run(command, cwd=REPO_ROOT / "mtg-kernel", stdout=subprocess.PIPE, timeout=timeout)
-    except subprocess.TimeoutExpired as error:
-        sys.stdout.buffer.write(error.stdout or b"")
-        sys.stdout.buffer.flush()
-        raise
-    sys.stdout.buffer.write(result.stdout)
-    sys.stdout.buffer.flush()
+    # A silent child can block the line reader indefinitely, so enforce the
+    # deadline independently of output. Only this invocation owns the child.
+    sys.stdout.flush()
+    with subprocess.Popen(command, cwd=REPO_ROOT / "mtg-kernel", stdout=subprocess.PIPE) as child:
+        timed_out = False
+
+        def expire():
+            nonlocal timed_out
+            if child.poll() is None:
+                timed_out = True
+                child.kill()
+
+        timer = threading.Timer(timeout, expire)
+        timer.start()
+        lines = []
+        try:
+            for raw in child.stdout:
+                sys.stdout.buffer.write(raw)
+                sys.stdout.buffer.flush()
+                if raw.startswith(b"test "):
+                    lines.append(raw)
+            child.wait()
+        finally:
+            timer.cancel()
+            timer.join()
+        if timed_out:
+            raise subprocess.TimeoutExpired(command, timeout)
+        result = subprocess.CompletedProcess(command, child.returncode, b"".join(lines))
     if not result.returncode:
         with (REPO_ROOT / "executed.txt").open("a", encoding="utf-8") as output:
             for line in result.stdout.decode("utf-8", "replace").splitlines():

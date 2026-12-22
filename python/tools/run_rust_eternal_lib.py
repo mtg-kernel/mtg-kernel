@@ -3,16 +3,18 @@
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import json
 import os
 from pathlib import Path
 import shlex
+import subprocess
 import sys
 import tarfile
 
 from run_rust_integration_tests import MAX_COMMAND, TEST_LINE, command_length
 from run_rust_lib_filters import (
-    DEFAULT_FILTER_TIMEOUT_SECONDS, REPO_ROOT, compiled_names, listed_names,
+    DEFAULT_FILTER_TIMEOUT_SECONDS, KNOWN_FAILURES_PATH, REPO_ROOT, compiled_names, listed_names,
     read_default_library_list, run_recorded_filter,
 )
 
@@ -79,78 +81,126 @@ def selection(runnable: set[str], other: set[str], filters: set[str], known: dic
     return selected
 
 
-def check_known_failures(known: dict) -> None:
-    # Keep exercising each failure. A crash, timeout, empty run or unexpected
-    # failure cannot stand in for libtest reporting this one failed case.
-    passed = []
-    for name, reason in known.items():
-        print(f"Checking known failure {name}: {reason}", flush=True)
-        result = run_recorded_filter([str(BINARY), "--exact", name], DEFAULT_FILTER_TIMEOUT_SECONDS)
-        lines = result.stdout.decode("utf-8", "replace").splitlines()
-        outcomes = [match.groups() for line in lines if (match := TEST_LINE.match(line))]
-        if result.returncode == 0 and outcomes == [(name, "ok")]:
-            passed.append(name)
-        elif result.returncode != 101 or outcomes != [(name, "FAILED")] or not any(
-                line.startswith("test result: FAILED. 0 passed; 1 failed; 0 ignored;") for line in lines):
-            raise ValueError(f"Expected one reported test failure for {name}, got exit {result.returncode}")
-    if passed:
-        raise ValueError(f"These tests pass now. Remove their lines from {KNOWN.name}: {passed}")
-
-
-def run_remaining(default: Path, limited: Path) -> None:
-    limited_names = listed_names(limited.read_text(encoding="utf-8"))
-    if not limited_names:
-        raise ValueError("Empty Limited library list")
-    other = set(read_default_library_list(default)) | set(limited_names)
-    names, ignored = (compiled_names(str(BINARY), DEFAULT_FILTER_TIMEOUT_SECONDS, ignored=value)
-                      for value in (False, True))
-    runnable = set(names) - set(ignored)
-    known = json.loads(KNOWN.read_text(encoding="utf-8"))
-    selected = selection(runnable, other, workflow_filters(WORKFLOW, os.environ["RUNNER_OS"]), known)
-    print(f"Eternal-only: {len(selected)} selected, {len(known)} known failures", flush=True)
-    # Keep each libtest command within the Windows limit, including quoting.
+def batches(selected: list[str]):
+    """Keep each libtest command within the Windows limit, including quoting."""
     prefix = [str(BINARY), "--exact"]
     command = prefix.copy()
     for name in selected:
         if command_length([*prefix, name]) > MAX_COMMAND:
             raise ValueError(f"Test name too long: {name}")
         if command_length([*command, name]) > MAX_COMMAND:
-            run_recorded_filter(command, DEFAULT_FILTER_TIMEOUT_SECONDS).check_returncode()
+            yield command
             command = prefix.copy()
         command.append(name)
-    run_recorded_filter(command, DEFAULT_FILTER_TIMEOUT_SECONDS).check_returncode()
-    check_known_failures(known)
+    if len(command) > len(prefix):
+        yield command
+
+
+def run_selected(selected: list[str], known: dict) -> None:
+    # Every batch and every expected failure gets its own deadline. Never
+    # print a CalledProcessError containing the full command line.
+    failures = []
+
+    def attempt(command, label):
+        try:
+            return run_recorded_filter(command, DEFAULT_FILTER_TIMEOUT_SECONDS)
+        except subprocess.TimeoutExpired:
+            failures.append(f"{label} timed out after {DEFAULT_FILTER_TIMEOUT_SECONDS}s")
+        except OSError as error:
+            failures.append(f"{label} could not run: {error}")
+
+    for index, command in enumerate(batches(selected), 1):
+        label = f"batch {index} (starts with {command[2]})"
+        result = attempt(command, label)
+        if result is not None and result.returncode:
+            failed = [match[1] for line in result.stdout.decode("utf-8", "replace").splitlines()
+                      if (match := TEST_LINE.match(line)) and match[2] == "FAILED"]
+            failures.append(f"{label} exited {result.returncode}, failed tests: {failed[:20]}")
+
+    # Only an explicit single-case libtest failure can satisfy an exception.
+    passed = []
+    for name, reason in known.items():
+        print(f"Checking known failure {name}: {reason}", flush=True)
+        result = attempt([str(BINARY), "--exact", name], name)
+        if result is None:
+            continue
+        lines = result.stdout.decode("utf-8", "replace").splitlines()
+        outcomes = [match.groups() for line in lines if (match := TEST_LINE.match(line))]
+        if result.returncode == 0 and outcomes == [(name, "ok")]:
+            passed.append(name)
+        elif result.returncode != 101 or outcomes != [(name, "FAILED")] or not any(
+                line.startswith("test result: FAILED. 0 passed; 1 failed; 0 ignored;") for line in lines):
+            failures.append(f"Expected one reported test failure for {name}, got exit {result.returncode}")
+    if passed:
+        failures.append(f"These tests pass now. Remove their lines from {KNOWN.name}: {passed}")
+    if failures:
+        raise ValueError("Eternal library failures:\n" + "\n".join(failures))
+
+
+def covered_elsewhere(default: Path, limited: Path) -> set[str]:
+    limited_names = listed_names(limited.read_text(encoding="utf-8"))
+    if not limited_names:
+        raise ValueError("Empty Limited library list")
+    skipped = json.loads(KNOWN_FAILURES_PATH.read_text(encoding="utf-8"))
+    prefixes = tuple(skipped.get("excluded_prefixes", {}))
+    covered = {name for name in limited_names if not name.startswith(prefixes)}
+    return set(read_default_library_list(default)) | (covered - set(skipped["cases"]))
+
+
+def run_remaining(default: Path, limited: Path) -> None:
+    other = covered_elsewhere(default, limited)
+    names, ignored = (compiled_names(str(BINARY), DEFAULT_FILTER_TIMEOUT_SECONDS, ignored=value)
+                      for value in (False, True))
+    runnable = set(names) - set(ignored)
+    known = json.loads(KNOWN.read_text(encoding="utf-8"))
+    selected = selection(runnable, other, workflow_filters(WORKFLOW, os.environ["RUNNER_OS"]), known)
+    print(f"Eternal-only: {len(selected)} selected, {len(known)} known failures", flush=True)
+    run_selected(selected, known)
     Path("other.json").write_text(json.dumps(sorted(other & runnable)))
 
 
 def check(listed: dict, other: set[str], named: set[str], extra: list[str], known: dict, system: str) -> None:
     runnable = set(listed["listed"]) - set(listed["ignored"])
     filters = workflow_filters(WORKFLOW, system)
-    expected = selection(runnable, other, filters, known)
-    missing = runnable - other - named - set(extra) - known.keys()
-    if missing:
-        raise ValueError(f"{len(missing)} Eternal tests ran nowhere: {sorted(missing)[:20]}")
+    expected = set(selection(runnable, other, filters, known))
     expected_named = {name for name in runnable if any(f in name for f in filters)}
-    if sorted(extra) != expected or named != expected_named:
-        raise ValueError("Duplicate, unexpected or missing Eternal tests in the parts")
+    counts = Counter(extra)
+    actual = set(counts)
+    # Original named filters intentionally overlap. The extra cases must
+    # run exactly once and never duplicate a named check.
+    problems = {
+        "ran nowhere": runnable - other - named - actual - known.keys(),
+        "missing named": expected_named - named,
+        "unexpected named": named - expected_named,
+        "missing extra": expected - actual,
+        "unexpected extra": actual - expected,
+        "duplicate": (actual & named) | {name for name, count in counts.items() if count > 1},
+    }
+    if any(problems.values()):
+        raise ValueError("\n".join(f"{label} ({len(names)}): {sorted(names)[:20]}"
+                                   for label, names in problems.items() if names))
     print(f"Eternal library: {len(runnable)} runnable, {len(named)} named, {len(extra)} additional, "
           f"{len(known)} known failures, {len(listed['ignored'])} ignored")
 
 
 def latest(root: Path, group: str) -> Path:
     # Artifact directories keep earlier attempts on partial reruns.
-    return max(root.glob(f"*-{group}-[0-9]*"), key=lambda path: int(path.name.rsplit("-", 1)[1]))
+    newest = max(root.glob(f"*-{group}-[0-9]*"), key=lambda path: int(path.name.rsplit("-", 1)[1]), default=None)
+    if newest is None:
+        raise ValueError(f"The {group} record is missing or expired. Re-run all jobs.")
+    return newest
 
 
 def inventory(root: Path, system: str) -> None:
-    listed = json.loads((latest(root, "build") / "listed.json").read_text())
-    rest = latest(root, "eternal-rest")
-    groups = ["eternal", "eternal-infoset"] if system == "Linux" else ["eternal"]
-    named = {name for group in groups
-             for name in (latest(root, group) / "executed.txt").read_text(encoding="utf-8").splitlines()}
-    check(listed, set(json.loads((rest / "other.json").read_text())), named,
-          (rest / "executed.txt").read_text(encoding="utf-8").splitlines(),
-          json.loads(KNOWN.read_text(encoding="utf-8")), system)
+    try:
+        listed = json.loads((latest(root, "build") / "listed.json").read_text())
+        rest = latest(root, "eternal-rest")
+        named = (latest(root, "eternal") / "executed.txt").read_text(encoding="utf-8").splitlines()
+        other = json.loads((rest / "other.json").read_text())
+        extra = (rest / "executed.txt").read_text(encoding="utf-8").splitlines()
+    except FileNotFoundError as error:
+        raise ValueError(f"Missing Eternal library record {error.filename}. Re-run all jobs.") from error
+    check(listed, set(other), set(named), extra, json.loads(KNOWN.read_text(encoding="utf-8")), system)
 
 
 if __name__ == "__main__":
@@ -160,9 +210,12 @@ if __name__ == "__main__":
     mode.add_argument("--remaining", nargs=2, type=Path, metavar=("DEFAULT", "LIMITED"))
     mode.add_argument("--inventory", choices=("Linux", "Windows"))
     args = parser.parse_args()
-    if args.package:
-        package(args.package)
-    elif args.remaining:
-        run_remaining(*args.remaining)
-    else:
-        inventory(Path("records"), args.inventory)
+    try:
+        if args.package:
+            package(args.package)
+        elif args.remaining:
+            run_remaining(*args.remaining)
+        else:
+            inventory(Path("records"), args.inventory)
+    except ValueError as error:
+        sys.exit(str(error))

@@ -3,9 +3,10 @@
 import io
 import json
 from pathlib import Path
-from subprocess import CompletedProcess
+from subprocess import CompletedProcess, TimeoutExpired
 import sys
 import tempfile
+import threading
 import unittest
 from unittest.mock import patch
 
@@ -71,15 +72,90 @@ class EternalLibraryTests(unittest.TestCase):
                 self.assertEqual(run.call_args.args[0][-2:], ["--run", str(binary.resolve())])
                 self.assertEqual(run.call_args.kwargs["cwd"], runner.REPO_ROOT / "mtg-kernel")
 
-    def test_receipt_uses_libtest_results_and_preserves_output_and_timeout(self):
-        data = b"test good ... ok\ntest manual ... ignored\ntest expected - should panic ... ok\n"
+    def test_receipt_streams_each_line_and_records_only_passes(self):
+        data = b"test good ... ok\nprogress\ntest manual ... ignored\ntest expected - should panic ... ok\n"
+
+        def lines():
+            seen = b""
+            for raw in data.splitlines(keepends=True):
+                yield raw
+                seen += raw
+                self.assertEqual(out.buffer.getvalue(), seen)
+
         with tempfile.TemporaryDirectory() as directory, patch.object(runner, "REPO_ROOT", Path(directory)), \
-                patch.object(runner.subprocess, "run", return_value=CompletedProcess([], 0, data)) as run, \
+                patch.object(runner.subprocess, "Popen") as spawn, \
                 patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO())) as out:
+            child = spawn.return_value.__enter__.return_value
+            child.stdout, child.returncode = lines(), 0
             runner.run_recorded_filter(["binary", "test"], 37)
-            self.assertEqual(run.call_args.kwargs["timeout"], 37)
-            self.assertEqual(out.buffer.getvalue(), data)
+            self.assertEqual(spawn.call_args.kwargs["cwd"], Path(directory) / "mtg-kernel")
             self.assertEqual((Path(directory) / "executed.txt").read_text().splitlines(), ["good", "expected"])
+
+    def test_timeout_interrupts_a_silent_reader_and_never_publishes_a_partial_record(self):
+        killed = threading.Event()
+
+        def stalled():
+            yield b"test one ... ok\n"
+            self.assertTrue(killed.wait(2))
+
+        with tempfile.TemporaryDirectory() as directory, patch.object(runner, "REPO_ROOT", Path(directory)), \
+                patch.object(runner.subprocess, "Popen") as spawn, \
+                patch.object(sys, "stdout", io.TextIOWrapper(io.BytesIO())) as out:
+            child = spawn.return_value.__enter__.return_value
+            child.stdout, child.poll.return_value, child.kill.side_effect = stalled(), None, killed.set
+            with self.assertRaises(TimeoutExpired):
+                runner.run_recorded_filter(["binary"], 0.01)
+            self.assertEqual(out.buffer.getvalue(), b"test one ... ok\n")
+            child.kill.assert_called_once()
+            child.wait.assert_called_once()
+            self.assertFalse((Path(directory) / "executed.txt").exists())
+
+    def test_limited_exceptions_must_run_under_eternal(self):
+        with tempfile.TemporaryDirectory() as directory, \
+                patch.object(eternal, "KNOWN_FAILURES_PATH", Path(directory) / "skips.json"), \
+                patch.object(eternal, "read_default_library_list", return_value=["common"]):
+            limited = Path(directory) / "list"
+            limited.write_text("limited: test\nnew::case: test\ncommon: test\n\n3 tests, 0 benchmarks\n")
+            eternal.KNOWN_FAILURES_PATH.write_text(json.dumps({"cases": ["new::case"]}))
+            other = eternal.covered_elsewhere(Path(directory) / "default", limited)
+            self.assertEqual(other, self.other)
+            self.assertEqual(eternal.selection(self.names, other, self.filters, self.known), ["new::case"])
+            with self.assertRaisesRegex(ValueError, "ran nowhere.*new::case"):
+                eternal.check(self.listed, other, {"card_def::named"}, [], self.known, "Linux")
+
+    def test_all_batches_and_expected_failures_run_after_failure_and_timeout(self):
+        results = [CompletedProcess([], 101, b"test first ... FAILED\n"), TimeoutExpired([], 1800),
+                   CompletedProcess([], 0, b"test third ... ok\n"), CompletedProcess([], 1, b""),
+                   CompletedProcess([], 0, b"test repaired ... ok\n")]
+        limit = eternal.command_length([str(eternal.BINARY), "--exact", "second"])
+        with patch.object(eternal, "MAX_COMMAND", limit), \
+                patch.object(eternal, "run_recorded_filter", side_effect=results) as run, \
+                self.assertRaises(ValueError) as error:
+            eternal.run_selected(["first", "second", "third"], {**self.known, "repaired": "was broken"})
+        self.assertEqual([call.args[0][2:] for call in run.call_args_list],
+                         [["first"], ["second"], ["third"], ["broken"], ["repaired"]])
+        for marker in ("first", "second", "timed out", "broken", "repaired", "pass now"):
+            self.assertIn(marker, str(error.exception))
+        self.assertNotIn("third", str(error.exception))
+
+    def test_inventory_names_and_limits_each_discrepancy(self):
+        extras = ["new::case"] * 2 + [f"wrong{i:02}" for i in range(25)]
+        with self.assertRaises(ValueError) as error:
+            eternal.check(self.listed, self.other, {"wrong_named"}, extras, self.known, "Linux")
+        message = str(error.exception)
+        for marker in ("missing named (1): ['card_def::named']", "unexpected named (1): ['wrong_named']",
+                       "duplicate (1): ['new::case']", "unexpected extra (25)", "wrong19"):
+            self.assertIn(marker, message)
+        self.assertNotIn("wrong20", message)
+
+    def test_expired_record_or_missing_file_requests_full_rerun(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            with self.assertRaisesRegex(ValueError, "build record.*Re-run all jobs"):
+                eternal.inventory(root, "Linux")
+            (root / "record-build-1").mkdir()
+            with self.assertRaisesRegex(ValueError, "listed.json.*Re-run all jobs"):
+                eternal.inventory(root, "Linux")
 
     def test_existing_named_checks_remain_required_even_when_the_default_job_runs_them(self):
         with self.assertRaisesRegex(ValueError, "missing"):
@@ -88,19 +164,19 @@ class EternalLibraryTests(unittest.TestCase):
     def test_known_failure_must_actually_fail_not_crash_or_disappear(self):
         failed = b"test broken ... FAILED\n" + b"test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured"
         with patch.object(eternal, "run_recorded_filter", return_value=CompletedProcess([], 101, failed)) as run:
-            eternal.check_known_failures(self.known)
+            eternal.run_selected([], self.known)
             run.assert_called_once_with([str(eternal.BINARY), "--exact", "broken"], 1800)
         for code, output in [(101, b""), (1, failed), (0, b"running 0 tests"), (101, failed.replace(b"broken", b"x"))]:
             with self.subTest(code=code), patch.object(eternal, "run_recorded_filter",
                                                        return_value=CompletedProcess([], code, output)), \
                     self.assertRaisesRegex(ValueError, "one reported test failure"):
-                eternal.check_known_failures(self.known)
+                eternal.run_selected([], self.known)
 
     def test_passing_known_failure_requests_removal(self):
         result = CompletedProcess([], 0, b"test broken ... ok\n")
         with patch.object(eternal, "run_recorded_filter", return_value=result), \
                 self.assertRaisesRegex(ValueError, r"pass now.*Remove.*rust_eternal_only_known_failures.json.*broken"):
-            eternal.check_known_failures(self.known)
+            eternal.run_selected([], self.known)
 
     def test_partial_retry_takes_each_parts_latest_attempt(self):
         with tempfile.TemporaryDirectory() as directory, patch.object(eternal, "KNOWN", Path(directory) / "known"):
@@ -108,9 +184,8 @@ class EternalLibraryTests(unittest.TestCase):
             eternal.KNOWN.write_text(json.dumps(self.known))
             for name, contents in {
                 "build-1": {"listed.json": json.dumps(self.listed)},
-                "eternal-1": {"executed.txt": "card_def::named\n"},
-                "eternal-infoset-2": {"executed.txt": "stale\n"},
-                "eternal-infoset-10": {"executed.txt": "card_def::named\n"},
+                "eternal-2": {"executed.txt": "stale\n"},
+                "eternal-10": {"executed.txt": "card_def::named\n"},
                 "eternal-rest-3": {"executed.txt": "new::case\n", "other.json": json.dumps(sorted(self.other))},
             }.items():
                 part = root / ("record-" + name)

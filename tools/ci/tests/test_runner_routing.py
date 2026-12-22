@@ -784,11 +784,14 @@ class MatrixTests(unittest.TestCase):
             expected = next(line for line in integration.splitlines() if line.startswith(key))
             for block in (build, parts, rest, inventory):
                 self.assertIn(expected, block)
-        self.assertEqual(matrix_groups(parts), ["eternal-infoset", "eternal"])
+        self.assertEqual(matrix_groups(parts), ["eternal"])
         self.assertEqual(matrix_groups(rest), ["eternal-rest"])
         self.assertIn("steps: &eternal-steps", parts)
         self.assertIn("steps: *eternal-steps", rest)
-        self.assertIn("          - os: windows-2025\n            group: eternal-infoset", parts)
+        self.assertNotIn("        exclude:", parts)
+        self.assertIn("Check infoset exports with the Eternal catalog\n"
+                      "        if: matrix.group == 'eternal' && runner.os == 'Linux'", parts)
+        self.assertIn("The Eternal test archive is missing or expired. Re-run all jobs.", parts)
         self.assertIn("needs: [detect-changes, eternal-lib-build]", parts)
         self.assertIn("needs: [detect-changes, eternal-lib-build, limited-build]", rest)
         self.assertIn("needs: [detect-changes, eternal-lib-build, rust-eternal-lib-parts, rust-eternal-lib-rest]", inventory)
