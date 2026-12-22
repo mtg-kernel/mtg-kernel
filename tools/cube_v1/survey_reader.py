@@ -354,7 +354,7 @@ def cards(stop, lookup):
                                 name=names[0], live_name=names[1])
                 same(row, expected, "cards", "reference")
                 found.update(names)
-                complete &= None not in names
+                complete &= names[0] is not None
     check(next(refs, sentinel) is sentinel, "cards", "extra reference")
     found.discard(None)
     check(stop["cards"] == sorted(found) and (not stop["cards_complete"] or complete), "cards", "card list")
@@ -575,7 +575,7 @@ class Run:
         if self.rules["classes"][kind] == "void":
             self.reason("void_class", f"{kind} at index {stop['index']}")
         sources = (stop[field].get("source") for field in ("last_applied", "last_sourced"))
-        if not stop["cards_complete"] or any(src and None in (src["name"], src["live_name"]) for src in sources):
+        if not stop["cards_complete"] or any(src and src["name"] is None for src in sources):
             self.reason("cards_incomplete", f"index {stop['index']}")
         if stop["last_applied"] == UNKNOWN:
             self.reason("last_unknown", f"index {stop['index']}")

@@ -372,9 +372,9 @@ class ReaderTests(unittest.TestCase):
         run = synth.Run(self.root, kinds=("refusal_encoding",))
         stop = run.stops[0]
         src = stop["last_sourced"]["source"]
-        for key in ("name", "live_name"):
+        for key, codes in (("live_name", []), ("name", ["cards_incomplete"])):
             saved, src[key] = src[key], None
-            self.check_runs([run], ["cards_incomplete"])
+            self.check_runs([run], codes)
             src[key] = saved
         stop["cards_complete"] = False
         self.check_runs([run], ["cards_incomplete"])
@@ -383,6 +383,23 @@ class ReaderTests(unittest.TestCase):
         self.check_runs([run], ["cards_incomplete"])
         stop["refs"].pop(0)
         self.check_runs([run], ["cards"])
+
+    def test_departed_objects_still_name_the_card(self):
+        runs = self.batch(kinds=("terminal_halted",), steps=3)
+        for run in runs:
+            stop = run.stops[0]
+            for ref in stop["refs"]:
+                ref["live_name"] = None
+            stop["cards"] = sorted({ref["name"] for ref in stop["refs"]})
+            for field in ("last_applied", "last_sourced"):
+                stop[field]["source"]["live_name"] = None
+        names = self.check_runs(runs, mode="survey")["names"]
+        final = runs[-1]
+        source = dict(name=final.names[final.a], on_list=True, games=[1004])
+        self.assertEqual(names["last_applied"], [source])
+        self.assertEqual(names["last_sourced"], [source])
+        self.assertEqual(names["cards"], [dict(name=name, on_list=True, games=[1004])
+                                          for name in final.stops[0]["cards"]])
 
     def test_reused_permit_and_readable_summary(self):
         runs = self.batch()
