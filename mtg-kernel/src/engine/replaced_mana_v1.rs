@@ -671,9 +671,22 @@ impl Tap {
         } else {
             crate::eternal_pauper_e6b_v1::tap_bonus(state, source, printed)
         };
-        pool.into_iter()
+        if pool
+            .into_iter()
             .zip(bonus)
             .all(|(n, extra)| n + extra <= cap)
+        {
+            return true;
+        }
+        // Like `mana_payment_with_room`: paying with the full color can make
+        // the room that the usual payment doesn't (#1661).
+        if self.mana_cost.generic == 0 || !self.mana_cost.pips.is_empty() {
+            return false;
+        }
+        let mut incoming = bonus;
+        incoming[production.0.pool_index()] += production.1;
+        let floating = state.players[player.index()].mana_pool;
+        mana::pay_generic_with_room(self.mana_cost.generic, floating, incoming).is_some()
     }
 }
 
@@ -688,7 +701,7 @@ impl Replacement {
         self == Self::Contamination || multiple
     }
 
-    fn output(self) -> ManaColor {
+    pub(super) fn output(self) -> ManaColor {
         match self {
             Self::Contamination => ManaColor::B,
             Self::DampingSphere => ManaColor::C,
