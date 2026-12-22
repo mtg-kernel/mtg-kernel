@@ -150,6 +150,40 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(plan.simulated_wall(["y", "z1", "z2"], weights(slow, 1), threads=2), 10)
 
 
+class LockTests(unittest.TestCase):
+    LOCKED = frozenset({"held_one", "held_two"})
+
+    def test_tests_that_take_the_lock_run_one_at_a_time_and_keep_their_thread(self):
+        table = {"a::held_one": 10, "a::held_two": 10, "b::free": 10}
+        self.assertEqual(plan.simulated_wall(table, weights(table), threads=3), 10)
+        self.assertEqual(plan.simulated_wall(table, weights(table), threads=3, locked=self.LOCKED), 20)
+        # The second one waits on the only other thread, so the free test starts after the first.
+        self.assertEqual(plan.simulated_wall(table, weights(table), threads=2, locked=self.LOCKED), 20)
+        table["b::free"] = 15
+        self.assertEqual(plan.simulated_wall(table, weights(table), threads=2, locked=self.LOCKED), 25)
+
+    def test_the_plan_puts_them_into_different_parts(self):
+        tests = ["a::held_one", "b::held_two", "c::free", "d::free"]
+        filters, walls = plan.plan_parts(tests, 2, weights({}, 10), threads=2, locked=self.LOCKED)
+        assert_parts(self, filters, tests)
+        self.assertEqual(walls, [10, 10])
+        for part in filters:
+            self.assertEqual(len({"a::held_one", "b::held_two"} & set(plan.selected_by(part, tests))), 1)
+
+    def test_they_are_found_in_the_sources_by_the_function_around_the_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            source = Path(directory)
+            (source / "deep").mkdir()
+            (source / "lock.rs").write_text(f"pub(crate) fn {plan.LOCK_CALL} -> Guard {{\n}}\n")
+            (source / "deep" / "user.rs").write_text(
+                "mod tests {\n    fn before() {}\n    #[test]\n    fn held_one() {\n"
+                f"        fn inner() {{}}\n        let _lock = crate::lock::{plan.LOCK_CALL};\n    }}\n"
+                "    #[test]\n    fn free() {}\n}\n")
+            self.assertEqual(plan.locked_tests(source), {"held_one"})
+        # The real library: a renamed lock would otherwise be lost here without a trace.
+        self.assertIn("population_pool_search_slot_is_deterministic_and_records_identity_v1", plan.locked_tests())
+
+
 class PartitionTests(unittest.TestCase):
     TESTS = ["a::one", "a::two", "b::one"]
 
@@ -185,6 +219,23 @@ class SecondsFromLogTests(unittest.TestCase):
     def test_a_wrong_thread_count_is_refused(self):
         with self.assertRaisesRegex(ValueError, "does not fit 3 test threads"):
             plan.seconds_from_log(log(self.LINES), threads=3)
+
+    def test_waiting_for_the_lock_is_not_a_tests_own_time(self):
+        # All start at 0 on four threads. b holds the lock until 10 s, then a until 70 s, then c until 80 s.
+        lines = [(0, 5, "test d ... ok"), (0, 10, "test b ... ok"), (1, 10, "test a ... ok"), (1, 20, "test c ... ok")]
+        self.assertEqual(plan.seconds_from_log(log(lines)), {"a": 70, "b": 10, "c": 80, "d": 5})
+        self.assertEqual(plan.seconds_from_log(log(lines), locked=frozenset("abc")), {"a": 60, "b": 10, "c": 10, "d": 5})
+
+    def test_one_late_line_among_many_is_forgiven(self):
+        # Ten tests run for 90 s, each on its own thread. The last one starts when `a`, of 5 s, is done, but
+        # the line of `a` reaches the log 7 s late.
+        names = [f"b{index}" for index in range(10)]
+        lines = ([(0, 12, "test a ... ok")]
+                 + [(1, 0, f"test {name} has been running for over 60 seconds") for name in names]
+                 + [(1, 5, "test c has been running for over 60 seconds")]
+                 + [(1, 30, f"test {name} ... ok") for name in names] + [(1, 35, "test c ... ok")])
+        self.assertEqual(plan.seconds_from_log(log(lines), threads=11),
+                         {"a": 12, **dict.fromkeys(names, 90), "c": 90})
 
     def test_colour_codes_and_a_second_process_are_ignored(self):
         lines = log(self.LINES)
@@ -250,8 +301,9 @@ class TableTests(unittest.TestCase):
         self.assertEqual(table["threads"], plan.THREADS)
         for system in ("Linux", "Windows"):
             weight = plan.load_weights(system)
-            # The longest test on Windows (about 10 minutes), which the plan gives a part of its own there.
-            self.assertGreater(weight("infoset_v1::harness::l13_over_the_ac1_engine_families"), 300)
+            # One of the longest tests on Windows.
+            self.assertGreater(weight(
+                "native_trainer_v1::tests::population_pool_search_slot_is_deterministic_and_records_identity_v1"), 60)
             self.assertLess(weight("an::unrecorded::test"), 1)
 
 
