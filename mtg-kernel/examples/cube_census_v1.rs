@@ -21,9 +21,14 @@
 //! Full cube cards whose colors lie inside that pair (colorless included) and
 //! that the other seat of the game does not hold; nonbasic lands are drawn
 //! from all Full cube lands; the rest are basics of the two colors.
+//!
+//! A deal is a function of `--seed` and the game's index. Neither may be a
+//! number reserved for the Cube survey, and one run has at most 100,000 games
+//! (`cube_seed_guard_v1`).
 mtg_kernel::fast_global_allocator!();
 
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
+use mtg_kernel::cube_seed_guard_v1::CUBE_SEED_LOCK_V1;
 use mtg_kernel::current_tree_learner_v2::ModelV2;
 use mtg_kernel::ids::PlayerId;
 use mtg_kernel::limited_session_v1::LimitedJsonlServerV1;
@@ -756,6 +761,11 @@ fn main() {
     let first: u64 = arg(&args, "--first-game").map_or(0, |v| v.parse().unwrap());
     let seed: u64 = arg(&args, "--seed").map_or(20261119, |v| v.parse().unwrap());
     let workers: usize = arg(&args, "--workers").map_or(1, |v| v.parse().unwrap());
+    for (name, from, count) in [("--seed", seed, 1), ("--first-game", first, games.max(1))] {
+        if let Err(error) = CUBE_SEED_LOCK_V1.admit_open(from, count) {
+            panic!("{name}: {error}");
+        }
+    }
     let caps = Caps {
         max_decisions: arg(&args, "--max-decisions").map_or(8000, |v| v.parse().unwrap()),
         max_seconds: arg(&args, "--max-seconds").map_or(300.0, |v| v.parse().unwrap()),

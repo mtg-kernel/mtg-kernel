@@ -32,6 +32,9 @@ READ_MODULES = {"fileinput", "linecache"}
 
 # (file, function, call, count, reason)
 ALLOWED = (
+    ("survey_common.py", "input_stream", ".open", 1, "Binary survey inputs and streams after a regular-file lstat check"),
+    ("survey_common.py", "output_stream", ".open", 1, "Exclusive binary creation of decks and verdict only"),
+    ("survey_reader.py", "manifest", ".iterdir", 1, "List the run after directory lstat and require exactly seven regular files"),
     # The read path itself.
     ("pod_record.py", "read_regular", ".read_bytes", 1,
      "read_regular itself: the bytes, after require_regular shows a regular file by its own metadata"),
