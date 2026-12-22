@@ -4,7 +4,7 @@
 use super::*;
 use crate::engine::CastMode;
 use crate::policy_observation_v6::tests::put;
-use crate::state::{FaceDownPaidV1, ObjectLinkV4, PaidCostRefV4, Step};
+use crate::state::{FaceDownPaidV1, PaidCostRefV4, Step};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
@@ -379,16 +379,23 @@ fn issue1622_a_returned_face_down_permanent_is_not_marked() {
     }
 }
 
-/// Agatha's Soul Cauldron exiles `card` and lends its ability to `host`, which
-/// gets a +1/+1 counter.
+/// `card` is in the graveyard. Agatha's Soul Cauldron exiles it and lends its
+/// ability to `host`, which gets the +1/+1 counter from the Cauldron's trigger.
 fn lend(state: &mut GameState, cauldron: ObjectId, card: ObjectId, host: ObjectId) {
-    propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
-    let link = ObjectLinkV4 {
-        object: cauldron,
-        zone_change_count: state.objects.get(cauldron).zone_change_count,
-    };
-    state.objects.get_mut(card).v4.exiled_by = Some(link);
-    state.objects.get_mut(host).counters.plus1_plus1 = 1;
+    propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Graveyard));
+    advance_until_decision(state);
+    act(state, Action::ActivateAbility(cauldron, 0)).unwrap();
+    let mut targets = [card, host].map(Target::Object).into_iter();
+    drive(state, |state, decision| match decision {
+        Decision::ChooseTargets { .. } => targets.next().map(Action::ChooseTarget),
+        Decision::ChooseEffectTargets { .. } => targets.next().map(Action::ChooseEffectTarget),
+        Decision::CastSpellOrPass { .. } if state.stack.is_empty() => None,
+        Decision::CastSpellOrPass { .. } => Some(Action::Pass),
+        other => panic!("unexpected choice: {other:?}"),
+    });
+    assert!(state.stack.is_empty());
+    assert_eq!(state.objects.get(card).zone, Zone::Exile);
+    assert_eq!(state.objects.get(host).counters.plus1_plus1, 1);
 }
 
 /// The ability that `host` can activate. If there are more, it is the last one,
