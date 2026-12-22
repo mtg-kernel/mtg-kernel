@@ -16566,16 +16566,11 @@ pub(crate) fn frozen_stack_source_ref(
     let historical = state.objects.try_get(item.source).ok_or_else(|| {
         RlContractError("ability stack source references an unknown arena object".to_string())
     })?;
-    // A copy that left the battlefield (Phyrexian Metamorph) is its own
-    // card again; its copied definition stays recorded for the incarnation.
+    // A copy that left the battlefield (Phyrexian Metamorph, or a creature
+    // with Assimilation Aegis) is its own card again; its copied definition
+    // stays recorded for the incarnation.
     let same_card = historical.card_def == card_def
-        || (cfg!(feature = "eternal-fixtures")
-            && crate::standard_cards_v1::had_card_def(
-                state,
-                item.source,
-                zone_change_count,
-                card_def,
-            ));
+        || crate::standard_cards_v1::had_card_def(state, item.source, zone_change_count, card_def);
     let sampled_face = item.v4.ability_source_contract.and_then(|contract| {
         state
             .sampled_history_v1
@@ -16658,13 +16653,12 @@ pub(crate) fn frozen_stack_target_refs(
                         crate::sampled_history_v1::object_target_face(state, item, slot, contract);
                     let same_card = historical.card_def == card_def
                         || sampled_face.is_some()
-                        || (cfg!(feature = "eternal-fixtures")
-                            && crate::standard_cards_v1::had_card_def(
-                                state,
-                                object,
-                                zone_change_count,
-                                card_def,
-                            ));
+                        || crate::standard_cards_v1::had_card_def(
+                            state,
+                            object,
+                            zone_change_count,
+                            card_def,
+                        );
                     if !same_card || historical.owner != owner {
                         return Err(RlContractError(
                             "stack target contract changed stable arena identity".to_string(),

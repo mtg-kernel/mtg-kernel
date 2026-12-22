@@ -327,3 +327,166 @@ fn an_aborted_face_down_announcement_does_not_reveal_the_returned_hand_card() {
         .unwrap()
         .contains("Flourishing Bloom-Kin"));
 }
+
+/// Passes priority until `stop` holds and `player` has priority.
+fn pass_until(state: &mut GameState, player: PlayerId, stop: impl Fn(&GameState) -> bool) {
+    for _ in 0..20 {
+        match next(state) {
+            Decision::CastSpellOrPass { player: asked, .. } if asked == player && stop(state) => {
+                return
+            }
+            Decision::CastSpellOrPass { .. } => {
+                crate::issue_v1::step(state, Action::Pass).unwrap();
+            }
+            other => panic!("unexpected choice: {other:?}"),
+        }
+    }
+    panic!("{player:?} never got priority there");
+}
+
+/// Llanowar Elves of `me`, a copy of Tolarian Terror through Assimilation
+/// Aegis. Exiling the opponent's Terror costs `me` its ward {2}.
+fn elves_as_terror(me: PlayerId, public_shroud: bool) -> (GameState, ObjectId) {
+    let mut state = ready();
+    state.active_player = me;
+    state.priority_player = me;
+    if public_shroud {
+        mtg_kernel::rl::enable_public_shroud_v1(&mut state);
+    }
+    let elves = put(&mut state, me, "Llanowar Elves", Zone::Battlefield);
+    let terror = put(
+        &mut state,
+        me.opponent(),
+        "Tolarian Terror",
+        Zone::Battlefield,
+    );
+    let aegis = put(&mut state, me, "Assimilation Aegis", Zone::Hand);
+    add_mana(&mut state, me, &[ManaColor::W, ManaColor::U], 1);
+    cast(&mut state, aegis, &[]);
+    add_mana(&mut state, me, &[], 2);
+    while let Some(decision) = settle(&mut state) {
+        let action = match decision {
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(terror)),
+            Decision::ChooseEffectBoolean { .. } => Action::ChooseEffectBoolean(true),
+            other => panic!("unexpected choice: {other:?}"),
+        };
+        crate::issue_v1::step(&mut state, action).unwrap();
+    }
+    assert_eq!(state.objects.get(terror).zone, Zone::Exile);
+
+    add_mana(&mut state, me, &[ManaColor::W, ManaColor::W], 0);
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
+    while let Some(decision) = settle(&mut state) {
+        assert!(
+            matches!(decision, Decision::ChooseTargets { .. }),
+            "{decision:?}"
+        );
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(elves))).unwrap();
+    }
+    assert_eq!(state.objects.get(elves).name, "Tolarian Terror");
+    state.players[me.index()].mana_pool = Default::default();
+    (state, elves)
+}
+
+/// What `payer` sees at their decision: the observation, and their answers as
+/// each public function records them.
+fn seen_by(state: &GameState, payer: PlayerId) -> (serde_json::Value, Vec<serde_json::Value>) {
+    use mtg_kernel::policy_surface_v5::{PolicyDecisionV5, PolicySurfaceV5};
+    use mtg_kernel::rl;
+
+    let mut state = state.clone();
+    let mut surface = PolicySurfaceV5::new_with_engine_priority_v1();
+    let decision = surface.next_decision(&mut state).unwrap();
+    assert_eq!(decision.actor(&state), Some(payer));
+    let PolicyDecisionV5::Surface(shown) = &decision else {
+        panic!("unexpected decision: {decision:?}");
+    };
+    let mut records: Vec<_> = rl::policy_legal_action_candidates_v5(&decision, &surface, &state)
+        .unwrap()
+        .iter()
+        .chain(&rl::legal_action_candidates_v5(&decision, &state).unwrap())
+        .map(|answer| serde_json::to_value(&answer.record).unwrap())
+        .collect();
+    records.extend(
+        rl::legal_action_candidates_v1(shown, &state)
+            .unwrap()
+            .iter()
+            .map(|answer| serde_json::to_value(&answer.record).unwrap()),
+    );
+    let view = rl::observe_policy_v5(&state, &surface, payer, 0, 0, 0, 1).unwrap();
+    (serde_json::to_value(&view).unwrap(), records)
+}
+
+/// The Elves' ward {2} waits when Snap returns them, which ends the copy. The
+/// ward and the Bolt still name them as that permanent, and the opponent may
+/// pay.
+#[test]
+fn issue1604_a_ward_payment_is_offered_after_the_aegis_copy_ended() {
+    for me in [PlayerId::P0, PlayerId::P1] {
+        for public_shroud in [true, false] {
+            let at = format!("{me:?}, public shroud {public_shroud}");
+            let payer = me.opponent();
+            let (mut state, elves) = elves_as_terror(me, public_shroud);
+            let seat = |player| if player == PlayerId::P0 { "p0" } else { "p1" };
+            let shown = serde_json::json!({
+                "arena_id": elves.0,
+                "card_db_id": card_id_by_name("Llanowar Elves").unwrap(),
+                "owner": seat(me),
+                "controller": seat(me),
+                "zone": "battlefield",
+                "zone_change_count": state.objects.get(elves).zone_change_count,
+            });
+
+            pass_until(&mut state, payer, |_| true);
+            let bolt = put(&mut state, payer, "Lightning Bolt", Zone::Hand);
+            add_mana(&mut state, payer, &[ManaColor::R], 2);
+            cast(&mut state, bolt, &[Target::Object(elves)]);
+            pass_until(&mut state, me, |state| state.stack.len() == 2);
+            let snap = put(&mut state, me, "Snap", Zone::Hand);
+            add_mana(&mut state, me, &[ManaColor::U], 1);
+            cast(&mut state, snap, &[Target::Object(elves)]);
+            pass_until(&mut state, payer, |state| {
+                state.objects.get(snap).zone == Zone::Graveyard
+            });
+            assert_eq!(state.objects.get(elves).zone, Zone::Hand);
+            assert_eq!(state.objects.get(elves).name, "Llanowar Elves");
+
+            let mut asked = state.clone();
+            let decision = settle(&mut asked);
+            assert!(
+                matches!(decision, Some(Decision::ChooseEffectBoolean { player, .. }) if player == payer),
+                "{at}: {decision:?}"
+            );
+            for (position, waiting) in [(&state, true), (&asked, false)] {
+                let reloaded: GameState =
+                    serde_json::from_slice(&serde_json::to_vec(position).unwrap()).unwrap();
+                let (view, records) = seen_by(position, payer);
+                assert_eq!(
+                    seen_by(&reloaded, payer),
+                    (view.clone(), records.clone()),
+                    "{at}"
+                );
+                let stack = &view["projection"]["stack"];
+                assert_eq!(stack[0]["targets"][0]["object"], shown, "{at}");
+                if waiting {
+                    assert_eq!(stack[1]["source"], shown, "{at}");
+                    continue;
+                }
+                // Two answers, from each of the three functions.
+                assert_eq!(records.len(), 6, "{at}: {records:?}");
+                for record in &records {
+                    assert_eq!(record["semantic"]["source"], shown, "{at}");
+                }
+            }
+            for (pay, left) in [(true, 0), (false, 2)] {
+                let mut state = asked.clone();
+                crate::issue_v1::step(&mut state, Action::ChooseEffectBoolean(pay)).unwrap();
+                next(&mut state);
+                let pool = state.players[payer.index()].mana_pool;
+                assert_eq!(pool.iter().sum::<u8>(), left, "{at}, pay {pay}");
+                settled(&mut state);
+                assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard, "{at}");
+            }
+        }
+    }
+}
