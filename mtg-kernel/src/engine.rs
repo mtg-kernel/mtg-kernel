@@ -12101,7 +12101,7 @@ fn payable_activation_mana_x_v1(
     let maximum = u16::from(u8::MAX);
     if mana::pool_may_fill(pending.controller, state) {
         let offered = || mana::without_last_resort(|| payable(0));
-        return payable_x_with_gaps(0, maximum, None, offered, &payable);
+        return payable_x_with_gaps(0, maximum, None, offered, payable);
     }
     payable_cast_x_runs(0, maximum, false, None, payable)
 }
@@ -19123,46 +19123,114 @@ fn payable_cast_x(
     // highest one and offers every value below it.
     if !wide && mana::pool_may_fill(pending.controller, state) {
         let breakpoint = breakpoint.filter(|&x| x <= maximum);
-        let offered = || usual_search_offers_cast(def, pending, method, breakpoint, state);
+        let offered = || usual_search_offers_cast(def, pending, state);
         return payable_x_with_gaps(minimum, maximum, breakpoint, offered, payable);
     }
     payable_cast_x_runs(minimum, maximum, wide, breakpoint, payable)
 }
 
-/// Whether the usual search alone, without a last try, offers this cast and
-/// the targets it has now. The cast is offered for its lowest X, or for the
-/// one at the `breakpoint`, before it has a target. A card whose lowest X
-/// depends on its targets is checked again with them, except Kozilek's
-/// Command: it offers a target whether or not the X for it can be paid.
+/// Whether the usual search alone, without a last try, would have led to this
+/// menu. The cast goes back to its start, and the functions that decided on
+/// each step are asked again: the offer, the kicker, the form, every target
+/// and the way to pay. Permanents and cards for other costs are chosen later.
 fn usual_search_offers_cast(
     def: &card_def::CardDef,
     pending: &PendingCast,
-    method: CastMethodV4,
-    breakpoint: Option<u16>,
     state: &GameState,
 ) -> bool {
+    let meter = crate::step_bound_v1::PreviewMeterV1::detached();
+    let method = pending.source_contract.cast_method;
+    let has_forms = has_spell_form_choice(def);
+    let chooses_way_to_pay = method == CastMethodV4::Normal && def.alt_cost.is_some();
+    let paid_from_hand = pending.hand_free_cast_v1 == Some(HandFreeCastV1::PayManaCost);
+
     let mut asked = pending.clone();
-    // Permanents and cards for other costs were chosen after the offer.
+    asked.targets_chosen.clear();
+    asked.target_contracts.clear();
+    asked.target_selection_finished = false;
     asked.sacrifice_chosen.clear();
     asked.optional_additional_cost_chosen.clear();
-    let targets = pending.targets_chosen.len();
-    let is_checked = |&count: &usize| {
-        count == 0
-            || (count == targets && def.name != crate::eternal_e5a_v1::KOZILEKS_COMMAND)
-            || crate::eternal_cube_c1b_v1::filters_cast_targets(def)
-    };
-    (0..=targets).rev().filter(is_checked).all(|count| {
-        asked.targets_chosen.truncate(count);
-        let Some(minimum) = minimum_payable_cast_x(def, &asked, state) else {
+    if def.kicker_cost.is_some() {
+        asked.kicked = None;
+    }
+    if has_forms {
+        asked.mode_chosen = None;
+    }
+    if chooses_way_to_pay {
+        asked.cast_mode = None;
+    }
+    if paid_from_hand {
+        asked.hand_free_cast_v1 = Some(HandFreeCastV1::Undecided);
+    }
+    // Some quotes read the cast from the game, so it follows each step.
+    let mut earlier = state.clone();
+    earlier.engine.pending_cast = Some(asked.clone());
+
+    mana::without_last_resort(|| {
+        // A spell with several forms is offered if one of them can be paid,
+        // and below, the chosen one has to be.
+        if !has_forms {
+            let Some(minimum) = minimum_payable_cast_x(def, &asked, &earlier) else {
+                return false;
+            };
+            let payable = |method, kicked| {
+                pending_cast_offer_metered_v1(
+                    def, &asked, method, kicked, minimum, &earlier, &meter,
+                )
+                .is_some()
+            };
+            let offered = payable(method, false)
+                || (chooses_way_to_pay && payable(CastMethodV4::Alternative, false))
+                || (def.kicked_target_spec.is_some() && payable(method, true));
+            if !offered {
+                return false;
+            }
+        }
+        if def.kicker_cost.is_some() {
+            let kicked = pending.kicked == Some(true);
+            if validate_kicker_branch(&earlier, def, &asked, kicked).is_err() {
+                return false;
+            }
+            asked.kicked = pending.kicked;
+            earlier.engine.pending_cast = Some(asked.clone());
+        }
+        let Some(form) = pending.mode_chosen else {
             return false;
         };
+        if has_forms {
+            if !payable_pending_spell_modes(def, &asked, &earlier, &meter).contains(&form) {
+                return false;
+            }
+            asked.mode_chosen = Some(form);
+            earlier.engine.pending_cast = Some(asked.clone());
+        }
         let kicked = pending.kicked == Some(true);
-        let payable = |x| {
-            mana::without_last_resort(|| {
-                pending_cast_quote_v1(def, &asked, method, kicked, x, state).is_some()
-            })
+        let Some(spec) = selected_spell_target_spec(def, form, kicked) else {
+            return false;
         };
-        payable(minimum) || breakpoint.is_some_and(|x| x > minimum && payable(x))
+        for target in &pending.targets_chosen {
+            if !cast_target_choices(def, &asked, spec, &earlier)
+                .0
+                .contains(target)
+            {
+                return false;
+            }
+            asked.targets_chosen.push(*target);
+            earlier.engine.pending_cast = Some(asked.clone());
+        }
+        if pending.target_selection_finished && !cast_target_choices(def, &asked, spec, &earlier).1
+        {
+            return false;
+        }
+        if chooses_way_to_pay {
+            let modes = payable_cast_modes(def, &asked, &earlier, &meter);
+            if !pending.cast_mode.is_some_and(|mode| modes.contains(&mode)) {
+                return false;
+            }
+            asked.cast_mode = pending.cast_mode;
+        }
+        asked.hand_free_cast_v1 = pending.hand_free_cast_v1;
+        !paid_from_hand || free_cast_projection_quote(def, &asked, kicked, state, &meter)
     })
 }
 

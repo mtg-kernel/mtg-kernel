@@ -412,7 +412,7 @@ mod full_pool_tests {
                 // leave eight out. The other counts can all be paid.
                 let method =
                     finalized_cast_method(pending, pending.source_contract.cast_method, def);
-                assert!(usual_search_offers_cast(def, pending, method, None, state));
+                assert!(usual_search_offers_cast(def, pending, state));
                 let rescued = payable_x_with_gaps(
                     0,
                     255,
@@ -485,9 +485,112 @@ mod full_pool_tests {
                     let method = CastMethodV4::Normal;
                     assert!(pending_cast_quote_v1(def, pending, method, false, 0, state).is_some());
                     assert_eq!(
-                        usual_search_offers_cast(def, pending, method, None, state),
+                        usual_search_offers_cast(def, pending, state),
                         usual,
                         "{green} green"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The first two Mountains add 254. An Adventurer that pays for X leaves
+    /// one green if X is one and none if X is two, and Cub adds one more. So
+    /// one target alone needs a last try, although two don't. An opponent's
+    /// Standard Bearer has to be a target, so then the first pick already asks
+    /// for two.
+    #[test]
+    fn issue1413_shatterskull_asks_for_each_target_it_was_given() {
+        for player in [PlayerId::P0, PlayerId::P1] {
+            for bearer in [false, true] {
+                let mut live = ready_state_for(player);
+                let mountain = |live: &mut GameState, growths: usize| {
+                    let land = put(live, player, "Mountain", Zone::Battlefield);
+                    for _ in 0..growths {
+                        enchant(live, land, "Wild Growth", G);
+                    }
+                };
+                mountain(&mut live, 127);
+                mountain(&mut live, 127);
+                let adventurers = [(); 2].map(|()| {
+                    put(
+                        &mut live,
+                        player,
+                        "Undermountain Adventurer",
+                        Zone::Battlefield,
+                    )
+                });
+                mountain(&mut live, 120);
+                put(&mut live, player, "Badgermole Cub", Zone::Battlefield);
+                let second = if bearer {
+                    let opponent = player.opponent();
+                    put(&mut live, opponent, "Standard Bearer", Zone::Battlefield)
+                } else {
+                    adventurers[1]
+                };
+                let smashing = put(&mut live, player, "Shatterskull Smashing", Zone::Hand);
+                for action in [
+                    Action::CastSpell(smashing),
+                    Action::ChooseTarget(Target::Object(adventurers[0])),
+                    Action::ChooseTarget(Target::Object(second)),
+                    Action::FinishEffectSelection,
+                ] {
+                    issue_and_step_for_test(&mut live, action).unwrap();
+                }
+                for state in [&live, &reloaded(&live)] {
+                    let pending = state.engine.pending_cast.as_ref().unwrap();
+                    let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
+                    let usual = |targets: usize, x| {
+                        let mut asked = pending.clone();
+                        asked.targets_chosen.truncate(targets);
+                        let method = CastMethodV4::Normal;
+                        crate::mana::without_last_resort(|| {
+                            pending_cast_quote_v1(def, &asked, method, false, x, state).is_some()
+                        })
+                    };
+                    assert_eq!(minimum_payable_cast_x(def, pending, state), Some(2));
+                    assert_eq!([usual(0, 0), usual(1, 1), usual(2, 2)], [true, false, true]);
+                    assert_eq!(usual_search_offers_cast(def, pending, state), bearer);
+                }
+            }
+        }
+    }
+
+    /// The Adventurer pays the generic mana and leaves one green, and Cub adds
+    /// one more. With 254 green from the first Island, that is too much. The
+    /// kicker for one uses up the Adventurer's mana, but Skydiver is offered
+    /// before the kicker is chosen.
+    #[test]
+    fn issue1413_a_kicked_spell_was_first_offered_without_its_kicker() {
+        for player in [PlayerId::P0, PlayerId::P1] {
+            for (growths, usual) in [(253, true), (254, false)] {
+                let mut live = ready_state_for(player);
+                let grown = put(&mut live, player, "Island", Zone::Battlefield);
+                for _ in 0..growths {
+                    enchant(&mut live, grown, "Wild Growth", G);
+                }
+                for name in ["Undermountain Adventurer", "Badgermole Cub"] {
+                    put(&mut live, player, name, Zone::Battlefield);
+                }
+                let other = put(&mut live, player, "Island", Zone::Battlefield);
+                for _ in 0..10 {
+                    enchant(&mut live, other, "Wild Growth", G);
+                }
+                let skydiver = put(&mut live, player, "Thieving Skydiver", Zone::Hand);
+                for action in [Action::CastSpell(skydiver), Action::ChooseKicker(true)] {
+                    issue_and_step_for_test(&mut live, action).unwrap();
+                }
+                for state in [&live, &reloaded(&live)] {
+                    let pending = state.engine.pending_cast.as_ref().unwrap();
+                    let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
+                    let kicked = crate::mana::without_last_resort(|| {
+                        validate_kicker_branch(state, def, pending, true)
+                    });
+                    assert_eq!(kicked, Ok(()));
+                    assert_eq!(
+                        usual_search_offers_cast(def, pending, state),
+                        usual,
+                        "{growths} green"
                     );
                 }
             }
@@ -519,7 +622,7 @@ mod full_pool_tests {
                 let method = CastMethodV4::Normal;
                 assert_eq!(minimum_payable_cast_x(def, pending, state), Some(7));
                 assert!(pending_cast_quote_v1(def, pending, method, false, 7, state).is_none());
-                assert!(usual_search_offers_cast(def, pending, method, None, state));
+                assert!(usual_search_offers_cast(def, pending, state));
             }
         }
     }
