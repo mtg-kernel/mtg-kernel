@@ -83,6 +83,16 @@ class FilterTests(unittest.TestCase):
         self.assertNotIn("--lib", self.cargo)
         self.assertEqual(self.commands, [])
 
+    def test_integration_filters_use_the_suite_binary_and_reject_missing_or_ignored_names(self):
+        for name in ("absent", "manual"):
+            with self.subTest(name=name):
+                self.assertNotEqual(self.invoke("--test", "eternal_integration", "one", name), 0)
+                self.assertEqual(self.cargo[-2:], ["--test", "eternal_integration"])
+                self.assertNotIn("--lib", self.cargo)
+                self.assertEqual(self.commands, [])
+        self.assertEqual(self.invoke("--test", "eternal_integration", "one", "two"), 0)
+        self.assertEqual(self.commands, [["program", "one"], ["program", "two"]])
+
     def test_windows_only_filters_join_the_same_call_on_windows(self):
         for platform in ("win32", "linux"):
             with self.subTest(platform=platform), patch.object(sys, "platform", platform):
@@ -95,6 +105,7 @@ class FilterTests(unittest.TestCase):
             workflow.write_text(
                 "run_rust_lib_filters.py --features limited-fdn-fixtures common --windows-only win\n"
                 "run_rust_lib_filters.py --features limited-fdn-fixtures --example sample other\n"
+                "run_rust_lib_filters.py --features limited-fdn-fixtures --test suite integration\n"
             )
             for platform, expected in (("linux", ["common"]), ("win32", ["common", "win"])):
                 with self.subTest(platform=platform), patch.object(sys, "platform", platform):

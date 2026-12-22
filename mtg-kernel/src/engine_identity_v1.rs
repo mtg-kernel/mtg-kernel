@@ -18,9 +18,28 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 93 makes day and night follow the turn that was really taken last, not a
+/// turn skipped with Time Vault. Daybound permanents turn over before Winter
+/// Orb or Winter Moon asks for a land and as they phase in, and what triggers
+/// then waits for the upkeep (#1559). In builds with the Eternal cards,
+/// Skateboard no longer taps a tapped permanent again (#1490).
+///
+/// 92 ends the effect of Tishana's Tidebinder for good when it phases out
+/// (#1214), and accepts a life payment that was right when it was made even
+/// if the Tidebinder that held Bloodletter of Aclazotz has gone since
+/// (#1501). While Stasis skips a player's untap step, nothing of theirs
+/// phases in (#1503), and whether it skips the step is settled once for all
+/// of it (#1531). An activated draw counts Quantum Riddler once (#1504).
+/// Iron-Shield Elf, which only builds with the Eternal cards have, no
+/// longer taps itself again while tapped (#1547). In those builds Bind the
+/// Monster, Floodpits Drowner and Braided Net no longer tap a tapped
+/// permanent again either; other builds still record that tap (#1548).
+///
 /// 91 stops Mana Short, Gigadrowse and the tap effect that Rishadan Port
 /// shares with five other cards from tapping a tapped permanent again
-/// (#1479). Dispatch, Sewer-veillance Cam, Rejoinder and Greatsword of Tyr
+/// (#1479). That shared effect is corrected only in builds with the Eternal
+/// cards; other builds still record the extra tap.
+/// Dispatch, Sewer-veillance Cam, Rejoinder and Greatsword of Tyr
 /// no longer tap a tapped creature again (#1492). Disruptor Flute and
 /// Anointed Peacekeeper compare the chosen name with the spell being cast
 /// (#1484). Omniscience and Aluren no longer offer to waive a bestow cost
@@ -320,7 +339,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 91;
+pub const ENGINE_RULES_VERSION_V1: u32 = 93;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

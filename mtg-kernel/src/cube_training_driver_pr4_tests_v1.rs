@@ -5,7 +5,7 @@
 use super::*;
 use crate::cube_draft_v1::{basic_land_ids, GameCaps};
 use crate::cube_pilot_adapter_v1::D9DecodingMode;
-use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec, PilotSampleCounts};
+use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec, HandRule, PilotSampleCounts};
 
 struct Scratch(PathBuf);
 
@@ -64,6 +64,10 @@ fn pin() -> PilotPin {
 struct Sampled;
 
 impl GamePilot for Sampled {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
         AttemptOutcome {
             decisions: 3,

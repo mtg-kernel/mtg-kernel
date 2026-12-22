@@ -9,6 +9,21 @@ JOB_HEADER_RE = re.compile(r"^  ([a-zA-Z0-9_-]+):\s*$")
 
 def iter_workflow_jobs(workflow_path: Path):
     lines = workflow_path.read_text(encoding="utf-8").splitlines()
+    # A job can reuse another job's whole steps sequence. Expand that sequence
+    # before checking each Windows job, including the job using the alias.
+    anchors = {}
+    expanded = []
+    for line in lines:
+        if match := re.fullmatch(r"    steps: &([\w-]+)", line):
+            anchors[match[1]] = len(expanded) + 1
+            line = "    steps:"
+        elif match := re.fullmatch(r"    steps: \*([\w-]+)", line):
+            start = anchors[match[1]]
+            end = next(i for i in range(start, len(expanded)) if JOB_HEADER_RE.match(expanded[i]))
+            expanded += ["    steps:", *expanded[start:end]]
+            continue
+        expanded.append(line)
+    lines = expanded
     in_jobs = False
     current_job = None
     current_lines = []
@@ -53,8 +68,11 @@ RUNNER_TEMP_STEP = "Point Windows TEMP and TMP at runner.temp"
 HOSTED_TEMP_STEP = "Point hosted Windows TEMP and TMP at a local fixed NTFS folder"
 HOSTED_TEMP_JOBS = {
     ("ci.yml", "rust-test-groups"),
+    ("ci.yml", "rust-eternal-lib-parts"),
+    ("ci.yml", "rust-eternal-lib-rest"),
     ("ci.yml", "rust-limited-groups"),
     ("ci.yml", "rust-workspace-lib-parts"),
+    ("ci.yml", "rust-workspace-lib-parts-linux"),  # Same steps, Windows condition always false.
 }
 
 
@@ -129,6 +147,9 @@ class WindowsRunnerTempTests(unittest.TestCase):
         expected = {
             ("ci.yml", "rust-test-groups"),
             ("ci.yml", "limited-build"),
+            ("ci.yml", "eternal-lib-build"),
+            ("ci.yml", "rust-eternal-lib-parts"),
+            ("ci.yml", "rust-eternal-lib-rest"),
             ("ci.yml", "rust-limited-groups"),
             ("ci.yml", "eternal-integration-build"),
             ("ci.yml", "rust-eternal-integration-parts"),

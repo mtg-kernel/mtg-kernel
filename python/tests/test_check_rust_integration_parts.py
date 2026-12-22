@@ -97,6 +97,17 @@ class MainTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(lines, ["Integration parts: 4 tests of the binary, each executed in exactly one of 2 parts"])
 
+    def test_workspace_times_warn_only_for_an_uneven_split_using_the_latest_attempt(self):
+        records = [record(0, LISTED[:2], workspace_lib_seconds=60), record(1, LISTED[2:], workspace_lib_seconds=120)]
+        code, lines = self.run_main(records)
+        self.assertEqual(code, 0)
+        self.assertIn("0=1.00, 1=2.00", lines[0])
+        self.assertTrue(any(line.startswith("::warning::") and "rust_workspace_lib_plan.py" in line for line in lines))
+        code, lines = self.run_main([record(1, LISTED[2:], attempt=2, workspace_lib_seconds=65), *records])
+        self.assertEqual(code, 0)
+        self.assertIn("0=1.00, 1=1.08", lines[0])
+        self.assertFalse(any("::warning::" in line for line in lines))
+
     def test_a_missing_part_file_exits_one(self):
         code, lines = self.run_main([record(0, LISTED[:2])])
         self.assertEqual(code, 1)

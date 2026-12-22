@@ -6,7 +6,7 @@
 use super::*;
 use crate::cube_draft_v1::{basic_land_ids, GameCaps};
 use crate::cube_pilot_adapter_v1::D9DecodingMode;
-use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec};
+use crate::cube_seat_v1::{AttemptOutcome, AttemptSpec, HandRule};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
@@ -91,6 +91,10 @@ fn segment(root: &Path, run: &str, segment: Segment, updates: u64, pilot: PilotP
 struct Natural;
 
 impl GamePilot for Natural {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
         AttemptOutcome {
             decisions: 3,
