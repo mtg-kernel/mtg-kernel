@@ -4933,6 +4933,61 @@ fn cube_copies_aegis_copy_hides_that_the_tyrants_token_is_an_artifact() {
     }
 }
 
+/// Saheeli makes `actor`'s Superior Spider-Man, or the artifact token that Vaultborn
+/// Tyrant left, a Thespian's Stage. Its ability then makes it a Volcanic Island for
+/// good. Metamorph returns as a copy of that land, in the same turn or in a later one,
+/// after Saheeli's copy has ended. It has nothing of what lies beneath, and the save
+/// loads.
+fn metamorph_copies_what_a_stage_copy_covers(token: bool, later: bool) {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let host = if token {
+            copy_host(&mut state, actor, true).0
+        } else {
+            spider_man_as_strix(&mut state, actor)
+        };
+        let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+        coating_targets(&mut state, actor, stage);
+        saheeli_copies(&mut state, saheeli, host, stage);
+        becomes_volcanic_island(&mut state, actor, host);
+        if later {
+            to_next_main(&mut state, actor);
+            is_plain_volcanic_island(&state, host);
+        }
+        coating_targets(&mut state, actor, host);
+        let metamorph = metamorph_returns_as(&mut state, actor, host);
+        live_and_reloaded(state, |state| {
+            assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+            shows(state, actor, metamorph, "Volcanic Island");
+            assert!(!has_type(state, metamorph, CardType::Creature));
+            assert!(!has_subtype(state, metamorph, Subtype::Hero));
+            to_next_main(state, actor);
+            shows(state, actor, metamorph, "Volcanic Island");
+            is_plain_volcanic_island(state, host);
+        });
+    }
+}
+
+#[test]
+fn cube_copies_metamorph_copies_spider_man_under_a_stage_copy() {
+    metamorph_copies_what_a_stage_copy_covers(false, false);
+}
+
+#[test]
+fn cube_copies_metamorph_copies_spider_man_under_a_stage_copy_next_turn() {
+    metamorph_copies_what_a_stage_copy_covers(false, true);
+}
+
+#[test]
+fn cube_copies_metamorph_copies_a_tyrants_token_under_a_stage_copy() {
+    metamorph_copies_what_a_stage_copy_covers(true, false);
+}
+
+#[test]
+fn cube_copies_metamorph_copies_a_tyrants_token_under_a_stage_copy_next_turn() {
+    metamorph_copies_what_a_stage_copy_covers(true, true);
+}
+
 // ---- More orders, older saves and load checks -------------------------------------------
 
 /// The save of `state` as it was before the order was kept, loaded.
