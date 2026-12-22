@@ -1171,7 +1171,9 @@ fn mine_attack(
 
 /// Checks that a declaration paid from `before` tapped the Mines for
 /// `made` mana in all, that they left, that `left` green mana remains, and
-/// that every record of the attack names exactly `attacking`.
+/// that every record of the attack names exactly `attacking`. The engine
+/// writes `DeclaredAttacker` events only if something watches attacks, so a
+/// board with a creature in `attacking` needs a card such as Glimmer Lens.
 fn check_survivors(
     before: &GameState,
     paid: &GameState,
@@ -1336,6 +1338,7 @@ fn issue1521_a_vigilant_mine_that_pays_and_stays_attacks() {
         for growth in [true, false] {
             let (mut state, mines) = mine_attack(player, 1, growth, |state| {
                 state.eternal_v1.as_mut().unwrap().p1a.mining[0].1 = 2;
+                put(state, player, "Glimmer Lens", Zone::Battlefield);
             });
             for attacked_before in [false, true] {
                 if attacked_before {
@@ -1369,6 +1372,7 @@ fn issue1521_an_attacker_that_left_attacks_no_planeswalker() {
         let mut others = Vec::new();
         let (state, mines) = mine_attack(player, 1, true, |state| {
             let pup = put(state, player, "Jackal Pup", Zone::Battlefield);
+            attach(state, player, "Glimmer Lens", pup, None);
             let walker = entered(state, player.opponent(), "Nissa, Who Shakes the World");
             others = vec![pup, walker];
         });
