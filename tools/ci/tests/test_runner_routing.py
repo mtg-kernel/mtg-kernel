@@ -585,7 +585,8 @@ LINUX_LIBRARY_BLOCKS = tuple(zip(LINUX_LIBRARY_JOBS, LINUX_LIBRARY_JOBS[1:] + ("
 
 
 # The steps of rust-limited-groups that also run in the groups without the servers. A step belongs here only if it
-# starts no server and lets Cargo build nothing.
+# needs no server and builds none. (On a self-hosted runner, which gets no shared build, the validation steps
+# compile the library's tests themselves.)
 WITHOUT_SERVERS = {
     "Use Git Bash for bash steps on Windows", "Point Windows TEMP and TMP at runner.temp",
     "Point hosted Windows TEMP and TMP at a local fixed NTFS folder", "Check out repository",
@@ -601,13 +602,16 @@ STARTS_SERVERS = re.compile(r"\bcargo(?:\.exe)?\s+(?!\s|>|--version\b|metadata\b
                             r"| --example |run_rust_integration_tests")
 
 
+# One link of a plain condition: always(), !cancelled(), or a name compared with a word.
+LINK = re.compile(r"!?\w+\(\)|[\w.]+ [!=]= '[\w.-]+'")
+
+
 def servers_missing(step, groups):
     """What is wrong with a step, given the groups that have the servers, or None. Its condition can require one of
-    them: a chain of && with matrix.group == '...' as one link and no ||. Otherwise it must do without servers."""
+    them: plain links joined by &&, one of them matrix.group == '...'. Otherwise it must do without servers."""
     condition = re.search(r"^(?:        )?if: (?:\$\{\{ )?(.+?)(?: \}\})?$", step, re.MULTILINE)
     links = condition[1].split(" && ") if condition else []
-    chain = "||" not in "".join(links) and all(link.count("(") == link.count(")") for link in links)
-    if chain and {f"matrix.group == '{group}'" for group in groups} & set(links):
+    if all(map(LINK.fullmatch, links)) and {f"matrix.group == '{group}'" for group in groups} & set(links):
         return None
     name = re.search(r"^(?:        )?name: (.+)$", step, re.MULTILINE)
     if not name or name[1] not in WITHOUT_SERVERS:
@@ -1299,6 +1303,8 @@ class MatrixTests(unittest.TestCase):
                 ("name: New\n        if: matrix.group != 'limited'", False),
                 ("name: New\n        if: matrix.group == 'limited' || vars.MORE", False),
                 ("name: New\n        if: ${{ !(always() && matrix.group == 'limited' && vars.MORE) }}", False),
+                ("name: New\n        if: ${{ !contains(')', 'x' && matrix.group == 'limited' && '(') }}", False),
+                ("name: New\n        if: runner.os == 'Linux' # && matrix.group == 'limited' && always()", False),
                 ("name: New\n        if: matrix.group == 'limited-model'", False),
                 ("name: Check out repository\n        run: cd target/release && ./server", False),
                 ("name: Check out repository\n        run: cargo +stable build", False),
