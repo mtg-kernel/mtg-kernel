@@ -2,8 +2,9 @@
 //!
 //! The digests cover every byte that the paper run reads: the ids, values,
 //! edges and labels, the decision type, and the candidates in the order of
-//! the legal actions. This test writes them to the log of a run with the
-//! encoder before #1724. The fix then compares its graphs with them.
+//! the legal actions. They were recorded at bb3706115901, in the build without
+//! features, from the encoder before #1724. A change that is meant to alter
+//! these graphs records them again and says so.
 
 use super::*;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
@@ -11,7 +12,60 @@ use crate::policy_surface_v5::CombatDecisionsV1;
 use crate::rl::{PlayerSeatV1, TargetRefV1};
 use crate::rl_session::{FastActorDecisionKindV1, FastActorResponseV1, FastActorSessionV1};
 use sha2::{Digest, Sha256};
-use std::io::Write as _;
+
+/// The position, the active player's seat and the digest.
+const RECORDED: [(&str, usize, &str); 10] = [
+    (
+        "priority with mana",
+        0,
+        "38d1a57b0a56ae3b8e5850213145ce1f52c8e4da285aea7c3f1207bfe7f9e272",
+    ),
+    (
+        "a targeted spell on the stack",
+        0,
+        "b426ec76e523486682fe6f06f6d6ee18ae8bd6839d39ffd4b0cb5e95e8140f1e",
+    ),
+    (
+        "the second attacker",
+        0,
+        "cf335da70715c6084b3eba17e7da9d81886cee4c3b6d85bd582339b71ce77b71",
+    ),
+    (
+        "a blocker",
+        0,
+        "37604b03445ef56e508049aa45f2e1fbd0139c69c201964ac7c7fc6bb7c1266b",
+    ),
+    (
+        "the mode of a spell",
+        0,
+        "1d204bf62e9f17671924f9a6e8fefd328dac89db2063071c8936090e5c526dc4",
+    ),
+    (
+        "priority with mana",
+        1,
+        "e3ec962d70e6dd803ca484be040432a6875c33a604d100d22c7f7f8ac30fe3a4",
+    ),
+    (
+        "a targeted spell on the stack",
+        1,
+        "bee8b849f509a00e8692fd28f2056b87b94e6ec70c2da7872c79786d9ce2e813",
+    ),
+    (
+        "the second attacker",
+        1,
+        "94d6cb22e88d660477e308c1564b6f6e1dc2d8178469cdfa2d00bedc09ae404c",
+    ),
+    (
+        "a blocker",
+        1,
+        "b35e1bde280e55f02228569630e3af6fa5187d082ad114b746b02ad90db4f143",
+    ),
+    (
+        "the mode of a spell",
+        1,
+        "d88cdc9f13ef19ed402e5c81b6b0de321c861dfbe7c7172626a22e06bf188baf",
+    ),
+];
 
 /// `active` has lands, three creatures, a land drop and two spells. The other
 /// player has a creature and an answer.
@@ -231,12 +285,12 @@ fn digest(what: &str, decider: PlayerId, session: &FastActorSessionV1) -> String
 }
 
 #[test]
-fn issue1724_ordinary_graphs_are_the_same_cold_and_warm() {
+fn issue1724_ordinary_graphs_keep_their_bytes() {
     let played: Vec<_> = [PlayerId::P0, PlayerId::P1]
         .into_iter()
         .flat_map(|active| positions(active).map(|(what, decider, s)| (what, active, decider, s)))
         .collect();
-    assert_eq!(played.len(), 10);
+    assert_eq!(played.len(), RECORDED.len());
     // Cold: no card's template is known.
     let mut cold = Vec::new();
     for (what, _, decider, session) in &played {
@@ -252,19 +306,7 @@ fn issue1724_ordinary_graphs_are_the_same_cold_and_warm() {
     for ((what, _, decider, session), cold) in played.iter().zip(&cold).rev() {
         assert_eq!(*cold, digest(what, *decider, session), "{what}: warm");
     }
-    // Straight to stderr, because the test harness hides what a passing test
-    // prints.
-    let lines: String = played
-        .iter()
-        .zip(&cold)
-        .map(|((what, active, ..), digest)| {
-            format!(
-                "issue1724 digest: {what}, seat {}: {digest}\n",
-                active.index()
-            )
-        })
-        .collect();
-    let mut log = std::io::stderr().lock();
-    log.write_all(lines.as_bytes()).unwrap();
-    log.flush().unwrap();
+    for (((what, active, ..), found), recorded) in played.iter().zip(&cold).zip(RECORDED) {
+        assert_eq!((*what, active.index(), found.as_str()), recorded);
+    }
 }
