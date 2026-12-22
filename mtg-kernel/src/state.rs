@@ -1247,15 +1247,16 @@ pub struct PaidCostRefV4 {
     /// Other costs leave this absent.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub power_lki: Option<i32>,
-    /// Set if this cost sacrificed a face-down permanent. It had mana value 0
-    /// (708.2a), which the card it became doesn't show.
+    /// Set if this permanent was face down as this cost sacrificed or exiled
+    /// it from the battlefield. It had no name and mana value 0 (708.2a),
+    /// which the card it became doesn't show.
     #[serde(default, skip_serializing_if = "FaceDownPaidV1::is_empty")]
     pub face_down_v1: FaceDownPaidV1,
 }
 
-/// Whether a sacrificed permanent was face down as it left the battlefield.
-/// `false` writes neither serialized bytes nor a hash domain, so every other
-/// payment keeps both.
+/// Whether a permanent that a cost sacrificed or exiled was face down as it
+/// left the battlefield. `false` writes neither serialized bytes nor a hash
+/// domain, so every other payment keeps both.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct FaceDownPaidV1(pub(crate) bool);

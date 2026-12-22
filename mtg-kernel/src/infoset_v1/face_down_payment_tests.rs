@@ -4,7 +4,7 @@
 use super::*;
 use crate::engine::CastMode;
 use crate::policy_observation_v6::tests::put;
-use crate::state::{FaceDownPaidV1, PaidCostRefV4, Step};
+use crate::state::{FaceDownPaidV1, ObjectLinkV4, PaidCostRefV4, Step};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
@@ -305,9 +305,9 @@ fn issue1622_only_a_face_down_payment_changes_bytes_and_hash() {
     }
 }
 
-/// A sacrifice puts the permanent into a graveyard or exile. A save that
-/// marks a payment anywhere else is refused. Only the record itself counts,
-/// not where the card is now.
+/// A cost sacrifices or exiles the permanent, which puts it into a graveyard
+/// or exile. A save that marks a payment anywhere else is refused. Only the
+/// record itself counts, not where the card is now.
 #[test]
 fn issue1622_a_save_marks_only_payments_in_a_graveyard_or_exile() {
     for me in SEATS {
@@ -336,14 +336,17 @@ fn issue1622_a_save_marks_only_payments_in_a_graveyard_or_exile() {
     }
 }
 
-/// Returning a face-down attacker for ninjutsu is a cost too, but it is no
-/// sacrifice, so the payment stays unmarked.
+/// Returning a face-down attacker for ninjutsu is a cost too, but it neither
+/// sacrifices nor exiles it, so the payment stays unmarked. That is also so if
+/// a replacement exiles the attacker instead. Unearth does that. No known game
+/// has an unearthed permanent that is face down, so the test sets that by hand.
 #[test]
 fn issue1622_a_returned_face_down_permanent_is_not_marked() {
-    for me in SEATS {
+    for (me, redirected) in SEATS.into_iter().flat_map(|me| [(me, false), (me, true)]) {
         let ninja = "Ninja of the Deep Hours";
         let (mut state, _) = game(me, &[DISGUISED, ninja, "Island", "Island", "Island"]);
         let hidden = bloom_kin(&mut state, me, true);
+        state.objects.get_mut(hidden).v4.unearthed_v1 = redirected;
         state.objects.get_mut(hidden).summoning_sick = false;
         for _ in 0..2 {
             put(&mut state, me, "Island", Zone::Battlefield);
@@ -370,8 +373,107 @@ fn issue1622_a_returned_face_down_permanent_is_not_marked() {
             }
         });
         let paid = payment(&state);
-        assert_eq!((paid.object, paid.zone), (hidden, Zone::Hand));
+        let zone = if redirected { Zone::Exile } else { Zone::Hand };
+        assert_eq!((paid.object, paid.zone), (hidden, zone));
         assert!(paid.face_down_v1.is_empty());
+    }
+}
+
+/// Agatha's Soul Cauldron exiles `card` and lends its ability to `host`, which
+/// gets a +1/+1 counter.
+fn lend(state: &mut GameState, cauldron: ObjectId, card: ObjectId, host: ObjectId) {
+    propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Exile));
+    let link = ObjectLinkV4 {
+        object: cauldron,
+        zone_change_count: state.objects.get(cauldron).zone_change_count,
+    };
+    state.objects.get_mut(card).v4.exiled_by = Some(link);
+    state.objects.get_mut(host).counters.plus1_plus1 = 1;
+}
+
+/// The ability that `host` can activate. If there are more, it is the last one,
+/// because borrowed abilities follow the printed ones.
+fn last_ability(state: &mut GameState, host: ObjectId) -> u8 {
+    let Decision::CastSpellOrPass {
+        activatable_abilities,
+        ..
+    } = advance_until_decision(state)
+    else {
+        panic!("no priority");
+    };
+    let own = activatable_abilities
+        .iter()
+        .filter(|(source, _)| *source == host);
+    own.map(|(_, index)| *index).max().unwrap()
+}
+
+/// The payment is marked or not, also after a reload and in every export for
+/// either player. An export may refuse the game only if it does so without the
+/// mark too.
+fn check_mark(state: &GameState, lists: &[Vec<u16>; 2], marked: bool, label: &str) {
+    let paid = payment(state);
+    assert_eq!(!paid.face_down_v1.is_empty(), marked, "{label}");
+    let saved: GameState = serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap();
+    engine::restore_preflight_v1(&saved).unwrap();
+    assert_eq!(payment(&saved), paid, "{label}");
+    for (mode, export) in EXPORT_MODES {
+        for viewer in SEATS {
+            let at = format!("{label}, {mode}, {viewer:?}");
+            match export(&token_input(state, viewer, lists)) {
+                Ok(out) => {
+                    let paid = payment(&out.state);
+                    assert_eq!(!paid.face_down_v1.is_empty(), marked, "{at}");
+                }
+                Err(ExportErrorV1::Refused { .. }) => {
+                    let before = export(&token_input(&unmarked(state), viewer, lists));
+                    assert!(
+                        matches!(before, Err(ExportErrorV1::Refused { .. })),
+                        "{at}: only the mark makes this export refuse"
+                    );
+                }
+                Err(other) => panic!("{at}: {other:?}"),
+            }
+        }
+    }
+}
+
+/// Agatha's Soul Cauldron lends Melira's ability to Flourishing Bloom-Kin, which
+/// exiles itself for it. A face-down permanent can borrow it too.
+#[test]
+fn issue1622_a_face_down_source_exiled_as_its_own_cost_is_marked() {
+    for me in SEATS {
+        for face_down in [true, false] {
+            let melira = "Melira, the Living Cure";
+            let cauldron = "Agatha's Soul Cauldron";
+            let mut cards = vec![DISGUISED, "Forest", melira, cauldron];
+            cards.extend(["Island"; 5]);
+            let (mut state, lists) = game(me, &cards);
+            let forest = hand_card(&state, me, def("Forest"));
+            act(&mut state, Action::PlayLand(forest)).unwrap();
+            drive(&mut state, |_, _| None);
+            let host = bloom_kin(&mut state, me, face_down);
+            let cauldron = state.players[me.index()].library[0];
+            assert_eq!(
+                state.objects.get(cauldron).card_def,
+                def("Agatha's Soul Cauldron")
+            );
+            let entry = ProposedEvent::zone_change(cauldron, Zone::Battlefield);
+            propose_and_commit(&mut state, entry);
+            let melira = hand_card(&state, me, def(melira));
+            lend(&mut state, cauldron, melira, host);
+            let ability = last_ability(&mut state, host);
+            act(&mut state, Action::ActivateAbility(host, ability)).unwrap();
+            let target = Target::Object(cauldron);
+            drive(&mut state, |_, decision| match decision {
+                Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(target)),
+                Decision::CastSpellOrPass { .. } => None,
+                other => panic!("unexpected choice: {other:?}"),
+            });
+            let paid = payment(&state);
+            assert_eq!((paid.object, paid.zone), (host, Zone::Exile));
+            let label = format!("{me:?}, face down: {face_down}");
+            check_mark(&state, &lists, face_down, &label);
+        }
     }
 }
 
@@ -535,6 +637,52 @@ mod eternal {
     #[test]
     fn issue1622_repurposing_bay_counts_a_real_face_down_artifact_as_zero() {
         finds_one_more_than_the_ring("Repurposing Bay");
+    }
+
+    /// Curie, Emergent Intelligence exiles an artifact creature as a cost. The
+    /// payment says if that one was face down. So it does if Llanowar Elves
+    /// borrow the ability from her card. Mycosynth Lattice makes each creature
+    /// here an artifact.
+    #[test]
+    fn issue1622_a_face_down_permanent_exiled_as_a_cost_is_marked() {
+        const CURIE: &str = "Curie, Emergent Intelligence";
+        const ELVES: &str = "Llanowar Elves";
+        const SWIFTSPEAR: &str = "Monastery Swiftspear";
+        for me in SEATS {
+            for (face_down, borrowed) in
+                [(true, false), (false, false), (true, true), (false, true)]
+            {
+                let cauldron = "Agatha's Soul Cauldron";
+                let cards = [CURIE, ELVES, "Mycosynth Lattice", cauldron, SWIFTSPEAR];
+                let (mut state, lists) = game(me, &cards);
+                let hand = [CURIE, ELVES, "Mycosynth Lattice"]
+                    .map(|name| hand_card(&state, me, def(name)));
+                let [curie, elves, lattice] = hand;
+                let [cauldron, paid] = [0, 1].map(|at| state.players[me.index()].library[at]);
+                for card in [lattice, elves, cauldron] {
+                    let entry = ProposedEvent::zone_change(card, Zone::Battlefield);
+                    propose_and_commit(&mut state, entry);
+                }
+                enter(&mut state, me, paid, face_down);
+                let source = if borrowed {
+                    lend(&mut state, cauldron, curie, elves);
+                    elves
+                } else {
+                    let entry = ProposedEvent::zone_change(curie, Zone::Battlefield);
+                    propose_and_commit(&mut state, entry);
+                    curie
+                };
+                float(&mut state, me, &[(ManaColor::U, 2)]);
+                let ability = last_ability(&mut state, source);
+                act(&mut state, Action::ActivateAbility(source, ability)).unwrap();
+                pay(&mut state, paid, me);
+                let record = payment(&state);
+                assert_eq!((record.object, record.zone), (paid, Zone::Exile));
+                assert_eq!(record.mana_value(), Some(u16::from(!face_down)));
+                let label = format!("{me:?}, face down: {face_down}, borrowed: {borrowed}");
+                check_mark(&state, &lists, face_down, &label);
+            }
+        }
     }
 
     fn bombardiers(state: &GameState, me: PlayerId) -> Vec<ObjectId> {

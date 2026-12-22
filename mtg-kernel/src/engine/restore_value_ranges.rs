@@ -278,7 +278,7 @@ impl CheckRanges for PaidCostRefV4 {
         // Only where the payment put the card counts, not where it is now.
         if !self.face_down_v1.is_empty() && !matches!(self.zone, Zone::Graveyard | Zone::Exile) {
             return Err(format!(
-                "{field} marks a payment as a face-down sacrifice outside the graveyard and exile"
+                "{field} marks a payment as face down outside the graveyard and exile"
             ));
         }
         Ok(())

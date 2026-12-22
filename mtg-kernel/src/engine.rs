@@ -44458,7 +44458,8 @@ fn finalize_owned_cast_in_scope(
             .map(|object| PaidCostRefV4::capture(state, object)),
     );
     paid_cost_refs.extend(chosen_creature_cost);
-    face_down.mark_sacrificed(state, &mut paid_cost_refs);
+    // No spell's cost exiles a permanent.
+    face_down.mark_payments(state, &[], &mut paid_cost_refs);
     let selected_target_spec = if cast_method == CastMethodV4::Omen {
         if let Some(adventure) = supported_adventure(def) {
             adventure.target_spec
@@ -45545,17 +45546,26 @@ impl FaceDownPayersV1 {
     }
 
     /// Marks each payment that is one of these stays, sacrificed by this cost
-    /// and recorded right after the move that ended the stay. A tapped,
-    /// returned or later moved permanent isn't marked.
-    fn mark_sacrificed(&self, state: &GameState, paid_cost_refs: &mut [PaidCostRefV4]) {
+    /// or among the stays it says to exile (`exiled`), and recorded right after
+    /// the move that ended the stay. A tapped, returned or later moved
+    /// permanent isn't marked. Being in exile alone proves nothing: a
+    /// replacement can exile what a cost returns.
+    fn mark_payments(
+        &self,
+        state: &GameState,
+        exiled: &[ObjectLinkV4],
+        paid_cost_refs: &mut [PaidCostRefV4],
+    ) {
         if self.stays.is_empty() {
             return;
         }
         for paid in paid_cost_refs {
-            let was_face_down = self.stays.iter().any(|stay| {
+            let Some(stay) = self.stays.iter().find(|stay| {
                 stay.object == paid.object
                     && stay.zone_change_count.checked_add(1) == Some(paid.zone_change_count)
-            });
+            }) else {
+                continue;
+            };
             let sacrificed = || {
                 state
                     .engine
@@ -45567,11 +45577,44 @@ impl FaceDownPayersV1 {
                             if *object == paid.object)
                     })
             };
-            if was_face_down && sacrifice_destination(paid.zone) && sacrificed() {
+            if (paid.zone == Zone::Exile && exiled.contains(stay))
+                || (sacrifice_destination(paid.zone) && sacrificed())
+            {
                 paid.face_down_v1 = crate::state::FaceDownPaidV1(true);
             }
         }
     }
+}
+
+/// The exact stays that the cost of an activated ability says to exile: its own
+/// source, and what the player chose as craft material. Each is as it was right
+/// before the payment. Material from a graveyard is no stay on the battlefield,
+/// so it never matches one.
+fn exiled_by_activation_cost(
+    pending: &PendingActivation,
+    frozen: &FrozenActivationSource,
+) -> Vec<ObjectLinkV4> {
+    frozen
+        .ability
+        .cost
+        .iter()
+        .filter_map(|component| match component {
+            CostComponent::ExileSelf => Some(ObjectLinkV4 {
+                object: frozen.source.source,
+                zone_change_count: frozen.source.zone_change_count,
+            }),
+            CostComponent::ExileCraftArtifactMaterial => {
+                pending
+                    .object_cost_chosen
+                    .first()
+                    .map(|material| ObjectLinkV4 {
+                        object: material.object,
+                        zone_change_count: material.expected_zone_change_count,
+                    })
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Installs an ability whose full cost has just committed. `discarded`
@@ -45687,7 +45730,10 @@ fn push_paid_activation_in_scope(
         .into_iter()
         .map(|object| PaidCostRefV4::capture(state, object))
         .collect();
-    frozen.face_down.mark_sacrificed(state, &mut paid_cost_refs);
+    let exiled = exiled_by_activation_cost(&pending, &frozen);
+    frozen
+        .face_down
+        .mark_payments(state, &exiled, &mut paid_cost_refs);
     // Station counts the tapped creature's power as the ability resolves, or
     // as it last existed on the battlefield (702.184a and its rulings): the
     // record is refreshed as last-known information if the creature leaves.
