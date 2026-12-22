@@ -23,6 +23,8 @@ mod cube_training_driver_v1;
 mod eternal_bo3_v1;
 #[path = "eternal/eternal_catalog_v1.rs"]
 mod eternal_catalog_v1;
+#[path = "eternal/eternal_cub_sacrifice_mana_v1.rs"]
+mod eternal_cub_sacrifice_mana_v1;
 #[path = "eternal/eternal_cube_c1a_v1.rs"]
 mod eternal_cube_c1a_v1;
 #[path = "eternal/eternal_cube_c1b_v1.rs"]
