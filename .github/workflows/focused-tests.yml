@@ -32,7 +32,7 @@ name: Focused Rust tests
           - lib
         default: eternal_integration
       tests:
-        description: Parts of test names, separated by spaces. Each must match at least one test.
+        description: Parts of test names, separated by spaces. Each must run at least one test.
         type: string
         required: true
       features:
@@ -197,6 +197,11 @@ jobs:
           for filter in $FILTERS; do
             code=0
             cargo test $CARGO_ARGS $TARGET -- "$filter" 2>&1 | tee focused.log || code=$?
+            # An ignored test matches its filter without running.
+            if [ "$code" -eq 0 ] && ! grep -qE '^test result: .* [1-9][0-9]* passed;' focused.log; then
+              echo "::error::every test that matches $filter is ignored with these features"
+              code=1
+            fi
             [ "$code" -eq 0 ] || status=$code
             {
               echo
