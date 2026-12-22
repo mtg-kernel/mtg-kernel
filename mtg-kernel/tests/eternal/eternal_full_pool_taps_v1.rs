@@ -543,6 +543,62 @@ fn issue1683_a_granted_tap_needs_room_for_the_added_green() {
     }
 }
 
+/// Katilda gives Urza "{T}: Add {U}", and Urza can also tap an artifact for
+/// {U}. Only Urza's own tap is a creature tapped for mana. So if the Cub's {G}
+/// has no room, the action names the artifact, and the Cub adds nothing.
+#[test]
+fn issue1683_a_printed_cost_pays_if_the_granted_tap_has_no_room() {
+    for mut game in games() {
+        game.put(KATILDA);
+        game.put(CUB);
+        let urza = game.put("Urza, Lord High Artificer");
+        let ring = game.put("Sol Ring");
+        let own = Action::ActivateManaAbility(urza);
+        game.set_mana(&[(G, 254)]);
+        assert_eq!(game.taps(urza), [own.clone()]);
+        let mut tapped = game.copy();
+        tapped.act(own.clone());
+        assert_eq!(tapped.mana(), pool(&[(U, 1), (G, 255)]));
+        tapped.next();
+
+        game.set_mana(&[(G, 255)]);
+        let action = Action::ActivateManaAbilityWithCostTarget(urza, U, ring);
+        assert_eq!(game.taps(urza), [action.clone()]);
+        game.next();
+        let before = game.state.diagnostic_state_hash();
+        assert!(engine::step(&mut game.state, own).is_err());
+        assert_eq!(game.state.diagnostic_state_hash(), before);
+        game.act(action);
+        assert_eq!(game.mana(), pool(&[(U, 1), (G, 255)]));
+        assert!(!game.state.objects.get(urza).tapped);
+        assert!(game.state.objects.get(ring).tapped);
+        assert!(game.taps(urza).is_empty());
+    }
+}
+
+/// Tablet of Discovery makes {R}, or {R}{R} for instants and sorceries only.
+/// The Cub's {G} needs room for both.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1683_popular_tablet_needs_room_for_the_added_green() {
+    for mut game in games() {
+        let tablet = game.put("Tablet of Discovery");
+        game.put(CUB);
+        game.make_robot(tablet);
+        let one = (Action::ActivateManaAbility(tablet), vec![(R, 1), (G, 1)]);
+        let two = (Action::ActivateManaAbilityChoice(tablet, R), vec![(G, 1)]);
+        let units = |game: &Game| {
+            let seat = &game.state.players[game.player.index()];
+            seat.restricted_mana_pool.0.len()
+        };
+        let played = game.check(tablet, &[(G, 254)], &[one, two.clone()]);
+        assert_eq!([units(&played[0]), units(&played[1])], [0, 2]);
+        let played = game.check(tablet, &[(R, 255), (G, 254)], &[two]);
+        assert_eq!(units(&played[0]), 2);
+        game.check(tablet, &[(G, 255)], &[]);
+    }
+}
+
 /// Delighted Halfling's colored mana is only for legendary spells and takes no
 /// room in the ordinary pool. The Cub's {G} is ordinary mana and does.
 #[test]
