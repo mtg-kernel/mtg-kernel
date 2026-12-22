@@ -516,6 +516,83 @@ fn genuine_natural_untap_and_stun_replacement_mandatory_trigger_both_seats() {
     }
 }
 
+/// #1582. The trigger from the untap step goes on the stack in the upkeep,
+/// where the active player orders it with Delver of Secrets's. Nobody has
+/// priority before that. The Fish is made once.
+#[test]
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn an_untap_step_trigger_waits_for_the_upkeep_both_seats() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for with_delver in [false, true] {
+            let (mut state, host, pole) = fixture(actor);
+            add(&mut state, actor, host, pole);
+            finish(&mut state);
+            if with_delver {
+                put(&mut state, actor, "Delver of Secrets", Zone::Battlefield);
+            }
+            for _ in 0..100 {
+                if state.active_player != actor && state.step == Step::End {
+                    break;
+                }
+                pass(&mut state);
+            }
+            assert_eq!(
+                (state.active_player, state.step),
+                (actor.opponent(), Step::End)
+            );
+            let mut restored = snapshot(&state);
+            for branch in [&mut state, &mut restored] {
+                let mut decision = next(branch);
+                for _ in 0..20 {
+                    if branch.active_player == actor {
+                        break;
+                    }
+                    pass(branch);
+                    decision = next(branch);
+                }
+                // Without the fix this is the untap step.
+                assert_eq!((branch.active_player, branch.step), (actor, Step::Upkeep));
+                assert!(!branch.objects.get(host).tapped);
+                if with_delver {
+                    assert!(
+                        matches!(decision, Decision::OrderTriggers { player, ref pending }
+                            if player == actor && pending.len() == 2),
+                        "{decision:?}"
+                    );
+                    assert!(branch.stack.is_empty());
+                } else {
+                    assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
+                    assert_eq!(branch.stack.len(), 1);
+                    assert_eq!(branch.stack[0].source, pole);
+                    finish(branch);
+                    assert_eq!(branch.step, Step::Upkeep);
+                    assert_eq!(fish(branch, actor), 1);
+                    assert_eq!(branch.objects.get(pole).counters.bait, 0);
+                }
+                lifecycle::validate_state(&snapshot(branch)).unwrap();
+            }
+            assert_eq!(state, restored);
+        }
+    }
+}
+/// Answers one decision, without attacking or blocking.
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn pass(state: &mut GameState) {
+    let action = match next(state) {
+        Decision::CastSpellOrPass { .. } => Action::Pass,
+        Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+        Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+        other => panic!("unexpected decision {other:?}"),
+    };
+    engine::issue_and_step_for_test(state, action).unwrap();
+}
+
 #[test]
 #[cfg(all(
     feature = "limited-fdn-fixtures",
