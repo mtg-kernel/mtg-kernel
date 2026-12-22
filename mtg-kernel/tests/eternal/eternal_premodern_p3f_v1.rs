@@ -1205,51 +1205,6 @@ mod records_survive_phasing {
         }
     }
 
-    /// The echo trigger is waiting to resolve when its creature phases out. It
-    /// can't be sacrificed then, so nobody is asked to pay, and it is back a
-    /// turn later without owing echo. Both for a creature that was away
-    /// before, and for one that was not.
-    #[test]
-    fn echo_asks_for_no_payment_while_the_creature_is_phased_out() {
-        for card in ECHO {
-            for owner in SEATS {
-                for away_before in [true, false] {
-                    let other = owner.opponent();
-                    let (mut state, creature) = cast_with_echo(owner, card);
-                    if away_before {
-                        phase_out(&mut state, other, creature);
-                    }
-                    pass_until(&mut state, |state| {
-                        state.active_player == owner
-                            && state.step == Step::Upkeep
-                            && state
-                                .stack
-                                .last()
-                                .is_some_and(|item| item.source == creature)
-                    });
-                    assert!(!phased_out(&state, creature));
-                    phase_out_with_gates(&mut state, other, creature);
-                    assert!(
-                        state.stack.iter().any(|item| item.source == creature),
-                        "the echo trigger still waits"
-                    );
-                    live_and_reloaded(state, |game| {
-                        // Their lands could pay for it.
-                        settled(game);
-                        assert_eq!(game.step, Step::Upkeep);
-                        assert!(phased_out(game, creature), "{} {owner:?}", card.0);
-                        assert!(game.players[owner.index()]
-                            .battlefield
-                            .iter()
-                            .all(|&land| !game.objects.get(land).tapped));
-                        to_main_of(game, other);
-                        phases_in(game, owner, creature);
-                    });
-                }
-            }
-        }
-    }
-
     /// Dress Down takes Blastoderm's shroud away, so it can be phased out.
     #[test]
     fn fade_counters_stay_through_phasing() {

@@ -347,32 +347,6 @@ pub(crate) fn execute(op: &P2dOpV1, ctx: &ExecCtx, state: &mut GameState) -> Cha
     crossed_v1(state)
 }
 
-/// Whether `options` are an echo trigger's and its source is phased out: that
-/// permanent can't be sacrificed, so its payment isn't asked for (702.26b). A
-/// source that really left still asks, as before.
-pub(crate) fn echo_source_phased_out(
-    options: &[EffectOp],
-    ctx: &ExecCtx,
-    state: &GameState,
-) -> bool {
-    let echo = |op: &EffectOp| match op {
-        EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::P2dV1(op))) => matches!(
-            op,
-            P2dOpV1::EchoPayV1 | P2dOpV1::DonatedGuideEchoPayV1 | P2dOpV1::DonatedEchoPayV1 { .. }
-        ),
-        _ => false,
-    };
-    matches!(options, [pay, sacrifice]
-        if echo(pay) && *sacrifice == p2d(P2dOpV1::EchoSacrificeV1))
-        && ctx.ability_source_contract.is_some_and(|contract| {
-            state
-                .objects
-                .try_get(contract.source)
-                .is_some_and(|live| live.zone_change_count == contract.zone_change_count)
-                && crate::state::object_is_phased_out(state, contract.source)
-        })
-}
-
 fn pay_or_sacrifice(ctx: &ExecCtx, state: &mut GameState, cost: Option<(&[ManaColor], u8)>) {
     let Some((colors, generic)) = cost else {
         halt(state, ctx.source);
