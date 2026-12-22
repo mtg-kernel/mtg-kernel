@@ -6298,3 +6298,151 @@ fn cube_copies_load_refuses_a_tokens_exception_without_its_card() {
         );
     }
 }
+
+/// `actor` casts Fractured Identity on `target`, and the opponent of its
+/// controller creates `count` tokens that are copies of it.
+fn fractured_copies(
+    state: &mut GameState,
+    actor: PlayerId,
+    target: ObjectId,
+    count: usize,
+) -> Vec<ObjectId> {
+    let copied = state.objects.get(target).card_def;
+    let gets = state.objects.get(target).controller.opponent();
+    let before = state.players[gets.index()].battlefield.clone();
+    let spell = put(state, actor, "Fractured Identity", Zone::Hand);
+    pool(state, actor, &[ManaColor::W, ManaColor::U], 3);
+    cast(state, spell, &[Target::Object(target)]);
+    if has_subtype(state, target, Subtype::Illusion) {
+        // Phantasmal Image would be sacrificed before the spell resolves.
+        stifle_top(state, actor);
+    }
+    settled(state);
+    assert!(!on_battlefield(state, target));
+    let mut tokens = state.players[gets.index()].battlefield.clone();
+    tokens.retain(|&object| {
+        !before.contains(&object) && state.objects.get(object).card_def == copied
+    });
+    assert_eq!(tokens.len(), count);
+    tokens
+}
+
+/// #1644: Fractured Identity on a prototyped Boulderbranch Golem gives a green 3/3
+/// with mana value 4 that gains 3 life, and on a full one a 6/5 that gains 6. With
+/// Elspeth, Storm Slayer both tokens are like that. Reanimate's Metamorph copies
+/// the same values.
+#[test]
+fn cube_copies_fractured_identity_copies_the_prototype_values() {
+    for (actor, count, prototyped) in [P0, P1].into_iter().flat_map(|actor| {
+        [1, 2]
+            .into_iter()
+            .flat_map(move |count| [true, false].map(|own| (actor, count, own)))
+    }) {
+        let opponent = actor.opponent();
+        let mut state = main_phase_of(opponent);
+        let golem = if prototyped {
+            cast_prototyped_golem(&mut state, opponent)
+        } else {
+            put(
+                &mut state,
+                opponent,
+                "Boulderbranch Golem",
+                Zone::Battlefield,
+            )
+        };
+        to_main_of(&mut state, actor);
+        if count == 2 {
+            elspeth_enters(&mut state, actor);
+        }
+        let before = life(&state, actor);
+        let tokens = fractured_copies(&mut state, actor, golem, count);
+        let each = if prototyped { 3 } else { 6 };
+        let gained = each * i32::try_from(count).unwrap();
+        assert_eq!(life(&state, actor), before + gained, "{actor:?} {count}");
+        live_and_reloaded(state, |state| {
+            let mut golems = tokens.clone();
+            golems.push(metamorph_returns_as(state, actor, tokens[0]));
+            to_main_of(state, opponent);
+            for &golem in &golems {
+                if prototyped {
+                    is_prototyped_golem(state, golem);
+                } else {
+                    is_full_golem(state, golem);
+                }
+            }
+            next(&mut reload(state));
+        });
+    }
+}
+
+/// #1644: Fractured Identity's token has what a copy effect added to the exiled
+/// permanent. The player exiles their own, so the opponent gets the token. It
+/// stays after the turn, also one that has the haste of Reflection's token.
+/// Reanimate's Metamorph copies the same, and the save is accepted.
+#[test]
+fn cube_copies_fractured_identity_copies_what_a_copy_added() {
+    for (actor, kind) in [P0, P1].into_iter().flat_map(|actor| {
+        CHANGED
+            .into_iter()
+            .chain(["Reflection"])
+            .map(move |kind| (actor, kind))
+    }) {
+        let mut state = main_phase_of(actor);
+        let reflection = kind == "Reflection";
+        let target = if reflection {
+            let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+            reflection_copies(&mut state, actor, enforcer, 1)[0]
+        } else {
+            changed_copy(&mut state, actor, kind)
+        };
+        let token = fractured_copies(&mut state, actor, target, 1)[0];
+        live_and_reloaded(state, |state| {
+            let copy = metamorph_returns_as(state, actor, token);
+            next(&mut reload(state));
+            to_main_of(state, actor.opponent());
+            for object in [token, copy] {
+                assert!(on_battlefield(state, object), "{actor:?} {kind}");
+                has_exception(state, object, kind);
+                assert_eq!(hasty(state, object), reflection, "{actor:?} {kind}");
+            }
+            next(&mut reload(state));
+        });
+    }
+}
+
+/// #1644: Absorbing Man is a copy of a Mind Stone when Fractured Identity exiles
+/// him. The token is a Mind Stone that is also Absorbing Man, a legendary 4/4 with
+/// vigilance, and stays that way when his own copy would have ended.
+#[test]
+fn cube_copies_fractured_identity_copies_absorbing_mans_exceptions() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        pass_until(&mut state, |s| s.active_player != actor);
+        pass_until(&mut state, |s| {
+            s.active_player == actor && s.step == Step::Main1
+        });
+        settle_choosing(&mut state, stone);
+        let is_man = |state: &GameState, object: ObjectId| {
+            assert_eq!(state.objects.get(object).card_def, id("Mind Stone"));
+            assert_eq!(engine::effective_name(state, object), "Absorbing Man");
+            assert!(has_type(state, object, CardType::Creature));
+            assert!(has_type(state, object, CardType::Artifact));
+            assert_eq!(power_toughness(state, object), (4, 4));
+            assert!(engine::effective_supertypes(state, object).contains(&Supertype::Legendary));
+            assert!(keyword(state, object, Keywords::VIGILANCE));
+        };
+        is_man(&state, man);
+        let token = fractured_copies(&mut state, actor, man, 1)[0];
+        live_and_reloaded(state, |state| {
+            let copy = metamorph_returns_as(state, actor, token);
+            next(&mut reload(state));
+            to_main_of(state, actor.opponent());
+            to_main_of(state, actor);
+            is_man(state, token);
+            is_man(state, copy);
+            next(&mut reload(state));
+        });
+    }
+}
