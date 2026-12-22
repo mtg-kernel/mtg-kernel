@@ -649,78 +649,66 @@ fn landfall_survives_export_when_either_deck_can_use_it() {
     }
 }
 
-/// Thespian's Stage is a Shifting Woodland and then, through Woodland's
-/// ability, a Baleful Strix. The order of the two copies is public, so both
-/// players' exports carry it with the permanent's exported number.
+/// The export gives a saved copy order the new numbers of its permanent and
+/// of an Assimilation Aegis, and the Aegis copy's new timestamp. The order
+/// itself stays.
 #[cfg(feature = "eternal-fixtures")]
 #[test]
-fn copy_order_is_exported_to_both_viewers() {
-    use crate::card_def::card_id_by_name;
-    use crate::copy_order_v1::{check_rows, CopyKindV1};
-    use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
-    use crate::event::{propose_and_commit, ProposedEvent};
-    use crate::mana::ManaColor;
-    use crate::state::{Target, Zone};
+fn copy_order_is_exported_with_new_numbers() {
+    use super::rewrite::{has_tag, tagged_value, ClassV1, RefV1, WalkerV1};
+    use crate::copy_order_v1::{CopyKindV1, CopyOrderV1, CopyRowV1};
+    use crate::ids::ObjectId;
+    use crate::state::ObjectLinkV4;
 
-    let id = |name: &str| card_id_by_name(name).unwrap();
-    let names = [
-        "Thespian's Stage",
-        "Shifting Woodland",
-        "Baleful Strix",
-        "Lightning Bolt",
-        "Island",
-    ];
-    let mut own: Vec<u16> = names.iter().map(|name| id(name)).collect();
-    own.extend([id("Forest"); 4]);
-    let lists = [own, vec![id("Island"); 9]];
-    let p0 = PlayerId::P0;
-    let mut state = copy_game(&lists, &[p0; 5]);
-    let [stage, model, strix, bolt, island] = names.map(|name| hand_card(&state, p0, id(name)));
-    for land in [stage, model] {
-        propose_and_commit(
-            &mut state,
-            ProposedEvent::zone_change(land, Zone::Battlefield),
-        );
+    let link = |object, zone_change_count| ObjectLinkV4 {
+        object: ObjectId(object),
+        zone_change_count,
+    };
+    let order = |host, aegis, attachment_timestamp| CopyOrderV1 {
+        rows: vec![CopyRowV1 {
+            host,
+            copies: vec![
+                CopyKindV1::Stage,
+                CopyKindV1::Aegis {
+                    aegis,
+                    attachment_timestamp,
+                },
+                CopyKindV1::Woodland,
+            ],
+        }],
+    };
+    let mut value = tagged_value(&order(link(7, 3), link(9, 2), 40));
+    let mut resolve = |found: RefV1| {
+        let (object, generation) = match (found.object.0, found.generations.as_slice()) {
+            (7, [3]) => (1, 1),
+            (9, [2]) => (2, 0),
+            other => panic!("unexpected reference {other:?}"),
+        };
+        Ok(Some((object, vec![generation])))
+    };
+    let mut timestamp = |old: u64| (old == 40).then_some(5);
+    WalkerV1 {
+        resolve: &mut resolve,
+        timestamp: &mut timestamp,
+        slot: 0,
+        check_pairs: true,
+        self_object: None,
+        item_self_paid: None,
+        container: None,
+        container_seq: None,
+        seq_next: 0,
+        membership: false,
+        turn_scoped: false,
+        announcing: false,
+        in_cast_origin_route: false,
     }
-    for card in [strix, bolt, island] {
-        propose_and_commit(
-            &mut state,
-            ProposedEvent::zone_change(card, Zone::Graveyard),
-        );
-    }
-    for (green, target) in [(0, model), (2, strix)] {
-        let pool = &mut state.players[0].mana_pool;
-        pool[ManaColor::G.pool_index()] = green;
-        pool[ManaColor::C.pool_index()] = 2;
-        advance_until_decision(&mut state);
-        issue_and_step_for_test(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
-        issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target))).unwrap();
-        assert!(matches!(
-            pass_until_stack_empty(&mut state),
-            Decision::CastSpellOrPass { .. }
-        ));
-        assert_eq!(
-            state.objects.get(stage).card_def,
-            state.objects.get(target).card_def
-        );
-    }
-    for (mode, export) in EXPORT_MODES {
-        for viewer in [PlayerId::P0, PlayerId::P1] {
-            let at = format!("{mode}, viewer {viewer:?}");
-            let out = export(&token_input(&state, viewer, &lists))
-                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
-            let rows = &out.state.eternal_v1.as_ref().unwrap().copy_order.rows;
-            assert_eq!(rows.len(), 1, "{at}");
-            let copies = [CopyKindV1::Stage, CopyKindV1::Woodland];
-            assert_eq!(rows[0].copies, copies, "{at}");
-            let link = rows[0].host;
-            let host = out.state.objects.get(link.object);
-            assert_eq!(host.zone, Zone::Battlefield, "{at}");
-            assert_eq!(host.card_def, id("Baleful Strix"), "{at}");
-            assert_eq!(host.zone_change_count, link.zone_change_count, "{at}");
-            assert_eq!(check_rows(&out.state), Ok(()), "{at}");
-        }
-    }
+    .walk(&mut value, ClassV1::Live, "copy_order")
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(!has_tag(&value));
+    assert_eq!(
+        serde_json::from_value::<CopyOrderV1>(value).unwrap(),
+        order(link(1, 1), link(2, 0), 5)
+    );
 }
 
 /// A cleanup discard binds the complete current hand. Its projected copy

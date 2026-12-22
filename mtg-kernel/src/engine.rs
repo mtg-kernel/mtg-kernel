@@ -58947,7 +58947,11 @@ mod tests {
             issue_and_step_for_test(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
             issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
                 .unwrap();
-            resolve_the_stack(&mut state);
+            // The ability goes on the stack at the next decision.
+            assert!(matches!(
+                pass_until_stack_resolves(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
             assert_eq!(
                 state.objects.get(stage).card_def,
                 state.objects.get(target).card_def

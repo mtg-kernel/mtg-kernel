@@ -2100,3 +2100,29 @@ fn cube_copies_stage_is_the_land_again_after_a_woodland_copy_ends() {
         );
     }
 }
+
+/// A save from before the order was kept has one record for Stage's copy and
+/// the Woodland copy that replaced it. It plays on as it did then: Stage's
+/// ability is gone, and at cleanup the card is a plain Thespian's Stage.
+#[test]
+fn cube_copies_old_save_of_a_stage_under_a_woodland_copy_plays_as_before() {
+    for actor in [P0, P1] {
+        let (mut state, stage, strix) = stage_as_woodland(actor);
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+        activate(&mut state, stage, 0, &[Target::Object(strix)]);
+        settled(&mut state);
+        let mut save = serde_json::to_value(&state).unwrap();
+        let eternal = save["eternal_v1"].as_object_mut().unwrap();
+        assert!(eternal.remove("copy_order").is_some());
+        let records = eternal["e7a"]["copies"].as_array_mut().unwrap();
+        assert_eq!(records.len(), 2, "Stage's record, then Woodland's");
+        records.pop();
+        let mut old: GameState = serde_json::from_value(save).unwrap();
+        next(&mut old);
+        assert_eq!(old.objects.get(stage).card_def, id("Baleful Strix"));
+        let offered = offered_with_two_mana(&old, stage);
+        assert!(offered.is_empty(), "{actor:?}: {offered:?}");
+        pass_until(&mut old, |state| state.active_player == actor.opponent());
+        assert_eq!(old.objects.get(stage).card_def, id("Thespian's Stage"));
+    }
+}

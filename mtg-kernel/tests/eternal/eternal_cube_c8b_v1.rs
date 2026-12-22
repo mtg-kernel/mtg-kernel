@@ -2865,6 +2865,7 @@ fn cube_copies_permanent_with_two_copies_leaves_as_its_own_card() {
         for place in [Zone::Graveyard, Zone::Hand, Zone::Exile] {
             let (state, woodland) = woodland_as_strix_as_elves(actor);
             live_and_reloaded(state, |state| {
+                next(state);
                 event::propose_and_commit(state, ProposedEvent::zone_change(woodland, place));
                 assert_eq!(zone(state, woodland), place);
                 assert_eq!(
@@ -3001,36 +3002,105 @@ fn cube_copies_order_is_absent_from_other_saves_and_hashes() {
     assert_ne!(state.state_hash(), reversed.state_hash());
 }
 
-/// Saheeli makes Mind Stone a copy of Curie, and it uses Curie's ability. That
-/// copy has no end, so Mind Stone stays the Baleful Strix when Saheeli's
-/// would have ended.
+/// Saheeli makes Mind Stone a copy of Curie, or a Shifting Woodland becomes the
+/// Curie card in the graveyard. The permanent uses Curie's ability. That copy
+/// has no end, so it stays the Baleful Strix when the older copy would have
+/// ended.
 #[test]
-fn cube_copies_curie_ability_from_a_saheeli_copy_does_not_end_at_cleanup() {
+fn cube_copies_curie_ability_from_a_temporary_copy_does_not_end_at_cleanup() {
+    for actor in [P0, P1] {
+        for own in ["Mind Stone", "Shifting Woodland"] {
+            let mut state = main_phase_of(actor);
+            let host = put(&mut state, actor, own, Zone::Battlefield);
+            let strix = put(&mut state, actor, "Baleful Strix", Zone::Battlefield);
+            let curie = "Curie, Emergent Intelligence";
+            if own == "Mind Stone" {
+                let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+                pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+                cast(&mut state, saheeli, &[]);
+                settled(&mut state);
+                let curie = put(&mut state, actor, curie, Zone::Battlefield);
+                saheeli_copies_keeping(&mut state, saheeli, host, curie, host);
+            } else {
+                let curie = put(&mut state, actor, curie, Zone::Graveyard);
+                put(&mut state, actor, "Lightning Bolt", Zone::Graveyard);
+                put(&mut state, actor, "Island", Zone::Graveyard);
+                woodland_becomes(&mut state, actor, host, curie);
+            }
+            pool(&mut state, actor, &[ManaColor::U], 1);
+            assert!(activatable(&mut state, host, 0));
+            act(&mut state, Action::ActivateAbility(host, 0));
+            settle_choosing(&mut state, strix);
+            assert_eq!(zone(&state, strix), Zone::Exile);
+            live_and_reloaded(state, |state| {
+                next(state);
+                assert_eq!(state.objects.get(host).card_def, id("Baleful Strix"));
+                assert!(saved_orders(state).is_empty());
+                to_next_main(state, actor);
+                assert_eq!(state.objects.get(host).card_def, id("Baleful Strix"));
+                assert_eq!(power_toughness(state, host), (1, 1));
+                event::propose_and_commit(state, ProposedEvent::zone_change(host, Zone::Graveyard));
+                assert_eq!(state.objects.get(host).card_def, id(own));
+            });
+        }
+    }
+}
+
+/// The abilities of `source` its controller could use now with {2} more.
+fn offered_with_two_mana(state: &GameState, source: ObjectId) -> Vec<u8> {
+    let mut probe = state.clone();
+    let player = probe.objects.get(source).controller;
+    pool(&mut probe, player, &[], 2);
+    priority(&mut probe)
+        .1
+        .into_iter()
+        .filter(|&(object, _)| object == source)
+        .map(|(_, index)| index)
+        .collect()
+}
+
+/// Thespian's Stage has been a Seat of the Synod since last turn when Saheeli
+/// makes it a copy of Llanowar Elves. Her copy lacks Stage's ability, so it is
+/// gone until cleanup. Then the Stage is the Seat again and offers it.
+#[test]
+fn cube_copies_saheeli_copy_hides_stages_kept_ability_until_cleanup() {
     for actor in [P0, P1] {
         let mut state = main_phase_of(actor);
+        let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+        let other = actor.opponent();
+        let seat = put(&mut state, other, "Seat of the Synod", Zone::Battlefield);
+        pool(&mut state, actor, &[], 2);
+        activate(&mut state, stage, 0, &[Target::Object(seat)]);
+        settled(&mut state);
+        to_next_main(&mut state, actor);
+        let seat = &CARD_DEFS[id("Seat of the Synod") as usize];
+        let kept = [u8::try_from(seat.activated_abilities.len()).unwrap()];
+        assert_eq!(offered_with_two_mana(&state, stage), kept, "{actor:?}");
+
         let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
         pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
         cast(&mut state, saheeli, &[]);
         settled(&mut state);
-        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
-        let curie = "Curie, Emergent Intelligence";
-        let curie = put(&mut state, actor, curie, Zone::Battlefield);
-        let strix = put(&mut state, actor, "Baleful Strix", Zone::Battlefield);
-        saheeli_copies_keeping(&mut state, saheeli, stone, curie, stone);
-        pool(&mut state, actor, &[ManaColor::U], 1);
-        assert!(activatable(&mut state, stone, 0));
-        act(&mut state, Action::ActivateAbility(stone, 0));
-        settle_choosing(&mut state, strix);
-        assert_eq!(zone(&state, strix), Zone::Exile);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, stage, elves);
+        assert_eq!(
+            saved_orders(&state),
+            [(stage, vec!["Stage".to_owned(), "Saheeli".to_owned()])]
+        );
         live_and_reloaded(state, |state| {
             next(state);
-            assert_eq!(state.objects.get(stone).card_def, id("Baleful Strix"));
+            assert!(!state.objects.get(stage).tapped);
+            let offered = offered_with_two_mana(state, stage);
+            assert!(offered.is_empty(), "{actor:?}: {offered:?}");
+            pass_until(state, |s| s.active_player != actor);
+            assert_eq!(
+                state.objects.get(stage).card_def,
+                id("Seat of the Synod"),
+                "{actor:?}"
+            );
             assert!(saved_orders(state).is_empty());
             to_next_main(state, actor);
-            assert_eq!(state.objects.get(stone).card_def, id("Baleful Strix"));
-            assert_eq!(power_toughness(state, stone), (1, 1));
-            event::propose_and_commit(state, ProposedEvent::zone_change(stone, Zone::Graveyard));
-            assert_eq!(state.objects.get(stone).card_def, id("Mind Stone"));
+            assert_eq!(offered_with_two_mana(state, stage), kept, "{actor:?}");
         });
     }
 }
