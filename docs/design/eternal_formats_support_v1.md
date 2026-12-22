@@ -1724,9 +1724,10 @@ P2c is built in `src/eternal_premodern_p2c_v1.rs` (with `statics` and `targets` 
 tables head the `eternal_cards_v1` chains (subtype ids from 280: Saproling, Centaur). Its state
 (`P2cStateV1`) is created only when one of its cards needs it. New primitives:
 
-- Undiscovered Paradise records each tap for mana and returns to hand as its controller's untap
-  step begins (a hook in the untap loop, skipped while Stasis skips the whole step, so the land
-  returns in the next untap step that happens); Reflecting Pool has one ability per mana type,
+- Undiscovered Paradise records who tapped it for mana and returns to hand in that player's next
+  untap step, whoever controls it by then (before the untap loop if the opponent does, otherwise in
+  it; skipped while Stasis skips the whole step, so the land returns in the next untap step that
+  happens, and never if it is phased out in the step it was due in); Reflecting Pool has one ability per mana type,
   each gated by `ManaAbilityConditionDef::ControllerOtherLandCouldProduceV1` (another land, not a
   Reflecting Pool, whose current mana abilities could add the type: printed colors, restricted
   colors and gated abilities with their conditions and costs ignored, plus abilities granted by

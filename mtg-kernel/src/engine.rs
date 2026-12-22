@@ -34511,6 +34511,18 @@ fn run_step_entry_action_after(
             #[cfg(feature = "popular-202612-fixtures")]
             let orb = orb.or_else(|| crate::popular_w03_v1::winter_moon(state));
             let mut held_lands = Vec::new();
+            // Undiscovered Paradise returns for the player who tapped it, also
+            // while their opponent controls it (Premodern wave P2c). Their own
+            // returns in the loop below.
+            #[cfg(feature = "eternal-fixtures")]
+            if !untap_step_skipped {
+                use crate::eternal_premodern_p2c_v1::statics;
+                for id in statics::begin_due_returns(state) {
+                    if statics::return_at_untap(state, id) && stop_crossed_at_v1(state, id) {
+                        return;
+                    }
+                }
+            }
             for id in permanents {
                 // In a skipped step nothing untaps or returns to hand, and
                 // "doesn't untap during its controller's next untap step"
