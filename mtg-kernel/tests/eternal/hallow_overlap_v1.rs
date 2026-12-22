@@ -503,21 +503,34 @@ fn waiting_goyf(active: PlayerId) -> (GameState, ObjectId, CardStableRefV1) {
     let goyf = cast(&mut state, active, "Nethergoyf", None);
     shields(&mut state, goyf, &[active, active.opponent()]);
     aim_pyrogoyf(&mut state, active.opponent(), 1);
-    let permanent = permanent(&state, goyf);
+    let on_battlefield = state.objects.get(goyf);
+    assert_eq!(on_battlefield.zone, Zone::Battlefield);
+    let permanent = CardStableRefV1 {
+        arena_id: goyf.0,
+        card_db_id: on_battlefield.card_def,
+        owner: active.into(),
+        controller: active.into(),
+        zone: Zone::Battlefield,
+        zone_change_count: on_battlefield.zone_change_count,
+    };
     (state, goyf, permanent)
 }
 
-/// The reference to `object` on the battlefield, as it is now.
-fn permanent(state: &GameState, object: ObjectId) -> CardStableRefV1 {
-    let live = state.objects.get(object);
-    assert_eq!(live.zone, Zone::Battlefield);
+/// `name`, a card of `owner`, in the hidden `zone` where `object` is now.
+fn hidden_card(
+    state: &GameState,
+    object: ObjectId,
+    name: &str,
+    owner: PlayerId,
+    zone: Zone,
+) -> CardStableRefV1 {
     CardStableRefV1 {
         arena_id: object.0,
-        card_db_id: live.card_def,
-        owner: live.owner.into(),
-        controller: live.controller.into(),
-        zone: Zone::Battlefield,
-        zone_change_count: live.zone_change_count,
+        card_db_id: card_id_by_name(name).unwrap(),
+        owner: owner.into(),
+        controller: owner.into(),
+        zone,
+        zone_change_count: state.objects.get(object).zone_change_count,
     }
 }
 
@@ -681,10 +694,10 @@ fn issue1777_hallow_answers_do_not_tell_where_another_lhurgoyf_went() {
 
 /// A second Pyrogoyf arrives, and both trigger, so its own ability waits too.
 /// Then the opponent takes it with Dominate, and it goes back to its owner. It
-/// deals the damage of both abilities as the opponent's creature, which it was
-/// when it left. Its own ability still knows it as `active`'s.
+/// was the opponent's creature when it left. The answers don't call it that,
+/// and still name the card where it is now.
 #[test]
-fn issue1777_hallow_answers_name_the_last_controller_of_a_lhurgoyf() {
+fn issue1777_hallow_answers_say_nothing_new_about_a_stolen_lhurgoyf() {
     let deck = [
         "Pyrogoyf",
         "Pyrogoyf",
@@ -700,7 +713,7 @@ fn issue1777_hallow_answers_name_the_last_controller_of_a_lhurgoyf() {
     ];
     for active in SEATS {
         let thief = active.opponent();
-        let [in_hand, in_library] = [Zone::Hand, Zone::Library].map(|zone| {
+        for zone in [Zone::Hand, Zone::Library] {
             let mut state = board_with(active, deck);
             first_pyrogoyf(&mut state, active);
             state.players[active.index()].mana_pool[ManaColor::R.pool_index()] = 1;
@@ -715,27 +728,27 @@ fn issue1777_hallow_answers_name_the_last_controller_of_a_lhurgoyf() {
             state.players[thief.index()].mana_pool[ManaColor::C.pool_index()] = 5;
             cast(&mut state, thief, "Dominate", Some(Target::Object(goyf)));
             resolve_spell(&mut state, |cards| panic!("unexpected choice {cards:?}"));
-            let stolen = permanent(&state, goyf);
-            assert_eq!(stolen.owner, active.into());
-            assert_eq!(stolen.controller, thief.into());
+            let stolen = state.objects.get(goyf);
+            assert_eq!(stolen.zone, Zone::Battlefield);
+            assert_eq!(stolen.controller, thief);
 
             creature_goes_to(&mut state, active, goyf, zone);
+            let card = hidden_card(&state, goyf, "Pyrogoyf", active, zone);
             let asked = prevention_choices(&mut state, active);
             assert_eq!(asked.len(), 2, "{zone:?}");
             for (player, answers) in &asked {
                 assert_eq!(*player, thief, "{zone:?}");
-                assert_eq!(sources(answers), [&stolen, &stolen], "{zone:?}");
+                assert_eq!(sources(answers), [&card, &card], "{zone:?}");
             }
-            asked
-        });
-        assert_eq!(in_hand, in_library, "{active:?}");
+        }
     }
 }
 
-/// Phyrexian Metamorph arrives as a copy of Nethergoyf and leaves again. Its
-/// card is a Metamorph then, but the answers name the Nethergoyf that it was.
+/// Phyrexian Metamorph arrives as a copy of Nethergoyf and leaves again. No
+/// Metamorph was on the battlefield, so the answers don't say that. They still
+/// name the card where it is now.
 #[test]
-fn issue1777_hallow_answers_name_a_copied_lhurgoyf_as_the_copy() {
+fn issue1777_hallow_answers_say_nothing_new_about_a_copied_lhurgoyf() {
     let deck = [
         "Pyrogoyf",
         "Nethergoyf",
@@ -750,7 +763,7 @@ fn issue1777_hallow_answers_name_a_copied_lhurgoyf_as_the_copy() {
         "Forest",
     ];
     for active in SEATS {
-        let [in_hand, in_library] = [Zone::Hand, Zone::Library].map(|zone| {
+        for zone in [Zone::Hand, Zone::Library] {
             let mut state = board_with(active, deck);
             first_pyrogoyf(&mut state, active);
             state.players[active.index()].mana_pool[ManaColor::B.pool_index()] = 1;
@@ -776,20 +789,19 @@ fn issue1777_hallow_answers_name_a_copied_lhurgoyf_as_the_copy() {
             }
             act(&mut state, Action::ChooseEffectTarget(Target::Object(goyf)));
             aim_pyrogoyf(&mut state, active.opponent(), 1);
-            let copied = permanent(&state, copy);
-            assert_eq!(copied.card_db_id, state.objects.get(goyf).card_def);
+            let copied = state.objects.get(copy);
+            assert_eq!(copied.zone, Zone::Battlefield);
+            assert_eq!(copied.card_def, state.objects.get(goyf).card_def);
 
             creature_goes_to(&mut state, active, copy, zone);
-            assert_ne!(state.objects.get(copy).card_def, copied.card_db_id);
+            let card = hidden_card(&state, copy, "Phyrexian Metamorph", active, zone);
             let asked = prevention_choices(&mut state, active);
             let [(player, answers)] = &asked[..] else {
                 panic!("only one player is dealt damage: {asked:?}")
             };
             assert_eq!(*player, active.opponent(), "{zone:?}");
-            assert_eq!(sources(answers), [&copied, &copied], "{zone:?}");
-            asked
-        });
-        assert_eq!(in_hand, in_library, "{active:?}");
+            assert_eq!(sources(answers), [&card, &card], "{zone:?}");
+        }
     }
 }
 

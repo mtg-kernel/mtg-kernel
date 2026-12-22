@@ -8192,8 +8192,8 @@ fn feasible_core_policy_action_candidates_v5(
 /// - Any other ability's answers name a source in a public zone where it is.
 /// - A question that a later life of the same card asks isn't the ability's
 ///   ([`later_life_asks_v1`]). It names that card where it is.
-/// - The choice between prevention effects comes from no ability. It names a
-///   hidden source as it dealt the damage ([`name_damage_source_v1`]).
+/// - The choice between prevention effects comes from no ability. It has a rule
+///   of its own ([`name_damage_source_v1`]).
 ///
 /// This is for the public records only. The core rows keep the live reference,
 /// because FlatV1 and FlatV2 look the card up by it.
@@ -8233,7 +8233,11 @@ pub(crate) fn name_captured_source_v1<'a>(
 
 /// The same for the choice of what prevents damage first, such as one of two
 /// Hallows. That choice saves which object deals the damage. If the card is
-/// hidden now, the answers name it as that object.
+/// hidden now, the answers give the zone and the count of that object.
+///
+/// They never say anything new about the card, its owner or its controller. If
+/// the game remembers one of them differently, as it does after a copy or a
+/// change of control, the answers still name the card where it is now.
 ///
 /// A choice between two redirected sources isn't covered. It is asked in the
 /// name of the permanent that receives the damage.
@@ -8252,21 +8256,24 @@ fn name_damage_source_v1<'a>(
         return Ok(());
     };
     for source in rows.filter_map(effect_source_mut_v1) {
-        if source.arena_id == captured.arena_id {
-            *source = captured.clone();
+        let hidden = CardStableRefV1 {
+            zone: captured.zone,
+            zone_change_count: captured.zone_change_count,
+            ..source.clone()
+        };
+        if hidden == captured {
+            *source = hidden;
         }
     }
     Ok(())
 }
 
-/// `link` as it dealt the damage. A Lhurgoyf that Pyrogoyf lets deal damage has
-/// a record of what it was when it left, and that record comes first. An
-/// ability of the same creature can wait on the stack too, but it captured the
-/// creature earlier, perhaps under another player's control. The record needs
-/// no mask, because a face-down creature has no subtypes (708.2a).
-///
-/// Any other source is named as the resolving ability captured it, which is
-/// the uppermost one on the stack with that source.
+/// What the game remembers of `link`. A Lhurgoyf can have a record from when it
+/// left, for Pyrogoyf's ability, and that comes first. Otherwise it is what the
+/// uppermost ability on the stack with that source captured. This isn't always
+/// what the permanent was at the end. An ability captured its controller
+/// earlier, and names a copy that left by its own card. The record has the
+/// copied card even if the copy kept its own name, as Absorbing Man does.
 fn captured_damage_source_v1(
     state: &GameState,
     link: crate::state::ObjectLinkV4,
