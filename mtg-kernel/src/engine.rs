@@ -106,8 +106,10 @@ mod standard_spell_copy;
 ))]
 pub(crate) use standard_spell_copy::copy_snapshot_assignment_is_legal;
 pub(crate) use standard_spell_copy::{
-    copy_snapshot_prefix_can_complete, copy_snapshot_replacement_targets,
-    materialize_copy_snapshot, materialize_storm_copy_snapshot, validate_copy_snapshot,
+    copy_prefix_can_complete_in_scope, copy_replacement_targets_in_scope,
+    copy_snapshot_prefix_can_complete, copy_snapshot_replacement_targets, copy_target_scope_v1,
+    materialize_copy_in_scope, materialize_copy_snapshot, materialize_storm_copy_snapshot,
+    validate_copy_snapshot,
 };
 
 pub(crate) mod niv_mizzet_resolution_v1;
@@ -7253,9 +7255,11 @@ fn validate_storm_records_v1(state: &GameState) -> Result<(), (ObjectId, &'stati
                     else {
                         return Err(invalid);
                     };
-                    // A Storm copy takes its parent's owner and controller
-                    // from its cast, frozen before anyone could gain control
-                    // of the spell (round 8, audit finding 6).
+                    // A Storm copy's origin records its parent's owner and
+                    // controller from its cast, frozen before anyone could
+                    // gain control of the spell (round 8, audit finding 6).
+                    // These are the parent's: the copy object itself is
+                    // owned by the controller it was created under (707.10).
                     if stack_item_id != copy
                         || origin.parent_was_copy
                         || origin.parent_card_def != printing
@@ -18030,6 +18034,19 @@ fn has_printed_second_form(def: &card_def::CardDef) -> bool {
             && !crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name))
 }
 
+/// The method of a form cast for its overload or bestow cost. A spell can't
+/// also be cast without paying its mana cost (CR 118.9a), so choosing one of
+/// these forms settles that Omniscience and Aluren don't apply.
+fn paid_alternative_form(def: &card_def::CardDef, mode: Option<u8>) -> Option<CastMethodV4> {
+    if mode != Some(1) {
+        None
+    } else if crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name) {
+        Some(CastMethodV4::Omen)
+    } else {
+        supported_bestow(def).map(|_| CastMethodV4::Bestow)
+    }
+}
+
 pub(crate) fn escape_supports_second_form_v1(def: &card_def::CardDef) -> bool {
     cfg!(feature = "eternal-fixtures") && has_printed_second_form(def)
 }
@@ -26767,8 +26784,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         && pending.hand_free_cast_v1 == Some(HandFreeCastV1::Undecided)
     {
         let kicked = pending.kicked == Some(true);
-        let overload = pending.mode_chosen == Some(1)
-            && crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name);
+        let alternative = paid_alternative_form(def, pending.mode_chosen);
         let method = if cfg!(feature = "eternal-fixtures")
             && pending.mode_chosen == Some(1)
             && has_printed_second_form(def)
@@ -26778,23 +26794,14 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             CastMethodV4::Normal
         };
         let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
-        let pay = if overload {
-            pending_cast_quote_metered_v1(
-                def,
-                &pending,
-                CastMethodV4::Omen,
-                kicked,
-                0,
-                state,
-                &meter,
-            )
-            .is_some()
+        let pay = if let Some(method) = alternative {
+            pending_cast_offer_metered_v1(def, &pending, method, kicked, 0, state, &meter).is_some()
         } else {
             let mut paying = pending.clone();
             paying.hand_free_cast_v1 = Some(HandFreeCastV1::PayManaCost);
             free_cast_projection_quote(def, &paying, method, kicked, state, &meter)
         };
-        let free = !overload
+        let free = alternative.is_none()
             && !meter.crossed()
             && (CastXCost::of(def, kicked) != CastXCost::Mana
                 || crate::standard_cards_v1::minimum_x(def, &pending.targets_chosen, state) == 0)
@@ -38219,8 +38226,7 @@ fn pending_cast_action_stage_metered(
     }
     if pending.cast_mode == Some(CastMode::Normal)
         && pending.hand_free_cast_v1 == Some(HandFreeCastV1::Undecided)
-        && !(pending.mode_chosen == Some(1)
-            && crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name))
+        && paid_alternative_form(def, pending.mode_chosen).is_none()
     {
         return Ok(PendingCastActionStage::ChooseFreeCastV1);
     }
@@ -41324,7 +41330,7 @@ pub(crate) fn create_storm_spell_copies(
             let copy_source = staged.objects.push(crate::state::GameObject {
                 card_def: binding.source_contract.card_def,
                 name: parent_name.clone(),
-                owner: binding.source_contract.owner,
+                owner: binding.source_contract.controller,
                 controller: binding.source_contract.controller,
                 zone: Zone::Stack,
                 tapped: false,
@@ -41408,7 +41414,7 @@ pub(crate) fn create_targeted_storm_copies_v1(
             let copy_source = staged.objects.push(crate::state::GameObject {
                 card_def: binding.source_contract.card_def,
                 name: parent_name.clone(),
-                owner: binding.source_contract.owner,
+                owner: binding.source_contract.controller,
                 controller: binding.source_contract.controller,
                 zone: Zone::Stack,
                 tapped: false,

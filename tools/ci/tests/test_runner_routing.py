@@ -402,6 +402,7 @@ class RoutingTests(unittest.TestCase):
         for trusted in (event(), event("push"), event("workflow_dispatch")):
             with self.subTest(event=trusted["github.event_name"]):
                 self.assertEqual(route("ubuntu-24.04", "limited-only-3", **trusted, **settings), LINUX_POOL)
+                self.assertEqual(route("ubuntu-24.04", "limited-only-2", **trusted, **settings), "ubuntu-24.04")
                 self.assertEqual(route("ubuntu-24.04", "limited", **trusted, **settings), LINUX_POOL)
                 self.assertEqual(route("ubuntu-24.04", "limited-only", **trusted, **settings), "ubuntu-24.04")
                 self.assertEqual(route("ubuntu-24.04", "limited-model", **trusted, **settings), "ubuntu-24.04")
@@ -410,7 +411,8 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(route("ubuntu-24.04", "limited", **event()), "ubuntu-24.04")
         # Linux settings never move a Windows Limited group, which keeps its own variable.
         self.assertEqual(route("windows-2025", "limited", **event("push"), **settings), "windows-2025")
-        self.assertEqual(route("windows-2025", "limited", **event("push"), **EVERY_POOL), WINDOWS_POOL)
+        for group in ("limited", "limited-only-3"):
+            self.assertEqual(route("windows-2025", group, **event("push"), **EVERY_POOL), WINDOWS_POOL)
 
     def test_windows_routing_is_unchanged(self):
         self.assertEqual(self.route("windows-2025", "workspace-targets", **event(), **EVERY_POOL), PR_POOL)
@@ -817,7 +819,8 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("        if: matrix.group == 'eternal-examples'\n", step)
         prefix = "cargo test --release --locked -p mtg-kernel --features eternal-fixtures,m5-driver-fixtures --example "
         command = prefix + "cube_training_launcher_v1"
-        census = prefix + "cube_b_census_v1 issue1342_"
+        census = ("python python/tools/run_rust_lib_filters.py --features eternal-fixtures,m5-driver-fixtures "
+                  "--example cube_b_census_v1 issue1342_")
         # Both commands must run outside the Linux-only limit, including on Windows.
         script = step.split("        run: |\n", 1)[1].splitlines()
         self.assertEqual([line.strip() for line in script if line.strip()],
