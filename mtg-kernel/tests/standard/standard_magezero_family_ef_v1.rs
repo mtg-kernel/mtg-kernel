@@ -3622,6 +3622,43 @@ fn smithy_taps_exactly_five_and_barracks_tracks_floating_mana_after_untap() {
     assert!(state.players[0].restricted_mana_pool.0.is_empty());
 }
 
+/// "At the beginning of your precombat main phase" is printed on Smithy's
+/// front face only, so Barracks, its back face, does not trigger.
+#[test]
+fn smithy_precombat_main_trigger_is_on_the_front_face_only() {
+    for transformed in [false, true] {
+        let mut state = game();
+        let smithy = put(&mut state, P0, "Thousand Moons Smithy", Zone::Battlefield);
+        resolve_stack(&mut state);
+        if transformed {
+            let mut ctx = mtg_kernel::effect::ExecCtx::no_targets(smithy, P0);
+            ctx.ability_source_contract = Some(
+                mtg_kernel::state::AbilitySourceContractV4::capture(&state, smithy),
+            );
+            mtg_kernel::effect::execute(
+                &mtg_kernel::effect::EffectOp::TransformSourceInPlace,
+                &ctx,
+                &mut state,
+            );
+        }
+        assert_eq!(
+            state.objects.get(smithy).v4.face_index,
+            u8::from(transformed)
+        );
+        let marker =
+            mtg_kernel::event::CommittedEvent::BeginningPrecombatMainV1 { active_player: P0 };
+        state.engine.event_log.push(marker.clone());
+        let _ = state.engine.event_history.push(marker);
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        let triggered: Vec<ObjectId> = state.stack.iter().map(|item| item.source).collect();
+        if transformed {
+            assert!(triggered.is_empty(), "{triggered:?}");
+        } else {
+            assert_eq!(triggered, [smithy]);
+        }
+    }
+}
+
 #[test]
 fn barracks_checks_the_cast_adventure_form_for_direct_and_floating_mana() {
     for floating in [false, true] {
