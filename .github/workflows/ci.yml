@@ -72,11 +72,13 @@ concurrency:
 env:
   CARGO_TERM_COLOR: always
   # Use "off" to cut build time. With "false", thin LTO across the crate's
-  # 16 units took 488 of 1,167 seconds of compiler time for the Linux workspace
-  # library tests. Keep "false" where "off" slowed Linux shards by 20 to 34%
-  # or saved no time, and match each build to its shards so Cargo reuses it.
-  # Neither setting changes what a program computes (Rust never relaxes
-  # floating-point arithmetic).
+  # 16 units is a second compiler phase of 5 to 11 minutes in every build of
+  # the crate, and the tests are 20 to 34% faster. Test jobs wait for their
+  # shared build and then share the work, so "off" ends sooner (2026-12-22).
+  # Only the Linux workspace library, which ends early, and the trainer
+  # tests, one job without shards, keep "false". Match each build to its
+  # shards so Cargo reuses it. Neither setting changes what a program
+  # computes (Rust never relaxes floating-point arithmetic).
   CARGO_PROFILE_RELEASE_LTO: "off"
   CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
   # Tests share a small machine here, so a batch of games can be slow without
@@ -655,10 +657,10 @@ jobs:
           test -n "$fdn_rust_channel"
           rustup toolchain install "$fdn_rust_channel" --profile minimal --component clippy --component rustfmt --no-self-update
 
-      - name: Set up pinned Python for grouped Rust filters
+      - name: Set up Python for grouped Rust filters
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version-file: .python-version
+          python-version: '3.13'
 
       # The parts of a group (<group>, <group>-1, ...) build the same feature
       # set, so they share the group's compiled-output cache and, on a
@@ -884,7 +886,7 @@ jobs:
     name: Build shared Limited tests (${{ matrix.os }}, ${{ matrix.part }})
     needs: detect-changes
     env:
-      CARGO_PROFILE_RELEASE_LTO: ${{ matrix.part == 'default-list' && 'off' || 'false' }}
+      CARGO_PROFILE_RELEASE_LTO: "off"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && contains(fromJSON('["all", "rules-limited"]'), needs.detect-changes.outputs.checks)
     timeout-minutes: 90
     defaults:
@@ -962,11 +964,11 @@ jobs:
           restore-keys: |
             cargo-registry-tests-${{ matrix.os }}-
 
-      - name: Set up pinned Python for the default library list
+      - name: Set up Python for the default library list
         if: matrix.part == 'default-list'
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version-file: .python-version
+          python-version: '3.13'
 
       # Only Windows builds the workspace library with the same LTO setting.
       # The default-list part shares just the case names with the shards.
@@ -1051,7 +1053,7 @@ jobs:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, limited-build]
     env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_LTO: "off"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && contains(fromJSON('["all", "rules-limited"]'), needs.detect-changes.outputs.checks)
     # The limit includes any wait in the self-hosted job-started hook.
     timeout-minutes: 120
@@ -1081,8 +1083,11 @@ jobs:
           - limited-only-1
           - limited-only-2
           - limited-only-3
-          - limited-v5
+          - limited-shared
           - limited
+          - limited-integration
+          - limited-v5
+          - limited-match
           - limited-protocols
     # Windows follows the routing variable of the other groups. Linux uses
     # hosted runners except the groups named in MTG_CI_LINUX_GROUPS, which run
@@ -1151,7 +1156,7 @@ jobs:
       # compiles the default-feature library test binary itself, so hosted
       # Linux shards keep the same swap space as the other heavy Rust builds.
       - name: Add swap space for Limited-only default-library builds
-        if: startsWith(matrix.group, 'limited-only')
+        if: startsWith(matrix.group, 'limited-only') || matrix.group == 'limited-shared'
         uses: ./.github/actions/zram-swap
 
       - name: Guard the hosted Linux runner's memory
@@ -1209,10 +1214,10 @@ jobs:
           test -n "$fdn_rust_channel"
           rustup toolchain install "$fdn_rust_channel" --profile minimal --component clippy --component rustfmt --no-self-update
 
-      - name: Set up pinned Python for grouped Rust filters
+      - name: Set up Python for grouped Rust filters
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version-file: .python-version
+          python-version: '3.13'
 
       - name: Use the runner's persistent target directory
         run: |
@@ -1257,7 +1262,7 @@ jobs:
         with:
           # A partial retry keeps successful producer artifacts from the prior
           # attempt. Every match belongs to this run and its immutable head.
-          pattern: limited-build-${{ matrix.os }}-${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only')) && 'tests-' || '' }}*
+          pattern: limited-build-${{ matrix.os }}-${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only') || matrix.group == 'limited-shared') && 'tests-' || '' }}*
           merge-multiple: false
           path: ${{ runner.temp }}/shared-limited-build
 
@@ -1268,7 +1273,7 @@ jobs:
       - name: Unpack the shared Limited build as current output
         if: runner.environment == 'github-hosted'
         env:
-          PARTS: ${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only')) && 'tests' || 'binaries tests' }}
+          PARTS: ${{ (startsWith(matrix.group, 'limited-model') || startsWith(matrix.group, 'limited-only') || matrix.group == 'limited-shared') && 'tests' || 'binaries tests' }}
         run: |
           staging="${RUNNER_TEMP:?}/shared-limited-build"
           if [ "$RUNNER_OS" = Windows ]; then
@@ -1286,11 +1291,22 @@ jobs:
           stamp=$(date +%s)
           find target -exec touch -d "@$stamp" {} +
 
+      # Cargo compiles these suites here, with the 60 programs of the crate
+      # that the shared build leaves out: 8 of 16 minutes when the library
+      # tests below ran in the same job (2026-12-22).
       - name: Validate London mulligans and original fixture games
+        if: matrix.group == 'limited-integration'
+        run: cargo test --release --locked -p mtg-kernel --features limited-fdn-fixtures --test london_mulligans_v1 --test limited_session_v1 --test limited_priority_v1 --test limited_combat_v1 -- --nocapture
+
+      - name: Validate FDN Limited gameplay
+        if: ${{ !cancelled() && matrix.group == 'limited-integration' }}
+        run: python python/tools/run_rust_integration_tests.py fdn_integration --features limited-fdn-fixtures
+
+      # First, because a self-hosted machine builds the library here and the
+      # catalog below comes from that build.
+      - name: Check that a London session snapshot restores
         if: matrix.group == 'limited'
-        run: |
-          cargo test --release --locked -p mtg-kernel --features limited-fdn-fixtures --test london_mulligans_v1 --test limited_session_v1 --test limited_priority_v1 --test limited_combat_v1 -- --nocapture
-          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --lib london_session_snapshot_restores
+        run: python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --lib london_session_snapshot_restores
 
       - name: Report generated Limited catalog
         if: always() && matrix.group == 'limited' && matrix.os == 'ubuntu-24.04'
@@ -1320,10 +1336,9 @@ jobs:
           if-no-files-found: ignore
           retention-days: 14
 
-      - name: Validate FDN Limited gameplay and catalog separation
+      - name: Validate Limited library families and catalog separation
         if: matrix.group == 'limited'
         run: |
-          python python/tools/run_rust_integration_tests.py fdn_integration --features limited-fdn-fixtures
           python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures limited_session_v1::tests rl::genuine_paid_conqueror_projection_proof_keeps_original_state_rows_and_full_projection_both_seats rl_session::tests card_def:: koma_spell_protection threshold_counts_graveyard native_training_store_run_v2:: policy_observation_v8:: policy_observation_v9:: engine::raid_history_tests:: trigger::tests::raid_ effect::condemn_tests:: effect::run_away_together_tests:: bloodwitch_ engine::anytarget_planeswalker_tests:: rules_meaning_v2:: flat_policy_v4:: native_flat_tensorizer_v4:: native_flat_tensorizer_v5:: native_flat_tensorizer_v6:: rl_session::human_v8:: effect::divine_variable_targets_tests:: engine::divine_variable_targeting_tests:: engine::x_choices::activation_mana_x_matches_each_fiend_artisan_payment effect::scavenging_ooze_v1:: rules_meaning_ooze_v1:: soul_shackled_zombie_v1:: rules_meaning_soul_shackled_zombie_v1:: source_power_activation_v1:: heartfire_history_v1:: rules_meaning_heartfire_v1:: rl_session::heartfire_v12:: rl_session::heartfire_history_v1:: searslicer_goblin_tests:: rules_meaning_searslicer_v1:: effect::squad_rallier_resolution_v1:: rules_meaning_squad_rallier_v1:: self_reflection_v1:: sower_public_v1:: rules_meaning_sower_v1:: rl_session::sower_v14:: effect::temporary_control_v1:: authority_of_the_consuls_v1:: rules_meaning_authority_v1:: rules_meaning_employment_v1:: rules_meaning_cerberus_v1:: frenzied_goblin_v1:: wildwood_scourge_v1:: rules_meaning_wildwood_v1:: frenzied_public_v1:: rl_session::frenzied_v15:: rl_session::wildwood_v16:: event::authority_visibility_tests:: rl_session::authority_v17:: employment_public_v1:: rl_session::employment_v18:: cerberus_capture_v1:: cerberus_public_v1:: rl_session::cerberus_v19:: high_society_hunter_ hunter_observation_v45:: rl_session::hunter_v45:: eaten_alive_v1:: eaten_observation_v46:: rl_session::eaten_v46:: engine::fiendish_panda_targeting_tests:: fiendish_panda_v1:: panda_public_v47:: rl_session::panda_v47::
 
       # The bridge lockstep copy over every catalog deck, in the build where
@@ -1427,6 +1442,15 @@ jobs:
           cargo build --release --locked -p mtg-kernel --features limited-fdn-fixtures --bin kernel_limited_prepared_env_v5
           MTG_LIMITED_PREPARED_TIMING_V5=1 python python/tools/check_limited_prepared_client_v5.py --binary "${CARGO_TARGET_DIR:-target}/release/kernel_limited_prepared_env_v5$binary_suffix"
           python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures limited_match_v1:: limited_rules_only_v1::
+
+      # Six minutes of whole matches, so not in the job above.
+      - name: Validate the Limited match process
+        if: ${{ !cancelled() && matrix.group == 'limited-match' }}
+        run: |
+          binary_suffix=""
+          if [ "$RUNNER_OS" = Windows ]; then
+            binary_suffix=".exe"
+          fi
           cargo build --release --locked -p mtg-kernel --features limited-fdn-fixtures --bin kernel_limited_match_v1
           python python/tools/limited_match_v1.py smoke --binary "${CARGO_TARGET_DIR:-target}/release/kernel_limited_match_v1$binary_suffix"
           python python/tools/limited_match_v1.py draftzero --binary "${CARGO_TARGET_DIR:-target}/release/kernel_limited_match_v1$binary_suffix"
@@ -1515,11 +1539,11 @@ jobs:
           retention-days: 14
 
       # The default-feature case names come from the limited-build job's
-      # default-list part. Each shard runs its share of both steps below.
+      # default-list part.
       # Four shards use median case times from three hosted Linux runs
       # on 2026-12-22 (50977059305, 50982052135 and 50982354261).
       - name: Download the default-feature library case list
-        if: ${{ !cancelled() && startsWith(matrix.group, 'limited-only') }}
+        if: ${{ !cancelled() && (startsWith(matrix.group, 'limited-only') || matrix.group == 'limited-shared') }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           # A partial retry keeps the list of the prior attempt; the step
@@ -1545,26 +1569,22 @@ jobs:
 
       # The cases both builds compile run in the workspace suite with default
       # features only, so one that fails only under Limited went unseen
-      # (#1160). Each shard also runs its share of them here, under Limited,
-      # isolated like the cases above, less those a Limited filter above
-      # selects and the timing gate.
+      # (#1160). One job runs them here, under Limited, isolated like the
+      # cases above, less those a Limited filter above selects and the timing
+      # gate. In the shards above they waited for the longest case, which
+      # keeps one of four processors busy for up to 12 minutes.
       # python/tools/rust_limited_shared_known_failures.json names the known
       # failures (#1168) and the families bound to the default (Pauper)
       # catalog left out by name prefix, each with its reason.
       - name: Validate the shared library cases under Limited
-        if: ${{ !cancelled() && startsWith(matrix.group, 'limited-only') }}
+        if: ${{ !cancelled() && matrix.group == 'limited-shared' }}
         run: |
           if [ "$RUNNER_OS" = Linux ] && [ "$RUNNER_ENVIRONMENT" = github-hosted ]; then
             export CARGO_BUILD_JOBS=2
           fi
-          shard=0
-          if [ '${{ matrix.group }}' != limited-only ]; then
-            shard='${{ matrix.group }}'
-            shard="${shard##*-}"
-          fi
           list=$(find limited-default-list -mindepth 2 -maxdepth 2 -type f -name default-library-list.json | sort -V | tail -n 1)
           test -n "$list" || { echo "Missing the default library case list" >&2; exit 1; }
-          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --shard-index "$shard" --shard-count 4 --isolated-cases --skip-ignored --limited-shared-workflow .github/workflows/ci.yml --default-library-list "$list"
+          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --shard-index 0 --shard-count 1 --isolated-cases --skip-ignored --limited-shared-workflow .github/workflows/ci.yml --default-library-list "$list"
 
       - name: Report the hosted Linux runner's memory use
         if: always() && steps.memory_guard.outcome == 'success'
@@ -1621,7 +1641,7 @@ jobs:
     name: Build shared Eternal library tests (${{ matrix.os }})
     needs: detect-changes
     env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_LTO: "off"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 180
     defaults:
@@ -1677,10 +1697,10 @@ jobs:
           test -n "$fdn_rust_channel"
           rustup toolchain install "$fdn_rust_channel" --profile minimal --component clippy --component rustfmt --no-self-update
 
-      - name: Set up pinned Python for grouped Rust filters
+      - name: Set up Python for grouped Rust filters
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version-file: .python-version
+          python-version: '3.13'
 
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -1698,10 +1718,13 @@ jobs:
         with:
           scope: tests-eternal
 
+      # Four compiler jobs, as for the Limited library: on one machine that
+      # took 1,073 seconds instead of 1,372 with two, and at most 10.8 of the
+      # 24 GB of compressed swap (PR #1571).
       - name: Build the Eternal library and list its tests
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            export CARGO_BUILD_JOBS=2
+            export CARGO_BUILD_JOBS=4
           fi
           cargo test --release --locked -p mtg-kernel --features eternal-fixtures --lib --no-run --message-format=json-render-diagnostics > build.jsonl
           python python/tools/run_rust_eternal_lib.py --package build.jsonl
@@ -1739,7 +1762,7 @@ jobs:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, eternal-lib-build]
     env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_LTO: "off"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 180
     defaults:
@@ -1819,10 +1842,10 @@ jobs:
           test -n "$fdn_rust_channel"
           rustup toolchain install "$fdn_rust_channel" --profile minimal --component clippy --component rustfmt --no-self-update
 
-      - name: Set up pinned Python for grouped Rust filters
+      - name: Set up Python for grouped Rust filters
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version-file: .python-version
+          python-version: '3.13'
 
       - name: Download the Eternal test program
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -2097,7 +2120,7 @@ jobs:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, eternal-lib-build, limited-build]
     env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_LTO: "off"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 180
     defaults:
@@ -2147,7 +2170,7 @@ jobs:
     name: Build shared Eternal integration tests (${{ matrix.os }})
     needs: detect-changes
     env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_LTO: "off"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 120
     defaults:
@@ -2208,10 +2231,10 @@ jobs:
           test -n "$fdn_rust_channel"
           rustup toolchain install "$fdn_rust_channel" --profile minimal --component clippy --component rustfmt --no-self-update
 
-      - name: Set up pinned Python for the integration runner
+      - name: Set up Python for the integration runner
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version-file: .python-version
+          python-version: '3.13'
 
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2285,7 +2308,7 @@ jobs:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, eternal-integration-build]
     env:
-      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_LTO: "off"
     if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-pr' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
     timeout-minutes: 90
     defaults:
@@ -2359,10 +2382,10 @@ jobs:
           test -n "$fdn_rust_channel"
           rustup toolchain install "$fdn_rust_channel" --profile minimal --component clippy --component rustfmt --no-self-update
 
-      - name: Set up pinned Python for the integration runner
+      - name: Set up Python for the integration runner
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version-file: .python-version
+          python-version: '3.13'
 
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2426,7 +2449,7 @@ jobs:
       - name: Check that Cargo reuses the shared build
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            export CARGO_BUILD_JOBS=2
+            export CARGO_BUILD_JOBS=4
           fi
           CARGO_TERM_COLOR=never python python/tools/run_rust_integration_tests.py eternal_integration --features eternal-fixtures,m5-driver-fixtures --no-run 2>&1 | tee eternal-integration-build.log
           if grep -q 'Compiling mtg-kernel' eternal-integration-build.log; then
@@ -2455,7 +2478,7 @@ jobs:
         if: matrix.group == 'eternal-standard'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            export CARGO_BUILD_JOBS=2
+            export CARGO_BUILD_JOBS=4
           fi
           python python/tools/run_rust_integration_tests.py standard_integration --features eternal-fixtures,m5-driver-fixtures
 
@@ -2465,7 +2488,7 @@ jobs:
         if: matrix.group == 'eternal-examples'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
-            export CARGO_BUILD_JOBS=2
+            export CARGO_BUILD_JOBS=4
           fi
           cargo test --release --locked -p mtg-kernel --features eternal-fixtures,m5-driver-fixtures --example cube_training_launcher_v1
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures,m5-driver-fixtures --example cube_b_census_v1 issue1342_
@@ -2595,10 +2618,10 @@ jobs:
           test -n "$fdn_rust_channel"
           rustup toolchain install "$fdn_rust_channel" --profile minimal --component clippy --component rustfmt --no-self-update
 
-      - name: Set up pinned Python for the workspace runner
+      - name: Set up Python for the workspace runner
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version-file: .python-version
+          python-version: '3.13'
 
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2769,10 +2792,10 @@ jobs:
           test -n "$fdn_rust_channel"
           rustup toolchain install "$fdn_rust_channel" --profile minimal --component clippy --component rustfmt --no-self-update
 
-      - name: Set up pinned Python for the workspace runner
+      - name: Set up Python for the workspace runner
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version-file: .python-version
+          python-version: '3.13'
 
       - name: Cache cargo registry
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
@@ -2946,10 +2969,12 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04]
-        count: [2]
+        count: [4]
         group:
           - workspace-lib
           - workspace-lib-1
+          - workspace-lib-2
+          - workspace-lib-3
     runs-on: ${{ matrix.os }}
     steps: *workspace-parts
 
@@ -2962,7 +2987,7 @@ jobs:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04]
-        count: [2]
+        count: [4]
     runs-on: ubuntu-24.04
     steps: *workspace-inventory
 
@@ -3351,10 +3376,10 @@ jobs:
         with:
           scope: tests-workspace-lib
 
-      - name: Set up pinned Python for the filter runner
+      - name: Set up Python for the filter runner
         uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
         with:
-          python-version-file: .python-version
+          python-version: '3.13'
 
       # A trainer-scoped change cannot add an unexamined backend: every module the train step, training math, the
       # trainer and the run module reference is filtered or excluded with a reason (tools/ci/ci_scope.py).

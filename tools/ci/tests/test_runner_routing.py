@@ -592,7 +592,7 @@ WITHOUT_SERVERS = {
     "Point hosted Windows TEMP and TMP at a local fixed NTFS folder", "Check out repository",
     "Add swap space for Limited-only default-library builds", "Guard the hosted Linux runner's memory",
     "Prepare the self-hosted runner", "Give the Windows compiler a faster heap",
-    "Install pinned Rust in a fresh toolchain directory", "Set up pinned Python for grouped Rust filters",
+    "Install pinned Rust in a fresh toolchain directory", "Set up Python for grouped Rust filters",
     "Use the runner's persistent target directory", "Cache cargo registry", "Download the shared Limited build",
     "Unpack the shared Limited build as current output", "Validate complete current mixed model and Human subtrees",
     "Validate Drakuseth attack and retain its actual event sample", "Retain actual Drakuseth event sample",
@@ -679,7 +679,7 @@ class MatrixTests(unittest.TestCase):
         limited = job_block("rust-limited-groups", "rust-tests")
         eternal = job_block("rust-eternal-integration-parts", "eternal-integration-inventory")
         cases = [(limited, "limited-only", "--limited-only-workflow"),
-                 (limited, "limited-only", "--limited-shared-workflow"),
+                 (limited, "limited-shared", "--limited-shared-workflow"),
                  (limited, "limited-model", "current_mixed_policy_v1::"),
                  (eternal, "eternal-integration", "--executed-list")]  # Workspace counts checked per OS below.
         for block, family, marker in cases:
@@ -838,6 +838,14 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("Check infoset exports with the Eternal catalog\n"
                       "        if: ${{ !cancelled() && steps.eternal_binary.outcome == 'success' && "
                       "matrix.group == 'eternal-rest' && runner.os == 'Linux' }}", parts)
+        # The parity check reads files that only the catalog step of its own job writes.
+        (parity,) = [step for step in parts.split("\n      - name: ") if "test_features_v12.RustParityTests" in step]
+        (catalog,) = [step for step in parts.split("\n      - name: ") if "issue1342_ issue567_ " in step]
+        self.assertIn("        if: matrix.group == 'eternal' && runner.os == 'Linux'\n", parity)
+        self.assertIn("        if: matrix.group == 'eternal'\n", catalog)
+        read = set(re.findall(r'_OUT="\$PWD/(\S+)"', parity)) - {"flat-v9-cube-parity.json"}
+        self.assertEqual(len(read), 4)
+        self.assertLessEqual(read, set(re.findall(r'_OUT="\$PWD/(\S+)"', catalog)))
         self.assertIn("            executed.txt\n            extra.txt\n            other.json", parts)
         self.assertIn("The Eternal test archive is missing or expired. Re-run all jobs.", parts)
         self.assertIn("needs: [detect-changes, eternal-lib-build]", parts)
@@ -902,9 +910,8 @@ class MatrixTests(unittest.TestCase):
                     for group in matrix_groups(shards):
                         with self.subTest(system=system, build=build, part=part, group=group):
                             self.assertEqual(lto(shards, system, group), shared)
-                    windows_lib = build == "workspace-lib-build" and system == "windows-2025"
-                    self.assertEqual(shared, "off" if windows_lib else "false")
-            self.assertEqual(lto(job_block("rust-eternal-lib-rest", "eternal-lib-inventory"), system), "false")
+                    self.assertEqual(shared, "false" if build == LINUX_LIBRARY_JOBS[0] else "off")
+            self.assertEqual(lto(job_block("rust-eternal-lib-rest", "eternal-lib-inventory"), system), "off")
             limited = job_block("limited-build", "rust-limited-groups")
             self.assertEqual(lto(limited, system, part="default-list"), "off")
             groups = job_block("rust-test-groups", "limited-build")
@@ -955,7 +962,7 @@ class MatrixTests(unittest.TestCase):
         # Both commands must run outside the Linux-only limit, including on Windows.
         script = step.split("        run: |\n", 1)[1].splitlines()
         self.assertEqual([line.strip() for line in script if line.strip()],
-                         ['if [ "$RUNNER_OS" = Linux ]; then', "export CARGO_BUILD_JOBS=2", "fi", command, census])
+                         ['if [ "$RUNNER_OS" = Linux ]; then', "export CARGO_BUILD_JOBS=4", "fi", command, census])
         for example_command in (command, census):
             self.assertEqual(WORKFLOW.read_text(encoding="utf-8").count(example_command), 1)
         features = command.split("--features ", 1)[1].split()[0].split(",")
@@ -964,6 +971,20 @@ class MatrixTests(unittest.TestCase):
         names = list(steps)
         self.assertLess(names.index("Check that Cargo reuses the shared build"),
                         names.index(step.splitlines()[0]))
+
+    def test_python_comes_from_the_image_where_it_only_drives_cargo(self):
+        # Installing the exact version took 32 to 88 seconds in every Windows job. The Python tests keep it.
+        root = WORKFLOW.parents[2]
+        minor = ".".join((root / ".python-version").read_text(encoding="utf-8").strip().split(".")[:2])
+        text = WORKFLOW.read_text(encoding="utf-8")
+        found = {}
+        for block in re.split(r"^(?=  [a-z][a-z0-9-]*:\n)", text.split("\njobs:\n", 1)[1], flags=re.MULTILINE):
+            for setting in re.findall(r"uses: actions/setup-python@\S+ # v6\n        with:\n          (.+)\n", block):
+                found[block.split(":", 1)[0].strip()] = setting
+        self.assertEqual(text.count("uses: actions/setup-python@"), len(found))
+        exact = sorted(job for job, setting in found.items() if setting == "python-version-file: .python-version")
+        self.assertEqual(exact, ["python-tests", "python-tools-tests"])
+        self.assertEqual({setting for job, setting in found.items() if job not in exact}, {f"python-version: '{minor}'"})
 
     def test_artifact_actions_are_pinned_by_commit(self):
         # Every workflow and composite action, either file suffix, quoted or not.
@@ -1222,7 +1243,7 @@ class MatrixTests(unittest.TestCase):
         for windows, other, anchor in zip((build, parts, inventory), linux, ("build", "parts", "inventory")):
             self.assertIn(f"    steps: &workspace-{anchor}\n", windows)
             self.assertIn(f"    steps: *workspace-{anchor}\n", other)
-        for shards, check, count in ((parts, inventory, 6), (linux[1], linux[2], 2)):
+        for shards, check, count in ((parts, inventory, 6), (linux[1], linux[2], 4)):
             for block in (shards, check):
                 self.assertIn(f"        count: [{count}]\n", block)
             self.assertEqual(matrix_groups(shards), ["workspace-lib"] + [f"workspace-lib-{i}" for i in range(1, count)])
@@ -1272,6 +1293,33 @@ class MatrixTests(unittest.TestCase):
         # The shared Limited build's own download pattern does not pick up the list.
         self.assertIn("pattern: limited-build-${{ matrix.os }}-", limited)
 
+    def test_every_step_of_the_limited_jobs_runs_in_its_groups(self):
+        # A wrong group name in a condition skips its step in every job, and every job stays green.
+        limited = job_block("rust-limited-groups", "rust-tests")
+        every = set(matrix_groups(limited))
+        runs = {}
+        for step in limited.split("\n      - name: ")[1:]:
+            written = re.search(r"^        if: (?:\$\{\{ )?(.+?)(?: \}\})?$", step, re.MULTILINE)
+            condition = re.sub(r"(?:!cancelled|always)\(\) && ", "", written[1]) if written else "true"
+            runs[step.split("\n", 1)[0]] = {
+                group for group in every for os, system in (("ubuntu-24.04", "Linux"), ("windows-2025", "Windows"))
+                for machine in ("github-hosted", "self-hosted")
+                if truthy(evaluate(condition, **{
+                    "true": True, "matrix.group": group, "matrix.os": os, "runner.os": system,
+                    "runner.environment": machine, "steps.memory_guard.outcome": "success"}))}
+        self.assertEqual([name for name, groups in runs.items() if not groups], [])
+        for group in every:
+            self.assertTrue(any(group in groups and groups != every for groups in runs.values()), group)
+        only = {group for group in every if group.startswith("limited-only")}
+        for name, groups in (("Validate every other Limited-only library case", only),
+                             ("Validate the shared library cases under Limited", {"limited-shared"}),
+                             ("Download the default-feature library case list", only | {"limited-shared"}),
+                             ("Add swap space for Limited-only default-library builds", only | {"limited-shared"})):
+            self.assertEqual(runs[name], groups, name)
+        # A self-hosted machine downloads no build: its catalog comes from the job's first Cargo step.
+        self.assertEqual([name for name, groups in runs.items() if groups == {"limited"}][:2],
+                         ["Check that a London session snapshot restores", "Report generated Limited catalog"])
+
     def test_only_limited_groups_that_start_servers_download_them(self):
         # The servers are 6 GB unpacked, the library's test program is 0.5 GB.
         limited = job_block("rust-limited-groups", "rust-tests")
@@ -1287,7 +1335,7 @@ class MatrixTests(unittest.TestCase):
             return re.sub(r"\$\{\{ (.+?) \}\}", lambda found: str(evaluate(
                 found[1], **{"matrix.os": "ubuntu-24.04", "matrix.group": group})), value)
 
-        tests_only = ("limited-model", "limited-only")
+        tests_only = ("limited-model", "limited-only", "limited-shared")
         for group in matrix_groups(limited):
             with self.subTest(group=group):
                 alone = group.startswith(tests_only)
