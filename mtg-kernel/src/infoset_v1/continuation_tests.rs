@@ -846,6 +846,8 @@ fn producer_copies_export_through_damage() {
             Action::ChooseTarget(Target::Player(PlayerId::P1)),
         )
         .unwrap();
+        // Pays for the Bolt before the pool is set for the next spell.
+        advance_until_decision(&mut state);
         if storm {
             pass_until_stack_empty(&mut state);
         }
