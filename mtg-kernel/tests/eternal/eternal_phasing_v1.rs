@@ -2469,9 +2469,15 @@ mod bloodletter_payments {
                     assert!(rows(game).is_empty());
                     assert!(tidebinder_links(game, board.letter).is_empty());
                 });
-                // The Bloodletter untaps in its own controller's step.
+                // The Bloodletter untaps in its own controller's step, and the
+                // 1 damage it deals then costs their opponent 2 life.
                 to_main_of(&mut state, active);
-                shot(&mut state, active, board.letter);
+                in_step(&mut state, |game| {
+                    let life = game.players[board.caster.index()].life;
+                    shot(game, active, board.letter);
+                    settle(game);
+                    assert_eq!(game.players[board.caster.index()].life, life - 2);
+                });
             }
         }
     }
@@ -2680,6 +2686,45 @@ mod skipped_untap_steps {
                 run_until(game, upkeep_of(owner));
                 run_until(game, upkeep_of(other));
                 pair.is_back(game);
+            });
+        }
+    }
+
+    /// Stasis's controller phases out a tapped creature of their own, and
+    /// declines to pay in the upkeep after their skipped untap step. The
+    /// opponent's untap step then happens and does nothing for the creature. It
+    /// is back in its controller's next one, in time to untap.
+    #[test]
+    fn a_creature_of_stasis_controller_returns_in_their_next_untap_step() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(owner);
+            put(&mut state, owner, "Stasis", Zone::Battlefield);
+            put(&mut state, owner, "Island", Zone::Battlefield);
+            let creature = put(&mut state, owner, "Thraben Inspector", Zone::Battlefield);
+            let island = put(&mut state, other, "Island", Zone::Battlefield);
+            for object in [creature, island] {
+                state.objects.get_mut(object).tapped = true;
+            }
+            let incarnation = tidebinder_incarnation(&state, creature);
+            phase_out_with_gates(&mut state, owner, creature);
+
+            in_step(&mut state, |game| {
+                answer_stasis(game, owner, DECLINE);
+                // Without the fix the creature is back here.
+                assert!(phased_out(game, creature));
+            });
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(other));
+                assert!(!game.objects.get(island).tapped, "this untap step happens");
+                assert!(phased_out(game, creature), "but it is the opponent's");
+            });
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(owner));
+                assert_eq!(game.objects.get(creature).zone, Zone::Battlefield);
+                assert!(game.players[owner.index()].battlefield.contains(&creature));
+                assert_eq!(tidebinder_incarnation(game, creature), incarnation);
+                assert!(!game.objects.get(creature).tapped, "it untaps as well");
             });
         }
     }
