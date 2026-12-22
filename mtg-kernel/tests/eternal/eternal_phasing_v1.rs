@@ -2487,6 +2487,9 @@ mod bloodletter_payments {
 /// only during an untap step (502.1). So what Talon Gates of Madara phased out
 /// stays out until its controller has an untap step again. A permanent that
 /// just does not untap still phases in on time.
+///
+/// #1531: whether a step is skipped is settled once, as it would begin.
+/// Everything in the step follows that, also when Stasis phases in during it.
 mod skipped_untap_steps {
     use super::*;
     use mtg_kernel::event::CommittedEvent;
@@ -2819,6 +2822,245 @@ mod skipped_untap_steps {
                 run_until(game, upkeep_of(other));
                 assert_eq!(game.objects.get(paradise).zone, Zone::Hand);
                 pair.is_back(game);
+            });
+        }
+    }
+
+    /// `player` makes `stasis` an artifact with Liquimetal Coating, and Vision
+    /// Charm phases it out. Goes on to the end step of that turn.
+    fn stasis_phases_out(state: &mut GameState, player: PlayerId, stasis: ObjectId) {
+        let target = Target::Object(stasis);
+        let coating = put(state, player, "Liquimetal Coating", Zone::Battlefield);
+        run_until(state, priority_for(player));
+        act(state, Action::ActivateAbility(coating, 0));
+        chooses(state, target);
+        settle(state);
+        let charm = put(state, player, "Vision Charm", Zone::Hand);
+        run_until(state, priority_for(player));
+        pool(state, player, &[ManaColor::U], 0);
+        act(state, Action::CastSpell(charm));
+        match next(state) {
+            // "Target artifact phases out."
+            Decision::ChooseSpellMode { legal_modes, .. } => {
+                assert!(legal_modes.contains(&2));
+                act(state, Action::ChooseSpellMode(2));
+            }
+            other => panic!("expected Vision Charm's modes, got {other:?}"),
+        }
+        chooses(state, target);
+        settle(state);
+        assert!(phased_out(state, stasis));
+        run_until(state, |state, decision| {
+            matches!(decision, Decision::CastSpellOrPass { .. })
+                && state.step == Step::End
+                && state.stack.is_empty()
+        });
+        assert_eq!(state.active_player, player);
+    }
+
+    fn chooses(state: &mut GameState, target: Target) {
+        match next(state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&target), "{legal_targets:?}");
+                act(state, Action::ChooseTarget(target));
+            }
+            other => panic!("expected a target, got {other:?}"),
+        }
+    }
+
+    /// Stasis has phased in for `player`'s turn, and its upkeep trigger asks
+    /// them for {U}.
+    fn stasis_asks(state: &mut GameState, player: PlayerId, stasis: ObjectId) {
+        run_until(state, |_, decision| {
+            matches!(decision, Decision::ChooseEffectOption { .. })
+        });
+        assert_eq!((state.active_player, state.step), (player, Step::Upkeep));
+        assert_eq!(state.objects.get(stasis).zone, Zone::Battlefield);
+    }
+
+    /// #1531, case 1. Stasis is phased out as its controller's untap step
+    /// begins, so the step happens. Stasis phases in during it, and what
+    /// untaps in it still untaps (614.10). From then on Stasis works again.
+    #[test]
+    fn stasis_does_not_stop_the_untap_step_it_phases_in_during() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(other);
+            let stasis = put(&mut state, owner, "Stasis", Zone::Battlefield);
+            let island = put(&mut state, owner, "Island", Zone::Battlefield);
+            let theirs = put(&mut state, other, "Island", Zone::Battlefield);
+            for object in [island, theirs] {
+                state.objects.get_mut(object).tapped = true;
+            }
+            // For Stasis's upkeep, whatever happens to the tapped one.
+            put(&mut state, owner, "Island", Zone::Battlefield);
+            stasis_phases_out(&mut state, other, stasis);
+
+            in_step(&mut state, |game| {
+                stasis_asks(game, owner, stasis);
+                // Without the fix the Island is still tapped here.
+                assert!(!game.objects.get(island).tapped, "{owner:?}");
+            });
+            in_step(&mut state, |game| {
+                answer_stasis(game, owner, PAY);
+                assert_eq!(game.objects.get(stasis).zone, Zone::Battlefield);
+                run_until(game, upkeep_of(other));
+                assert!(game.objects.get(theirs).tapped, "this step is skipped");
+            });
+        }
+    }
+
+    /// #1531, case 2. The same step returns an Undiscovered Paradise that was
+    /// tapped for mana.
+    #[test]
+    fn undiscovered_paradise_returns_in_the_untap_step_stasis_phases_in_during() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(other);
+            let stasis = put(&mut state, owner, "Stasis", Zone::Battlefield);
+            let paradise = put(
+                &mut state,
+                owner,
+                "Undiscovered Paradise",
+                Zone::Battlefield,
+            );
+            run_until(&mut state, priority_for(owner));
+            act(
+                &mut state,
+                Action::ActivateManaAbilityChoice(paradise, ManaColor::R),
+            );
+            assert!(state.objects.get(paradise).tapped);
+            put(&mut state, owner, "Island", Zone::Battlefield);
+            stasis_phases_out(&mut state, other, stasis);
+
+            in_step(&mut state, |game| {
+                stasis_asks(game, owner, stasis);
+                // Without the fix it is still on the battlefield, tapped.
+                assert_eq!(game.objects.get(paradise).zone, Zone::Hand, "{owner:?}");
+                assert!(game.players[owner.index()].hand.contains(&paradise));
+            });
+        }
+    }
+
+    /// #1531, case 3. Sleep of the Dead: the creature "doesn't untap during
+    /// its controller's next untap step". A skipped step is not that step
+    /// (614.10a), so the creature stays tapped in the first one that happens.
+    #[test]
+    fn a_skipped_untap_step_is_not_the_next_untap_step() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(owner);
+            put(&mut state, owner, "Stasis", Zone::Battlefield);
+            let creature = put(&mut state, other, "Glaring Fleshraker", Zone::Battlefield);
+            let theirs = put(&mut state, other, "Island", Zone::Battlefield);
+            state.objects.get_mut(theirs).tapped = true;
+            let sleep = put(&mut state, owner, "Sleep of the Dead", Zone::Hand);
+            run_until(&mut state, priority_for(owner));
+            pool(&mut state, owner, &[ManaColor::U], 0);
+            act(&mut state, Action::CastSpell(sleep));
+            chooses(&mut state, Target::Object(creature));
+            settle(&mut state);
+            assert!(state.objects.get(creature).tapped);
+            assert!(state.objects.get(creature).v4.skip_next_untap);
+            put(&mut state, owner, "Island", Zone::Battlefield);
+
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(other));
+                assert!(game.objects.get(theirs).tapped, "this step is skipped");
+                assert!(game.objects.get(creature).tapped);
+                // Without the fix the skipped step has used the effect up.
+                assert!(game.objects.get(creature).v4.skip_next_untap, "{owner:?}");
+            });
+            in_step(&mut state, |game| answer_stasis(game, owner, DECLINE));
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(other));
+                assert!(!game.objects.get(theirs).tapped, "this step happens");
+                assert!(game.objects.get(creature).tapped);
+                assert!(!game.objects.get(creature).v4.skip_next_untap);
+            });
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(owner));
+                run_until(game, upkeep_of(other));
+                assert!(!game.objects.get(creature).tapped);
+            });
+        }
+    }
+
+    /// #1531, case 4. Bender's Waterskin untaps "during each other player's
+    /// untap step", but not in one that Stasis skips.
+    #[test]
+    fn benders_waterskin_stays_tapped_through_a_skipped_untap_step() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(owner);
+            put(&mut state, owner, "Stasis", Zone::Battlefield);
+            put(&mut state, owner, "Island", Zone::Battlefield);
+            let waterskin = put(&mut state, owner, "Bender's Waterskin", Zone::Battlefield);
+            state.objects.get_mut(waterskin).tapped = true;
+
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(other));
+                // Without the fix it has untapped here.
+                assert!(game.objects.get(waterskin).tapped, "{owner:?}");
+            });
+            in_step(&mut state, |game| {
+                answer_stasis(game, owner, DECLINE);
+                assert!(game.objects.get(waterskin).tapped);
+            });
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(other));
+                assert!(!game.objects.get(waterskin).tapped, "this step happens");
+            });
+        }
+    }
+
+    /// The other side of case 4: the opponent's Stasis phases in during their
+    /// untap step, which happens, so the Waterskin untaps in it.
+    #[test]
+    fn benders_waterskin_untaps_in_the_step_stasis_phases_in_during() {
+        for holder in SEATS {
+            let other = holder.opponent();
+            let mut state = turn_of(holder);
+            let stasis = put(&mut state, other, "Stasis", Zone::Battlefield);
+            put(&mut state, other, "Island", Zone::Battlefield);
+            let waterskin = put(&mut state, holder, "Bender's Waterskin", Zone::Battlefield);
+            state.objects.get_mut(waterskin).tapped = true;
+            stasis_phases_out(&mut state, holder, stasis);
+
+            in_step(&mut state, |game| {
+                stasis_asks(game, other, stasis);
+                assert!(!game.objects.get(waterskin).tapped, "{holder:?}");
+            });
+        }
+    }
+
+    /// Skipping the untap step doesn't skip what begins with the turn: spells
+    /// cast are counted from zero, and a creature that was there as the turn
+    /// began can attack. A stun counter waits for a step that happens.
+    #[test]
+    fn a_turn_still_begins_when_its_untap_step_is_skipped() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = turn_of(owner);
+            put(&mut state, owner, "Stasis", Zone::Battlefield);
+            let creature = put(&mut state, other, "Glaring Fleshraker", Zone::Battlefield);
+            state.objects.get_mut(creature).summoning_sick = true;
+            let stunned = put(&mut state, other, "Thraben Inspector", Zone::Battlefield);
+            state.objects.get_mut(stunned).tapped = true;
+            state.objects.get_mut(stunned).counters.stun = 1;
+            let ring = put(&mut state, owner, "Sol Ring", Zone::Hand);
+            run_until(&mut state, priority_for(owner));
+            pool(&mut state, owner, &[], 1);
+            act(&mut state, Action::CastSpell(ring));
+            settle(&mut state);
+            assert_eq!(state.players[owner.index()].spells_cast_this_turn, 1);
+
+            in_step(&mut state, |game| {
+                run_until(game, upkeep_of(other));
+                assert_eq!(game.players[owner.index()].spells_cast_this_turn, 0);
+                assert!(!game.objects.get(creature).summoning_sick);
+                assert!(game.objects.get(stunned).tapped);
+                assert_eq!(game.objects.get(stunned).counters.stun, 1);
             });
         }
     }
