@@ -2476,3 +2476,269 @@ mod copied_permanent {
         }
     }
 }
+
+/// For one hosted run only, not for a pull request: does a legal game reach
+/// the two refusals that were found by reading in #1532?
+#[cfg(feature = "eternal-fixtures")]
+mod legal_refusals {
+    use super::life_payment::{decks, in_hand};
+    use super::*;
+    use crate::card_def::CARD_DEFS;
+    use crate::rl::legal_action_candidates_v1;
+    use crate::state::SplitMix64;
+    use crate::surface::{SurfaceAction, SurfaceDecision};
+    use std::panic::{catch_unwind, AssertUnwindSafe};
+
+    const BOTH: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+
+    /// Every refused export of `state`.
+    fn refusals(state: &GameState, lists: &[Vec<u16>; 2], label: &str) -> Vec<String> {
+        let mut refused = Vec::new();
+        for (mode, export) in EXPORT_MODES {
+            for viewer in BOTH {
+                if let Err(error) = export(&token_input(state, viewer, lists)) {
+                    refused.push(format!("{label}, {mode}, {viewer:?}: {error:?}"));
+                }
+            }
+        }
+        refused
+    }
+
+    /// Faithless Looting can be cast from the graveyard with its own
+    /// Flashback, and with the one that Snapcaster Mage gives it.
+    #[test]
+    fn witness1532_a_graveyard_card_with_two_ways_to_cast_it() {
+        let mut refused = Vec::new();
+        for me in BOTH {
+            for colorless in [2, 0] {
+                let at = |when: &str| format!("{me:?}, {colorless} more mana, {when}");
+                let [looting, mage] = ["Faithless Looting", "Snapcaster Mage"];
+                let lists = decks(
+                    me,
+                    &[
+                        looting, mage, "Island", "Island", "Island", "Island", "Island",
+                    ],
+                    &["Lightning Bolt", "Island", "Island", "Island", "Island"],
+                );
+                let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+                let [looting, mage] = [looting, mage].map(|name| in_hand(&state, me, name));
+                propose_and_commit(
+                    &mut state,
+                    ProposedEvent::zone_change(looting, Zone::Graveyard),
+                );
+                float(&mut state, me, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+                act(&mut state, Action::CastSpell(mage)).unwrap();
+                loop {
+                    let action = match advance_until_decision(&mut state) {
+                        Decision::ChooseTargets { .. } => {
+                            Action::ChooseTarget(Target::Object(looting))
+                        }
+                        Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+                        Decision::CastSpellOrPass { .. } => Action::Pass,
+                        other => panic!("casting Snapcaster Mage: {other:?}"),
+                    };
+                    act(&mut state, action).unwrap();
+                }
+                let mana = [(ManaColor::R, 1), (ManaColor::C, colorless)];
+                float(&mut state, me, &mana);
+                refused.extend(refusals(&state, &lists, &at("before the cast")));
+                act(&mut state, Action::CastSpell(looting)).unwrap();
+                loop {
+                    match advance_until_decision(&mut state) {
+                        Decision::ChooseEffectOption { .. } => {
+                            refused.extend(refusals(&state, &lists, &at("choosing the way")));
+                            act(&mut state, Action::ChooseEffectOption(0)).unwrap();
+                        }
+                        Decision::CastSpellOrPass { .. } => break,
+                        other => panic!("casting Faithless Looting: {other:?}"),
+                    }
+                }
+                assert_eq!(state.stack.last().unwrap().source, looting);
+                refused.extend(refusals(&state, &lists, &at("waiting")));
+                loop {
+                    let action = match advance_until_decision(&mut state) {
+                        Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+                        Decision::CastSpellOrPass { .. } => Action::Pass,
+                        Decision::Discard { count, choices, .. } => {
+                            Action::Discard(choices[..count as usize].to_vec())
+                        }
+                        other => panic!("resolving Faithless Looting: {other:?}"),
+                    };
+                    act(&mut state, action).unwrap();
+                }
+                refused.extend(refusals(&state, &lists, &at("resolved")));
+            }
+        }
+        assert!(refused.is_empty(), "\n{}", refused.join("\n"));
+    }
+
+    const PARTS: usize = 4;
+    /// Mana sources that are also things to sacrifice, tap, return or exile.
+    const IN_PLAY: [&str; 14] = [
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Forest",
+        "Plains",
+        "Great Furnace",
+        "Lotus Petal",
+        "Sol Ring",
+        "Mox Opal",
+        "Llanowar Elves",
+        "Saruli Caretaker",
+        "Deathrite Shaman",
+        "Birds of Paradise",
+        "Underworld Breach",
+    ];
+    const IN_GRAVEYARD: [&str; 6] = [
+        "Swamp",
+        "Island",
+        "Llanowar Elves",
+        "Counterspell",
+        "Lotus Petal",
+        "Lightning Bolt",
+    ];
+    const HELD: [&str; 4] = [
+        "Counterspell",
+        "Elvish Spirit Guide",
+        "Simian Spirit Guide",
+        "Island",
+    ];
+
+    /// Casts `card` from a random board and answers every choice at random
+    /// from the engine's own menu. `None` if the game does not offer the cast,
+    /// or else the steps of a cast that the engine took back.
+    fn cast_once(card: u16, seed: u64) -> Option<Option<String>> {
+        let mut rng = SplitMix64::seed(seed);
+        let mut some = |names: &[&str]| -> Vec<u16> {
+            let picked = names.iter().filter(|_| rng.next_u64() % 2 == 0);
+            picked.map(|name| card_id_by_name(name).unwrap()).collect()
+        };
+        let groups = [some(&HELD), some(&IN_PLAY), some(&IN_GRAVEYARD)];
+        let [bolt, island, elves] = ["Lightning Bolt", "Island", "Llanowar Elves"]
+            .map(|name| card_id_by_name(name).unwrap());
+        let [held, in_play, _] = [&groups[0], &groups[1], &groups[2]].map(|group| group.len());
+        let mut mine = vec![card, bolt];
+        mine.extend(groups.concat());
+        let drawn = mine.len();
+        mine.extend([island; 3]);
+        let lists = [mine, vec![elves, island, island, island]];
+        let draws = [vec![PlayerId::P0; drawn], vec![PlayerId::P1; 2]].concat();
+        let mut state = copy_game(&lists, &draws);
+        let hand = state.players[0].hand.clone();
+        let spell = hand[0];
+        for (index, &id) in hand.iter().enumerate().skip(2 + held) {
+            let zone = if index < 2 + held + in_play {
+                Zone::Battlefield
+            } else {
+                Zone::Graveyard
+            };
+            propose_and_commit(&mut state, ProposedEvent::zone_change(id, zone));
+            state.objects.get_mut(id).summoning_sick = false;
+        }
+        let blocker = state.players[1].hand[0];
+        propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(blocker, Zone::Battlefield),
+        );
+        if rng.next_u64() % 4 == 0 {
+            propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(spell, Zone::Graveyard),
+            );
+        }
+        // Something to answer on the stack.
+        if rng.next_u64() % 3 == 0 {
+            float(&mut state, PlayerId::P0, &[(ManaColor::R, 1)]);
+            act(&mut state, Action::CastSpell(hand[1])).ok()?;
+            let face = Target::Player(PlayerId::P1);
+            act(&mut state, Action::ChooseTarget(face)).ok()?;
+        }
+        let spare = (rng.next_u64() % 3) as u8;
+        advance_until_decision(&mut state);
+        float(&mut state, PlayerId::P0, &[(ManaColor::C, spare)]);
+        match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass {
+                castable_spells, ..
+            } if castable_spells.contains(&spell) => {}
+            _ => return None,
+        }
+        let before = state.objects.get(spell).clone();
+        let mut steps = vec![format!("{} from {:?}", before.name, before.zone)];
+        act(&mut state, Action::CastSpell(spell)).ok()?;
+        for _ in 0..200 {
+            let decision = advance_until_decision(&mut state);
+            if state.engine.pending_cast.is_none() {
+                let now = state.objects.get(spell);
+                let back = now.zone == before.zone
+                    && now.zone_change_count == before.zone_change_count + 2;
+                return Some(back.then(|| steps.join(", ")));
+            }
+            let decision = SurfaceDecision::Decision(decision);
+            let rows = legal_action_candidates_v1(&decision, &state).ok()?;
+            let row = rng.next_u64() as usize % rows.len();
+            let SurfaceAction::Action(action) = rows[row].surface_action.clone() else {
+                return None;
+            };
+            steps.push(format!("{action:?}"));
+            act(&mut state, action).ok()?;
+        }
+        None
+    }
+
+    /// Reports the casts of one part of the catalog, so it always fails.
+    fn report_casts(part: usize) {
+        let started = std::time::Instant::now();
+        let mut rng = SplitMix64::seed(1532 + part as u64);
+        let [mut tried, mut begun, mut panicked] = [0; 3];
+        let mut taken_back = Vec::new();
+        'casts: for _ in 0..200 {
+            for card in (part..CARD_DEFS.len()).step_by(PARTS) {
+                if started.elapsed().as_secs() >= 45 {
+                    break 'casts;
+                }
+                if !CARD_DEFS[card].is_castable() {
+                    continue;
+                }
+                let seed = rng.next_u64();
+                tried += 1;
+                match catch_unwind(AssertUnwindSafe(|| cast_once(card as u16, seed))) {
+                    Ok(None) => {}
+                    Ok(Some(back)) => {
+                        begun += 1;
+                        taken_back.extend(back);
+                    }
+                    Err(_) => panicked += 1,
+                }
+                if panicked == 20 || taken_back.len() == 20 {
+                    break 'casts;
+                }
+            }
+        }
+        panic!(
+            "part {part}: {tried} tries, {begun} casts begun, {panicked} panics, {} taken back\n{}",
+            taken_back.len(),
+            taken_back.join("\n")
+        );
+    }
+
+    #[test]
+    fn witness1532_casts_taken_back_part_0() {
+        report_casts(0);
+    }
+
+    #[test]
+    fn witness1532_casts_taken_back_part_1() {
+        report_casts(1);
+    }
+
+    #[test]
+    fn witness1532_casts_taken_back_part_2() {
+        report_casts(2);
+    }
+
+    #[test]
+    fn witness1532_casts_taken_back_part_3() {
+        report_casts(3);
+    }
+}
