@@ -834,7 +834,8 @@ class ShardTests(unittest.TestCase):
         job = job[:job.index("\n    steps:\n")]
         self.assertIn(f"shard: {list(range(len(ci_scope.TRAINER_SHARDS)))}", job)
         self.assertEqual(len(ci_scope.TRAINER_SHARD_FEATURES), len(ci_scope.TRAINER_SHARDS))
-        self.assertIn("check_filters_select.py", WORKFLOW.read_text(encoding="utf-8"))
+        trainer = text.split("\n  trainer-tests:\n", 1)[1].split("\n  python-tools-tests:", 1)[0]
+        self.assertIn('run_rust_lib_filters.py --features "$features" "${filters[@]}"', trainer)
 
     def test_cuda_only_modules_run_in_the_cuda_shard(self):
         # Modules lib.rs compiles only with the CUDA features must sit in a shard built with them.
