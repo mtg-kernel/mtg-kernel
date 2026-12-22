@@ -67,7 +67,7 @@ The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY
 
 ## The committed sample run
 
-`tests/fixtures/survey_run_v1` is one finished run with made-up cards. The test `issue1342_survey_rehearsal_remakes_the_committed_run` makes it again. If a change to the cards, the engine or the policy's input is meant to alter these games, that test fails and prints the new files. Save the log of a CI job on x86-64 Linux as `job.log`, and replace the whole folder:
+`tests/fixtures/survey_run_v1` is one finished run with made-up cards. The test `issue1342_survey_rehearsal_remakes_the_committed_run` makes it again. If a change to the cards, the engine or the policy's input is meant to alter these games, that test fails and prints the new files. If it names `SAMPLE_DEAL` instead, its games no longer end in both ways: change that constant in `rehearsal.rs` until one game ends by itself and another reaches the limit. Save the log of a CI job on x86-64 Linux as `job.log`, and replace the whole folder:
 
 ```bash
 S=tools/cube_v1/tests/fixtures/survey_run_v1
