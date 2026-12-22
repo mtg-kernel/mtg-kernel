@@ -28853,6 +28853,12 @@ fn log_final_targeting_events(
     if crate::step_bound_v1::crossed_v1(state).is_err() {
         return Ok(());
     }
+    // A permanent that left and came back is another object (CR 400.7). Only a
+    // target that is still the object it was can hear about it or be a crime.
+    #[cfg(any(feature = "eternal-fixtures", feature = "standard-magezero-fixtures"))]
+    let present = with_present_targets_v1(state, item);
+    #[cfg(any(feature = "eternal-fixtures", feature = "standard-magezero-fixtures"))]
+    let item: &StackItem = &present;
     // "Becomes the target" triggers of players and permanents (Cephalid
     // Illusionist, Loki, God of Mischief; eternal wave E9a; Bonecrusher
     // Giant, Vintage Cube wave C8a; Phantasmal Image, Vintage Cube wave C8b).
@@ -28875,6 +28881,27 @@ fn log_final_targeting_events(
         return Ok(());
     }
     Ok(())
+}
+
+/// `item` without the targets that are no longer the objects they were.
+#[cfg(any(feature = "eternal-fixtures", feature = "standard-magezero-fixtures"))]
+fn with_present_targets_v1<'a>(
+    state: &GameState,
+    item: &'a StackItem,
+) -> std::borrow::Cow<'a, StackItem> {
+    let present = |contract: &StackTargetContractV4| target_is_still_there_v1(state, *contract);
+    if item.v4.target_contracts.iter().all(present) {
+        return std::borrow::Cow::Borrowed(item);
+    }
+    let mut item = item.clone();
+    item.v4.target_contracts.retain(present);
+    item.targets = item
+        .v4
+        .target_contracts
+        .iter()
+        .map(|contract| contract.target())
+        .collect();
+    std::borrow::Cow::Owned(item)
 }
 
 /// Returns the exact producing-spell contract for a trigger whose ability
@@ -41002,9 +41029,10 @@ pub(crate) fn gain_control_of_spell_v1(
 pub(crate) enum SpellSlotMenuV1 {
     /// No target is legal, so the current one stays.
     Keep(Target),
-    /// Choose one of `legal`. `may_finish` when the current target isn't one of
-    /// them as the object it was: the player keeps it by choosing nothing.
+    /// Choose one of `legal`. With `may_finish` the player can choose nothing
+    /// instead and keep `current`, which isn't in `legal` as the object it was.
     Choose {
+        current: Target,
         legal: Vec<Target>,
         may_finish: bool,
     },
@@ -41012,11 +41040,14 @@ pub(crate) enum SpellSlotMenuV1 {
 
 /// The menu for target `chosen.len()` of the spell `stack_item` after the new
 /// targets `chosen` of its earlier slots, for its current controller. `None`
-/// when the spell left the stack or has no such target.
+/// when the spell left the stack or has no such target. `resolving`, the spell
+/// that changes the targets, is back on the stack while the menu is shown, but
+/// was never offered.
 pub(crate) fn spell_slot_menu_v1(
     state: &GameState,
     stack_item: StackItemId,
     chosen: &[Target],
+    resolving: ObjectId,
 ) -> Option<SpellSlotMenuV1> {
     let item = state
         .stack
@@ -41026,40 +41057,45 @@ pub(crate) fn spell_slot_menu_v1(
     let slot = chosen.len();
     let current = *item.targets.get(slot)?;
     let x_bounded = is_x_bounded_creature_slot(state, item.source, spec, slot);
-    let legal = legal_targets_for_controller_from_source(
-        spec,
-        chosen,
-        item.controller,
-        targeting_source_for_object(state, item.source),
-        state,
-    )
-    .into_iter()
-    .filter(|target| {
-        *target != Target::Object(item.source)
-            && (!x_bounded
-                || !matches!(
-                    target,
-                    Target::Object(o) if object_mana_value(state, *o) > item.v4.x_value
-                ))
-    })
-    .collect::<Vec<_>>();
+    let legal_after = |earlier: &[Target]| {
+        legal_targets_for_controller_from_source(
+            spec,
+            earlier,
+            item.controller,
+            targeting_source_for_object(state, item.source),
+            state,
+        )
+        .into_iter()
+        .filter(|target| {
+            ![item.source, resolving]
+                .map(Target::Object)
+                .contains(target)
+                && (!x_bounded
+                    || !matches!(
+                        target,
+                        Target::Object(o) if object_mana_value(state, *o) > item.v4.x_value
+                    ))
+        })
+        .collect::<Vec<_>>()
+    };
+    let legal = legal_after(chosen);
     if legal.is_empty() {
         return Some(SpellSlotMenuV1::Keep(current));
     }
-    let offers_current = legal.contains(&current)
-        && item
-            .v4
-            .target_contracts
-            .get(slot)
-            .is_some_and(|contract| target_is_still_there_v1(state, *contract));
-    // Finishing keeps the later targets too. An earlier slot that changed to one
-    // of them would leave the spell with the same target twice.
-    let repeats = chosen
-        .iter()
-        .zip(&item.targets)
-        .any(|(new, old)| new != old && item.targets[slot..].contains(new));
-    let may_finish = !offers_current && !repeats;
-    Some(SpellSlotMenuV1::Choose { legal, may_finish })
+    let still_there = item
+        .v4
+        .target_contracts
+        .get(slot)
+        .is_some_and(|contract| target_is_still_there_v1(state, *contract));
+    // A target may stay if it was already illegal, but not if the player's new
+    // earlier targets made it so (115.7d).
+    let may_finish = !still_there
+        || !legal.contains(&current) && !legal_after(&item.targets[..slot]).contains(&current);
+    Some(SpellSlotMenuV1::Choose {
+        current,
+        legal,
+        may_finish,
+    })
 }
 
 /// Gives the spell `stack_item` the targets in `choices`, one per slot,

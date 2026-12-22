@@ -441,6 +441,15 @@ pub enum E7bChoiceV1 {
     /// "You may discard a card. If you do, draw `draws` cards": up to one
     /// card from hand.
     DiscardThenDrawV1 { draws: u8 },
+    /// Commandeer: `RetargetSlotV1` after the player kept a target that left
+    /// and came back. `chosen` can't tell that from choosing the new object, so
+    /// `kept` lists the slots of those targets, in order.
+    RetargetSlotAfterKeptV1 {
+        spell: StackItemId,
+        slot: u8,
+        chosen: Vec<Target>,
+        kept: Vec<u8>,
+    },
 }
 
 impl E7bChoiceV1 {
@@ -463,6 +472,7 @@ impl E7bChoiceV1 {
 
 const AVATAR_OF_BURGEONING_ECHOES: &str = "Avatar of Burgeoning Echoes";
 const CARNIVOROUS_CULTIVATOR: &str = "Carnivorous Cultivator";
+const COMMANDEER: &str = "Commandeer";
 const ENROOT: &str = "Enroot";
 /// Vintage Cube wave C4b's prepare creature and its spell.
 const POMPOUS_BATTLEMAGE: &str = "Pompous Battlemage";
@@ -1986,7 +1996,7 @@ pub(crate) fn drive(
                 state,
                 "Commandeer retarget dispatch",
             );
-            stage_retarget_slot(state, continuation, item, 0, Vec::new(), path)
+            stage_retarget_slot(state, continuation, item, 0, Vec::new(), Vec::new(), path)
                 .map_err(StopV1::from)
         }
         E7bOpV1::IchoridV1 => {
@@ -2221,25 +2231,25 @@ fn empower(state: &mut GameState, token: ObjectId, amount: u8) {
 /// Commandeer: offers a new target for slot `slot` of the spell
 /// `spell`, after `chosen` for the earlier slots. The current target stays
 /// a candidate while it is still legal, so keeping it is a choice too. If it
-/// is illegal or has come back as a new object, the player may finish instead,
-/// which keeps this target and the later ones.
+/// was already illegal or has come back as a new object, the player may finish
+/// instead, which keeps it. `kept` lists the earlier slots that kept a target
+/// that came back.
 fn stage_retarget_slot(
     state: &mut GameState,
     continuation: &mut EffectContinuation,
     spell: StackItemId,
     slot: u8,
     chosen: Vec<Target>,
+    kept: Vec<u8>,
     path: Vec<u16>,
 ) -> Result<bool, String> {
-    let (candidates, min) = match crate::engine::spell_slot_menu_v1(state, spell, &chosen) {
-        Some(SpellSlotMenuV1::Keep(current)) => (vec![current], 1),
-        Some(SpellSlotMenuV1::Choose { legal, may_finish }) => (legal, u16::from(!may_finish)),
-        None => {
-            // The spell left the stack or has no more slots.
-            retarget_answered_slots(state, spell, &chosen)?;
-            return Ok(false);
-        }
+    let resolving = continuation.ctx.source;
+    let Some(menu) = crate::engine::spell_slot_menu_v1(state, spell, &chosen, resolving) else {
+        // The spell left the stack or has no more slots.
+        retarget_answered_slots(state, spell, &chosen, &kept, resolving)?;
+        return Ok(false);
     };
+    let (candidates, min) = slot_prompt(menu);
     let bindings = candidates
         .iter()
         .filter_map(|target| match *target {
@@ -2251,10 +2261,19 @@ fn stage_retarget_slot(
     crate::eternal_cards_v1::e3::offer(
         continuation,
         E3ChoiceV1 {
-            kind: E3ChoiceKindV1::E7bV1(E7bChoiceV1::RetargetSlotV1 {
-                spell,
-                slot,
-                chosen,
+            kind: E3ChoiceKindV1::E7bV1(if kept.is_empty() {
+                E7bChoiceV1::RetargetSlotV1 {
+                    spell,
+                    slot,
+                    chosen,
+                }
+            } else {
+                E7bChoiceV1::RetargetSlotAfterKeptV1 {
+                    spell,
+                    slot,
+                    chosen,
+                    kept,
+                }
             }),
             player: continuation.ctx.controller,
             candidates,
@@ -2269,14 +2288,140 @@ fn stage_retarget_slot(
     Ok(true)
 }
 
-/// Commandeer: applies the answers `chosen` for the first slots of `spell`.
-/// The other slots keep their targets. A save has only the target of an earlier
-/// answer, so its menu, which can't change in between, tells whether the player
-/// chose it or it stayed because no target was legal.
+/// The candidates of a slot's prompt and the least number to choose.
+fn slot_prompt(menu: SpellSlotMenuV1) -> (Vec<Target>, u16) {
+    match menu {
+        SpellSlotMenuV1::Keep(current) => (vec![current], 1),
+        SpellSlotMenuV1::Choose {
+            legal, may_finish, ..
+        } => (legal, u16::from(!may_finish)),
+    }
+}
+
+/// Commandeer: takes the answer for `slot` of `spell` and goes on to the next
+/// one. No selected target keeps the one the slot has.
+fn finish_retarget_slot(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    (spell, slot): (StackItemId, u8),
+    mut chosen: Vec<Target>,
+    mut kept: Vec<u8>,
+    selected: &[Target],
+) -> Result<bool, String> {
+    validate_kept_slots(state, continuation, choice)?;
+    let target = if let Some(&target) = selected.first() {
+        target
+    } else {
+        let resolving = continuation.ctx.source;
+        let menu = crate::engine::spell_slot_menu_v1(state, spell, &chosen, resolving);
+        let Some(SpellSlotMenuV1::Choose {
+            current,
+            legal,
+            may_finish: true,
+        }) = menu
+        else {
+            return Err("Commandeer can't leave this target".into());
+        };
+        if legal.contains(&current) {
+            kept.push(slot);
+        }
+        current
+    };
+    chosen.push(target);
+    stage_retarget_slot(
+        state,
+        continuation,
+        spell,
+        slot.saturating_add(1),
+        chosen,
+        kept,
+        choice.path.clone(),
+    )
+}
+
+/// Checks a Commandeer prompt that records kept targets: the player could have
+/// given each earlier answer, and the prompt is the one for this slot. The game
+/// can't change between these prompts.
+pub(crate) fn validate_kept_slots(
+    state: &GameState,
+    pending: &EffectContinuation,
+    choice: &E3ChoiceV1,
+) -> Result<(), String> {
+    let E3ChoiceKindV1::E7bV1(E7bChoiceV1::RetargetSlotAfterKeptV1 {
+        spell,
+        slot,
+        chosen,
+        kept,
+    }) = &choice.kind
+    else {
+        return Ok(());
+    };
+    let resolving = pending.ctx.source;
+    let menu =
+        |slot: usize| crate::engine::spell_slot_menu_v1(state, *spell, &chosen[..slot], resolving);
+    let answer_is_possible = |(slot, target): (usize, &Target)| {
+        let kept = kept.iter().any(|&kept| usize::from(kept) == slot);
+        match menu(slot) {
+            Some(SpellSlotMenuV1::Keep(current)) => !kept && *target == current,
+            Some(SpellSlotMenuV1::Choose {
+                current,
+                legal,
+                may_finish,
+            }) => {
+                let stayed = may_finish && *target == current;
+                if legal.contains(target) {
+                    !kept || stayed
+                } else {
+                    !kept && stayed
+                }
+            }
+            None => false,
+        }
+    };
+    let is_commandeer = state.objects.try_get(resolving).is_some_and(|live| {
+        CARD_DEFS
+            .get(usize::from(live.card_def))
+            .is_some_and(|def| def.name == COMMANDEER)
+    });
+    let controls_spell = state
+        .stack
+        .iter()
+        .any(|item| item.v4.stack_item_id == *spell && item.controller == choice.player);
+    if !is_commandeer
+        || !controls_spell
+        || choice.player != pending.ctx.controller
+        || usize::from(*slot) != chosen.len()
+        || kept.last().is_none_or(|last| last >= slot)
+        || kept.windows(2).any(|pair| pair[0] >= pair[1])
+        || !chosen.iter().enumerate().all(answer_is_possible)
+    {
+        return Err("Commandeer's kept targets changed".into());
+    }
+    let (candidates, min) = menu(chosen.len())
+        .map(slot_prompt)
+        .ok_or("Commandeer's kept targets lost their next slot")?;
+    if min != choice.min
+        || candidates.len() != choice.candidates.len()
+        || !candidates
+            .iter()
+            .all(|target| choice.candidates.contains(target))
+    {
+        return Err("Commandeer's prompt after a kept target changed".into());
+    }
+    Ok(())
+}
+
+/// Commandeer: applies the answers `chosen` for the slots of `spell`. The slots
+/// in `kept` keep their targets. So does a slot whose answer is its old target
+/// although it wasn't offered: the player left it, or no target was legal. The
+/// menus can't change in between.
 fn retarget_answered_slots(
     state: &mut GameState,
     spell: StackItemId,
     chosen: &[Target],
+    kept: &[u8],
+    resolving: ObjectId,
 ) -> Result<(), String> {
     if chosen.is_empty() {
         return Ok(());
@@ -2285,8 +2430,13 @@ fn retarget_answered_slots(
         .iter()
         .enumerate()
         .map(|(slot, &target)| {
-            let menu = crate::engine::spell_slot_menu_v1(state, spell, &chosen[..slot]);
-            matches!(menu, Some(SpellSlotMenuV1::Choose { .. })).then_some(target)
+            let menu = crate::engine::spell_slot_menu_v1(state, spell, &chosen[..slot], resolving);
+            let offered = matches!(
+                menu,
+                Some(SpellSlotMenuV1::Choose { legal, .. }) if legal.contains(&target)
+            );
+            let kept = kept.iter().any(|&kept| usize::from(kept) == slot);
+            (offered && !kept).then_some(target)
         })
         .collect::<Vec<_>>();
     crate::engine::retarget_spell_targets_v1(state, spell, &choices)
@@ -2405,24 +2555,32 @@ pub(crate) fn finish_selection(
         E7bChoiceV1::RetargetSlotV1 {
             spell,
             slot,
-            chosen: earlier,
-        } => {
-            let Some(&target) = selected.first() else {
-                retarget_answered_slots(state, *spell, earlier)?;
-                return Ok(false);
-            };
-            let mut so_far = earlier.clone();
-            so_far.push(target);
-            stage_retarget_slot(
-                state,
-                continuation,
-                *spell,
-                slot.saturating_add(1),
-                so_far,
-                choice.path.clone(),
-            )
-            .map_err(StopV1::from)
-        }
+            chosen,
+        } => finish_retarget_slot(
+            state,
+            continuation,
+            choice,
+            (*spell, *slot),
+            chosen.clone(),
+            Vec::new(),
+            selected,
+        )
+        .map_err(StopV1::from),
+        E7bChoiceV1::RetargetSlotAfterKeptV1 {
+            spell,
+            slot,
+            chosen,
+            kept,
+        } => finish_retarget_slot(
+            state,
+            continuation,
+            choice,
+            (*spell, *slot),
+            chosen.clone(),
+            kept.clone(),
+            selected,
+        )
+        .map_err(StopV1::from),
         E7bChoiceV1::IchoridExileV1 => {
             let Some(card) = chosen else {
                 return Ok(false);
