@@ -18,6 +18,15 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 95 returns Undiscovered Paradise in the untap step of the player who
+/// tapped it for mana, whoever controls it then (#1616). Revolt, Samwise the
+/// Stouthearted and Ravenous Trap count what left in that untap step as this
+/// turn (#1558, #1617). Iron Man Armor keeps the size bonus of its own
+/// animation if that is newer than the removal of its abilities, and an
+/// animation's own record decides at cleanup whether it ends, unless the
+/// permanent has been two different cards with an animation (#1574). Lotus
+/// Petal makes mana only while it could be tapped for it (#1618).
+///
 /// 94 lets Absorbing Man trigger in his controller's first main phase only
 /// from the battlefield and only while he has his printed abilities. He no
 /// longer triggers from the library, hand, graveyard or exile, or as an Elk.
@@ -345,7 +354,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 94;
+pub const ENGINE_RULES_VERSION_V1: u32 = 95;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
