@@ -557,14 +557,19 @@ pub fn dellian_emblem() -> EffectOp {
     op(OpV1::DellianEmblem)
 }
 
+/// Whether `effect` is the ward that Unagi's opponent pays with waterbend.
+pub(crate) fn is_waterbend_ward(effect: &EffectOp) -> bool {
+    matches!(
+        effect,
+        EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::PopularW08V1(
+            OpV1::WaterbendWard { .. }
+        )))
+    )
+}
+
 pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
     if name == UNAGI {
-        return matches!(
-            effect,
-            EffectOp::StandardV1(StandardOpV1::EternalV1(EternalOpV1::PopularW08V1(
-                OpV1::WaterbendWard { .. }
-            )))
-        );
+        return is_waterbend_ward(effect);
     }
     name == "Professor Dellian Fel"
         && matches!(effect, EffectOp::LoseLife {

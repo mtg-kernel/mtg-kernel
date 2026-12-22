@@ -547,8 +547,8 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 }
 
 /// The next choice a checked position offers, and how to answer it. `Settle`
-/// passes until the stack is empty. Only Eternal builds have the cards for the
-/// last four.
+/// passes until the stack is empty, and `Ward` also answers each payment on
+/// the way. Only Eternal builds have the cards for the last five.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -560,6 +560,7 @@ pub(super) enum Next {
     KeepTargets,
     BoltToken,
     UntapLand,
+    Ward { pay: bool },
 }
 
 fn answer(session: &mut FastActorSessionV1, wanted: impl Fn(&Semantic) -> bool, at: &str) {
@@ -582,6 +583,22 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                     return;
                 }
                 answer(session, |a| matches!(a, Semantic::Pass { .. }), at);
+            }
+            panic!("{at}: the stack never emptied");
+        }
+        Next::Ward { pay } => {
+            for _ in 0..16 {
+                if session.game_state().stack.is_empty() {
+                    return;
+                }
+                answer(
+                    session,
+                    |a| match a {
+                        Semantic::ChooseEffectBoolean { value, .. } => *value == pay,
+                        a => matches!(a, Semantic::Pass { .. }),
+                    },
+                    at,
+                );
             }
             panic!("{at}: the stack never emptied");
         }
@@ -934,7 +951,7 @@ fn producer_copies_export_through_damage() {
 }
 
 /// Copies and tokens whose original has moved on, or that are gone
-/// themselves.
+/// themselves, and a ward whose grantor is gone.
 #[cfg(feature = "eternal-fixtures")]
 mod departed {
     use super::*;
@@ -1299,6 +1316,152 @@ mod departed {
         pass_until_stack_empty(&mut state);
         check(&state, &lists, "nothing names the token", Next::Priority);
         copies_are_gone(&state, &lists, &[], "nothing names the token");
+    }
+
+    /// `me` exiles Hexing Squelcher while the ward it gave Llanowar Elves
+    /// waits above a Lightning Bolt. The ward doesn't need Squelcher any more
+    /// (113.7a), so every export plays on to its payment, for both viewers.
+    #[test]
+    fn issue1604_a_ward_that_outlived_its_grantor_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(
+                me,
+                &["Lightning Bolt", "Swords to Plowshares", "Island"],
+                &["Hexing Squelcher", "Llanowar Elves", "Counterspell"],
+            );
+            let [squelcher, elves] = ["Hexing Squelcher", "Llanowar Elves"].map(|name| {
+                let card = hand_card(&state, opponent, card_id_by_name(name).unwrap());
+                put(&mut state, card, Zone::Battlefield);
+                advance_until_decision(&mut state);
+                card
+            });
+            // The opponent keeps a response, so that no pass is forced.
+            float(&mut state, opponent, &[(ManaColor::U, 2)]);
+            let red = [(ManaColor::R, 1)];
+            let aim = Target::Object(elves);
+            let bolt = cast(&mut state, me, "Lightning Bolt", &red, aim);
+            let white = [(ManaColor::W, 1)];
+            let aim = Target::Object(squelcher);
+            cast(&mut state, me, "Swords to Plowshares", &white, aim);
+            // Squelcher's own ward asks first, and `me` pays.
+            pass(&mut state, 2);
+            act(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+            pass(&mut state, 2);
+            assert_eq!(state.objects.get(squelcher).zone, Zone::Exile);
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [bolt, elves]);
+            assert_eq!(state.players[me.index()].life, 18);
+            for (pay, zone, life) in [(true, Zone::Graveyard, 16), (false, Zone::Battlefield, 18)] {
+                let label = format!("ward without Squelcher, {me:?}, pay {pay}");
+                check(&state, &lists, &label, Next::Ward { pay });
+                // The same answers in the game itself.
+                let mut state = state.clone();
+                pass(&mut state, 2);
+                act(&mut state, Action::ChooseEffectBoolean(pay)).unwrap();
+                pass_until_stack_empty(&mut state);
+                assert_eq!(state.objects.get(elves).zone, zone, "{label}");
+                assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard, "{label}");
+                assert_eq!(state.players[me.index()].life, life, "{label}");
+                check(&state, &lists, &label, Next::Priority);
+            }
+        }
+    }
+
+    /// Squelcher goes into its owner's library, and the hidden cards are dealt
+    /// again as a search does. The ward is still accepted, and the player who
+    /// searches sees the same position whatever was dealt.
+    #[test]
+    fn issue1604_a_ward_survives_a_new_deal_of_the_hidden_cards() {
+        use crate::kernel_native_search_opponent_v1::redeterminize_hidden_zones_v1;
+        use crate::policy_surface_v5::PolicySurfaceV5;
+        let seen = |state: &GameState, viewer: PlayerId| {
+            let mut state = state.clone();
+            let mut surface = PolicySurfaceV5::new();
+            let decision = surface.next_decision(&mut state).unwrap();
+            assert_eq!(decision.actor(&state), Some(viewer));
+            crate::rl::observe_policy_v8(&state, &surface, viewer, 0, 0, 0, 1).unwrap()
+        };
+        let printing = card_id_by_name("Hexing Squelcher").unwrap();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let theirs = [
+                "Hexing Squelcher",
+                "Llanowar Elves",
+                "Counterspell",
+                "Island",
+                "Island",
+            ];
+            let mine = ["Lightning Bolt", "Swords to Plowshares", "Island"];
+            let (mut state, _) = game(me, &mine, &theirs);
+            let [squelcher, elves] = ["Hexing Squelcher", "Llanowar Elves"].map(|name| {
+                let card = hand_card(&state, opponent, card_id_by_name(name).unwrap());
+                put(&mut state, card, Zone::Battlefield);
+                advance_until_decision(&mut state);
+                card
+            });
+            let red = [(ManaColor::R, 1)];
+            let aim = Target::Object(elves);
+            cast(&mut state, me, "Lightning Bolt", &red, aim);
+            put(&mut state, squelcher, Zone::Library);
+            float(&mut state, me, &[(ManaColor::W, 1)]);
+            float(&mut state, opponent, &[(ManaColor::U, 2)]);
+            for viewer in [me, opponent] {
+                let mut state = state.clone();
+                if viewer == opponent {
+                    pass(&mut state, 1);
+                }
+                let view = seen(&state, viewer);
+                assert_eq!(view.extensions.queued_ward_life_payments.len(), 1);
+                let mut moved = 0;
+                for seed in 0..8 {
+                    let at = format!("{me:?}, seen by {viewer:?}, seed {seed}");
+                    let mut dealt = state.clone();
+                    redeterminize_hidden_zones_v1(&mut dealt, viewer, seed).unwrap();
+                    moved += usize::from(dealt.objects.get(squelcher).card_def != printing);
+                    assert_eq!(seen(&dealt, viewer), view, "{at}");
+                    pass(&mut dealt, if viewer == me { 2 } else { 1 });
+                    act(&mut dealt, Action::ChooseEffectBoolean(true)).unwrap();
+                    pass_until_stack_empty(&mut dealt);
+                    assert_eq!(dealt.objects.get(elves).zone, Zone::Graveyard, "{at}");
+                    assert_eq!(dealt.players[me.index()].life, 18, "{at}");
+                }
+                assert!(moved > 0, "no deal gave Squelcher's place to another card");
+            }
+        }
+    }
+
+    /// The same with Squelcher back in its owner's hand. The export deals that
+    /// hand again from the decklist, and still plays on to the payment.
+    #[test]
+    fn issue1604_a_ward_exports_after_its_grantor_went_to_a_hand() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(
+                me,
+                &["Lightning Bolt", "Swords to Plowshares", "Island"],
+                &["Hexing Squelcher", "Llanowar Elves", "Counterspell"],
+            );
+            let [squelcher, elves] = ["Hexing Squelcher", "Llanowar Elves"].map(|name| {
+                let card = hand_card(&state, opponent, card_id_by_name(name).unwrap());
+                put(&mut state, card, Zone::Battlefield);
+                advance_until_decision(&mut state);
+                card
+            });
+            let red = [(ManaColor::R, 1)];
+            let aim = Target::Object(elves);
+            let bolt = cast(&mut state, me, "Lightning Bolt", &red, aim);
+            put(&mut state, squelcher, Zone::Hand);
+            // Both players keep a response, so that no pass is forced.
+            float(&mut state, me, &[(ManaColor::W, 1)]);
+            float(&mut state, opponent, &[(ManaColor::U, 2)]);
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [bolt, elves]);
+            for pay in [true, false] {
+                let label = format!("Squelcher in hand, {me:?}, pay {pay}");
+                check(&state, &lists, &label, Next::Ward { pay });
+            }
+        }
     }
 
     /// `me` has Chandra in play and casts `name`, and she copies it. Stops at
