@@ -124,6 +124,11 @@ pub(crate) const R1_SAME_NAME_HAND_DETAIL: &str =
 pub(crate) const R1_SAME_NAME_HAND_REVEAL_DETAIL: &str =
     "a live reference names an earlier incarnation of a revealed name in the opponent's hand (reveal rule only)";
 
+/// R2's detail when an export of a game with a copy on a permanent could tell
+/// two equal cards apart ([`lost_equal_card_v1`]).
+pub(crate) const R2_LOST_EQUAL_CARD_DETAIL: &str =
+    "one of two equal cards has left the viewer's sight in a game with a copy on a permanent";
+
 fn refuse(code: RefusalCodeV1, detail: impl Into<String>) -> ExportErrorV1 {
     ExportErrorV1::refuse(code, detail)
 }
@@ -1320,6 +1325,11 @@ fn export_versioned(
             .revealed
             .clone_from(&evidence.possible_eventless_moves);
     }
+    if copy_record_field_v1(state).is_some()
+        && lost_equal_card_v1(state, &projection, input.decklists)
+    {
+        return Err(refuse(RefusalCodeV1::R2, R2_LOST_EQUAL_CARD_DETAIL));
+    }
     // Step 1.
     invariants(state, &projection, input.decklists)?;
     if is(MutantV1::L7) {
@@ -1505,7 +1515,6 @@ fn export_versioned(
     } else {
         Vec::new()
     };
-    drop_departed_explosives_v1(state, &projection, &mut tagged)?;
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
@@ -3146,39 +3155,28 @@ fn copy_record_field_v1(state: &GameState) -> Option<&'static str> {
     })
 }
 
-/// Leaves out the color counts of Engineered Explosives that have left the
-/// battlefield, in a game with a copy. The engine drops such a count only when
-/// the same card enters again, so their number would tell which of two equal
-/// cards was played. A count stays while something live names that permanent,
-/// other than as a cost that was paid: its own ability still needs it.
-fn drop_departed_explosives_v1(
+/// Whether the viewer has lost sight of a card that has an equal one in its
+/// owner's decklist. For some cards the game keeps an entry after they have
+/// left, such as the name chosen for Pithing Needle, but replaces it when the
+/// same card is played again. In a game with a copy, an export would then tell
+/// the viewer which of the two cards was played. No basic land has such an
+/// entry.
+fn lost_equal_card_v1(
     state: &GameState,
     projection: &ProjectionV1,
-    tagged: &mut Value,
-) -> Result<(), ExportErrorV1> {
-    let counts = match &state.eternal_v1 {
-        Some(eternal) if copy_record_field_v1(state).is_some() => &eternal.s1b.explosives[..],
-        _ => return Ok(()),
-    };
-    let mut kept: Vec<bool> = counts
-        .iter()
-        .map(|(host, _)| crate::state::battlefield_incarnation_holds(state, *host))
-        .collect();
-    if kept.iter().all(|&kept| kept) {
-        return Ok(());
-    }
-    collect_refs(state, projection, tagged, &mut |r, region| {
-        if region == "live" && !r.paid_cost {
-            for ((host, _), kept) in counts.iter().zip(&mut kept) {
-                *kept |= r.object == host.object && r.generations.contains(&host.zone_change_count);
-            }
+    decklists: [&[u16]; 2],
+) -> bool {
+    use crate::card_def::{Supertype, CARD_DEFS};
+    state.objects.iter().any(|(id, object)| {
+        let spans = &projection.objects[id.0 as usize].spans;
+        if !spans.iter().any(|s| s.end.is_some_and(|end| !end.split)) {
+            return false;
         }
-    })?;
-    if let Some(Value::Array(rows)) = tagged.pointer_mut("/eternal_v1/s1b/explosives") {
-        let mut kept = kept.into_iter();
-        rows.retain(|_| kept.next() == Some(true));
-    }
-    Ok(())
+        let card = &CARD_DEFS[usize::from(own_card_v1(state, id))];
+        let deck = decklists[object.owner.index()];
+        let equal = deck.iter().filter(|&&other| card_name(other) == card.name);
+        !card.supertypes.contains(&Supertype::Basic) && equal.count() > 1
+    })
 }
 
 /// The events in `event_log`, by their place, that made a permanent which is

@@ -2586,7 +2586,7 @@ mod copied_permanent {
     use super::life_payment::{decks, in_hand};
     use super::*;
     use crate::card_def::CARD_DEFS;
-    use crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL;
+    use crate::infoset_v1::export::{R1_SAME_NAME_HAND_REVEAL_DETAIL, R2_LOST_EQUAL_CARD_DETAIL};
     use crate::infoset_v1::rewrite::{tagged_value, ClassV1, RefV1, ResolvedV1, WalkerV1};
     use crate::state::Step;
 
@@ -2711,6 +2711,21 @@ mod copied_permanent {
                     let same = bytes == first[position];
                     assert!(same, "{at} can tell game {index} from game 0");
                 }
+            }
+        }
+    }
+
+    /// `viewer` has lost sight of one of two equal cards. Each export in
+    /// [`modes`] refuses all of `games` in the same words.
+    fn check_lost(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
+        for game in games {
+            for &(mode, export) in modes(game, lists, label) {
+                assert_export_refused(
+                    export(&token_input(game, viewer, lists)),
+                    RefusalCodeV1::R2,
+                    R2_LOST_EQUAL_CARD_DETAIL,
+                    &format!("{label}, {mode}, {viewer:?}"),
+                );
             }
         }
     }
@@ -3475,16 +3490,22 @@ mod copied_permanent {
         }
     }
 
-    /// One of two equal cards becomes Engineered Explosives and goes back to
-    /// the hand. Then one of the two is cast. The game replaces the first color
-    /// count if the same card enters again, and otherwise keeps it. No export
-    /// tells the opponent which of the two cards it was.
+    /// One of two equal cards enters and goes back to the hand. Then one of the
+    /// two is cast. The game replaces the first color count, or the first name
+    /// chosen for Pithing Needle, if the same card enters again, and otherwise
+    /// keeps it. An export would tell the opponent which of the two cards it
+    /// was, so it refuses every such game. The owner sees their own hand.
     #[test]
-    fn issue1560_color_counts_do_not_tell_which_card_was_cast() {
+    fn issue1560_no_export_tells_which_of_two_equal_cards_was_cast() {
         let [stage, furnace] = By::Stage.cards();
-        let [explosives, chain, petal] = ["Engineered Explosives", "Chain of Vapor", "Lotus Petal"];
-        let blue = (ManaColor::U, 1);
-        for own in [By::Metamorph.cards()[0], explosives] {
+        let [explosives, needle] = ["Engineered Explosives", "Pithing Needle"];
+        let [chain, petal] = ["Chain of Vapor", "Lotus Petal"];
+        let counts = "/eternal_v1/s1b/explosives";
+        for (own, entries) in [
+            (By::Metamorph.cards()[0], counts),
+            (explosives, counts),
+            (needle, "/eternal_v1/lurrus/needle_names"),
+        ] {
             for me in BOTH {
                 let mine = [stage, own, own, chain, petal];
                 let theirs = ["Lightning Bolt", furnace, explosives];
@@ -3503,6 +3524,8 @@ mod copied_permanent {
                     let enter = |state: &mut GameState, card: ObjectId| {
                         if own == explosives {
                             cast_explosives(state, me, card, &[ManaColor::U]);
+                        } else if own == needle {
+                            cast(state, me, card, &[(ManaColor::C, 1)], &[]);
                         } else {
                             play_copy(state, me, card, donor);
                         }
@@ -3510,30 +3533,91 @@ mod copied_permanent {
                     enter(&mut state, equal[first]);
                     // Its controller could sacrifice the Stage for a copy of
                     // the Chain, but doesn't.
-                    cast(&mut state, me, chain, &[blue], &[equal[first]]);
+                    cast(&mut state, me, chain, &[(ManaColor::U, 1)], &[equal[first]]);
                     assert_eq!(state.objects.get(equal[first]).zone, Zone::Hand);
                     enter(&mut state, equal[second]);
                     cast_free(&mut state, me, petal);
                     // The opponent keeps a response, so that no pass is forced.
                     float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
-                    let counts = if first == second { 1 } else { 2 };
-                    assert_eq!(color_counts(&state), counts);
+                    let saved = serde_json::to_value(&state).unwrap();
+                    let rows = saved.pointer(entries).unwrap().as_array().unwrap().len();
+                    assert_eq!(rows, if first == second { 1 } else { 2 }, "{own}");
                     state
                 };
                 let games = [world(0, 0), world(0, 1), world(1, 0), world(1, 1)];
                 let label = format!("{own}, owner {me:?}");
-                check_alike(&games.each_ref(), &lists, me.opponent(), &label);
+                check_lost(&games.each_ref(), &lists, me.opponent(), &label);
                 for state in &games[..2] {
-                    check(state, &lists, &label, Next::Turns(2));
+                    check_exports(state, &lists, &label, Next::Turns(2), |mode, viewer| {
+                        viewer == me && mode != "v1"
+                    });
                 }
             }
         }
     }
 
+    /// One of two equal cards is shuffled into the library, where its owner
+    /// can't see it either. Both players' exports are refused.
+    #[test]
+    fn issue1560_a_lost_equal_card_in_a_library_refuses_both_views() {
+        let [stage, furnace] = By::Stage.cards();
+        let [needle, reclamation] = ["Pithing Needle", "Krosan Reclamation"];
+        for me in BOTH {
+            let mine = [stage, needle, needle, reclamation];
+            let (mut state, lists) = deal(me, &mine, &["Lightning Bolt", furnace]);
+            let [stage, needle, reclamation] =
+                [stage, needle, reclamation].map(|name| in_hand(&state, me, name));
+            let furnace = in_hand(&state, me.opponent(), furnace);
+            put(&mut state, furnace, Zone::Battlefield);
+            play_copy(&mut state, me, stage, furnace);
+            cast(&mut state, me, needle, &[(ManaColor::C, 1)], &[]);
+            put(&mut state, needle, Zone::Graveyard);
+            float(&mut state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+            act(&mut state, Action::CastSpell(reclamation)).unwrap();
+            act(&mut state, Action::ChooseTarget(Target::Player(me))).unwrap();
+            settle(&mut state, &[needle]);
+            assert_eq!(state.objects.get(needle).zone, Zone::Library);
+            for viewer in BOTH {
+                check_lost(&[&state], &lists, viewer, "shuffled away");
+            }
+        }
+    }
+
+    /// Pithing Needle and a Forest go back to the hand and are played again.
+    /// The deck has no second Needle, and equal basic lands don't matter, so
+    /// every export works.
+    #[test]
+    fn issue1560_a_lost_card_without_an_equal_one_keeps_its_exports() {
+        let [stage, furnace] = By::Stage.cards();
+        let [needle, forest, petal] = ["Pithing Needle", "Forest", "Lotus Petal"];
+        for me in BOTH {
+            let mine = [stage, needle, petal];
+            let (mut state, lists) = deal(me, &mine, &["Lightning Bolt", furnace]);
+            let [stage, needle, forest] =
+                [stage, needle, forest].map(|name| in_hand(&state, me, name));
+            let furnace = in_hand(&state, me.opponent(), furnace);
+            put(&mut state, furnace, Zone::Battlefield);
+            play_copy(&mut state, me, stage, furnace);
+            for turn in 0..2 {
+                if turn == 1 {
+                    for card in [needle, forest] {
+                        put(&mut state, card, Zone::Hand);
+                    }
+                    settle(&mut state, &[]);
+                }
+                cast(&mut state, me, needle, &[(ManaColor::C, 1)], &[]);
+                put(&mut state, forest, Zone::Battlefield);
+            }
+            cast_free(&mut state, me, petal);
+            float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+            check(&state, &lists, "played again", Next::Turns(2));
+        }
+    }
+
     /// Engineered Explosives was sacrificed for its ability, which waits, or
     /// it is phased out. Both still need its color count, so every export has
-    /// it, but not the count of a Phyrexian Metamorph that was a copy of
-    /// Engineered Explosives and went back to the hand.
+    /// it. The count of a Phyrexian Metamorph that was a copy of Engineered
+    /// Explosives and went back to the hand stays too.
     #[test]
     fn issue1560_a_color_count_stays_while_something_needs_it() {
         for me in BOTH {
@@ -3565,8 +3649,8 @@ mod copied_permanent {
             advance_until_decision(&mut waiting);
             assert_eq!(waiting.objects.get(explosives).zone, Zone::Graveyard);
             let games = with_loaded_games(&waiting, &lists, "the ability waits", objects);
-            for (index, (at, mut game, objects)) in games.into_iter().enumerate() {
-                assert_eq!(color_counts(&game), if index == 0 { 2 } else { 1 }, "{at}");
+            for (at, mut game, objects) in games {
+                assert_eq!(color_counts(&game), 2, "{at}");
                 settle(&mut game, &[]);
                 destroyed(&game, objects, &at);
             }
@@ -3575,8 +3659,8 @@ mod copied_permanent {
             assert_eq!(state.objects.get(explosives).zone, Zone::Command);
             advance_until_decision(&mut state);
             let games = with_loaded_games(&state, &lists, "phased out", objects);
-            for (index, (at, mut game, objects)) in games.into_iter().enumerate() {
-                assert_eq!(color_counts(&game), if index == 0 { 2 } else { 1 }, "{at}");
+            for (at, mut game, objects) in games {
+                assert_eq!(color_counts(&game), 2, "{at}");
                 pass_turns(&mut game, 2, &[]);
                 activate(&mut game, me, objects[0], &TWO, &[]);
                 destroyed(&game, objects, &at);
@@ -3663,9 +3747,10 @@ mod copied_permanent {
     }
 
     /// Two games that look the same to a viewer export the same bytes. The
-    /// opponent does not learn which of two cards in hand became the copy, how
-    /// often it had moved, or whether the one that went back to the hand is
-    /// the one played next. The owner learns nothing of the opponent's cards.
+    /// opponent does not learn which of two cards in hand became the copy, or
+    /// how often it had moved. The owner learns nothing of the opponent's
+    /// cards. Once one of two equal cards is back in the hand, the opponent's
+    /// exports refuse all of these games in the same words.
     #[test]
     fn issue1560_a_copy_shows_neither_player_a_hidden_card() {
         for by in [By::Stage, By::Image] {
@@ -3674,6 +3759,7 @@ mod copied_permanent {
                 let [petal, mox, show] = ["Lotus Petal", "Mox Emerald", "Show and Tell"];
                 let both = [own, own, petal, mox, show];
                 let one = [own, show, petal, "Forest", mox, own];
+                let [moved, unmoved] = [[own, petal, mox, show], [petal, own, mox, show]];
                 let theirs = ["Lightning Bolt", other, "Swamp", "Mountain", "Plains"];
                 let others = [
                     "Island",
@@ -3685,6 +3771,7 @@ mod copied_permanent {
                     "Plains",
                 ];
                 let lists = deal(me, &both, &theirs).1;
+                let single = deal(me, &moved, &theirs).1;
                 // The first card goes back into the library and is drawn
                 // again. `first` and `second` say whether that card is the
                 // one that becomes a copy, and later becomes a copy again.
@@ -3731,15 +3818,27 @@ mod copied_permanent {
                     world(&both, &theirs, true, true),
                     world(&one, &theirs, true, true),
                 ];
+                let same_with_one_card = vec![
+                    world(&moved, &theirs, true, true),
+                    world(&unmoved, &theirs, false, false),
+                ];
                 let same_to_me = vec![
                     world(&both, &theirs, false, false),
                     world(&both, &others, false, false),
                 ];
-                for (viewer, worlds) in [(me.opponent(), same_to_opponent), (me, same_to_me)] {
+                for (viewer, lists, worlds, equal) in [
+                    (me.opponent(), &lists, same_to_opponent, true),
+                    (me.opponent(), &single, same_with_one_card, false),
+                    (me, &lists, same_to_me, false),
+                ] {
                     for (position, (when, _)) in worlds[0].iter().enumerate() {
                         let games: Vec<_> = worlds.iter().map(|world| &world[position].1).collect();
                         let label = format!("{by:?}, {when}, owner {me:?}");
-                        check_alike(&games, &lists, viewer, &label);
+                        if equal && *when != "copied" {
+                            check_lost(&games, lists, viewer, &label);
+                        } else {
+                            check_alike(&games, lists, viewer, &label);
+                        }
                     }
                 }
             }
@@ -3860,7 +3959,12 @@ mod copied_permanent {
                         });
                         assert_eq!(first, second, "{at}");
                         let code = first.unwrap_err();
-                        assert!(["R1", "R1b"].contains(&code.code_name()), "{at}: {code:?}");
+                        let known: &[&str] = if gone == Zone::Hand {
+                            &["R2"]
+                        } else {
+                            &["R1", "R1b"]
+                        };
+                        assert!(known.contains(&code.code_name()), "{at}: {code:?}");
                     }
                 }
             }
