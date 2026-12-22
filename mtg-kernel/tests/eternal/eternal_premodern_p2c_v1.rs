@@ -1515,7 +1515,8 @@ mod revolt_counts_this_turns_untap_step {
     }
 
     /// A Paradise that wasn't tapped for mana stays, and one that Stasis holds
-    /// stays too. It counts in the later turn in which it does return.
+    /// stays too. When that one returns later, it isn't counted, because the
+    /// history has an upkeep of its controller since they tapped it.
     #[test]
     fn a_paradise_that_stays_is_no_departure() {
         for player in SEATS {
@@ -1546,7 +1547,7 @@ mod revolt_counts_this_turns_untap_step {
             assert!(!revolt(&state, player), "{player:?}: Stasis left last turn");
             to_upkeep_of(&mut state, player);
             assert!(hand_contains(&state, player, paradise));
-            assert!(revolt(&state, player), "{player:?}: now it has left");
+            assert!(!revolt(&state, player), "{player:?}: not proven");
         }
     }
 
@@ -1615,6 +1616,15 @@ mod revolt_counts_this_turns_untap_step {
         }
     }
 
+    /// `player` gains control of the opponent's `land`.
+    fn take_control(state: &mut GameState, player: PlayerId, land: ObjectId) {
+        state.players[player.opponent().index()]
+            .battlefield
+            .retain(|&object| object != land);
+        state.players[player.index()].battlefield.push(land);
+        state.objects.get_mut(land).controller = player;
+    }
+
     /// Revolt asks who controlled the land, not who owns it.
     #[test]
     fn a_stolen_paradise_counts_for_the_player_who_controlled_it() {
@@ -1627,11 +1637,7 @@ mod revolt_counts_this_turns_untap_step {
                 "Undiscovered Paradise",
                 Zone::Battlefield,
             );
-            state.players[owner.index()]
-                .battlefield
-                .retain(|&object| object != paradise);
-            state.players[player.index()].battlefield.push(paradise);
-            state.objects.get_mut(paradise).controller = player;
+            take_control(&mut state, player, paradise);
             tap_paradise(&mut state, paradise);
             to_upkeep_of(&mut state, owner);
             assert_eq!(zone(&state, paradise), Zone::Battlefield);
@@ -1639,6 +1645,171 @@ mod revolt_counts_this_turns_untap_step {
             assert!(hand_contains(&state, owner, paradise));
             assert!(revolt(&state, player), "{player:?} controlled it");
             assert!(!revolt(&state, owner), "{owner:?} only owns it");
+        }
+    }
+
+    /// `player` exchanges an Undiscovered Paradise for the opponent's creature
+    /// with Oko's -5, after `before` used the land. Returns the land.
+    fn exchanged_paradise(
+        player: PlayerId,
+        before: impl Fn(&mut GameState, ObjectId),
+    ) -> (GameState, ObjectId) {
+        let other = player.opponent();
+        let mut state = turn_of(player);
+        let raker = put(&mut state, other, "Glaring Fleshraker", Zone::Battlefield);
+        // His +2 in this turn, so that he can use his -5 in the next one.
+        let oko = put(&mut state, player, "Oko, Thief of Crowns", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::G, ManaColor::U], 1);
+        cast(&mut state, oko, &[]);
+        settled(&mut state);
+        activate(&mut state, oko, 0, &[]);
+        settled(&mut state);
+        to_upkeep_of(&mut state, other);
+        to_upkeep_of(&mut state, player);
+        to_main_phase(&mut state);
+        let paradise = put(
+            &mut state,
+            player,
+            "Undiscovered Paradise",
+            Zone::Battlefield,
+        );
+        coat(&mut state, player, paradise);
+        before(&mut state, paradise);
+        let targets = [Target::Object(paradise), Target::Object(raker)];
+        activate(&mut state, oko, 2, &targets);
+        settled(&mut state);
+        assert_eq!(state.objects.get(paradise).controller, other);
+        assert_eq!(state.objects.get(raker).controller, player);
+        (state, paradise)
+    }
+
+    /// `player` makes `object` an artifact with Liquimetal Coating.
+    fn coat(state: &mut GameState, player: PlayerId, object: ObjectId) {
+        let coating = put(state, player, "Liquimetal Coating", Zone::Battlefield);
+        activate(state, coating, 0, &[Target::Object(object)]);
+        settled(state);
+    }
+
+    /// The opponent taps the land after the exchange. They tapped it, control it
+    /// and untap next, so it counts for them.
+    #[test]
+    fn a_paradise_tapped_after_an_exchange_counts_for_its_new_controller() {
+        for player in SEATS {
+            let other = player.opponent();
+            let (mut state, paradise) = exchanged_paradise(player, |_, _| ());
+            to_upkeep_of(&mut state, other);
+            to_main_phase(&mut state);
+            tap_paradise(&mut state, paradise);
+            to_upkeep_of(&mut state, player);
+            assert_eq!(zone(&state, paradise), Zone::Battlefield, "{player:?}");
+            to_upkeep_of(&mut state, other);
+            assert!(hand_contains(&state, player, paradise), "{player:?}");
+            assert!(revolt(&state, other), "{other:?} controlled it");
+            assert!(!revolt(&state, player), "{player:?} only owns it");
+        }
+    }
+
+    /// The land still returns in its controller's untap step, also if their
+    /// opponent tapped it. That is the wrong step (#1616), so revolt doesn't
+    /// count it.
+    #[test]
+    fn a_paradise_exchanged_after_it_was_tapped_does_not_count() {
+        for player in SEATS {
+            let other = player.opponent();
+            let (mut state, paradise) = exchanged_paradise(player, tap_paradise);
+            to_upkeep_of(&mut state, other);
+            assert!(hand_contains(&state, player, paradise), "{player:?}");
+            for caster in SEATS {
+                assert!(!revolt(&state, caster), "{player:?}: {caster:?}");
+            }
+        }
+    }
+
+    /// Before the exchange `player` got mana from the land in another way: Urza
+    /// tapped it as an artifact, or Blood Moon made it a Mountain. Neither makes
+    /// it return. The opponent then uses the land's own ability, so it returns in
+    /// their untap step and not in `player`'s. The history doesn't tell whose
+    /// mana made it return, so revolt doesn't count it.
+    #[test]
+    fn mana_from_another_ability_does_not_make_a_paradise_return() {
+        for player in SEATS {
+            let other = player.opponent();
+            for moon in [false, true] {
+                let what = format!("{player:?}, Blood Moon: {moon}");
+                let (mut state, paradise) = exchanged_paradise(player, |state, paradise| {
+                    if moon {
+                        let moon = put(state, player, "Blood Moon", Zone::Hand);
+                        pool(state, player, &[ManaColor::R], 2);
+                        cast(state, moon, &[]);
+                        settled(state);
+                        act(state, Action::ActivateManaAbility(paradise));
+                    } else {
+                        let urza = "Urza, Lord High Artificer";
+                        let urza = put(state, player, urza, Zone::Battlefield);
+                        next(state);
+                        act(
+                            state,
+                            Action::ActivateManaAbilityWithCostTarget(urza, ManaColor::U, paradise),
+                        );
+                    }
+                    assert!(state.objects.get(paradise).tapped);
+                });
+                to_upkeep_of(&mut state, other);
+                assert_eq!(zone(&state, paradise), Zone::Battlefield, "{what}");
+                to_main_phase(&mut state);
+                if moon {
+                    let moon = controls(&state, player, "Blood Moon")[0];
+                    let disenchant = put(&mut state, other, "Disenchant", Zone::Hand);
+                    pool(&mut state, other, &[ManaColor::W], 1);
+                    cast(&mut state, disenchant, &[Target::Object(moon)]);
+                    settled(&mut state);
+                    assert_eq!(zone(&state, moon), Zone::Graveyard);
+                }
+                tap_paradise(&mut state, paradise);
+                for mut game in [state.clone(), reload(&state)] {
+                    to_upkeep_of(&mut game, player);
+                    assert_eq!(zone(&game, paradise), Zone::Battlefield, "{what}");
+                    assert!(!revolt(&game, other), "{what}: nothing left");
+                    to_upkeep_of(&mut game, other);
+                    assert!(hand_contains(&game, player, paradise), "{what}");
+                    assert!(!revolt(&game, other), "{what}: not proven");
+                    assert!(!revolt(&game, player), "{what}");
+                }
+            }
+        }
+    }
+
+    /// `player` taps the land. The opponent gains control of it and phases it
+    /// out, so it isn't there in `player`'s next untap step. It still returns in
+    /// the opponent's, which is wrong (#1616), and revolt doesn't count it.
+    #[test]
+    fn a_paradise_phased_out_in_the_untap_step_it_was_due_in_does_not_count() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(player);
+            let paradise = tapped_paradise(&mut state, player);
+            to_upkeep_of(&mut state, other);
+            to_main_phase(&mut state);
+            take_control(&mut state, other, paradise);
+            coat(&mut state, other, paradise);
+            let charm = put(&mut state, other, "Vision Charm", Zone::Hand);
+            pool(&mut state, other, &[ManaColor::U], 0);
+            next(&mut state);
+            act(&mut state, Action::CastSpell(charm));
+            // "Target artifact phases out."
+            act(&mut state, Action::ChooseSpellMode(2));
+            choose_target(&mut state, Target::Object(paradise));
+            settled(&mut state);
+            assert_eq!(zone(&state, paradise), Zone::Command);
+            for mut game in [state.clone(), reload(&state)] {
+                to_upkeep_of(&mut game, player);
+                assert_eq!(zone(&game, paradise), Zone::Command, "{player:?}");
+                to_upkeep_of(&mut game, other);
+                assert!(hand_contains(&game, player, paradise), "{player:?}");
+                for caster in SEATS {
+                    assert!(!revolt(&game, caster), "{player:?}: {caster:?}");
+                }
+            }
         }
     }
 
