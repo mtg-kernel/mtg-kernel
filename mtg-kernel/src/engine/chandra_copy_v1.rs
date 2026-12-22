@@ -153,12 +153,7 @@ pub(super) fn matches_cast(
                     from: Zone::Stack,
                     controller_before,
                     ..
-                } if moved > cast_at
-                    && (*object == spell.source
-                        || *controller_before == spell.controller && names_spell(*object)) =>
-                {
-                    Some(*controller_before)
-                }
+                } if moved > cast_at && *object == spell.source => Some(*controller_before),
                 _ => None,
             });
     Ok(last_controller == Some(spell.controller))
