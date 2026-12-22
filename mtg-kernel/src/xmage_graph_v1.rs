@@ -1243,6 +1243,11 @@ fn mana_key(id: ObjectId, color: ManaColor) -> JavaUuid {
     ))
 }
 
+/// The key of a granted "{T}: Add" beside a mana ability of the card's own.
+fn granted_mana_key(id: ObjectId, color: ManaColor) -> JavaUuid {
+    ab_key(id, &format!("grantedmana:{}", color_symbol(color)))
+}
+
 /// An ability while its template is built: its leaves as text.
 struct AbB {
     tag: String,
@@ -1308,6 +1313,28 @@ fn keyword_abilities() -> &'static [AbT] {
                 let mut ab = AbB::new(text, text.to_string(), AbKind::Static, AbZone::Any).done();
                 ab.singleton = singleton.then(|| JavaUuid::of(&format!("ability:keyword:{text}")));
                 ab
+            })
+            .collect()
+    });
+    &TABLE
+}
+
+/// A granted "{T}: Add" of each color, worded like a card's plain tap.
+fn granted_taps() -> &'static [(ManaColor, AbT)] {
+    static TABLE: std::sync::LazyLock<Vec<(ManaColor, AbT)>> = std::sync::LazyLock::new(|| {
+        ManaColor::ALL
+            .into_iter()
+            .map(|color| {
+                let mut ab = AbB::new(
+                    format!("grantedmana:{}", color_symbol(color)),
+                    format!("{{T}}: Add {{{}}}.", color_symbol(color)),
+                    AbKind::Activated,
+                    AbZone::In(Zone::Battlefield),
+                );
+                ab.costs.push("{T}".into());
+                ab.mana_ability = true;
+                ab.act = Act::Mana;
+                (color, ab.done())
             })
             .collect()
     });
@@ -1845,6 +1872,15 @@ impl<'a> Enc<'a> {
             }
         }
         out.extend(t.tail.iter().map(instance));
+        if o.zone == Zone::Battlefield {
+            let granted = engine::granted_taps_beside_printed_v1(s, id);
+            out.extend(
+                granted_taps()
+                    .iter()
+                    .filter(|(color, _)| granted.contains(color))
+                    .map(|(_, ab)| instance(ab)),
+            );
+        }
         out
     }
 
@@ -2591,6 +2627,13 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
         PolicyActionV5::Surface(SurfaceAction::Action(a)) => Some(a),
         _ => None,
     };
+    let tap_key = |id: ObjectId, color: ManaColor| {
+        if engine::granted_taps_beside_printed_v1(state, id).contains(&color) {
+            granted_mana_key(id, color)
+        } else {
+            mana_key(id, color)
+        }
+    };
     match (&c.policy_action, &c.semantic) {
         (PolicyActionV5::ChooseAttackerInclusion { actor, include, .. }, _) => {
             return if *include {
@@ -2632,8 +2675,8 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
             Some(Action::ActivateLandTypeManaV1(..) | Action::ActivateReplacedManaAbilityV1(..)),
             _,
         ) => CandKey::Invalid,
-        (Some(Action::ActivateManaAbilityChoice(o, color)), _)
-        | (Some(Action::ActivateManaAbilityWithCostTarget(o, color, _)), _)
+        (Some(Action::ActivateManaAbilityChoice(o, color)), _) => CandKey::Key(tap_key(*o, *color)),
+        (Some(Action::ActivateManaAbilityWithCostTarget(o, color, _)), _)
         | (Some(Action::ActivateManaAbilityWithTwoCostTargetsV1(o, color, _)), _) => {
             CandKey::Key(mana_key(*o, *color))
         }
@@ -2647,7 +2690,7 @@ fn candidate(state: &GameState, ty: DecisionTypeV1, c: &CorePolicyActionCandidat
                     .chosen_color
                     .filter(|_| def.mana_ability_includes_chosen_color)
             });
-            CandKey::Key(mana_key(*o, color.unwrap_or(ManaColor::C)))
+            CandKey::Key(tap_key(*o, color.unwrap_or(ManaColor::C)))
         }
         (
             Some(

@@ -315,11 +315,16 @@ impl HumanDecisionProjectorV1 {
                     },
                 );
             }
-            visible::project_decision(
+            visible::project_with_labels(
                 &observation,
                 &actions,
                 self.human_seat,
                 self.next_prompt_seq,
+                None,
+                |action, handles| {
+                    let text = labels::label(action, &observation, handles, self.human_seat)?;
+                    Ok(labels::granted_tap(session.game_state(), action, handles).unwrap_or(text))
+                },
             )
         };
         let (visible, engine_action_indexes) = project()?;

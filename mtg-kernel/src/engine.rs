@@ -20644,6 +20644,21 @@ pub(crate) fn granted_tap_mana_choices(state: &GameState, source: ObjectId) -> V
     colors
 }
 
+/// The colors for which a mana action of `source` uses a granted tap although
+/// the card also has a mana ability with a cost or amount of its own (#1651).
+/// The menu has one row for both. The window search, the human label and the
+/// decision graph ask this, so they name the ability that activation uses.
+pub(crate) fn granted_taps_beside_printed_v1(
+    state: &GameState,
+    source: ObjectId,
+) -> Vec<ManaColor> {
+    let definition = &card_def::CARD_DEFS[usize::from(state.objects.get(source).card_def)];
+    if definition.mana_ability_def.is_none() {
+        return Vec::new();
+    }
+    granted_tap_mana_choices(state, source)
+}
+
 fn has_sacrificeable_mana_cost_subtype(
     player: PlayerId,
     subtype: card_def::Subtype,
