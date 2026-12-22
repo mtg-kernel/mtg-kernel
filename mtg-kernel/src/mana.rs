@@ -2712,7 +2712,7 @@ fn solve_with_policy(
         return None;
     }
 
-    let pip_tap = plan.taps.first().copied();
+    let pip_taps = plan.taps.len();
     if pip_cost.is_none()
         && !pay_generic(
             generic_needed,
@@ -2723,22 +2723,30 @@ fn solve_with_policy(
         )
     {
         if let PipPass::Direct(shortfall) = pass {
-            // Outside the Phyrexian retry, reconsider only a single pip
-            // that actually spent a lower-yield grant. A failed surplus
-            // credit leaves a nonempty pool and stays outside both retries.
+            // Outside the Phyrexian retry, reconsider only pips that
+            // actually spent a lower-yield grant. A failed surplus
+            // credit leaves a nonempty pool and stays outside all retries.
             let lost_yield = || {
-                single_color.is_some()
-                    && pip_tap.is_some_and(|(id, color)| {
-                        sources
-                            .iter()
-                            .find(|source| source.id == id)
-                            .is_some_and(|source| source.yield_for(color) < source.generic_yield())
-                    })
+                plan.taps[..pip_taps].iter().any(|&(id, color)| {
+                    sources
+                        .iter()
+                        .find(|source| source.id == id)
+                        .is_some_and(|source| source.yield_for(color) < source.generic_yield())
+                })
             };
-            if pool_remaining == [0; 6]
-                && (pips.iter().any(|pip| pip.accepts_life()) || lost_yield())
-            {
-                shortfall.set(true);
+            if pool_remaining == [0; 6] {
+                if pips.iter().any(|pip| pip.accepts_life()) {
+                    shortfall.set(true);
+                } else if lost_yield() {
+                    // A single colored pip has always had its own retry.
+                    // Several pips, a hybrid pip, or mana of any color wait
+                    // until the other alternatives have failed.
+                    if single_color.is_some() || last_resort::trying() {
+                        shortfall.set(true);
+                    } else {
+                        last_resort::missed();
+                    }
+                }
             }
         }
         return None;
