@@ -4797,6 +4797,7 @@ fn cube_copies_load_accepts_a_metamorph_that_copied_a_covered_entry_copy() {
             let donor = if through_man {
                 settle_choosing(&mut state, land);
                 assert_eq!(engine::effective_name(&state, man), "Absorbing Man");
+                assert!(!has_type(&state, man, CardType::Artifact));
                 man
             } else {
                 settle_choosing(&mut state, stage);
@@ -5976,6 +5977,38 @@ fn cube_copies_disguised_creature_has_no_ward_after_it_is_turned_up_and_the_aegi
                 }
             });
         }
+    }
+}
+
+/// Before copies kept a face-down creature's ward, the Aegis gave it the ward
+/// of its card: none for Flourishing Bloom-Kin. In such a save the creature has
+/// ward 2 from disguise again when the Aegis leaves.
+#[test]
+fn cube_copies_old_save_gives_a_disguised_creature_its_ward_back_without_the_aegis() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let name = "Flourishing Bloom-Kin";
+        // Face up, the opponent's is 0/0 without a Forest.
+        put(&mut state, actor.opponent(), "Forest", Zone::Battlefield);
+        let exiled = put(&mut state, actor.opponent(), name, Zone::Battlefield);
+        let bloom = put(&mut state, actor, name, Zone::Hand);
+        pool(&mut state, actor, &[], 3);
+        cast(&mut state, bloom, &[]);
+        settle_with(&mut state, |_, decision| match decision {
+            Decision::ChooseCastMode { .. } => {
+                Action::ChooseCastMode(engine::CastMode::Alternative)
+            }
+            other => panic!("unexpected choice: {other:?}"),
+        });
+        let aegis = aegis_exiling(&mut state, actor, exiled);
+        equip_aegis(&mut state, actor, aegis, bloom, exiled);
+        assert!(state.objects.get(bloom).v4.face_down_v1.is_some());
+        state.objects.get_mut(bloom).v4.ward_generic = 0;
+        live_and_reloaded(state, |state| {
+            disenchant_by(state, actor, aegis);
+            assert_eq!(state.objects.get(bloom).v4.ward_generic, 2, "{actor:?}");
+            assert_eq!(shown_ward(state, bloom), 2, "{actor:?}");
+        });
     }
 }
 
