@@ -4,6 +4,7 @@ The expressions are evaluated here with a small evaluator for the part of GitHub
 they use (&&, ||, ==, !=, parentheses, string literals, context lookups, fromJSON, contains, startsWith, endsWith
 and format).
 """
+import itertools
 import json
 import os
 import re
@@ -18,6 +19,7 @@ from pathlib import Path
 
 WORKFLOW = Path(__file__).resolve().parents[3] / ".github" / "workflows" / "ci.yml"
 TOKEN = re.compile(r"\s*(&&|\|\||==|!=|[(),]|'(?:[^']|'')*'|[A-Za-z_][\w.\-]*)")
+FUNCTIONS = ("fromJSON", "format", "contains", "startsWith", "endsWith", "join")
 REPOSITORY, OWNER = "owner/project", "maintainer"
 ALLOWED = json.dumps([OWNER, "helper"])
 WINDOWS_POOL, PR_POOL, LINUX_POOL = ["self-hosted", "windows-pool"], ["self-hosted", "pr-pool"], ["self-hosted", "linux-pool"]
@@ -113,7 +115,7 @@ class Evaluator:
                 arguments.append(self.either(resolve))
             self.take(")")
             # Parse skipped branches without evaluating any functions in them.
-            if token not in ("fromJSON", "format", "contains", "startsWith", "endsWith", "join"):
+            if token not in FUNCTIONS:
                 raise ValueError(f"unsupported function {token}")
             return call(token, arguments) if resolve else None
         return self.context.get(token, "")
@@ -158,6 +160,16 @@ def evaluate(expression, **context):
     if evaluator.peek() is not None:
         raise ValueError("trailing tokens")
     return value
+
+
+def may_run(condition, **known):
+    """Whether a step with this condition runs for some value of everything that `known` doesn't give."""
+    condition = re.sub(r"!?\b(?:always|success|failure|cancelled)\(\)", "job.status",
+                       condition.removeprefix("${{ ").removesuffix(" }}"))
+    names = {token for token in TOKEN.findall(condition) if re.match(r"[A-Za-z_]", token)} - {*known, *FUNCTIONS}
+    values = {"", "another value", *re.findall(r"'((?:[^']|'')*)'", condition)}
+    return any(truthy(evaluate(condition, **known, **dict(zip(names, chosen))))
+               for chosen in itertools.product(values, repeat=len(names)))
 
 
 def runs_on_expressions():
@@ -1237,10 +1249,10 @@ class MatrixTests(unittest.TestCase):
     def test_only_limited_groups_that_start_servers_download_them(self):
         # The servers are 6 GB unpacked, the library's test program is 0.5 GB.
         limited = job_block("rust-limited-groups", "rust-tests")
-        steps = limited.split("\n      - name: ")[1:]
-        names = [step.split("\n", 1)[0] for step in steps]
-        fetch = steps[names.index("Download the shared Limited build")]
-        unpack = steps[names.index("Unpack the shared Limited build as current output")]
+        steps = limited[limited.index("\n    steps:"):].split("\n      - ")[1:]
+        first_lines = [step.split("\n", 1)[0] for step in steps]
+        fetch = steps[first_lines.index("name: Download the shared Limited build")]
+        unpack = steps[first_lines.index("name: Unpack the shared Limited build as current output")]
         (pattern,) = re.findall(r"^          pattern: (.+)$", fetch, re.MULTILINE)
         (parts,) = re.findall(r"^          PARTS: (.+)$", unpack, re.MULTILINE)
         self.assertIn("          for part in $PARTS; do\n", unpack)
@@ -1255,23 +1267,32 @@ class MatrixTests(unittest.TestCase):
                 alone = group.startswith(tests_only)
                 self.assertEqual(filled(pattern, group), "limited-build-ubuntu-24.04-" + "tests-" * alone + "*")
                 self.assertEqual(filled(parts, group), "tests" if alone else "binaries tests")
-        # Every step that runs in those groups leaves the servers and other test programs alone, however its
+        # Every step that can run in those groups leaves the servers and other test programs alone, however its
         # condition is written.
-        needs_more = r"\bcargo |/release/| --bin | --test | --example |run_rust_integration_tests"
-        ran = {group: 0 for group in matrix_groups(limited) if group.startswith(tests_only)}
+        needs_more = r"\bcargo(?:\.exe)?\s|/release/| --bin | --test | --example |run_rust_integration_tests"
         for system, os_name in (("Linux", "ubuntu-24.04"), ("Windows", "windows-2025")):
-            for group in ran:
-                for step in steps[names.index("Unpack the shared Limited build as current output") + 1:]:
-                    condition = re.search(r"^        if: (.+)$", step, re.MULTILINE)
-                    wanted = re.sub(r"\b(?:always|success)\(\)|!cancelled\(\)", "'yes'",
-                                    condition[1] if condition else "always()")
-                    if evaluate(wanted.removeprefix("${{ ").removesuffix(" }}"), **{
-                            "matrix.group": group, "matrix.os": os_name, "runner.os": system,
-                            "runner.environment": "github-hosted", "steps.memory_guard.outcome": "success"}):
-                        ran[group] += 1
-                        with self.subTest(group=group, step=step.split("\n", 1)[0]):
+            for group in filter(lambda group: group.startswith(tests_only), matrix_groups(limited)):
+                ran = 0
+                for step in steps[steps.index(unpack) + 1:]:
+                    condition = re.search(r"^(?:        )?if: (.+)$", step, re.MULTILINE)
+                    if may_run(condition[1] if condition else "always()",
+                               **{"matrix.group": group, "matrix.os": os_name, "runner.os": system}):
+                        ran += 1
+                        with self.subTest(system=system, group=group, step=step.split("\n", 1)[0]):
                             self.assertNotRegex(step, needs_more)
-        self.assertGreater(min(ran.values()), 1)
+                self.assertGreater(ran, 1)
+
+    def test_a_step_is_skipped_only_if_nothing_can_run_it(self):
+        known = {"matrix.group": "limited-only-1", "runner.os": "Linux"}
+        for condition, expected in (
+                ("always()", True), ("failure()", True), ("!cancelled() && matrix.group != 'limited'", True),
+                ("github.event_name == 'push' && startsWith(matrix.group, 'limited-only')", True),
+                ("${{ github.event_name != 'push' && vars.SWITCH == 'on' }}", True), ("vars.SWITCH", True),
+                ("contains('limited-v5 limited-only-1', matrix.group) && steps.guard.outcome == 'success'", True),
+                ("matrix.group == 'limited'", False), ("always() && startsWith(matrix.group, 'limited-v')", False),
+                ("runner.os == 'Windows' && github.event_name == 'push'", False)):
+            with self.subTest(condition=condition):
+                self.assertEqual(may_run(condition, **known), expected)
 
     def test_the_budget_step_knows_exactly_the_pull_request_windows_groups(self):
         block = job_block("rust-test-groups", "limited-build")
