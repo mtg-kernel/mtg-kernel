@@ -4546,3 +4546,73 @@ fn cube_copies_avatars_ability_is_not_taken_for_stages() {
         }
     }
 }
+
+/// Kaito, Bane of Nightmares has used Thespian's Stage's ability and shows Kaito
+/// through it. This position is set up by hand: Stage copies a land, and no card
+/// in this build makes a planeswalker one. Kaito is a creature on `actor`'s
+/// turn. Returns him and an Island of the opponent's.
+fn kaito_with_stages_ability(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    let (mut state, saheeli) = with_saheeli(actor);
+    let kaito = "Kaito, Bane of Nightmares";
+    let host = planeswalker_enters(&mut state, actor, kaito);
+    let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+    coating_targets(&mut state, actor, host);
+    coating_targets(&mut state, actor, stage);
+    saheeli_copies(&mut state, saheeli, host, stage);
+    let island = put(&mut state, actor.opponent(), "Island", Zone::Battlefield);
+    pool(&mut state, actor, &[], 2);
+    activate(&mut state, host, 0, &[Target::Object(island)]);
+    settled(&mut state);
+    to_next_main(&mut state, actor);
+    assert_eq!(state.objects.get(host).card_def, id("Island"));
+
+    let shown = ObjectStateV4::from_card_def(id(kaito));
+    let live = state.objects.get_mut(host);
+    live.card_def = id(kaito);
+    live.name = def(kaito).object_name.into();
+    live.v4.effective_color_mask = shown.effective_color_mask;
+    live.v4.effective_subtype_ids = shown.effective_subtype_ids;
+    assert!(has_type(&state, host, CardType::Creature));
+    (state, host, island)
+}
+
+/// A Stage copy that shows a planeswalker keeps Stage's ability one index past
+/// the planeswalker's own, and an Equipment's ability comes after it. Both
+/// resolve, also after a save and a load.
+#[test]
+fn cube_copies_planeswalker_uses_stages_and_an_equipments_ability() {
+    for (actor, equipped) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| [false, true].map(|equipped| (actor, equipped)))
+    {
+        let (mut state, host, island) = kaito_with_stages_ability(actor);
+        let kaito = state.objects.get(host).card_def;
+        let own = CARD_DEFS[usize::from(kaito)].activated_abilities.len();
+        let stages = u8::try_from(own).unwrap();
+        let opponent = actor.opponent();
+        if equipped {
+            let longbow = put(&mut state, actor, "Viridian Longbow", Zone::Battlefield);
+            pool(&mut state, actor, &[], 3);
+            activate(&mut state, longbow, 0, &[Target::Object(host)]);
+            settled(&mut state);
+            let target = Target::Player(opponent);
+            activate(&mut state, host, stages + 1, &[target]);
+        } else {
+            pool(&mut state, actor, &[], 2);
+            activate(&mut state, host, stages, &[Target::Object(island)]);
+        }
+        next(&mut state);
+        assert_eq!(state.stack.len(), 1);
+        let before = life(&state, opponent);
+        live_and_reloaded(state, |state| {
+            settled(state);
+            let (shown, damage) = if equipped {
+                (kaito, 1)
+            } else {
+                (id("Island"), 0)
+            };
+            assert_eq!(state.objects.get(host).card_def, shown, "{actor:?}");
+            assert_eq!(life(state, opponent), before - damage, "{actor:?}");
+        });
+    }
+}
