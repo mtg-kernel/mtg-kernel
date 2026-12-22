@@ -601,13 +601,15 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 if there && menu.iter().any(|a| matches!(a, Semantic::Pass { .. })) {
                     return;
                 }
-                // Nobody attacks, nothing optional is targeted, and a creature
-                // enters as a copy of the first one offered.
+                // Nobody attacks, nothing optional is targeted, a creature
+                // enters as a copy of the first one offered, and triggers
+                // keep their order.
                 answer(
                     session,
                     |a| match a {
                         Semantic::Pass { .. } | Semantic::FinishTargetSelection { .. } => true,
                         Semantic::ChooseEffectOption { option_index, .. } => *option_index == 1,
+                        Semantic::OrderTriggers { order, .. } => order.is_sorted(),
                         Semantic::DeclareAttackers { attackers, .. } => attackers.is_empty(),
                         Semantic::ChooseAttackerInclusion { include, .. } => !include,
                         _ => false,
@@ -1723,6 +1725,7 @@ mod copied_permanent {
     const BOTH: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
     const BLUE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 1)];
     const TWO: [(ManaColor, u8); 1] = [(ManaColor::C, 2)];
+    const THREE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 2)];
 
     /// What makes the copy.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1787,8 +1790,8 @@ mod copied_permanent {
         assert_eq!(state.objects.get(object).zone, zone);
     }
 
-    /// Passes, never attacks, and takes the first of `picks` that a choice
-    /// offers, or nothing.
+    /// Passes, never attacks, keeps triggers in their order, and takes the
+    /// first of `picks` that a choice offers, or nothing.
     fn reply(decision: &Decision, picks: &[ObjectId]) -> Action {
         let pick = |legal: &[Target]| {
             picks
@@ -1800,6 +1803,9 @@ mod copied_permanent {
             Decision::CastSpellOrPass { .. } => Action::Pass,
             Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
             Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+            Decision::OrderTriggers { pending, .. } => {
+                Action::OrderTriggers((0..pending.len()).collect())
+            }
             // The first creature that Phantasmal Image or Superior Spider-Man
             // can copy.
             Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
@@ -2428,12 +2434,11 @@ mod copied_permanent {
         let [stage, furnace] = By::Stage.cards();
         let [inspector, clue] = ["Thraben Inspector", "Clue Token"];
         let [image, show, man] = ["Phantasmal Image", "Show and Tell", "Superior Spider-Man"];
-        let three: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::C, 2)];
         let four: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
         for me in BOTH {
             for (own, spell, mana, from) in [
                 (image, image, &BLUE[..], Zone::Battlefield),
-                (image, show, three, Zone::Hand),
+                (image, show, &THREE[..], Zone::Hand),
                 (man, man, four, Zone::Graveyard),
             ] {
                 let theirs = ["Lightning Bolt", furnace, inspector];
@@ -2470,9 +2475,9 @@ mod copied_permanent {
         for by in [By::Stage, By::Image] {
             for me in BOTH {
                 let [own, other] = by.cards();
-                let [petal, mox] = ["Lotus Petal", "Mox Emerald"];
-                let both = [own, own, petal, mox, "Mountain"];
-                let one = [own, "Mountain", petal, "Forest", mox, own];
+                let [petal, mox, show] = ["Lotus Petal", "Mox Emerald", "Show and Tell"];
+                let both = [own, own, petal, mox, show];
+                let one = [own, show, petal, "Forest", mox, own];
                 let theirs = ["Lightning Bolt", other, "Swamp", "Mountain", "Plains"];
                 let others = [
                     "Island",
@@ -2512,8 +2517,10 @@ mod copied_permanent {
                     pass_turns(&mut state, 2, &[]);
                     let copy = card(&state, second);
                     if by == By::Image {
+                        // Show and Tell is the last spell here: see `cast_free`.
                         let mut choice = state.clone();
-                        cast_to_copy_choice(&mut choice, me, copy, &BLUE, &[]);
+                        let show = in_hand(&choice, me, show);
+                        cast_to_copy_choice(&mut choice, me, show, &THREE, &[copy]);
                         seen.push(("chooses again", choice));
                     }
                     play_copy(&mut state, me, copy, donor);
