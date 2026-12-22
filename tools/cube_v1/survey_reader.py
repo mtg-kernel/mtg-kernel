@@ -512,6 +512,8 @@ def check_game(game, stop, episode, rows, deal, lookup):
               and number(after["physical_decisions"]) == physical, "ledger", "after counters")
         last = row
 
+    if kind == "terminal_limit":
+        check(last["decision"]["substep"] + 1 == last["decision"]["substeps"], "class", "limit inside a group")
     check(next(rows, None) is None, "row_order", "extra ledger row")
     check(game["ledger_sha256"] == h.hexdigest(), "digest", "game ledger")
     same(game["counters"], dict(policy_steps=n, physical_decisions=physical), "game", "counters")

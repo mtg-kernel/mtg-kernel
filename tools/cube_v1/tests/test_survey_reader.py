@@ -805,3 +805,17 @@ class ReaderTests(unittest.TestCase):
                 synth.Run(self.root, "rep", "repeat", 1, offset=1),
                 synth.Run(self.root, "end", "final")]
         self.check_runs(runs, mode="survey")
+
+    def test_policy_limit_requires_finished_group(self):
+        for total, codes in ((2, []), (3, ["class"])):
+            with self.subTest(substeps=total):
+                run = synth.Run(self.root, kinds=("terminal_limit",))
+                # Both groups fit the cap, but only one is complete at step four.
+                run.deal["max_policy_steps"] = run.decks[0]["episode"]["max_policy_steps"] = 5
+                game = run.games[0]
+                game["ending"]["reason"] = run.stops[0]["error"] = "policy_step_cap_reached:5"
+                for substep, row in enumerate(run.ledger[2:]):
+                    row["decision"].update(substep=substep, substeps=total, physical_decision=2)
+                    row["after"]["physical_decisions"] = 2 + (substep + 1 == total)
+                game["counters"]["physical_decisions"] = run.ledger[-1]["after"]["physical_decisions"]
+                self.check_runs([run], codes)
