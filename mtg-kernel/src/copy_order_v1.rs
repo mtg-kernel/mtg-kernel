@@ -225,6 +225,9 @@ fn store(state: &mut GameState, host: ObjectLinkV4, copies: Vec<CopyKindV1>) {
 /// permanent. Returns whether the copy keeps the record `host` already has of
 /// that kind. Otherwise the caller saves the permanent's look in a new one.
 pub(crate) fn start(state: &mut GameState, host: ObjectLinkV4, kind: CopyKindV1) -> bool {
+    if kind.lasts() {
+        return start_lasting(state, host);
+    }
     let Some(mut copies) = layers(state, host) else {
         // An older save: every kind keeps the one record it has.
         return !kind.is_aegis()
@@ -244,6 +247,42 @@ pub(crate) fn start(state: &mut GameState, host: ObjectLinkV4, kind: CopyKindV1)
     copies.push(kind);
     store(state, host, copies);
     false
+}
+
+/// A lasting copy replaces every other one: what was beneath them is all that
+/// can ever show again.
+fn start_lasting(state: &mut GameState, host: ObjectLinkV4) -> bool {
+    match layers(state, host).as_deref() {
+        // An older save keeps its one record here, as before.
+        None => {
+            crate::eternal_cube_c5c_v1::retire_woodland_copy(state, host);
+            return recorded(state, host).iter().any(|copy| copy.in_e7a());
+        }
+        Some([]) => return false,
+        // The record already has what was beneath the only copy.
+        Some([only]) if only.in_e7a() => {
+            crate::eternal_cube_c5c_v1::retire_woodland_copy(state, host);
+            return true;
+        }
+        Some(_) => {}
+    }
+    while let Some(copies) = layers(state, host) {
+        let Some(top) = copies.len().checked_sub(1) else {
+            break;
+        };
+        end_at(state, host, copies, top, false);
+    }
+    false
+}
+
+/// Whether `host` has a copy with no end. It replaced every older copy, so
+/// their records are gone.
+pub(crate) fn has_lasting_copy(state: &GameState, host: ObjectLinkV4) -> bool {
+    let copies = match row(state, host) {
+        Some(row) => row.copies.clone(),
+        None => recorded(state, host),
+    };
+    copies.iter().any(|copy| copy.lasts())
 }
 
 /// Ends the `kind` copy on `host` if its order is saved. False means that it

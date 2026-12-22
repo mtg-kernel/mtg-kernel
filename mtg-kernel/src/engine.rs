@@ -60649,7 +60649,7 @@ mod tests {
 
     #[cfg(feature = "eternal-fixtures")]
     #[test]
-    fn resolved_sage_token_with_aegis_and_curie_copy_layers_restores_but_refuses_targeting() {
+    fn resolved_sage_token_with_a_curie_copy_over_an_aegis_copy_restores_as_a_legal_target() {
         let (mut state, token) = sage_token_equipped_with_aegis("Curie, Emergent Intelligence");
         let player = PlayerId::P0;
         let model = put_on_battlefield(&mut state, player, "Phyrexian Dreadnought");
@@ -60667,9 +60667,38 @@ mod tests {
             state.objects.get(token).card_def,
             state.objects.get(model).card_def
         );
-        assert!(crate::standard_cards_v1::active_aegis_copy(&state, token));
+        // Curie's copy has no end and replaced the Aegis copy, so the token's
+        // own printing is known.
+        assert!(!crate::standard_cards_v1::active_aegis_copy(&state, token));
         assert!(crate::eternal_legacy_e7a_v1::active_copy(&state, token));
-        assert_sage_token_restores_but_refuses_targeting(&state, token);
+        let live = state.objects.get(token);
+        let host = ObjectLinkV4 {
+            object: token,
+            zone_change_count: live.zone_change_count,
+        };
+        assert_eq!(
+            crate::standard_cards_v1::archived_copy_printing(&state, host, live.card_def),
+            Some(live.spell_copy_origin.unwrap().parent_card_def)
+        );
+
+        let mut restored = serde_round_trip(&state);
+        assert!(matches!(
+            advance_until_decision(&mut restored),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        let bolt = put_in_hand(&mut restored, player, "Lightning Bolt");
+        fence_pool(&mut restored, player, &[ManaColor::R], 0);
+        issue_and_step_for_test(&mut restored, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::ChooseTarget(Target::Object(token)))
+            .unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut restored),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(restored.objects.get(token).damage, 3);
     }
 
     #[cfg(feature = "eternal-fixtures")]

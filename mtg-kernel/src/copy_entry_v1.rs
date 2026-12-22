@@ -2148,6 +2148,7 @@ fn validate_absorbing_provenance(
     if host_still_same
         && !has_player_upkeep_between(state, until_turn_of, at + 1, history.len())
         && !crate::eternal_cube_c8c_v1::active_copy(state, host.object)
+        && !crate::copy_order_v1::has_lasting_copy(state, host)
     {
         return false;
     }
@@ -2551,7 +2552,9 @@ fn validate_saheeli_provenance(
             && live.zone_change_count == host.zone_change_count
     });
     if host_still_same && !has_cleanup_boundary_after(state, saheeli_at) {
-        if !crate::eternal_cube_c8b_v1::has_saheeli_copy(state, host.object) {
+        if !crate::eternal_cube_c8b_v1::has_saheeli_copy(state, host.object)
+            && !crate::copy_order_v1::has_lasting_copy(state, host)
+        {
             return false;
         }
         let overwritten_later = state.engine.event_history[saheeli_at + 1..]

@@ -774,7 +774,7 @@ fn woodland_resolve_copy(ctx: &ExecCtx, state: &mut GameState) {
         return;
     };
     let copied = state.objects.get(card).card_def;
-    crate::eternal_legacy_e7a_v1::become_copy(state, host, copied, 0);
+    crate::eternal_legacy_e7a_v1::become_copy(state, host, CopyKindV1::Woodland, copied, 0);
     let link = live_link(state, host);
     let copies = &mut c5c_state(state).woodland_copies;
     if !copies.contains(&link) {

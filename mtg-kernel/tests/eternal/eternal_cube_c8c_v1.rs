@@ -3507,3 +3507,57 @@ fn cube_copies_woodland_as_absorbing_man_keeps_his_copy_until_the_next_turn() {
         });
     }
 }
+
+/// Absorbing Man copies Thespian's Stage and uses its ability on a land. That
+/// copy has no end, so his own, which has one, is replaced: he stays the land
+/// and keeps Stage's ability after his next turn begins.
+#[test]
+fn cube_copies_absorbing_man_as_stage_stays_the_land() {
+    for actor in [P0, P1] {
+        let mut state = plains();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+        let island = put(
+            &mut state,
+            actor.opponent(),
+            "Volcanic Island",
+            Zone::Battlefield,
+        );
+        pass_until(&mut state, |s| s.active_player == actor.opponent());
+        assert_eq!(precombat_main_choices(&mut state, actor, stage), [man]);
+        assert_eq!(state.objects.get(man).card_def, id("Thespian's Stage"));
+        pool(&mut state, actor, &[], 2);
+        activate(&mut state, man, 0, &[Target::Object(island)]);
+        settled(&mut state);
+        let is_the_land = |state: &GameState| {
+            assert_eq!(state.objects.get(man).card_def, id("Volcanic Island"));
+            assert_eq!(engine::effective_name(state, man), "Volcanic Island");
+            assert!(!engine::object_has_type(state, man, CardType::Creature));
+            assert!(!saves_an_order(state));
+        };
+        // Also loaded in the same turn, before `live_and_reloaded` does.
+        let mut same_turn = reload(&state);
+        for state in [&mut same_turn, &mut state] {
+            next(state);
+            is_the_land(state);
+        }
+        live_and_reloaded(state, actor, |state| {
+            is_the_land(state);
+            let sources = precombat_main_choices(state, actor, stage);
+            assert!(sources.is_empty(), "{actor:?}: {sources:?}");
+            is_the_land(state);
+            let kept = CARD_DEFS[id("Volcanic Island") as usize]
+                .activated_abilities
+                .len();
+            pool(state, actor, &[], 2);
+            let kept = u8::try_from(kept).unwrap();
+            activate(state, man, kept, &[Target::Object(stage)]);
+            settled(state);
+            assert_eq!(state.objects.get(man).card_def, id("Thespian's Stage"));
+            die(state, man);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+        });
+    }
+}

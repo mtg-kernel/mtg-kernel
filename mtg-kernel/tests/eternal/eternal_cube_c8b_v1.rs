@@ -3000,3 +3000,37 @@ fn cube_copies_order_is_absent_from_other_saves_and_hashes() {
     let reversed: GameState = serde_json::from_value(save).unwrap();
     assert_ne!(state.state_hash(), reversed.state_hash());
 }
+
+/// Saheeli makes Mind Stone a copy of Curie, and it uses Curie's ability. That
+/// copy has no end, so Mind Stone stays the Baleful Strix when Saheeli's
+/// would have ended.
+#[test]
+fn cube_copies_curie_ability_from_a_saheeli_copy_does_not_end_at_cleanup() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+        cast(&mut state, saheeli, &[]);
+        settled(&mut state);
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        let curie = "Curie, Emergent Intelligence";
+        let curie = put(&mut state, actor, curie, Zone::Battlefield);
+        let strix = put(&mut state, actor, "Baleful Strix", Zone::Battlefield);
+        saheeli_copies_keeping(&mut state, saheeli, stone, curie, stone);
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        assert!(activatable(&mut state, stone, 0));
+        act(&mut state, Action::ActivateAbility(stone, 0));
+        settle_choosing(&mut state, strix);
+        assert_eq!(zone(&state, strix), Zone::Exile);
+        live_and_reloaded(state, |state| {
+            next(state);
+            assert_eq!(state.objects.get(stone).card_def, id("Baleful Strix"));
+            assert!(saved_orders(state).is_empty());
+            to_next_main(state, actor);
+            assert_eq!(state.objects.get(stone).card_def, id("Baleful Strix"));
+            assert_eq!(power_toughness(state, stone), (1, 1));
+            event::propose_and_commit(state, ProposedEvent::zone_change(stone, Zone::Graveyard));
+            assert_eq!(state.objects.get(stone).card_def, id("Mind Stone"));
+        });
+    }
+}

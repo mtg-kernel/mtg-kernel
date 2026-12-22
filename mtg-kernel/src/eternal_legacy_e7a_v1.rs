@@ -28,6 +28,7 @@
 #![cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 
 use crate::card_def::{card_id_by_name, CardDef, CardType, Keywords, TargetSpec, CARD_DEFS};
+use crate::copy_order_v1::CopyKindV1;
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, ExecCtx, ObjectRef, PlayerRef,
     TargetRef,
@@ -1338,9 +1339,8 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             };
             let copied = state.objects.get(land).card_def;
             let face = state.objects.get(land).v4.face_index;
-            become_copy(state, stage, copied, face);
+            become_copy(state, stage, CopyKindV1::Stage, copied, face);
             let host = live_link(state, stage);
-            crate::eternal_cube_c5c_v1::retire_woodland_copy(state, host);
             let hosts = &mut e7a_state(state).stage_hosts;
             if !hosts.contains(&host) {
                 hosts.push(host);
@@ -1596,7 +1596,7 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            become_copy(state, curie, copied, 0);
+            become_copy(state, curie, CopyKindV1::Curie, copied, 0);
         }
         E7aOpV1::CurieDrawV1 { fallback } => {
             let count = curie::legacy_draw_count(state, ctx, *fallback);
@@ -1839,15 +1839,25 @@ fn goblin_welder_effect(ctx: &ExecCtx, state: &mut GameState) {
     }
 }
 
-/// `host` becomes a copy of `copied` (shown with `face`), keeping its own
-/// identity and any copy record for when it leaves.
-pub(crate) fn become_copy(state: &mut GameState, host: ObjectId, copied: u16, face: u8) {
+/// `host` becomes a copy of `copied` (shown with `face`) through `kind`'s
+/// effect, keeping its own identity. Unless a record it has already stays,
+/// it saves how it looks now for when the copy ends.
+pub(crate) fn become_copy(
+    state: &mut GameState,
+    host: ObjectId,
+    kind: CopyKindV1,
+    copied: u16,
+    face: u8,
+) {
     let link = live_link(state, host);
-    let recorded =
-        read_state(state).is_some_and(|e7a| e7a.copies.iter().any(|copy| copy.host == link));
-    let live = state.objects.get_mut(host);
-    let own_def = live.card_def;
+    let own_def = state.objects.get(host).card_def;
+    let recorded = if kind == CopyKindV1::Woodland {
+        read_state(state).is_some_and(|e7a| e7a.copies.iter().any(|copy| copy.host == link))
+    } else {
+        crate::copy_order_v1::start(state, link, kind)
+    };
     if !recorded {
+        let live = state.objects.get_mut(host);
         let record = CopyRecordV1 {
             host: link,
             card_def: live.card_def,
