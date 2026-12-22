@@ -70,6 +70,37 @@ pub(crate) fn with_frame<T>(state: &GameState, run: impl FnOnce() -> T) -> T {
     run()
 }
 
+/// What one thread's source queries cost, counted for tests only.
+#[cfg(test)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ScanTallyV1 {
+    /// Lists collected inside a frame, each with one scan of every object.
+    pub(crate) collected: u32,
+    /// Queries with no frame open on their state, each its own full scan.
+    pub(crate) unframed: u32,
+}
+
+#[cfg(test)]
+thread_local! {
+    static TALLY: std::cell::Cell<ScanTallyV1> =
+        const { std::cell::Cell::new(ScanTallyV1 { collected: 0, unframed: 0 }) };
+}
+
+/// `run`'s result and the source queries it made on this thread.
+#[cfg(test)]
+pub(crate) fn tallied<T>(run: impl FnOnce() -> T) -> (T, ScanTallyV1) {
+    let before = TALLY.replace(ScanTallyV1::default());
+    let result = run();
+    (result, TALLY.replace(before))
+}
+
+#[cfg(test)]
+fn tally(count: impl FnOnce(&mut ScanTallyV1)) {
+    let mut now = TALLY.get();
+    count(&mut now);
+    TALLY.set(now);
+}
+
 /// The frame's list of `kind` for `state`, collecting it on first use, or
 /// `None` when no frame is open on this state. No borrow of the frame is held
 /// while `collect` runs.
@@ -97,10 +128,17 @@ pub(crate) fn sources(
                 })
         })
         .ok()
-        .flatten()?;
+        .flatten();
+    #[cfg(test)]
+    if recorded.is_none() {
+        tally(|now| now.unframed += 1);
+    }
+    let recorded = recorded?;
     if recorded.is_some() {
         return recorded;
     }
+    #[cfg(test)]
+    tally(|now| now.collected += 1);
     let list: Rc<[ObjectId]> = collect().into();
     let _ = FRAME.try_with(|frame| {
         if let Some(open) = frame
@@ -114,4 +152,33 @@ pub(crate) fn sources(
         }
     });
     Some(list)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::card_def::{card_id_by_name, CARD_DEFS};
+
+    #[test]
+    fn a_frame_lists_a_kind_once_and_only_for_its_own_state() {
+        let deck = vec![card_id_by_name("Island").unwrap(); 7];
+        let state = GameState::new_from_libraries(
+            &deck,
+            &deck,
+            |id| CARD_DEFS[usize::from(id)].object_name.into(),
+            1,
+        );
+        let other = state.clone();
+        let ask = |state: &GameState| sources(state, SourceKindV1::GarruksUprising, Vec::new);
+        let (answered, tally) = tallied(|| {
+            with_frame(&state, || {
+                [ask(&state), ask(&other), ask(&state)].map(|list| list.is_some())
+            })
+        });
+        assert_eq!(answered, [true, false, true]);
+        assert_eq!((tally.collected, tally.unframed), (1, 1));
+        let (answered, tally) = tallied(|| ask(&state).is_some());
+        assert!(!answered);
+        assert_eq!((tally.collected, tally.unframed), (0, 1));
+    }
 }

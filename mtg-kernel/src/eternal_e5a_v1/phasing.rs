@@ -6,7 +6,10 @@
 //! change (702.26d), so it keeps its incarnation (`zone_change_count`),
 //! counters, damage, tapped state, summoning sickness and controller; nothing
 //! sees it as a battlefield permanent, and effects that remember it by
-//! incarnation apply again once it returns. During its controller's next
+//! incarnation apply again once it returns. An effect that lasts "for as
+//! long as" it remains on the battlefield is the exception: that duration
+//! ends for good when it phases out (702.26f, 611.2b), so Tishana's
+//! Tidebinder's links to it are retired then. During its controller's next
 //! untap step, before permanents untap, it phases in under that player's
 //! control (502.1). Phasing in or out is not a zone change, so no enter or
 //! leave abilities trigger.
@@ -21,8 +24,10 @@
 //! (702.26i).
 
 use super::{e5a_state, live_link, read_state};
+use crate::event::CommittedEvent;
+use crate::event_history_v1::{EventHistoryV1, EventKindV1};
 use crate::ids::{ObjectId, PlayerId};
-use crate::state::{GameState, ObjectLinkV4, Zone};
+use crate::state::{GameState, ObjectLinkV4, StackItem, Zone};
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
@@ -85,6 +90,50 @@ impl PhasedOutV1 {
                 live.zone == Zone::Command
                     && live.zone_change_count == self.object.zone_change_count
             })
+    }
+}
+
+/// Tishana's Tidebinder had taken the abilities of a Bloodletter of Aclazotz
+/// away, and that ended for good when the Tidebinder phased out. This row
+/// changes nothing in the game. It explains why a Bloodletter that has its
+/// abilities now did not double the life paid for a spell that is still on
+/// the stack (`engine::validate_cast_life_x`). So it is written only for a
+/// Bloodletter, and only while a spell with a recorded life payment is on the
+/// stack. It goes when the Bloodletter moves, when the last such spell leaves
+/// the stack, and when the Tidebinder phases in. It stays, and explains
+/// nothing, while the permanent is a copy of something else (Shifting
+/// Woodland), which is no move.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct EndedSuppressionV1 {
+    /// The Tidebinder that phased out.
+    pub source: ObjectLinkV4,
+    /// The Bloodletter that had lost its abilities.
+    pub host: ObjectLinkV4,
+    /// The timestamp of the effect that ended.
+    pub timestamp: u64,
+    /// How many events the game's history held when it ended.
+    pub history_len: u64,
+}
+
+/// The rows that may still explain a payment, oldest first.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct EndedSuppressionsV1(pub Vec<EndedSuppressionV1>);
+
+impl EndedSuppressionsV1 {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+// A game without a row hashes exactly as before the rows existed.
+impl Hash for EndedSuppressionsV1 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if !self.0.is_empty() {
+            b"ended-suppressions/v1".hash(state);
+            self.0.hash(state);
+        }
     }
 }
 
@@ -163,6 +212,171 @@ fn phase_out_one(
         lifelink,
         deathtouch,
     });
+    // What lasts "for as long as" this permanent remains on the battlefield
+    // ends here and does not start again when it phases in (702.26f, 611.2b).
+    let ended = crate::standard_creatures_v1::retire_suppression_by(state, link);
+    if ended.is_empty() {
+        return;
+    }
+    let history_len = state.engine.event_history.len() as u64;
+    if !paid_spell_on_the_stack(state, history_len) {
+        return;
+    }
+    for (host, timestamp) in ended {
+        // A permanent that is a Bloodletter only as Assimilation Aegis's copy
+        // can stop being one without moving, so it gets no row.
+        if !is_bloodletter(state, host.object)
+            || crate::standard_cards_v1::active_aegis_copy(state, host.object)
+        {
+            continue;
+        }
+        e5a_state(state)
+            .ended_suppressions
+            .0
+            .push(EndedSuppressionV1 {
+                source: link,
+                host,
+                timestamp,
+                history_len,
+            });
+    }
+}
+
+fn is_bloodletter(state: &GameState, object: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(object)
+        .and_then(|live| crate::card_def::CARD_DEFS.get(usize::from(live.card_def)))
+        .is_some_and(|definition| definition.name == "Bloodletter of Aclazotz")
+}
+
+/// Whether a spell whose life payment is among the first `history_len` events
+/// is on the stack and has not left it since. A spell that is resolving counts
+/// until it has finished, also while a player makes a choice for it: it has
+/// no place in `state.stack` by then, but the card is still in that zone.
+fn paid_spell_on_the_stack(state: &GameState, history_len: u64) -> bool {
+    let history = &state.engine.event_history;
+    history
+        .of_kinds_v2(&[EventKindV1::CastLifeXPaidV1])
+        .any(|(at, event)| {
+            let CommittedEvent::CastLifeXPaidV1 { spell, .. } = event else {
+                return false;
+            };
+            let on_the_stack = state
+                .objects
+                .try_get(*spell)
+                .is_some_and(|live| live.zone == Zone::Stack);
+            (at as u64) < history_len
+                && on_the_stack
+                && !history.range_v2((at + 1)..).iter().any(|later| {
+                    matches!(later, CommittedEvent::ZoneChange { object, .. } if object == spell)
+                })
+        })
+}
+
+/// `moved` has just left `from`; if that was the stack, its place in `stack`
+/// is already gone. Drops the rows of a Bloodletter that moved. When a spell
+/// leaves the stack, drops the rows that no spell still waiting there was paid
+/// for before. Every logged zone change comes through here, so no decision and
+/// no save sees a row that has outlived its use.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn on_zone_change(
+    eternal: &mut Option<crate::eternal_cards_v1::EternalStateV1>,
+    stack: &[StackItem],
+    history: &EventHistoryV1,
+    moved: ObjectId,
+    from: Zone,
+) {
+    let Some(eternal) = eternal else {
+        return;
+    };
+    let rows = &mut eternal.e5a.ended_suppressions.0;
+    rows.retain(|row| row.host.object != moved);
+    if rows.is_empty() || from != Zone::Stack {
+        return;
+    }
+    let first_payment = history
+        .of_kinds_v2(&[EventKindV1::CastLifeXPaidV1])
+        .find(|(_, event)| {
+            matches!(
+                event,
+                CommittedEvent::CastLifeXPaidV1 { stack_item, .. }
+                    if stack.iter().any(|item| item.v4.stack_item_id == *stack_item)
+            )
+        })
+        .map(|(at, _)| at as u64);
+    rows.retain(|row| first_payment.is_some_and(|at| at < row.history_len));
+}
+
+/// The rows that may still explain a payment.
+pub(crate) fn ended_suppressions(state: &GameState) -> &[EndedSuppressionV1] {
+    read_state(state).map_or(&[][..], |e5a| e5a.ended_suppressions.0.as_slice())
+}
+
+/// The phased-out `object`, the permanent it phased out with, the one that
+/// phased out with, and so on to the permanent that phased out directly.
+/// They all phased out at the same moment. Empty if `object` is not phased
+/// out, or if a permanent it should be phased out with is not.
+pub(crate) fn phased_out_with(state: &GameState, object: ObjectLinkV4) -> Vec<ObjectLinkV4> {
+    let rows = read_state(state).map_or(&[][..], |e5a| e5a.phased_out.as_slice());
+    let mut group = Vec::new();
+    let mut next = Some(object);
+    while let Some(link) = next {
+        let row = rows
+            .iter()
+            .find(|row| row.object == link && row.holds(state));
+        match row {
+            Some(row) if !group.contains(&link) => next = row.with,
+            _ => return Vec::new(),
+        }
+        group.push(link);
+    }
+    group
+}
+
+/// Checks a loaded game's `ended_suppressions` before anything reads them.
+/// Each row names a Tidebinder that is phased out and a permanent that has not
+/// moved since. It was a Bloodletter then but need not be one now. A spell paid
+/// for before the row is still on the stack. The row was written no later than
+/// the end of the history and in the order the effects ended, and its effect is
+/// over: none like it is still recorded.
+pub(crate) fn validate_ended_suppressions(state: &GameState) -> Result<(), String> {
+    let rows = ended_suppressions(state);
+    let history_len = state.engine.event_history.len() as u64;
+    for (index, row) in rows.iter().enumerate() {
+        let earlier = &rows[..index];
+        if phased_out_with(state, row.source).is_empty() {
+            return Err("an ended ability loss names a source that is not phased out".into());
+        }
+        if !crate::state::battlefield_incarnation_holds(state, row.host) {
+            return Err("an ended ability loss names a permanent that is no longer there".into());
+        }
+        if !paid_spell_on_the_stack(state, row.history_len) {
+            return Err("an ended ability loss has no paid spell left to explain".into());
+        }
+        if row.history_len > history_len
+            || earlier.iter().any(|old| old.history_len > row.history_len)
+        {
+            return Err("an ended ability loss has an impossible place in the history".into());
+        }
+        if row.timestamp >= state.engine.next_effect_timestamp
+            || earlier.iter().any(|old| old.timestamp == row.timestamp)
+        {
+            return Err("an ended ability loss has an impossible timestamp".into());
+        }
+        let still_recorded = state.objects.iter().any(|(_, object)| {
+            object.v4.creature_upgrade.as_ref().is_some_and(|upgrade| {
+                upgrade
+                    .suppressed_by
+                    .iter()
+                    .any(|effect| effect.source == row.source)
+            })
+        });
+        if still_recorded {
+            return Err("an ended ability loss is still recorded as lasting".into());
+        }
+    }
+    Ok(())
 }
 
 /// Whether `object` is phased out.
@@ -327,9 +541,17 @@ pub(crate) fn phase_in(state: &mut GameState, player: PlayerId) {
 /// Returns `phased` to `controller`'s battlefield if it still holds its
 /// incarnation.
 fn phase_in_one(state: &mut GameState, phased: PhasedOutV1, controller: PlayerId) -> bool {
+    e5a_state(state)
+        .ended_suppressions
+        .0
+        .retain(|row| row.source.object != phased.object.object);
     if !phased.holds(state) {
         return false;
     }
+    // A game saved by an earlier version while this permanent was phased out
+    // can still hold its links. They ended when it phased out, so they must
+    // not apply again now.
+    crate::standard_creatures_v1::retire_suppression_by(state, phased.object);
     let id = phased.object.object;
     let live = state.objects.get_mut(id);
     live.zone = Zone::Battlefield;
@@ -544,6 +766,84 @@ mod tests {
             Some(live_link(&state, creature))
         );
         state.validate_attachment_relations().unwrap();
+    }
+
+    /// No card attaches Tishana's Tidebinder to anything, so an Equipment
+    /// stands in for it. What it did ends when it phases out with the creature
+    /// it is attached to, and is recorded only for a Bloodletter of Aclazotz
+    /// while a spell with a life payment waits. Nothing is left once it is
+    /// back, also in a game that an earlier version saved with the effect
+    /// still recorded.
+    #[test]
+    fn an_indirectly_phased_out_source_ends_its_effects_and_returns_without_them() {
+        use crate::standard_creatures_v1::TidebinderSuppressionV1;
+        for (name, paid_spell, recorded) in [
+            ("Bloodletter of Aclazotz", true, true),
+            ("Bloodletter of Aclazotz", false, false),
+            ("Glaring Fleshraker", true, false),
+        ] {
+            let mut state = game();
+            if paid_spell {
+                let spell = put(&mut state, PlayerId::P0, "Fire Covenant");
+                state.players[0].battlefield.retain(|&id| id != spell);
+                state.objects.get_mut(spell).zone = Zone::Stack;
+                state
+                    .engine
+                    .event_history
+                    .push(CommittedEvent::CastLifeXPaidV1 {
+                        spell,
+                        stack_item: crate::ids::StackItemId(1),
+                        player: PlayerId::P0,
+                        amount: 0,
+                        loss: None,
+                        bloodletters: Vec::new(),
+                    })
+                    .defer_crossing_v1();
+            }
+            let bearer = put(&mut state, PlayerId::P0, "Glaring Fleshraker");
+            let source = put(&mut state, PlayerId::P0, "Shadowspear");
+            attach(&mut state, source, bearer);
+            let host = put(&mut state, PlayerId::P1, name);
+            let timestamp = crate::engine::next_timestamp(&mut state);
+            let effect = TidebinderSuppressionV1 {
+                source: live_link(&state, source),
+                timestamp,
+            };
+            let record = |state: &mut GameState| {
+                let upgrade = &mut state.objects.get_mut(host).v4.creature_upgrade;
+                upgrade
+                    .get_or_insert_with(Default::default)
+                    .suppressed_by
+                    .push(effect);
+            };
+            record(&mut state);
+
+            phase_out(&mut state, bearer);
+            assert_eq!(state.objects.get(host).v4.creature_upgrade, None);
+            let ended = EndedSuppressionV1 {
+                source: effect.source,
+                host: live_link(&state, host),
+                timestamp,
+                history_len: state.engine.event_history.len() as u64,
+            };
+            let expected = if recorded { vec![ended] } else { Vec::new() };
+            assert_eq!(ended_suppressions(&state), expected, "{name}, {paid_spell}");
+            assert_eq!(
+                phased_out_with(&state, effect.source),
+                [effect.source, live_link(&state, bearer)]
+            );
+            validate_ended_suppressions(&state).unwrap();
+
+            let mut old = state.clone();
+            e5a_state(&mut old).ended_suppressions = Default::default();
+            record(&mut old);
+            for mut state in [state, old] {
+                phase_in(&mut state, PlayerId::P0);
+                assert!(on_battlefield(&state, PlayerId::P0, source));
+                assert_eq!(state.objects.get(host).v4.creature_upgrade, None);
+                assert!(ended_suppressions(&state).is_empty());
+            }
+        }
     }
 
     #[test]
