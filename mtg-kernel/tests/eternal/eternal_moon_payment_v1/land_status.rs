@@ -1434,36 +1434,46 @@ fn issue1519_a_dryad_arbor_that_was_a_copy_keeps_a_set_type_until_it_leaves() {
     }
 }
 
-/// `actor`'s Assimilation Aegis enters and exiles an opponent's Llanowar Elves.
-fn aegis_with_elves(state: &mut GameState, actor: PlayerId) -> ObjectId {
-    let elves = put(
-        state,
-        opponent_of(actor),
-        "Llanowar Elves",
-        Zone::Battlefield,
-    );
+/// `actor`'s Assimilation Aegis enters and exiles an opponent's creature `name`.
+fn aegis_with(state: &mut GameState, actor: PlayerId, name: &str) -> ObjectId {
+    let exiled = put(state, opponent_of(actor), name, Zone::Battlefield);
     let aegis = put(state, actor, "Assimilation Aegis", Zone::Hand);
     pool(state, actor, &[ManaColor::W, ManaColor::U], 1);
     cast(state, aegis, &[]);
     match settle(state) {
         Some(Decision::ChooseTargets { legal_targets, .. }) => {
-            assert!(legal_targets.contains(&Target::Object(elves)));
+            assert!(legal_targets.contains(&Target::Object(exiled)));
         }
         other => panic!("expected Aegis's target, got {other:?}"),
     }
-    act(state, Action::ChooseTarget(Target::Object(elves)));
+    act(state, Action::ChooseTarget(Target::Object(exiled)));
     settled(state);
-    assert_eq!(state.objects.get(elves).zone, Zone::Exile);
+    assert_eq!(state.objects.get(exiled).zone, Zone::Exile);
     aegis
 }
 
-/// `actor` equips `host` with that Aegis. It becomes a copy of the Elves.
-fn equip_with_elves(state: &mut GameState, actor: PlayerId, aegis: ObjectId, host: ObjectId) {
+/// `actor` equips `host` with that Aegis. It becomes a copy of the exiled `name`.
+fn equip_aegis(
+    state: &mut GameState,
+    actor: PlayerId,
+    aegis: ObjectId,
+    host: ObjectId,
+    name: &str,
+) {
     pool(state, actor, &[], 2);
     act(state, Action::ActivateAbility(aegis, 0));
     act(state, Action::ChooseTarget(Target::Object(host)));
     settled(state);
-    assert_eq!(state.objects.get(host).name, "Llanowar Elves");
+    assert_eq!(state.objects.get(host).name, name);
+}
+
+/// `actor` destroys that Aegis with Disenchant.
+fn destroy_aegis(state: &mut GameState, actor: PlayerId, aegis: ObjectId) {
+    let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+    pool(state, actor, &[ManaColor::W], 1);
+    cast(state, disenchant, &[Target::Object(aegis)]);
+    settled(state);
+    assert_eq!(state.objects.get(aegis).zone, Zone::Graveyard);
 }
 
 /// Nissa animated `actor`'s land `name`. Saheeli made it the land `shown`, and then
@@ -1477,10 +1487,26 @@ fn land_left_as(
     shown: &str,
     reload: bool,
 ) -> (GameState, ObjectId, ObjectId) {
+    let (mut state, land, model, aegis) =
+        land_with_aegis(actor, name, shown, "Llanowar Elves", reload);
+    destroy_aegis(&mut state, actor, aegis);
+    assert_eq!(state.objects.get(land).name, shown);
+    (state, land, model)
+}
+
+/// The same before Aegis is destroyed, with the creature `exiled` on it. Returns
+/// Aegis as well.
+fn land_with_aegis(
+    actor: PlayerId,
+    name: &str,
+    shown: &str,
+    exiled: &str,
+    reload: bool,
+) -> (GameState, ObjectId, ObjectId, ObjectId) {
     let mut state = game(actor);
     let land = put(&mut state, actor, name, Zone::Battlefield);
     let model = put(&mut state, actor, shown, Zone::Battlefield);
-    let aegis = aegis_with_elves(&mut state, actor);
+    let aegis = aegis_with(&mut state, actor, exiled);
 
     // This animation lasts, so Aegis stays attached through cleanup.
     animate_with_nissa(&mut state, actor, land);
@@ -1494,7 +1520,7 @@ fn land_left_as(
     saheeli_copies(&mut state, actor, land, model);
     settled(&mut state);
     assert_eq!(state.objects.get(land).name, shown);
-    equip_with_elves(&mut state, actor, aegis, land);
+    equip_aegis(&mut state, actor, aegis, land, exiled);
     if reload {
         state = reload_mana_game(&state);
     }
@@ -1502,13 +1528,7 @@ fn land_left_as(
     to_next_own_main(&mut state, actor);
     let host = state.objects.get(aegis).v4.attached_to;
     assert_eq!(host.unwrap().object, land);
-    let disenchant = put(&mut state, actor, "Disenchant", Zone::Hand);
-    pool(&mut state, actor, &[ManaColor::W], 1);
-    cast(&mut state, disenchant, &[Target::Object(aegis)]);
-    settled(&mut state);
-    assert_eq!(state.objects.get(aegis).zone, Zone::Graveyard);
-    assert_eq!(state.objects.get(land).name, shown);
-    (state, land, model)
+    (state, land, model, aegis)
 }
 
 /// The Vehicle `land` taps for one mana of `color` by hand, and alone pays for
@@ -1611,7 +1631,7 @@ fn issue1519_a_dryad_arbor_that_was_a_copy_keeps_its_mana_until_it_leaves() {
         assert_eq!(state.objects.get(arbor).name, ARBOR);
         state.objects.get_mut(elves).tapped = true;
         check_subtypes(&state, arbor, &[Subtype::Vehicle], "after the copy");
-        check_vehicle_mana(&state, arbor, &[ManaColor::G], "after the copy");
+        check_nonland_mana(&state, arbor, &[ManaColor::G], "after the copy");
 
         let basics = put(&mut state, actor, "Boomerang Basics", Zone::Hand);
         pool(&mut state, actor, &[ManaColor::U], 0);
@@ -1626,9 +1646,9 @@ fn issue1519_a_dryad_arbor_that_was_a_copy_keeps_its_mana_until_it_leaves() {
     }
 }
 
-/// The untapped `vehicle` is no land and taps for one mana of each of `colors` by
-/// hand, and alone pays for a spell of each. Other sources have to be tapped.
-fn check_vehicle_mana(state: &GameState, vehicle: ObjectId, colors: &[ManaColor], what: &str) {
+/// `vehicle` is no land and taps for one mana of each of `colors` by hand, and alone
+/// pays for a spell of each. Other sources have to be tapped.
+fn check_nonland_mana(state: &GameState, vehicle: ObjectId, colors: &[ManaColor], what: &str) {
     for mut branch in [state.clone(), reload_mana_game(state)] {
         assert!(!engine::object_has_type(&branch, vehicle, CardType::Land));
         assert_offers(&mut branch, vehicle, colors, what);
@@ -1678,7 +1698,7 @@ fn issue1519_a_stage_as_volcanic_island_keeps_its_mana_as_a_vehicle() {
             let mut only_island = only_stage.clone();
             only_stage.objects.get_mut(island).tapped = true;
             check_subtypes(&only_stage, stage, types, "the copy");
-            check_vehicle_mana(&only_stage, stage, colors, "the copy");
+            check_nonland_mana(&only_stage, stage, colors, "the copy");
             only_island.objects.get_mut(stage).tapped = true;
             for mut branch in [only_island.clone(), reload_mana_game(&only_island)] {
                 check_vehicle_without_mana(&mut branch, island, "the card itself");
@@ -1734,20 +1754,20 @@ fn issue1519_a_vehicle_with_two_copies_keeps_its_mana() {
             let mut state = game(actor);
             let vehicle = creature_vehicle(&mut state, actor, name);
             let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
-            let aegis = aegis_with_elves(&mut state, actor);
+            let aegis = aegis_with(&mut state, actor, ELVES);
             if !aegis_later {
-                equip_with_elves(&mut state, actor, aegis, vehicle);
+                equip_aegis(&mut state, actor, aegis, vehicle, ELVES);
             }
             saheeli_copies(&mut state, actor, vehicle, arbor);
             settled(&mut state);
             assert_eq!(state.objects.get(vehicle).name, ARBOR, "{what}");
             if aegis_later {
-                equip_with_elves(&mut state, actor, aegis, vehicle);
+                equip_aegis(&mut state, actor, aegis, vehicle, ELVES);
             }
             assert_eq!(state.objects.get(vehicle).name, shown, "{what}");
             // The other Arbor must not pay, now or later.
             state.objects.get_mut(arbor).tapped = true;
-            check_vehicle_mana(&state, vehicle, &[G], &format!("{what}, both run"));
+            check_nonland_mana(&state, vehicle, &[G], &format!("{what}, both run"));
 
             for mut ended in [state.clone(), reload_mana_game(&state)] {
                 to_next_own_main(&mut ended, actor);
@@ -1757,7 +1777,7 @@ fn issue1519_a_vehicle_with_two_copies_keeps_its_mana() {
                 // Her trigger for a noncreature spell isn't part of this.
                 dismiss(&mut ended, actor, SAHEELI);
                 ended.objects.get_mut(arbor).tapped = true;
-                check_vehicle_mana(&ended, vehicle, colors, &format!("{what}, one runs"));
+                check_nonland_mana(&ended, vehicle, colors, &format!("{what}, one runs"));
             }
         }
     }
@@ -1804,12 +1824,13 @@ fn issue1519_a_copy_of_dryad_arbor_keeps_its_mana_as_a_vehicle() {
                 act(&mut state, Action::ChooseTarget(Target::Object(model)));
                 settled(&mut state);
                 let mut battlefield = state.players[actor.index()].battlefield.iter().copied();
-                battlefield
-                    .find(|&id| {
-                        let live = state.objects.get(id);
-                        live.v4.is_token && live.name == ARBOR
-                    })
-                    .expect("the token")
+                let token = battlefield.find(|&id| {
+                    let live = state.objects.get(id);
+                    live.v4.is_token && live.name == ARBOR
+                });
+                // By the rules the token is a Thicket and no creature yet.
+                cast_life(&mut state, actor);
+                token.expect("the token")
             } else {
                 put(&mut state, actor, "Gurmag Angler", Zone::Battlefield)
             };
@@ -1823,7 +1844,7 @@ fn issue1519_a_copy_of_dryad_arbor_keeps_its_mana_as_a_vehicle() {
             for other in [model, arbor] {
                 state.objects.get_mut(other).tapped = true;
             }
-            check_vehicle_mana(&state, host, &[ManaColor::G], &what);
+            check_nonland_mana(&state, host, &[ManaColor::G], &what);
         }
     }
 }
@@ -1869,7 +1890,7 @@ fn issue1519_a_vehicle_that_is_still_a_shifting_woodland_keeps_its_green() {
             for other in [stage, woodland] {
                 state.objects.get_mut(other).tapped = true;
             }
-            check_vehicle_mana(&state, vehicle, &[ManaColor::G], "still a Woodland");
+            check_nonland_mana(&state, vehicle, &[ManaColor::G], "still a Woodland");
         }
     }
 }
@@ -1907,7 +1928,7 @@ fn issue1519_a_vehicle_that_can_be_another_card_keeps_added_land_types() {
             }
             assert!(state.objects.get(model).tapped, "{what}");
             check_subtypes(&state, land, &[Subtype::Vehicle, land_type], &what);
-            check_vehicle_mana(&state, land, &[color], &what);
+            check_nonland_mana(&state, land, &[color], &what);
 
             if source == COMPASS {
                 to_next_own_main(&mut state, actor);
@@ -1924,41 +1945,346 @@ fn issue1519_a_vehicle_that_can_be_another_card_keeps_added_land_types() {
 
 /// A Thespian's Stage that is a copy of Volcanic Island has no land type and no mana
 /// once Oko makes it an Elk or Witness Protection makes it a Citizen. Whatever card
-/// it is, it has no abilities.
+/// it is, it has no abilities. The same goes for a copy of Dryad Arbor that shows
+/// Gurmag Angler and has a type from Navigator's Compass.
 #[test]
 fn issue1496_a_copy_without_abilities_has_no_added_land_type() {
     use ManaColor::{B, G, R, U, W};
     for actor in [P0, P1] {
-        for elk in [true, false] {
-            let what = format!("an Elk: {elk}");
-            let mut state = game(actor);
-            let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
-            let opponent = opponent_of(actor);
-            let model = put(&mut state, opponent, "Volcanic Island", Zone::Battlefield);
-            pool(&mut state, actor, &[], 2);
-            copy_land_with_stage(&mut state, stage, 0, model);
-            settled(&mut state);
-            to_next_own_main(&mut state, actor);
-            for name in [URBORG, YAVIMAYA] {
-                put(&mut state, actor, name, Zone::Battlefield);
-            }
-            compass_adds(&mut state, actor, stage, 0);
-            assert_offers(&mut state, stage, &[W, U, B, R, G], &what);
+        for (elk, shows_land) in [(true, true), (false, true), (true, false), (false, false)] {
+            let what = format!("an Elk: {elk}, shows a land: {shows_land}");
+            let (mut state, copy) = if shows_land {
+                let mut state = game(actor);
+                let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+                let opponent = opponent_of(actor);
+                let model = put(&mut state, opponent, "Volcanic Island", Zone::Battlefield);
+                pool(&mut state, actor, &[], 2);
+                copy_land_with_stage(&mut state, stage, 0, model);
+                settled(&mut state);
+                to_next_own_main(&mut state, actor);
+                for name in [URBORG, YAVIMAYA] {
+                    put(&mut state, actor, name, Zone::Battlefield);
+                }
+                compass_adds(&mut state, actor, stage, 0);
+                (state, stage)
+            } else {
+                let (mut state, angler, aegis) = angler_as_an_arbor(actor);
+                destroy_aegis(&mut state, actor, aegis);
+                assert_eq!(state.objects.get(angler).name, "Gurmag Angler");
+                (state, angler)
+            };
+            let before: &[ManaColor] = if shows_land { &[W, U, B, R, G] } else { &[R] };
+            assert_offers(&mut state, copy, before, &what);
             if elk {
-                coat_and_make_elk(&mut state, actor, stage);
+                coat_and_make_elk(&mut state, actor, copy);
             } else {
                 cast_life(&mut state, actor);
-                let targets = [Target::Object(stage)];
+                let targets = [Target::Object(copy)];
                 cast_from_pool(&mut state, actor, "Witness Protection", &[U], 0, &targets);
             }
             for mut branch in [state.clone(), reload_mana_game(&state)] {
                 if elk {
-                    check_elk(&branch, stage, &what);
+                    check_elk(&branch, copy, &what);
                 } else {
-                    assert!(!engine::object_has_type(&branch, stage, CardType::Land));
-                    check_subtypes(&branch, stage, &[Subtype::Citizen], &what);
+                    assert!(!engine::object_has_type(&branch, copy, CardType::Land));
+                    check_subtypes(&branch, copy, &[Subtype::Citizen], &what);
                 }
-                assert_offers(&mut branch, stage, &[], &what);
+                assert_offers(&mut branch, copy, &[], &what);
+            }
+        }
+    }
+}
+
+/// `actor`'s Gurmag Angler wears Assimilation Aegis and is an opponent's Myr
+/// Enforcer. Saheeli makes that artifact a Dryad Arbor this turn, and Navigator's
+/// Compass makes it a Mountain as well. No other mana source is untapped. Returns
+/// the Angler and Aegis.
+fn angler_as_an_arbor(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    use ManaColor::{G, R};
+    let mut state = game(actor);
+    let angler = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+    let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
+    let aegis = aegis_with(&mut state, actor, "Myr Enforcer");
+    equip_aegis(&mut state, actor, aegis, angler, "Myr Enforcer");
+    saheeli_copies(&mut state, actor, angler, arbor);
+    settled(&mut state);
+    assert_eq!(state.objects.get(angler).name, ARBOR);
+    assert!(engine::object_has_type(&state, angler, CardType::Land));
+    compass_adds(&mut state, actor, angler, 3);
+    dismiss(&mut state, actor, SAHEELI);
+    state.objects.get_mut(arbor).tapped = true;
+    assert_offers(&mut state, angler, &[R, G], "both copies run");
+    (state, angler, aegis)
+}
+
+/// When Aegis leaves, the game shows the Angler, although it is still the Arbor that
+/// Saheeli made it (#1211), with the Compass's {R}. It keeps that mana, as before
+/// #1496. The effect ends with the turn, and when the permanent leaves.
+#[test]
+fn issue1496_a_copy_that_shows_a_nonland_card_keeps_the_compass_type() {
+    use ManaColor::{G, R};
+    for actor in [P0, P1] {
+        for reload in [false, true] {
+            let (mut state, angler, aegis) = angler_as_an_arbor(actor);
+            check_payment(&state, angler, R, true, "before");
+            if reload {
+                state = reload_mana_game(&state);
+            }
+            destroy_aegis(&mut state, actor, aegis);
+            assert_eq!(state.objects.get(angler).name, "Gurmag Angler");
+            check_nonland_mana(&state, angler, &[R], "after");
+            check_payment(&state, angler, G, false, "after");
+
+            let mut back = state.clone();
+            for zone in [Zone::Hand, Zone::Battlefield] {
+                event::propose_and_commit(&mut back, ProposedEvent::zone_change(angler, zone));
+            }
+            settled(&mut back);
+            // It isn't summoning sick, so only the type decides.
+            back.objects.get_mut(angler).summoning_sick = false;
+            to_next_own_main(&mut state, actor);
+            for (mut after, what) in [(back, "back again"), (state, "the next turn")] {
+                assert_offers(&mut after, angler, &[], what);
+                assert_offers(&mut reload_mana_game(&after), angler, &[], what);
+            }
+        }
+    }
+}
+
+/// Saheeli made a Great Furnace that Nissa animated a Gurmag Angler, and Assimilation
+/// Aegis made it a Dryad Arbor after that. In the next turn Navigator's Compass makes
+/// it a Mountain, Aegis is destroyed and the permanent becomes a Vehicle. The game
+/// shows the Angler (#1211). By the rules it is the Furnace with its own {R}. On
+/// `main` that {R} comes from the Compass, and it still does.
+#[test]
+fn issue1519_a_vehicle_that_shows_a_nonland_card_keeps_the_compass_type() {
+    use ManaColor::R;
+    const ANGLER: &str = "Gurmag Angler";
+    for actor in [P0, P1] {
+        for reload in [false, true] {
+            let (mut state, land, _, aegis) =
+                land_with_aegis(actor, "Great Furnace", ANGLER, ARBOR, reload);
+            compass_adds(&mut state, actor, land, 3);
+            destroy_aegis(&mut state, actor, aegis);
+            assert_eq!(state.objects.get(land).name, ANGLER);
+            let targets = [Target::Object(land)];
+            cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            for name in [NISSA, SAHEELI] {
+                dismiss(&mut state, actor, name);
+            }
+            check_subtypes(&state, land, &[Subtype::Vehicle, Subtype::Mountain], ANGLER);
+            check_nonland_mana(&state, land, &[R], ANGLER);
+
+            to_next_own_main(&mut state, actor);
+            for mut after in [state.clone(), reload_mana_game(&state)] {
+                check_subtypes(&after, land, &[Subtype::Vehicle], ANGLER);
+                assert_offers(&mut after, land, &[], ANGLER);
+            }
+        }
+    }
+}
+
+/// A Witch-Blessed Meadow, the back of Witch Enchanter, is a land only as long as it
+/// is no Vehicle. Beside Urborg it is a Swamp with {B} as a land. As a Vehicle it has
+/// neither, only its own {W}.
+#[test]
+fn issue1519_a_witch_blessed_meadow_is_no_swamp_as_a_vehicle() {
+    use ManaColor::{B, W};
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let meadow = put(&mut state, actor, "Witch Enchanter", Zone::Hand);
+        act(&mut state, Action::PlayLand(meadow));
+        // Pay 3 life, so it enters untapped.
+        act(&mut state, Action::ChooseEffectOption(1));
+        settled(&mut state);
+        assert_eq!(state.objects.get(meadow).name, "Witch-Blessed Meadow");
+        put(&mut state, opponent_of(actor), URBORG, Zone::Battlefield);
+        to_next_own_main(&mut state, actor);
+        cast_life(&mut state, actor);
+        check_land(&mut state, meadow, &[Subtype::Swamp], &[W, B], "a land");
+        let targets = [Target::Object(meadow)];
+        let swift = cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            check_subtypes(&branch, meadow, &[Subtype::Vehicle], "a Vehicle");
+            assert_offers(&mut branch, meadow, &[W], "a Vehicle");
+            check_payment(&branch, meadow, B, false, "a Vehicle");
+            remove_setter(&mut branch, actor, swift);
+            check_land(
+                &mut branch,
+                meadow,
+                &[Subtype::Swamp],
+                &[W, B],
+                "a land again",
+            );
+        }
+    }
+}
+
+const KATILDA: &str = "Katilda, Dawnhart Prime";
+
+/// `actor`'s land `name` is a Vehicle through Swift Reconfiguration. Agatha's Soul
+/// Cauldron put a counter on it before that, and exiled Figure of Fable and then
+/// Kellan, Planar Trailblazer. While the Vehicle is crewed, the Figure's first ability
+/// makes it a Scout, and Kellan's first ability makes that a Human. Painter's Servant
+/// makes everything blue. Returns the Vehicle and the Aura.
+fn human_vehicle(actor: PlayerId, name: &str) -> (GameState, ObjectId, ObjectId) {
+    use ManaColor::{G, R, W};
+    let mut state = game(actor);
+    let land = put(&mut state, actor, name, Zone::Battlefield);
+    if !engine::object_has_type(&state, land, CardType::Creature) {
+        cast_life(&mut state, actor);
+    }
+    let cauldron = "Agatha's Soul Cauldron";
+    let cauldron = put(&mut state, actor, cauldron, Zone::Battlefield);
+    let figure = borrow_from_cauldron(&mut state, actor, cauldron, land, "Figure of Fable");
+    let targets = [Target::Object(land)];
+    let swift = cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
+
+    to_next_own_main(&mut state, actor);
+    let pilot = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+    let kellan = "Kellan, Planar Trailblazer";
+    let kellan = put(&mut state, opponent_of(actor), kellan, Zone::Graveyard);
+    act(&mut state, Action::ActivateAbility(cauldron, 0));
+    act(&mut state, Action::ChooseTarget(Target::Object(kellan)));
+    settled_choosing_first(&mut state);
+    assert_eq!(state.objects.get(kellan).zone, Zone::Exile);
+    crew(&mut state, land, pilot);
+    // One slot is reserved, then come the Figure's three abilities and Kellan's.
+    for (slot, donor, color, colorless) in [(1, figure, G, 0), (4, kellan, R, 1)] {
+        pool(&mut state, actor, &[color], colorless);
+        act(&mut state, Action::ActivateAbility(land, slot));
+        next(&mut state);
+        assert_eq!(state.stack.len(), 1);
+        let grant = state.stack[0].v4.cauldron_grant.0.expect("a borrowed one");
+        assert_eq!((grant.donor.source, grant.local_index), (donor, 0));
+        settled(&mut state);
+    }
+    assert!(engine::has_effective_subtype(&state, land, Subtype::Human));
+
+    let painter = put(&mut state, actor, "Painter's Servant", Zone::Hand);
+    pool(&mut state, actor, &[], 2);
+    cast(&mut state, painter, &[]);
+    let choice = settle(&mut state);
+    assert!(matches!(choice, Some(Decision::ChooseEffectOption { .. })));
+    act(&mut state, Action::ChooseEffectOption(1));
+    settled(&mut state);
+    let color = state.objects.get(painter).v4.chosen_color;
+    assert_eq!(color, Some(ManaColor::U));
+    assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+    assert!(!state.objects.get(land).tapped);
+    assert!(!engine::object_has_type(&state, land, CardType::Land));
+    (state, land, swift)
+}
+
+/// `actor` has a Katilda that is tapped herself.
+fn with_katilda(state: &GameState, actor: PlayerId) -> GameState {
+    let mut state = state.clone();
+    let katilda = put(&mut state, actor, KATILDA, Zone::Battlefield);
+    state.objects.get_mut(katilda).tapped = true;
+    state
+}
+
+/// The events since `start` tapped `vehicle` once and added one {U}, nothing else.
+fn check_one_blue_tap(state: &GameState, actor: PlayerId, vehicle: ObjectId, start: usize) {
+    let events = state.engine.event_history.range_v2(start..);
+    let mana: Vec<CommittedEvent> = events
+        .iter()
+        .filter(|event| {
+            matches!(
+                event,
+                CommittedEvent::Tap { .. } | CommittedEvent::ManaAdded { .. }
+            )
+        })
+        .cloned()
+        .collect();
+    let blue = added(actor, ManaColor::U);
+    assert_eq!(mana, [CommittedEvent::Tap { object: vehicle }, blue]);
+    assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+}
+
+/// `actor`'s crewed `vehicle` has exactly one mana of one of `colors` from Katilda, by
+/// hand and in a payment, live and after a reload. {U} pays for one Brainstorm and not
+/// for a second one.
+fn check_katildas_mana(
+    state: &GameState,
+    actor: PlayerId,
+    vehicle: ObjectId,
+    colors: &[ManaColor],
+    what: &str,
+) {
+    use ManaColor::{B, G, R, U};
+    check_nonland_mana(state, vehicle, colors, what);
+    for color in [U, B, R, G] {
+        check_payment(state, vehicle, color, colors.contains(&color), what);
+    }
+    if !colors.contains(&U) {
+        return;
+    }
+    for mut paid in [state.clone(), reload_mana_game(state)] {
+        let spells = [(); 2].map(|()| put(&mut paid, actor, "Brainstorm", Zone::Hand));
+        next(&mut paid);
+        let start = paid.engine.event_history.len();
+        cast(&mut paid, spells[0], &[]);
+        assert!(!castable(&mut paid, spells[1]), "{what}");
+        check_one_blue_tap(&paid, actor, vehicle, start);
+        settled_choosing_first(&mut paid);
+        assert_eq!(paid.objects.get(spells[0]).zone, Zone::Graveyard);
+    }
+}
+
+/// Katilda gives each Human creature mana of its colors. A crewed Dryad Arbor that is
+/// a blue and green Human pays {U} or {G} with that, as before #1519. Clarion
+/// Conqueror stops it, and it needs an untapped Arbor without summoning sickness.
+#[test]
+fn issue1519_a_crewed_dryad_arbor_pays_with_katildas_mana() {
+    use ManaColor::{G, U};
+    for actor in [P0, P1] {
+        let (state, arbor, _) = human_vehicle(actor, ARBOR);
+        let state = with_katilda(&state, actor);
+        check_katildas_mana(&state, actor, arbor, &[U, G], "Katilda");
+
+        let mut locked = state.clone();
+        let opponent = opponent_of(actor);
+        let conqueror = put(
+            &mut locked,
+            opponent,
+            "Clarion Conqueror",
+            Zone::Battlefield,
+        );
+        check_katildas_mana(&locked, actor, arbor, &[], "locked");
+        event::propose_and_commit(
+            &mut locked,
+            ProposedEvent::zone_change(conqueror, Zone::Graveyard),
+        );
+        settled(&mut locked);
+        check_katildas_mana(&locked, actor, arbor, &[U, G], "no lock any more");
+
+        let mut tapped = state.clone();
+        tapped.objects.get_mut(arbor).tapped = true;
+        check_katildas_mana(&tapped, actor, arbor, &[], "tapped");
+        let mut sick = state;
+        sick.objects.get_mut(arbor).summoning_sick = true;
+        check_katildas_mana(&sick, actor, arbor, &[], "summoning sick");
+    }
+}
+
+/// The Vehicle has nothing but Katilda's mana: no {G} of the Arbor and no {U} or {R}
+/// of a Volcanic Island, and none of Blood Moon's {R}. Without Katilda it has none at
+/// all. Blood Moon doesn't make it a Mountain, so Katilda's mana is there as well.
+#[test]
+fn issue1519_a_human_vehicle_has_only_katildas_mana() {
+    use ManaColor::{G, U};
+    for actor in [P0, P1] {
+        for (name, colors) in [(ARBOR, &[U, G][..]), ("Volcanic Island", &[U][..])] {
+            let (mut state, vehicle, _) = human_vehicle(actor, name);
+            for moon in [false, true] {
+                let what = format!("{name}, Blood Moon: {moon}");
+                if moon {
+                    cast_setter(&mut state, actor, MOON);
+                }
+                check_katildas_mana(&state, actor, vehicle, &[], &what);
+                let state = with_katilda(&state, actor);
+                check_katildas_mana(&state, actor, vehicle, colors, &what);
             }
         }
     }
@@ -2671,6 +2997,45 @@ fn issue1519_an_old_save_that_counts_on_the_mana_of_a_vehicle_stops() {
             let types = [Subtype::Island, Subtype::Mountain];
             let colors = [ManaColor::U, ManaColor::R];
             check_land(&mut loaded, volcanic, &types, &colors, "a land again");
+        }
+    }
+}
+
+/// Kiora's Dismissal is choosing its targets, and only Katilda's mana on a crewed
+/// Dryad Arbor can pay for it. The saved game has nothing about that payment, so the
+/// older version writes this position too. That comes from the code. No save of the
+/// older version was read. The answer counts at once after loading, and also when the
+/// game has looked at its decision first. The Vehicle pays once.
+#[test]
+fn issue1519_an_old_save_that_counts_on_katildas_mana_goes_on() {
+    for actor in [P0, P1] {
+        let (state, arbor, swift) = human_vehicle(actor, ARBOR);
+        let mut state = with_katilda(&state, actor);
+        let dismissal = put(&mut state, actor, "Kiora's Dismissal", Zone::Hand);
+        act(&mut state, Action::CastSpell(dismissal));
+        let target = Target::Object(swift);
+        match next(&mut state) {
+            Decision::ChooseTargets { legal_targets, .. } => assert_eq!(legal_targets, [target]),
+            other => panic!("expected the targets, got {other:?}"),
+        }
+        for at_once in [true, false] {
+            let mut loaded = reload_mana_game(&state);
+            let start = loaded.engine.event_history.len();
+            if !at_once {
+                next(&mut loaded);
+            }
+            engine::step(&mut loaded, Action::ChooseTarget(target)).unwrap();
+            if matches!(next(&mut loaded), Decision::ChooseTargets { .. }) {
+                act(&mut loaded, Action::FinishEffectSelection);
+            }
+            next(&mut loaded);
+            assert_eq!(loaded.stack.len(), 1);
+            assert!(loaded.objects.get(arbor).tapped);
+            check_one_blue_tap(&loaded, actor, arbor, start);
+            settled(&mut loaded);
+            assert_eq!(loaded.objects.get(swift).zone, Zone::Hand);
+            assert_eq!(loaded.objects.get(dismissal).zone, Zone::Graveyard);
+            assert!(engine::object_has_type(&loaded, arbor, CardType::Land));
         }
     }
 }

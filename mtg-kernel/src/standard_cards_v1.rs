@@ -3911,20 +3911,30 @@ pub(crate) fn has_basic_land_type(def: &CardDef) -> bool {
         })
 }
 
+/// Whether the land card `object` lost the mana of its own abilities with its land
+/// types (305.6). Swift Reconfiguration made it a Vehicle (205.1a). That is all the
+/// mana such a card has, and no other rule in `mana_abilities_active` but the lock
+/// is about one. Mana that an effect grants it isn't part of this. The card is
+/// asked first, because that is cheap and enough for every other permanent. A copy
+/// keeps its mana for now, see `shows_its_own_front`.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn mana_left_with_land_types(
+    state: &GameState,
+    object: ObjectId,
+    def: &CardDef,
+) -> bool {
+    has_basic_land_type(def)
+        && !crate::engine::object_has_type(state, object, CardType::Land)
+        && crate::eternal_legacy_e8a_v1::statics::shows_its_own_front(state, object)
+}
+
 /// Whether `object`'s mana abilities exist on the face it shows.
 pub(crate) fn mana_abilities_active(state: &GameState, object: ObjectId, def: &CardDef) -> bool {
     if activations_locked(state, object) {
         return false;
     }
-    // A land that Swift Reconfiguration made a Vehicle lost its land types
-    // (205.1a) and with them their mana (305.6). The card is asked first,
-    // because that is cheap and enough for every other permanent. A copy keeps
-    // its mana for now, see `shows_its_own_front`.
     #[cfg(feature = "eternal-fixtures")]
-    if has_basic_land_type(def)
-        && !crate::engine::object_has_type(state, object, CardType::Land)
-        && crate::eternal_legacy_e8a_v1::statics::shows_its_own_front(state, object)
-    {
+    if mana_left_with_land_types(state, object, def) {
         return false;
     }
     #[cfg(feature = "eternal-fixtures")]

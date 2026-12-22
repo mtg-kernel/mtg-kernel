@@ -209,6 +209,17 @@ pub(crate) fn takes_land_types(state: &GameState, object: ObjectId) -> bool {
                 || (may_be_another_card(state, object) && !lost_all_abilities(state, object))))
 }
 
+/// Whether `object` keeps the types that Navigator's Compass gave it as a land. A
+/// permanent that can be another card also keeps them if it shows a nonland card by
+/// now, unless it has no abilities. Saheeli makes a copy of Myr Enforcer a Dryad
+/// Arbor, for example. When the first copy ends, the game shows the permanent's own
+/// card, although it still is that Arbor (#1211). Urborg and Yavimaya don't need
+/// this, because they only look for a land card.
+pub(crate) fn keeps_compass_types(state: &GameState, object: ObjectId) -> bool {
+    takes_land_types(state, object)
+        || (may_be_another_card(state, object) && !lost_all_abilities(state, object))
+}
+
 /// Harbinger of the Seas and the moons (305.7: such a land loses its land
 /// types and all abilities from its rules text and has "{T}: Add {U}." or
 /// "{T}: Add {R}.") The removal's timestamp for a nonbasic land. Alpine
