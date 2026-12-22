@@ -78,6 +78,42 @@ fn after_cast_responses(history: &[CommittedEvent], cast: usize) -> usize {
     start
 }
 
+/// Whether the response attempt that `row` opens makes a single draw. A native
+/// draw records every attempt, those Quantum Riddler adds included.
+fn makes_one_draw(row: &CommittedEvent) -> bool {
+    !matches!(row, CommittedEvent::EternalOwnedDrawV1 { journal }
+        if matches!(journal.as_ref(), JournalV1::DrawAttemptV1 { .. }))
+}
+
+/// The end of the result at `at`. Elspeth, Storm Slayer makes 2^n Treasures of
+/// one: adjacent rows, each with its own token. Unless the whole creation is
+/// there, only the first row is the attempt's.
+fn token_batch_end(state: &GameState, history: &[CommittedEvent], at: usize) -> usize {
+    let CommittedEvent::CreateToken {
+        token_def,
+        controller,
+        ..
+    } = &history[at]
+    else {
+        return at + 1;
+    };
+    let doublers = crate::eternal_cube_c9c_v1::token_doubler_count_before(state, *controller, at);
+    let mut tokens = std::collections::BTreeSet::new();
+    u32::try_from(doublers)
+        .ok()
+        .and_then(|doublers| 1usize.checked_shl(doublers))
+        .and_then(|size| at.checked_add(size))
+        .filter(|&end| {
+            history.get(at..end).is_some_and(|batch| {
+                batch.iter().all(|row| {
+                    matches!(row, CommittedEvent::CreateToken { object, token_def: def, controller: owner, .. }
+                        if def == token_def && owner == controller && tokens.insert(*object))
+                })
+            })
+        })
+        .unwrap_or(at + 1)
+}
+
 /// Recover an unmarked prefix when loading a save written before per-attempt
 /// receipts. A previous choice offer identifies its site. The physical Peer
 /// and Decree are single-instruction spells with an independently recorded cast.
@@ -322,12 +358,16 @@ pub(crate) fn visit_attempts(
     };
     // The next result belongs to a response's open attempt. Walking back over
     // results can stop right after the charge that owns the first of them.
-    let mut responding = boundary
+    let opener = boundary
         .checked_sub(1)
-        .and_then(|at| response_attempt(&history[at]))
-        == Some(true);
+        .map(|at| &history[at])
+        .filter(|row| response_attempt(row) == Some(true));
+    let mut responding = opener.is_some();
+    let mut one_draw = opener.is_some_and(makes_one_draw);
     // The last result, with any Riddler extras after it, was a response's.
     let mut responded = false;
+    // Where the tokens of a response's last result end.
+    let mut batch_end = 0;
     let mut start = None;
     let mut turn_attempts = None;
     let mut answered = false;
@@ -336,9 +376,13 @@ pub(crate) fn visit_attempts(
     let mut mill = None;
     let mut milled = 0usize;
     for (at, row) in history.iter().enumerate().skip(boundary) {
+        if at < batch_end {
+            continue;
+        }
         if let Some(opens) = response_attempt(row) {
             responding = opens;
             if opens {
+                one_draw = makes_one_draw(row);
                 mill = None;
                 milled = 0;
             }
@@ -419,7 +463,7 @@ pub(crate) fn visit_attempts(
                 if ordinary && extra_results > 0 {
                     extra_results -= 1;
                 } else {
-                    extra_results = if ordinary {
+                    extra_results = if ordinary && !(responding && one_draw) {
                         super::super::initial_hand_len(state, drawer, at).map_or(0, |hand| {
                             event::draw_instruction_extra_at_hand_size(state, drawer, 1, hand)
                         })
@@ -433,6 +477,9 @@ pub(crate) fn visit_attempts(
                         start.get_or_insert(at);
                         count += 1;
                     }
+                }
+                if responded {
+                    batch_end = token_batch_end(state, history, at);
                 }
             }
             answered = false;
