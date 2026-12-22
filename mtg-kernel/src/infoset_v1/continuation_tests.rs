@@ -1698,9 +1698,14 @@ mod departed {
 
     /// `me` starts and has cast Lightning Bolt and Sage of the Skies: the
     /// game with an empty stack, the decklists, the original Sage and its
-    /// token, both in play. The opponent holds `theirs` and has priority.
-    fn sage_answered(me: PlayerId, theirs: &[&str]) -> (GameState, [Vec<u16>; 2], [ObjectId; 2]) {
-        let mine = ["Lightning Bolt", SAGE, "Island", "Mountain", "Island"];
+    /// token, both in play. `me` holds `card`. The opponent holds `theirs`
+    /// and has priority.
+    fn sage_answered(
+        me: PlayerId,
+        card: &str,
+        theirs: &[&str],
+    ) -> (GameState, [Vec<u16>; 2], [ObjectId; 2]) {
+        let mine = ["Lightning Bolt", SAGE, card, "Mountain", "Island"];
         let (mut state, lists) = game(me, &mine, theirs);
         float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
         let sage = hand_card(&state, me, card_id_by_name(SAGE).unwrap());
@@ -1711,33 +1716,48 @@ mod departed {
         (state, lists, [sage, token])
     }
 
-    /// The opponent aims Lightning Bolt at the Sage token and then answers it
-    /// with `response`, which puts the token into `zone`. It ceases there,
-    /// and the Bolt still names it until it finds its target gone.
-    fn check_departed_target(response: &str, mana: &[(ManaColor, u8)], zone: Zone) {
+    /// The opponent aims Lightning Bolt at the Sage token and then answers it:
+    /// Snap returns the token to a hand, or Unexpectedly Absent puts it into
+    /// a library. It ceases there, and the Bolt still names it until it finds
+    /// its target gone. Returns the original Sage and the Bolt.
+    fn departed_target(
+        me: PlayerId,
+        card: &str,
+        zone: Zone,
+    ) -> (GameState, [Vec<u16>; 2], [ObjectId; 2]) {
+        let (response, mana) = match zone {
+            Zone::Hand => ("Snap", vec![(ManaColor::U, 1), (ManaColor::C, 1)]),
+            _ => ("Unexpectedly Absent", vec![(ManaColor::W, 2)]),
+        };
+        let opponent = me.opponent();
+        let theirs = ["Lightning Bolt", response, "Counterspell"];
+        let (mut state, lists, [sage, token]) = sage_answered(me, card, &theirs);
+        let aim = Target::Object(token);
+        let red = [(ManaColor::R, 1)];
+        let bolt = cast(&mut state, opponent, "Lightning Bolt", &red, aim);
+        cast(&mut state, opponent, response, &mana, aim);
+        if state.engine.pending_cast.is_some() {
+            // Unexpectedly Absent asks for X.
+            act(&mut state, Action::ChooseEffectOption(0)).unwrap();
+            advance_until_decision(&mut state);
+        }
+        assert_eq!(state.stack.len(), 2, "{response}");
+        // The opponent keeps a response, so that no pass is forced later.
+        float(&mut state, opponent, &[(ManaColor::U, 2)]);
+        pass(&mut state, 2);
+        assert_eq!(state.objects.get(token).zone, zone);
+        assert!(ceased_copy_v1(&state, token));
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, bolt);
+        assert_eq!(state.stack[0].targets, [aim]);
+        (state, lists, [sage, bolt])
+    }
+
+    /// The position right after the token ceased, and after the Bolt.
+    fn check_departed_target(zone: Zone) {
         for me in [PlayerId::P0, PlayerId::P1] {
-            let opponent = me.opponent();
-            let theirs = ["Lightning Bolt", response, "Counterspell"];
-            let (mut state, lists, [sage, token]) = sage_answered(me, &theirs);
-            let aim = Target::Object(token);
-            let red = [(ManaColor::R, 1)];
-            let bolt = cast(&mut state, opponent, "Lightning Bolt", &red, aim);
-            cast(&mut state, opponent, response, mana, aim);
-            if state.engine.pending_cast.is_some() {
-                // Unexpectedly Absent asks for X.
-                act(&mut state, Action::ChooseEffectOption(0)).unwrap();
-                advance_until_decision(&mut state);
-            }
-            assert_eq!(state.stack.len(), 2, "{response}");
-            // The opponent keeps a response, so that no pass is forced later.
-            float(&mut state, opponent, &[(ManaColor::U, 2)]);
-            pass(&mut state, 2);
-            assert_eq!(state.objects.get(token).zone, zone);
-            assert!(ceased_copy_v1(&state, token));
-            assert_eq!(state.stack.len(), 1);
-            assert_eq!(state.stack[0].source, bolt);
-            assert_eq!(state.stack[0].targets, [aim]);
-            let label = format!("{response}, {me:?}");
+            let (mut state, lists, [sage, bolt]) = departed_target(me, "Island", zone);
+            let label = format!("{zone:?}, {me:?}");
             check(&state, &lists, &label, Next::Settle);
             let mut hidden = state.clone();
             put(&mut hidden, sage, Zone::Hand);
@@ -1751,14 +1771,51 @@ mod departed {
 
     #[test]
     fn issue1585_a_waiting_spell_still_names_a_token_that_ceased_in_a_hand() {
-        let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
-        check_departed_target("Snap", &mana, Zone::Hand);
+        check_departed_target(Zone::Hand);
     }
 
     #[test]
     fn issue1585_a_waiting_spell_still_names_a_token_that_ceased_in_a_library() {
-        let mana = [(ManaColor::W, 2)];
-        check_departed_target("Unexpectedly Absent", &mana, Zone::Library);
+        check_departed_target(Zone::Library);
+    }
+
+    /// The game goes on above the Bolt after the token ceased: its owner
+    /// casts Accumulated Knowledge and draws a card from the library.
+    fn check_departed_target_later(zone: Zone) {
+        const KNOWLEDGE: &str = "Accumulated Knowledge";
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists, [_, bolt]) = departed_target(me, KNOWLEDGE, zone);
+            let waiting = |state: &GameState| -> Vec<ObjectId> {
+                state.stack.iter().map(|row| row.source).collect()
+            };
+            float(&mut state, me, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+            let knowledge = hand_card(&state, me, card_id_by_name(KNOWLEDGE).unwrap());
+            act(&mut state, Action::CastSpell(knowledge)).unwrap();
+            advance_until_decision(&mut state);
+            assert_eq!(waiting(&state), [bolt, knowledge]);
+            let label = format!("{zone:?}, {me:?}, a spell was cast");
+            check(&state, &lists, &label, Next::Settle);
+            pass(&mut state, 2);
+            assert_eq!(waiting(&state), [bolt]);
+            assert_eq!(state.players[me.index()].hand.len(), 1);
+            assert_eq!(state.players[me.index()].library.len(), 1);
+            let label = format!("{zone:?}, {me:?}, a card was drawn");
+            check(&state, &lists, &label, Next::Settle);
+            pass_until_stack_empty(&mut state);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+            check(&state, &lists, &label, Next::Priority);
+            copies_are_gone(&state, &lists, &[], &label);
+        }
+    }
+
+    #[test]
+    fn issue1585_a_token_that_ceased_in_a_hand_stays_named_while_play_goes_on() {
+        check_departed_target_later(Zone::Hand);
+    }
+
+    #[test]
+    fn issue1585_a_token_that_ceased_in_a_library_stays_named_while_play_goes_on() {
+        check_departed_target_later(Zone::Library);
     }
 
     /// Snap returns a Sage of the Skies token: the one the copied spell
@@ -1773,7 +1830,7 @@ mod departed {
             for was_a_spell in [true, false] {
                 let opponent = me.opponent();
                 let theirs = ["Snap", "Lightning Bolt", "Island"];
-                let (mut state, lists, [_, copied]) = sage_answered(me, &theirs);
+                let (mut state, lists, [_, copied]) = sage_answered(me, "Island", &theirs);
                 let token = if was_a_spell {
                     copied
                 } else {
