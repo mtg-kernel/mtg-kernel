@@ -915,6 +915,57 @@ fn producer_copies_export_through_damage() {
     }
 }
 
+/// #1646: `me` sacrifices a token copy of Mishra's Foundry for Troublemaker
+/// Ouphe's bargain. The token was only a land and left the game. An export
+/// links the record of its creation to a placeholder, and the Ouphe still
+/// resolves. In the eternal catalog bargain asks for no proof.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1646_a_token_land_paid_for_bargain_exports_and_resumes() {
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[me.index()] = ["Mishra's Foundry", "Troublemaker Ouphe", "Island"]
+            .map(id)
+            .to_vec();
+        lists[me.opponent().index()] = ["Lightning Bolt", "Burst Lightning", "Island"]
+            .map(id)
+            .to_vec();
+        let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+        let foundry = hand_card(&state, me, id("Mishra's Foundry"));
+        let entry = ProposedEvent::zone_change(foundry, Zone::Battlefield);
+        propose_and_commit(&mut state, entry);
+        let token = crate::standard_cards_v1::create_token_copy(&mut state, foundry, me).unwrap();
+        float(&mut state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        advance_until_decision(&mut state);
+        // The menu lists what can pay, so the token must still be known here.
+        check(&state, &lists, "the token waits", Next::Priority);
+        let ouphe = hand_card(&state, me, id("Troublemaker Ouphe"));
+        act(&mut state, Action::CastSpell(ouphe)).unwrap();
+        loop {
+            let action = match advance_until_decision(&mut state) {
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert_eq!(candidates, [token]);
+                    Action::ChooseCostTarget(token)
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision: {other:?}"),
+            };
+            act(&mut state, action).unwrap();
+        }
+        assert!(!state.players[me.index()].graveyard.contains(&token));
+        assert_eq!(state.stack[0].v4.paid_cost_refs[0].object, token);
+        // The opponent keeps a response, so that their pass isn't forced.
+        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+        act(&mut state, Action::Pass).unwrap();
+        advance_until_decision(&mut state);
+        assert_eq!(state.priority_player, me.opponent());
+        assert_eq!(state.stack.len(), 1);
+        check(&state, &lists, "the Ouphe resolves", Next::Priority);
+    }
+}
+
 /// Copies and tokens whose original has moved on, or that are gone
 /// themselves.
 #[cfg(feature = "eternal-fixtures")]

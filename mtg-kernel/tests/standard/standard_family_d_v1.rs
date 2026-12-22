@@ -2258,13 +2258,20 @@ fn check_changed_payments(state: &GameState, spell: usize, needs_stats: bool) {
 /// P0's Assimilation Aegis exiles P1's Yotian Frontliner and is attached to
 /// P0's Monastery Swiftspear, which becomes a copy of that artifact creature.
 fn swiftspear_as_an_artifact(state: &mut GameState) -> ObjectId {
-    let frontliner = put(state, PlayerId::P1, "Yotian Frontliner", Zone::Battlefield);
     let swiftspear = put(
         state,
         PlayerId::P0,
         "Monastery Swiftspear",
         Zone::Battlefield,
     );
+    aegis_makes_a_frontliner(state, swiftspear);
+    swiftspear
+}
+
+/// P0's Assimilation Aegis exiles P1's Yotian Frontliner and is attached to
+/// P0's `host`, which becomes a copy of that artifact creature.
+fn aegis_makes_a_frontliner(state: &mut GameState, host: ObjectId) {
+    let frontliner = put(state, PlayerId::P1, "Yotian Frontliner", Zone::Battlefield);
     let aegis = put(state, PlayerId::P0, "Assimilation Aegis", Zone::Hand);
     add_mana(state, PlayerId::P0, &[ManaColor::W, ManaColor::U], 1);
     assert!(castable(state, aegis));
@@ -2274,9 +2281,8 @@ fn swiftspear_as_an_artifact(state: &mut GameState) -> ObjectId {
     add_mana(state, PlayerId::P0, &[], 2);
     next(state);
     crate::issue_v1::step(state, Action::ActivateAbility(aegis, 0)).unwrap();
-    choose_once(state, swiftspear);
-    assert_eq!(state.objects.get(swiftspear).name, "Yotian Frontliner");
-    swiftspear
+    choose_once(state, host);
+    assert_eq!(state.objects.get(host).name, "Yotian Frontliner");
 }
 
 /// Resolves the stack and chooses `target` for the one targeted ability.
@@ -3679,8 +3685,9 @@ fn issue1646_only_an_offered_permanent_pays_beside_a_token_copy() {
 /// The Reflection copies an animated Mishra's Foundry. The token is only a
 /// land, so nothing but being a token makes it a payment for bargain. After the
 /// sacrifice its card shows none of that. A save that says a nontoken land was
-/// sacrificed is still refused, except in the eternal catalog, where any
-/// permanent may have been an artifact.
+/// sacrificed is still refused, also if it marks that land as a token and the
+/// real one was the same card. In the eternal catalog any permanent may have
+/// been an artifact, so nothing is refused there.
 #[test]
 fn issue1646_a_token_that_is_only_a_land_pays_for_bargain() {
     let mut state = ready();
@@ -3697,6 +3704,17 @@ fn issue1646_a_token_that_is_only_a_land_pays_for_bargain() {
         let [_, mut nontoken] = live_and_reloaded(state.clone());
         nontoken.objects.get_mut(copy).v4.is_token = false;
         assert!(halts(nontoken));
+        let [_, mut other] = live_and_reloaded(state.clone());
+        let marked = put(
+            &mut other,
+            PlayerId::P0,
+            "Mishra's Foundry",
+            Zone::Graveyard,
+        );
+        other.objects.get_mut(marked).v4.is_token = true;
+        other.objects.get_mut(marked).zone_change_count = 1;
+        other.stack[0].v4.paid_cost_refs[0].object = marked;
+        assert!(halts(other));
     }
     ouphe_exiles(state, furnace);
 }
@@ -3712,19 +3730,74 @@ fn issue1646_an_unmarked_token_is_still_refused() {
         "Fable Goblin Shaman Token",
         Zone::Battlefield,
     );
+    assert!(!bargain_stops(state.clone()), "as it should be");
+    state.objects.get_mut(goblin).v4.is_token = false;
+    assert!(bargain_stops(state));
+}
+
+/// Whether the game stops as P0 casts Troublemaker Ouphe.
+fn bargain_stops(mut state: GameState) -> bool {
     let ouphe = put(&mut state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
     add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 1);
-    assert!(castable(&mut state.clone(), ouphe), "as it should be");
-    state.objects.get_mut(goblin).v4.is_token = false;
     let offered = matches!(
         engine::advance_until_decision(&mut state),
         Decision::CastSpellOrPass { castable_spells, .. } if castable_spells.contains(&ouphe)
     );
-    let stopped = !offered
+    !offered
         || crate::issue_v1::step(&mut state, Action::CastSpell(ouphe)).is_err()
         || matches!(
             engine::advance_until_decision(&mut state),
             Decision::Halted { .. }
+        )
+}
+
+/// An ordinary card that a save marks as a token was never created as one. It
+/// is still refused, also beside a real token copy of the same card.
+#[test]
+fn issue1646_a_card_only_marked_as_a_token_is_still_refused() {
+    for beside_a_copy in [false, true] {
+        let mut state = ready();
+        let elves = put(
+            &mut state,
+            PlayerId::P0,
+            "Llanowar Elves",
+            Zone::Battlefield,
         );
-    assert!(stopped);
+        if beside_a_copy {
+            copied_by_the_reflection(&mut state, elves);
+        }
+        for state in live_and_reloaded(state) {
+            assert!(!bargain_stops(state.clone()), "as it should be");
+            let mut marked = state;
+            marked.objects.get_mut(elves).v4.is_token = true;
+            assert!(bargain_stops(marked));
+        }
+    }
+}
+
+/// Assimilation Aegis makes the token show another card than the one it was
+/// created as. It is still that token.
+#[test]
+fn issue1646_a_token_copy_that_became_another_copy_pays_both_costs() {
+    let mut state = ready();
+    let elves = put(
+        &mut state,
+        PlayerId::P0,
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    let copy = copied_by_the_reflection(&mut state, elves);
+    aegis_makes_a_frontliner(&mut state, copy);
+    let token = state.objects.get(copy);
+    assert!(token.v4.is_token);
+    assert!(!CARD_DEFS[usize::from(token.card_def)].is_token);
+    for mut state in live_and_reloaded(state) {
+        let mut bargain = state.clone();
+        let furnace = bargain_for_an_ouphe(&mut bargain, copy);
+        ouphe_exiles(bargain, furnace);
+        let (burst, counter) = burn_to_counter(&mut state);
+        let target = Some(burst);
+        cast_with_optional_cost(&mut state, counter, target, Some(copy), &[elves, copy]);
+        casualty_copies(state, burst);
+    }
 }

@@ -14981,7 +14981,8 @@ fn bargain_candidates(
         let is_token = if def.name == crate::eternal_vintage_v1::ANONYMOUS_METAMORPH {
             crate::eternal_vintage_v1::anonymous_copy_is_token(state, object_id)
         } else {
-            def.is_token
+            // A token copy shows the card it copies (#1646).
+            def.is_token || became_token(state, object_id)
         };
         #[cfg(feature = "popular-202612-fixtures")]
         let is_token = is_token || crate::popular_w04_v1::copy_loyalty(state, object_id).is_some();
@@ -15301,12 +15302,14 @@ fn validate_optional_additional_paid_refs(
             // been an artifact then: Liquimetal Coating makes one an artifact
             // (wave S1b) and Mycosynth Lattice every one (wave S1f), also a
             // face-down one that hides any card. The game keeps no record of
-            // that. Elsewhere only a creature can have become an artifact.
+            // that. Elsewhere only a creature can have become an artifact. A
+            // token copy shows the card it copied (#1646).
             let eligible = def.is_token
                 || either_face_has_type(def, CardType::Artifact)
                 || either_face_has_type(def, CardType::Enchantment)
                 || cfg!(feature = "eternal-fixtures")
-                || left_as_creature(state, paid);
+                || left_as_creature(state, paid)
+                || paid_with_token(state, paid);
             if paid.controller != controller
                 || !sacrifice_destination(paid.zone)
                 || paid.visible_to_mask != 0b11
@@ -15357,6 +15360,51 @@ fn left_as_creature(state: &GameState, paid: &PaidCostRefV4) -> bool {
                 live.zone == Zone::Command && live.zone_change_count == left.zone_change_count
             })
     })
+}
+
+/// Every token the game created: the object, and the card it was created as.
+fn created_tokens(state: &GameState) -> impl Iterator<Item = (ObjectId, u16)> + '_ {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[crate::event_history_v1::EventKindV1::CreateToken])
+        .filter_map(|(_, event)| match event {
+            CommittedEvent::CreateToken {
+                object, token_def, ..
+            } => Some((*object, *token_def)),
+            _ => None,
+        })
+}
+
+/// Whether the game made `object` the token it is marked as: it was created
+/// as one, or it entered as the copy of a permanent spell (707.10f), whose
+/// origin still holds. The mark alone proves nothing.
+fn became_token(state: &GameState, object: ObjectId) -> bool {
+    state.objects.try_get(object).is_some_and(|live| {
+        live.v4.is_token
+            && (created_tokens(state).any(|(token, _)| token == object)
+                || live.spell_copy_origin.is_some_and(|origin| {
+                    authenticate_resolved_permanent_copy(state, object, origin).is_ok()
+                }))
+    })
+}
+
+/// Whether the permanent sacrificed for `paid` was created as a token. An
+/// exported game can't link that record to it any more. The record names a
+/// placeholder instead, but still says which card the token was created as.
+fn paid_with_token(state: &GameState, paid: &PaidCostRefV4) -> bool {
+    let marked = |object: ObjectId| {
+        let live = state.objects.try_get(object);
+        live.is_some_and(|live| live.v4.is_token)
+    };
+    let placeholder = |object: ObjectId| {
+        let live = state.objects.try_get(object);
+        live.is_some_and(|live| live.zone == Zone::Command && live.zone_change_count == 0)
+    };
+    marked(paid.object)
+        && created_tokens(state).any(|(token, created_as)| {
+            token == paid.object || (created_as == paid.card_def && placeholder(token))
+        })
 }
 
 /// Whether either face of `def` has `card_type`.

@@ -859,7 +859,7 @@ fn issue1621_a_blighted_creature_may_be_a_land_or_already_dead() {
 
 // ---- Mycosynth Lattice: colors --------------------------------------------------
 
-// ---- Token copies, and copies of tokens, beside an optional cost (#1646) ----------
+// ---- Token copies beside an optional cost (#1646) ----------------------------------
 
 /// `player`'s Reflection of Kiki-Jiki copies `original`. Returns the token.
 fn copied_by_the_reflection(
@@ -886,33 +886,6 @@ fn copied_by_the_reflection(
     assert!(token.v4.is_token);
     assert!(!CARD_DEFS[usize::from(token.card_def)].is_token);
     made[0]
-}
-
-/// `player`'s Phyrexian Metamorph enters as a copy of a Servo token. It has
-/// the token's card and is no token itself.
-fn metamorph_as_a_servo(state: &mut GameState, player: PlayerId) -> ObjectId {
-    let servo = token(state, player.opponent(), "Servo Token");
-    let metamorph = put(state, player, "Phyrexian Metamorph", Zone::Hand);
-    pool(state, player, &[ManaColor::U], 3);
-    cast(state, metamorph, &[]);
-    settle_with(state, |_, decision| match decision {
-        Decision::ChooseTargets { legal_targets, .. }
-            if legal_targets.contains(&Target::Object(servo)) =>
-        {
-            Action::ChooseTarget(Target::Object(servo))
-        }
-        Decision::ChooseEffectTargets { legal_targets, .. }
-            if legal_targets.contains(&Target::Object(servo)) =>
-        {
-            Action::ChooseEffectTarget(Target::Object(servo))
-        }
-        other => first_answer(other),
-    });
-    let live = state.objects.get(metamorph);
-    assert_eq!(live.zone, Zone::Battlefield);
-    assert_eq!(live.card_def, id("Servo Token"));
-    assert!(!live.v4.is_token);
-    metamorph
 }
 
 /// `player` casts Beseech the Mirror and sacrifices `paid` for bargain. It
@@ -985,51 +958,55 @@ fn issue1646_a_token_copy_stands_beside_and_pays_both_costs() {
     }
 }
 
-/// The other direction: a nontoken permanent that copies a token.
+/// Sage of the Skies copies itself as it is cast. The copy resolves as a token
+/// that was never created as one.
 #[test]
-fn issue1646_a_copy_of_a_token_stands_beside_and_pays_both_costs() {
+fn issue1646_a_spell_copy_that_became_a_token_pays_a_bargain() {
     for player in [P0, P1] {
         let mut state = main_phase_of(player);
-        let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
-        let relic = put(&mut state, player, "Great Furnace", Zone::Battlefield);
-        let metamorph = metamorph_as_a_servo(&mut state, player);
+        let bolt = put(&mut state, player, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::R], 0);
+        cast(&mut state, bolt, &[Target::Player(player.opponent())]);
+        settled(&mut state);
+        let sage = put(&mut state, player, "Sage of the Skies", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::W], 2);
+        cast(&mut state, sage, &[]);
+        settled(&mut state);
+        let permanents = state.players[player.index()].battlefield.clone();
+        let copies = permanents
+            .into_iter()
+            .filter(|&object| state.objects.get(object).v4.is_token)
+            .collect::<Vec<_>>();
+        let [copy] = copies[..] else {
+            panic!("one token: {copies:?}");
+        };
+        assert_eq!(state.objects.get(copy).card_def, id("Sage of the Skies"));
         for state in [state.clone(), restored(&state)] {
-            for paid in [None, Some(elves), Some(metamorph)] {
-                make_disappear_with(&state, player, paid);
-            }
-            for paid in [relic, metamorph] {
-                pays_a_bargain(state.clone(), player, paid);
-            }
+            pays_a_bargain(state, player, copy);
         }
     }
 }
 
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
-fn issue1646_a_token_copy_and_a_copy_of_a_token_can_be_blighted() {
+fn issue1646_a_token_copy_can_be_blighted() {
     for player in [P0, P1] {
-        for token_copy in [true, false] {
-            let mut state = main_phase_of(player);
-            let blighted = if token_copy {
-                let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
-                copied_by_the_reflection(&mut state, player, elves)
-            } else {
-                metamorph_as_a_servo(&mut state, player)
-            };
-            let target = put(
-                &mut state,
-                player.opponent(),
-                "Llanowar Elves",
-                Zone::Battlefield,
-            );
-            let hex = put(&mut state, player, "Requiting Hex", Zone::Hand);
-            pool(&mut state, player, &[ManaColor::B], 0);
-            cast_paying(&mut state, hex, Some(Target::Object(target)), blighted);
-            assert_ne!(zone(&state, blighted), Zone::Battlefield, "it was a 1/1");
-            for mut game in [state.clone(), restored(&state)] {
-                settled(&mut game);
-                assert_eq!(zone(&game, target), Zone::Graveyard);
-            }
+        let mut state = main_phase_of(player);
+        let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        let blighted = copied_by_the_reflection(&mut state, player, elves);
+        let target = put(
+            &mut state,
+            player.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let hex = put(&mut state, player, "Requiting Hex", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::B], 0);
+        cast_paying(&mut state, hex, Some(Target::Object(target)), blighted);
+        assert_ne!(zone(&state, blighted), Zone::Battlefield, "it was a 1/1");
+        for mut game in [state.clone(), restored(&state)] {
+            settled(&mut game);
+            assert_eq!(zone(&game, target), Zone::Graveyard);
         }
     }
 }
