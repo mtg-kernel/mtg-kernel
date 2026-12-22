@@ -228,7 +228,7 @@ The stages are `configure`, `reset`, `menu`, `score`, `draw`, `step`, `terminal`
 ### 5.4 What the program checks itself
 
 - **After the reset:** the values in `opening` (section 7.4), and both counters are zero. If the first response is an ending, it meets every rule of section 7.1 for endings.
-- **At each decision:** its numbers fit section 7.1, and the menu's length is its width and at least 1. `shown` is null, or it has as many actions as `menu` and differs from it. Scoring did not change the open decision. If scoring gave a result, it has one score per action, the policy's own choice is less than the width, and `pairs` has an even length. Each stream moved by exactly the words that section 5.2 allows. `pregame_decisions` and `first_turn` fit all menus so far, this one included, by the rule in section 7.4.
+- **At each decision:** its numbers fit section 7.1, and the menu's length is its width and at least 1. `shown` is null, or it has as many actions as `menu` and differs from it. Scoring did not change the open decision. If scoring gave a result, it has one score per action, the policy's own choice is less than the width, and `pairs` has an even length. For every reference in `menu` and `shown` (section 7.5) there is an object with its `arena_id`. That object's `zone_change_count` is not lower than the reference's, and if the two are equal, the kernel has a name for the object's card. This is checked before a choice is drawn. Each stream moved by exactly the words that section 5.2 allows. `pregame_decisions` and `first_turn` fit all menus so far, this one included, by the rule in section 7.4.
 - **After each step, before the choice is confirmed:** the counters. The session's current response is the reply it gave. An ending carries the same counters and meets every rule of section 7.1 for endings. `pregame_decisions` and `first_turn` fit the menus, where the submitted choice counts as the next ledger row. At a natural end both are set.
 - **After a step error:** the counters, `pregame_decisions` and `first_turn` did not change. The session has no ending, or a `halted` one that meets the rules of section 7.1.
 
@@ -372,11 +372,13 @@ A **reference** is any object inside an action that has exactly these six keys: 
 | `occurrence` | 0, 1, 2 and so on within this action of `menu`, and from 0 again within this action of `shown` |
 | `id`, `arena_id`, `zone_change_count`, `zone`, `owner`, `controller` | From the reference. `id` is its `card_db_id` |
 | `name` | The kernel's name for `id`, or null if it has none |
-| `live_name` | The name of the live object with this `arena_id` and `zone_change_count`, or null if there is none |
+| `live_name` | If the object with this `arena_id` still has this `zone_change_count`: the kernel's name for that object's card. Null if its count is higher |
 
-The program looks names up while the decision is open. `cards` is every `name` and `live_name` in `refs`, ascending, each once.
+The program looks names up while the decision is open. `cards` is every `name` and `live_name` in `refs` that is not null, ascending, each once.
 
-`cards_complete` is true only if `menu` is not null and no `name` or `live_name` is null. A menu without references is complete, with an empty `cards`. If a lookup fails, keep what was found and set it to false. Only then may `refs` be shorter: it is the beginning of the full list. `cards_complete` may be false for a list that is whole, but never true for one that is not.
+A null `live_name` is ordinary: the object has left since, such as a creature that died or a spell that resolved. The row keeps the null. It never stands for a failed lookup: no such object, a lower count or a card without a name is a `broken_check` (section 5.4). `live_name` is the name of the card, which can differ from the name the object shows, for example after it has transformed. If the card was a copy or face down when it left, `name` alone does not say which card it was.
+
+`cards_complete` is true only if `menu` is not null and no `name` is null. A menu without references is complete, with an empty `cards`. A lookup that finds a higher count has not failed. If a lookup fails, keep what was found and set it to false. Only then may `refs` be shorter: it is the beginning of the full list. `cards_complete` may be false for a list that is whole, but never true for one that is not.
 
 ### 7.6 The last action
 
@@ -412,13 +414,13 @@ The given digest is the one that was recorded for the permit. `VERDICT` must not
 - **Draws:** let `n` be the number of ledger rows. The uniform stream has `n` draws, or `n + 1` if a choice was drawn and not confirmed. Each policy stream has one draw per ledger row of its seat, and one more for the acting seat if the open decision was scored. In a `refusal_other` that one word may or may not be used.
 - **Class:** `stage`, `ending`, `choices`, `counters` and the described decision fit the class. For the three `terminal` classes `error` equals the ending's reason. In a refusal by the policy all three choices are null. In a `step_error` only `confirmed` is null. The last ledger row's `reply` is `terminal` in a `natural`, `terminal_limit` or `terminal_halted` game, either of the two in a `panic`, and `decision` in every other class. In all earlier rows it is `decision`.
 - **A panic or a failed check:** a `panic` or `broken_check` records what the program saw at that moment, and it always makes the run void. So only the types of these values are checked, and no other rule of this section applies to them: `opening` and `ending`; `decision`, `menu`, `shown`, `input_digest` and `choices.drawn` of its open decision; `end` and `draws` of its streams. `submitted` is null or equal to `drawn`, and `confirmed` is null. `refs`, `cards` and `cards_complete` still have to fit its menus.
-- **Cards:** it rebuilds `refs`, `cards` and both last actions from the menus. `cards_complete` must be false if `menu` is null, if `refs` is not whole, or if it has a null `name` or `live_name`. It may be false in any other case too. `name` must equal the card ID file's name for every ID that file has. For other IDs, and for `live_name`, only the type can be checked. In a `terminal_limit` or `terminal_halted` game the source of `last_applied` has the same `name` and `live_name` as the `source` reference of that action in `refs`, if `refs` holds it.
+- **Cards:** it rebuilds `refs`, `cards` and both last actions from the menus. `cards_complete` must be false if `menu` is null, if `refs` is not whole, or if it has a null `name`. A null `live_name` alone does not make it false. It may be false in any other case too. `name` must equal the card ID file's name for every ID that file has. For other IDs, and for `live_name`, only the type can be checked. In a `terminal_limit` or `terminal_halted` game the source of `last_applied` has the same `name` and `live_name` as the `source` reference of that action in `refs`, if `refs` holds it.
 - **Screens and repeats:** all screens have the same bytes in the four files that depend only on the inputs. Each repeat has the same `start_checks.json`, and its rows equal the rows of index 0 in the screens.
 
 ### 8.2 The result
 
 - **`refused`**: any check failed. Exit code 2.
-- **`void`**: the evidence is sound, but a game's class is `void` in the rules, or a stopped game has `cards_complete` false, an `unknown` last action, or a last action whose source has a null `name` or a null `live_name`. A class without a menu always has `cards_complete` false, so it always makes the run void. Exit code 3.
+- **`void`**: the evidence is sound, but a game's class is `void` in the rules, or a stopped game has `cards_complete` false, an `unknown` last action, or a last action whose source has a null `name`. A class without a menu always has `cards_complete` false, so it always makes the run void. Exit code 3.
 - **`clean`**: neither. Exit code 0.
 
 A run can have several reasons. List them all as far as the files can be read. A refusal is reported before a void.
@@ -439,9 +441,9 @@ A run can have several reasons. List them all as far as the files can be read. A
 | `names` | In `survey` mode with a `clean` result, an object with one entry for each of `name_fields`, else null |
 | `zero_stops` | In `confirmation` mode with a `clean` result, whether no game stopped, else null |
 
-An entry in `names` is an array of `{name, on_list, games}`, ascending by name. `games` is the seeds of the stopped games that name the card in that field, ascending. `on_list` says whether the name is on the card list. For the two last-action fields, both `name` and `live_name` of the source count.
+An entry in `names` is an array of `{name, on_list, games}`, ascending by name. `games` is the seeds of the stopped games that name the card in that field, ascending. `on_list` says whether the name is on the card list. For the two last-action fields, both `name` and `live_name` of the source count, a null `live_name` not.
 
-Codes for a refusal: `digest`, `format`, `file_set`, `exit`, `lock`, `mismatch` (runs that do not belong together), `count`, `row_order`, `game`, `ledger`, `stream`, `class`, `cards`, `last_action`, `screen_differs`, `repeat_differs`, `width`. Codes for a void: `void_class`, `cards_incomplete` (also for a null `name` or `live_name` in a last action), `last_unknown`.
+Codes for a refusal: `digest`, `format`, `file_set`, `exit`, `lock`, `mismatch` (runs that do not belong together), `count`, `row_order`, `game`, `ledger`, `stream`, `class`, `cards`, `last_action`, `screen_differs`, `repeat_differs`, `width`. Codes for a void: `void_class`, `cards_incomplete` (also for a null `name` in a last action), `last_unknown`.
 
 ## 9. The rebuild
 
