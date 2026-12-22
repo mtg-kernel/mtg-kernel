@@ -43,7 +43,7 @@ use mtg_kernel::cube_read_plan_v1::{
     SupervisedPodOutcome, UniformSeatFactory, READ_PLAN_SCHEMA,
 };
 use mtg_kernel::cube_seat_v1::{
-    canonical_deck, run_seat_draft, AttemptOutcome, AttemptSpec, DecisionKind, GamePilot,
+    canonical_deck, run_seat_draft, AttemptOutcome, AttemptSpec, DecisionKind, GamePilot, HandRule,
     PassDirection, PickOutcome, SeatBuilder, SeatError, SeatPickView, SeatPicker,
     StatedSeatBuilder, UniformFourStepBuilder, UniformPilot, UniformSeatPicker, LEARNED_SAMPLER_ID,
     M4_INTERFACES_VERSION, UNIFORM_SAMPLER_ID,
@@ -106,6 +106,10 @@ impl ScriptedPilot {
 }
 
 impl GamePilot for ScriptedPilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
         if let Some((end, src)) = self.halt_by_episode_env.get(&(spec.episode, spec.env_seed)) {
             return AttemptOutcome {
@@ -771,6 +775,10 @@ fn acceptance_6_synthetic_halt() {
     }
 
     impl GamePilot for SingleAttemptHaltPilot {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             if spec.env_seed == self.target_env_seed
                 && spec.decks[0].card_ids() == self.target_p0
@@ -869,6 +877,10 @@ fn sibling_replay_keeps_the_coin_binding_for_both_focals_and_flips() {
     struct ReplayPilot<'a>(&'a [ReplayTarget]);
 
     impl GamePilot for ReplayPilot<'_> {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             let decks = spec.decks.map(|deck| deck.card_ids());
             let mut outcome = ScriptedPilot::natural_only().play(spec, caps);
@@ -1023,6 +1035,10 @@ fn acceptance_7_exhausted_retries() {
     }
 
     impl GamePilot for ExhaustGamePilot {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             if spec.decks[0].card_ids() == self.target_p0
                 && spec.decks[1].card_ids() == self.target_p1
@@ -1572,6 +1588,10 @@ fn watchdog_expiry_recorded_as_terminal_watchdog() {
     struct SlowPilot;
 
     impl GamePilot for SlowPilot {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
             std::thread::sleep(std::time::Duration::from_millis(1_150));
             AttemptOutcome {
@@ -1625,6 +1645,10 @@ fn advancing_training_attempt_outlives_the_watchdog_interval() {
     struct AdvancingPilot;
 
     impl GamePilot for AdvancingPilot {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             assert_eq!(caps.max_stack_objects, A2_GAME_CAPS.max_stack_objects);
             if spec.episode == 0 {
@@ -1653,6 +1677,10 @@ fn training_heartbeat_preserves_pod_record_bytes() {
     struct HeartbeatPilot<'a>(&'a Path);
 
     impl GamePilot for HeartbeatPilot<'_> {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             let progress = WorkerProgress::new(spec.episode);
             progress.begin(spec.episode);
@@ -2305,6 +2333,10 @@ fn round2_v2_record_client_d13_dealt_and_read_halts() {
 
     struct AllHaltEpisodeCheckPilot;
     impl GamePilot for AllHaltEpisodeCheckPilot {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
             let end = if spec.episode == 7 {
                 watchdog_game_end()
@@ -3146,6 +3178,10 @@ fn read_watchdog_preserves_advancing_attempt_and_expires_stalled_attempt() {
     }
 
     impl GamePilot for ReadProgressPilot {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             match self.calls.fetch_add(1, Ordering::Relaxed) {
                 0 => {
@@ -3237,6 +3273,10 @@ fn round2_watchdog_e0_complete_e1_stop_and_supervisor_process_death() {
     }
 
     impl GamePilot for SlowOnTargetPilot {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             if spec.env_seed == self.target_env
                 && spec.episode == self.target_episode
@@ -3399,6 +3439,10 @@ fn round2_watchdog_e0_complete_e1_stop_and_supervisor_process_death() {
     }
 
     impl PodWorkerLauncher for DyingWorkerLauncher<'_> {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn run_pod(
             &self,
             plan: &ReadPlanV1,
@@ -3570,6 +3614,10 @@ fn read_plan_v3_records_first_player_last_acting_arm_null_and_pilot_sample() {
 
     struct V3ReadPilot;
     impl GamePilot for V3ReadPilot {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
             if spec.episode == 0 {
                 // Zero-decision halt: explicit null last_acting_seat & last_acting_arm.

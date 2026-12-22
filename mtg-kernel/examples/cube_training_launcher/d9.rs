@@ -252,8 +252,8 @@ fn rejected(mut worker: AttemptWorker, message: String) -> Box<AttemptOutcome> {
 impl SupervisedD9Pilot {
     /// Startup has a bound of one watchdog period, separate from the game's.
     /// `rule` is the hand rule every attempt must play. No command line
-    /// selects [`HandRule::ByNameV2`], and no caller passes it yet: a signed
-    /// decision and a marked output format come first.
+    /// selects [`HandRule::ByNameV2`], and no caller passes it yet: by-name
+    /// pods can't be stored (#1342).
     pub(super) fn new(limit: Duration, binding: D9Binding, rule: HandRule) -> Self {
         Self {
             limit,
@@ -395,6 +395,10 @@ impl SupervisedD9Pilot {
 }
 
 impl GamePilot for SupervisedD9Pilot {
+    fn hand_rule(&self) -> HandRule {
+        self.rule
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         self.play_inner(spec, caps, false)
     }

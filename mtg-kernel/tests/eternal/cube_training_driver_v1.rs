@@ -12,7 +12,7 @@ use mtg_kernel::cube_pod_runner_v1::{
     attempt_seeds, pod_play_seed, watchdog_game_end, ATTEMPT_PROCESS_DEATH,
 };
 use mtg_kernel::cube_read_plan_v1::sha256_hex;
-use mtg_kernel::cube_seat_v1::{AttemptOutcome, AttemptSpec, GamePilot};
+use mtg_kernel::cube_seat_v1::{AttemptOutcome, AttemptSpec, GamePilot, HandRule};
 use mtg_kernel::cube_training_driver_v1::fixtures::{
     assert_snapshot_parameter_digests, run_two_action_part3, two_action_dropped_mean,
 };
@@ -270,6 +270,10 @@ impl<P: GamePilot + Sync + 'static> PilotProvider for FixturePilot<P> {
 struct NaturalPilot;
 
 impl GamePilot for NaturalPilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
         let deck_key = spec.decks[0]
             .card_ids()
@@ -334,6 +338,10 @@ fn paired_pods_fill_a_vacant_slot_and_publish_identical_bytes() {
     }
 
     impl GamePilot for TailPilot {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             assert!(self.active.fetch_add(1, Ordering::SeqCst) < 2);
             if spec.action_seed == uniform_action_seed(1, 0) {
@@ -417,6 +425,10 @@ fn paired_pods_keep_the_prefix_for_a_death_in_the_second_pod() {
     struct SecondPodDeath(u64);
 
     impl GamePilot for SecondPodDeath {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             if spec.action_seed == self.0 {
                 return AttemptOutcome {
@@ -496,6 +508,10 @@ fn paired_pods_rerun_a_watchdog_void_before_publishing() {
 struct AlwaysHaltPilot;
 
 impl GamePilot for AlwaysHaltPilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, _spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
         AttemptOutcome {
             decisions: 1,
@@ -515,6 +531,10 @@ struct FirstWatchdogPilot {
 }
 
 impl GamePilot for FirstWatchdogPilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         if !self.fired.swap(true, Ordering::SeqCst) {
             return AttemptOutcome {
@@ -538,6 +558,10 @@ struct RepeatWatchdogPilot {
 }
 
 impl GamePilot for RepeatWatchdogPilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         let call = self.calls.fetch_add(1, Ordering::SeqCst);
         if call == 0 || call == self.second_call {
@@ -563,6 +587,10 @@ struct StraddlingTripwirePilot {
 }
 
 impl GamePilot for StraddlingTripwirePilot {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         if spec.action_seed == self.watchdog_action_seed {
             return self.watchdog.play(spec, caps);
@@ -2257,6 +2285,10 @@ fn stack_cap_and_liveness_are_in_the_run_record_and_stack_cap_reaches_pods() {
     let expected = A2_CAPS.max_stack_objects;
     struct CapPilot(Option<u32>);
     impl GamePilot for CapPilot {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             assert_eq!(caps.max_stack_objects, self.0);
             AlwaysHaltPilot.play(spec, caps)
@@ -2365,6 +2397,10 @@ fn publication_io_failure_ledgers_the_batch_and_refuses_resume() {
         fail_rename: bool,
     }
     impl GamePilot for BlockingPilot {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             fs::create_dir_all(&self.path).unwrap();
             if self.fail_rename {
@@ -2425,6 +2461,10 @@ fn retry_exhausted_stop_survives_cleanup_io_failure_without_a_second_stop() {
     }
 
     impl GamePilot for ReplacePendingOnFirstAttempt {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             if !self.replaced.swap(true, Ordering::SeqCst) {
                 fs::rename(&self.pending, self.pending.with_extension("saved")).unwrap();
@@ -2624,6 +2664,10 @@ fn shakedown_label_and_switch_are_validated() {
 fn retry_exhaustion_after_a_watchdog_keeps_the_first_expiry() {
     struct WatchdogThenCap(AtomicBool);
     impl GamePilot for WatchdogThenCap {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
             let mut outcome = AlwaysHaltPilot.play(spec, caps);
             if !self.0.swap(true, Ordering::SeqCst) {
@@ -2950,6 +2994,10 @@ mod m5_driver_fixtures {
 
         struct StraddlingPilot;
         impl GamePilot for StraddlingPilot {
+            fn hand_rule(&self) -> HandRule {
+                HandRule::Legacy
+            }
+
             fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
                 let mut counts = PilotSampleCounts::default();
                 let card = spec.decks[0].card_ids()[0];
@@ -3137,6 +3185,10 @@ mod m5_driver_fixtures {
     fn m5_l3_host_loss_preserves_execution_zero_watchdog_and_enforces_hang_on_second_expiry() {
         struct AlwaysWatchdogPilot;
         impl GamePilot for AlwaysWatchdogPilot {
+            fn hand_rule(&self) -> HandRule {
+                HandRule::Legacy
+            }
+
             fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
                 AttemptOutcome {
                     decisions: 1,
@@ -3261,6 +3313,10 @@ mod m5_driver_fixtures {
             attempt0_action_seed: u64,
         }
         impl GamePilot for ZeroDecisionThenNaturalPilot {
+            fn hand_rule(&self) -> HandRule {
+                HandRule::Legacy
+            }
+
             fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
                 if spec.action_seed == self.attempt0_action_seed {
                     return AttemptOutcome {
@@ -3368,6 +3424,10 @@ mod m5_driver_fixtures {
         // game with decisions > 0 must fail closed instead of silently reporting zeros.
         struct UninstrumentedPilot;
         impl GamePilot for UninstrumentedPilot {
+            fn hand_rule(&self) -> HandRule {
+                HandRule::Legacy
+            }
+
             fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
                 AttemptOutcome {
                     decisions: 2,
@@ -3448,6 +3508,10 @@ mod m5_driver_fixtures {
             pod0_stop_seed: u64,
         }
         impl GamePilot for Pod0RetryExhaustedPilot {
+            fn hand_rule(&self) -> HandRule {
+                HandRule::Legacy
+            }
+
             fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
                 let sample = PilotSampleCounts {
                     decisions: 1,
@@ -3624,6 +3688,10 @@ mod m5_driver_fixtures {
     struct SampledPilot;
 
     impl GamePilot for SampledPilot {
+        fn hand_rule(&self) -> HandRule {
+            HandRule::Legacy
+        }
+
         fn play(&self, spec: &AttemptSpec<'_>, _caps: &GameCaps) -> AttemptOutcome {
             let mut counts = mtg_kernel::cube_seat_v1::PilotSampleCounts::default();
             let card = spec.decks[0].card_ids()[0];

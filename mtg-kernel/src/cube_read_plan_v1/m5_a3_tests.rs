@@ -172,6 +172,10 @@ struct ForeignJournalWorker<'a> {
 }
 
 impl PodWorkerLauncher for ForeignJournalWorker<'_> {
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn run_pod(
         &self,
         plan: &ReadPlanV1,

@@ -41,19 +41,19 @@ use crate::cube_owner_view_v1::{
 use crate::cube_pod_runner_v1::{
     build_seed_for_chair, collect_halts_and_stop, execute_game_tasks_with_options, expect_array,
     expect_bool, expect_object_keys, expect_opt_str, expect_opt_u64, expect_str, expect_u64,
-    is_pilot_sample_game, is_sha256_hex, is_valid_token, seed, seed_keyed,
+    is_pilot_sample_game, is_sha256_hex, is_valid_token, refuse_by_name_storage, seed, seed_keyed,
     validate_pod_record_json, AttemptRecord, AttemptTiming, BuilderKind, BuilderPin, BuilderRef,
     ChairRecord, ChairRole, DealtOrigin, DeckRecord, DeckSource, ExecOptions, GameCompleteHook,
     GameRole, GameSampleContribution, GameTask, JsonParser, OrderedJson, PairedBuildKind,
     PairedBuildRecord, PilotInfo, PilotKind, PodCaps, PodGameRecord, PodPilotSample, PodPins,
     PodRecord, PodRecordVersion, PodRunnerError, PodSeeds, PodStatus, PodUse, SeatKind, SeatRef,
     SeatRule, SeedPart, StopAttemptReport, StopReport, A2_GAME_CAPS, A2_MAX_STACK_OBJECTS,
-    DEFAULT_WATCHDOG_SECONDS, READ_MAX_REPLAYS, WATCHDOG_STOP_KIND,
+    DEFAULT_WATCHDOG_SECONDS, POD_RECORD_SCHEMA_V4, READ_MAX_REPLAYS, WATCHDOG_STOP_KIND,
 };
 use crate::cube_seat_v1::{
-    canonical_deck, run_seat_draft, BuildRows, DecisionKind, DecisionRow, GamePilot, SeatBuilder,
-    SeatPicker, StatedSeatBuilder, UniformFourStepBuilder, UniformSeatPicker,
-    M4_INTERFACES_VERSION, UNIFORM_SAMPLER_ID,
+    canonical_deck, run_seat_draft, BuildRows, DecisionKind, DecisionRow, GamePilot, HandRule,
+    SeatBuilder, SeatPicker, StatedSeatBuilder, UniformFourStepBuilder, UniformSeatPicker,
+    M4_INTERFACES_VERSION, M4_INTERFACES_VERSION_V4, UNIFORM_SAMPLER_ID,
 };
 use crate::cube_training_driver_v1::{CubeTableV1, ReadWindow, TripwireFiring};
 use crate::state::SplitMix64;
@@ -2095,6 +2095,7 @@ fn parse_pod_game_record(
         episode,
         attempts,
         scores,
+        hand_rule: HandRule::Legacy,
     })
 }
 
@@ -5723,6 +5724,7 @@ impl PodProgressJournal {
         timings: &[AttemptTiming],
         sample: Option<&GameSampleContribution>,
     ) -> Result<(), String> {
+        refuse_by_name_storage([game.hand_rule]).map_err(|e| e.to_string())?;
         let line = to_canonical_compact_json(&JournalGameLine {
             kind: "game",
             game,
@@ -5973,6 +5975,7 @@ pub fn execute_read_plan_v1(
     pilot: &(dyn GamePilot + Sync),
     options: &ReadPlanRunOptions<'_>,
 ) -> Result<ReadPlanPodOutput, PodRunnerError> {
+    refuse_by_name_storage([options.record_version.hand_rule(), pilot.hand_rule()])?;
     if options.execution > 1 {
         return Err(plan_err(format!(
             "plan execution {} is forbidden (only 0 or 1 allowed)",
@@ -6417,7 +6420,8 @@ pub fn finalize_stopped_pod_from_journal(
     execution: u64,
 ) -> Result<FinalizedStoppedPod, PodRunnerError> {
     let record_version = set_options.record_version;
-    let journal = read_pod_journal(journal_path, record_version == PodRecordVersion::V3)?;
+    refuse_by_name_storage([record_version.hand_rule()])?;
+    let journal = read_pod_journal(journal_path, record_version.is_v3())?;
     let mut completed_by_game = journal.games;
     let resolved_header = journal
         .header
@@ -7213,6 +7217,7 @@ pub fn run_plan_set_execution_with_window(
     set_options: ReadPlanSetOptions,
     window: Option<ReadWindow>,
 ) -> Result<PlanExecutionReceipt, PodRunnerError> {
+    refuse_by_name_storage([set_options.record_version.hand_rule(), pilot.hand_rule()])?;
     let preflight =
         preflight_plan_set_execution(set_dir, execution, verification, seats, set_options)?;
     check_window_plan(&preflight, window.as_ref())?;
@@ -7290,6 +7295,14 @@ pub fn write_read_pod_outputs(
     set_options: ReadPlanSetOptions,
     outputs: ReadPodOutputs<'_>,
 ) -> Result<ExecutionRecordEntry, PodRunnerError> {
+    // The options can differ from the record: its own names and games count too.
+    let record = outputs.record;
+    let mut rules = vec![set_options.record_version.hand_rule()];
+    if record.schema == POD_RECORD_SCHEMA_V4 || record.interfaces == M4_INTERFACES_VERSION_V4 {
+        rules.push(HandRule::ByNameV2);
+    }
+    rules.extend(record.games.iter().map(|game| game.hand_rule));
+    refuse_by_name_storage(rules)?;
     let pod_index = plan.pod_index;
     let _ = write_read_diagnostics(exec_dir, pod_index, outputs.diagnostics);
     let record_text = to_canonical_pretty_json(outputs.record)?;
@@ -7683,6 +7696,10 @@ pub enum SupervisedPodOutcome {
 
 /// Launches one pod worker for D5's supervisor.
 pub trait PodWorkerLauncher {
+    /// The rule that its workers play by. It has no default, so that no
+    /// launcher leaves it out.
+    fn hand_rule(&self) -> HandRule;
+
     fn run_pod(
         &self,
         plan: &ReadPlanV1,
@@ -7792,6 +7809,11 @@ impl<F> PodWorkerLauncher for CommandPodWorkerLauncher<F>
 where
     F: Fn(&Path, &Path, &Path, &Path, u64) -> Command,
 {
+    /// No command line selects by-name play.
+    fn hand_rule(&self) -> HandRule {
+        HandRule::Legacy
+    }
+
     fn run_pod(
         &self,
         plan: &ReadPlanV1,
@@ -8084,6 +8106,7 @@ pub fn supervise_plan_set_execution_with_window(
     set_options: ReadPlanSetOptions,
     window: Option<ReadWindow>,
 ) -> Result<PlanExecutionReceipt, PodRunnerError> {
+    refuse_by_name_storage([set_options.record_version.hand_rule(), launcher.hand_rule()])?;
     let preflight =
         preflight_plan_set_execution(set_dir, execution, verification, seats, set_options)?;
     check_window_plan(&preflight, window.as_ref())?;
@@ -8252,6 +8275,7 @@ pub fn accept_m5_plan_execution(
     execution: u64,
     set_options: ReadPlanSetOptions,
 ) -> Result<PlanExecutionReceipt, PodRunnerError> {
+    refuse_by_name_storage([set_options.record_version.hand_rule()])?;
     let receipt = accept_plan_execution(set_dir, execution)?;
     let exec_dir = set_dir.join(format!("exec-{execution}"));
     let names = |dir: &Path| -> Result<BTreeMap<String, fs::FileType>, PodRunnerError> {
