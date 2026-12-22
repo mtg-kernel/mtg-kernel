@@ -128,13 +128,48 @@ pub(crate) fn after_tapped_for_mana(state: &mut GameState, land: ObjectId) {
     }
 }
 
+/// Whether the history proves that this untap step is the one in which `land`
+/// should return: the active player tapped it for mana since their last untap
+/// step. An activation records the land's `Tap` and right after it the mana,
+/// which names the player. Other abilities look the same (Urza, Lord High
+/// Artificer), so every `Tap` of this incarnation must fit. After a change of
+/// control the land can return in the wrong step (#1616), and then one doesn't.
+fn tapped_since_last_untap_step(state: &GameState, land: ObjectId) -> bool {
+    let mut tapped = false;
+    let mut upkeep_since = false;
+    let mut following: Option<&CommittedEvent> = None;
+    for event in state.engine.event_history.iter().rev() {
+        match event {
+            CommittedEvent::ZoneChange { object, .. } if *object == land => break,
+            CommittedEvent::UpkeepBegan { player } if *player == state.active_player => {
+                upkeep_since = true;
+            }
+            CommittedEvent::Tap { object } if *object == land => {
+                let theirs = matches!(
+                    following,
+                    Some(CommittedEvent::ManaAdded { player, .. })
+                        if *player == state.active_player
+                );
+                if upkeep_since || !theirs {
+                    return false;
+                }
+                tapped = true;
+            }
+            _ => {}
+        }
+        following = Some(event);
+    }
+    tapped
+}
+
 /// Untap step: "as you untap your permanents, return Undiscovered Paradise
 /// to its owner's hand". Whether `object` was returned instead of untapped. A
 /// permanent that merely does not untap still returns. Not called for an untap
 /// step that is skipped (Stasis): the return waits for the next that happens.
 ///
 /// `UpkeepBegan` comes only after the untap step, so a witness that this turn
-/// has begun is recorded just before the land leaves. Revolt reads it
+/// has begun is recorded just before the land leaves, if it returns when it
+/// should. Revolt reads it
 /// (`eternal_cards_v1::permanent_left_battlefield_this_turn`). It is history
 /// only: no trigger sees it and it is no step.
 pub(crate) fn return_at_untap(state: &mut GameState, object: ObjectId) -> bool {
@@ -152,14 +187,16 @@ pub(crate) fn return_at_untap(state: &mut GameState, object: ObjectId) -> bool {
     p2c_state(state)
         .paradise_returns
         .retain(|entry| *entry != link);
-    let (turn, active_player) = state.turn_id_v1();
-    state
-        .engine
-        .event_history
-        .push_uncharged_v1(CommittedEvent::LifeGainTurnBeganV1 {
-            turn,
-            active_player,
-        });
+    if tapped_since_last_untap_step(state, object) {
+        let (turn, active_player) = state.turn_id_v1();
+        state
+            .engine
+            .event_history
+            .push_uncharged_v1(CommittedEvent::LifeGainTurnBeganV1 {
+                turn,
+                active_player,
+            });
+    }
     event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Hand));
     true
 }
