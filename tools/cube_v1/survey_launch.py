@@ -126,7 +126,8 @@ def is_finished(folder: Path) -> bool:
     try:
         # A full disk or a kill can cut the file, and no part of an object is JSON.
         finished = json.loads(read_regular(folder / "finished.json"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
+        # The last one comes from too many nested brackets.
         return False
     return isinstance(finished, dict) and finished.get("schema") == "cube_survey_finished/v1"
 

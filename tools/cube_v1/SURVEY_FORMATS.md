@@ -121,7 +121,7 @@ A `screen` and a `final` play every game of the deal. A `repeat` plays only inde
 
 ### 2.6 Rules file, schema `cube_survey_rules/v1`
 
-What a stopped game means, and how many runs and games there are. The reader applies it. The program reads it only to refuse a run that it does not allow (section 6). The permit binds its digest, so it is fixed before the run.
+What a stopped game means, and how many runs and games there are. The reader applies it. The program reads it for one purpose: to refuse the runs that section 6 names. The permit binds its digest, so it is fixed before the run.
 
 | Key | Value |
 |---|---|
@@ -262,7 +262,9 @@ While it plays, each worker writes its rows to its own file in a subfolder `part
 
 **Beside the folder** the launcher writes two files. `<out_dir>.log` is the program's complete output, in any form. `<out_dir>.exit.json`, schema `cube_survey_exit/v1`, is canonical like every other file and has `permit_sha256`, `exit_code` (0 to 2^32 - 1) and `log_sha256`.
 
-**Starting the program.** The real entry is the ignored test `cube_survey_v2_run`. It reads the permit's path from `CUBE_SURVEY_V2_PERMIT` and its digest from `CUBE_SURVEY_V2_PERMIT_SHA256`. Before it makes the run folder it checks the permit's digest, every other digest, every format, section 3, the policy, the card database hash of the build against the card ID file, that this build has the same name for every ID in that file and, if the permit names one, its own executable. In `pool.json` and in the decks of `decks.jsonl`, a wrong value of the right type is no format error. It is named as the first `difference`, after the folder is made. The other values in a deck row follow from the deal and are checked before. A survey or confirmation is refused if `CI` or `GITHUB_ACTIONS` is set, or if the `status` in the rules file is `draft`. Any run is refused if the deal's `count` is not the rules file's: `final_count` for a `final`, else `screen_count`. So are a `screen` whose worker count is not in `screen_workers` and a `repeat` if `repeats` is 0.
+**Starting the program.** The real entry is the ignored test `cube_survey_v2_run`. It reads the permit's path from `CUBE_SURVEY_V2_PERMIT` and its digest from `CUBE_SURVEY_V2_PERMIT_SHA256`. Before it makes the run folder it checks the permit's digest, every other digest, every format, section 3, the policy, the card database hash of the build against the card ID file, that this build has the same name for every ID in that file and, if the permit names one, its own executable. Also before that, a survey or confirmation is refused if `CI` or `GITHUB_ACTIONS` is set, or if the `status` in the rules file is `draft`. Any run is refused if the deal's `count` is not the rules file's: `final_count` for a `final`, else `screen_count`. So are a `screen` whose worker count is not in `screen_workers` and a `repeat` if `repeats` is 0.
+
+**Contents that differ.** Some values can have the right format and still differ from what the program works out itself: the null IDs and the land flags in the card ID file, the values in `pool.json`, and what the decks in `decks.jsonl` hold. The program compares them after it has made the run folder, in this order, and names the first one that differs in `difference`. But if a pool card or a basic has no ID, or if a basic is not a land, it refuses the deal before it makes the folder (section 2.3). Everything else in a deck row is checked before the folder is made: it follows from the deal, and `registered` and `selected` must be equal.
 
 ## 7. The rows
 
