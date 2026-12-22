@@ -2369,10 +2369,12 @@ pub(crate) fn stack_spell_back_face(
 /// types on the chooser's own castable faces, in stable subtype order. A card
 /// that is a copy of something else still counts as itself.
 pub fn cavern_type_options(state: &GameState, player: PlayerId) -> Vec<Subtype> {
-    cavern_types_for_cards(state.objects.iter().filter_map(|(id, object)| {
-        (object.owner == player && !object.v4.is_token && object.spell_copy_origin.is_none())
-            .then(|| crate::standard_cards_v1::printing_beneath_copies(state, id))
-    }))
+    let own = state.objects.iter().filter(|(_, object)| {
+        object.owner == player && !object.v4.is_token && object.spell_copy_origin.is_none()
+    });
+    cavern_types_for_cards(
+        own.map(|(id, _)| crate::standard_cards_v1::printing_beneath_copies(state, id)),
+    )
 }
 
 /// The sealed actor supplies authenticated mainboard IDs here. It never

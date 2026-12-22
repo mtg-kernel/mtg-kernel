@@ -3498,8 +3498,9 @@ pub(crate) fn retained_stage_ability_on_stack(
             definition,
         )
     };
-    let marked = read_state(state).is_some_and(|e7a| e7a.stage_hosts.contains(&link));
-    if !marked && !(was(stage) && was(host.card_def)) {
+    let had_ability = read_state(state).is_some_and(|e7a| e7a.stage_hosts.contains(&link))
+        || (was(stage) && was(host.card_def));
+    if !had_ability {
         return None;
     }
     let stage = CARD_DEFS.get(usize::from(stage))?;
