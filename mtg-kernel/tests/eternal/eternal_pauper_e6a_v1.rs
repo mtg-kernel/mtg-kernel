@@ -1079,7 +1079,28 @@ fn respond_with_ephemerate(state: &mut GameState, creature: ObjectId) {
     assert_eq!(state.priority_player, opponent);
     let ephemerate = put(state, opponent, "Ephemerate", Zone::Hand);
     pool(state, opponent, &[ManaColor::W], 0);
-    cast(state, ephemerate, &[Target::Object(creature)]);
+    assert!(castable(state, ephemerate));
+    act_and_reload(state, Action::CastSpell(ephemerate));
+    aim_at(state, creature);
+}
+
+/// `player` casts Elite Interceptor, then its prepared Rejoinder at
+/// `creature`.
+fn use_rejoinder(state: &mut GameState, player: PlayerId, creature: ObjectId) {
+    let interceptor = put(state, player, "Elite Interceptor", Zone::Hand);
+    pool(state, player, &[ManaColor::W], 0);
+    cast(state, interceptor, &[]);
+    settled(state);
+    let rejoinder = state
+        .exile
+        .iter()
+        .copied()
+        .find(|&card| state.objects.get(card).card_def == id("Rejoinder"))
+        .expect("Elite Interceptor enters prepared");
+    pool(state, player, &[ManaColor::W], 1);
+    assert!(castable(state, rejoinder));
+    act_and_reload(state, Action::CastSpell(rejoinder));
+    aim_at(state, creature);
 }
 
 /// The Angler was left alone: no event, and Cryoshatter still enchants it.
@@ -1189,22 +1210,9 @@ fn issue1492_rejoinder_choices_leave_a_tapped_creature_on_the_battlefield() {
     for player in [P0, P1] {
         for (option, tapped) in [(0, true), (1, false), (2, true)] {
             let (mut state, angler, shatter) = shattered_angler(player, true);
-            let interceptor = put(&mut state, player, "Elite Interceptor", Zone::Hand);
-            pool(&mut state, player, &[ManaColor::W], 0);
-            cast(&mut state, interceptor, &[]);
-            settled(&mut state);
-            let rejoinder = state
-                .exile
-                .iter()
-                .copied()
-                .find(|&card| state.objects.get(card).card_def == id("Rejoinder"))
-                .expect("Elite Interceptor enters prepared");
             let hand = state.players[player.index()].hand.len();
             let start = state.engine.event_history.len();
-            pool(&mut state, player, &[ManaColor::W], 1);
-            assert!(castable(&mut state, rejoinder));
-            act_and_reload(&mut state, Action::CastSpell(rejoinder));
-            aim_at(&mut state, angler);
+            use_rejoinder(&mut state, player, angler);
             assert_eq!(
                 resolve_stack(&mut state, shatter, option),
                 0,
@@ -1309,6 +1317,31 @@ fn issue1492_a_creature_that_left_and_returned_is_not_tapped_or_exiled() {
             assert!(!state.objects.get(angler).tapped, "{tapper:?}");
             assert_eq!(zone(&state, shatter), Zone::Graveyard);
         }
+    }
+}
+
+#[test]
+fn issue1492_rejoinder_draws_nothing_when_its_target_left_and_returned() {
+    for player in [P0, P1] {
+        let (mut state, angler, shatter) = shattered_angler(player, true);
+        let hand = state.players[player.index()].hand.len();
+        let library = state.players[player.index()].library.len();
+        let start = state.engine.event_history.len();
+        use_rejoinder(&mut state, player, angler);
+        respond_with_ephemerate(&mut state, angler);
+        assert_eq!(resolve_stack(&mut state, shatter, 0), 0);
+        assert_eq!(
+            creature_events(&state, start, angler),
+            [
+                moved(player, angler, Zone::Battlefield, Zone::Exile),
+                moved(player, angler, Zone::Exile, Zone::Battlefield),
+            ]
+        );
+        assert_eq!(zone(&state, angler), Zone::Battlefield);
+        assert!(!state.objects.get(angler).tapped);
+        assert_eq!(state.players[player.index()].hand.len(), hand, "no draw");
+        assert_eq!(state.players[player.index()].library.len(), library);
+        assert_eq!(zone(&state, shatter), Zone::Graveyard);
     }
 }
 
