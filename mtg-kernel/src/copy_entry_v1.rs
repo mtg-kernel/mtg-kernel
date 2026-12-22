@@ -2069,11 +2069,11 @@ fn recorded_entry_card(state: &GameState, link: ObjectLinkV4, before: usize) -> 
 /// `card_def` before `before`. All receipts of a copy are checked with this.
 ///
 /// - What the receipts of `link` give.
-/// - None at all, if a copy without a receipt can have covered the entry copy
-///   (`unrecorded_copy_possible`). Neither Saheeli's nor Absorbing Man's copy
-///   was on `link` then: those have receipts of their own.
+/// - None at all, if a copy without a receipt can have covered that one
+///   (`unrecorded_copy_possible`).
 /// - Only none, if in that case `link` left a receipt as an entry copy or a
-///   token copy that names another card.
+///   token copy that names another card. This doesn't count while Saheeli's or
+///   Absorbing Man's copy is on `link`: those name the card themselves.
 ///
 /// A Phyrexian Metamorph left no such receipt. Before newer copies hid what an
 /// entry copy adds, a copy of a covered one kept the additions. Such a save
@@ -2086,15 +2086,15 @@ fn copied_additions(
     depth: u8,
 ) -> Option<Vec<C8bCopyModsV1>> {
     let recorded = authenticated_mods_for_link(state, link, before, depth)?;
-    if !unrecorded_copy_possible(state, link)
-        || !link_could_have_card_def(state, link, card_def)
-        || saheeli_applied_at_entry(state, link, before, depth).is_some()
-        || has_unexpired_absorbing_before(state, link, before)
-    {
+    if !unrecorded_copy_possible(state, link) || !link_could_have_card_def(state, link, card_def) {
         return Some(vec![recorded]);
     }
     let covered = C8bCopyModsV1::default();
-    if recorded_entry_card(state, link, before).is_some_and(|entered_as| entered_as != card_def) {
+    let newer_receipt = saheeli_applied_at_entry(state, link, before, depth).is_some()
+        || has_unexpired_absorbing_before(state, link, before);
+    if !newer_receipt
+        && recorded_entry_card(state, link, before).is_some_and(|entered_as| entered_as != card_def)
+    {
         return Some(vec![covered]);
     }
     Some(vec![recorded, covered])
@@ -2418,6 +2418,16 @@ fn donor_def_and_face_match(
     }
     let same_incarnation = live.zone == crate::state::Zone::Battlefield
         && live.zone_change_count == donor.zone_change_count;
+    // Whether `donor` can have been `card_def` at `at`, if it is `shows` now. It
+    // had that definition once (`link_could_have_card_def`). If it is another
+    // one now, a copy without a receipt gave it that, and has ended since.
+    let shown_before = |shows: u16, shows_face: u8| {
+        if shows == card_def {
+            reconstruct_face_at_entry(state, donor.object, shows_face, at) == Some(face_index)
+        } else {
+            unrecorded_copy_possible(state, donor)
+        }
+    };
     if same_incarnation
         && !crate::standard_cards_v1::active_aegis_copy(state, donor.object)
         && !crate::eternal_legacy_e7a_v1::active_copy(state, donor.object)
@@ -2429,16 +2439,10 @@ fn donor_def_and_face_match(
             else {
                 return false;
             };
-            if saved.card_def != card_def
-                || reconstruct_face_at_entry(state, donor.object, saved.face_index, at)
-                    != Some(face_index)
-            {
+            if !shown_before(saved.card_def, saved.face_index) {
                 return false;
             }
-        } else if live.card_def != card_def
-            || reconstruct_face_at_entry(state, donor.object, live.v4.face_index, at)
-                != Some(face_index)
-        {
+        } else if !shown_before(live.card_def, live.v4.face_index) {
             return false;
         }
     }
@@ -3384,35 +3388,31 @@ fn authenticated_mods_for_link(
                 {
                     return None;
                 }
-                let bestow_cast_attached =
-                    history[..*create_at]
-                        .iter()
-                        .enumerate()
-                        .any(|(cast_at, ev)| {
-                            let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev
-                            else {
-                                return false;
-                            };
-                            if receipt.spell != producer.source
-                                || receipt.stack_zone_change_count.checked_add(1)
-                                    != Some(producer.zone_change_count)
-                            {
-                                return false;
-                            }
-                            history[cast_at + 1..*create_at].iter().any(|t_ev| {
-                                matches!(
-                                    t_ev,
-                                    event::CommittedEvent::Targeted {
-                                        target,
-                                        target_zone_change_count,
-                                        targeting_stack_item,
-                                        ..
-                                    } if *targeting_stack_item == receipt.stack_item_id
-                                        && *target == donor.object
-                                        && *target_zone_change_count == donor.zone_change_count
-                                )
-                            })
-                        });
+                // A cast logs its target just before its receipt, and a new target
+                // later. So the last one of its stack item counts.
+                let bestow_cast_attached = history[..*create_at].iter().any(|ev| {
+                    let event::CommittedEvent::PublishedCastIdentityV1 { receipt } = ev else {
+                        return false;
+                    };
+                    if receipt.spell != producer.source
+                        || receipt.stack_zone_change_count.checked_add(1)
+                            != Some(producer.zone_change_count)
+                    {
+                        return false;
+                    }
+                    let last_target = history[..*create_at].iter().rev().find_map(|ev| match ev {
+                        event::CommittedEvent::Targeted {
+                            target,
+                            target_zone_change_count,
+                            targeting_stack_item,
+                            ..
+                        } if *targeting_stack_item == receipt.stack_item_id => {
+                            Some((*target, *target_zone_change_count))
+                        }
+                        _ => None,
+                    });
+                    last_target == Some((donor.object, donor.zone_change_count))
+                });
                 if !live_attached && !bestow_cast_attached {
                     return None;
                 }
@@ -4230,21 +4230,13 @@ pub(crate) fn validate_completed_copy(
                 if !crate::eternal_cube_c8c_v1::active_copy(state, copy.copied.source)
                     && !has_unexpired_absorbing_before(state, donor_link, entry)
                 {
-                    if saved.card_def != copy.copied.card_def {
-                        return false;
-                    }
                     let mut saved_mods = saved.prev_mods.clone().unwrap_or_default();
                     if crate::eternal_vintage_v1::active_copy(state, copy.copied.source) {
                         saved_mods.added_artifact = true;
                     }
-                    if (mods != &saved_mods && !maybe_covered)
-                        || reconstruct_face_at_entry(
-                            state,
-                            copy.copied.source,
-                            saved.face_index,
-                            entry,
-                        ) != Some(face_index)
-                    {
+                    // `donor_def_and_face_match` has compared the card and its
+                    // face.
+                    if mods != &saved_mods && !maybe_covered {
                         return false;
                     }
                 }
