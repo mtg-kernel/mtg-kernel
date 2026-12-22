@@ -2,10 +2,10 @@
 //!
 //! The state is serialized with object ids tagged ([`ObjectIdTaggingV1`]),
 //! so every object reference is found by value. Generations are paired with
-//! their object by field name; timestamps are found by field name. Any
-//! generation-like or timestamp-like field this module cannot classify is a
-//! refusal (R2): the schema fails closed instead of exporting a value with
-//! no map entry.
+//! their object by field name; timestamps are found by field name, or in
+//! [`TIMESTAMP_FIELDS_V1`] if the name doesn't say so. Any generation-like or
+//! timestamp-like field this module cannot classify is a refusal (R2): the
+//! schema fails closed instead of exporting a value with no map entry.
 
 use super::{ExportErrorV1, RefusalCodeV1};
 use crate::ids::{ObjectId, ObjectIdTaggingV1, OBJECT_ID_TAG_PREFIX_V1};
@@ -112,6 +112,49 @@ pub(crate) fn is_generation_key(key: &str) -> bool {
 pub(crate) fn is_timestamp_key(key: &str) -> bool {
     key.contains("timestamp")
 }
+
+/// Where a field of [`TIMESTAMP_FIELDS_V1`] holds its timestamps.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum StampsV1 {
+    /// The field is a timestamp.
+    Value,
+    /// A tuple of so many entries. The last one is the timestamp.
+    Last(usize),
+    /// A list of such tuples.
+    Rows(usize),
+    /// A list of slots. Each one is empty or a timestamp.
+    Slots,
+}
+
+/// Fields that hold a timestamp under a name that doesn't say so: the field
+/// their holder is saved in, their own name, and the place of the timestamp.
+/// The holder counts, because names like `color` mean something else in other
+/// places. `issue1711_a_new_saved_number_is_sorted_into_a_list` fails if a
+/// field is missing here.
+pub(crate) const TIMESTAMP_FIELDS_V1: &[(&str, &str, StampsV1)] = &[
+    ("v4", "temporary_base_pt_v1", StampsV1::Last(3)),
+    ("creature_upgrade", "temporary_creature", StampsV1::Last(3)),
+    ("creature_upgrade", "creature_types", StampsV1::Last(2)),
+    ("creature_upgrade", "base_stats", StampsV1::Last(3)),
+    ("creature_upgrade", "color", StampsV1::Last(2)),
+    ("creature_upgrade", "keyword_grants", StampsV1::Rows(2)),
+    ("creature_upgrade", "keyword_losses", StampsV1::Rows(2)),
+    ("creature_upgrade", "combat_impulse", StampsV1::Value),
+    ("e5a", "elks", StampsV1::Rows(2)),
+    ("e7a", "dress_downs", StampsV1::Rows(2)),
+    ("e8a", "harbingers", StampsV1::Rows(2)),
+    ("e9a", "moons", StampsV1::Rows(2)),
+    ("p1b", "opalescences", StampsV1::Rows(2)),
+    ("p2c", "life_lands", StampsV1::Rows(3)),
+    ("p3f", "skirges", StampsV1::Rows(2)),
+    ("s1e", "hasty_spells", StampsV1::Rows(3)),
+    ("s1e", "hasty_permanents", StampsV1::Rows(3)),
+    ("s1g", "spirits", StampsV1::Rows(2)),
+    ("c9b", "crewed_after_reconfig", StampsV1::Rows(2)),
+    ("c9c", "nissa_emblems", StampsV1::Slots),
+    ("c9c", "breach_haste", StampsV1::Rows(2)),
+    ("popular_w07", "suppressed", StampsV1::Rows(3)),
+];
 
 /// Fingerprints the export recomputes after renumbering
 /// (`effect::refresh_binding_fingerprints_v1`) or that bind no object.
@@ -292,6 +335,44 @@ impl WalkerV1<'_> {
             }
             _ => Ok(()),
         }
+    }
+
+    /// Replaces the timestamps of the field `key`, which holds them as `stamps`
+    /// says. Any other shape refuses.
+    fn replace_timestamps(
+        &mut self,
+        value: &mut Value,
+        stamps: StampsV1,
+        key: &str,
+    ) -> Result<(), ExportErrorV1> {
+        let wrong = || r2(format!("timestamp field `{key}` has an unexpected shape"));
+        let mut found: Vec<&mut Value> = Vec::new();
+        match (stamps, value) {
+            (StampsV1::Value | StampsV1::Last(_), Value::Null) => {}
+            (StampsV1::Value, stamp) => found.push(stamp),
+            (StampsV1::Last(length), Value::Array(tuple)) if tuple.len() == length => {
+                found.extend(tuple.last_mut());
+            }
+            (StampsV1::Rows(length), Value::Array(rows)) => {
+                for row in rows {
+                    match row {
+                        Value::Array(row) if row.len() == length => found.extend(row.last_mut()),
+                        _ => return Err(wrong()),
+                    }
+                }
+            }
+            (StampsV1::Slots, Value::Array(slots)) => {
+                found.extend(slots.iter_mut().filter(|slot| !slot.is_null()));
+            }
+            _ => return Err(wrong()),
+        }
+        for stamp in found {
+            let old = stamp.as_u64().ok_or_else(wrong)?;
+            if let Some(new) = (self.timestamp)(old) {
+                *stamp = Value::from(new);
+            }
+        }
+        Ok(())
     }
 
     fn next_slot(&mut self) -> u32 {
@@ -524,6 +605,13 @@ impl WalkerV1<'_> {
                 }
                 continue;
             }
+            let field = TIMESTAMP_FIELDS_V1
+                .iter()
+                .find(|(holder, field, _)| *holder == parent && *field == k);
+            if let Some((_, _, stamps)) = field {
+                self.replace_timestamps(v, *stamps, &k)?;
+            }
+            // The rest of the field is walked like any other.
             let inherited = self.self_object;
             let inherited_route = self.in_cast_origin_route;
             if single.is_some() {

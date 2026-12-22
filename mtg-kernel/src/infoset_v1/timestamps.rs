@@ -500,8 +500,9 @@ fn issue1711_elks_and_rancor_keep_their_order_in_exports() {
 
 // ---- New fields -------------------------------------------------------------------
 
-/// Fields that hold a timestamp under a name that doesn't say so. The export
-/// has to know each of them.
+/// Fields that hold a timestamp under a name that doesn't say so. The table of
+/// the export has to name each of them, and no other. It has its own rule for
+/// `added_subtype_v1`.
 const TIMESTAMPS: &[&str] = &[
     "C9bStateV1.crewed_after_reconfig",
     "C9cStateV1.breach_haste",
@@ -612,4 +613,13 @@ fn issue1711_a_new_saved_number_is_sorted_into_a_list() {
         "new: {new:?}, gone: {gone:?}. A timestamp belongs into TIMESTAMPS and into the \
          table of the export, any other number into OTHER"
     );
+    let names = TIMESTAMPS
+        .iter()
+        .map(|name| name.split_once('.').unwrap().1);
+    let mut names: Vec<&str> = names.filter(|name| *name != "added_subtype_v1").collect();
+    let table = crate::infoset_v1::rewrite::TIMESTAMP_FIELDS_V1.iter();
+    let mut table: Vec<&str> = table.map(|(_, name, _)| *name).collect();
+    names.sort_unstable();
+    table.sort_unstable();
+    assert_eq!(names, table);
 }
