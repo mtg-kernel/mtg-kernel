@@ -582,9 +582,15 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
             .count();
         total += i128::try_from(count).unwrap_or(0);
     }
-    if animated
-        && active_named(state, object, IRON_MAN_ARMOR)
+    // The resolved ability gives the Armor this bonus together with flying, so
+    // only a later removal takes it away (613.7). The comparison needs the
+    // Armor's own timestamp: `animation` can return a later Zoetic Glyph's.
+    if live.v4.face_down_v1.is_none()
+        && def_name(state, object) == Some(IRON_MAN_ARMOR)
         && crate::continuous_characteristics_v1::animation(state, object).is_some()
+        && live.v4.animation_timestamp.is_some_and(|timestamp| {
+            crate::continuous_characteristics_v1::granted_ability_survives(state, object, timestamp)
+        })
     {
         let count = controlled(state, live.controller)
             .into_iter()

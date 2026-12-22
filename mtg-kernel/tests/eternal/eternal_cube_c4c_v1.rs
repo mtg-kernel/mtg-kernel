@@ -1684,6 +1684,244 @@ fn iron_man_armor_animation_does_nothing_while_it_is_already_a_creature() {
     assert!(!engine::has_effective_subtype(&state, other, Subtype::Hero));
 }
 
+/// Runs `check` for each player as the active one, live and with a reload at
+/// every checkpoint.
+fn issue1574_cases(check: impl Fn(PlayerId, bool)) {
+    for actor in [P0, P1] {
+        for reloaded in [false, true] {
+            check(actor, reloaded);
+        }
+    }
+}
+
+fn issue1574_checkpoint(state: &mut GameState, reloaded: bool) {
+    if reloaded {
+        let hash = state.state_hash();
+        *state = serde_json::from_str(&serde_json::to_string(state).unwrap()).unwrap();
+        assert_eq!(state.state_hash(), hash);
+    }
+}
+
+/// `actor`'s first main phase with an Iron Man Armor and two other artifacts.
+fn issue1574_board(actor: PlayerId) -> (GameState, ObjectId) {
+    let mut state = plains();
+    state.active_player = actor;
+    state.priority_player = actor;
+    let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+    put(&mut state, actor, "Wurmcoil Engine", Zone::Battlefield);
+    put(&mut state, actor, "Wurmcoil Engine", Zone::Battlefield);
+    (state, armor)
+}
+
+/// Pays {2} for the Armor's animation and keeps priority.
+fn issue1574_activate(state: &mut GameState, actor: PlayerId, armor: ObjectId) {
+    pool(state, actor, &[], 2);
+    activate(state, armor, 0, &[]);
+}
+
+fn issue1574_cast_dress_down(state: &mut GameState, actor: PlayerId) {
+    let dress = put(state, actor, "Dress Down", Zone::Hand);
+    pool(state, actor, &[ManaColor::U], 1);
+    cast(state, dress, &[]);
+    settled(state);
+    assert_eq!(zone(state, dress), Zone::Battlefield);
+}
+
+/// `actor`'s opponent flashes in Tishana's Tidebinder, and its trigger
+/// counters the ability on top of the stack. Everything below that ability is
+/// still on the stack afterwards.
+fn issue1574_tidebinder(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    let opponent = actor.opponent();
+    let ability = Target::StackItem(state.stack.last().unwrap().v4.stack_item_id);
+    let below = state.stack.len() - 1;
+    let tidebinder = put(state, opponent, "Tishana's Tidebinder", Zone::Hand);
+    pool(state, opponent, &[ManaColor::U], 2);
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(state.priority_player, actor);
+    act(state, Action::Pass);
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(state.priority_player, opponent);
+    cast(state, tidebinder, &[]);
+    match settle(state) {
+        Some(Decision::ChooseTargets { legal_targets, .. }) => {
+            assert!(legal_targets.contains(&ability))
+        }
+        other => panic!("expected Tidebinder's target, got {other:?}"),
+    }
+    act(state, Action::ChooseTarget(ability));
+    for _ in 0..10 {
+        assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+        if state.stack.len() == below {
+            return tidebinder;
+        }
+        act(state, Action::Pass);
+    }
+    panic!("Tidebinder's trigger did not resolve");
+}
+
+/// The Armor is a flying creature on the battlefield of this size.
+fn issue1574_assert_flier(state: &GameState, armor: ObjectId, size: i32) {
+    assert_eq!(zone(state, armor), Zone::Battlefield);
+    assert!(engine::object_has_type(state, armor, CardType::Creature));
+    assert_eq!(power_toughness(state, armor), (size, size));
+    assert!(keyword(state, armor, Keywords::FLYING));
+}
+
+#[test]
+fn issue1574_armor_animated_after_tidebinder_keeps_its_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        issue1574_activate(&mut state, actor, armor);
+        let first = state.stack.last().unwrap().v4.stack_item_id;
+        issue1574_activate(&mut state, actor, armor);
+        assert_eq!(state.stack.len(), 2);
+        let tidebinder = issue1574_tidebinder(&mut state, actor);
+
+        // Only the first activation is left, and the Armor has no abilities.
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].v4.stack_item_id, first);
+        assert!(!engine::object_has_type(&state, armor, CardType::Creature));
+        assert_eq!(state.priority_player, actor);
+        pool(&mut state, actor, &[], 2);
+        assert!(!activatable(&mut state, armor, 0));
+
+        // The animation is newer than Tidebinder's effect (613.7).
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+
+        // Its printed abilities come back, and the bonus still counts once.
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(tidebinder, Zone::Hand),
+        );
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+    });
+}
+
+#[test]
+fn issue1574_tidebinder_after_the_animation_takes_the_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        issue1574_activate(&mut state, actor, armor);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+        issue1574_activate(&mut state, actor, armor);
+        issue1574_checkpoint(&mut state, reloaded);
+        issue1574_tidebinder(&mut state, actor);
+        settled(&mut state);
+        assert_eq!(zone(&state, armor), Zone::Graveyard, "a 0/0");
+    });
+}
+
+#[test]
+fn issue1574_armor_animated_after_dress_down_keeps_its_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        issue1574_cast_dress_down(&mut state, actor);
+        issue1574_activate(&mut state, actor, armor);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+    });
+}
+
+#[test]
+fn issue1574_dress_down_after_the_animation_takes_the_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        // A +1/+1 counter keeps the Armor alive, to show that only the
+        // counter is left.
+        state.objects.get_mut(armor).counters.plus1_plus1 = 1;
+        issue1574_activate(&mut state, actor, armor);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 4);
+        issue1574_cast_dress_down(&mut state, actor);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        assert_eq!(zone(&state, armor), Zone::Battlefield);
+        assert_eq!(power_toughness(&state, armor), (1, 1));
+        assert!(!keyword(&state, armor, Keywords::FLYING));
+    });
+}
+
+#[test]
+fn issue1574_armor_without_a_removal_keeps_its_size_until_cleanup() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        issue1574_activate(&mut state, actor, armor);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+        issue1574_checkpoint(&mut state, reloaded);
+        pass_until(&mut state, |state| state.active_player != actor);
+        assert_eq!(zone(&state, armor), Zone::Battlefield);
+        assert!(!engine::object_has_type(&state, armor, CardType::Creature));
+        assert!(!keyword(&state, armor, Keywords::FLYING));
+        assert_eq!(power_toughness(&state, armor), (0, 0), "no bonus is left");
+    });
+}
+
+#[test]
+fn issue1574_zoetic_glyph_does_not_bring_back_a_removed_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        state.objects.get_mut(armor).counters.plus1_plus1 = 1;
+        issue1574_activate(&mut state, actor, armor);
+        settled(&mut state);
+        issue1574_cast_dress_down(&mut state, actor);
+        let glyph = put(&mut state, actor, "Zoetic Glyph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 2);
+        cast(&mut state, glyph, &[Target::Object(armor)]);
+        settled(&mut state);
+        assert_eq!(attached_to(&state, glyph), Some(armor));
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        // The Glyph's 5/4 and the counter.
+        assert_eq!(power_toughness(&state, armor), (6, 5));
+        assert!(!keyword(&state, armor, Keywords::FLYING));
+    });
+}
+
+#[test]
+fn issue1574_nettlecyst_keeps_its_bonus_when_the_armor_loses_its_own() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        let cyst = put(&mut state, actor, "Nettlecyst", Zone::Battlefield);
+        issue1574_activate(&mut state, actor, armor);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 4);
+        pool(&mut state, actor, &[], 2);
+        equip_to(&mut state, cyst, 0, armor);
+        issue1574_assert_flier(&state, armor, 8);
+
+        // Tidebinder's effect is newer than the animation, so only the
+        // Nettlecyst's bonus for four artifacts is left.
+        issue1574_activate(&mut state, actor, armor);
+        let tidebinder = issue1574_tidebinder(&mut state, actor);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        assert_eq!(zone(&state, armor), Zone::Battlefield);
+        assert_eq!(attached_to(&state, cyst), Some(armor));
+        assert_eq!(power_toughness(&state, armor), (4, 4));
+        assert!(!keyword(&state, armor, Keywords::FLYING));
+
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(tidebinder, Zone::Hand),
+        );
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 8);
+    });
+}
+
 // ---- Astrologian's Planisphere -------------------------------------------------------
 
 /// A Planisphere equipped to a Llanowar Elves.
