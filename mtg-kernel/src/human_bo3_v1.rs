@@ -599,5 +599,7 @@ mod thousand_year_storm_consumer_v1;
 mod tutelage_consumer_v1;
 mod zimone_consumer_v1;
 
+#[cfg(test)]
+mod optional_effect_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod owned_draws_tests;
