@@ -73,7 +73,7 @@ class DefaultListTests(unittest.TestCase):
         self.path.write_text(json.dumps(CURRENT_LIST), encoding="utf-8")
         with patch.object(filters, "default_library_names", refuse_build):
             code, calls = self.run_main(
-                "--features", "limited-fdn-fixtures", "--shard-index", "1", "--shard-count", "3",
+                "--features", "limited-fdn-fixtures", "--shard-index", "1", "--shard-count", "4",
                 "--isolated-cases", "--skip-ignored", "--limited-only-workflow",
                 str(ROOT / ".github" / "workflows" / "ci.yml"), "--default-library-list", str(self.path))
         self.assertEqual(code, 0)
@@ -83,7 +83,7 @@ class DefaultListTests(unittest.TestCase):
         self.assertEqual(selection["default"], NAMES)
         self.assertEqual(selection["covered"],
                          filters.workflow_limited_filters(ROOT / ".github" / "workflows" / "ci.yml"))
-        self.assertEqual(json.loads(environment[filters.SHARD_ENV]), [1, 3])
+        self.assertEqual(json.loads(environment[filters.SHARD_ENV]), [1, 4])
 
     def test_the_write_mode_runs_no_test_and_takes_no_other_option(self):
         with patch.object(filters, "default_library_names", lambda: list(NAMES)):
@@ -118,7 +118,7 @@ class DefaultListTests(unittest.TestCase):
                 patch.object(filters, "default_library_names", refuse_build), \
                 self.assertRaisesRegex(ValueError, "another revision or build"):
             self.run_main(
-                "--features", "limited-fdn-fixtures", "--shard-index", "0", "--shard-count", "3",
+                "--features", "limited-fdn-fixtures", "--shard-index", "0", "--shard-count", "4",
                 "--isolated-cases", "--skip-ignored", "--limited-only-workflow",
                 str(ROOT / ".github" / "workflows" / "ci.yml"), "--default-library-list", str(self.path))
 
@@ -175,7 +175,7 @@ class DefaultListTests(unittest.TestCase):
         workflow = ROOT / ".github" / "workflows" / "ci.yml"
         with patch.object(filters, "default_library_names", refuse_build):
             code, calls = self.run_main(
-                "--features", "limited-fdn-fixtures", "--shard-index", "2", "--shard-count", "3",
+                "--features", "limited-fdn-fixtures", "--shard-index", "3", "--shard-count", "4",
                 "--isolated-cases", "--skip-ignored", "--limited-shared-workflow", str(workflow),
                 "--default-library-list", str(self.path))
         self.assertEqual(code, 0)
@@ -184,12 +184,12 @@ class DefaultListTests(unittest.TestCase):
         selection = json.loads(Path(environment[filters.LIMITED_ONLY_ENV]).read_text())
         self.assertEqual((selection["mode"], selection["default"]), ("shared", NAMES))
         self.assertEqual(selection["covered"], filters.workflow_limited_filters(workflow))
-        self.assertEqual(json.loads(environment[filters.SHARD_ENV]), [2, 3])
+        self.assertEqual(json.loads(environment[filters.SHARD_ENV]), [3, 4])
 
     def test_a_limited_only_shard_names_its_mode(self):
         self.path.write_text(json.dumps(CURRENT_LIST), encoding="utf-8")
         code, calls = self.run_main(
-            "--features", "limited-fdn-fixtures", "--shard-index", "0", "--shard-count", "3",
+            "--features", "limited-fdn-fixtures", "--shard-index", "0", "--shard-count", "4",
             "--isolated-cases", "--skip-ignored", "--limited-only-workflow",
             str(ROOT / ".github" / "workflows" / "ci.yml"), "--default-library-list", str(self.path))
         selection = json.loads(Path(calls[0][1][filters.LIMITED_ONLY_ENV]).read_text())

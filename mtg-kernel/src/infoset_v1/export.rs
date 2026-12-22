@@ -2,7 +2,10 @@
 
 use super::ledger::{AllocationErrorV1, NameKeyV1, NamesV1};
 use super::pins::{allocate_pins, allocate_pins_independent_v4, PinCapacityV1, PinV1};
-use super::projection::{is_public, live_outside_pool_v1, project_v1, ProjectionV1, SpanV1};
+use super::projection::{
+    ceased_copy_v1, is_public, live_outside_pool_v1, project_for_export, project_v1, ProjectionV1,
+    SpanV1,
+};
 use super::rewrite::{has_tag, tagged_value, ClassV1, RefV1, ResolvedV1, WalkerV1};
 use super::{ExportErrorV1, FaultCodeV1, HandleV1, RefusalCodeV1, INFOSET_SCHEMA_V1};
 use crate::ids::{ObjectId, PlayerId};
@@ -1012,6 +1015,125 @@ fn damage_history_ready_v3(input: &ExportInputV1<'_>) -> bool {
         && state.engine.pending_triggers.is_empty()
 }
 
+/// Whether `span` begins with the record that created the spell copy `id`.
+fn copy_birth(state: &GameState, id: ObjectId, span: &SpanV1) -> bool {
+    span.start_gen == 0
+        && matches!(
+            state.engine.event_history.get(span.start_event),
+            Some(crate::event::CommittedEvent::SpellCopyCreatedV1 { copy, .. }) if *copy == id
+        )
+}
+
+/// Whether `span` is a spell copy's time on the stack that ended when the
+/// copy ceased to exist there. The copy moved to no other zone, so nothing
+/// that left the stack can be mistaken for it. A copy that became a token
+/// moved, and does not count.
+fn ceased_copy(state: &GameState, id: ObjectId, span: &SpanV1) -> bool {
+    let object = state.objects.get(id);
+    object.zone == Zone::Stack && object.zone_change_count == 0 && copy_birth(state, id, span)
+}
+
+/// Whether the spell copy `id`, or the token it became, ceased and nothing
+/// live names it. Its object still holds the link to the spell it copied,
+/// which must not count as a live reference to that card.
+fn forgotten_copy(state: &GameState, projection: &ProjectionV1, id: ObjectId) -> bool {
+    !projection.kept_copies.contains(&id) && ceased_copy_v1(state, id)
+}
+
+/// A recorded creation distinguishes a virtual spell from the physical
+/// cast it names. It says nothing about two casts or unrelated departures.
+fn copy_of_cast(
+    state: &GameState,
+    copy: ObjectId,
+    birth: &SpanV1,
+    parent: ObjectId,
+    cast: &SpanV1,
+) -> bool {
+    use crate::event::CommittedEvent as E;
+    let history = &state.engine.event_history;
+    birth.start_gen == 0
+        && matches!(history.get(birth.start_event),
+            Some(E::SpellCopyCreatedV1 { copy: made, origin, .. })
+                if *made == copy && !origin.parent_was_copy && origin.parent == parent
+                && origin.parent_stack_zone_change_count == cast.start_gen)
+        && matches!(history.get(cast.start_event),
+            Some(E::SpellCast { spell, .. }) if *spell == parent)
+}
+
+/// Extra links justified by an exported row or token. Never extend a
+/// tracking span to the rest of the history of the same physical card.
+fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<(usize, ObjectId)> {
+    use crate::event::CommittedEvent as E;
+    let history = &state.engine.event_history;
+    let mut links = BTreeSet::new();
+    for (at, event) in
+        history.of_kinds_v2(&[crate::event_history_v1::EventKindV1::SpellCopyCreatedV1])
+    {
+        let E::SpellCopyCreatedV1 { copy, origin, .. } = event else {
+            continue;
+        };
+        if !projection.tracked(*copy) || !projection.tracked(origin.parent) {
+            continue;
+        }
+        let Some(birth) = projection
+            .tracked_at(*copy, 0)
+            .filter(|span| span.start_event == at)
+        else {
+            continue;
+        };
+        // A resolved copy's entry starts a new span. Bind that single
+        // creation, and the entry, to the token on the battlefield, or to a
+        // token that ceased while something live still names it. Never to a
+        // later hidden incarnation.
+        let object = state.objects.get(*copy);
+        if birth.end.is_some() {
+            let entry = projection
+                .public_path_from_stack(*copy, birth)
+                .and_then(|path| path.get(1));
+            let Some(entry) = entry.filter(|_| {
+                object.v4.is_token
+                    && (object.zone == Zone::Battlefield || projection.kept_copies.contains(copy))
+            }) else {
+                continue;
+            };
+            links.insert((at, *copy));
+            links.insert((entry.start_event, *copy));
+        }
+        if origin.parent_was_copy {
+            continue;
+        }
+        let parent = origin.parent;
+        let g = origin.parent_stack_zone_change_count;
+        let Some(span) = projection.tracked_at(parent, g) else {
+            continue;
+        };
+        // The live origin already discloses this stack incarnation. Follow
+        // it only through moves V saw from one public zone to another.
+        if projection.public_path_from_stack(parent, span).is_none() {
+            continue;
+        }
+        links.insert((at, parent));
+        // Sage's target check reads both the receipt and its adjacent
+        // marker. A receipt names *two* epochs, including the pre-stack
+        // generation, so the normal current-span test cannot carry it. The
+        // finished export authenticates the receipt against the token's
+        // origin (`stack_continuation_assertions`) and refuses another one.
+        if !object.v4.is_token {
+            continue;
+        }
+        let Some(receipt_at) = span.start_event.checked_sub(1) else {
+            continue;
+        };
+        if let Some(E::PublishedCastIdentityV1 { receipt }) = history.get(receipt_at) {
+            if receipt.spell == parent && receipt.stack_zone_change_count == g {
+                links.insert((receipt_at, parent));
+                links.insert((span.start_event, parent));
+            }
+        }
+    }
+    links
+}
+
 pub(crate) const R2_LIMITED_CATALOG_DETAIL: &str =
     "Limited history has no viewer-safe infoset projection";
 
@@ -1126,11 +1248,7 @@ fn export_versioned(
             }
         }
     }
-    let mut projection = if visibility_v2 {
-        super::projection::project_v2(state, input.journal, v)
-    } else {
-        project_v1(state, input.journal, v)
-    };
+    let mut projection = project_for_export(state, input.journal, v, visibility_v2);
     if let Some(evidence) = &reveal_evidence_v4 {
         // The old guard treated every reveal as a possible event-less move.
         // Search arrivals and continuously public non-stack transfers now
@@ -1328,7 +1446,7 @@ fn export_versioned(
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
-        collect_refs(&tagged, &mut record)?;
+        collect_refs(state, &projection, &tagged, &mut record)?;
     }
 
     let pins_all = contract_pins(state);
@@ -1878,7 +1996,11 @@ fn export_versioned(
     } else {
         BTreeSet::new()
     };
+    let continuation = continuation_links(state, &projection);
     let linkable = |r: &RefV1| -> bool {
+        if matches!(r.class, ClassV1::Event(e) if continuation.contains(&(e, r.object))) {
+            return true;
+        }
         if l8_bound.contains(&r.object) {
             let Some(span) = projection.last_span(r.object) else {
                 return false;
@@ -1941,6 +2063,14 @@ fn export_versioned(
         p0.get(&id).copied().unwrap_or(span_start)
     };
     let phi = |id: ObjectId, g: u32| -> Option<u32> {
+        // The producer created the virtual object at generation zero.
+        // Keep that epoch only while it is still the current stack span.
+        if projection
+            .current_span(id)
+            .is_some_and(|s| copy_birth(state, id, s))
+        {
+            return Some(g);
+        }
         let b = base(id);
         let g = if is(MutantV1::L10) {
             // v4: a reference's epoch is the object's epoch when the
@@ -1982,11 +2112,7 @@ fn export_versioned(
                 | crate::event::CommittedEvent::ZoneChange { .. }
                 | crate::event::CommittedEvent::SpellCast { .. }
                 | crate::event::CommittedEvent::CreateToken { .. }
-                // A spell copy's creation and departure records. V tracks no
-                // copy a producer makes (only a cast copy, at its SpellCast),
-                // so their references become tombstones, and an export with
-                // a live copy refuses, as before the records: R2 where the
-                // export pins the copy (its controller's view), R1 otherwise.
+                // Ceased copies outside a live chain get history tombstones.
                 | crate::event::CommittedEvent::SpellCopyCreatedV1 { .. }
                 | crate::event::CommittedEvent::SpellCopyCeasedV1 { .. }
                 // The public cast announcement right before SpellCast; an
@@ -2216,6 +2342,9 @@ fn export_versioned(
             let own = phi(*id, current)
                 .ok_or_else(|| refuse(RefusalCodeV1::R2, format!("current epoch of {}", id.0)))?;
             map.insert("zone_change_count".into(), Value::from(own));
+            if forgotten_copy(state, &projection, *id) {
+                map.insert("spell_copy_origin".into(), Value::Null);
+            }
             let mut walker = WalkerV1 {
                 resolve: &mut resolve,
                 timestamp: &mut ts,
@@ -2493,7 +2622,12 @@ fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
             RefusalCodeV1::R2,
             format!("{R2_RESOLVED_COPY_DETAIL_V1}: {error}"),
         )
-    })
+    })?;
+    if let Some(pending) = &restored.engine.pending_spell_copy {
+        crate::engine::validate_pending_spell_copy(&restored, pending)
+            .map_err(stack_continuation_refusal_v1)?;
+    }
+    Ok(())
 }
 
 fn stack_continuation_refusal_v1(error: String) -> ExportErrorV1 {
@@ -2536,25 +2670,32 @@ pub(crate) fn batch_twin_v1(
             .spans
             .iter()
             .filter(|s| from_span.is_none_or(|start| s.start_item >= start))
-            .filter_map(|s| s.end)
-            .filter(|e| e.last_gen >= g);
+            .filter_map(|s| s.end.map(|end| (s, end)))
+            .filter(|(_, e)| e.last_gen >= g);
         let mut lapsed = false;
-        for end in ends {
+        for (span, end) in ends {
             if lapsed {
                 break;
             }
             lapsed = !end.split;
             let batch = projection.batch_of(bounds, end.item);
-            let twin =
-                projection.objects.iter().enumerate().find(|(i, other)| {
-                    let other_obj = state.objects.get(ObjectId(*i as u32));
-                    *i != r.object.0 as usize
-                        && other_obj.owner == o.owner
-                        && card_name(other_obj.card_def) == card_name(o.card_def)
-                        && other.spans.iter().filter_map(|s| s.end).any(|e| {
-                            e.from == end.from && projection.batch_of(bounds, e.item) == batch
+            let twin = projection.objects.iter().enumerate().find(|(i, other)| {
+                let id = ObjectId(*i as u32);
+                let other_obj = state.objects.get(id);
+                *i != r.object.0 as usize
+                    && other_obj.owner == o.owner
+                    && card_name(other_obj.card_def) == card_name(o.card_def)
+                    && other.spans.iter().any(|s| {
+                        s.end.is_some_and(|e| {
+                            e.from == end.from
+                                && projection.batch_of(bounds, e.item) == batch
+                                && !(end.from == Zone::Stack
+                                    && (ceased_copy(state, id, s)
+                                        || copy_of_cast(state, r.object, span, id, s)
+                                        || copy_of_cast(state, id, s, r.object, span)))
                         })
-                });
+                    })
+            });
             if let Some((i, _)) = twin {
                 return Some((g, end.item, end.from, ObjectId(i as u32)));
             }
@@ -2575,7 +2716,7 @@ pub(crate) fn refusal_diagnostics_v1(input: &ExportInputV1<'_>) -> Value {
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
-        if collect_refs(&tagged, &mut record).is_err() {
+        if collect_refs(state, &projection, &tagged, &mut record).is_err() {
             return json!({"error": "collect pass refused"});
         }
     }
@@ -2818,6 +2959,8 @@ pub(crate) fn r2_order_diagnostics_v1(input: &ExportInputV1<'_>) -> Value {
 
 /// Collect pass: every reference with its region.
 fn collect_refs(
+    state: &GameState,
+    projection: &ProjectionV1,
     tagged: &Value,
     record: &mut dyn FnMut(RefV1, &'static str),
 ) -> Result<(), ExportErrorV1> {
@@ -2856,6 +2999,12 @@ fn collect_refs(
             walker.self_object = Some(ObjectId(i as u32));
             if let Some(m) = item.as_object_mut() {
                 m.remove("zone_change_count");
+                // The creation record of a ceased copy that nothing live
+                // names is the sole remaining reference to its parent, not
+                // a live link between two departed Chain Lightning copies.
+                if forgotten_copy(state, projection, ObjectId(i as u32)) {
+                    m.remove("spell_copy_origin");
+                }
                 for (k, f) in m.iter_mut() {
                     // Amendment 43.8: an object's attachment list names
                     // objects in their current incarnation (every zone
@@ -3180,7 +3329,7 @@ pub(crate) fn seam_refs_v1(state: &GameState, viewer: PlayerId) -> Vec<String> {
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
-        if collect_refs(&tagged, &mut record).is_err() {
+        if collect_refs(state, &projection, &tagged, &mut record).is_err() {
             return vec!["collect refused".into()];
         }
     }

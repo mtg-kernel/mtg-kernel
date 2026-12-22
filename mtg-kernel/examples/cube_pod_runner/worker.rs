@@ -30,6 +30,13 @@ const POLL: Duration = Duration::from_millis(250);
 const STACK_BYTES: usize = 64 << 20;
 static NEXT_WORKER: AtomicU64 = AtomicU64::new(0);
 
+/// What a by-name reset of a uniform worker can select.
+const UNIFORM_RESETS: &[ByNameReset] = &[
+    ByNameReset::ConfirmedByNameV2,
+    ByNameReset::OpeningWorkBound,
+    ByNameReset::Unconfirmed,
+];
+
 /// The flag of the uniform worker with this transport and hand rule.
 fn uniform_flag(typed: bool, rule: HandRule) -> &'static str {
     match (typed, rule) {
@@ -182,27 +189,25 @@ fn launch_name(progress: &Path) -> Fallible<&str> {
         .ok_or_else(|| format!("{} is in no launch directory", progress.display()))
 }
 
-/// Accepts a by-name reply only with the evidence of this very attempt. An
-/// error names the check that failed; until all have passed, the caller has
-/// no outcome to count.
+/// Accepts a by-name reply only with the evidence of this very attempt, of a
+/// reset that its kind of worker can report (`resets`). An error names the
+/// check that failed; until all have passed, the caller has no outcome to
+/// count.
 fn accept_by_name(
     line: &str,
     launch: &str,
     id: u64,
     seats: [usize; 2],
+    resets: &[ByNameReset],
 ) -> Fallible<AttemptOutcome> {
     use mtg_kernel::cube_pod_runner_v1::{
         is_watchdog_end, ATTEMPT_PROCESS_DEATH, ATTEMPT_WORKER_IO,
     };
     let ByNameLine { envelope, attempt } = ByNameLine::<Reply>::read(line)?;
-    let status = [
-        ByNameReset::ConfirmedByNameV2,
-        ByNameReset::OpeningWorkBound,
-        ByNameReset::Unconfirmed,
-    ]
-    .into_iter()
-    .find(|status| envelope == reset_envelope(launch, id, *status))
-    .ok_or_else(|| format!("{envelope} is no reset evidence of attempt {id} of {launch}"))?;
+    let status = resets
+        .iter()
+        .find(|status| envelope == reset_envelope(launch, id, **status))
+        .ok_or_else(|| format!("{envelope} is no reset evidence of attempt {id} of {launch}"))?;
     let supervisors_own = match &attempt.end {
         GameEnd::SessionError { code, .. } => {
             matches!(code.as_str(), ATTEMPT_PROCESS_DEATH | ATTEMPT_WORKER_IO)
@@ -269,9 +274,10 @@ pub(super) fn serve(
     })
 }
 
-/// [`serve`] under the by-name rule. A line of the legacy protocol, or a
-/// request for another launch, ends the worker without a reply.
-fn serve_by_name(
+/// [`serve`] under the by-name rule. A line of the legacy protocol, a request
+/// for another launch, or an attempt whose reset contradicts by-name play ends
+/// the worker without a reply.
+pub(super) fn serve_by_name(
     progress_path: &Path,
     interval: Duration,
     pilot: &dyn ByNamePilot,
@@ -291,7 +297,7 @@ fn serve_by_name(
             progress.begin(id);
             let (outcome, status) = request
                 .attempt
-                .play(|spec, caps, sampled| pilot.play_by_name(spec, caps, sampled));
+                .play(|spec, caps, sampled| pilot.play_by_name(spec, caps, sampled))?;
             let reply = ByNameLine {
                 envelope: reset_envelope(launch, id, status),
                 attempt: Reply::new(id, outcome),
@@ -420,6 +426,8 @@ pub(super) struct AttemptWorker {
     next_id: u64,
     /// The hand rule of every attempt, fixed by the flag it was launched with.
     rule: HandRule,
+    /// The resets that this kind of worker can report by name.
+    resets: &'static [ByNameReset],
     /// Set once the process is retired, so the destructor does not kill it
     /// again.
     retired: bool,
@@ -429,7 +437,15 @@ pub(super) struct AttemptWorker {
 }
 
 impl AttemptWorker {
-    pub(super) fn launch(limit: Duration, mut command: Command, flag: &str) -> io::Result<Self> {
+    /// Starts `command` as the worker that `flag` names. `rule` and `resets`
+    /// are what that flag's worker plays and can report.
+    pub(super) fn launch(
+        limit: Duration,
+        mut command: Command,
+        flag: &str,
+        rule: HandRule,
+        resets: &'static [ByNameReset],
+    ) -> io::Result<Self> {
         // No worker starts without a running sweeper, and its root is created
         // only after the sweeper has started (Astra on 3b759696a).
         let sweep = sweeper().map_err(|error| {
@@ -515,8 +531,8 @@ impl AttemptWorker {
             replies,
             directory,
             next_id: 0,
-            // Any other flag starts a D9 worker, which plays the legacy rule.
-            rule: uniform_worker(flag).map_or(HandRule::Legacy, |(_, rule)| rule),
+            rule,
+            resets,
             retired: false,
             sweep,
         })
@@ -606,7 +622,7 @@ impl AttemptWorker {
                 HandRule::Legacy => serde_json::from_str::<Reply>(&line)
                     .map_err(|error| error.to_string())
                     .and_then(|reply| reply.into_outcome(id)),
-                HandRule::ByNameV2 => accept_by_name(&line, launch, id, spec.seats)
+                HandRule::ByNameV2 => accept_by_name(&line, launch, id, spec.seats, self.resets)
                     .map_err(|check| format!("a by-name reply was refused: {check}")),
             };
             let outcome = accepted.map_err(io::Error::other)?;
@@ -1199,9 +1215,10 @@ impl SupervisedUniformPilot {
         let flag = uniform_flag(self.typed, self.rule);
         #[cfg(test)]
         if let Some(command) = self.worker_command {
-            return AttemptWorker::launch(self.limit, command(), flag);
+            return AttemptWorker::launch(self.limit, command(), flag, self.rule, UNIFORM_RESETS);
         }
-        AttemptWorker::launch(self.limit, Command::new(std::env::current_exe()?), flag)
+        let command = Command::new(std::env::current_exe()?);
+        AttemptWorker::launch(self.limit, command, flag, self.rule, UNIFORM_RESETS)
     }
 
     fn play_inner(
@@ -1256,7 +1273,7 @@ pub(super) fn worker_failure(code: &str, message: String) -> AttemptOutcome {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use mtg_kernel::cube_draft_v1::{basic_land_ids, CubePool, Deck};
     use mtg_kernel::cube_pod_runner_v1::{
@@ -1874,7 +1891,10 @@ for line in sys.stdin:
     /// the directory is the one its launch created.
     #[test]
     fn dropping_an_unretired_worker_only_kills_it() {
-        let mut worker = AttemptWorker::launch(Duration::from_secs(30), sleeper(), FLAG).unwrap();
+        let limit = Duration::from_secs(30);
+        let mut worker =
+            AttemptWorker::launch(limit, sleeper(), FLAG, HandRule::Legacy, UNIFORM_RESETS)
+                .unwrap();
         let (queue, swept) = mpsc::channel();
         worker.sweep = queue;
         let (pid, directory) = (worker.pid(), worker.directory.clone());
@@ -2010,16 +2030,16 @@ for line in sys.stdin:
     }
 
     /// #1342: the launch of the by-name lines below.
-    const LAUNCH: &str = "cube-pod-7-3";
-    const CAPS: GameCaps = GameCaps {
+    pub(crate) const LAUNCH: &str = "cube-pod-7-3";
+    pub(crate) const CAPS: GameCaps = GameCaps {
         max_decisions: 5,
         max_physical_decisions: 6,
         max_policy_steps: 7,
         max_stack_objects: Some(8),
     };
     /// The lines of legacy play, ordinary and sampled, and a reply.
-    const REQUEST: &str = r#"{"id":0,"cards":[[0,0],[1]],"seats":[2,6],"episode":47,"env_seed":11,"action_seed":13,"caps":{"max_decisions":5,"max_physical_decisions":6,"max_policy_steps":7,"max_stack_objects":8},"sample_pilot_path":false}"#;
-    const SAMPLED_REQUEST: &str = r#"{"id":0,"cards":[[0,0],[1]],"seats":[2,6],"episode":47,"env_seed":11,"action_seed":13,"caps":{"max_decisions":5,"max_physical_decisions":6,"max_policy_steps":7,"max_stack_objects":8},"sample_pilot_path":true}"#;
+    pub(crate) const REQUEST: &str = r#"{"id":0,"cards":[[0,0],[1]],"seats":[2,6],"episode":47,"env_seed":11,"action_seed":13,"caps":{"max_decisions":5,"max_physical_decisions":6,"max_policy_steps":7,"max_stack_objects":8},"sample_pilot_path":false}"#;
+    pub(crate) const SAMPLED_REQUEST: &str = r#"{"id":0,"cards":[[0,0],[1]],"seats":[2,6],"episode":47,"env_seed":11,"action_seed":13,"caps":{"max_decisions":5,"max_physical_decisions":6,"max_policy_steps":7,"max_stack_objects":8},"sample_pilot_path":true}"#;
     const LEGACY_REPLY: &str = r#"{"id":0,"decisions":4,"physical_decisions":null,"policy_steps":9,"end":{"kind":"natural","winner_seat":2,"reason":"fixture"},"last_action_source":null,"first_player_seat":2,"last_acting_seat":6,"pilot_sample":null}"#;
     /// The reply to by-name attempt 1, and the reset it holds.
     const BY_NAME_REPLY: &str = r#"{"cube_hand_profile":"cube-hand/v2","hand_knowledge_by_name_v2":true,"reset":{"hand_departures_by_name_v1":false,"hand_knowledge_by_name_v2":true,"id":1,"launch":"cube-pod-7-3","status":"confirmed_by_name_v2"},"schema":"cube-attempt/v2","attempt":{"id":1,"decisions":4,"physical_decisions":null,"policy_steps":9,"end":{"kind":"natural","winner_seat":2,"reason":"fixture"},"last_action_source":null,"first_player_seat":2,"last_acting_seat":6,"pilot_sample":null}}"#;
@@ -2028,11 +2048,11 @@ for line in sys.stdin:
     const UNCONFIRMED: &str = r#"{"id":1,"launch":"cube-pod-7-3","status":"unconfirmed"}"#;
     const SAMPLE: &str = r#"{"decisions":3,"refused_decisions":0,"offered_decisions_null":0,"offered_actions_null":0,"chosen_null":0,"offered_decisions_by_card":{"7":2},"offered_actions_by_card":{},"chosen_by_card":{}}"#;
 
-    fn fixture_decks() -> [Deck; 2] {
+    pub(crate) fn fixture_decks() -> [Deck; 2] {
         [canonical_deck(&[0, 0]), canonical_deck(&[1])]
     }
 
-    fn fixture_spec(decks: &[Deck; 2]) -> AttemptSpec<'_> {
+    pub(crate) fn fixture_spec(decks: &[Deck; 2]) -> AttemptSpec<'_> {
         AttemptSpec {
             decks: decks.each_ref(),
             seats: [2, 6],
@@ -2074,15 +2094,28 @@ for line in sys.stdin:
             _: &AttemptSpec<'_>,
             _: &GameCaps,
             _: bool,
-        ) -> (AttemptOutcome, ByNameReset) {
-            (self.0.clone(), self.1)
+        ) -> Result<(AttemptOutcome, ByNameReset), String> {
+            Ok((self.0.clone(), self.1))
         }
     }
 
-    /// The line that the supervisor of launch [`LAUNCH`] writes for attempt
-    /// `id`, and what it makes of `reply`. There is no process: the reply is
-    /// already there.
+    /// [`supervise_kind`] for a uniform worker.
     fn supervise(
+        rule: HandRule,
+        id: u64,
+        spec: &AttemptSpec<'_>,
+        caps: &GameCaps,
+        sampled: bool,
+        reply: &str,
+    ) -> (String, io::Result<AttemptOutcome>) {
+        supervise_kind(UNIFORM_RESETS, rule, id, spec, caps, sampled, reply)
+    }
+
+    /// The line that the supervisor of launch [`LAUNCH`] writes for attempt
+    /// `id`, and what it makes of `reply` from a worker that can report
+    /// `resets`. There is no process: the reply is already there.
+    pub(crate) fn supervise_kind(
+        resets: &'static [ByNameReset],
         rule: HandRule,
         id: u64,
         spec: &AttemptSpec<'_>,
@@ -2103,6 +2136,7 @@ for line in sys.stdin:
             directory: std::env::temp_dir().join(LAUNCH),
             next_id: id,
             rule,
+            resets,
             retired: true,
             sweep: mpsc::channel().0,
         };
@@ -2205,19 +2239,37 @@ for line in sys.stdin:
         }
     }
 
-    /// One change at a time to a valid by-name reply, ordinary or sampled: the
-    /// supervisor refuses it, names the check, and counts nothing.
-    #[test]
-    fn a_by_name_reply_needs_the_evidence_of_its_own_attempt() {
+    /// One change at a time to `valid`, the reply that confirms by-name attempt
+    /// 1 of [`LAUNCH`] at seats 2 and 6 with the outcome `expected`: the
+    /// supervisor of a worker that can report `resets` refuses it, names the
+    /// check, and counts nothing.
+    pub(crate) fn refuse_each_change(
+        resets: &'static [ByNameReset],
+        spec: &AttemptSpec<'_>,
+        caps: &GameCaps,
+        sampled: bool,
+        valid: &str,
+        expected: &AttemptOutcome,
+    ) {
         const EVIDENCE: &str = "is no reset evidence of attempt 1 of cube-pod-7-3";
         const FORM: &str = "not in the form that this side writes";
-        const END: &str = r#"{"kind":"natural","winner_seat":2,"reason":"fixture"}"#;
         const WATCHDOG: &str = r#"{"kind":"terminal","code":"watchdog","classification":"watchdog","reason":"watchdog_seconds"}"#;
         const DEATH: &str =
             r#"{"kind":"session_error","code":"attempt_worker_process_death","message":"fixture"}"#;
         const WORKER_IO: &str =
             r#"{"kind":"session_error","code":"attempt_worker_io","message":"fixture"}"#;
         const SUPERVISORS_OWN: &str = "an end that only its supervisor reports";
+        let end = serde_json::to_string(&expected.end).unwrap();
+        let end = end.as_str();
+        let end_with_a_rule = format!(r#"{},"rule":1}}"#, end.strip_suffix('}').unwrap());
+        let bound = if resets.contains(&ByNameReset::OpeningWorkBound) {
+            "OpeningWorkBound does not fit"
+        } else {
+            EVIDENCE
+        };
+        let departed = BOUND.replace(r#"v1":false"#, r#"v1":true"#);
+        let no_departures = BOUND.replace(r#""hand_departures_by_name_v1":false,"#, "");
+        let no_knowledge = BOUND.replace(r#""hand_knowledge_by_name_v2":false,"#, "");
         let changes = [
             // The envelope.
             (r#""schema":"cube-attempt/v2","#, "", EVIDENCE),
@@ -2247,8 +2299,13 @@ for line in sys.stdin:
             ("confirmed_by_name_v2", "unconfirmed", EVIDENCE),
             // An opening bound, yet with by-name knowledge.
             ("confirmed_by_name_v2", "opening_work_bound", EVIDENCE),
+            // An opening bound with the wrong departures flag, or with one
+            // flag missing.
+            (CONFIRMED, departed.as_str(), EVIDENCE),
+            (CONFIRMED, no_departures.as_str(), EVIDENCE),
+            (CONFIRMED, no_knowledge.as_str(), EVIDENCE),
             // The attempt.
-            (CONFIRMED, BOUND, "OpeningWorkBound does not fit"),
+            (CONFIRMED, BOUND, bound),
             (CONFIRMED, UNCONFIRMED, "Unconfirmed does not fit"),
             (
                 r#""first_player_seat":2"#,
@@ -2260,55 +2317,98 @@ for line in sys.stdin:
                 r#""first_player_seat":null"#,
                 "ConfirmedByNameV2 does not fit",
             ),
-            (END, WATCHDOG, SUPERVISORS_OWN),
-            (END, DEATH, SUPERVISORS_OWN),
-            (END, WORKER_IO, SUPERVISORS_OWN),
+            (end, WATCHDOG, SUPERVISORS_OWN),
+            (end, DEATH, SUPERVISORS_OWN),
+            (end, WORKER_IO, SUPERVISORS_OWN),
             (r#""id":1,"dec"#, r#""id":0,"dec"#, "reply id 0"),
             (r#""id":1,"dec"#, r#""id":0,"id":1,"dec"#, "duplicate field"),
             (r#""id":1,"dec"#, r#""rule":1,"id":1,"dec"#, "unknown field"),
-            (r#""fixture"}"#, r#""fixture","rule":1}"#, FORM),
+            (end, end_with_a_rule.as_str(), FORM),
         ];
+        let counter = game_decision_counter();
+        let play = |reply: &str| {
+            counter.store(77, Ordering::Relaxed);
+            supervise_kind(resets, HandRule::ByNameV2, 1, spec, caps, sampled, reply).1
+        };
+        assert_eq!(play(valid).unwrap(), *expected);
+        assert_eq!(counter.load(Ordering::Relaxed), expected.decisions);
+
+        let refuse = |reply: &str, reason: &str| {
+            let error = play(reply).expect_err(reply);
+            assert_eq!(error.kind(), io::ErrorKind::Other, "{error}: {reply}");
+            assert!(error.to_string().contains(reason), "{error}: {reply}");
+            assert_eq!(counter.load(Ordering::Relaxed), 77, "{reply}");
+        };
+        for (from, to, reason) in changes {
+            assert_eq!(valid.matches(from).count(), 1, "{from}");
+            refuse(&valid.replace(from, to), reason);
+        }
+        let no_reset = valid.replace(&format!(r#""reset":{CONFIRMED},"#), "");
+        assert_ne!(no_reset, valid);
+        refuse(&no_reset, EVIDENCE);
+        let (_, attempt) = valid.split_once(r#""attempt":"#).unwrap();
+        let legacy = attempt.strip_suffix('}').unwrap();
+        refuse(legacy, "missing field `attempt`");
+    }
+
+    /// The checks of [`refuse_each_change`] on a uniform worker's reply,
+    /// ordinary and sampled.
+    #[test]
+    fn a_by_name_reply_needs_the_evidence_of_its_own_attempt() {
         let decks = fixture_decks();
         let spec = fixture_spec(&decks);
-        let counter = game_decision_counter();
-        for sampled in [false, true] {
-            let mut expected = fixture_outcome();
-            let mut valid = BY_NAME_REPLY.to_owned();
-            if sampled {
-                expected.pilot_sample = Some(PilotSampleCounts {
-                    decisions: 3,
-                    offered_decisions_by_card: [(7, 2)].into(),
-                    ..PilotSampleCounts::default()
-                });
-                valid = valid.replace(
-                    r#""pilot_sample":null"#,
-                    &format!(r#""pilot_sample":{SAMPLE}"#),
-                );
-            }
-            let play = |reply: &str| {
-                counter.store(77, Ordering::Relaxed);
-                supervise(HandRule::ByNameV2, 1, &spec, &CAPS, sampled, reply).1
-            };
-            assert_eq!(play(&valid).unwrap(), expected);
-            assert_eq!(counter.load(Ordering::Relaxed), 4);
+        let mut expected = fixture_outcome();
+        refuse_each_change(
+            UNIFORM_RESETS,
+            &spec,
+            &CAPS,
+            false,
+            BY_NAME_REPLY,
+            &expected,
+        );
+        expected.pilot_sample = Some(PilotSampleCounts {
+            decisions: 3,
+            offered_decisions_by_card: [(7, 2)].into(),
+            ..PilotSampleCounts::default()
+        });
+        let sampled = BY_NAME_REPLY.replace(
+            r#""pilot_sample":null"#,
+            &format!(r#""pilot_sample":{SAMPLE}"#),
+        );
+        refuse_each_change(UNIFORM_RESETS, &spec, &CAPS, true, &sampled, &expected);
+    }
 
-            let refuse = |reply: &str, reason: &str| {
-                let error = play(reply).expect_err(reply);
-                assert_eq!(error.kind(), io::ErrorKind::Other, "{error}: {reply}");
-                assert!(error.to_string().contains(reason), "{error}: {reply}");
-                assert_eq!(counter.load(Ordering::Relaxed), 77, "{reply}");
-            };
-            for (from, to, reason) in changes {
-                assert_eq!(valid.matches(from).count(), 1, "{from}");
-                refuse(&valid.replace(from, to), reason);
+    /// A pilot whose reset contradicts by-name play reports no status, so the
+    /// worker ends without a reply.
+    #[test]
+    fn issue1342_contradicted_by_name_play_gets_no_reply() {
+        struct Contradicted;
+        impl GamePilot for Contradicted {
+            fn play(&self, _: &AttemptSpec<'_>, _: &GameCaps) -> AttemptOutcome {
+                fixture_outcome()
             }
-            let no_reset = valid.replace(&format!(r#""reset":{CONFIRMED},"#), "");
-            assert_ne!(no_reset, valid);
-            refuse(&no_reset, EVIDENCE);
-            let (_, attempt) = valid.split_once(r#""attempt":"#).unwrap();
-            let legacy = attempt.strip_suffix('}').unwrap();
-            refuse(legacy, "missing field `attempt`");
         }
+        impl ByNamePilot for Contradicted {
+            fn play_by_name(
+                &self,
+                _: &AttemptSpec<'_>,
+                _: &GameCaps,
+                _: bool,
+            ) -> Result<(AttemptOutcome, ByNameReset), String> {
+                Err("fixture".to_owned())
+            }
+        }
+        let decks = fixture_decks();
+        let (line, _) = supervise(
+            HandRule::ByNameV2,
+            1,
+            &fixture_spec(&decks),
+            &CAPS,
+            false,
+            "",
+        );
+        let served = serve_one(HandRule::ByNameV2, &Contradicted, LAUNCH, &line);
+        assert_eq!(served, (String::new(), Err("fixture".to_owned())));
     }
 
     /// Neither loop answers a line of the other rule or a field it does not
@@ -2424,7 +2524,7 @@ for line in sys.stdin:
                 assert!(played.decisions > 0, "{played:?}");
                 assert_eq!(
                     (played, ByNameReset::ConfirmedByNameV2),
-                    pilot.play_by_name(&spec, &caps, sampled)
+                    pilot.play_by_name(&spec, &caps, sampled).unwrap()
                 );
             }
         }
@@ -2458,16 +2558,20 @@ for line in sys.stdin:
         };
         let limit = Duration::from_secs(60);
         for flag in [FLAG, TYPED_FLAG, BY_NAME_FLAG, TYPED_BY_NAME_FLAG] {
+            let (_, rule) = uniform_worker(flag).unwrap();
             let mut command = Command::new(std::env::current_exe().unwrap());
             // With one thread, the harness would put the test's name in front
             // of the first reply.
             command.args(["--exact", TEST, "--test-threads=2", "--"]);
-            let mut worker = AttemptWorker::launch(limit, command, flag).unwrap();
+            let mut worker =
+                AttemptWorker::launch(limit, command, flag, rule, UNIFORM_RESETS).unwrap();
             // The harness is the first to write to the worker's output.
+            let deadline = Instant::now() + limit;
             let announced = |line: io::Result<String>| line.unwrap().starts_with("running");
-            while !announced(worker.replies.recv_timeout(limit).unwrap()) {}
+            while !announced(receive_by(&worker.replies, deadline).unwrap()) {}
             let played = worker.play(&spec, &caps, limit, false).unwrap();
             assert!(played.decisions > 0, "{flag}: {played:?}");
+            assert!(!is_watchdog_end(&played.end), "{flag}: {played:?}");
         }
     }
 
