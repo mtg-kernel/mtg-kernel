@@ -34929,16 +34929,136 @@ fn run_step_entry_action_after(
     }
 }
 
-fn animation_expires_at_cleanup(object: &crate::state::GameObject) -> bool {
-    object.v4.animation_timestamp.is_some()
-        && card_def::CARD_DEFS[object.card_def as usize]
-            .animation
-            .is_some_and(|animation| animation.until_end_of_turn)
+/// If `event` records the animation that its permanent has now: the permanent,
+/// the card it was when the ability resolved, and whether the animation is
+/// "until end of turn". Builds without the Eternal cards write no such
+/// records, and saves from before 2026-11-26 have none.
+fn current_animation_record_v1(
+    state: &GameState,
+    event: &CommittedEvent,
+) -> Option<(ObjectId, u16, bool)> {
+    let CommittedEvent::CopyEntryProvenanceV1 { journal } = event else {
+        return None;
+    };
+    let crate::copy_entry_v1::ProvenanceV1::LandAnimated {
+        host,
+        card_def,
+        until_end_of_turn,
+        animation_timestamp,
+        ..
+    } = journal.as_ref()
+    else {
+        return None;
+    };
+    let live = state.objects.try_get(host.object)?;
+    (live.zone_change_count == host.zone_change_count
+        && live.v4.animation_timestamp == Some(*animation_timestamp))
+    .then_some((host.object, *card_def, *until_end_of_turn))
+}
+
+/// Whether `card` is the only card with an animation of its own that the
+/// permanent `id` has been. Otherwise the record of its animation proves
+/// little: the ability on the stack can have been the other card's (113.7a),
+/// and the newer animation can have replaced a permanent one.
+fn animated_only_as_v1(state: &GameState, id: ObjectId, card: u16) -> bool {
+    let other = |shown: u16| {
+        shown != card
+            && card_def::CARD_DEFS
+                .get(usize::from(shown))
+                .is_some_and(|def| def.animation.is_some())
+    };
+    state.objects.try_get(id).is_some_and(|live| {
+        !other(live.card_def)
+            && !crate::standard_cards_v1::had_card_def_matching(
+                state,
+                id,
+                live.zone_change_count,
+                other,
+            )
+    })
+}
+
+/// The card whose own animation the permanent `id` has now, if the history
+/// proves it. An older save can still hold the timestamp of an animation that
+/// ended at an earlier cleanup, so one "until end of turn" doesn't count any
+/// more after that cleanup.
+#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
+pub(crate) fn own_animation_card_v1(state: &GameState, id: ObjectId) -> Option<u16> {
+    state.objects.try_get(id)?.v4.animation_timestamp?;
+    let mut current: Option<(u16, bool)> = None;
+    for (_, event) in state.engine.event_history.of_kinds_v2(&[
+        EventKindV1::CopyEntryProvenanceV1,
+        EventKindV1::OrdinaryCleanupStageV1,
+        EventKindV1::UpkeepBegan,
+    ]) {
+        let ends_turn_effects = match event {
+            CommittedEvent::UpkeepBegan { .. } => true,
+            CommittedEvent::OrdinaryCleanupStageV1 { stage } => stage.follows_expiration(),
+            _ => false,
+        };
+        if ends_turn_effects {
+            current = current.filter(|&(_, until_end_of_turn)| !until_end_of_turn);
+        } else if let Some((_, card, until_end_of_turn)) =
+            current_animation_record_v1(state, event).filter(|&(host, ..)| host == id)
+        {
+            current = Some((card, until_end_of_turn));
+        }
+    }
+    current
+        .map(|(card, _)| card)
+        .filter(|&card| animated_only_as_v1(state, id, card))
+}
+
+/// Those of the permanents `ids` whose animation ends at this cleanup. The
+/// animation's record decides, because a copy effect can have changed the
+/// card since. The card that the permanent shows decides if there is no
+/// record, or if the permanent has been two different cards with an
+/// animation.
+fn expiring_animations_v1(state: &GameState, ids: impl Iterator<Item = ObjectId>) -> Vec<ObjectId> {
+    let mut animated: Vec<(ObjectId, Option<bool>)> = ids
+        .filter(|&id| {
+            state
+                .objects
+                .try_get(id)
+                .is_some_and(|object| object.v4.animation_timestamp.is_some())
+        })
+        .map(|id| (id, None))
+        .collect();
+    if animated.is_empty() {
+        return Vec::new();
+    }
+    for (_, event) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::CopyEntryProvenanceV1])
+    {
+        let Some((host, card, until_end_of_turn)) = current_animation_record_v1(state, event)
+        else {
+            continue;
+        };
+        if animated_only_as_v1(state, host, card) {
+            if let Some((_, recorded)) = animated.iter_mut().find(|(id, _)| *id == host) {
+                *recorded = Some(until_end_of_turn);
+            }
+        }
+    }
+    animated
+        .into_iter()
+        .filter(|&(id, recorded)| {
+            recorded.unwrap_or_else(|| {
+                card_def::CARD_DEFS[state.objects.get(id).card_def as usize]
+                    .animation
+                    .is_some_and(|animation| animation.until_end_of_turn)
+            })
+        })
+        .map(|(id, _)| id)
+        .collect()
 }
 
 // Also used on a private copy for historical Pauper scorer inputs. Keep
 // these field updates separate from trigger, receipt and step processing.
 fn clear_cleanup_characteristics_v1(state: &mut GameState) {
+    let expired_animations = expiring_animations_v1(state, state.objects.iter().map(|(id, _)| id));
     for player in &mut state.players {
         player.poison_prevention_v1.0 = false;
     }
@@ -34950,9 +35070,9 @@ fn clear_cleanup_characteristics_v1(state: &mut GameState) {
         obj.v4.temporary_base_pt_v1 = None;
         obj.v4.skrelv_grants_v1 = None;
         obj.v4.melira_protection_v1 = None;
-        if animation_expires_at_cleanup(obj) {
-            obj.v4.animation_timestamp = None;
-        }
+    }
+    for id in expired_animations {
+        state.objects.get_mut(id).v4.animation_timestamp = None;
     }
 }
 

@@ -1684,6 +1684,1561 @@ fn iron_man_armor_animation_does_nothing_while_it_is_already_a_creature() {
     assert!(!engine::has_effective_subtype(&state, other, Subtype::Hero));
 }
 
+/// Runs `check` for each player as the active one, live and with a reload at
+/// every checkpoint.
+fn issue1574_cases(check: impl Fn(PlayerId, bool)) {
+    for actor in [P0, P1] {
+        for reloaded in [false, true] {
+            check(actor, reloaded);
+        }
+    }
+}
+
+fn issue1574_checkpoint(state: &mut GameState, reloaded: bool) {
+    if reloaded {
+        let hash = state.state_hash();
+        *state = serde_json::from_str(&serde_json::to_string(state).unwrap()).unwrap();
+        assert_eq!(state.state_hash(), hash);
+    }
+}
+
+fn issue1574_main_phase(actor: PlayerId) -> GameState {
+    let mut state = plains();
+    state.active_player = actor;
+    state.priority_player = actor;
+    state
+}
+
+/// `actor`'s first main phase with an Iron Man Armor and two other artifacts.
+fn issue1574_board(actor: PlayerId) -> (GameState, ObjectId) {
+    let mut state = issue1574_main_phase(actor);
+    let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+    put(&mut state, actor, "Wurmcoil Engine", Zone::Battlefield);
+    put(&mut state, actor, "Wurmcoil Engine", Zone::Battlefield);
+    (state, armor)
+}
+
+/// Puts the Armor's animation on the stack for {2} and keeps priority.
+fn issue1574_activate(state: &mut GameState, actor: PlayerId, armor: ObjectId) {
+    let below = state.stack.len();
+    pool(state, actor, &[], 2);
+    activate(state, armor, 0, &[]);
+    on_the_stack(state);
+    assert_eq!(state.stack.len(), below + 1);
+}
+
+fn issue1574_cast_dress_down(state: &mut GameState, actor: PlayerId) {
+    let dress = put(state, actor, "Dress Down", Zone::Hand);
+    pool(state, actor, &[ManaColor::U], 1);
+    cast(state, dress, &[]);
+    settled(state);
+    assert_eq!(zone(state, dress), Zone::Battlefield);
+}
+
+/// `actor`'s opponent flashes in Tishana's Tidebinder, and its trigger
+/// counters the ability on top of the stack. Everything below that ability is
+/// still on the stack afterwards.
+fn issue1574_tidebinder(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    let opponent = actor.opponent();
+    let ability = Target::StackItem(state.stack.last().unwrap().v4.stack_item_id);
+    let below = state.stack.len() - 1;
+    let tidebinder = put(state, opponent, "Tishana's Tidebinder", Zone::Hand);
+    pool(state, opponent, &[ManaColor::U], 2);
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(state.priority_player, actor);
+    act(state, Action::Pass);
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(state.priority_player, opponent);
+    cast(state, tidebinder, &[]);
+    match settle(state) {
+        Some(Decision::ChooseTargets { legal_targets, .. }) => {
+            assert!(legal_targets.contains(&ability))
+        }
+        other => panic!("expected Tidebinder's target, got {other:?}"),
+    }
+    act(state, Action::ChooseTarget(ability));
+    for _ in 0..10 {
+        assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+        if state.stack.len() == below {
+            return tidebinder;
+        }
+        act(state, Action::Pass);
+    }
+    panic!("Tidebinder's trigger did not resolve");
+}
+
+/// The Armor is a flying creature on the battlefield of this size.
+fn issue1574_assert_flier(state: &GameState, armor: ObjectId, size: i32) {
+    assert_eq!(zone(state, armor), Zone::Battlefield);
+    assert!(engine::object_has_type(state, armor, CardType::Creature));
+    assert_eq!(power_toughness(state, armor), (size, size));
+    assert!(keyword(state, armor, Keywords::FLYING));
+}
+
+#[test]
+fn issue1574_armor_animated_after_tidebinder_keeps_its_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        issue1574_activate(&mut state, actor, armor);
+        let first = state.stack.last().unwrap().v4.stack_item_id;
+        issue1574_activate(&mut state, actor, armor);
+        assert_eq!(state.stack.len(), 2);
+        let tidebinder = issue1574_tidebinder(&mut state, actor);
+
+        // Only the first activation is left, and the Armor has no abilities.
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].v4.stack_item_id, first);
+        assert!(!engine::object_has_type(&state, armor, CardType::Creature));
+        assert_eq!(state.priority_player, actor);
+        pool(&mut state, actor, &[], 2);
+        assert!(!activatable(&mut state, armor, 0));
+
+        // The animation is newer than Tidebinder's effect (613.7).
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+
+        // Its printed abilities come back, and the bonus still counts once.
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(tidebinder, Zone::Hand),
+        );
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+    });
+}
+
+#[test]
+fn issue1574_tidebinder_after_the_animation_takes_the_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        issue1574_activate(&mut state, actor, armor);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+        issue1574_activate(&mut state, actor, armor);
+        issue1574_checkpoint(&mut state, reloaded);
+        issue1574_tidebinder(&mut state, actor);
+        settled(&mut state);
+        assert_eq!(zone(&state, armor), Zone::Graveyard, "a 0/0");
+    });
+}
+
+#[test]
+fn issue1574_armor_animated_after_dress_down_keeps_its_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        issue1574_cast_dress_down(&mut state, actor);
+        issue1574_activate(&mut state, actor, armor);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+    });
+}
+
+#[test]
+fn issue1574_dress_down_after_the_animation_takes_the_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        // A +1/+1 counter keeps the Armor alive, to show that only the
+        // counter is left.
+        state.objects.get_mut(armor).counters.plus1_plus1 = 1;
+        issue1574_activate(&mut state, actor, armor);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 4);
+        issue1574_cast_dress_down(&mut state, actor);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        assert_eq!(zone(&state, armor), Zone::Battlefield);
+        assert_eq!(power_toughness(&state, armor), (1, 1));
+        assert!(!keyword(&state, armor, Keywords::FLYING));
+    });
+}
+
+#[test]
+fn issue1574_armor_without_a_removal_keeps_its_size_until_cleanup() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        issue1574_activate(&mut state, actor, armor);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+        issue1574_checkpoint(&mut state, reloaded);
+        pass_until(&mut state, |state| state.active_player != actor);
+        assert_eq!(zone(&state, armor), Zone::Battlefield);
+        assert!(!engine::object_has_type(&state, armor, CardType::Creature));
+        assert!(!keyword(&state, armor, Keywords::FLYING));
+        assert_eq!(power_toughness(&state, armor), (0, 0), "no bonus is left");
+    });
+}
+
+#[test]
+fn issue1574_zoetic_glyph_does_not_bring_back_a_removed_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        state.objects.get_mut(armor).counters.plus1_plus1 = 1;
+        issue1574_activate(&mut state, actor, armor);
+        settled(&mut state);
+        issue1574_cast_dress_down(&mut state, actor);
+        let glyph = put(&mut state, actor, "Zoetic Glyph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 2);
+        cast(&mut state, glyph, &[Target::Object(armor)]);
+        settled(&mut state);
+        assert_eq!(attached_to(&state, glyph), Some(armor));
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        // The Glyph's 5/4 and the counter.
+        assert_eq!(power_toughness(&state, armor), (6, 5));
+        assert!(!keyword(&state, armor, Keywords::FLYING));
+    });
+}
+
+#[test]
+fn issue1574_a_copy_of_the_armor_gets_no_bonus_from_another_cards_animation() {
+    issue1574_cases(|actor, reloaded| {
+        let mut state = issue1574_main_phase(actor);
+        let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+        let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+        let factory = put(&mut state, actor, "Mishra's Factory", Zone::Battlefield);
+        issue1574_cast_dress_down(&mut state, actor);
+        activate(&mut state, coating, 0, &[Target::Object(factory)]);
+        settled(&mut state);
+        // The Factory's own animation is newer than Dress Down.
+        pool(&mut state, actor, &[], 1);
+        activate(&mut state, factory, 0, &[]);
+        settled(&mut state);
+        assert_eq!(power_toughness(&state, factory), (2, 2));
+        let glyph = put(&mut state, actor, "Zoetic Glyph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 2);
+        cast(&mut state, glyph, &[Target::Object(factory)]);
+        settled(&mut state);
+        assert_eq!(power_toughness(&state, factory), (5, 4));
+
+        let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+        cast(&mut state, saheeli, &[]);
+        settled(&mut state);
+        activate(
+            &mut state,
+            saheeli,
+            0,
+            &[Target::Object(factory), Target::Object(armor)],
+        );
+        settled(&mut state);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        assert_eq!(engine::effective_name(&state, factory), "Iron Man Armor");
+        assert!(state.objects.get(factory).v4.animation_timestamp.is_some());
+        assert_eq!(attached_to(&state, glyph), Some(factory));
+        assert_eq!(power_toughness(&state, factory), (5, 4), "only the Glyph's");
+    });
+}
+
+#[test]
+fn issue1574_nettlecyst_keeps_its_bonus_when_the_armor_loses_its_own() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        let cyst = put(&mut state, actor, "Nettlecyst", Zone::Battlefield);
+        issue1574_activate(&mut state, actor, armor);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 4);
+        pool(&mut state, actor, &[], 2);
+        equip_to(&mut state, cyst, 0, armor);
+        issue1574_assert_flier(&state, armor, 8);
+
+        // Tidebinder's effect is newer than the animation, so only the
+        // Nettlecyst's bonus for four artifacts is left.
+        issue1574_activate(&mut state, actor, armor);
+        let tidebinder = issue1574_tidebinder(&mut state, actor);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        assert_eq!(zone(&state, armor), Zone::Battlefield);
+        assert_eq!(attached_to(&state, cyst), Some(armor));
+        assert_eq!(power_toughness(&state, armor), (4, 4));
+        assert!(!keyword(&state, armor, Keywords::FLYING));
+
+        event::propose_and_commit(
+            &mut state,
+            ProposedEvent::zone_change(tidebinder, Zone::Hand),
+        );
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 8);
+    });
+}
+
+/// Plays on to `player`'s next first main phase with an empty stack.
+fn issue1574_to_main(state: &mut GameState, player: PlayerId) {
+    pass_until(state, |state| {
+        state.active_player == player
+            && state.step == Step::Main1
+            && state.stack.is_empty()
+            && state.engine.pending_triggers.is_empty()
+    });
+}
+
+/// `actor` exiles the opponent's Wurmcoil Engine with an Assimilation Aegis
+/// and equips `host`, which becomes a copy of the Wurmcoil Engine.
+fn issue1574_aegis(state: &mut GameState, actor: PlayerId, host: ObjectId) -> ObjectId {
+    let model = put(
+        state,
+        actor.opponent(),
+        "Wurmcoil Engine",
+        Zone::Battlefield,
+    );
+    let aegis = put(state, actor, "Assimilation Aegis", Zone::Hand);
+    pool(state, actor, &[ManaColor::U, ManaColor::W], 1);
+    cast(state, aegis, &[]);
+    assert!(matches!(
+        settle(state),
+        Some(Decision::ChooseTargets { .. })
+    ));
+    choose_target(state, Target::Object(model));
+    settled(state);
+    assert_eq!(zone(state, model), Zone::Exile);
+    pool(state, actor, &[ManaColor::W; 2], 0);
+    equip_to(state, aegis, 0, host);
+    assert_eq!(engine::effective_name(state, host), "Wurmcoil Engine");
+    aegis
+}
+
+fn issue1574_disenchant(state: &mut GameState, player: PlayerId, target: ObjectId) {
+    let spell = put(state, player, "Disenchant", Zone::Hand);
+    pool(state, player, &[ManaColor::W], 1);
+    cast(state, spell, &[Target::Object(target)]);
+    settled(state);
+    assert_eq!(zone(state, target), Zone::Graveyard);
+}
+
+fn issue1574_saheeli(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    let saheeli = put(state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    pool(state, actor, &[ManaColor::U, ManaColor::R], 1);
+    cast(state, saheeli, &[]);
+    settled(state);
+    saheeli
+}
+
+/// Saheeli's -2: `host` becomes a copy of `model` until end of turn.
+fn issue1574_saheeli_copy(
+    state: &mut GameState,
+    saheeli: ObjectId,
+    host: ObjectId,
+    model: ObjectId,
+) {
+    let name = engine::effective_name(state, model).to_string();
+    activate(
+        state,
+        saheeli,
+        0,
+        &[Target::Object(host), Target::Object(model)],
+    );
+    settled(state);
+    assert_eq!(engine::effective_name(state, host), name);
+}
+
+#[test]
+fn issue1574_a_copy_of_the_armor_keeps_the_bonus_of_its_own_animation() {
+    issue1574_cases(|actor, reloaded| {
+        let mut state = issue1574_main_phase(actor);
+        let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 3);
+        cast(&mut state, metamorph, &[]);
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseEffectTargets { .. })
+        ));
+        choose_target(&mut state, Target::Object(armor));
+        settled(&mut state);
+        assert_eq!(engine::effective_name(&state, metamorph), "Iron Man Armor");
+        issue1574_cast_dress_down(&mut state, actor);
+        issue1574_activate(&mut state, actor, metamorph);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        issue1574_assert_flier(&state, metamorph, 2);
+    });
+}
+
+#[test]
+fn issue1574_an_old_factory_animation_gives_the_armor_no_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let opponent = actor.opponent();
+        let mut state = issue1574_main_phase(actor);
+        let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+        let factory = put(&mut state, actor, "Mishra's Factory", Zone::Battlefield);
+        // A first Zoetic Glyph makes the Armor a creature that can carry the
+        // Aegis. The Armor becomes a Wurmcoil Engine.
+        let glyph = put(&mut state, actor, "Zoetic Glyph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 2);
+        cast(&mut state, glyph, &[Target::Object(armor)]);
+        settled(&mut state);
+        let aegis = issue1574_aegis(&mut state, actor, armor);
+
+        // Until end of turn it is a Mishra's Factory and animates itself as
+        // one, after Tidebinder's effect removed its abilities.
+        pool(&mut state, actor, &[], 1);
+        activate(&mut state, factory, 0, &[]);
+        settled(&mut state);
+        let saheeli = issue1574_saheeli(&mut state, actor);
+        issue1574_saheeli_copy(&mut state, saheeli, armor, factory);
+        for _ in 0..2 {
+            pool(&mut state, actor, &[], 1);
+            activate(&mut state, armor, 0, &[]);
+            on_the_stack(&mut state);
+        }
+        assert_eq!(state.stack.len(), 2);
+        issue1574_tidebinder(&mut state, actor);
+        settled(&mut state);
+        assert!(state.objects.get(armor).v4.animation_timestamp.is_some());
+
+        // On the next turn it is a Wurmcoil Engine again, gets a second
+        // Glyph and loses the Aegis.
+        issue1574_next_main(&mut state, opponent, reloaded);
+        assert_eq!(engine::effective_name(&state, armor), "Wurmcoil Engine");
+        let glyph = put(&mut state, opponent, "Zoetic Glyph", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::U], 2);
+        cast(&mut state, glyph, &[Target::Object(armor)]);
+        settled(&mut state);
+        issue1574_checkpoint(&mut state, reloaded);
+        issue1574_disenchant(&mut state, opponent, aegis);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        assert_eq!(engine::effective_name(&state, armor), "Iron Man Armor");
+        assert_eq!(zone(&state, armor), Zone::Battlefield);
+        assert_eq!(power_toughness(&state, armor), (5, 4), "only the Glyph's");
+
+        // Four damage is lethal.
+        let slash = put(&mut state, opponent, "Flame Slash", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::R], 0);
+        cast(&mut state, slash, &[Target::Object(armor)]);
+        settled(&mut state);
+        assert_eq!(zone(&state, armor), Zone::Graveyard);
+    });
+}
+
+/// Lets only the top item of the stack resolve. The active player then has
+/// priority again.
+fn issue1574_resolve_top(state: &mut GameState) {
+    let below = state.stack.len() - 1;
+    for _ in 0..10 {
+        assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+        if state.stack.len() == below {
+            return;
+        }
+        act(state, Action::Pass);
+    }
+    panic!("the top item did not resolve");
+}
+
+/// The Thespian's Stage `stage` becomes a copy of `land`. As a copy, its own
+/// ability follows the printed ones of the copied card.
+fn issue1574_stage_copy(state: &mut GameState, actor: PlayerId, stage: ObjectId, land: ObjectId) {
+    let own = match engine::effective_name(state, stage) {
+        "Thespian's Stage" => 0,
+        shown => def(shown).activated_abilities.len() as u8,
+    };
+    pool(state, actor, &[], 2);
+    activate(state, stage, own, &[Target::Object(land)]);
+    on_the_stack(state);
+    issue1574_resolve_top(state);
+    assert_eq!(
+        state.objects.get(stage).card_def,
+        state.objects.get(land).card_def
+    );
+}
+
+/// `actor` controls Warleader's Call, Shifting Woodland and an untapped
+/// Thespian's Stage that is a copy of `first`. Dress Down has resolved, and an
+/// Iron Man Armor is one of the four card types in the graveyard. Returns the
+/// Stage, the Woodland and the Armor card.
+fn issue1574_stage_board(
+    actor: PlayerId,
+    first: &str,
+) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let mut state = issue1574_main_phase(actor);
+    put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+    let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+    let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+    let card = put(&mut state, actor, "Iron Man Armor", Zone::Graveyard);
+    for name in ["Gurmag Angler", "Lightning Bolt", "Island"] {
+        put(&mut state, actor, name, Zone::Graveyard);
+    }
+    let land = if first == "Shifting Woodland" {
+        woodland
+    } else {
+        put(&mut state, actor, first, Zone::Battlefield)
+    };
+    issue1574_stage_copy(&mut state, actor, stage, land);
+    // As on a later turn.
+    state.objects.get_mut(stage).tapped = false;
+    issue1574_cast_dress_down(&mut state, actor);
+    (state, stage, woodland, card)
+}
+
+/// The Stage's Shifting Woodland ability makes it a copy of the Armor `card`.
+fn issue1574_woodland_copy(
+    state: &mut GameState,
+    actor: PlayerId,
+    stage: ObjectId,
+    card: ObjectId,
+) {
+    assert_eq!(engine::effective_name(state, stage), "Shifting Woodland");
+    pool(state, actor, &[ManaColor::G; 2], 2);
+    activate(state, stage, 0, &[Target::Object(card)]);
+    on_the_stack(state);
+    issue1574_resolve_top(state);
+    assert_eq!(engine::effective_name(state, stage), "Iron Man Armor");
+}
+
+/// Lets the held animation resolve and checks the size with Warleader's Call,
+/// then also with a Zoetic Glyph. `bonus` is the Armor's own.
+fn issue1574_check_stage_bonus(
+    mut state: GameState,
+    actor: PlayerId,
+    reloaded: bool,
+    stage: ObjectId,
+    bonus: i32,
+) {
+    issue1574_checkpoint(&mut state, reloaded);
+    assert_eq!(state.stack.len(), 1);
+    settled(&mut state);
+    issue1574_checkpoint(&mut state, reloaded);
+    settled(&mut state);
+    issue1574_assert_flier(&state, stage, 1 + bonus);
+    let glyph = put(&mut state, actor, "Zoetic Glyph", Zone::Hand);
+    pool(&mut state, actor, &[ManaColor::U], 2);
+    cast(&mut state, glyph, &[Target::Object(stage)]);
+    settled(&mut state);
+    issue1574_checkpoint(&mut state, reloaded);
+    settled(&mut state);
+    assert_eq!(attached_to(&state, glyph), Some(stage));
+    assert_eq!(power_toughness(&state, stage), (6 + bonus, 5 + bonus));
+}
+
+/// The ability on the stack is the Factory's (113.7a), although the permanent
+/// is the Armor when it resolves. That it becomes the Armor's 0/0 flier then,
+/// and not a 2/2, is #1663.
+#[test]
+fn issue1574_a_factory_ability_that_resolves_on_the_armor_gives_no_bonus() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, stage, woodland, card) = issue1574_stage_board(actor, "Mishra's Factory");
+        pool(&mut state, actor, &[], 1);
+        activate(&mut state, stage, 0, &[]);
+        on_the_stack(&mut state);
+        issue1574_checkpoint(&mut state, reloaded);
+        issue1574_stage_copy(&mut state, actor, stage, woodland);
+        issue1574_checkpoint(&mut state, reloaded);
+        issue1574_woodland_copy(&mut state, actor, stage, card);
+        issue1574_checkpoint(&mut state, reloaded);
+
+        // The save still knows the card whose ability is on the stack.
+        let save = serde_json::to_value(&state).unwrap();
+        let was_factory = serde_json::json!([
+            stage,
+            state.objects.get(stage).zone_change_count,
+            id("Mishra's Factory")
+        ]);
+        assert!(save["standard_v1"]["copied_card_defs"]
+            .as_array()
+            .unwrap()
+            .contains(&was_factory));
+        issue1574_check_stage_bonus(state, actor, reloaded, stage, 0);
+    });
+}
+
+/// The same copies follow while the ability is on the stack, but it is the
+/// Armor's.
+#[test]
+fn issue1574_an_armor_ability_keeps_its_bonus_through_the_same_copies() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, stage, woodland, card) = issue1574_stage_board(actor, "Shifting Woodland");
+        issue1574_woodland_copy(&mut state, actor, stage, card);
+        issue1574_activate(&mut state, actor, stage);
+        issue1574_checkpoint(&mut state, reloaded);
+        issue1574_stage_copy(&mut state, actor, stage, woodland);
+        issue1574_checkpoint(&mut state, reloaded);
+        issue1574_woodland_copy(&mut state, actor, stage, card);
+        issue1574_check_stage_bonus(state, actor, reloaded, stage, 1);
+    });
+}
+
+/// A known gap, as before #1574: the bonus is missing, although the animation
+/// is the Armor's own. The game can't rule out that it was the Factory's.
+#[test]
+fn issue1574_an_armor_that_was_a_factory_gets_no_bonus_after_a_removal() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, stage, woodland, card) = issue1574_stage_board(actor, "Mishra's Factory");
+        issue1574_stage_copy(&mut state, actor, stage, woodland);
+        issue1574_woodland_copy(&mut state, actor, stage, card);
+        issue1574_activate(&mut state, actor, stage);
+        issue1574_check_stage_bonus(state, actor, reloaded, stage, 0);
+    });
+}
+
+/// Plays on to the first main phase of `player`'s next turn, across one
+/// cleanup, with a checkpoint on both sides.
+fn issue1574_next_main(state: &mut GameState, player: PlayerId, reloaded: bool) {
+    assert_ne!(state.active_player, player);
+    issue1574_checkpoint(state, reloaded);
+    issue1574_to_main(state, player);
+    issue1574_checkpoint(state, reloaded);
+}
+
+fn issue1574_assert_not_a_creature(state: &GameState, object: ObjectId, name: &str) {
+    assert_eq!(engine::effective_name(state, object), name);
+    assert_eq!(zone(state, object), Zone::Battlefield);
+    assert!(!engine::object_has_type(state, object, CardType::Creature));
+    assert!(!keyword(state, object, Keywords::FLYING));
+}
+
+/// Pays `cost` for the animation of a land and lets it resolve.
+fn issue1574_animate_land(state: &mut GameState, actor: PlayerId, land: ObjectId, cost: u8) {
+    pool(state, actor, &[], cost);
+    activate(state, land, 0, &[]);
+    settled(state);
+    assert!(engine::object_has_type(state, land, CardType::Creature));
+}
+
+/// The game as a save from before animations were recorded: the timestamps
+/// are there, their records are not.
+fn issue1574_forget_animation_records(state: &mut GameState) {
+    let mut save = serde_json::to_value(&*state).unwrap();
+    let history = save["engine"]["event_history"].as_array_mut().unwrap();
+    let before = history.len();
+    history.retain(|event| {
+        event["CopyEntryProvenanceV1"]["journal"]
+            .get("LandAnimated")
+            .is_none()
+    });
+    assert!(history.len() < before, "there was a record");
+    *state = serde_json::from_value(save).unwrap();
+}
+
+#[test]
+fn issue1574_the_armors_animation_ends_at_cleanup_under_an_aegis_copy() {
+    issue1574_cases(|actor, reloaded| {
+        for removed in [false, true] {
+            let opponent = actor.opponent();
+            let (mut state, armor) = issue1574_board(actor);
+            issue1574_activate(&mut state, actor, armor);
+            if removed {
+                issue1574_activate(&mut state, actor, armor);
+                issue1574_tidebinder(&mut state, actor);
+            }
+            settled(&mut state);
+            issue1574_assert_flier(&state, armor, 3);
+            let aegis = issue1574_aegis(&mut state, actor, armor);
+            issue1574_next_main(&mut state, opponent, reloaded);
+            issue1574_disenchant(&mut state, opponent, aegis);
+            issue1574_assert_not_a_creature(&state, armor, "Iron Man Armor");
+        }
+    });
+}
+
+/// The record is the Armor's own, but its animation is over.
+#[test]
+fn issue1574_an_ended_armor_animation_gives_no_bonus_on_the_next_turn() {
+    issue1574_cases(|actor, reloaded| {
+        let opponent = actor.opponent();
+        let mut state = issue1574_main_phase(actor);
+        let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+        put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+        issue1574_activate(&mut state, actor, armor);
+        issue1574_activate(&mut state, actor, armor);
+        issue1574_tidebinder(&mut state, actor);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 2);
+        let aegis = issue1574_aegis(&mut state, actor, armor);
+
+        // The Armor is a Wurmcoil Engine at cleanup. On the next turn it gets
+        // a Zoetic Glyph and loses the Aegis.
+        issue1574_next_main(&mut state, opponent, reloaded);
+        assert_eq!(state.objects.get(armor).v4.animation_timestamp, None);
+        let glyph = put(&mut state, opponent, "Zoetic Glyph", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::U], 2);
+        cast(&mut state, glyph, &[Target::Object(armor)]);
+        settled(&mut state);
+        issue1574_disenchant(&mut state, opponent, aegis);
+        issue1574_checkpoint(&mut state, reloaded);
+        assert_eq!(engine::effective_name(&state, armor), "Iron Man Armor");
+        // The Glyph's 5/4 and the Call's +1/+1.
+        assert_eq!(power_toughness(&state, armor), (6, 5));
+
+        let dismember = put(&mut state, opponent, "Dismember", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::B; 2], 1);
+        cast(&mut state, dismember, &[Target::Object(armor)]);
+        settled(&mut state);
+        assert_eq!(zone(&state, armor), Zone::Graveyard);
+    });
+}
+
+#[test]
+fn issue1574_a_factorys_animation_ends_at_cleanup_under_an_aegis_copy() {
+    issue1574_cases(|actor, reloaded| {
+        let opponent = actor.opponent();
+        let mut state = issue1574_main_phase(actor);
+        let factory = put(&mut state, actor, "Mishra's Factory", Zone::Battlefield);
+        issue1574_animate_land(&mut state, actor, factory, 1);
+        let aegis = issue1574_aegis(&mut state, actor, factory);
+        issue1574_next_main(&mut state, opponent, reloaded);
+        issue1574_disenchant(&mut state, opponent, aegis);
+        issue1574_assert_not_a_creature(&state, factory, "Mishra's Factory");
+    });
+}
+
+/// Every card here is on the Vintage Cube list.
+#[test]
+fn issue1574_a_copied_armors_animation_ends_with_saheelis_copy() {
+    issue1574_cases(|actor, reloaded| {
+        let mut state = issue1574_main_phase(actor);
+        let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+        let ring = put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+        let saheeli = issue1574_saheeli(&mut state, actor);
+        issue1574_saheeli_copy(&mut state, saheeli, ring, armor);
+        issue1574_activate(&mut state, actor, ring);
+        settled(&mut state);
+        issue1574_assert_flier(&state, ring, 2);
+
+        // A new copy on the next own turn has not been animated.
+        issue1574_next_main(&mut state, actor.opponent(), reloaded);
+        issue1574_assert_not_a_creature(&state, ring, "Sol Ring");
+        issue1574_next_main(&mut state, actor, reloaded);
+        issue1574_saheeli_copy(&mut state, saheeli, ring, armor);
+        issue1574_assert_not_a_creature(&state, ring, "Iron Man Armor");
+    });
+}
+
+/// Two lands of the Vintage Cube and a basic land are enough.
+#[test]
+fn issue1574_a_stages_animation_ends_at_cleanup_under_a_later_copy() {
+    issue1574_cases(|actor, reloaded| {
+        let opponent = actor.opponent();
+        let mut state = issue1574_main_phase(actor);
+        let pit = put(&mut state, actor, "Creeping Tar Pit", Zone::Battlefield);
+        let island = put(&mut state, actor, "Island", Zone::Battlefield);
+        let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+        issue1574_stage_copy(&mut state, actor, stage, pit);
+        issue1574_next_main(&mut state, opponent, reloaded);
+        issue1574_next_main(&mut state, actor, reloaded);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::B], 1);
+        activate(&mut state, stage, 0, &[]);
+        settled(&mut state);
+        assert_eq!(power_toughness(&state, stage), (3, 2));
+        issue1574_stage_copy(&mut state, actor, stage, island);
+
+        // On the next own turn it is a Tar Pit again, but not animated.
+        issue1574_next_main(&mut state, opponent, reloaded);
+        issue1574_next_main(&mut state, actor, reloaded);
+        issue1574_stage_copy(&mut state, actor, stage, pit);
+        issue1574_assert_not_a_creature(&state, stage, "Creeping Tar Pit");
+    });
+}
+
+// A permanent that has been two cards with an animation keeps the rule from
+// before #1574: the card it shows at cleanup decides.
+
+/// Soulstone Sanctuary's own animation is permanent. A Factory's that comes
+/// later ends, and the Sanctuary stays a creature with its Rancor.
+#[test]
+fn issue1574_a_permanent_animation_survives_a_later_factory_animation() {
+    issue1574_cases(|actor, reloaded| {
+        let mut state = issue1574_main_phase(actor);
+        let sanctuary = put(&mut state, actor, "Soulstone Sanctuary", Zone::Battlefield);
+        let factory = put(&mut state, actor, "Mishra's Factory", Zone::Battlefield);
+        let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+        issue1574_animate_land(&mut state, actor, sanctuary, 4);
+        let rancor = put(&mut state, actor, "Rancor", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::G], 0);
+        cast(&mut state, rancor, &[Target::Object(sanctuary)]);
+        settled(&mut state);
+        assert_eq!(power_toughness(&state, sanctuary), (5, 3));
+
+        // Until end of turn it is a Mishra's Factory and animates itself.
+        activate(&mut state, coating, 0, &[Target::Object(sanctuary)]);
+        settled(&mut state);
+        issue1574_animate_land(&mut state, actor, factory, 1);
+        let saheeli = issue1574_saheeli(&mut state, actor);
+        issue1574_saheeli_copy(&mut state, saheeli, sanctuary, factory);
+        issue1574_animate_land(&mut state, actor, sanctuary, 1);
+
+        issue1574_next_main(&mut state, actor.opponent(), reloaded);
+        assert_eq!(
+            engine::effective_name(&state, sanctuary),
+            "Soulstone Sanctuary"
+        );
+        assert_eq!(attached_to(&state, rancor), Some(sanctuary));
+        assert!(engine::object_has_type(
+            &state,
+            sanctuary,
+            CardType::Creature
+        ));
+        assert_eq!(power_toughness(&state, sanctuary), (5, 3));
+    });
+}
+
+/// The Stage becomes another land while its ability is on the stack, so the
+/// record names that land and its duration. At cleanup the Stage is the first
+/// land again.
+#[test]
+fn issue1574_an_animation_keeps_its_duration_if_the_stage_changes_in_response() {
+    issue1574_cases(|actor, reloaded| {
+        for (first, cost, second, stays) in [
+            ("Mishra's Factory", 1, "Soulstone Sanctuary", false),
+            ("Soulstone Sanctuary", 4, "Mishra's Factory", true),
+        ] {
+            let mut state = issue1574_main_phase(actor);
+            let land = put(&mut state, actor, first, Zone::Battlefield);
+            let other = put(&mut state, actor, second, Zone::Battlefield);
+            let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+            issue1574_stage_copy(&mut state, actor, stage, land);
+            state.objects.get_mut(stage).tapped = false;
+            pool(&mut state, actor, &[], cost);
+            activate(&mut state, stage, 0, &[]);
+            on_the_stack(&mut state);
+            issue1574_stage_copy(&mut state, actor, stage, other);
+            issue1574_checkpoint(&mut state, reloaded);
+            settled(&mut state);
+            assert!(engine::object_has_type(&state, stage, CardType::Creature));
+            state.objects.get_mut(stage).tapped = false;
+            issue1574_stage_copy(&mut state, actor, stage, land);
+
+            issue1574_next_main(&mut state, actor.opponent(), reloaded);
+            assert_eq!(engine::effective_name(&state, stage), first);
+            assert_eq!(
+                engine::object_has_type(&state, stage, CardType::Creature),
+                stays
+            );
+        }
+    });
+}
+
+/// An older temporary animation doesn't end a newer permanent one. The second
+/// cleanup is a known limit, as before #1574: the Stage shows the Factory
+/// then, and the permanent animation ends.
+#[test]
+fn issue1574_a_permanent_animation_outlasts_an_older_temporary_one() {
+    issue1574_cases(|actor, reloaded| {
+        let opponent = actor.opponent();
+        let mut state = issue1574_main_phase(actor);
+        let factory = put(&mut state, actor, "Mishra's Factory", Zone::Battlefield);
+        let sanctuary = put(&mut state, actor, "Soulstone Sanctuary", Zone::Battlefield);
+        let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+        issue1574_stage_copy(&mut state, actor, stage, factory);
+        issue1574_next_main(&mut state, opponent, reloaded);
+        issue1574_next_main(&mut state, actor, reloaded);
+        issue1574_animate_land(&mut state, actor, stage, 1);
+        let temporary = state.objects.get(stage).v4.animation_timestamp;
+        issue1574_stage_copy(&mut state, actor, stage, sanctuary);
+        issue1574_animate_land(&mut state, actor, stage, 4);
+        assert!(state.objects.get(stage).v4.animation_timestamp > temporary);
+        issue1574_next_main(&mut state, opponent, reloaded);
+        assert!(engine::object_has_type(&state, stage, CardType::Creature));
+        assert_eq!(power_toughness(&state, stage), (3, 3));
+
+        issue1574_next_main(&mut state, actor, reloaded);
+        issue1574_stage_copy(&mut state, actor, stage, factory);
+        issue1574_next_main(&mut state, opponent, reloaded);
+        assert_eq!(state.objects.get(stage).v4.animation_timestamp, None);
+    });
+}
+
+#[test]
+fn issue1574_a_permanent_animation_outlasts_an_aegis_copy() {
+    issue1574_cases(|actor, reloaded| {
+        let opponent = actor.opponent();
+        let mut state = issue1574_main_phase(actor);
+        let land = put(&mut state, actor, "Soulstone Sanctuary", Zone::Battlefield);
+        issue1574_animate_land(&mut state, actor, land, 4);
+        let aegis = issue1574_aegis(&mut state, actor, land);
+        issue1574_next_main(&mut state, opponent, reloaded);
+        issue1574_disenchant(&mut state, opponent, aegis);
+        assert_eq!(engine::effective_name(&state, land), "Soulstone Sanctuary");
+        assert!(engine::object_has_type(&state, land, CardType::Creature));
+        assert_eq!(power_toughness(&state, land), (3, 3));
+    });
+}
+
+#[test]
+fn issue1574_without_a_record_the_shown_card_decides_the_duration() {
+    issue1574_cases(|actor, reloaded| {
+        let mut state = issue1574_main_phase(actor);
+        let factory = put(&mut state, actor, "Mishra's Factory", Zone::Battlefield);
+        let sanctuary = put(&mut state, actor, "Soulstone Sanctuary", Zone::Battlefield);
+        issue1574_animate_land(&mut state, actor, factory, 1);
+        issue1574_animate_land(&mut state, actor, sanctuary, 4);
+        issue1574_forget_animation_records(&mut state);
+        assert_eq!(power_toughness(&state, factory), (2, 2));
+        issue1574_next_main(&mut state, actor.opponent(), reloaded);
+        issue1574_assert_not_a_creature(&state, factory, "Mishra's Factory");
+        assert_eq!(power_toughness(&state, sanctuary), (3, 3));
+    });
+}
+
+#[test]
+fn issue1574_without_a_record_the_armor_gets_no_bonus_after_a_removal() {
+    issue1574_cases(|actor, reloaded| {
+        let (mut state, armor) = issue1574_board(actor);
+        issue1574_cast_dress_down(&mut state, actor);
+        issue1574_activate(&mut state, actor, armor);
+        settled(&mut state);
+        issue1574_assert_flier(&state, armor, 3);
+        issue1574_forget_animation_records(&mut state);
+        issue1574_checkpoint(&mut state, reloaded);
+        // Only the timestamp is left, and it can't prove whose it is.
+        assert_eq!(power_toughness(&state, armor), (0, 0));
+    });
+}
+
+// #1574: games saved before the fix, in the middle of a decision that depends
+// on the Armor's size.
+
+/// Saves the game with another value in the last record of an animation, and
+/// loads it.
+fn issue1574_reload_with_record(state: &mut GameState, field: &str, value: serde_json::Value) {
+    let mut save = serde_json::to_value(&*state).unwrap();
+    let record = save["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .rev()
+        .find_map(|event| {
+            event
+                .get_mut("CopyEntryProvenanceV1")?
+                .get_mut("journal")?
+                .get_mut("LandAnimated")
+        })
+        .expect("the animation was recorded");
+    record[field] = value;
+    *state = serde_json::from_value(save).unwrap();
+}
+
+/// While the record names another card, the Armor has the size that it had
+/// before #1574. Played like that and saved with its own name again, the game
+/// is the one that a build from before #1574 saves.
+fn issue1574_reload_with_recorded_card(state: &mut GameState, name: &str) {
+    issue1574_reload_with_record(state, "card_def", id(name).into());
+}
+
+/// The animated Armor has its new size, or with `older` the 1/1 from
+/// Warleader's Call alone.
+fn issue1574_set_age(state: &mut GameState, armor: ObjectId, size: i32, older: bool) {
+    assert_eq!(power_toughness(state, armor), (size, size));
+    if older {
+        issue1574_reload_with_recorded_card(state, "Mishra's Factory");
+        assert_eq!(power_toughness(state, armor), (1, 1));
+    }
+}
+
+/// Passes once if the other player has priority.
+fn issue1574_priority(state: &mut GameState, player: PlayerId) {
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    if state.priority_player != player {
+        act(state, Action::Pass);
+        assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    }
+    assert_eq!(state.priority_player, player);
+}
+
+/// The loaded game stops before `answer` counts. The error names `source` or
+/// nothing.
+fn issue1574_assert_stops(state: &mut GameState, source: ObjectId, answer: Action) {
+    assert!(engine::step(&mut state.clone(), answer.clone()).is_err());
+    match engine::advance_until_decision(state) {
+        Decision::Halted {
+            mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+            source: named,
+        } => assert!([ObjectId(0), source].contains(&named), "{named:?}"),
+        other => panic!("expected a stop, got {other:?}"),
+    }
+    assert!(engine::step(state, answer).is_err());
+}
+
+/// Before #1574, a copy effect could hide the Armor's animation at cleanup,
+/// and its timestamp stayed. A save from after that cleanup still has it, from
+/// the next turn or from the priority in the cleanup step itself.
+///
+/// While its record says "permanent", an animation outlasts the cleanup as it
+/// did then.
+#[test]
+fn issue1574_an_ended_animation_in_an_older_save_gives_no_bonus() {
+    for actor in [P0, P1] {
+        for in_cleanup in [false, true] {
+            let opponent = actor.opponent();
+            let mut state = issue1574_main_phase(actor);
+            put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+            let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+            // Rancor falls off the Factory at cleanup, and its trigger gives
+            // the players priority there.
+            let factory = put(&mut state, actor, "Mishra's Factory", Zone::Battlefield);
+            issue1574_animate_land(&mut state, actor, factory, 1);
+            let rancor = put(&mut state, actor, "Rancor", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::G], 0);
+            cast(&mut state, rancor, &[Target::Object(factory)]);
+            settled(&mut state);
+            issue1574_activate(&mut state, actor, armor);
+            issue1574_activate(&mut state, actor, armor);
+            issue1574_tidebinder(&mut state, actor);
+            settled(&mut state);
+            let aegis = issue1574_aegis(&mut state, actor, armor);
+            issue1574_reload_with_record(&mut state, "until_end_of_turn", false.into());
+
+            if in_cleanup {
+                pass_until(&mut state, |state| {
+                    state.step == Step::Cleanup || state.active_player != actor
+                });
+                assert_eq!((state.step, state.active_player), (Step::Cleanup, actor));
+                assert_eq!(zone(&state, rancor), Zone::Graveyard);
+            } else {
+                issue1574_to_main(&mut state, opponent);
+            }
+            assert!(state.objects.get(armor).v4.animation_timestamp.is_some());
+            issue1574_reload_with_record(&mut state, "until_end_of_turn", true.into());
+
+            if in_cleanup {
+                issue1574_disenchant(&mut state, actor, aegis);
+            } else {
+                let glyph = put(&mut state, opponent, "Zoetic Glyph", Zone::Hand);
+                pool(&mut state, opponent, &[ManaColor::U], 2);
+                cast(&mut state, glyph, &[Target::Object(armor)]);
+                settled(&mut state);
+                issue1574_disenchant(&mut state, opponent, aegis);
+            }
+            assert_eq!(engine::effective_name(&state, armor), "Iron Man Armor");
+            // The Call's +1/+1, and the Glyph's 5/4 on the next turn.
+            let size = if in_cleanup { (1, 1) } else { (6, 5) };
+            assert_eq!(power_toughness(&state, armor), size);
+        }
+    }
+}
+
+/// The opponent's Extract a Confession, with evidence collected, waits for
+/// `actor` to sacrifice a creature with the greatest power. In response to it
+/// `actor` cast Dress Down and animated an Iron Man Armor, their only
+/// artifact. They also have Warleader's Call and two creatures named
+/// `creature`. Returns the Armor, the two creatures, Extract a Confession and
+/// the choices.
+fn issue1574_extract(
+    actor: PlayerId,
+    creature: &str,
+    older: bool,
+) -> (GameState, ObjectId, [ObjectId; 2], ObjectId, Vec<Target>) {
+    let opponent = actor.opponent();
+    let mut state = issue1574_main_phase(opponent);
+    put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+    let creatures = [(); 2].map(|()| put(&mut state, actor, creature, Zone::Battlefield));
+    let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+    let evidence = put(&mut state, opponent, "Fireblast", Zone::Graveyard);
+    let extract = put(&mut state, opponent, "Extract a Confession", Zone::Hand);
+    pool(&mut state, opponent, &[ManaColor::B], 1);
+    cast(&mut state, extract, &[]);
+    for _ in 0..10 {
+        let action = match next(&mut state) {
+            Decision::CastSpellOrPass { .. } => break,
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+            other => first_answer(other),
+        };
+        act(&mut state, action);
+    }
+    assert_eq!(zone(&state, evidence), Zone::Exile);
+
+    issue1574_priority(&mut state, actor);
+    let dress = put(&mut state, actor, "Dress Down", Zone::Hand);
+    pool(&mut state, actor, &[ManaColor::U], 1);
+    cast(&mut state, dress, &[]);
+    on_the_stack(&mut state);
+    issue1574_resolve_top(&mut state);
+    assert_eq!(zone(&state, dress), Zone::Battlefield);
+    issue1574_priority(&mut state, actor);
+    issue1574_activate(&mut state, actor, armor);
+    issue1574_resolve_top(&mut state);
+    issue1574_set_age(&mut state, armor, 2, older);
+    match settle(&mut state) {
+        Some(Decision::ChooseEffectTargets {
+            player,
+            legal_targets,
+            ..
+        }) => {
+            assert_eq!(player, actor);
+            (state, armor, creatures, extract, legal_targets)
+        }
+        other => panic!("expected a sacrifice, got {other:?}"),
+    }
+}
+
+#[test]
+fn issue1574_an_older_sacrifice_choice_stops_only_if_its_candidates_change() {
+    for actor in [P0, P1] {
+        // Both Mystics were the greatest with 2/2. Now the Armor is too.
+        let (mut state, armor, mystics, extract, legal) =
+            issue1574_extract(actor, "Elvish Mystic", true);
+        assert_eq!(legal, mystics.map(Target::Object));
+        issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+        issue1574_assert_stops(&mut state, extract, Action::ChooseEffectTarget(legal[0]));
+        for creature in [armor, mystics[0], mystics[1]] {
+            assert_eq!(zone(&state, creature), Zone::Battlefield);
+        }
+
+        // A 7/6 is the greatest either way.
+        let (mut state, armor, serpents, extract, legal) =
+            issue1574_extract(actor, "Cryptic Serpent", true);
+        assert_eq!(legal, serpents.map(Target::Object));
+        issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+        choose_target(&mut state, legal[1]);
+        settled(&mut state);
+        assert_eq!(zone(&state, serpents[0]), Zone::Battlefield);
+        assert_eq!(zone(&state, serpents[1]), Zone::Graveyard);
+        assert_eq!(zone(&state, armor), Zone::Battlefield);
+        assert_eq!(zone(&state, extract), Zone::Graveyard);
+
+        for reloaded in [false, true] {
+            let (mut state, armor, mystics, _, legal) =
+                issue1574_extract(actor, "Elvish Mystic", false);
+            assert_eq!(legal.len(), 3);
+            issue1574_checkpoint(&mut state, reloaded);
+            choose_target(&mut state, Target::Object(armor));
+            settled(&mut state);
+            assert_eq!(zone(&state, armor), Zone::Graveyard);
+            assert_eq!(zone(&state, mystics[0]), Zone::Battlefield);
+        }
+    }
+}
+
+/// `actor` attacks with an Elvish Mystic, and also with the Armor if
+/// `together`. The opponent blocks the Mystic with two Llanowar Elves, and
+/// `actor` divides its 2 damage. Warleader's Call and Dress Down are on the
+/// battlefield. Returns the Armor, the Mystic and the Elves.
+fn issue1574_damage_choice(
+    actor: PlayerId,
+    together: bool,
+    older: bool,
+) -> (GameState, ObjectId, ObjectId, [ObjectId; 2]) {
+    let opponent = actor.opponent();
+    let mut state = issue1574_main_phase(actor);
+    mtg_kernel::combat_damage_v1::enable_foundations_combat_v1(&mut state).unwrap();
+    put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+    let mystic = put(&mut state, actor, "Elvish Mystic", Zone::Battlefield);
+    let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+    let elves = [(); 2].map(|()| put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield));
+    issue1574_cast_dress_down(&mut state, actor);
+    issue1574_activate(&mut state, actor, armor);
+    settled(&mut state);
+    issue1574_set_age(&mut state, armor, 2, older);
+    pass_until(&mut state, |state| state.step == Step::DeclareAttackers);
+    let mut attackers = vec![mystic];
+    if together {
+        attackers.push(armor);
+    }
+    act(&mut state, Action::DeclareAttackers(attackers));
+    run_until(
+        &mut state,
+        |state| state.step == Step::CombatDamage,
+        |_, decision| match decision {
+            Decision::DeclareBlockers { .. } => Some(Action::DeclareBlockers(
+                elves.map(|elf| (elf, mystic)).to_vec(),
+            )),
+            _ => None,
+        },
+    );
+    (state, armor, mystic, elves)
+}
+
+/// Gives both damage of the Mystic to one of the Elves.
+fn issue1574_divide_damage(state: &mut GameState, actor: PlayerId, mystic: ObjectId) {
+    let victim = match next(state) {
+        Decision::ChooseCombatDamageRange {
+            player,
+            source,
+            recipient: Target::Object(victim),
+            minimum: 0,
+            maximum: 2,
+            ..
+        } => {
+            assert_eq!((player, source), (actor, mystic));
+            victim
+        }
+        other => panic!("expected a damage choice, got {other:?}"),
+    };
+    act(state, Action::ChooseCombatDamageRange { upper_half: true });
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(zone(state, victim), Zone::Graveyard);
+}
+
+#[test]
+fn issue1574_an_older_damage_choice_stops_only_if_the_armor_deals_damage_too() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        // The choice is the Mystic's, but it is one assignment for the whole
+        // attack, and the Armor's damage in it was 1.
+        let (mut state, armor, mystic, elves) = issue1574_damage_choice(actor, true, true);
+        issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+        let answer = Action::ChooseCombatDamageRange { upper_half: true };
+        issue1574_assert_stops(&mut state, armor, answer);
+        assert_eq!(life(&state, opponent), 20);
+        for creature in [armor, mystic, elves[0], elves[1]] {
+            assert_eq!(zone(&state, creature), Zone::Battlefield);
+            assert_eq!(state.objects.get(creature).damage, 0);
+        }
+
+        // The Armor stayed at home.
+        let (mut state, _, mystic, _) = issue1574_damage_choice(actor, false, true);
+        issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+        issue1574_divide_damage(&mut state, actor, mystic);
+        assert_eq!(life(&state, opponent), 20);
+
+        for reloaded in [false, true] {
+            let (mut state, _, mystic, _) = issue1574_damage_choice(actor, true, false);
+            issue1574_checkpoint(&mut state, reloaded);
+            issue1574_divide_damage(&mut state, actor, mystic);
+            assert_eq!(life(&state, opponent), 18);
+        }
+    }
+}
+
+/// `active` attacks with an Elvish Mystic with Rancor and divides its damage.
+/// `actor` animated the Armor under Dress Down with Warleader's Call and three
+/// artifacts, and Agony Warp gave it -3/-0. The Armor attacks too in its
+/// controller's turn. Otherwise it blocks the Mystic if `armor_blocks`. If it
+/// doesn't, a Llanowar Elves does. Returns the Armor and the Mystic.
+fn issue1574_weakened_armor(
+    active: PlayerId,
+    actor: PlayerId,
+    armor_blocks: bool,
+    older: bool,
+) -> (GameState, ObjectId, ObjectId) {
+    let mut state = issue1574_main_phase(active);
+    mtg_kernel::combat_damage_v1::enable_foundations_combat_v1(&mut state).unwrap();
+    let mystic = put(&mut state, active, "Elvish Mystic", Zone::Battlefield);
+    let angler = put(&mut state, active, "Gurmag Angler", Zone::Battlefield);
+    let elves = put(
+        &mut state,
+        active.opponent(),
+        "Llanowar Elves",
+        Zone::Battlefield,
+    );
+    put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+    let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+    put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+    put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+    issue1574_priority(&mut state, actor);
+    issue1574_cast_dress_down(&mut state, actor);
+    let rancor = put(&mut state, active, "Rancor", Zone::Hand);
+    pool(&mut state, active, &[ManaColor::G], 0);
+    cast(&mut state, rancor, &[Target::Object(mystic)]);
+    settled(&mut state);
+    issue1574_priority(&mut state, actor);
+    issue1574_activate(&mut state, actor, armor);
+    settled(&mut state);
+    issue1574_set_age(&mut state, armor, 4, older);
+    let warp = put(&mut state, active, "Agony Warp", Zone::Hand);
+    pool(&mut state, active, &[ManaColor::U, ManaColor::B], 0);
+    cast(
+        &mut state,
+        warp,
+        &[Target::Object(armor), Target::Object(angler)],
+    );
+    settled(&mut state);
+    let size = if older { (-2, 1) } else { (1, 4) };
+    assert_eq!(power_toughness(&state, armor), size);
+
+    pass_until(&mut state, |state| state.step == Step::DeclareAttackers);
+    let mut attackers = vec![mystic];
+    if active == actor {
+        attackers.push(armor);
+    }
+    act(&mut state, Action::DeclareAttackers(attackers));
+    let blocker = if armor_blocks { armor } else { elves };
+    run_until(
+        &mut state,
+        |state| state.step == Step::CombatDamage,
+        |_, decision| match decision {
+            Decision::DeclareBlockers { .. } => {
+                Some(Action::DeclareBlockers(vec![(blocker, mystic)]))
+            }
+            _ => None,
+        },
+    );
+    (state, armor, mystic)
+}
+
+/// Gives the blocker as little of the Mystic's damage as possible.
+fn issue1574_trample_over(state: &mut GameState, mystic: ObjectId) {
+    let mut choices = 0;
+    while let Decision::ChooseCombatDamageRange { source, .. } = next(state) {
+        assert_eq!(source, mystic);
+        act(state, Action::ChooseCombatDamageRange { upper_half: false });
+        choices += 1;
+    }
+    assert!(choices > 0, "there was a damage choice");
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+}
+
+/// An Armor with -2 power deals no damage, so an older assignment leaves it
+/// out. With its bonus it has 1 power.
+#[test]
+fn issue1574_an_older_damage_choice_stops_if_it_left_out_the_armor() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        // As a blocker the Armor also needs more damage now. As an unblocked
+        // attacker it is only missing.
+        for (active, armor_blocks) in [(opponent, true), (actor, false)] {
+            let (mut state, armor, mystic) =
+                issue1574_weakened_armor(active, actor, armor_blocks, true);
+            assert!(matches!(
+                next(&mut state),
+                Decision::ChooseCombatDamageRange { source, minimum: 1, .. } if source == mystic
+            ));
+            issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+            assert_eq!(power_toughness(&state, armor), (1, 4));
+            let answer = Action::ChooseCombatDamageRange { upper_half: false };
+            issue1574_assert_stops(&mut state, armor, answer);
+            assert_eq!(life(&state, active.opponent()), 20);
+            for creature in [armor, mystic] {
+                assert_eq!(zone(&state, creature), Zone::Battlefield);
+                assert_eq!(state.objects.get(creature).damage, 0);
+            }
+        }
+
+        // The Armor isn't in this combat. The Elves are a 2/2, and 1 damage
+        // tramples over them.
+        let (mut state, armor, mystic) = issue1574_weakened_armor(opponent, actor, false, true);
+        issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+        assert_eq!(power_toughness(&state, armor), (1, 4));
+        issue1574_trample_over(&mut state, mystic);
+        assert_eq!(life(&state, actor), 19);
+
+        for reloaded in [false, true] {
+            // All 3 damage has to go to the Armor, so there is no choice.
+            let (mut state, armor, mystic) = issue1574_weakened_armor(opponent, actor, true, false);
+            issue1574_checkpoint(&mut state, reloaded);
+            assert_eq!(life(&state, actor), 20);
+            assert_eq!(state.objects.get(armor).damage, 3);
+            assert_eq!(zone(&state, armor), Zone::Battlefield);
+            assert_eq!(zone(&state, mystic), Zone::Graveyard);
+
+            // 1 of the Mystic's 4 damage goes to the Elves, and the Armor
+            // deals 1.
+            let (mut state, _, mystic) = issue1574_weakened_armor(actor, actor, false, false);
+            issue1574_checkpoint(&mut state, reloaded);
+            issue1574_trample_over(&mut state, mystic);
+            assert_eq!(life(&state, opponent), 16);
+        }
+    }
+}
+
+/// Without trample, the amount that is lethal to a blocker limits no choice.
+/// So an older save goes on if only the Armor's toughness has changed.
+#[test]
+fn issue1574_an_older_damage_choice_without_trample_ignores_the_armors_toughness() {
+    for actor in [P0, P1] {
+        let active = actor.opponent();
+        for (older, upper_half) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut state = issue1574_main_phase(active);
+            mtg_kernel::combat_damage_v1::enable_foundations_combat_v1(&mut state).unwrap();
+            let mystic = put(&mut state, active, "Elvish Mystic", Zone::Battlefield);
+            let angler = put(&mut state, active, "Gurmag Angler", Zone::Battlefield);
+            for _ in 0..2 {
+                put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+            }
+            let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+            let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+            issue1574_priority(&mut state, actor);
+            issue1574_cast_dress_down(&mut state, actor);
+            issue1574_priority(&mut state, actor);
+            issue1574_activate(&mut state, actor, armor);
+            settled(&mut state);
+            if older {
+                issue1574_reload_with_recorded_card(&mut state, "Mishra's Factory");
+            }
+            let warp = put(&mut state, active, "Agony Warp", Zone::Hand);
+            pool(&mut state, active, &[ManaColor::U, ManaColor::B], 0);
+            cast(
+                &mut state,
+                warp,
+                &[Target::Object(armor), Target::Object(angler)],
+            );
+            settled(&mut state);
+            let size = if older { (-1, 2) } else { (0, 3) };
+            assert_eq!(power_toughness(&state, armor), size);
+
+            pass_until(&mut state, |state| state.step == Step::DeclareAttackers);
+            act(&mut state, Action::DeclareAttackers(vec![mystic]));
+            run_until(
+                &mut state,
+                |state| state.step == Step::CombatDamage,
+                |_, decision| match decision {
+                    Decision::DeclareBlockers { .. } => Some(Action::DeclareBlockers(vec![
+                        (armor, mystic),
+                        (elves, mystic),
+                    ])),
+                    _ => None,
+                },
+            );
+            if older {
+                issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+            } else {
+                issue1574_checkpoint(&mut state, true);
+            }
+            assert_eq!(power_toughness(&state, armor), (0, 3));
+            let first = match next(&mut state) {
+                Decision::ChooseCombatDamageRange {
+                    source,
+                    recipient: Target::Object(first),
+                    minimum: 0,
+                    maximum: 1,
+                    ..
+                } if source == mystic => first,
+                other => panic!("expected the Mystic's damage choice, got {other:?}"),
+            };
+            act(&mut state, Action::ChooseCombatDamageRange { upper_half });
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            for blocker in [armor, elves] {
+                let damage = u32::from((blocker == first) == upper_half);
+                assert_eq!(state.objects.get(blocker).damage, damage);
+                assert_eq!(zone(&state, blocker), Zone::Battlefield);
+            }
+            assert_eq!(zone(&state, mystic), Zone::Graveyard);
+            assert_eq!(life(&state, actor), 20);
+        }
+    }
+}
+
+/// In `active`'s turn, `actor`'s opponent has priority. The only creature is
+/// `actor`'s Armor, animated under Dress Down with Warleader's Call, and with
+/// a second artifact if `opal`. Returns the Armor.
+fn issue1574_only_the_armor(
+    actor: PlayerId,
+    active: PlayerId,
+    opal: bool,
+    older: bool,
+) -> (GameState, ObjectId) {
+    let mut state = issue1574_main_phase(active);
+    put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+    let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+    if opal {
+        put(&mut state, actor, "Mox Opal", Zone::Battlefield);
+    }
+    issue1574_priority(&mut state, actor);
+    issue1574_cast_dress_down(&mut state, actor);
+    issue1574_priority(&mut state, actor);
+    issue1574_activate(&mut state, actor, armor);
+    settled(&mut state);
+    issue1574_set_age(&mut state, armor, if opal { 3 } else { 2 }, older);
+    issue1574_priority(&mut state, actor.opponent());
+    (state, armor)
+}
+
+/// `actor`'s opponent chooses the target of Cut Down. Returns the Armor and
+/// Cut Down.
+fn issue1574_cut_down(
+    actor: PlayerId,
+    active: PlayerId,
+    opal: bool,
+    older: bool,
+) -> (GameState, ObjectId, ObjectId) {
+    let caster = actor.opponent();
+    let (mut state, armor) = issue1574_only_the_armor(actor, active, opal, older);
+    let cut = put(&mut state, caster, "Cut Down", Zone::Hand);
+    pool(&mut state, caster, &[ManaColor::B], 0);
+    cast(&mut state, cut, &[]);
+    match next(&mut state) {
+        Decision::ChooseTargets { legal_targets, .. } => {
+            assert_eq!(legal_targets, vec![Target::Object(armor)])
+        }
+        other => panic!("expected Cut Down's target, got {other:?}"),
+    }
+    (state, armor, cut)
+}
+
+/// The game takes back a spell that can't be cast any more, as before #1574.
+#[test]
+fn issue1574_an_older_cut_down_is_taken_back_only_if_the_armor_is_too_big_now() {
+    for actor in [P0, P1] {
+        for active in [P0, P1] {
+            let caster = actor.opponent();
+            // The Armor was a 1/1 and is a 3/3 now, too big for Cut Down.
+            let (mut state, armor, cut) = issue1574_cut_down(actor, active, true, true);
+            issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+            assert_eq!(power_toughness(&state, armor), (3, 3));
+            let answer = Action::ChooseTarget(Target::Object(armor));
+            assert!(engine::step(&mut state.clone(), answer).is_err());
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(state.priority_player, active);
+            assert!(state.stack.is_empty() && state.engine.pending_cast.is_none());
+            assert_eq!(zone(&state, cut), Zone::Hand);
+            assert_eq!(mana(&state, caster, ManaColor::B), 1, "nothing was paid");
+            issue1574_priority(&mut state, caster);
+            assert!(!castable(&mut state, cut));
+
+            // As a 2/2 it stays a legal target, in older and in new saves.
+            for older in [false, true] {
+                let (mut state, armor, cut) = issue1574_cut_down(actor, active, false, older);
+                if older {
+                    issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+                } else {
+                    issue1574_checkpoint(&mut state, true);
+                }
+                choose_target(&mut state, Target::Object(armor));
+                settled(&mut state);
+                assert_eq!(zone(&state, armor), Zone::Graveyard);
+                assert_eq!(zone(&state, cut), Zone::Graveyard);
+            }
+        }
+    }
+}
+
+/// An activated ability whose only target is too big now stops the game before
+/// its costs are paid, as before #1574. The abilities of Escape Tunnel and
+/// Legacy's Allure use the same check.
+#[test]
+fn issue1574_an_older_escape_tunnel_stops_only_if_the_armor_is_too_big_now() {
+    for actor in [P0, P1] {
+        for active in [P0, P1] {
+            for (opal, older) in [(true, true), (false, true), (false, false)] {
+                let (mut state, armor) = issue1574_only_the_armor(actor, active, opal, older);
+                let tunnel = put(
+                    &mut state,
+                    actor.opponent(),
+                    "Escape Tunnel",
+                    Zone::Battlefield,
+                );
+                activate(&mut state, tunnel, 1, &[]);
+                match next(&mut state) {
+                    Decision::ChooseTargets { legal_targets, .. } => {
+                        assert_eq!(legal_targets, vec![Target::Object(armor)])
+                    }
+                    other => panic!("expected Escape Tunnel's target, got {other:?}"),
+                }
+                if older {
+                    issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+                } else {
+                    issue1574_checkpoint(&mut state, true);
+                }
+                if opal {
+                    // The Armor was a 1/1 and is a 3/3 now.
+                    assert_eq!(power_toughness(&state, armor), (3, 3));
+                    let answer = Action::ChooseTarget(Target::Object(armor));
+                    issue1574_assert_stops(&mut state, tunnel, answer);
+                    assert!(state.stack.is_empty());
+                    assert_eq!(zone(&state, tunnel), Zone::Battlefield);
+                    assert!(!state.objects.get(tunnel).tapped, "nothing was paid");
+                } else {
+                    // As a 2/2 it stays a legal target.
+                    assert_eq!(power_toughness(&state, armor), (2, 2));
+                    choose_target(&mut state, Target::Object(armor));
+                    settled(&mut state);
+                    assert_eq!(zone(&state, tunnel), Zone::Graveyard);
+                }
+            }
+        }
+    }
+}
+
 // ---- Astrologian's Planisphere -------------------------------------------------------
 
 /// A Planisphere equipped to a Llanowar Elves.

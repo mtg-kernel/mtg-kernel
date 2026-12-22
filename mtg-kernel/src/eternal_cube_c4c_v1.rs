@@ -559,6 +559,24 @@ pub(crate) fn observes_attacks(state: &GameState) -> bool {
         .is_some()
 }
 
+/// Whether a permanent that shows Iron Man Armor and lost its printed
+/// abilities keeps the bonus of its animation: the animation is newer than
+/// the removal (613.7) and was the Armor's own. Its timestamp alone doesn't
+/// say whose animation it was, because a copy effect can change the card, so
+/// the history has to prove it (`own_animation_card_v1`).
+fn armor_bonus_outlasts_removal(state: &GameState, object: ObjectId) -> bool {
+    if def_name(state, object) != Some(IRON_MAN_ARMOR) {
+        return false;
+    }
+    let live = state.objects.get(object);
+    let Some(timestamp) = live.v4.animation_timestamp else {
+        return false;
+    };
+    live.v4.face_down_v1.is_none()
+        && crate::continuous_characteristics_v1::granted_ability_survives(state, object, timestamp)
+        && crate::engine::own_animation_card_v1(state, object) == Some(live.card_def)
+}
+
 /// The "+1/+1 for each artifact and/or enchantment you control" of a
 /// Nettlecyst attached to `object`, and the "+1/+1 for each artifact you
 /// control" of an animated Iron Man Armor.
@@ -583,7 +601,8 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
         total += i128::try_from(count).unwrap_or(0);
     }
     if animated
-        && active_named(state, object, IRON_MAN_ARMOR)
+        && (active_named(state, object, IRON_MAN_ARMOR)
+            || armor_bonus_outlasts_removal(state, object))
         && crate::continuous_characteristics_v1::animation(state, object).is_some()
     {
         let count = controlled(state, live.controller)
