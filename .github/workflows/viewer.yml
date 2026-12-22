@@ -28,7 +28,7 @@ jobs:
       - run: npm test
         working-directory: viewer
       - run: python3 -m unittest discover -s python/tests -p 'test_viewer_*.py'
-      - run: node --test web/play/save.test.mjs
+      - run: node --test web/play/save.test.mjs web/play/sw.test.mjs
       - run: python3 -m unittest discover -s site/scripts -p 'test_assemble.py'
       - run: npx playwright install --with-deps chromium webkit
         working-directory: viewer

@@ -42,7 +42,7 @@ Run from the repository root with its pinned Rust toolchain and Python, Node 24.
 rustup target add wasm32-wasip1
 python web/play/build.py --out web/play/dist
 node web/play/smoke.mjs web/play/dist --local
-node --test web/play/save.test.mjs
+node --test web/play/save.test.mjs web/play/sw.test.mjs
 python -m unittest discover -s site/scripts -p test_assemble.py
 python web/engine/materialize_release.py
 python site/scripts/assemble.py --play-dist web/play/dist --out web/play/target/site

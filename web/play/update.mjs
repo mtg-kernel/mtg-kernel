@@ -124,6 +124,10 @@ async function publish(number, { leavesNote = true } = {}) {
       setTimeout(() => reject(new Error("the update is still " + next.state)), 60000);
     });
   }, { lock: prefix, leftover: cache(number) });
+  const note = await page.evaluate(async ({ newest, url }) =>
+    (await caches.match(url, { cacheName: newest })).json(), { newest, url: play });
+  assert.equal(note.version, "release-" + number, "the install should leave its name");
+  assert(Math.abs(Date.now() - note.time) < 60000, "the install should leave the time");
   // An older worker leaves no note. The registration alone has to protect it.
   if (!leavesNote) await page.evaluate(name => caches.delete(name), newest);
   // The running game reloads on its own release. The waiting files stay.

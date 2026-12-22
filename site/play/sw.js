@@ -32,11 +32,13 @@ self.addEventListener("install", event => {
 // rest of the name.
 async function removeOldFiles() {
   await navigator.locks.request(prefix, { ifAvailable: true }, async lock => {
-    if (!lock || self.registration.installing || self.registration.waiting) return;
+    if (!lock) return;
     const last = await (await caches.match(self.registration.scope, { cacheName: newest }))?.json();
     if (last && last.version !== version && Math.abs(Date.now() - last.time) < 60000) return;
     const old = (await caches.keys()).filter(name => name.startsWith(prefix) &&
       name !== key && name !== newest && !name.slice(prefix.length).includes("/"));
+    // Look last. An older worker takes no lock, so its install can start above.
+    if (self.registration.installing || self.registration.waiting) return;
     await Promise.all(old.map(name => caches.delete(name)));
   });
 }
