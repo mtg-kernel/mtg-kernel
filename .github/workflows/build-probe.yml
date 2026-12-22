@@ -1,0 +1,72 @@
+# Temporary: measures the shared CI builds with different settings. Not for merging.
+name: Build probe
+on:
+  pull_request:
+    paths: [".github/workflows/build-probe.yml", "tools/ci/build_probe.py"]
+concurrency:
+  group: build-probe-${{ github.ref }}
+  cancel-in-progress: true
+permissions:
+  contents: read
+jobs:
+  probe:
+    name: Probe (${{ matrix.v.name }})
+    runs-on: ${{ matrix.v.os }}
+    timeout-minutes: 110
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        v:
+          - {name: windows workspace 16, os: windows-2025, what: workspace, units: 16, level: 3, jobs: 4}
+          - {name: windows workspace 64, os: windows-2025, what: workspace, units: 64, level: 3, jobs: 4}
+          - {name: windows workspace 16 O2, os: windows-2025, what: workspace, units: 16, level: 2, jobs: 4}
+          - {name: windows workspace 16 compressed memory, os: windows-2025, what: workspace, units: 16, level: 3, jobs: 4, compress: true}
+          - {name: linux limited 16, os: ubuntu-24.04, what: limited, units: 16, level: 3, jobs: 2}
+          - {name: linux limited 64, os: ubuntu-24.04, what: limited, units: 64, level: 3, jobs: 2}
+          - {name: linux limited 64 four jobs, os: ubuntu-24.04, what: limited, units: 64, level: 3, jobs: 4}
+          - {name: linux limited 16 O2, os: ubuntu-24.04, what: limited, units: 16, level: 2, jobs: 2}
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: ${{ matrix.v.units }}
+      CARGO_PROFILE_RELEASE_OPT_LEVEL: ${{ matrix.v.level }}
+      CARGO_BUILD_JOBS: ${{ matrix.v.jobs }}
+    steps:
+      - name: Add compressed swap on Linux, as in ci.yml
+        if: runner.os == 'Linux'
+        run: |
+          sudo modprobe zram
+          if grep -q '^/dev/zram0 ' /proc/swaps; then sudo swapoff /dev/zram0; fi
+          echo 1 | sudo tee /sys/block/zram0/reset > /dev/null
+          echo zstd | sudo tee /sys/block/zram0/comp_algorithm > /dev/null
+          echo 24G | sudo tee /sys/block/zram0/disksize > /dev/null
+          sudo mkswap /dev/zram0
+          sudo swapon -p 100 /dev/zram0
+      - name: Try to turn on memory compression on Windows
+        if: matrix.v.compress
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          Set-Service SysMain -StartupType Manual
+          Start-Service SysMain
+          Enable-MMAgent -MemoryCompression
+          Restart-Service SysMain
+          Start-Sleep 5
+          Get-MMAgent | Format-List
+          Get-Process | Where-Object Name -match 'Compression' | Format-Table Name, Id, WorkingSet64
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: |
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --no-self-update
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+      - name: Build and measure
+        run: |
+          python -m pip install --quiet psutil==7.2.2
+          python tools/ci/build_probe.py ${{ matrix.v.what }}
