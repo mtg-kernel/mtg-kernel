@@ -50,9 +50,11 @@ npm ci --prefix viewer
 (cd viewer && npx playwright install chromium webkit)
 node web/play/browser.mjs web/play/target/site
 node web/play/browser.mjs web/play/target/site webkit
+node web/play/update.mjs web/play/target/site
+node web/play/update.mjs web/play/target/site webkit
 ```
 
-Use `--archive PATH` to reuse a verified copy of the public ZIP or `--wasm PATH` to package a module already built from this source. Set `PLAY_SCREENSHOTS` to a scratch directory for layout evidence. The browser test also accepts the deployed Play URL in place of the assembled directory. It uses a fresh context and exercises real touch input, storage and a reload with the network disabled.
+Use `--archive PATH` to reuse a verified copy of the public ZIP or `--wasm PATH` to package a module already built from this source. Set `PLAY_SCREENSHOTS` to a scratch directory for layout evidence. The browser test also accepts the deployed Play URL in place of the assembled directory. It uses a fresh context and exercises real touch input, storage and a reload with the network disabled. The update test serves the assembled directory as three releases. It checks which files stay stored, that the saved game resumes, and that Play works offline after each update.
 
 The Viewer workflow includes Decision Studio, the spectator release and Play in the same checked artifact. Only the default branch publishes it. The homepage alone can still be assembled without `--play-dist`.
 
