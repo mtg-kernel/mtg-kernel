@@ -116,6 +116,15 @@ impl Game {
     }
 }
 
+/// The exchange of the resolving spell's stack identity with the highest one
+/// handed out, which the save itself may not name.
+fn highest_exchange(state: &GameState) -> BTreeMap<u64, u64> {
+    let pending = state.engine.pending_effect.as_ref().unwrap();
+    let spell = pending.resolving_item.v4.stack_item_id.0;
+    let highest = state.engine.next_stack_item_id;
+    BTreeMap::from([(spell, highest), (highest, spell)])
+}
+
 /// Seeds 1 to 3, then the full reversal of the stack identities the save
 /// names and the direct exchange of the resolving spell's with the highest.
 /// A save that names a single identity has nothing to reverse.
@@ -127,15 +136,11 @@ fn relabelings(state: &GameState) -> Vec<Relabeling> {
         })
         .collect();
     let ids: Vec<u64> = all[0].2.keys().copied().collect();
-    if let [first, .., last] = ids[..] {
+    if ids.len() > 1 {
         let objects = renumbering_v1(state, 0).0;
         let reversal = ids.iter().copied().zip(ids.iter().rev().copied()).collect();
         all.push(("full reversal".into(), objects.clone(), reversal));
-        all.push((
-            "direct exchange".into(),
-            objects,
-            BTreeMap::from([(first, last), (last, first)]),
-        ));
+        all.push(("direct exchange".into(), objects, highest_exchange(state)));
     }
     all
 }
@@ -365,12 +370,12 @@ fn continues_alike(label: &str, saved: &Game, check: impl Fn(&str, &Game)) -> (V
         check(&label, &game);
     }
     if items_named(saved) > 1 {
-        let (_, objects, items) = &relabelings[count - 2];
-        let reversed = saved.relabeled(objects, items);
+        let (name, objects, items) = &relabelings[count - 1];
+        let exchanged = saved.relabeled(objects, items);
         assert_eq!(
-            reversed.resolving_id(),
-            reversed.state.engine.next_stack_item_id,
-            "{label}: the reversal gives Brainstorm the highest identity"
+            exchanged.resolving_id(),
+            exchanged.state.engine.next_stack_item_id,
+            "{label}: the {name} gives Brainstorm the highest identity"
         );
     }
     (expected, count)
@@ -460,9 +465,8 @@ fn check_draws(
 }
 
 fn with_highest_identity(game: &Game) -> Game {
-    let all = relabelings(&game.state);
-    let (_, objects, items) = &all[3];
-    game.relabeled(objects, items)
+    let objects = renumbering_v1(&game.state, 0).0;
+    game.relabeled(&objects, &highest_exchange(&game.state))
 }
 
 fn owned_draw<'a>(row: &'a serde_json::Value, kind: &str) -> &'a serde_json::Value {
