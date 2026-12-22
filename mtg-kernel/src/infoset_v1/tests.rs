@@ -3292,6 +3292,18 @@ fn released_exports_are_unchanged_by_the_hand_token_fix() {
     });
     let game = format!("{:x}", game.finalize());
 
+    assert!(decisions > 20, "{decisions} decisions");
+    if cfg!(feature = "standard-magezero-fixtures") {
+        // The digests were recorded in the default build. An export with a
+        // main phase record has other bytes, so they can't match here. The
+        // test above checks the issue's own scenario in this build: every
+        // mode exports both views, with the token's owner holding no cards.
+        assert!(marked > 0, "an export keeps a main phase record");
+        assert_ne!(game, RELEASED_GAME_DIGEST_751);
+        return;
+    }
+    assert_eq!(marked, 0, "the default build records no main phase");
+
     let mut scenario = sha2::Sha256::new();
     for actor in [PlayerId::P0, PlayerId::P1] {
         let (state, lists) = ceased_hand_token_then_an_empty_hand(actor);
@@ -3302,17 +3314,6 @@ fn released_exports_are_unchanged_by_the_hand_token_fix() {
         }
     }
     let scenario = format!("{:x}", scenario.finalize());
-
-    assert!(decisions > 20, "{decisions} decisions");
-    if cfg!(feature = "standard-magezero-fixtures") {
-        // The digests were recorded in the default build. An export with a
-        // main phase record has other bytes, so they can't match here. The
-        // test above checks the same scenario in this build without digests.
-        assert!(marked > 0, "an export keeps a main phase record");
-        assert_ne!(game, RELEASED_GAME_DIGEST_751);
-        return;
-    }
-    assert_eq!(marked, 0, "the default build records no main phase");
     assert_eq!(
         (game.as_str(), scenario.as_str()),
         (RELEASED_GAME_DIGEST_751, RELEASED_SCENARIO_DIGEST_751),

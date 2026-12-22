@@ -1414,8 +1414,8 @@ fn l8(r: &AtV1) -> Option<Result<Vec<u8>, String>> {
 /// the Brainstorm replaces its mana record. Both Loriens are cycled in the
 /// Brainstorm's turn, and Eternal records each discarded card until the next
 /// untap step. The export has no rule for that record and refuses R2, so L8
-/// can't show its R8b. After the untap step P exports again and L8 refuses
-/// R8b, as in other builds.
+/// can't show its R8b. The untap step clears the record: P must then export
+/// while the node still lives, and L8 must refuse R8b, as in other builds.
 fn lorien_node_in_eternal(rec: &[AtV1], i: usize, node: &(Vec<String>, i64)) {
     assert!(
         rec[..i]
@@ -1425,8 +1425,11 @@ fn lorien_node_in_eternal(rec: &[AtV1], i: usize, node: &(Vec<String>, i64)) {
     );
     // The bridge asks for no export at a decision without a real choice.
     let absent = Ok(b"absent".to_vec());
-    let mut recorded = 0;
+    let (mut recorded, mut recovered) = (0, 0);
     for r in rec[i..].iter().filter(|r| r.nodes.contains(node)) {
+        if r.p == absent {
+            continue;
+        }
         if !r.discard_recorded {
             assert!(
                 r.p.is_ok() || r.refused() == Some("R3"),
@@ -1435,7 +1438,8 @@ fn lorien_node_in_eternal(rec: &[AtV1], i: usize, node: &(Vec<String>, i64)) {
                 r.refused()
             );
             assert_eq!(l8(r), Some(Err("R8b".to_string())), "step {}", r.step);
-        } else if r.p != absent {
+            recovered += usize::from(recorded > 0 && r.p.is_ok());
+        } else {
             recorded += 1;
             assert_eq!(r.refused(), Some("R2"), "step {}", r.step);
             let detail = r.refusal.as_deref().unwrap_or_default();
@@ -1448,6 +1452,10 @@ fn lorien_node_in_eternal(rec: &[AtV1], i: usize, node: &(Vec<String>, i64)) {
         }
     }
     assert!(recorded > 0, "a decision follows a cycled Lorien");
+    assert!(
+        recovered > 0,
+        "the next untap step clears the record and P exports with the node"
+    );
 }
 
 #[cfg(any(

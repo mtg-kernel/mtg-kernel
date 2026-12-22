@@ -900,7 +900,7 @@ jobs:
         if: matrix.group == 'eternal'
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures \
-            cauldron_grants_v1::tests::the_registered_pool_fits_cauldron_action_indices_for_two_four_copy_decks \
+            cauldron_grants_v1::tests::two_tracked_decks_fit_cauldron_action_indices \
             engine::anytarget_planeswalker_tests::anytarget_recipient_scope_matches_catalog_precedence_and_existing_order \
             limited_match_v1::tests::closed_list_v2_rejects_rules_only_reset_outside_foundations \
             spellbench_scorer_v1::tests::ready_record_carries_exactly_the_values_the_bot_pins \
