@@ -1027,9 +1027,9 @@ fn drive_fractured_identity(
     if state.engine.halted.is_some() {
         return Ok(false);
     }
-    // The template doesn't save these two. Only an Aura's copy can wait for a
-    // choice, and no copy effect here leaves an Aura on the battlefield that has
-    // either of them.
+    // The template doesn't save these two, so an Aura's copy that waits for its
+    // host loses them. Such an Aura needs more than one card: Mycosynth Lattice or
+    // Liquimetal Coating makes an Aura an artifact, and Saheeli copies that one.
     if prototyped {
         crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, true);
     }
