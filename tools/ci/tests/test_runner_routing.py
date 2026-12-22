@@ -789,8 +789,13 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("steps: &eternal-steps", parts)
         self.assertIn("steps: *eternal-steps", rest)
         self.assertNotIn("        exclude:", parts)
+        self.assertIn("Use the newest build of this commit\n        id: eternal_binary", parts)
+        self.assertIn("mv executed.txt extra.txt", parts)
+        self.assertLess(parts.index("mv executed.txt extra.txt"), parts.index("Check infoset exports"))
         self.assertIn("Check infoset exports with the Eternal catalog\n"
-                      "        if: matrix.group == 'eternal' && runner.os == 'Linux'", parts)
+                      "        if: ${{ !cancelled() && steps.eternal_binary.outcome == 'success' && "
+                      "matrix.group == 'eternal-rest' && runner.os == 'Linux' }}", parts)
+        self.assertIn("            executed.txt\n            extra.txt\n            other.json", parts)
         self.assertIn("The Eternal test archive is missing or expired. Re-run all jobs.", parts)
         self.assertIn("needs: [detect-changes, eternal-lib-build]", parts)
         self.assertIn("needs: [detect-changes, eternal-lib-build, limited-build]", rest)

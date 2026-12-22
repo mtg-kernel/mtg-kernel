@@ -253,13 +253,37 @@ if sys.argv[2] == "hang":
                 "build-1": {"listed.json": json.dumps(self.listed)},
                 "eternal-2": {"executed.txt": "stale\n"},
                 "eternal-10": {"executed.txt": "card_def::named\n"},
-                "eternal-rest-3": {"executed.txt": "new::case\n", "other.json": json.dumps(sorted(self.other))},
+                "eternal-rest-3": {"extra.txt": "new::case\n", "other.json": json.dumps(sorted(self.other))},
             }.items():
                 part = root / ("record-" + name)
                 part.mkdir()
                 for file, data in contents.items():
                     (part / file).write_text(data)
-            eternal.inventory(root, "Linux")
-            (root / "record-eternal-rest-3" / "executed.txt").write_text("")
+            eternal.inventory(root, "Windows")
+            (root / "record-eternal-rest-3" / "extra.txt").write_text("")
             with self.assertRaisesRegex(ValueError, "ran nowhere"):
+                eternal.inventory(root, "Windows")
+
+    def test_linux_infoset_record_is_named_and_may_overlap_catalog(self):
+        with tempfile.TemporaryDirectory() as directory, patch.object(eternal, "KNOWN", Path(directory) / "known"):
+            root = Path(directory)
+            eternal.KNOWN.write_text(json.dumps(self.known))
+            build, catalog, rest = [root / f"record-{group}-1" for group in ("build", "eternal", "eternal-rest")]
+            for part in (build, catalog, rest):
+                part.mkdir()
+            shared = "infoset_v1::tests::continuation_tests::overlap"
+            self.listed["listed"].extend([shared, "infoset_v1::only"])
+            (build / "listed.json").write_text(json.dumps(self.listed))
+            (catalog / "executed.txt").write_text(f"card_def::named\n{shared}\n")
+            (rest / "other.json").write_text(json.dumps(sorted(self.other)))
+            (rest / "extra.txt").write_text("new::case\n")
+            with self.assertRaisesRegex(ValueError, "executed.txt.*Re-run all jobs"):
+                eternal.inventory(root, "Linux")
+            (rest / "executed.txt").write_text(f"{shared}\n")
+            with self.assertRaisesRegex(ValueError, "missing named.*infoset_v1::only"):
+                eternal.inventory(root, "Linux")
+            (rest / "executed.txt").write_text(f"{shared}\ninfoset_v1::only\n")
+            eternal.inventory(root, "Linux")
+            (rest / "extra.txt").write_text("new::case\ninfoset_v1::only\n")
+            with self.assertRaisesRegex(ValueError, "duplicate.*infoset_v1::only"):
                 eternal.inventory(root, "Linux")

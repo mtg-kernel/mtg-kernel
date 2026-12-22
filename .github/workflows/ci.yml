@@ -1877,6 +1877,7 @@ jobs:
           path: builds
 
       - name: Use the newest build of this commit
+        id: eternal_binary
         run: |
           archive=$(find builds -name eternal-lib.tar 2>/dev/null | sort -V | tail -n 1) || archive=
           if [ ! -s "$archive" ]; then
@@ -2023,14 +2024,6 @@ jobs:
         run: |
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures native_flat_tensorizer_v2::tests::
 
-      # The whole module, as the workspace library parts run it with default
-      # features. Linux only, because it is long. The Windows job runs just the
-      # infoset tests named in its own two steps below and in the Storm step.
-      - name: Check infoset exports with the Eternal catalog
-        if: matrix.group == 'eternal' && runner.os == 'Linux'
-        run: |
-          python python/tools/run_rust_lib_filters.py --features eternal-fixtures infoset_v1::
-
       - name: Check bound-copy references in Eternal infoset exports
         if: matrix.group == 'eternal' && runner.os == 'Windows'
         run: |
@@ -2117,6 +2110,15 @@ jobs:
             exit 1
           fi
           python python/tools/run_rust_eternal_lib.py --remaining "$default" "$limited"
+          mv executed.txt extra.txt
+
+      # Run the full Linux module alongside the catalog job. This named filter
+      # only needs the binary, so still run it if the remaining tests failed.
+      # Windows keeps its narrower infoset checks in the catalog job.
+      - name: Check infoset exports with the Eternal catalog
+        if: ${{ !cancelled() && steps.eternal_binary.outcome == 'success' && matrix.group == 'eternal-rest' && runner.os == 'Linux' }}
+        run: |
+          python python/tools/run_rust_lib_filters.py --features eternal-fixtures infoset_v1::
 
       - name: Upload the tests that passed in this part
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -2124,6 +2126,7 @@ jobs:
           name: eternal-lib-record-${{ matrix.os }}-${{ matrix.group }}-${{ github.run_attempt }}
           path: |
             executed.txt
+            extra.txt
             other.json
           if-no-files-found: error
           retention-days: 1
@@ -2134,8 +2137,8 @@ jobs:
         with:
           mode: report
 
-  # Only the remaining tests need the default and Limited lists. Do not
-  # hold named checks behind the slowest Limited build.
+  # Only the remaining tests need the default and Limited lists. The Linux
+  # infoset check shares this job to balance the two library parts.
   rust-eternal-lib-rest:
     name: Rust tests (${{ matrix.os }}, ${{ matrix.group }})
     needs: [detect-changes, eternal-lib-build, limited-build]

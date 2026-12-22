@@ -205,7 +205,10 @@ def inventory(root: Path, system: str) -> None:
         rest = latest(root, "eternal-rest")
         named = (latest(root, "eternal") / "executed.txt").read_text(encoding="utf-8").splitlines()
         other = json.loads((rest / "other.json").read_text())
-        extra = (rest / "executed.txt").read_text(encoding="utf-8").splitlines()
+        extra = (rest / "extra.txt").read_text(encoding="utf-8").splitlines()
+        if system == "Linux":
+            # The full infoset filter intentionally overlaps some catalog checks.
+            named.extend((rest / "executed.txt").read_text(encoding="utf-8").splitlines())
     except FileNotFoundError as error:
         raise ValueError(f"Missing Eternal library record {error.filename}. Re-run all jobs.") from error
     check(listed, set(other), set(named), extra, json.loads(KNOWN.read_text(encoding="utf-8")), system)
