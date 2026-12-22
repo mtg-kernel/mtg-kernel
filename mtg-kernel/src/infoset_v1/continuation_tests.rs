@@ -2379,7 +2379,8 @@ mod monarch_draw {
     }
 
     /// The Admiral is back in a hand. The opponent sees the same whether it is
-    /// one or the other of two Admirals there, and whatever else is there.
+    /// one or the other of two Admirals there, and whatever else is there. The
+    /// imported games play the draw.
     #[test]
     fn the_monarchs_draw_does_not_show_which_card_returned() {
         let source = Source::ReturnedWhileTheDrawWaits;
@@ -2390,6 +2391,10 @@ mod monarch_draw {
             for [one, another] in [[(two, 0), (two, 1)], [(MINE, 0), (other, 0)]] {
                 let (state, lists) = waiting_draw_from(me, source, one.0, one.1);
                 let (world, _) = waiting_draw_from(me, source, another.0, another.1);
+                for (game, (_, which)) in [(&state, one), (&world, another)] {
+                    let label = format!("{me:?}, {:?}, {which}", one.0);
+                    check(game, &lists, &label, Next::Settle);
+                }
                 for (mode, export) in EXPORT_MODES {
                     let bytes = |game: &GameState| {
                         let input = token_input(game, me.opponent(), &lists);
@@ -2397,6 +2402,32 @@ mod monarch_draw {
                     };
                     let at = format!("{mode}, {me:?}, {:?}", one.0);
                     assert!(bytes(&state) == bytes(&world), "{at}");
+                }
+            }
+        }
+    }
+
+    /// The history row of an exported draw names the same source as the draw.
+    /// While the source stays, the row had this link already, and its bytes are
+    /// the same as before the link was kept for sources that left.
+    #[test]
+    fn the_monarchs_draw_and_its_history_row_agree_while_its_source_stays() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (state, lists) = waiting_draw(me, Source::Stays);
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let out = export(&token_input(&state, viewer, &lists)).unwrap().state;
+                    let Some(crate::effect::EffectOp::ResolveMonarchTrigger { binding }) =
+                        &out.stack[0].inline_effect
+                    else {
+                        panic!("{me:?}, {mode}, {viewer:?}");
+                    };
+                    assert_eq!(binding.source.source, out.stack[0].source);
+                    assert_eq!(
+                        out.engine.event_history[binding.history_index as usize],
+                        CommittedEvent::MonarchTrigger { binding: *binding },
+                        "{me:?}, {mode}, {viewer:?}"
+                    );
                 }
             }
         }
