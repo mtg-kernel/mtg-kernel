@@ -2750,6 +2750,76 @@ fn cube_copies_entering_copy_shows_the_ward_of_its_card() {
     }
 }
 
+/// `actor`'s Abhorrent Oculus manifested a Kappa Cannoneer in the opponent's
+/// upkeep. It is now the opponent's main phase.
+fn manifested_kappa(actor: PlayerId) -> (GameState, ObjectId) {
+    let mut state = main_phase_of(actor);
+    put(&mut state, actor, "Abhorrent Oculus", Zone::Battlefield);
+    for _ in 0..2 {
+        put(&mut state, actor, "Kappa Cannoneer", Zone::Library);
+    }
+    pass_until(&mut state, |s| {
+        s.active_player != actor && s.step == Step::Main1
+    });
+    let hidden: Vec<ObjectId> = state.players[actor.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|&object| state.objects.get(object).v4.face_down_v1.is_some())
+        .collect();
+    assert_eq!(hidden.len(), 1, "{actor:?}");
+    let live = state.objects.get(hidden[0]);
+    assert_eq!(live.card_def, id("Kappa Cannoneer"));
+    assert_eq!(live.v4.ward_generic, 0, "a face-down permanent has no ward");
+    (state, hidden[0])
+}
+
+/// A manifested Kappa Cannoneer turned face up shows its ward.
+#[test]
+fn cube_copies_manifested_card_shows_its_ward_once_face_up() {
+    for actor in [P0, P1] {
+        let (mut state, kappa) = manifested_kappa(actor);
+        next(&mut state);
+        act(&mut state, Action::Pass);
+        next(&mut state);
+        assert_eq!(state.priority_player, actor);
+        pool(&mut state, actor, &[ManaColor::U], 5);
+        act(&mut state, Action::ActivateAbility(kappa, 255));
+        next(&mut state);
+        assert!(state.objects.get(kappa).v4.face_down_v1.is_none());
+        assert_eq!(shown_ward(&state, kappa), 4, "{actor:?}");
+    }
+}
+
+/// Mycosynth Lattice makes a manifested Kappa Cannoneer an artifact, and
+/// Saheeli makes it a copy of another Kappa Cannoneer. Face down, it has no
+/// ward while the copy lasts or after it ends.
+#[test]
+fn cube_copies_face_down_permanent_shows_no_ward_from_a_copy() {
+    for actor in [P0, P1] {
+        let (mut state, hidden) = manifested_kappa(actor);
+        pass_until(&mut state, |s| {
+            s.active_player == actor && s.step == Step::Main1
+        });
+        let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+        cast(&mut state, saheeli, &[]);
+        settled(&mut state);
+        put(&mut state, actor, "Mycosynth Lattice", Zone::Battlefield);
+        let model = put(&mut state, actor, "Kappa Cannoneer", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, hidden, model);
+        let no_ward = |state: &GameState| {
+            let live = state.objects.get(hidden);
+            assert!(live.v4.face_down_v1.is_some());
+            assert_eq!(live.v4.ward_generic, 0, "{actor:?}");
+        };
+        no_ward(&state);
+        assert_eq!(state.objects.get(model).v4.ward_generic, 4);
+        pass_until(&mut state, |s| s.active_player != actor);
+        no_ward(&state);
+    }
+}
+
 // ---- Two copy effects on one permanent -------------------------------------------------
 
 /// The saved copy orders: each permanent and the names of its copy effects,

@@ -586,7 +586,8 @@ pub(crate) fn current_copy_mods(state: &GameState, link: ObjectLinkV4) -> Option
 use crate::copy_entry_v1::{capture_battlefield_copiable_values, CopiableValuesV1};
 
 /// The generic ward players see follows the card `live` now shows, as when a
-/// permanent enters. A face-down permanent keeps showing its own.
+/// permanent enters. A face-down permanent keeps showing its own until it is
+/// turned face up.
 pub(crate) fn show_copied_ward(live: &mut crate::state::GameObject) {
     if live.v4.face_down_v1.is_none() {
         live.v4.ward_generic =

@@ -2850,8 +2850,10 @@ fn disguise_turns_face_up_as_special_action_and_chooses_both_forest_destinations
         choice.record.semantic,
         mtg_kernel::rl::ActionSemanticV1::TurnFaceUp { .. }
     )));
+    assert_eq!(state.objects.get(bloom).v4.ward_generic, 2);
     crate::issue_v1::step(&mut state, Action::ActivateAbility(bloom, 255)).unwrap();
     assert!(state.objects.get(bloom).v4.face_down_v1.is_none());
+    assert_eq!(state.objects.get(bloom).v4.ward_generic, 0);
     assert_eq!(state.priority_player, PlayerId::P0);
     assert_eq!(
         state.stack.len(),

@@ -21922,7 +21922,7 @@ fn turn_face_up_scoped(
     }
     let object = state.objects.get_mut(id);
     object.v4.face_down_v1 = None;
-    object.v4.ward_generic = 0;
+    crate::eternal_cube_c8b_v1::show_copied_ward(object);
     let event = CommittedEvent::TurnedFaceUp {
         object: id,
         zone_change_count: object.zone_change_count,
