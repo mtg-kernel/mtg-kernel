@@ -127,7 +127,7 @@ pub(super) fn creature_grants_in_game(state: &GameState) -> Vec<CreatureGrantV1>
         .iter()
         .filter_map(|def| {
             let rule = crate::popular_w08_v1::copy_entry_rule(def.name)?;
-            card_in_game(state, def.name).then(|| rule.grant())
+            any_object_is(state, def.name).then(|| rule.grant())
         })
         .collect()
 }
