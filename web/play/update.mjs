@@ -29,6 +29,7 @@ const site = "http://127.0.0.1:" + server.address().port + "/mtg-kernel/";
 const play = site + "play/";
 const prefix = "mtgk-play-" + play + "-";
 const cache = number => prefix + "release-" + number;
+const newest = prefix + "newest";
 // The second name belongs to a copy of Play in the folder "-beta".
 const unrelated = { "someone-elses-cache": 1, [prefix + "beta/-release-1"]: 1 };
 
@@ -54,7 +55,8 @@ const stored = tab => tab.evaluate(async () => {
   for (const name of await caches.keys()) counts[name] = (await (await caches.open(name)).keys()).length;
   return counts;
 });
-const holding = (...numbers) => ({ ...unrelated, ...Object.fromEntries(numbers.map(number => [cache(number), size])) });
+const holding = (...numbers) =>
+  ({ ...unrelated, [newest]: 1, ...Object.fromEntries(numbers.map(number => [cache(number), size])) });
 
 // Wait on the names alone. Opening a cache by name would create it again if
 // the worker had just removed it.
@@ -66,6 +68,12 @@ async function settles(tab, expected, message) {
   }
   assert.deepEqual(await current(), names, message);
   assert.deepEqual(await stored(tab), expected, message);
+}
+
+// Open Play from a bookmark and wait until its worker has finished cleaning up.
+async function opensAgain() {
+  await page.goto(play + "?from=bookmark");
+  await page.evaluate(lock => navigator.locks.request(lock, () => {}), prefix);
 }
 
 async function resumes(number) {
@@ -83,9 +91,9 @@ async function resumesOffline(number) {
   await context.setOffline(false);
 }
 
-// Install the next release while the open tab keeps the current one in use. A
-// failed first try has left its cache behind. This tab stands in for another
-// one that is just removing that cache, so the install has to wait for it.
+// Install the next release while the open tab keeps the current one in use. An
+// empty cache stands in for a failed first try, and this tab for another one
+// that is just removing that cache. The install has to wait for it.
 async function publish(number) {
   release = number;
   await page.evaluate(async ({ lock, leftover }) => {
@@ -95,7 +103,11 @@ async function publish(number) {
       await registration.update();
       const worker = registration.installing || registration.waiting;
       if (!worker) throw new Error("no update was found");
-      await new Promise(resolve => setTimeout(resolve, 2000));
+      const waits = async () => (await navigator.locks.query()).pending.some(request => request.name === lock);
+      for (let tries = 0; !await waits(); tries++) {
+        if (tries === 200) throw new Error("the install did not wait for the cleanup");
+        await new Promise(resolve => setTimeout(resolve, 50));
+      }
       await caches.delete(leftover);
       return worker;
     });
@@ -140,7 +152,7 @@ try {
   await resumes(2);
   await resumesOffline(2);
 
-  // Closing the whole browser skips the activate event in WebKit.
+  // In WebKit, the activate event alone doesn't clean up after this restart.
   await publish(3);
   await context.close();
   context = await launch();
@@ -150,10 +162,19 @@ try {
   await resumesOffline(3);
   assert.deepEqual(await stored(page), holding(3));
 
+  // The registration can be late to show a finished update. Here it shows none,
+  // but the update has already left its name, so its files must stay.
+  const installedLast = name => page.evaluate(async ({ newest, url, name }) =>
+    (await caches.open(newest)).put(url, new Response(name)), { newest, url: play, name });
+  await page.evaluate(async name => (await caches.open(name)).put("/kept", new Response("kept")), cache(4));
+  await installedLast("release-4");
+  await opensAgain();
+  assert.deepEqual(await stored(page), { ...holding(3), [cache(4)]: 1 }, "a finished update needs its files");
+
   // Files that were left behind go whenever Play opens, also from a bookmark.
-  await page.evaluate(name => caches.open(name), cache(2));
-  await page.goto(play + "?from=bookmark");
-  await settles(page, holding(3), "files left behind should go when Play opens");
+  await installedLast("release-3");
+  await opensAgain();
+  assert.deepEqual(await stored(page), holding(3), "files left behind should go when Play opens");
   assert.deepEqual(errors, []);
   console.log(engine.name(), "update handover, second try, browser restart, waiting update, saved game and offline files passed.");
 } finally {
