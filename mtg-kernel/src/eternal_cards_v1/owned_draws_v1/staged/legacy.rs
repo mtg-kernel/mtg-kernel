@@ -1,12 +1,117 @@
 use super::*;
+use crate::ids::{ObjectId, StackItemId};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AttemptScope {
     ResumedDraw,
     #[cfg(feature = "eternal-fixtures")]
     ReplacementOffer,
+    /// Attempts at a printed draw before its first recorded charge.
+    #[cfg(feature = "eternal-fixtures")]
+    BeforeFirstCharge,
     #[cfg(feature = "eternal-fixtures")]
     BeforeNativeAttempt,
+}
+
+/// Whether `row` opens a draw attempt that a different, already resolved item
+/// charged. `Some(false)` ends any such attempt before it, and `None` says
+/// nothing about ownership. A draw marker alone charges no attempt.
+fn opens_response_attempt(
+    state: &GameState,
+    item: StackItemId,
+    history: &[CommittedEvent],
+    row: &CommittedEvent,
+) -> Option<bool> {
+    let journal = match row {
+        CommittedEvent::SpellCast { .. }
+        | CommittedEvent::ZoneChange {
+            from: Zone::Stack, ..
+        } => return Some(false),
+        CommittedEvent::EternalOwnedDrawV1 { journal } => journal.as_ref(),
+        _ => return None,
+    };
+    let owner = match journal {
+        JournalV1::DrawAttemptV1 { item: owner, .. } => Some(*owner),
+        JournalV1::GeneratedDrawV1 { .. } | JournalV1::DrawInputBatchV1 { .. } => None,
+        // A native draw records each attempt's end. The next one follows
+        // until its fixed total is complete.
+        JournalV1::Completed {
+            started_at,
+            ordinal,
+        } => match history.get(*started_at) {
+            Some(CommittedEvent::EternalOwnedDrawV1 { journal }) => journal
+                .start()
+                .filter(|(_, attempts)| *ordinal < attempts.saturating_sub(1))
+                .map(|(started, _)| started.item),
+            _ => None,
+        },
+        other => Some(other.start()?.0.item),
+    };
+    Some(owner.is_some_and(|owner| {
+        owner != item
+            && owner.0 != 0
+            && owner.0 <= state.engine.next_stack_item_id
+            && !state
+                .stack
+                .iter()
+                .any(|waiting| waiting.v4.stack_item_id == owner)
+    }))
+}
+
+/// Where the draws of a spell cast at `cast` can begin: after the last
+/// response spell that was cast above it and has left the stack. Any other
+/// departure proves nothing.
+fn after_cast_responses(history: &[CommittedEvent], cast: usize) -> usize {
+    let mut responses: Vec<ObjectId> = Vec::new();
+    let mut start = cast + 1;
+    for (at, row) in history.iter().enumerate().skip(cast + 1) {
+        match row {
+            CommittedEvent::SpellCast { spell, .. } => responses.push(*spell),
+            CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Stack,
+                ..
+            } if responses.contains(object) => start = at + 1,
+            _ => {}
+        }
+    }
+    start
+}
+
+/// Whether the response attempt that `row` opens makes a single draw. A native
+/// draw records every attempt, those Quantum Riddler adds included.
+fn makes_one_draw(row: &CommittedEvent) -> bool {
+    !matches!(row, CommittedEvent::EternalOwnedDrawV1 { journal }
+        if matches!(journal.as_ref(), JournalV1::DrawAttemptV1 { .. }))
+}
+
+/// The end of the result at `at`. Elspeth, Storm Slayer makes 2^n Treasures of
+/// one: adjacent rows, each with its own token. Unless the whole creation is
+/// there, only the first row is the attempt's.
+fn token_batch_end(state: &GameState, history: &[CommittedEvent], at: usize) -> usize {
+    let CommittedEvent::CreateToken {
+        token_def,
+        controller,
+        ..
+    } = &history[at]
+    else {
+        return at + 1;
+    };
+    let doublers = crate::eternal_cube_c9c_v1::token_doubler_count_before(state, *controller, at);
+    let mut tokens = std::collections::BTreeSet::new();
+    u32::try_from(doublers)
+        .ok()
+        .and_then(|doublers| 1usize.checked_shl(doublers))
+        .and_then(|size| at.checked_add(size))
+        .filter(|&end| {
+            history.get(at..end).is_some_and(|batch| {
+                batch.iter().all(|row| {
+                    matches!(row, CommittedEvent::CreateToken { object, token_def: def, controller: owner, .. }
+                        if def == token_def && owner == controller && tokens.insert(*object))
+                })
+            })
+        })
+        .unwrap_or(at + 1)
 }
 
 /// Recover an unmarked prefix when loading a save written before per-attempt
@@ -25,6 +130,14 @@ pub(crate) fn visit_attempts(
     let precise_boundary = scope == AttemptScope::BeforeNativeAttempt;
     #[cfg(not(feature = "eternal-fixtures"))]
     let precise_boundary = false;
+    // Released offers keep their own suffix search over a response's draws.
+    #[cfg(feature = "eternal-fixtures")]
+    let credits_responses = matches!(
+        scope,
+        AttemptScope::BeforeFirstCharge | AttemptScope::BeforeNativeAttempt
+    );
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let credits_responses = false;
     let history = &state.engine.event_history[..end];
     let item = &pending.resolving_item;
     let offer = || {
@@ -156,8 +269,10 @@ pub(crate) fn visit_attempts(
             return None;
         };
         let drawer = pending.ctx.resolve_player(*player, state);
-        // No later stack item and no earlier instruction: the physical cast
-        // also bounds a prefix containing other event-time bookkeeping.
+        // The highest stack identity and no earlier instruction: the physical
+        // cast also bounds a prefix containing other event-time bookkeeping.
+        // A renumbered save can give that identity to a spell that waited for
+        // a response, whose draws are excluded here or by their own charges.
         if !item.is_copy
             && item.kind == crate::state::StackItemKind::Spell
             && item.v4.stack_item_id.0 == state.engine.next_stack_item_id
@@ -173,7 +288,12 @@ pub(crate) fn visit_attempts(
                 matches!(row,
                 CommittedEvent::SpellCast { spell, .. } if *spell == item.source)
             }) {
-                return Some((cast + 1, drawer));
+                let start = if credits_responses {
+                    after_cast_responses(history, cast)
+                } else {
+                    cast + 1
+                };
+                return Some((start, drawer));
             }
         }
         if precise_boundary {
@@ -208,23 +328,46 @@ pub(crate) fn visit_attempts(
             .map_or(0, |at| at + 1);
         Some((cursor, drawer))
     };
-    let boundary = if precise_boundary {
+    let identified = if precise_boundary {
         // A physical spell's initial draw or Standstill's own sacrifice
         // identifies the occurrence. Suffixes and inferred inputs can also
         // include draws from a response or a different instruction.
-        standstill().or_else(printed)
+        standstill()
     } else {
         offer()
             .or_else(inputs)
             .or_else(cast)
             .or_else(turn_draw)
             .or_else(standstill)
-            .or_else(printed)
-            .or_else(stop)
     };
+    // Only a printed draw's inferred start can precede a response's draws.
+    let credits_responses = credits_responses && identified.is_none();
+    let boundary =
+        identified
+            .or_else(printed)
+            .or_else(|| if precise_boundary { None } else { stop() });
     let Some((boundary, drawer)) = boundary else {
         return (None, 0);
     };
+    let response_attempt = |row: &CommittedEvent| {
+        if credits_responses {
+            opens_response_attempt(state, item.v4.stack_item_id, history, row)
+        } else {
+            None
+        }
+    };
+    // The next result belongs to a response's open attempt. Walking back over
+    // results can stop right after the charge that owns the first of them.
+    let opener = boundary
+        .checked_sub(1)
+        .map(|at| &history[at])
+        .filter(|row| response_attempt(row) == Some(true));
+    let mut responding = opener.is_some();
+    let mut one_draw = opener.is_some_and(makes_one_draw);
+    // The last result, with any Riddler extras after it, was a response's.
+    let mut responded = false;
+    // Where the tokens of a response's last result end.
+    let mut batch_end = 0;
     let mut start = None;
     let mut turn_attempts = None;
     let mut answered = false;
@@ -233,6 +376,21 @@ pub(crate) fn visit_attempts(
     let mut mill = None;
     let mut milled = 0usize;
     for (at, row) in history.iter().enumerate().skip(boundary) {
+        if at < batch_end {
+            continue;
+        }
+        if let Some(opens) = response_attempt(row) {
+            responding = opens;
+            if opens {
+                one_draw = makes_one_draw(row);
+                mill = None;
+                milled = 0;
+            }
+            if opens || responded {
+                extra_results = 0;
+                responded = false;
+            }
+        }
         let attempt = match row {
             CommittedEvent::ResolutionDrawChoiceOfferedV1 {
                 stack_item_id,
@@ -305,18 +463,23 @@ pub(crate) fn visit_attempts(
                 if ordinary && extra_results > 0 {
                     extra_results -= 1;
                 } else {
-                    extra_results = if ordinary {
+                    extra_results = if ordinary && !(responding && one_draw) {
                         super::super::initial_hand_len(state, drawer, at).map_or(0, |hand| {
                             event::draw_instruction_extra_at_hand_size(state, drawer, 1, hand)
                         })
                     } else {
                         0
                     };
-                    if !answered {
+                    responded = responding;
+                    responding = false;
+                    if !answered && !responded {
                         visit(at);
                         start.get_or_insert(at);
                         count += 1;
                     }
+                }
+                if responded {
+                    batch_end = token_batch_end(state, history, at);
                 }
             }
             answered = false;
