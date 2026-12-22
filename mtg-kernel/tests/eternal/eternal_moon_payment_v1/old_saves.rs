@@ -452,7 +452,7 @@ fn issue1442_an_old_save_that_assigns_the_wrong_damage_stops() {
 fn issue1442_an_old_save_that_tramples_with_too_little_lethal_damage_stops() {
     for actor in [P0, P1] {
         let opponent = opponent_of(actor);
-        for (elves_block, new) in CASES {
+        for (elves_block, new) in CASES.into_iter().chain([(false, true)]) {
             let mut state = game(opponent);
             enable_foundations_combat_v1(&mut state).unwrap();
             let cyst = cast_from_pool(&mut state, opponent, "Nettlecyst", &[], 3, &[]);

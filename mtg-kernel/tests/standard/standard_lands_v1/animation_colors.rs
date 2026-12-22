@@ -2,6 +2,7 @@
 
 use super::*;
 use mtg_kernel::card_def::{mana_colors_mask, TargetSpec};
+use mtg_kernel::combat_damage_v1::enable_foundations_combat_v1;
 use mtg_kernel::state::StackItemKind;
 use ManaColor::{B, C, G, R, U, W};
 
@@ -577,6 +578,68 @@ fn issue1442_later_reef_activation_keeps_deathtouch_and_shark_over_witness_prote
         assert_eq!(ended, None);
         check(&game, false);
         game.colors(reef, &[G, W]);
+    }
+}
+
+/// The same Reef, blocked by Gurmag Angler and Llanowar Elves, deals its damage
+/// to the Elves. Without deathtouch, a game saved before #1442 kept five as
+/// lethal for the Angler. That matters only for trample, which Reef doesn't
+/// have, so the choice goes on as in a new save.
+#[test]
+fn issue1442_an_old_save_with_another_lethal_amount_plays_on_without_trample() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let opponent = player.opponent();
+        let mut state = ready_at(player, Step::Main1);
+        enable_foundations_combat_v1(&mut state).unwrap();
+        let blockers = ["Gurmag Angler", "Llanowar Elves"]
+            .map(|name| put(&mut state, opponent, name, Zone::Battlefield));
+        let PendingLand {
+            mut game,
+            land: reef,
+            ..
+        } = reef_pending_under_witness(state, player, 1);
+        game.pass_both();
+        game.pass_both(); // Beginning of combat.
+        game.pass_both(); // Declare attackers.
+        game.act(Action::DeclareAttackers(vec![reef]));
+        game.pass_both();
+        game.act(Action::DeclareBlockers(
+            blockers.map(|blocker| (blocker, reef)).to_vec(),
+        ));
+        game.pass_both();
+
+        let mut old = serde_json::to_value(&game.live).unwrap();
+        let damage = &mut old["engine"]["combat"]["foundations_v1"]["pending"]["creatures"][0];
+        assert_eq!(damage["trample"], false);
+        let lethal = &mut damage["recipients"][0]["lethal"];
+        assert_eq!(*lethal, 1);
+        *lethal = 5.into();
+        let old: GameState = serde_json::from_value(old).unwrap();
+        for mut loaded in [old, reload(&game.live)] {
+            for maximum in [4, 2, 1] {
+                match next(&mut loaded) {
+                    Decision::ChooseCombatDamageRange {
+                        player: chooser,
+                        recipient,
+                        minimum,
+                        maximum: most,
+                        ..
+                    } => {
+                        assert_eq!(chooser, player);
+                        assert_eq!(recipient, Target::Object(blockers[0]));
+                        assert_eq!((minimum, most), (0, maximum));
+                    }
+                    other => panic!("expected the Angler's damage, got {other:?}"),
+                }
+                let less = Action::ChooseCombatDamageRange { upper_half: false };
+                engine::step(&mut loaded, less).unwrap();
+            }
+            next(&mut loaded);
+            assert_eq!(loaded.objects.get(blockers[0]).zone, Zone::Battlefield);
+            assert_eq!(loaded.objects.get(blockers[0]).damage, 0);
+            assert_eq!(loaded.objects.get(blockers[1]).zone, Zone::Graveyard);
+            assert_eq!(loaded.objects.get(reef).zone, Zone::Graveyard);
+        }
     }
 }
 
