@@ -59,8 +59,8 @@ WORKFLOW_PATH = ".github/workflows/ci.yml"
 # the other jobs named `Rust tests (<os>, <group>)`: the Limited groups, the Eternal integration parts and the
 # workspace library parts. Those are no evidence: the Limited and Eternal ones can run without the pull request
 # set, and parts appear in a run only after their build job has finished).
-RUST_TEST_GROUPS = ("workspace-targets", "standard", "eternal", "cuda", "native-store", "native-store-1", "trace",
-                    "saved-input", "limited-store")
+RUST_TEST_GROUPS = ("workspace-targets", "standard", "eternal", "eternal-clippy", "cuda", "native-store",
+                    "native-store-1", "trace", "saved-input", "limited-store")
 # The Linux rows of that matrix in the pull request set (its exclude expression drops native-store-1 on Linux; the
 # test pins it).
 LINUX_RUST_GROUPS = tuple(group for group in RUST_TEST_GROUPS if group != "native-store-1")
