@@ -8571,3 +8571,6 @@ mod hand_knowledge;
 
 #[path = "flat_v9_storm_history_tests.rs"]
 mod storm_history;
+
+#[path = "flat_v9_face_down_exile_tests.rs"]
+mod face_down_exile;
