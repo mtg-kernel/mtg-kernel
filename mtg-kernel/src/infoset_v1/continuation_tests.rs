@@ -2807,6 +2807,7 @@ mod row_hashes {
     use crate::eternal_cards_v1::owned_draws_v1::row_hashes::rebuild_v1;
     use crate::eternal_cards_v1::owned_draws_v1::{knowledge, JournalV1};
     use crate::flat_policy_v6::tests::action_coverage::{relabeled_state_v1, renumbering_v1};
+    use crate::infoset_v1::export::{delayed_trigger_rows_v1, R1_DELAYED_TRIGGER_DETAIL};
     use crate::state::{ObservationNoteKindV1 as Note, ObservationNoteV1, Step};
     use std::collections::BTreeMap;
 
@@ -2816,6 +2817,8 @@ mod row_hashes {
     const STANDSTILL: &str = "Standstill";
     const ORNAMENT: &str = "Bonder's Ornament";
     const BOLT: &str = "Lightning Bolt";
+    /// Returns an instant or sorcery card from the graveyard to the hand.
+    const RETURNS: &str = "Archaeomancer";
 
     /// A position of a game, how to play on from it, and what the opponent's
     /// view does.
@@ -2847,6 +2850,7 @@ mod row_hashes {
                 Action::ChooseEffectTarget(legal_targets[legal_targets.len() - 1])
             }
             Decision::ChooseEffectTargets { .. } => Action::FinishEffectSelection,
+            Decision::ChooseTargets { legal_targets, .. } => Action::ChooseTarget(legal_targets[0]),
             Decision::Discard { count, choices, .. } => {
                 Action::Discard(choices[..count as usize].to_vec())
             }
@@ -2910,17 +2914,19 @@ mod row_hashes {
         (name, state, next, other)
     }
 
-    /// The opponent casts Lightning Bolt at `me` and passes.
-    fn bolt_me(state: &mut GameState, me: PlayerId) -> ObjectId {
+    /// The opponent casts the Lightning Bolt number `which` in their hand at
+    /// `me` and passes.
+    fn bolt_me(state: &mut GameState, me: PlayerId, which: usize) -> ObjectId {
         let aim = Some(Target::Player(me));
-        let bolt = cast(state, me.opponent(), (BOLT, 0), &RED, aim);
+        let bolt = cast(state, me.opponent(), (BOLT, which), &RED, aim);
         pass(state, 1);
         bolt
     }
 
     /// Positions while a hash is in use and after its row is gone. From the
     /// last one a second card of the name is used. `which` of the two in hand
-    /// comes first.
+    /// comes first. Against Arcane Denial and Standstill, `which / 2` is the
+    /// Bolt that the opponent casts.
     fn knowledge_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
         let mine = [
             KNOWLEDGE, KNOWLEDGE, "Island", "Mountain", "Island", "Mountain", "Island",
@@ -2937,7 +2943,7 @@ mod row_hashes {
 
     fn portent_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
         let mine = [
-            PORTENT, PORTENT, "Island", "Mountain", "Island", "Mountain", "Island", "Mountain",
+            PORTENT, PORTENT, RETURNS, "Mountain", "Island", "Mountain", "Island", "Mountain",
         ];
         let theirs = [
             BOLT, BOLT, "Island", "Island", "Mountain", "Island", "Mountain",
@@ -2983,15 +2989,15 @@ mod row_hashes {
 
     fn denial_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
         let mine = [
-            DENIAL, DENIAL, "Island", "Mountain", "Island", "Mountain", "Island",
+            DENIAL, DENIAL, RETURNS, "Mountain", "Island", "Mountain", "Island",
         ];
         let theirs = [
             BOLT, BOLT, BOLT, "Island", "Mountain", "Island", "Mountain", "Island",
         ];
         let (mut state, lists) = game(me, &mine, &theirs);
         pass(&mut state, 1);
-        let bolt = Some(Target::Object(bolt_me(&mut state, me)));
-        cast(&mut state, me, (DENIAL, which), &BLUE_AND_ONE, bolt);
+        let bolt = Some(Target::Object(bolt_me(&mut state, me, which / 2)));
+        cast(&mut state, me, (DENIAL, which % 2), &BLUE_AND_ONE, bolt);
         let waits = shot("waits", &state, me, Next::Through(None));
         settle(&mut state);
         let scheduled = shot("before the upkeep", &state, me, Next::PassTurn);
@@ -3002,7 +3008,7 @@ mod row_hashes {
         step_until(&mut state, |state| {
             state.priority_player == me.opponent() && state.step == Step::Main1
         });
-        bolt_me(&mut state, me);
+        bolt_me(&mut state, me, 0);
         float(&mut state, me, &BLUE_AND_ONE);
         let again = shot("again", &state, me, Next::Through(Some(DENIAL)));
         (vec![waits, scheduled, triggers, again], lists)
@@ -3010,19 +3016,19 @@ mod row_hashes {
 
     fn standstill_shots(me: PlayerId, which: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
         let mine = [
-            STANDSTILL, STANDSTILL, "Island", BOLT, BOLT, "Mountain", "Island", "Mountain",
+            STANDSTILL, STANDSTILL, "Remand", BOLT, BOLT, "Mountain", "Island", "Mountain",
         ];
         let theirs = [
             BOLT, BOLT, "Island", "Mountain", "Island", "Mountain", "Island",
         ];
         let (mut state, lists) = game(me, &mine, &theirs);
-        cast(&mut state, me, (STANDSTILL, which), &BLUE_AND_ONE, None);
+        cast(&mut state, me, (STANDSTILL, which % 2), &BLUE_AND_ONE, None);
         settle(&mut state);
         pass(&mut state, 1);
         cast(
             &mut state,
             me.opponent(),
-            (BOLT, 0),
+            (BOLT, which / 2),
             &RED,
             Some(Target::Player(me)),
         );
@@ -3119,7 +3125,7 @@ mod row_hashes {
         let mut aim = None;
         if card == DENIAL {
             pass(&mut state, 1);
-            aim = Some(Target::Object(bolt_me(&mut state, me)));
+            aim = Some(Target::Object(bolt_me(&mut state, me, 0)));
         } else if card == PORTENT {
             aim = Some(Target::Player(me));
         }
@@ -3292,21 +3298,121 @@ mod row_hashes {
 
     /// The opponent can't see which of two cards of the same name came first.
     fn check_two_cards(play: Game) {
+        check_hidden_choice(play, 1, PlayerId::opponent);
+    }
+
+    /// The first card and the card `which` lead to the same exports for the
+    /// player who can't see the choice.
+    fn check_hidden_choice(play: Game, which: usize, viewer: fn(PlayerId) -> PlayerId) {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (first, lists) = play(me, 0);
-            let (second, _) = play(me, 1);
+            let (second, _) = play(me, which);
+            let viewer = viewer(me);
             for ((name, one, _, other), (_, two, ..)) in first.iter().zip(&second) {
-                if *other == Other::Refused {
+                if viewer != me && *other == Other::Refused {
                     continue;
                 }
                 for (mode, export) in EXPORT_MODES {
                     let bytes = |state: &GameState| {
-                        let input = token_input(state, me.opponent(), &lists);
+                        let input = token_input(state, viewer, &lists);
                         export(&input).unwrap().bytes
                     };
                     assert!(bytes(one) == bytes(two), "{me:?}, {name}, {mode}");
                 }
             }
+        }
+    }
+
+    /// A row of a delayed trigger names a spell that the opponent cast while
+    /// they held an equal card. The view of `me` doesn't say which one it was.
+    #[test]
+    fn issue1691_a_trigger_does_not_say_which_equal_card_was_cast() {
+        check_hidden_choice(denial_shots, 2, |me| me);
+        check_hidden_choice(standstill_shots, 2, |me| me);
+    }
+
+    /// The rows are linked only while a trigger is due or waits. Every other
+    /// export stays as it was.
+    #[test]
+    fn issue1691_only_a_due_trigger_links_its_rows() {
+        let games: [(Game, &[bool]); 5] = [
+            (knowledge_shots, &[false, false]),
+            (portent_shots, &[false, true, true, true]),
+            (denial_shots, &[false, true, true, false]),
+            (standstill_shots, &[true, false]),
+            (ornament_shots, &[false, false]),
+        ];
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for (play, linked) in games {
+                let (shots, _) = play(me, 0);
+                assert_eq!(shots.len(), linked.len());
+                for ((name, state, ..), linked) in shots.iter().zip(linked) {
+                    let rows = delayed_trigger_rows_v1(state).unwrap();
+                    assert_eq!(!rows.is_empty(), *linked, "{me:?}, {name}");
+                }
+            }
+        }
+    }
+
+    /// Both views are refused in every version.
+    fn check_hidden_spell(state: &GameState, lists: &[Vec<u16>; 2], label: &str) {
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                assert_export_refused(
+                    export(&token_input(state, viewer, lists)),
+                    RefusalCodeV1::R1,
+                    R1_DELAYED_TRIGGER_DETAIL,
+                    &format!("{label}, {mode}, {viewer:?}"),
+                );
+            }
+        }
+    }
+
+    /// Portent or Arcane Denial goes back to the hand before its trigger. A
+    /// link to it would name a card in a hidden zone.
+    #[test]
+    fn issue1691_a_returned_spell_with_a_due_trigger_is_refused() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for (play, name) in [
+                (portent_shots as Game, PORTENT),
+                (denial_shots as Game, DENIAL),
+            ] {
+                let (shots, lists) = play(me, 0);
+                let mut state = shots[1].1.clone();
+                assert_eq!(shots[1].0, "before the upkeep");
+                let def = card_id_by_name(name).unwrap();
+                let grave = &state.players[me.index()].graveyard;
+                let mut spells = grave.iter().copied();
+                let spell = spells
+                    .find(|&id| state.objects.get(id).card_def == def)
+                    .unwrap();
+                let mana = [(ManaColor::U, 2), (ManaColor::C, 2)];
+                cast(&mut state, me, (RETURNS, 0), &mana, None);
+                step_until(&mut state, |state| {
+                    state.objects.get(spell).zone == Zone::Hand
+                });
+                check_hidden_spell(&state, &lists, &format!("{me:?}, {name}"));
+            }
+        }
+    }
+
+    /// Remand triggers Standstill again and returns the first spell to its
+    /// owner's hand. The first trigger still waits below it.
+    #[test]
+    fn issue1691_a_returned_spell_with_a_waiting_standstill_is_refused() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (shots, lists) = standstill_shots(me, 0);
+            let mut state = shots[0].1.clone();
+            let bolt = state.stack[0].source;
+            pass(&mut state, 1);
+            let aim = Some(Target::Object(bolt));
+            cast(&mut state, me, ("Remand", 0), &BLUE_AND_ONE, aim);
+            assert_eq!(state.stack.len(), 4);
+            step_until(&mut state, |state| {
+                state.objects.get(bolt).zone == Zone::Hand
+            });
+            assert_eq!(state.stack.len(), 1);
+            check_hidden_spell(&state, &lists, &format!("{me:?}"));
         }
     }
 
