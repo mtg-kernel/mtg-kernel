@@ -1603,19 +1603,21 @@ mod tests {
             let refusal = refusal(&program, &kit.write(&*at(file, place, Some(new))));
             assert!(refusal.starts_with(says), "{place}: {refusal}");
         }
+        let list = decode("list.json", &kit.files["list.json"]);
+        let [first, second] = [0_usize, 1].map(|row| list["cards"][row]["name"].clone());
         for (edit, says) in [
             // The IDs of two cards the other way round, and an ID of no card.
             (
                 swap("ids.json", ["/cards/0/card_id", "/cards/1/card_id"]),
-                " of \"Dust to Dust\" is Some(\"Guardian of the Guildpact\") in this build",
+                format!(" of {first} is Some({second}) in this build"),
             ),
             (
                 at("ids.json", "/cards/0/card_id", Some(json!(65_535))),
-                "card_ids: the ID 65535 of \"Dust to Dust\" is None in this build",
+                format!("card_ids: the ID 65535 of {first} is None in this build"),
             ),
         ] {
             let refusal = refusal(&program, &kit.write(&*edit));
-            assert!(refusal.ends_with(says), "{refusal}");
+            assert!(refusal.ends_with(&says), "{refusal}");
         }
         let two_workers = all(vec![
             at("permit.json", "/phase", Some(json!("repeat"))),
@@ -1691,6 +1693,13 @@ mod tests {
         let decks = decode("decks.jsonl", &kit.files["decks.jsonl"]);
         let mut reversed = decks[1]["episode"]["registered"][0]["mainboard"].clone();
         reversed.as_array_mut().unwrap().reverse();
+        // A removed card, which the pool does without.
+        let list = decode("list.json", &kit.files["list.json"]);
+        let mut cards = list["cards"].as_array().unwrap().iter();
+        let removed = cards.position(|card| card["name"] == "Glint Hawk").unwrap();
+        let removed_card =
+            |key: &str, new: Value| at("ids.json", &format!("/cards/{removed}/{key}"), Some(new));
+        let no_id = format!("card_ids.cards[{removed}].card_id: given null, own ");
         for (edit, says) in [
             (swap("pool.json", ["/rows/0", "/rows/1"]), "pool.rows[0].id"),
             (
@@ -1729,13 +1738,12 @@ mod tests {
                 ]),
                 "pool.rows[0].id",
             ),
-            // The pool does without Glint Hawk, which is removed.
             (
                 all(vec![
-                    at("ids.json", "/cards/9/card_id", Some(Value::Null)),
-                    at("ids.json", "/cards/9/has_definition", Some(json!(false))),
+                    removed_card("card_id", Value::Null),
+                    removed_card("has_definition", json!(false)),
                 ]),
-                "card_ids.cards[9].card_id: given null, own ",
+                no_id.as_str(),
             ),
             (
                 at("ids.json", "/cards/0/is_land", Some(json!(true))),

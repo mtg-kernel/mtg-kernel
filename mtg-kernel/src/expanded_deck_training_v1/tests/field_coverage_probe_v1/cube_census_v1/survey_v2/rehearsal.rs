@@ -1,6 +1,7 @@
 //! The made-up Cube of the tests, and whole rehearsals on it.
 
 use super::inputs::{measured_policy, own_files};
+use super::stop_row::{stop_row, Open, Stop};
 use super::*;
 use crate::test_temp_dir_v1::TempTestDir;
 use base64::engine::general_purpose::STANDARD;
@@ -8,122 +9,131 @@ use base64::Engine;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use std::io::Write;
+use std::sync::Mutex;
 
 /// No build knows this card. Its accent checks that names stay as they are.
 const UNKNOWN: &str = "S\u{e9}ance of the Unwritten";
 
 /// Cards that this build knows, in invented groups, and one that it does not
-/// know. No card is on the real Cube list. The list order is this order.
+/// know. No card is on the real Cube list. The list order is this order. Random
+/// games must end soon, so most cards are cheap creatures and burn, or hurt a
+/// player every turn.
 const MADE_UP_CUBE: [(&str, &[&str]); 12] = [
     (
         "White",
         &[
-            "Dust to Dust",
-            "Guardian of the Guildpact",
             "Journey to Nowhere",
-            "Outlaw Medic",
-            "Prismatic Strands",
+            "Kor Skyfisher",
+            "Nova Cleric",
+            "Raffine's Informant",
             "Sacred Cat",
+            "Samwise the Stouthearted",
+            "Sand Scout",
             UNKNOWN,
+            "Soltari Monk",
+            "Soltari Priest",
             "Squadron Hawk",
             "Thraben Charm",
+            "True Believer",
+            "White Orchid Phantom",
             "Glint Hawk",
+            "Ancient Den",
         ],
     ),
     (
         "Blue",
         &[
-            "Annul",
-            "Cryptic Serpent",
-            "Deep Analysis",
+            "Augur of Bolas",
+            "Azure Beastbinder",
+            "Brinebarrow Intruder",
             "Delver of Secrets",
-            "Envelop",
             "Faerie Miscreant",
             "Faerie Seer",
-            "Force Spike",
             "Harrier Strix",
-            "Hydroblast",
+            "Humbling Elder",
+            "Loki, God of Mischief",
             "Mental Note",
+            "Moon-Circuit Hacker",
             "Murmuring Mystic",
+            "Narcomoeba",
             "Spellstutter Sprite",
-            "Tolarian Terror",
-            "Seat of the Synod",
+            "Cephalid Coliseum",
         ],
     ),
     (
         "Black",
         &[
-            "Blood Fountain",
             "Cast Down",
-            "Dread Return",
-            "Extract a Confession",
-            "Faerie Macabre",
-            "Fanatical Offering",
-            "Fume Spitter",
+            "Cauldron Familiar",
+            "Dark Matter Manipulator",
             "Gixian Infiltrator",
-            "Gurmag Angler",
-            "Lotleth Giant",
+            "Knight of Stromgald",
+            "Mai, Scornful Striker",
             "Mesmeric Fiend",
-            "Refurbished Familiar",
-            "Suffocating Fumes",
-            "Vault of Whispers",
-            "Bojuka Bog",
+            "Nantuko Shade",
+            "Ravenous Rats",
+            "Stitcher's Supplier",
+            "Tourach, Dread Cantor",
+            "Vampire's Kiss",
+            "Withered Wretch",
+            "Eumidian Hatchery",
         ],
     ),
     (
         "Red",
         &[
-            "Breath Weapon",
+            "Amped Raptor",
+            "Blazing Rootwalla",
             "Clockwork Percussionist",
             "End the Festivities",
-            "Experimental Synthesizer",
-            "Fiery Temper",
             "Galvanic Blast",
             "Goblin Bushwhacker",
+            "Goblin Lackey",
             "Goblin Tomb Raider",
             "Gut Shot",
-            "Guttersnipe",
-            "Highway Robbery",
-            "Kessig Flamebreather",
-            "Masked Meower",
-            "Reckless Impulse",
-            "Great Furnace",
+            "Hexing Squelcher",
+            "Incinerate",
+            "Jackal Pup",
+            "K'un-Lun Warrior",
+            "Pyrostatic Pillar",
+            "Sulfuric Vortex",
+            "Veteran Brawlers",
+            "Barbarian Ring",
         ],
     ),
     (
         "Green",
         &[
-            "Avenging Hunter",
-            "Fyndhorn Elves",
-            "Lead the Stampede",
-            "Masked Vandal",
+            "Basking Rootwalla",
+            "Collector Ouphe",
+            "Elves of Deep Shadow",
+            "Gladecover Scout",
+            "Jaspera Sentinel",
+            "Multani's Acolyte",
             "Nyxborn Hydra",
-            "Overgrown Battlement",
-            "Priest of Titania",
-            "Sagu Wildling",
-            "Spinewoods Paladin",
-            "Timberwatch Elf",
-            "Vitu-Ghazi Inspector",
-            "Wall of Roots",
-            "Wellwisher",
-            "Winding Way",
-            "Gingerbread Cabin",
+            "Outland Liberator",
+            "Scattershot Archer",
+            "Thornscape Familiar",
+            "Troublemaker Ouphe",
+            "Veteran Explorer",
+            "Vintara Snapper",
+            "Wild Mongrel",
+            "Treetop Village",
         ],
     ),
     (
         "Colorless",
         &[
-            "Barrels of Blasting Jelly",
+            "Black Vise",
             "Hunter's Blowgun",
-            "Ichor Wellspring",
+            "It That Heralds the End",
             "Lembas",
-            "Myr Enforcer",
-            "Nihil Spellbomb",
-            "Relic of Progenitus",
+            "Patchwork Automaton",
+            "Phyrexian Revoker",
             "Viridian Longbow",
-            "Twisted Landscape",
-            "Urza's Mine",
-            "Urza's Power Plant",
+            "Wastescape Battlemage",
+            "City of Brass",
+            "Forbidden Orchard",
             "Urza's Tower",
         ],
     ),
@@ -160,13 +170,18 @@ const PERMIT_FILES: [(&str, &str); 3] = [
 
 const DRAFT_RULES: &str = "tools/cube_v1/survey_rules_draft.json";
 
-/// The most physical decisions and policy steps of a game in the whole chain.
-/// Some of its random games must end before that.
-const CHAIN_LIMITS: [u64; 2] = [10_000, 40_000];
+/// The two deals of a whole rehearsal: the phase and the first game.
+const CHAIN_DEALS: [(&str, u64); 2] = [("screen", 2000), ("final", 3000)];
+
+/// The most physical decisions and policy steps of their games. Some of them
+/// must end before that.
+const CHAIN_LIMITS: [u64; 2] = [500, 2000];
 
 /// One committed run, for tests that cannot play.
 const SAMPLE_RUN: &str = "tools/cube_v1/tests/fixtures/survey_run_v1";
-const SAMPLE_LIMITS: [u64; 2] = [100, 400];
+/// Its first game, the number of games and the limits. One game ends by itself
+/// just before the limit, and the others reach it.
+const SAMPLE_DEAL: (u64, u64, [u64; 2]) = (4000, 3, [300, 1200]);
 
 /// The files of a run folder that depend only on the inputs.
 const INPUT_ONLY: [&str; 4] = [
@@ -241,7 +256,7 @@ impl Kit {
 
     /// The same with limits on the physical decisions and the policy steps. The
     /// pool and the decks are the ones that the program itself would write.
-    fn playable(
+    pub(super) fn playable(
         base: &FrozenPlayPolicyV1,
         first: u64,
         count: u64,
@@ -425,7 +440,7 @@ fn widths(rules: &Value) -> Vec<u64> {
 /// can choose. The run `w4` belongs to `w4.permit.json`.
 fn write_chain(base: &FrozenPlayPolicyV1, folder: &Path) {
     let rules = draft_rules();
-    for (phase, first) in [("screen", 2000), ("final", 3000)] {
+    for (phase, first) in CHAIN_DEALS {
         let folder = folder.join(phase);
         fs::create_dir(&folder).unwrap();
         let count = rules[format!("{phase}_count")].as_u64().unwrap();
@@ -534,6 +549,98 @@ fn issue1342_survey_rehearsal_plays_the_whole_chain() {
     assert!((1..games.len()).contains(&limit), "{classes:#?}");
 }
 
+/// Plays a game again without the policy, whose own choice is never played.
+/// `look` gets the stop row that each decision would leave.
+pub(super) fn walk(game: &Game, look: &mut dyn FnMut(&Value)) -> RlSessionTerminalV1 {
+    let decks = game.episode.configurations().unwrap();
+    let mut session = episode_session_v1(&game.episode, &decks).unwrap();
+    let mut uniform = SplitMix64::seed(game.episode.seed ^ UNIFORM_STREAM);
+    let stop = Stop::new("terminal_limit", "terminal", "");
+    loop {
+        let decision = match session.current_response() {
+            FastActorResponseV1::Decision(decision) => decision,
+            FastActorResponseV1::Terminal(ending) => return ending,
+        };
+        let mut open = Open::new(&decision);
+        open.read_menu(&session);
+        open.read_shown(&session);
+        let choice = (uniform.next_u64() % u64::from(decision.legal_action_count)) as u32;
+        let last = [open.applied(choice), Value::Null];
+        look(&stop_row(&stop, &Value::Null, open, last));
+        session
+            .step(decision.episode_id, decision.step, choice)
+            .unwrap();
+    }
+}
+
+/// What a play loop leaves that only looks at a game.
+pub(super) fn not_recorded(game: &Game) -> Played {
+    Played {
+        game: json!({
+            "index": game.index,
+            "class": "natural",
+            "ledger_rows": 0,
+            "ledger_sha256": sha(b""),
+        }),
+        stop: None,
+    }
+}
+
+/// By form of the menu and action kind: all references of section 7.5, those
+/// without a `name` and those without a `live_name`. The same for the sources
+/// of the chosen actions.
+pub(super) type Names = BTreeMap<String, [u64; 3]>;
+
+pub(super) fn count_names(row: &Value, names: &mut Names) {
+    let mut add = |form: &str, action: &Value, card: &Value| {
+        let kind = action["action_kind"].as_str().unwrap();
+        let counts = names.entry(format!("{form} {kind}")).or_default();
+        counts[0] += 1;
+        counts[1] += u64::from(card["name"].is_null());
+        counts[2] += u64::from(card["live_name"].is_null());
+    };
+    for card in row["refs"].as_array().unwrap() {
+        let form = card["in"].as_str().unwrap();
+        let action = card["action"].as_u64().unwrap() as usize;
+        add(form, &row[form][action], card);
+    }
+    let last = &row["last_applied"];
+    if !last["source"].is_null() {
+        add("source", &last["semantic"], &last["source"]);
+    }
+}
+
+/// Section 8.2 makes a stopped game void if one card in its menu has no name.
+/// So in ordinary games no name may be missing.
+#[test]
+fn issue1342_survey_rehearsal_names_every_card() {
+    let base = flat_v9_policy();
+    let names = Mutex::new(Names::new());
+    let play =
+        |_: &FrozenPlayPolicyV1, game: &Game, _: &mut LedgerSink<'_>| -> Result<Played, String> {
+            walk(game, &mut |row| {
+                count_names(row, &mut names.lock().unwrap());
+            });
+            Ok(not_recorded(game))
+        };
+    let rules = draft_rules();
+    for (phase, first) in CHAIN_DEALS {
+        let count = rules[format!("{phase}_count")].as_u64().unwrap();
+        let mut kit = Kit::playable(&base, first, count, CHAIN_LIMITS);
+        kit.permit["workers"] = json!(4);
+        let case = kit.write(&unchanged);
+        execute(&program(&base, &play), &case.permit, &case.sha256).unwrap();
+    }
+    let names = names.into_inner().unwrap();
+    assert!(!names.is_empty());
+    assert!(
+        names
+            .values()
+            .all(|[_, name, live_name]| name + live_name == 0),
+        "all, without name, without live_name: {names:#?}"
+    );
+}
+
 /// The files of one run by their paths: its inputs, its folder and what the
 /// launcher adds.
 fn files_of_run(folder: &Path) -> BTreeMap<String, Vec<u8>> {
@@ -607,7 +714,7 @@ fn settled(mut files: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
 /// Prints files so that they can be taken from the log of a hosted job. What
 /// follows the marks is one base64 text: the gzip of a JSON object with the
 /// content of every path.
-fn print_files(files: &BTreeMap<String, Vec<u8>>) {
+pub(super) fn print_files(files: &BTreeMap<String, Vec<u8>>) {
     let texts: BTreeMap<&String, &str> = files
         .iter()
         .map(|(name, bytes)| (name, std::str::from_utf8(bytes).unwrap()))
@@ -620,17 +727,19 @@ fn print_files(files: &BTreeMap<String, Vec<u8>>) {
     }
 }
 
-/// The committed run is a final one, which the reader can judge alone. Its small
-/// limits keep it small.
-#[test]
-fn issue1342_survey_rehearsal_remakes_the_committed_run() {
-    let base = flat_v9_policy();
-    let count = draft_rules()["final_count"].as_u64().unwrap();
-    let mut kit = Kit::playable(&base, 4000, count, SAMPLE_LIMITS);
+/// One final run, which the reader can judge alone, as the launcher leaves it.
+pub(super) fn sample_run(
+    base: &FrozenPlayPolicyV1,
+    (first, count, limits): (u64, u64, [u64; 2]),
+) -> BTreeMap<String, Vec<u8>> {
+    let mut kit = Kit::playable(base, first, count, limits);
+    let mut rules = draft_rules();
+    rules["final_count"] = json!(count);
+    kit.files.insert("rules.json", canonical(&rules));
     kit.permit["phase"] = json!("final");
     kit.permit["workers"] = json!(2);
     let case = kit.write(&unchanged);
-    let program = Program::real(&base).unwrap();
+    let program = Program::real(base).unwrap();
     execute(&program, &case.permit, &case.sha256).unwrap();
     // The launcher's own log would hold times. This one has no line break, which
     // a checkout could change.
@@ -643,11 +752,24 @@ fn issue1342_survey_rehearsal_remakes_the_committed_run() {
     });
     fs::write(case.folder.join("run.log"), log).unwrap();
     fs::write(case.folder.join("run.exit.json"), canonical(&exit)).unwrap();
+    files_of_run(&case.folder)
+}
 
-    let own = files_of_run(&case.folder);
+#[test]
+fn issue1342_survey_rehearsal_remakes_the_committed_run() {
+    let own = sample_run(&flat_v9_policy(), SAMPLE_DEAL);
     let sizes: Vec<(&String, usize)> = own.iter().map(|(name, file)| (name, file.len())).collect();
     let size: usize = sizes.iter().map(|(_, size)| size).sum();
     assert!(size <= 1_000_000, "{size} bytes: {sizes:#?}");
+    let games = rows(&own["run/games.jsonl"]);
+    let classes: BTreeSet<&str> = games
+        .iter()
+        .filter_map(|game| game["class"].as_str())
+        .collect();
+    assert!(
+        classes.contains("natural") && classes.contains("terminal_limit"),
+        "{classes:?}"
+    );
     let committed = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("..")
         .join(SAMPLE_RUN);
