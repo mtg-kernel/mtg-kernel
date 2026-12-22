@@ -730,6 +730,8 @@ fn issue1600_tishanas_tidebinder_leaves_the_granted_ward() {
             enter_source(&mut state, me, grant);
             pool(&mut state, me, &[ManaColor::W], 3);
             activate(&mut state, officer, 0, &[]);
+            // The ability is paid for and goes on the stack here.
+            next(&mut state);
             let ability = state.stack.last().unwrap().v4.stack_item_id;
             let tidebinder = put(&mut state, me, "Tishana's Tidebinder", Zone::Hand);
             pool(&mut state, me, &[ManaColor::U], 2);
