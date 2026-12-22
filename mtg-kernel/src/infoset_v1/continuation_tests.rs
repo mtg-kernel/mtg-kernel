@@ -2576,6 +2576,46 @@ mod life_payment {
             }
         }
     }
+
+    /// For hosted runs only, not for a pull request. Always fails, to print.
+    #[test]
+    fn matrix1560_of_life_payments() {
+        let tests: [(&str, fn()); 8] = [
+            (
+                "issue1532_toxic_deluge_exports_from_its_cast_to_later_turns",
+                issue1532_toxic_deluge_exports_from_its_cast_to_later_turns,
+            ),
+            (
+                "issue1532_fire_covenant_exports_from_its_cast_to_later_turns",
+                issue1532_fire_covenant_exports_from_its_cast_to_later_turns,
+            ),
+            (
+                "issue1532_vicious_rivalry_exports_from_its_cast_to_later_turns",
+                issue1532_vicious_rivalry_exports_from_its_cast_to_later_turns,
+            ),
+            (
+                "issue1532_an_altered_life_payment_is_refused",
+                issue1532_an_altered_life_payment_is_refused,
+            ),
+            (
+                "issue1532_a_life_payment_shows_neither_player_a_hidden_card",
+                issue1532_a_life_payment_shows_neither_player_a_hidden_card,
+            ),
+            (
+                "issue1532_a_card_shown_before_its_cast_keeps_its_export",
+                issue1532_a_card_shown_before_its_cast_keeps_its_export,
+            ),
+            (
+                "issue1532_a_payment_does_not_follow_its_card_into_a_hidden_zone",
+                issue1532_a_payment_does_not_follow_its_card_into_a_hidden_zone,
+            ),
+            (
+                "issue1532_a_paid_life_shows_no_face_down_creature",
+                issue1532_a_paid_life_shows_no_face_down_creature,
+            ),
+        ];
+        panic!("\n{}", matrix1560(&tests, &[5, 6, 7, 8]).join("\n"));
+    }
 }
 
 /// Permanents that became a copy of another card (#1560). Such a permanent
@@ -3983,4 +4023,270 @@ mod copied_permanent {
             assert_eq!(walked, Ok(serde_json::json!([1, 5])), "{parent}");
         }
     }
+
+    /// For hosted runs only, not for a pull request. Always fails, to print.
+    mod matrix {
+        use super::*;
+
+        const TESTS: [(&str, fn()); 26] = [
+            (
+                "issue1560_shifting_woodland_as_baleful_strix_exports_and_resumes",
+                issue1560_shifting_woodland_as_baleful_strix_exports_and_resumes,
+            ),
+            (
+                "issue1560_a_copy_by_thespians_stage_exports_and_resumes",
+                issue1560_a_copy_by_thespians_stage_exports_and_resumes,
+            ),
+            (
+                "issue1560_a_copy_by_curie_exports_and_resumes",
+                issue1560_a_copy_by_curie_exports_and_resumes,
+            ),
+            (
+                "issue1560_a_copy_by_saheeli_exports_and_resumes",
+                issue1560_a_copy_by_saheeli_exports_and_resumes,
+            ),
+            (
+                "issue1560_a_copy_by_absorbing_man_exports_and_resumes",
+                issue1560_a_copy_by_absorbing_man_exports_and_resumes,
+            ),
+            (
+                "issue1560_a_copy_by_assimilation_aegis_exports_and_resumes",
+                issue1560_a_copy_by_assimilation_aegis_exports_and_resumes,
+            ),
+            (
+                "issue1560_a_copy_by_phantasmal_image_exports_and_resumes",
+                issue1560_a_copy_by_phantasmal_image_exports_and_resumes,
+            ),
+            (
+                "issue1560_a_copy_by_superior_spider_man_exports_and_resumes",
+                issue1560_a_copy_by_superior_spider_man_exports_and_resumes,
+            ),
+            (
+                "issue1560_a_copy_by_phyrexian_metamorph_exports_and_resumes",
+                issue1560_a_copy_by_phyrexian_metamorph_exports_and_resumes,
+            ),
+            (
+                "issue1534_absorbing_man_triggers_once_in_every_export",
+                issue1534_absorbing_man_triggers_once_in_every_export,
+            ),
+            (
+                "issue1534_a_copied_smithy_triggers_once_in_every_export",
+                issue1534_a_copied_smithy_triggers_once_in_every_export,
+            ),
+            (
+                "issue1560_a_trigger_of_an_ended_copy_exports_and_resolves",
+                issue1560_a_trigger_of_an_ended_copy_exports_and_resolves,
+            ),
+            (
+                "issue1560_a_trigger_of_a_departed_copy_exports_and_resolves",
+                issue1560_a_trigger_of_a_departed_copy_exports_and_resolves,
+            ),
+            (
+                "issue1560_the_kept_ability_of_a_departed_stage_exports_and_resolves",
+                issue1560_the_kept_ability_of_a_departed_stage_exports_and_resolves,
+            ),
+            (
+                "issue1560_a_copy_that_pays_for_its_own_ability_exports_and_resolves",
+                issue1560_a_copy_that_pays_for_its_own_ability_exports_and_resolves,
+            ),
+            (
+                "issue1560_a_copy_of_engineered_explosives_exports_and_resumes",
+                issue1560_a_copy_of_engineered_explosives_exports_and_resumes,
+            ),
+            (
+                "issue1560_color_counts_do_not_tell_which_card_was_cast",
+                issue1560_color_counts_do_not_tell_which_card_was_cast,
+            ),
+            (
+                "issue1560_a_color_count_stays_while_something_needs_it",
+                issue1560_a_color_count_stays_while_something_needs_it,
+            ),
+            (
+                "issue1560_a_later_copy_still_chooses_and_triggers_in_every_export",
+                issue1560_a_later_copy_still_chooses_and_triggers_in_every_export,
+            ),
+            (
+                "issue1560_a_token_still_chooses_what_it_copies_in_every_export",
+                issue1560_a_token_still_chooses_what_it_copies_in_every_export,
+            ),
+            (
+                "issue1560_a_copy_shows_neither_player_a_hidden_card",
+                issue1560_a_copy_shows_neither_player_a_hidden_card,
+            ),
+            (
+                "issue1560_a_copy_shows_no_face_down_creature",
+                issue1560_a_copy_shows_no_face_down_creature,
+            ),
+            (
+                "issue1560_a_waiting_ability_does_not_tell_which_card_is_the_copy",
+                issue1560_a_waiting_ability_does_not_tell_which_card_is_the_copy,
+            ),
+            (
+                "issue1560_old_copy_records_do_not_follow_their_card",
+                issue1560_old_copy_records_do_not_follow_their_card,
+            ),
+            (
+                "issue1560_a_copy_needs_its_own_card_in_the_decklist",
+                issue1560_a_copy_needs_its_own_card_in_the_decklist,
+            ),
+            (
+                "issue1560_only_the_named_copy_records_hold_tuples",
+                issue1560_only_the_named_copy_records_hold_tuples,
+            ),
+        ];
+
+        fn report(lines: &[u32]) {
+            panic!("\n{}", matrix1560(&TESTS, lines).join("\n"));
+        }
+
+        #[test]
+        fn matrix1560_of_copies_part_0() {
+            report(&[0, 8]);
+        }
+
+        #[test]
+        fn matrix1560_of_copies_part_1() {
+            report(&[1, 2]);
+        }
+
+        #[test]
+        fn matrix1560_of_copies_part_2() {
+            report(&[3, 4]);
+        }
+
+        #[test]
+        fn matrix1560_of_copies_part_3() {
+            report(&[5]);
+        }
+    }
+
+    /// For hosted runs only, not for a pull request: one of two equal cards
+    /// goes back to the hand, and then one of the two is cast. Which exports
+    /// refuse? Always fails, to print its rows.
+    #[test]
+    fn rows1560_of_two_equal_cards() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let [stage, furnace] = By::Stage.cards();
+        let [explosives, chain, petal] = ["Engineered Explosives", "Chain of Vapor", "Lotus Petal"];
+        let mut rows = Vec::new();
+        for own in [explosives, "Pithing Needle"] {
+            for copied in [false, true] {
+                for me in BOTH {
+                    for second in [0, 1] {
+                        let label = format!(
+                            "ROW {own}, owner {me:?}, {}, {} is cast again",
+                            if copied {
+                                "a copy in the game"
+                            } else {
+                                "no copy"
+                            },
+                            if second == 0 {
+                                "the same card"
+                            } else {
+                                "the other card"
+                            },
+                        );
+                        let run = || {
+                            let mine = [stage, own, own, chain, petal];
+                            let (mut state, lists) = deal(me, &mine, &["Lightning Bolt", furnace]);
+                            let mut equal = state.players[me.index()].hand.clone();
+                            equal.retain(|&id| shown(&state, id) == own);
+                            let [stage, chain] =
+                                [stage, chain].map(|name| in_hand(&state, me, name));
+                            let furnace = in_hand(&state, me.opponent(), furnace);
+                            if copied {
+                                put(&mut state, furnace, Zone::Battlefield);
+                                play_copy(&mut state, me, stage, furnace);
+                            }
+                            let enter = |state: &mut GameState, card: ObjectId| {
+                                if own == explosives {
+                                    cast_explosives(state, me, card, &[ManaColor::U]);
+                                } else {
+                                    cast(state, me, card, &[(ManaColor::C, 1)], &[]);
+                                }
+                                assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
+                            };
+                            enter(&mut state, equal[0]);
+                            cast(&mut state, me, chain, &[(ManaColor::U, 1)], &[equal[0]]);
+                            assert_eq!(state.objects.get(equal[0]).zone, Zone::Hand);
+                            enter(&mut state, equal[second]);
+                            cast_free(&mut state, me, petal);
+                            float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                            let mut rows = Vec::new();
+                            for viewer in [me.opponent(), me] {
+                                let input = token_input(&state, viewer, &lists);
+                                let results =
+                                    EXPORT_MODES.map(|(mode, export)| match export(&input) {
+                                        Ok(out) => {
+                                            use sha2::Digest;
+                                            let digest = sha2::Sha256::digest(&out.bytes);
+                                            format!(
+                                                "{mode}: exports {:02x}{:02x}",
+                                                digest[0], digest[1]
+                                            )
+                                        }
+                                        Err(error) => format!("{mode}: {error:?}"),
+                                    });
+                                let who = if viewer == me { "owner" } else { "opponent" };
+                                rows.push(format!("{who}'s view: {}", results.join("; ")));
+                            }
+                            rows
+                        };
+                        match catch_unwind(AssertUnwindSafe(run)) {
+                            Ok(found) => {
+                                rows.extend(found.into_iter().map(|row| format!("{label}, {row}")))
+                            }
+                            Err(message) => rows.push(format!(
+                                "{label}, setup fails: {:?}",
+                                message.downcast_ref::<String>()
+                            )),
+                        }
+                    }
+                }
+            }
+        }
+        panic!("\n{}", rows.join("\n"));
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+/// For hosted runs only, not for a pull request: which of `tests` fail without
+/// one line of the repair.
+fn matrix1560(tests: &[(&str, fn())], lines: &[u32]) -> Vec<String> {
+    use crate::standard_cards_v1::off1560;
+    const LINES: [&str; 8] = [
+        "old counts of Explosives are left out",
+        "a count stays while something live needs it",
+        "a paid cost does not keep a count",
+        "a created token is an unread entry",
+        "the main phase trigger works on the battlefield only",
+        "version 1 refuses a copy at once",
+        "version 1 links no waiting life payment",
+        "version 1 refuses an unseen life payment",
+    ];
+    let mut rows = Vec::new();
+    for &line in lines {
+        let (name, mask) = match line {
+            8 => ("nothing", 0),
+            line => (LINES[line as usize], 1 << line),
+        };
+        let mut failed = 0;
+        for (test, run) in tests {
+            off1560::set(mask);
+            let result = std::panic::catch_unwind(*run);
+            off1560::set(0);
+            let Err(message) = result else { continue };
+            failed += 1;
+            let text = match message.downcast_ref::<String>() {
+                Some(text) => text.as_str(),
+                None => message.downcast_ref::<&str>().copied().unwrap_or("?"),
+            };
+            let text: String = text.chars().take(420).collect();
+            let text = text.replace('\n', " | ");
+            rows.push(format!("ROW without [{name}] {test} fails: {text}"));
+        }
+        let all = tests.len();
+        rows.push(format!("ROW without [{name}] {failed} of {all} fail"));
+    }
+    rows
 }

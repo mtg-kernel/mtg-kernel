@@ -1291,7 +1291,9 @@ fn export_versioned(
                 ));
             }
         }
-    } else if let Some(field) = copy_record_field_v1(state) {
+    } else if let Some(field) =
+        copy_record_field_v1(state).filter(|_| !crate::standard_cards_v1::off1560::off(5))
+    {
         // Version 1 never had a rule for a copy on a permanent. It refuses
         // before any check that reads a name, so that the refusal does not
         // depend on a card the viewer can't see.
@@ -1505,7 +1507,9 @@ fn export_versioned(
     } else {
         Vec::new()
     };
-    drop_departed_explosives_v1(state, &projection, &mut tagged)?;
+    if !crate::standard_cards_v1::off1560::off(0) {
+        drop_departed_explosives_v1(state, &projection, &mut tagged)?;
+    }
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
@@ -2221,7 +2225,7 @@ fn export_versioned(
             })
     };
     let storm_markers = live_storm_markers_v1(state, &projection)?;
-    let life_payments = if visibility_v2 {
+    let life_payments = if visibility_v2 || crate::standard_cards_v1::off1560::off(6) {
         live_life_payments_v1(state, &projection)
     } else {
         BTreeSet::new()
@@ -2293,7 +2297,8 @@ fn export_versioned(
                         // after its payment. As in the cast receipt, a viewer
                         // who had not seen the card gets an unnamed tombstone.
                         // Version 1 keeps refusing.
-                        let paid_life = visibility_v2
+                        let paid_life = (visibility_v2
+                            || crate::standard_cards_v1::off1560::off(7))
                             && matches!(
                                 &state.engine.event_history[e],
                                 crate::event::CommittedEvent::CastLifeXPaidV1 { spell, .. }
@@ -3167,8 +3172,9 @@ fn drop_departed_explosives_v1(
     if kept.iter().all(|&kept| kept) {
         return Ok(());
     }
+    use crate::standard_cards_v1::off1560::off;
     collect_refs(state, projection, tagged, &mut |r, region| {
-        if region == "live" && !r.paid_cost {
+        if region == "live" && (!r.paid_cost || off(2)) && !off(1) {
             for ((host, _), kept) in counts.iter().zip(&mut kept) {
                 *kept |= r.object == host.object && r.generations.contains(&host.zone_change_count);
             }
@@ -3189,6 +3195,9 @@ fn unread_entries_v1(state: &GameState) -> BTreeSet<usize> {
     let mut last_move = BTreeMap::new();
     for (at, event) in state.engine.event_log.iter().enumerate() {
         if let E::ZoneChange { object, .. } | E::CreateToken { object, .. } = event {
+            if matches!(event, E::CreateToken { .. }) && crate::standard_cards_v1::off1560::off(3) {
+                continue;
+            }
             last_move.insert(*object, at);
         }
     }

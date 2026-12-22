@@ -3484,6 +3484,25 @@ pub(crate) fn records_departure_face(def: &CardDef) -> bool {
             || (cfg!(feature = "eternal-fixtures") && def.name == "Lunarch Veteran"))
 }
 
+pub(crate) mod off1560 {
+    //! For hosted runs only, not for a pull request: takes out lines of the
+    //! repair in this thread.
+    #![allow(dead_code)]
+    use std::cell::Cell;
+
+    thread_local! {
+        static OFF: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn set(mask: u32) {
+        OFF.with(|off| off.set(mask));
+    }
+
+    pub(crate) fn off(line: u32) -> bool {
+        OFF.with(|off| off.get() & (1 << line) != 0)
+    }
+}
+
 pub(crate) fn trigger_matches(
     condition: StandardTriggerV1,
     events: &[CommittedEvent],
@@ -3505,9 +3524,12 @@ pub(crate) fn trigger_matches(
                 events[index],
                 CommittedEvent::BeginningPrecombatMainV1 { active_player }
                     if active_player == live.controller
-            ) && live.zone == Zone::Battlefield
-                && live.v4.face_index == 0
-                && crate::continuous_characteristics_v1::printed_abilities_active(state, source)
+            ) && (crate::standard_cards_v1::off1560::off(4)
+                || live.zone == Zone::Battlefield
+                    && live.v4.face_index == 0
+                    && crate::continuous_characteristics_v1::printed_abilities_active(
+                        state, source,
+                    ))
         }
         StandardTriggerV1::CastArtifactOrCreatureUsingSourceMana => {
             let CommittedEvent::SpellCast { spell, controller } = events[index] else {
