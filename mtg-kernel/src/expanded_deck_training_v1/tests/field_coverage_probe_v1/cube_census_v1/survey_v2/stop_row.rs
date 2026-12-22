@@ -107,10 +107,12 @@ impl Open {
         self.menu.as_array().map(Vec::len)
     }
 
-    /// `shown` is null, or another form of as many actions.
+    /// `shown` is null, or another form of as many actions. It is also null if
+    /// that form could not be read, which never fits.
     pub(super) fn shown_fits(&self) -> bool {
         let length = self.shown.as_array().map(Vec::len);
-        self.shown.is_null() || (length == self.width() && self.shown != self.menu)
+        let other = length == self.width() && self.shown != self.menu;
+        self.whole && (self.shown.is_null() || other)
     }
 
     /// Section 7.4: every action of the menu is one of a London opening.

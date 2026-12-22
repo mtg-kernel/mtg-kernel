@@ -1,9 +1,12 @@
-//! Shapes that no menu of the played positions has.
+//! Shapes that no menu of the played positions has, and refusals that none of
+//! them gives.
 
 use super::*;
 use crate::card_def::card_id_by_name;
+use crate::flat_policy_v2::FlatDecisionErrorV2;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
 use crate::rl::{card_name, card_ref};
+use crate::rl_session::FlatActionDecisionSliceErrorV1;
 use crate::state::Zone;
 
 fn reference(arena_id: u32) -> Value {
@@ -25,12 +28,15 @@ fn issue1342_survey_play_finds_references_by_their_keys() {
     seven_keys["name"] = json!("Island");
     let mut five_keys = reference(9);
     five_keys.as_object_mut().unwrap().remove("owner");
+    let mut another_key = five_keys.clone();
+    another_key["holder"] = json!("p0");
     let action = json!({
         "action_kind": "made_up",
         "target": {"kind": "object", "object": reference(5)},
         "source": reference(4),
         "cost_targets": [reference(1), reference(2)],
         "deep": [[{"inside": reference(3)}]],
+        "another_key": another_key,
         "five_keys": five_keys,
         "option_text": reference(10).to_string(),
         "seven_keys": seven_keys,
@@ -92,6 +98,49 @@ fn issue1342_survey_play_names_the_live_card() {
     // This is no number at all.
     card["arena_id"] = json!("made up");
     assert!(names(&card, &state).is_err());
+}
+
+/// The kernel has an older, shorter text for two kinds of refusal. The row keeps
+/// the one that names the kind.
+#[test]
+fn issue1342_survey_play_keeps_the_full_text_of_a_refusal() {
+    let decision = FastActorDecisionV1 {
+        episode_id: 1,
+        step: 2,
+        environment_revision: 2,
+        physical_decision_id: 2,
+        substep_index: 0,
+        substep_count: 1,
+        acting_player: PlayerSeatV1::P0,
+        decision_kind: FastActorDecisionKindV1::Surface,
+        legal_action_count: 3,
+    };
+    let unsupported = FlatActionDecisionSliceErrorV1::UnsupportedLegalAction;
+    for (error, kind, has_older) in [
+        (
+            FlatDecisionErrorV2::UnsupportedVisibleObservation,
+            "UnsupportedVisibleObservation",
+            true,
+        ),
+        (
+            FlatDecisionErrorV2::Action(unsupported),
+            "Action(UnsupportedLegalAction)",
+            true,
+        ),
+        (
+            FlatDecisionErrorV2::InvalidReference,
+            "InvalidReference",
+            false,
+        ),
+    ] {
+        let refusal = || SelectionErrorV1::encoding_v1(error, "V9", decision);
+        let text = format!("V9 actor-visible encoding: {kind}; decision={decision:?}");
+        assert_eq!(String::from(refusal()) != text, has_older);
+        let stop = Stop::from(refusal());
+        assert_eq!([stop.class, stop.stage], ["refusal_encoding", "score"]);
+        assert_eq!(stop.refusal_kind, Some(kind));
+        assert_eq!(stop.error, text);
+    }
 }
 
 #[test]
