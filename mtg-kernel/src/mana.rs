@@ -1044,7 +1044,8 @@ pub(crate) fn can_pay_owned_from_sources(
     nonartifact_cast: bool,
 ) -> Option<PaymentPlan> {
     // Keep both resolution passes on the same planner. A retry on the first
-    // pass could replace an existing payment that uses a Treasure on the next.
+    // pass could replace an existing payment that uses a Treasure on the next,
+    // so the caller holds back the last resort until both have failed.
     let quote = |state: &GameState| {
         plan_owned_from_sources_v1(
             pips,
@@ -2556,12 +2557,20 @@ impl TapPayment {
         self,
         quote: &impl Fn(PipPass<'_>) -> Option<TapSolution<()>>,
     ) -> Option<PaymentPlan> {
-        if !matches!(self, Self::SpellOrActivation) {
-            return quote(PipPass::Other).map(|solution| solution.plan);
-        }
         // A shortfall on one balance or inventory must not displace a
         // successful capped payment, deferred grant or generic redirect.
         let shortfall = std::cell::Cell::new(false);
+        if !matches!(self, Self::SpellOrActivation) {
+            // As a last resort, an echo or a similar payment can choose which
+            // mana makes room for a trigger, and it stays within the player's
+            // life. It never uses the shortfall retry below.
+            let pass = if last_resort::trying() {
+                PipPass::Direct(&shortfall)
+            } else {
+                PipPass::Other
+            };
+            return quote(pass).map(|solution| solution.plan);
+        }
         if let Some(solution) = quote(PipPass::Direct(&shortfall)) {
             return Some(solution.plan);
         }
@@ -2599,8 +2608,9 @@ fn solve_unaliased(
     let life = state.players[player.index()].life;
     // As in the combined spell search, reject unaffordable Phyrexian
     // branches before they can discard a payer or displace a deferred
-    // grant, even with no generic cost. Other payments keep the final
-    // life check alone so both resolution passes retain their choices.
+    // grant, even with no generic cost. Until their last resort, other
+    // payments keep the final life check alone so both resolution passes
+    // retain their choices.
     let (redirect_pool, life_budget) = match pass {
         PipPass::Direct(_) | PipPass::WithGeneric => (Some(pool), i64::from(life.max(0))),
         PipPass::Other => (None, i64::MAX),
