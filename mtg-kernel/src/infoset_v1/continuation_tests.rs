@@ -2250,3 +2250,146 @@ fn issue1585_a_map_key_takes_no_generation_from_another_object() {
     let expected = [(7, vec![3]), (7, vec![3]), (8, vec![]), (9, vec![3])];
     assert_eq!(seen, expected);
 }
+
+/// Ordinary tokens, from no spell copy, that ceased while a spell or ability
+/// on the stack still names them.
+mod gone_tokens {
+    use super::*;
+    use crate::infoset_v1::projection::ceased_copy_v1;
+
+    const RALLY: &str = "Rally at the Hornburg";
+    const OFFERING: &str = "Fanatical Offering";
+    const BOLT: &str = "Lightning Bolt";
+
+    /// The first main phase of `me`. Each player holds the first three cards
+    /// of their list, and the opponent has red mana for a response.
+    fn game(me: PlayerId, mine: &[&str], theirs: &[&str]) -> (GameState, [Vec<u16>; 2]) {
+        let ids = |names: &[&str]| -> Vec<u16> {
+            let id = |name: &&str| card_id_by_name(name).unwrap();
+            names.iter().map(id).collect()
+        };
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[me.index()] = ids(mine);
+        lists[me.opponent().index()] = ids(theirs);
+        let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+        (state, lists)
+    }
+
+    fn cast(state: &mut GameState, player: PlayerId, name: &str, mana: &[(ManaColor, u8)]) {
+        float(state, player, mana);
+        let card = hand_card(state, player, card_id_by_name(name).unwrap());
+        act(state, Action::CastSpell(card)).unwrap();
+        advance_until_decision(state);
+    }
+
+    fn aim(state: &mut GameState, target: ObjectId) {
+        act(state, Action::ChooseTarget(Target::Object(target))).unwrap();
+        advance_until_decision(state);
+    }
+
+    fn pass(state: &mut GameState, times: usize) {
+        for _ in 0..times {
+            act(state, Action::Pass).unwrap();
+            advance_until_decision(state);
+        }
+    }
+
+    fn token(state: &GameState, owner: PlayerId) -> ObjectId {
+        let mut permanents = state.players[owner.index()].battlefield.iter();
+        *permanents
+            .find(|&&id| state.objects.get(id).v4.is_token)
+            .unwrap()
+    }
+
+    /// The opponent aims Lightning Bolt at one of two Human Soldier tokens.
+    fn bolted_soldier(
+        me: PlayerId,
+        mine: &[&str],
+        theirs: &[&str],
+    ) -> (GameState, [Vec<u16>; 2], ObjectId) {
+        let (mut state, lists) = game(me, mine, theirs);
+        let mana = [(ManaColor::R, 1), (ManaColor::C, 1)];
+        cast(&mut state, me, RALLY, &mana);
+        pass_until_stack_empty(&mut state);
+        let soldier = token(&state, me);
+        pass(&mut state, 1);
+        cast(&mut state, me.opponent(), BOLT, &[(ManaColor::R, 1)]);
+        aim(&mut state, soldier);
+        assert_eq!(state.stack.len(), 1);
+        (state, lists, soldier)
+    }
+
+    #[test]
+    fn issue1692_a_waiting_spell_names_a_returned_token() {
+        let mine = [RALLY, "Island", "Mountain", "Island", "Mountain", "Island"];
+        let theirs = [BOLT, "Snap", BOLT, "Island", "Mountain"];
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists, soldier) = bolted_soldier(me, &mine, &theirs);
+            let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
+            cast(&mut state, opponent, "Snap", &mana);
+            aim(&mut state, soldier);
+            // The opponent keeps a response, so that no pass is forced later.
+            float(&mut state, opponent, &[(ManaColor::R, 1)]);
+            pass(&mut state, 2);
+            assert_eq!(state.objects.get(soldier).zone, Zone::Hand);
+            assert!(ceased_copy_v1(&state, soldier));
+            assert_eq!(state.stack.len(), 1);
+            assert_eq!(state.stack[0].targets, [Target::Object(soldier)]);
+            check(&state, &lists, &format!("{me:?}"), Next::Settle);
+            pass_until_stack_empty(&mut state);
+            check(&state, &lists, &format!("{me:?}, later"), Next::Priority);
+        }
+    }
+
+    #[test]
+    fn issue1692_a_spell_names_a_token_that_paid_for_another() {
+        let mine = [RALLY, OFFERING, "Mountain", "Swamp", "Island", "Swamp"];
+        let theirs = [BOLT, BOLT, "Island", "Island", "Mountain"];
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists, soldier) = bolted_soldier(me, &mine, &theirs);
+            float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+            pass(&mut state, 1);
+            let mana = [(ManaColor::B, 1), (ManaColor::C, 1)];
+            cast(&mut state, me, OFFERING, &mana);
+            act(&mut state, Action::ChooseCostTarget(soldier)).unwrap();
+            advance_until_decision(&mut state);
+            assert_eq!(state.stack.len(), 2);
+            assert_eq!(state.stack[1].v4.paid_cost_refs[0].object, soldier);
+            assert!(ceased_copy_v1(&state, soldier));
+            check(&state, &lists, &format!("{me:?}, both wait"), Next::Settle);
+            pass(&mut state, 2);
+            assert_eq!(state.stack.len(), 1);
+            check(&state, &lists, &format!("{me:?}, Bolt waits"), Next::Settle);
+            pass_until_stack_empty(&mut state);
+            check(&state, &lists, &format!("{me:?}, later"), Next::Priority);
+        }
+    }
+
+    #[test]
+    fn issue1692_a_blood_token_is_the_source_of_its_waiting_ability() {
+        const EPICURE: &str = "Voldaren Epicure";
+        let mine = [EPICURE, "Island", "Mountain", "Swamp", "Island", "Swamp"];
+        let theirs = [BOLT, BOLT, "Island", "Island", "Mountain"];
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = game(me, &mine, &theirs);
+            cast(&mut state, me, EPICURE, &[(ManaColor::R, 1)]);
+            pass_until_stack_empty(&mut state);
+            let blood = token(&state, me);
+            float(&mut state, me, &[(ManaColor::C, 1)]);
+            act(&mut state, Action::ActivateAbility(blood, 0)).unwrap();
+            let decision = advance_until_decision(&mut state);
+            assert!(matches!(decision, Decision::Discard { .. }), "{decision:?}");
+            let island = hand_card(&state, me, card_id_by_name("Island").unwrap());
+            act(&mut state, Action::Discard(vec![island])).unwrap();
+            advance_until_decision(&mut state);
+            assert_eq!(state.stack.len(), 1);
+            assert_eq!(state.stack[0].source, blood);
+            assert!(ceased_copy_v1(&state, blood));
+            check(&state, &lists, &format!("{me:?}"), Next::Settle);
+            pass_until_stack_empty(&mut state);
+            check(&state, &lists, &format!("{me:?}, later"), Next::Priority);
+        }
+    }
+}
