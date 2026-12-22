@@ -2505,3 +2505,140 @@ fn paid_level_three_talent_checked_counter_placement_keeps_unsigned_loyalty_and_
         assert_eq!(state.state_hash(), restored.state_hash());
     }
 }
+
+/// Extravagant Replication copies The Modern Age. Without Doubling Season
+/// this fails on `main`. With it, `main` already gives two tokens with two
+/// counters and chapters I and II each, and that must stay.
+#[test]
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn issue1725_saga_token_lore_with_and_without_doubling_season_both_seats() {
+    use crate::engine::{self, Action, Decision};
+    use crate::state::{Step, Target};
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for season in [false, true] {
+            let mut state = ready_state_for(actor);
+            for player in [actor, actor.opponent()] {
+                for _ in 0..10 {
+                    put(&mut state, player, "Forest", Zone::Library);
+                }
+            }
+            let saga = put(&mut state, actor, "The Modern Age", Zone::Battlefield);
+            state.objects.get_mut(saga).counters.lore = 1;
+            let saga_def = state.objects.get(saga).card_def;
+            for name in ["Extravagant Replication", "Doubling Season"] {
+                if season || name != "Doubling Season" {
+                    let card = put(&mut state, actor, name, Zone::Hand);
+                    event::propose_and_commit(
+                        &mut state,
+                        ProposedEvent::zone_change(card, Zone::Battlefield),
+                    );
+                }
+            }
+            let tokens = |state: &GameState| {
+                state.players[actor.index()]
+                    .battlefield
+                    .iter()
+                    .copied()
+                    .filter(|&object| {
+                        let live = state.objects.get(object);
+                        live.v4.is_token && live.card_def == saga_def
+                    })
+                    .collect::<Vec<_>>()
+            };
+            let mut finished = false;
+            for _ in 0..256 {
+                let action = match engine::advance_until_decision(&mut state) {
+                    Decision::CastSpellOrPass { .. }
+                        if !tokens(&state).is_empty()
+                            && state.stack.is_empty()
+                            && state.engine.pending_triggers.is_empty() =>
+                    {
+                        finished = true;
+                        break;
+                    }
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::ChooseTargets { legal_targets, .. } => {
+                        assert!(legal_targets.contains(&Target::Object(saga)));
+                        Action::ChooseTarget(Target::Object(saga))
+                    }
+                    Decision::OrderTriggers { pending, .. } => {
+                        Action::OrderTriggers((0..pending.len()).collect())
+                    }
+                    Decision::Discard { count, choices, .. } => {
+                        Action::Discard(choices.into_iter().take(count as usize).collect())
+                    }
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+                    Decision::DeclareBlockers { .. } => Action::DeclareBlockers(vec![]),
+                    other => panic!("unexpected decision: {other:?}"),
+                };
+                engine::issue_and_step_for_test(&mut state, action).unwrap();
+            }
+            assert!(finished);
+            assert_eq!((state.active_player, state.step), (actor, Step::Upkeep));
+            let expected: &[u8] = if season { &[1, 2] } else { &[1] };
+            let tokens = tokens(&state);
+            assert_eq!(tokens.len(), if season { 2 } else { 1 });
+            for token in tokens {
+                assert_eq!(
+                    state.objects.get(token).counters.lore,
+                    if season { 2 } else { 1 }
+                );
+                let chapters = state
+                    .engine
+                    .event_history
+                    .iter()
+                    .filter_map(|event| match event {
+                        event::CommittedEvent::SagaChapter {
+                            source, chapter, ..
+                        } if *source == token => Some(*chapter),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(chapters, expected, "each chapter once");
+            }
+            assert_eq!(state.objects.get(saga).counters.lore, 1);
+            assert_eq!(restore(&state), state);
+        }
+    }
+}
+
+/// A face-down Saga gets no lore counter as it enters (708.2a), because the
+/// counter would give the hidden card away. No card of this build puts one
+/// there, so the test commits the entry itself.
+#[test]
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn issue1725_a_face_down_saga_enters_without_a_counter_both_seats() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        for season in [false, true] {
+            let mut state = ready_state_for(actor);
+            if season {
+                let season = put(&mut state, actor, "Doubling Season", Zone::Hand);
+                event::propose_and_commit(
+                    &mut state,
+                    ProposedEvent::zone_change(season, Zone::Battlefield),
+                );
+            }
+            let saga = put(&mut state, actor, "The Modern Age", Zone::Hand);
+            let mut entry = ProposedEvent::zone_change(saga, Zone::Battlefield);
+            if let ProposedEvent::ZoneChange(change) = &mut entry {
+                change.battlefield_controller = Some(actor);
+                change.battlefield_manifested_v1 = true;
+            }
+            event::propose_and_commit(&mut state, entry);
+            let live = state.objects.get(saga);
+            assert_eq!(live.zone, Zone::Battlefield);
+            assert!(live.v4.face_down_v1.is_some());
+            assert_eq!(live.counters.lore, 0);
+            assert!(!state.engine.event_history.iter().any(|event| matches!(
+                event,
+                event::CommittedEvent::SagaChapter { source, .. } if *source == saga
+            )));
+        }
+    }
+}

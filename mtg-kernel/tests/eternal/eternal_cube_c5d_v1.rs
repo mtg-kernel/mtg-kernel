@@ -1468,3 +1468,199 @@ fn c5d_decks_finish_and_replay_through_public_sessions_both_seats() {
         );
     }
 }
+
+// ---- Token copies of Sagas (#1725) ----------------------------------------------------
+
+mod saga_token_copies {
+    use super::*;
+    use mtg_kernel::event::CommittedEvent;
+
+    const FABLE: &str = "Fable of the Mirror-Breaker";
+
+    /// The chapters `source` has logged, in order.
+    fn chapters(state: &GameState, source: ObjectId) -> Vec<u8> {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter_map(|event| match event {
+                CommittedEvent::SagaChapter {
+                    source: saga,
+                    chapter,
+                    ..
+                } if *saga == source => Some(*chapter),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn lore(state: &GameState, object: ObjectId) -> i16 {
+        state.objects.get(object).counters.lore
+    }
+
+    /// `player`'s Goblin creature tokens with their front face up.
+    fn goblins(state: &GameState, player: PlayerId) -> usize {
+        state.players[player.index()]
+            .battlefield
+            .iter()
+            .filter(|&&object| {
+                state.objects.get(object).v4.face_index == 0
+                    && engine::object_has_type(state, object, CardType::Creature)
+                    && engine::has_effective_subtype(
+                        state,
+                        object,
+                        mtg_kernel::card_def::Subtype::Goblin,
+                    )
+            })
+            .count()
+    }
+
+    fn main_phase_of(actor: PlayerId) -> GameState {
+        let mut state = plains();
+        state.active_player = actor;
+        state.priority_player = actor;
+        state
+    }
+
+    /// The opponent's Fable at `lore` counters.
+    fn opposing_fable(state: &mut GameState, actor: PlayerId, lore: i16) -> ObjectId {
+        let fable = put(state, actor.opponent(), FABLE, Zone::Battlefield);
+        state.objects.get_mut(fable).counters.lore = lore;
+        fable
+    }
+
+    /// `actor` casts Fractured Identity at the opponent's `target`.
+    fn fracture_as(state: &mut GameState, actor: PlayerId, target: ObjectId) {
+        let spell = put(state, actor, "Fractured Identity", Zone::Hand);
+        pool(state, actor, &[ManaColor::W, ManaColor::U], 3);
+        cast(state, spell, &[Target::Object(target)]);
+    }
+
+    /// Fails on `main`: the token has no counter and chapter I does not
+    /// trigger. The copied Saga's own two counters are not copied (707.2).
+    #[test]
+    fn issue1725_a_token_copy_of_a_saga_enters_with_one_counter_and_chapter_one() {
+        for actor in [P0, P1] {
+            let mut state = main_phase_of(actor);
+            let fable = opposing_fable(&mut state, actor, 2);
+            fracture_as(&mut state, actor, fable);
+            // Stop as soon as the token is there and a player has priority.
+            for _ in 0..20 {
+                assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+                if !named(&state, actor, FABLE).is_empty() {
+                    break;
+                }
+                act(&mut state, Action::Pass);
+            }
+            let copies = named(&state, actor, FABLE);
+            assert_eq!(copies.len(), 1);
+            let token = copies[0];
+            assert!(state.objects.get(token).v4.is_token);
+            assert_eq!(lore(&state, token), 1);
+            assert_eq!(chapters(&state, token), [1]);
+            assert!(state.stack.iter().any(|item| item.source == token));
+            assert_eq!(goblins(&state, actor), 0);
+
+            // Uninterrupted, and saved with chapter I on the stack.
+            let mut restored: GameState =
+                serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+            for branch in [&mut state, &mut restored] {
+                settled(branch);
+                assert_eq!(goblins(branch, actor), 1, "chapter I once");
+                assert_eq!(lore(branch, token), 1);
+                // The next counter comes in its controller's next precombat
+                // main phase (715.3c), with chapter II.
+                pass_until(branch, |state| {
+                    state.active_player == actor.opponent() && state.step == Step::Main1
+                });
+                assert_eq!(lore(branch, token), 1);
+                to_main_phase(branch, actor);
+                assert_eq!(lore(branch, token), 2);
+                assert_eq!(chapters(branch, token), [1, 2]);
+                assert_eq!(goblins(branch, actor), 1);
+            }
+            assert_eq!(state, restored);
+        }
+    }
+
+    /// Plays on to the next precombat main phase in which `player` is active
+    /// and everything has resolved.
+    fn to_main_phase(state: &mut GameState, player: PlayerId) {
+        pass_until(state, |state| state.active_player != player);
+        pass_until(state, |state| {
+            state.active_player == player
+                && state.step == Step::Main1
+                && state.stack.is_empty()
+                && state.engine.pending_triggers.is_empty()
+        });
+    }
+
+    /// Control: a copy of the transformed permanent has its back face up
+    /// (707.8a) and is no Saga.
+    #[test]
+    fn issue1725_a_token_copy_of_a_sagas_back_face_gets_no_counter() {
+        for actor in [P0, P1] {
+            let mut state = main_phase_of(actor);
+            let fable = opposing_fable(&mut state, actor, 0);
+            event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+            fracture_as(&mut state, actor, fable);
+            settled(&mut state);
+            // `named` reads the card's definition, so it finds this face too.
+            let copies = named(&state, actor, FABLE);
+            assert_eq!(copies.len(), 1);
+            let token = copies[0];
+            assert_eq!(state.objects.get(token).v4.face_index, 1);
+            assert!(engine::object_has_type(&state, token, CardType::Creature));
+            assert_eq!(lore(&state, token), 0);
+            assert!(chapters(&state, token).is_empty());
+        }
+    }
+
+    /// Fails on `main`. Elspeth, Storm Slayer creates two tokens in one
+    /// event: each has its own counter and its own chapter I.
+    #[test]
+    fn issue1725_each_of_two_saga_tokens_gets_its_own_counter() {
+        for actor in [P0, P1] {
+            let mut state = main_phase_of(actor);
+            // Moved, not placed, so that she enters with her loyalty.
+            let elspeth = put(&mut state, actor, "Elspeth, Storm Slayer", Zone::Hand);
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(elspeth, Zone::Battlefield),
+            );
+            let fable = opposing_fable(&mut state, actor, 1);
+            fracture_as(&mut state, actor, fable);
+            settled(&mut state);
+            let tokens = named(&state, actor, FABLE);
+            assert_eq!(tokens.len(), 2);
+            for token in tokens {
+                assert_eq!(lore(&state, token), 1);
+                assert_eq!(chapters(&state, token), [1]);
+            }
+            assert_eq!(goblins(&state, actor), 4, "two chapters, both doubled");
+        }
+    }
+
+    /// A token copy from a save made before this change has no counter. It
+    /// isn't given one afterwards: it goes on as before, with chapter I in its
+    /// controller's next precombat main phase (715.3c).
+    #[test]
+    fn issue1725_a_token_that_is_already_there_gets_no_counter_afterwards() {
+        for actor in [P0, P1] {
+            let mut state = main_phase_of(actor);
+            let copy = token(&mut state, actor, FABLE);
+            let mut restored: GameState =
+                serde_json::from_value(serde_json::to_value(&state).unwrap()).unwrap();
+            for branch in [&mut state, &mut restored] {
+                settled(branch);
+                assert_eq!(lore(branch, copy), 0);
+                assert!(chapters(branch, copy).is_empty());
+                to_main_phase(branch, actor);
+                assert_eq!(lore(branch, copy), 1);
+                assert_eq!(chapters(branch, copy), [1]);
+                assert_eq!(goblins(branch, actor), 1);
+            }
+            assert_eq!(state, restored);
+        }
+    }
+}
