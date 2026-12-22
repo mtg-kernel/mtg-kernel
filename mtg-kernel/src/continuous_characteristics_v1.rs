@@ -41,17 +41,7 @@ pub(crate) fn creature_override(
 }
 
 pub(crate) fn removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
-    removal_timestamp_with(state, host, true, true)
-}
-
-/// Whether `source`, face up, still adds a land type to all lands (Urborg,
-/// Yavimaya). That applies in layer 4, so losing its abilities to Dress Down
-/// in layer 6 doesn't stop it (613.6). A land type setter does, because it
-/// takes the ability away in layer 4 (305.7). Other removals, such as Oko's
-/// Elk, still stop it here, although 613.6 covers them too (#1540).
-#[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
-pub(crate) fn adds_land_type(state: &GameState, source: ObjectId) -> bool {
-    removal_timestamp_with(state, source, true, false).is_none()
+    removal_timestamp_with(state, host, true)
 }
 
 /// Whether `host` currently has a creature ability-removal effect other than
@@ -75,7 +65,7 @@ pub(crate) fn has_non_dress_down_ability_removal(state: &GameState, host: Object
 /// only the abilities from its rules text and keeps granted ones, whatever
 /// the timestamps.
 pub(crate) fn granted_ability_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
-    removal_timestamp_with(state, host, false, true)
+    removal_timestamp_with(state, host, false)
 }
 
 /// Whether an ability granted to `host` by an effect with `timestamp` still
@@ -106,7 +96,6 @@ fn removal_timestamp_with(
     state: &GameState,
     host: ObjectId,
     land_type_setters: bool,
-    dress_down: bool,
 ) -> Option<u64> {
     let removals = creature_override(state, host)
         .filter(|(characteristics, _)| characteristics.loses_abilities)
@@ -120,7 +109,7 @@ fn removal_timestamp_with(
         } else {
             None
         })
-        .chain(if cfg!(feature = "eternal-fixtures") && dress_down {
+        .chain(if cfg!(feature = "eternal-fixtures") {
             // Dress Down: "Creatures lose all abilities."
             crate::eternal_legacy_e7a_v1::removal_timestamp(state, host)
         } else {
@@ -463,9 +452,9 @@ fn animation_candidates(
             return None;
         }
         let def = CARD_DEFS.get(source.card_def as usize)?;
-        // Which Aura this is comes before whether it has its abilities. For a
-        // former Equipment that is a land now, that second question can lead
-        // back here through its host.
+        // Which Aura this is comes before whether it has its abilities. The
+        // second question can ask for the types of an attached land, so only a
+        // real animation Aura gets that far.
         let AttachmentDef::AuraArtifactAnimation(animation) = def.attachment? else {
             return None;
         };

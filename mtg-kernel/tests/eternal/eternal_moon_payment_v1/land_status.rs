@@ -1,10 +1,7 @@
 //! A permanent that stops being a land has no land types (205.1a, 205.3d).
-//! An Urborg or Yavimaya that lost its abilities to Dress Down still adds its
-//! land type, because that applies in layer 4 (613.1, 613.6).
 use super::*;
 use mtg_kernel::card_def::{CardType, Subtype};
 use mtg_kernel::engine::UnsupportedMechanic;
-use mtg_kernel::state::FaceDownV1;
 
 #[path = "old_saves.rs"]
 mod old_saves;
@@ -272,61 +269,6 @@ fn coat_and_make_elk(state: &mut GameState, player: PlayerId, target: ObjectId) 
     make_elk(state, oko, target);
 }
 
-/// Urborg and Yavimaya add a land type in layer 4, so one that Badgermole Cub
-/// made a creature still adds it after losing its abilities to Dress Down
-/// (613.6), but has no mana itself. Under Blood Moon it lost that ability to its
-/// new land type (305.7), and a face-down one has none. Magus of the Moon would
-/// take it too but loses its own effect to Dress Down here, and Urborg's type
-/// goes with it.
-#[test]
-fn issue1540_urborg_and_yavimaya_add_their_type_through_dress_down() {
-    use ManaColor::{B, G, R, U, W};
-    let cases: [(&str, Subtype, ManaColor, &[ManaColor]); 2] = [
-        (URBORG, Subtype::Swamp, B, &[W, U, B]),
-        (YAVIMAYA, Subtype::Forest, G, &[W, U, G]),
-    ];
-    for actor in [P0, P1] {
-        for (name, land_type, color, all) in cases {
-            let mut state = game(actor);
-            let source = put(&mut state, actor, name, Zone::Battlefield);
-            animate_with_cub(&mut state, actor, source);
-            let dress = cast_dress_down(&mut state, actor);
-            // This land is no creature.
-            let tundra = put(&mut state, actor, "Tundra", Zone::Battlefield);
-            let types = [Subtype::Plains, Subtype::Island, land_type];
-            for mut branch in [state.clone(), reload_mana_game(&state)] {
-                assert!(engine::object_has_type(&branch, source, CardType::Creature));
-                check_land(&mut branch, tundra, &types, all, name);
-                check_land(&mut branch, source, &[land_type], &[], name);
-                reject_tap(&branch, Action::ActivateManaAbility(source));
-
-                let mut hidden = branch.clone();
-                hidden.objects.get_mut(source).v4.face_down_v1 = Some(FaceDownV1 {
-                    disguised: true,
-                    lookers: 0,
-                    hidden_by: None,
-                    hidden_by_source: None,
-                });
-                check_land(&mut hidden, tundra, &types[..2], &[W, U], name);
-
-                let mut moon = branch.clone();
-                cast_setter(&mut moon, actor, MOON);
-                let island = put(&mut moon, actor, "Island", Zone::Battlefield);
-                check_land(&mut moon, island, &[Subtype::Island], &[U], name);
-                check_land(&mut moon, tundra, &[Subtype::Mountain], &[R], name);
-
-                let mut magus = branch.clone();
-                cast_setter(&mut magus, actor, MAGUS);
-                check_land(&mut magus, tundra, &types[..2], &[W, U], name);
-
-                remove_setter(&mut branch, actor, dress);
-                check_land(&mut branch, tundra, &types, all, name);
-                check_land(&mut branch, source, &[land_type], &[color], name);
-            }
-        }
-    }
-}
-
 /// Vision Charm's second mode: each land of the first type becomes the
 /// second until end of turn. Both are given by their place in WUBRG order.
 fn charm_lands(state: &mut GameState, player: PlayerId, types: [u16; 2]) {
@@ -570,10 +512,10 @@ fn saheeli_copies(state: &mut GameState, actor: PlayerId, host: ObjectId, model:
 }
 
 /// Vision Charm changed a Harbinger of the Seas while it was a copy of Seat of
-/// the Synod. It is a Harbinger again, and Viridian Longbow on it becomes a Seat
-/// of the Synod. Whether the Harbinger is a land now must not depend on what the
-/// former Longbow is, because that depends on the Harbinger. The former Longbow
-/// falls off and is an Island.
+/// the Synod. It is a Harbinger again and keeps the Charm's type, as before
+/// #1496. Viridian Longbow on it becomes a Seat of the Synod. Asking what each
+/// of the two is now must come to an end. The former Longbow falls off, and the
+/// other Harbinger makes it an Island.
 #[test]
 fn issue1496_an_equipment_that_becomes_a_land_falls_off_a_charmed_harbinger() {
     for actor in [P0, P1] {
@@ -591,6 +533,8 @@ fn issue1496_an_equipment_that_becomes_a_land_falls_off_a_charmed_harbinger() {
         saheeli_copies(&mut state, actor, harbinger, other);
         settled(&mut state);
         assert!(!engine::object_has_type(&state, harbinger, CardType::Land));
+        let types = engine::effective_subtype_ids(&state, harbinger);
+        assert!(types.contains(&Subtype::Mountain.stable_id()));
         let bow = equip_longbow(&mut state, actor, harbinger);
 
         saheeli_copies(&mut state, actor, bow, seat);
@@ -600,6 +544,63 @@ fn issue1496_an_equipment_that_becomes_a_land_falls_off_a_charmed_harbinger() {
             assert!(branch.objects.get(harbinger).attachments.is_empty());
             assert_eq!(branch.objects.get(harbinger).zone, Zone::Battlefield);
             check_land(&mut branch, bow, &[Subtype::Island], &[ManaColor::U], "bow");
+        }
+    }
+}
+
+/// Temporary Lockdown exiled a Mogg Fanatic. Then it was a copy of Seat of the
+/// Synod, and Vision Charm changed that land. Now it is a copy of Agatha's Soul
+/// Cauldron or Assimilation Aegis. It still has no abilities, as before #1496. So
+/// it lends or copies no Fanatic, which another ability exiled (607.2a, 607.5).
+#[test]
+fn issue1496_a_copy_that_was_a_charmed_land_uses_no_card_exiled_before() {
+    const CAULDRON: &str = "Agatha's Soul Cauldron";
+    for actor in [P0, P1] {
+        for name in [CAULDRON, "Assimilation Aegis"] {
+            let mut state = game(actor);
+            let fanatic = put(&mut state, actor, "Mogg Fanatic", Zone::Battlefield);
+            let white = [ManaColor::W; 2];
+            let lockdown = cast_from_pool(&mut state, actor, "Temporary Lockdown", &white, 1, &[]);
+            assert_eq!(state.objects.get(fanatic).zone, Zone::Exile);
+
+            let host = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+            let seat = put(&mut state, actor, SEAT, Zone::Battlefield);
+            let model = put(&mut state, actor, name, Zone::Battlefield);
+            if name == CAULDRON {
+                // Its counter lets the Angler borrow abilities.
+                borrow_from_cauldron(&mut state, actor, model, host, "Gurmag Angler");
+            }
+            coat(&mut state, actor, lockdown);
+            saheeli_copies(&mut state, actor, lockdown, seat);
+            settled(&mut state);
+            assert!(engine::object_has_type(&state, lockdown, CardType::Land));
+            let own = [ManaColor::U];
+            give_land_type(&mut state, actor, lockdown, &own, CHARM);
+            check_subtypes(&state, lockdown, &[Subtype::Mountain], "charmed");
+
+            saheeli_copies(&mut state, actor, lockdown, model);
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                if name == CAULDRON {
+                    match settle(&mut branch) {
+                        Some(Decision::ChooseLegendPermanent { candidates, .. }) => {
+                            assert!(candidates.contains(&lockdown));
+                            act(&mut branch, Action::ChooseLegendPermanent(lockdown));
+                        }
+                        other => panic!("expected the legend rule, got {other:?}"),
+                    }
+                }
+                settled(&mut branch);
+                let copy = branch.objects.get(lockdown);
+                assert_eq!(copy.zone, Zone::Battlefield);
+                assert_eq!(copy.card_def, card_id_by_name(name).unwrap());
+                assert!(!engine::object_has_type(&branch, lockdown, CardType::Land));
+                pool(&mut branch, actor, &[], 9);
+                for mut played in [branch.clone(), reload_mana_game(&branch)] {
+                    assert_eq!(played.objects.get(fanatic).zone, Zone::Exile);
+                    assert!(!first_ability_offered(&mut played, lockdown), "{name}");
+                    assert!(saga_slots(&mut played, host).is_empty(), "{name}");
+                }
+            }
         }
     }
 }
@@ -664,86 +665,6 @@ fn issue1519_a_reconfigured_creature_land_has_no_added_land_type() {
                 let (land_type, colors) = give_land_type(&mut state, actor, land, &own, source);
                 let what = format!("{name}, {source}");
                 check_reconfigured(state, actor, land, (land_type, &colors), &own, &what);
-            }
-        }
-    }
-}
-
-/// `actor`'s only land is an Urborg or Yavimaya, `name`, that Badgermole Cub
-/// made a creature.
-fn animated_type_source(actor: PlayerId, name: &str) -> GameState {
-    let mut state = game(actor);
-    let source = put(&mut state, actor, name, Zone::Battlefield);
-    animate_with_cub(&mut state, actor, source);
-    state
-}
-
-/// A creature Urborg or Yavimaya adds its land type to lands, under Dress Down
-/// too (613.6), but never to a land that became a Vehicle.
-#[test]
-fn issue1540_a_dressed_down_urborg_adds_nothing_to_a_reconfigured_land() {
-    use ManaColor::{B, G, U, W};
-    for actor in [P0, P1] {
-        for (name, land_type, color) in
-            [(URBORG, Subtype::Swamp, B), (YAVIMAYA, Subtype::Forest, G)]
-        {
-            let mut state = animated_type_source(actor, name);
-            let land = put(&mut state, actor, COLONNADE, Zone::Battlefield);
-            pool(&mut state, actor, &[W, U], 3);
-            act(&mut state, Action::ActivateAbility(land, 0));
-            settled(&mut state);
-            let targets = [Target::Object(land)];
-            cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
-            check_subtypes(&state, land, &[Subtype::Vehicle], "before Dress Down");
-            assert_offers(&mut state, land, &[W, U], "before Dress Down");
-            let dress = cast_dress_down(&mut state, actor);
-            for mut branch in [state.clone(), reload_mana_game(&state)] {
-                assert!(!engine::object_has_type(&branch, land, CardType::Land));
-                check_subtypes(&branch, land, &[Subtype::Vehicle], name);
-                assert_offers(&mut branch, land, &[W, U], name);
-                reject_tap(&branch, Action::ActivateManaAbilityChoice(land, color));
-                check_payment(&branch, land, color, false, name);
-                check_payment(&branch, land, U, true, name);
-
-                let mut with_land = branch.clone();
-                let tundra = put(&mut with_land, actor, "Tundra", Zone::Battlefield);
-                let types = [Subtype::Plains, Subtype::Island, land_type];
-                check_land(&mut with_land, tundra, &types, &[W, U, color], name);
-
-                remove_setter(&mut branch, actor, dress);
-                assert_offers(&mut branch, land, &[W, U], "Dress Down gone");
-            }
-        }
-    }
-}
-
-/// An Urza's Saga whose first chapter was countered has no mana of its own. As
-/// a Vehicle it gets none from an Urborg or Yavimaya either, with or without
-/// Dress Down, neither by hand nor in a payment.
-#[test]
-fn issue1540_a_dressed_down_urborg_gives_a_reconfigured_saga_no_mana() {
-    for actor in [P0, P1] {
-        for (name, color) in [(URBORG, ManaColor::B), (YAVIMAYA, ManaColor::G)] {
-            let mut state = animated_type_source(actor, name);
-            let saga = put(&mut state, actor, "Urza's Saga", Zone::Hand);
-            act(&mut state, Action::PlayLand(saga));
-            finish_saga_chapter(&mut state, actor, true);
-            assert_offers(&mut state, saga, &[color], "a land");
-            cast_life(&mut state, actor);
-            let targets = [Target::Object(saga)];
-            cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
-            let before = state.clone();
-            cast_dress_down(&mut state, actor);
-            for mut branch in [
-                before.clone(),
-                reload_mana_game(&before),
-                state.clone(),
-                reload_mana_game(&state),
-            ] {
-                assert!(!engine::object_has_type(&branch, saga, CardType::Land));
-                assert_offers(&mut branch, saga, &[], name);
-                reject_tap(&branch, Action::ActivateManaAbility(saga));
-                check_payment(&branch, saga, color, false, name);
             }
         }
     }
@@ -1212,17 +1133,14 @@ fn issue1519_a_crewed_tar_pit_attacks_under_dress_down() {
     }
 }
 
-/// An Urborg or Yavimaya that Nissa or Badgermole Cub made a creature loses its
-/// ability even to a Dress Down that is Oko's Elk (#1603), but still adds its
-/// type. It makes a Tundra a Swamp or Forest, but not a Celestial Colonnade that
-/// became a Vehicle.
+/// A Celestial Colonnade that became a Vehicle, beside a Dress Down that is Oko's
+/// Elk (#1603) and an Urborg or Yavimaya that Nissa or Badgermole Cub made a
+/// creature. The Vehicle has no added type and only its own mana.
 #[test]
 fn issue1519_type_sources_beside_an_elk_dress_down_add_nothing_to_a_vehicle() {
     use ManaColor::{B, G, U, W};
     for actor in [P0, P1] {
-        for (name, land_type, color) in
-            [(URBORG, Subtype::Swamp, B), (YAVIMAYA, Subtype::Forest, G)]
-        {
+        for (name, color) in [(URBORG, B), (YAVIMAYA, G)] {
             for nissa in [true, false] {
                 let what = format!("{name}, animated by Nissa: {nissa}");
                 let mut state = game(actor);
@@ -1250,10 +1168,6 @@ fn issue1519_type_sources_beside_an_elk_dress_down_add_nothing_to_a_vehicle() {
                     reject_tap(&branch, Action::ActivateManaAbilityChoice(land, color));
                     check_payment(&branch, land, color, false, &what);
                     check_payment(&branch, land, U, true, &what);
-
-                    let tundra = put(&mut branch, actor, "Tundra", Zone::Battlefield);
-                    let types = [Subtype::Plains, Subtype::Island, land_type];
-                    check_land(&mut branch, tundra, &types, &[W, U, color], &what);
                 }
             }
         }

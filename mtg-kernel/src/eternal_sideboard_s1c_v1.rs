@@ -132,6 +132,10 @@ fn active_named(state: &GameState, object: ObjectId, name: &str) -> bool {
     })
 }
 
+fn any_active(state: &GameState, name: &str) -> bool {
+    battlefield(state).any(|object| active_named(state, object, name))
+}
+
 /// Target `index` if it still names its announced incarnation, in `zone`.
 fn bound_target_in(ctx: &ExecCtx, state: &GameState, index: usize, zone: Zone) -> Option<ObjectId> {
     let Some(Target::Object(object)) = ctx.targets.get(index).copied() else {
@@ -596,9 +600,7 @@ pub(crate) mod statics {
                     def.types_for_face(live.v4.face_index)
                         .contains(&CardType::Land)
                 })
-        }) && crate::eternal_legacy_e8a_v1::statics::land_type_sources(state, URBORG, object)
-            .next()
-            .is_some()
+        }) && any_active(state, URBORG)
             && crate::eternal_legacy_e8a_v1::statics::takes_land_types(state, object)
     }
 
@@ -608,7 +610,8 @@ pub(crate) mod statics {
         if !is_extra_swamp(state, object) {
             return None;
         }
-        crate::eternal_legacy_e8a_v1::statics::land_type_sources(state, URBORG, object)
+        battlefield(state)
+            .filter(|&urborg| active_named(state, urborg, URBORG))
             .map(|urborg| state.objects.get(urborg).v4.layer_timestamp.unwrap_or(0))
             .max()
     }

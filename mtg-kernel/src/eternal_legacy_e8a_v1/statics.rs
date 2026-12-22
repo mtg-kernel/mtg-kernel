@@ -13,7 +13,6 @@ use super::{
     VALGAVOTHS_LAIR, WIGHT_OF_THE_RELIQUARY, WISHCLAW_TALISMAN,
 };
 use crate::card_def::{CardType, Subtype, Supertype, CARD_DEFS};
-use crate::eternal_legacy_e9a_v1::{BLOOD_MOON, MAGUS_OF_THE_MOON};
 use crate::event::{self, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
@@ -50,7 +49,7 @@ const COLORS: [ManaColor; 5] = [
 ];
 
 /// Whether `object` is a nonbasic land on the battlefield, read from its
-/// printed face (no effect in these decks changes a land's card types).
+/// printed face. Whether it is still a land is asked in `takes_land_types`.
 fn nonbasic_land(state: &GameState, object: ObjectId) -> bool {
     state.objects.try_get(object).is_some_and(|live| {
         live.zone == Zone::Battlefield
@@ -62,51 +61,6 @@ fn nonbasic_land(state: &GameState, object: ObjectId) -> bool {
                         .contains(&CardType::Land)
                         && !def.supertypes.contains(&Supertype::Basic)
                 })
-    })
-}
-
-/// The permanents named `name` (Urborg, Yavimaya) whose ability adds a land
-/// type to all lands, `receiver` among them. The effect applies in layer 4, so
-/// losing the ability to Dress Down in layer 6 doesn't stop it (613.6). Beside
-/// a land type setter it does: that one takes the ability away in layer 4
-/// (305.7), and should also do so when Dress Down hit the setter as well
-/// (#1451). A `receiver` that is no land gets nothing in any case
-/// (`takes_land_types`).
-pub(crate) fn land_type_sources<'a>(
-    state: &'a GameState,
-    name: &'static str,
-    receiver: ObjectId,
-) -> impl Iterator<Item = ObjectId> + 'a {
-    use crate::continuous_characteristics_v1::{adds_land_type, removal_timestamp};
-    battlefield(state).filter(move |&object| {
-        face_up_named(state, object, name)
-            && adds_land_type(state, object)
-            && (removal_timestamp(state, object).is_none()
-                || (crate::engine::object_has_type(state, receiver, CardType::Land)
-                    && !battlefield(state).any(|setter| {
-                        [HARBINGER_OF_THE_SEAS, BLOOD_MOON, MAGUS_OF_THE_MOON]
-                            .iter()
-                            .any(|name| face_up_named(state, setter, name))
-                    })))
-    })
-}
-
-/// The permanents both players have on the battlefield.
-fn battlefield(state: &GameState) -> impl Iterator<Item = ObjectId> + '_ {
-    [PlayerId::P0, PlayerId::P1]
-        .into_iter()
-        .flat_map(move |player| state.players[player.index()].battlefield.iter().copied())
-}
-
-/// Whether `object` is a face-up `name`, with or without its abilities.
-fn face_up_named(state: &GameState, object: ObjectId, name: &str) -> bool {
-    state.objects.try_get(object).is_some_and(|live| {
-        live.zone == Zone::Battlefield
-            && live.v4.face_index == 0
-            && live.v4.face_down_v1.is_none()
-            && CARD_DEFS
-                .get(usize::from(live.card_def))
-                .is_some_and(|def| def.name == name && def.is_executable())
     })
 }
 
@@ -145,8 +99,14 @@ fn harbinger_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
 /// Moon ("Nonbasic lands are Mountains."), the later effect winning
 /// (613.7), with that effect's timestamp and the color of the mana ability
 /// it gives. Vision Charm, Spreading Seas and Multiversal Passage set land
-/// types too. A permanent that stopped being a land has no land type to set,
+/// types too. A land card that stopped being a land has no land type to set,
 /// and keeps the abilities a land would lose (205.3d, 305.7).
+///
+/// A permanent that shows a nonland card now can still have the type of
+/// Vision Charm or Passage from when it was a land. It should lose that too
+/// and have its abilities. It doesn't yet: as a copy of Agatha's Soul Cauldron
+/// or Assimilation Aegis it could then use cards that another ability of the
+/// same permanent exiled (607.2a, 607.5).
 fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype, ManaColor)> {
     let islands = harbinger_timestamp(state, object)
         .map(|timestamp| (timestamp, Subtype::Island, ManaColor::U));
@@ -164,7 +124,15 @@ fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype
         .into_iter()
         .flatten()
         .max_by_key(|(timestamp, _, _)| *timestamp)
-        .filter(|_| takes_land_types(state, object))
+        .filter(|_| shows_nonland_card(state, object) || takes_land_types(state, object))
+}
+
+/// Whether the card that `object` is now, copies included, is no land.
+fn shows_nonland_card(state: &GameState, object: ObjectId) -> bool {
+    definition(state, object).is_some_and(|def| {
+        !def.types_for_face(state.objects.get(object).v4.face_index)
+            .contains(&CardType::Land)
+    })
 }
 
 /// Whether effects can set or add land types on `object`: it is a land now
