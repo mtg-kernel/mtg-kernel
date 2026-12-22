@@ -1024,13 +1024,12 @@ fn copy_birth(state: &GameState, id: ObjectId, span: &SpanV1) -> bool {
         )
 }
 
-/// Whether `span` is a spell copy's time on the stack that ended when the
-/// copy ceased to exist there. The copy moved to no other zone, so nothing
-/// that left the stack can be mistaken for it. A copy that became a token
-/// moved, and does not count.
+/// Whether `span` is a spell copy's time on the stack and the copy is gone:
+/// it ceased there, or in the zone that Remand, for example, moved it to. No
+/// card there can be mistaken for it. A copy that became a token entered the
+/// battlefield as a card does, and does not count.
 fn ceased_copy(state: &GameState, id: ObjectId, span: &SpanV1) -> bool {
-    let object = state.objects.get(id);
-    object.zone == Zone::Stack && object.zone_change_count == 0 && copy_birth(state, id, span)
+    copy_birth(state, id, span) && !state.objects.get(id).v4.is_token && ceased_copy_v1(state, id)
 }
 
 /// Whether the spell copy `id`, or the token it became, ceased and nothing
@@ -1082,18 +1081,16 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
             continue;
         };
         // A resolved copy's entry starts a new span. Bind that single
-        // creation, and the entry, to the token on the battlefield, or to a
-        // token that ceased while something live still names it. Never to a
-        // later hidden incarnation.
+        // creation, and the entry, to the token while it exists, or while
+        // something live still names it. Never to a later hidden incarnation.
         let object = state.objects.get(*copy);
         if birth.end.is_some() {
             let entry = projection
-                .public_path_from_stack(*copy, birth)
+                .public_path_from_stack(state, *copy, birth)
                 .and_then(|path| path.get(1));
-            let Some(entry) = entry.filter(|_| {
-                object.v4.is_token
-                    && (object.zone == Zone::Battlefield || projection.kept_copies.contains(copy))
-            }) else {
+            let Some(entry) =
+                entry.filter(|_| object.v4.is_token && !forgotten_copy(state, projection, *copy))
+            else {
                 continue;
             };
             links.insert((at, *copy));
@@ -1109,7 +1106,10 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
         };
         // The live origin already discloses this stack incarnation. Follow
         // it only through moves V saw from one public zone to another.
-        if projection.public_path_from_stack(parent, span).is_none() {
+        if projection
+            .public_path_from_stack(state, parent, span)
+            .is_none()
+        {
             continue;
         }
         links.insert((at, parent));

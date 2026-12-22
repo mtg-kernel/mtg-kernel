@@ -1787,7 +1787,7 @@ mod departed {
                 let notes = state.observation_journal.notes();
                 let read = project_for_export(state, notes, viewer, true);
                 let span = read.tracked_at(sage, first.parent_stack_zone_change_count);
-                span.is_some_and(|span| read.public_path_from_stack(sage, span).is_some())
+                span.is_some_and(|span| read.public_path_from_stack(state, sage, span).is_some())
             })
         };
         put(&mut state, sage, Zone::Graveyard);

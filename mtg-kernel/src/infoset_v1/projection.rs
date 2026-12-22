@@ -273,9 +273,15 @@ impl ProjectionV1 {
         })
     }
     /// The spans of `id` from `span`, its time on the stack, to its current
-    /// one, if V followed it the whole way through public zones. A card that
-    /// went back to the stack has a later life there, and is not followed.
-    pub(crate) fn public_path_from_stack(&self, id: ObjectId, span: &SpanV1) -> Option<&[SpanV1]> {
+    /// one, if V followed it the whole way through public zones. That
+    /// includes a later cast from one of them. A token may also end in a hand
+    /// or library, where everyone still sees it until it ceases.
+    pub(crate) fn public_path_from_stack(
+        &self,
+        state: &GameState,
+        id: ObjectId,
+        span: &SpanV1,
+    ) -> Option<&[SpanV1]> {
         let o = self.objects.get(id.0 as usize).filter(|o| o.tracked)?;
         let from = o.spans.iter().position(|s| std::ptr::eq(s, span))?;
         let path = &o.spans[from..];
@@ -283,14 +289,15 @@ impl ProjectionV1 {
             pair[0].end.is_some_and(|end| {
                 end.split
                     && is_public(end.from)
-                    && (end.from == Zone::Stack) == (i == 0)
+                    && (i != 0 || end.from == Zone::Stack)
                     && pair[1].start_item == end.item
                     && pair[1].start_gen == end.last_gen + 1
             })
         });
+        let in_sight = |zone| is_public(zone) || live_outside_pool_v1(state, id, zone);
         let still_there = path.last().is_some_and(|s| s.end.is_none())
-            && o.zone.is_some_and(is_public)
-            && (o.zone == Some(Zone::Stack)) == (path.len() == 1);
+            && o.zone.is_some_and(in_sight)
+            && (path.len() > 1 || o.zone == Some(Zone::Stack));
         (followed && still_there).then_some(path)
     }
     pub(crate) fn last_span(&self, id: ObjectId) -> Option<&SpanV1> {
@@ -1684,14 +1691,16 @@ impl WalkV1<'_> {
                     return;
                 }
                 let id = *object;
-                if live_outside_pool_v1(self.state, id, Zone::Hand) {
+                let copy = self.state.objects.get(id).spell_copy_origin.is_some();
+                if live_outside_pool_v1(self.state, id, Zone::Hand) || (self.for_export && copy) {
                     // A token or spell copy in the hand is public and tracked
                     // (issue 713): the engine's reveal note names no hidden
                     // card, so it is no hand fact and no reveal-triggered
                     // refusal of a reference to an earlier incarnation. The
                     // search mark is cleared as the ordinary path clears it
                     // for a reveal outside a search run (the token's own zone
-                    // move already cleared it).
+                    // move already cleared it). For an export the same holds
+                    // once a spell copy, or the token it became, has ceased.
                     self.search_mark = None;
                     self.settle(&[]);
                     return;
