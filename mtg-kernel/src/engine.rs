@@ -13189,6 +13189,16 @@ fn pay_effect_mana_v1(
     let Some(plan) = effect_mana_plan(player, colored, generic, state, nonartifact_cast) else {
         return Ok(false);
     };
+    commit_effect_mana_plan(player, plan, state)
+}
+
+/// Commits `plan` on the state it was made for, as `pay_effect_mana_v1`
+/// documents.
+fn commit_effect_mana_plan(
+    player: PlayerId,
+    plan: EffectManaPlan,
+    state: &mut GameState,
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
     for (id, color) in plan.treasures {
         // Use the real printed tap/sacrifice activation and committed events.
         // Resolution remains atomic: queued triggers/SBAs wait for completion.
@@ -13205,6 +13215,147 @@ fn pay_effect_mana_v1(
     }
     pay_plan(state, player, &plan.ordinary);
     crate::step_bound_v1::crossed_v1(state)?;
+    Ok(true)
+}
+
+/// A payment of the cost to attack (Archon of Absolution, wave S1j).
+struct AttackManaPlan {
+    payment: EffectManaPlan,
+    /// Mana that `payment`'s own taps add through triggered mana abilities
+    /// (Wild Growth) and that pays the rest of the cost, by pool index.
+    bonus_used: [u8; 6],
+}
+
+/// The effect-mana plan for all of `generic` whenever there is one. Only if
+/// there is none does the triggered mana of the taps count toward the cost
+/// (#1521).
+fn attack_mana_plan(player: PlayerId, generic: u8, state: &GameState) -> Option<AttackManaPlan> {
+    if let Some(payment) = effect_mana_plan(player, &[], generic, state, false) {
+        return Some(AttackManaPlan {
+            payment,
+            bonus_used: [0; 6],
+        });
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        attack_mana_plan_with_tap_bonuses(player, generic, state)
+    }
+    #[cfg(not(feature = "eternal-fixtures"))]
+    {
+        None
+    }
+}
+
+/// Plans a smaller amount and pays the shortfall from the mana its taps
+/// trigger. The payment itself adds that mana, so nothing is added here. The
+/// shortfall is at most what every source could trigger, so without such
+/// mana nothing more is tried.
+#[cfg(feature = "eternal-fixtures")]
+fn attack_mana_plan_with_tap_bonuses(
+    player: PlayerId,
+    generic: u8,
+    state: &GameState,
+) -> Option<AttackManaPlan> {
+    let most = mana::gather_sources(player, state)
+        .iter()
+        .flat_map(|source| crate::eternal_pauper_e6b_v1::tap_bonus(state, source.id, false))
+        .sum::<usize>();
+    let most = u8::try_from(most).unwrap_or(u8::MAX);
+    (1..=most.min(generic.saturating_sub(1))).find_map(|shortfall| {
+        let payment = effect_mana_plan(player, &[], generic - shortfall, state, false)?;
+        let bonus = attack_tap_bonus(player, &payment, state)?;
+        // The usual color order for generic mana, with no room to keep free.
+        let debit = mana::pay_generic_with_room(shortfall, bonus, [0; 6])?;
+        Some(AttackManaPlan {
+            payment,
+            bonus_used: debit.pool_used,
+        })
+    })
+}
+
+/// The mana that triggered abilities add while `plan` is paid. The payment
+/// sacrifices its Treasures, then taps its other sources in order, and each
+/// adds the amount planned for it. `None` if a permanent that leaves on the
+/// way changes what a later source makes: Tolarian Academy counts a Treasure
+/// only until it is sacrificed. Such a payment waits for #1516.
+#[cfg(feature = "eternal-fixtures")]
+fn attack_tap_bonus(player: PlayerId, plan: &EffectManaPlan, state: &GameState) -> Option<[u8; 6]> {
+    use std::borrow::Cow;
+    // Only a copy changes, and only if something leaves.
+    let leave = |board: &mut Cow<'_, GameState>, id: ObjectId| {
+        let board = board.to_mut();
+        board.objects.get_mut(id).zone = Zone::Graveyard;
+        board.players[player.index()]
+            .battlefield
+            .retain(|&object| object != id);
+    };
+    let printed = |id: ObjectId| !plan.ordinary.granted_taps.contains(&id);
+    let made = |board: &GameState, id: ObjectId, color: ManaColor| {
+        mana::gather_sources(player, board)
+            .into_iter()
+            .find(|source| source.id == id && source.choices.contains(&color))
+            .map(|source| if printed(id) { source.yield_per_tap } else { 1 })
+    };
+    let mut board = Cow::Borrowed(state);
+    for &(id, _) in &plan.treasures {
+        leave(&mut board, id);
+    }
+    let mut bonus = [0_usize; 6];
+    for &(id, color) in &plan.ordinary.taps {
+        if matches!(board, Cow::Owned(_)) && made(&board, id, color) != made(state, id, color) {
+            return None;
+        }
+        let added = crate::eternal_pauper_e6b_v1::tap_bonus(&board, id, printed(id));
+        for (total, extra) in bonus.iter_mut().zip(added) {
+            *total += extra;
+        }
+        if printed(id)
+            && (crate::eternal_pauper_e8b_v1::depleted_by_tap(&board, id)
+                || crate::eternal_premodern_p1a_v1::statics::leaves_when_tapped_for_mana(
+                    &board, id,
+                ))
+        {
+            leave(&mut board, id);
+        }
+    }
+    Some(bonus.map(|amount| u8::try_from(amount).unwrap_or(u8::MAX)))
+}
+
+pub(crate) fn can_pay_attack_mana(player: PlayerId, generic: u8, state: &GameState) -> bool {
+    attack_mana_plan(player, generic, state).is_some()
+}
+
+/// Pays the plan `can_pay_attack_mana` finds on this state. `Ok(false)`: it
+/// is no longer payable. After a crossing nothing more is spent, as in
+/// [`pay_effect_mana_v1`].
+pub(crate) fn pay_attack_mana(
+    player: PlayerId,
+    generic: u8,
+    state: &mut GameState,
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
+    let Some(plan) = attack_mana_plan(player, generic, state) else {
+        return Ok(false);
+    };
+    if !commit_effect_mana_plan(player, plan.payment, state)? {
+        return Ok(false);
+    }
+    if plan.bonus_used == [0; 6] {
+        return Ok(true);
+    }
+    let pool = &mut state.players[player.index()].mana_pool;
+    if pool
+        .iter()
+        .zip(&plan.bonus_used)
+        .any(|(has, used)| has < used)
+    {
+        return Ok(false);
+    }
+    for (has, used) in pool.iter_mut().zip(plan.bonus_used) {
+        *has -= used;
+    }
+    // Firebending keeps no more red than is left after this last debit.
+    #[cfg(feature = "popular-202612-fixtures")]
+    crate::popular_w03_v1::after_payment(state, player);
     Ok(true)
 }
 
