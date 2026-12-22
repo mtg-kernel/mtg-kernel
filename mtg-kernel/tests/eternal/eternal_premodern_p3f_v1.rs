@@ -1205,6 +1205,72 @@ mod records_survive_phasing {
         }
     }
 
+    /// `player` casts Dress Down in their main phase and phases it out at once,
+    /// so it isn't there to be sacrificed at the beginning of the end step.
+    fn dress_down_phased_out(state: &mut GameState, player: PlayerId) -> ObjectId {
+        let dress = put(state, player, "Dress Down", Zone::Hand);
+        pool(state, player, &[ManaColor::U], 1);
+        cast(state, dress, &[]);
+        settled(state);
+        assert_eq!(zone(state, dress), Zone::Battlefield);
+        phase_out(state, player, dress);
+        dress
+    }
+
+    /// While Dress Down is phased out, creatures have their abilities. When it
+    /// phases in, it takes them away again, until it is sacrificed (#1639).
+    #[test]
+    fn dress_down_works_again_after_phasing_in() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let mut state = main_of(owner);
+            let strixes =
+                SEATS.map(|seat| put(&mut state, seat, "Baleful Strix", Zone::Battlefield));
+            let fly = |state: &GameState| {
+                strixes.map(|strix| engine::has_effective_keyword(state, strix, Keywords::FLYING))
+            };
+            assert_eq!(fly(&state), [true; 2]);
+            let dress = dress_down_phased_out(&mut state, owner);
+            live_and_reloaded(state, |game| {
+                assert_eq!(fly(game), [true; 2], "{owner:?}");
+                to_main_of(game, other);
+                assert!(phased_out(game, dress));
+                assert_eq!(fly(game), [true; 2], "{owner:?}");
+                phases_in(game, owner, dress);
+                // Without the fix they still fly.
+                assert_eq!(fly(game), [false; 2], "{owner:?}");
+                to_main_of(game, other);
+                assert_eq!(zone(game, dress), Zone::Graveyard);
+                assert_eq!(fly(game), [true; 2], "{owner:?}");
+            });
+        }
+    }
+
+    /// The creature and Dress Down phase out one after the other and phase in
+    /// together. The creature has no echo in that upkeep, so nobody is asked,
+    /// and it was the only upkeep in which echo could be owed (#1639).
+    #[test]
+    fn echo_does_not_trigger_when_dress_down_phases_in_with_the_creature() {
+        for card in ECHO {
+            for owner in SEATS {
+                let other = owner.opponent();
+                let (mut state, creature) = cast_with_echo(owner, card);
+                phase_out(&mut state, owner, creature);
+                let dress = dress_down_phased_out(&mut state, owner);
+                live_and_reloaded(state, |game| {
+                    to_main_of(game, other);
+                    assert!(phased_out(game, creature) && phased_out(game, dress));
+                    // Without the fix they are asked to pay.
+                    phases_in(game, owner, creature);
+                    assert_eq!(zone(game, dress), Zone::Battlefield, "{}", card.0);
+                    to_main_of(game, other);
+                    assert_eq!(zone(game, dress), Zone::Graveyard);
+                    phases_in(game, owner, creature);
+                });
+            }
+        }
+    }
+
     /// Dress Down takes Blastoderm's shroud away, so it can be phased out.
     #[test]
     fn fade_counters_stay_through_phasing() {

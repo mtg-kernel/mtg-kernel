@@ -2715,7 +2715,7 @@ fn prune(state: &mut GameState, events: &[CommittedEvent]) {
         .dress_downs
         .iter()
         .copied()
-        .filter(|(link, _)| link_live_in(state, *link, Zone::Battlefield))
+        .filter(|(link, _)| crate::state::battlefield_incarnation_holds(state, *link))
         .collect::<Vec<_>>();
     let animating = e7a
         .animating
