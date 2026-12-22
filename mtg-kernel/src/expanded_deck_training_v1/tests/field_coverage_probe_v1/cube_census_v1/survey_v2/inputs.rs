@@ -3,15 +3,17 @@
 //! [`start`] is the only way to a [`Started`], and `run.rs` plays nothing
 //! else. Its order is fixed. Digests and formats come first, then what the
 //! permit may do (the lock on the whole range, then the card list), the deck
-//! rows, the policy, the card database, the executable and the pool. Until
-//! then nothing exists on disk and no deck was made. After that come the run
-//! folder with `started.json`, the decks, the comparison with the given files
-//! and `start_checks.json`.
+//! rows, the policy, the card database with its names, the executable and the
+//! pool. Until then nothing exists on disk and no deck was made. After that
+//! come the run folder with `started.json`, the decks, the comparison with the
+//! given files and `start_checks.json`.
 //!
 //! Section numbers are those of `tools/cube_v1/SURVEY_FORMATS.md`.
 
 use super::run::{measure, Folder};
 use super::*;
+use crate::card_def::CARD_DEFS;
+use crate::rl::card_name;
 use serde::de::DeserializeOwned;
 
 const REAL_LIST: &[u8] = include_bytes!(concat!(
@@ -157,7 +159,7 @@ enum Status {
     Signed,
 }
 
-#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Treatment {
     Stop,
@@ -281,6 +283,10 @@ fn check_rules(bytes: &[u8]) -> Result<Status, String> {
         "rules: classes are not the ten classes of a stop",
     )?;
     ensure(
+        rules.classes["broken_check"] == Treatment::Void,
+        "rules: broken_check is not void",
+    )?;
+    ensure(
         !rules.name_fields.is_empty() && ascending(&rules.name_fields),
         "rules: name_fields",
     )?;
@@ -291,10 +297,20 @@ fn check_rules(bytes: &[u8]) -> Result<Status, String> {
         "rules: name_phases",
     )?;
     ensure(
-        ascending(&rules.screen_workers)
+        !rules.screen_workers.is_empty()
+            && ascending(&rules.screen_workers)
             && rules.screen_workers.iter().all(|n| (1..=64).contains(n)),
         "rules: screen_workers",
     )?;
+    for (count, name) in [
+        (rules.screen_count, "screen_count"),
+        (rules.final_count, "final_count"),
+    ] {
+        ensure(
+            (1..=100_000).contains(&count),
+            &format!("rules: {name} is not 1 to 100,000"),
+        )?;
+    }
     Ok(rules.status)
 }
 
@@ -391,7 +407,14 @@ impl CardIds {
                     _ => Err(format!("{what}: {row} is not a row for {name:?}")),
                 }
             })
-            .collect::<Result<_, String>>()?;
+            .collect::<Result<Vec<_>, String>>()?;
+        let mut seen = BTreeSet::new();
+        for id in rows.iter().filter_map(|row| row.id) {
+            ensure(
+                seen.insert(id),
+                &format!("{what}: two names have the card ID {id}"),
+            )?;
+        }
         Ok(Self {
             kernel_carddb_hash: hash.to_owned(),
             rows,
@@ -608,14 +631,6 @@ fn own_pool(files: &DealFiles) -> Result<(CubePoolV1, Value), String> {
         Some((row.id?, row.land))
     };
     let pool = cube_pool_v1(&files.list, &files.gaps, &files.removals, &lookup)?;
-    // `cube_pool_v1` compares only the pool cards with each other.
-    let mut seen = BTreeSet::new();
-    for id in pool.cards.iter().map(|card| card.id).chain(pool.basics) {
-        ensure(
-            seen.insert(id),
-            &format!("two of the pool cards and basic lands have the card ID {id}"),
-        )?;
-    }
     let omitted: Vec<OmittedRow> = files
         .rows
         .iter()
@@ -756,9 +771,26 @@ fn first_difference(place: &str, given: Option<&Value>, own: Option<&Value>) -> 
     }
 }
 
-/// The first card that this build knows under another ID or another land flag
-/// than the card ID file says. The equal database hash alone does not show that
-/// nobody changed a row.
+/// Stop rows name a card by its ID, with the same function. The reader compares
+/// those names with the card ID file, so with another name there the run would
+/// be for nothing.
+fn check_names(ids: &CardIds) -> Result<(), String> {
+    for (row, id) in ids.rows.iter().filter_map(|row| Some((row, row.id?))) {
+        let own = (usize::from(id) < CARD_DEFS.len()).then(|| card_name(id));
+        ensure(
+            own.as_ref() == Some(&row.name),
+            &format!(
+                "card_ids: the ID {id} of {:?} is {own:?} in this build",
+                row.name
+            ),
+        )?;
+    }
+    Ok(())
+}
+
+/// The first card that this build knows and the card ID file does not, or that
+/// has another land flag there. The equal database hash alone does not show
+/// that nobody changed a row.
 fn first_other_card(ids: &CardIds) -> Option<String> {
     let columns = |id: Option<u16>, land: bool| json!({"card_id": id, "is_land": land});
     ids.rows.iter().enumerate().find_map(|(at, row)| {
@@ -812,6 +844,7 @@ pub(super) fn start(program: &Program<'_>, path: &Path, sha256: &str) -> Result<
             files.ids.kernel_carddb_hash
         ),
     )?;
+    check_names(&files.ids)?;
     let (_, executable) = measure(&program.executable)?;
     ensure(
         permit
@@ -1214,6 +1247,7 @@ mod tests {
             ("/approval_sha256", json!(digest), "approval_sha256"),
             ("/classes/natural", json!("stop"), "classes"),
             ("/classes/panic", json!("skip"), "unknown variant"),
+            ("/classes/broken_check", json!("stop"), "broken_check"),
             ("/name_fields", json!([]), "name_fields"),
             (
                 "/name_fields",
@@ -1224,6 +1258,14 @@ mod tests {
             ("/name_phases", json!(["repeat"]), "name_phases"),
             ("/screen_workers", json!([2, 1]), "screen_workers"),
             ("/screen_workers", json!([1, 1]), "screen_workers"),
+            ("/screen_workers", json!([]), "screen_workers"),
+            ("/screen_workers", json!([0, 1]), "screen_workers"),
+            ("/screen_workers", json!([1, 65]), "screen_workers"),
+            ("/repeats", json!(-1), "invalid value"),
+            ("/screen_count", json!(0), "screen_count"),
+            ("/screen_count", json!(100_001), "screen_count"),
+            ("/final_count", json!(0), "final_count"),
+            ("/final_count", json!(100_001), "final_count"),
         ];
         let list = [
             ("/schema", json!("v2"), "the schema"),
@@ -1267,6 +1309,12 @@ mod tests {
             ("/cards/0/is_land", json!(1), "{"),
             ("/cards/0/has_definition", json!(false), "{"),
             ("/cards/0/name", json!("No Card"), "{"),
+            // The ID of the first card also for the last one, a basic land.
+            (
+                "/cards/119/card_id",
+                json!(100),
+                "two names have the card ID 100",
+            ),
         ];
         for (file, what, rows) in [
             ("permit.json", "permit", &permit[..]),
@@ -1289,6 +1337,20 @@ mod tests {
         }
         let case = kit.write(&*at("ids.json", "/cards/0", None));
         assert!(refusal(&program, &case).starts_with("card_ids: "));
+        // The outermost values that the rules may have. What stops the program
+        // then is the card database, as with the untouched sample.
+        for (place, new) in [
+            ("/screen_workers", json!([1, 64])),
+            ("/repeats", json!(0)),
+            ("/screen_count", json!(1)),
+            ("/final_count", json!(100_000)),
+        ] {
+            let refusal = refusal(&program, &kit.write(&*at("rules.json", place, Some(new))));
+            assert!(
+                refusal.starts_with("the card database "),
+                "{place}: {refusal}"
+            );
+        }
 
         for (file, place) in [
             ("permit.json", "/out_dir"),
@@ -1307,13 +1369,19 @@ mod tests {
         }
 
         // The second card ID file has the same format as the first.
-        for (name, says) in [
-            ("ids.json", "the card database "),
-            ("gaps.json", "reference_card_ids: the schema"),
+        let ids = decode("ids.json", &kit.files["ids.json"]);
+        let mut shared = ids.clone();
+        shared["cards"][1]["card_id"] = json!(100);
+        for (file, says) in [
+            (ids, "the card database "),
+            (json!({}), "reference_card_ids: the schema"),
+            (shared, "reference_card_ids: two names have the card ID 100"),
         ] {
-            let digest = sha(&kit.files[name]);
-            kit.deal["reference_card_ids"] = json!({"path": name, "sha256": digest});
-            let refusal = refusal(&program, &kit.write(&unchanged));
+            let bytes = canonical(&file);
+            kit.deal["reference_card_ids"] = json!({"path": "second.json", "sha256": sha(&bytes)});
+            let case = kit.write(&unchanged);
+            fs::write(case.folder.join("second.json"), bytes).unwrap();
+            let refusal = refusal(&program, &case);
             assert!(refusal.starts_with(says), "{refusal}");
         }
     }
@@ -1535,6 +1603,20 @@ mod tests {
             let refusal = refusal(&program, &kit.write(&*at(file, place, Some(new))));
             assert!(refusal.starts_with(says), "{place}: {refusal}");
         }
+        for (edit, says) in [
+            // The IDs of two cards the other way round, and an ID of no card.
+            (
+                swap("ids.json", ["/cards/0/card_id", "/cards/1/card_id"]),
+                " of \"Dust to Dust\" is Some(\"Guardian of the Guildpact\") in this build",
+            ),
+            (
+                at("ids.json", "/cards/0/card_id", Some(json!(65_535))),
+                "card_ids: the ID 65535 of \"Dust to Dust\" is None in this build",
+            ),
+        ] {
+            let refusal = refusal(&program, &kit.write(&*edit));
+            assert!(refusal.ends_with(says), "{refusal}");
+        }
         let two_workers = all(vec![
             at("permit.json", "/phase", Some(json!("repeat"))),
             at("permit.json", "/workers", Some(json!(2))),
@@ -1559,11 +1641,10 @@ mod tests {
         let mut kit = Kit::made_up(&base, 1000, 2);
         let ids = decode("ids.json", &kit.files["ids.json"]);
         let rows = ids["cards"].as_array().unwrap();
-        let (plains, forest) = (rows.len() - 5, rows.len() - 1);
+        let forest = rows.len() - 1;
         let edit = |row: usize, key: &str, new: Value| {
             at("ids.json", &format!("/cards/{row}/{key}"), Some(new))
         };
-        let id = |row: usize| rows[row]["card_id"].clone();
         let undefined = |row: usize| {
             all(vec![
                 edit(row, "card_id", Value::Null),
@@ -1578,12 +1659,6 @@ mod tests {
             (undefined(0), "have no id in this build"),
             (undefined(forest), "basic land Forest"),
             (edit(forest, "is_land", json!(false)), "basic land Forest"),
-            (edit(1, "card_id", id(0)), "two cube names resolve to"),
-            (edit(plains, "card_id", id(0)), "two of the pool cards and"),
-            (
-                edit(forest, "card_id", id(plains)),
-                "two of the pool cards and",
-            ),
         ] {
             let refusal = refusal(&program, &kit.write(&*edit));
             assert!(refusal.contains(says), "{says}: {refusal}");
@@ -1654,9 +1729,13 @@ mod tests {
                 ]),
                 "pool.rows[0].id",
             ),
+            // The pool does without Glint Hawk, which is removed.
             (
-                swap("ids.json", ["/cards/0/card_id", "/cards/1/card_id"]),
-                "card_ids.cards[0].card_id",
+                all(vec![
+                    at("ids.json", "/cards/9/card_id", Some(Value::Null)),
+                    at("ids.json", "/cards/9/has_definition", Some(json!(false))),
+                ]),
+                "card_ids.cards[9].card_id: given null, own ",
             ),
             (
                 at("ids.json", "/cards/0/is_land", Some(json!(true))),
@@ -1745,6 +1824,7 @@ mod tests {
             "games": 4,
             "difference": null,
         });
+        assert_eq!(checks["pool"]["schema"], "cube_survey_pool/v1");
         let checks = canonical(&checks);
         assert!(fs::read(case.run.join("start_checks.json")).unwrap() == checks);
 
