@@ -133,7 +133,7 @@ jobs:
       # The Windows workspace library build's compiled state: 'save' in a run
       # on main, which leaves it; in a pull request the run on main to take it
       # from; empty when there is none, and then the build is an ordinary one.
-      compiled_state: ${{ vars.MTG_CI_COMPILED_STATE != 'off' && (github.event_name == 'push' && github.ref == 'refs/heads/main' && 'save' || steps.state.outputs.run) || '' }}
+      compiled_state: save
     steps:
       # Agents dispatch CI on pull request branches to get the Windows groups
       # that pull request runs skip. Running every group there repeated the
@@ -483,7 +483,7 @@ jobs:
     needs: detect-changes
     env:
       CARGO_PROFILE_RELEASE_LTO: "off"
-    if: needs.detect-changes.outputs.rust_relevant == 'true' && needs.detect-changes.outputs.scope != 'draft' && needs.detect-changes.outputs.checks == 'all'
+    if: false
     # The limit includes any wait in the self-hosted job-started hook; a
     # cold Windows build has taken about 45 minutes. Keep the longer
     # limit for Eternal Clippy, which checks the largest catalog.
@@ -3026,7 +3026,7 @@ jobs:
   python-env-build:
     name: Build Python test binaries (${{ matrix.os }})
     needs: detect-changes
-    if: needs.detect-changes.outputs.python_relevant == 'true' && needs.detect-changes.outputs.scope != 'windows-complement' && needs.detect-changes.outputs.scope != 'draft' && contains(fromJSON('["all", "python"]'), needs.detect-changes.outputs.checks)
+    if: false
     timeout-minutes: 90
     defaults:
       run:

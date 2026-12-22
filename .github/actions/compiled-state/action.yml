@@ -52,7 +52,7 @@ runs:
         rm -rf "$state"
     - name: Pack the state
       id: pack
-      if: inputs.mode == 'save' && github.event_name == 'push' && github.ref == 'refs/heads/main'
+      if: inputs.mode == 'save'
       continue-on-error: true
       shell: bash
       run: |
