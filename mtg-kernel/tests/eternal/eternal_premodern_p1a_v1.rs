@@ -2835,8 +2835,7 @@ mod fire_ice {
                 assert!(engine::step(&mut game, Action::ChooseEffectOption(x)).is_err());
                 assert!(game.engine.halted.is_none());
 
-                // Once the game advances, the same number chooses X.
-                let mut game = load();
+                // Once that same game advances, the number chooses X.
                 answer_option(&mut game, hydra, 2, x);
                 let mut left = [0; 6];
                 left[ManaColor::C.pool_index()] = 1 - x;

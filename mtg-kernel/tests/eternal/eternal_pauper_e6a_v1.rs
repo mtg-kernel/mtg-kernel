@@ -1329,7 +1329,20 @@ fn issue1492_rejoinder_draws_nothing_when_its_target_left_and_returned() {
         let start = state.engine.event_history.len();
         use_rejoinder(&mut state, player, angler);
         respond_with_ephemerate(&mut state, angler);
-        assert_eq!(resolve_stack(&mut state, shatter, 0), 0);
+        // Both players only pass. Rejoinder must not offer its tap choice.
+        loop {
+            let decision = next(&mut state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "unexpected choice: {decision:?}"
+            );
+            assert!(state.stack.iter().all(|item| item.source != shatter));
+            if state.stack.is_empty() {
+                break;
+            }
+            act_and_reload(&mut state, Action::Pass);
+        }
+        assert!(state.engine.pending_triggers.is_empty());
         assert_eq!(
             creature_events(&state, start, angler),
             [

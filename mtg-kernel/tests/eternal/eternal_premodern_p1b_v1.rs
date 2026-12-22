@@ -873,11 +873,12 @@ fn issue1479_gigadrowse_copy_and_original_tap_the_same_city_once() {
         let mut triggers = Vec::new();
         let mut waiting = Vec::new();
         for _ in 0..32 {
-            let original_waits = scene
+            let original = scene
                 .state
                 .stack
                 .iter()
-                .any(|item| item.source == scene.source && item.kind == StackItemKind::Spell);
+                .find(|item| item.source == scene.source && item.kind == StackItemKind::Spell);
+            let original_waits = original.is_some();
             for item in &scene.state.stack {
                 let id = item.v4.stack_item_id;
                 if item.is_copy && !copies.contains(&id) {
@@ -889,6 +890,10 @@ fn issue1479_gigadrowse_copy_and_original_tap_the_same_city_once() {
                 if item.source == scene.city && !triggers.contains(&id) {
                     assert_eq!(item.kind, StackItemKind::TriggeredAbility);
                     assert_eq!(item.controller, defender);
+                    if triggers.is_empty() {
+                        let original = original.expect("the original waits below the trigger");
+                        assert_eq!(original.targets, [target], "it still targets the City");
+                    }
                     triggers.push(id);
                     waiting.push(original_waits);
                 }

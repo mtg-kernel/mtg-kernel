@@ -2049,12 +2049,22 @@ fn issue1216_reloaded(state: &mut GameState) -> GameState {
     restored
 }
 
+/// Resolves the stack. Only Brain Freeze may ask for the order of the cards it
+/// mills.
+fn issue1216_settled(state: &mut GameState, name: &str) {
+    if name == "Brain Freeze" {
+        settled_ordering_mills(state);
+    } else {
+        settled(state);
+    }
+}
+
 /// P1 casts P0's `name`, the mirror of the pilfered P0 tests above.
 fn issue1216_p1_casts(name: &str) {
     let (mut state, spell) = issue1216_storm_copies(P1, name);
     let copies = issue1216_copies(&state);
     issue1216_assert_copies_are_the_casters(&copies, P1, name, spell);
-    settled_ordering_mills(&mut state);
+    issue1216_settled(&mut state, name);
     issue1216_assert_resolved(&state, P1, name, spell, &copies);
 }
 
@@ -2068,7 +2078,7 @@ fn issue1216_reload_both_casters(name: &str) {
         let copies = issue1216_copies(&restored);
         issue1216_assert_copies_are_the_casters(&copies, caster, name, spell);
         for branch in [&mut state, &mut restored] {
-            settled_ordering_mills(branch);
+            issue1216_settled(branch, name);
             issue1216_assert_resolved(branch, caster, name, spell, &copies);
         }
         assert_eq!(restored.state_hash(), state.state_hash());
