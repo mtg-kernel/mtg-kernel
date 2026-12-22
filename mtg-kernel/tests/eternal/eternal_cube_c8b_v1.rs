@@ -4096,6 +4096,15 @@ fn hasty(state: &GameState, object: ObjectId) -> bool {
     engine::has_effective_keyword(state, object, Keywords::HASTE)
 }
 
+/// `actor` casts Stifle on the ability on top of the stack.
+fn stifle_top(state: &mut GameState, actor: PlayerId) {
+    let stifle = put(state, actor, "Stifle", Zone::Hand);
+    pool(state, actor, &[ManaColor::U], 0);
+    next(state);
+    let ability = state.stack.last().unwrap().v4.stack_item_id;
+    cast(state, stifle, &[Target::StackItem(ability)]);
+}
+
 /// Reflection of Kiki-Jiki (the back of Fable of the Mirror-Breaker) copies
 /// `model`, and `count` hasty tokens of it are created.
 fn reflection_copies(
@@ -4111,6 +4120,10 @@ fn reflection_copies(
     let before = state.players[actor.index()].battlefield.clone();
     pool(state, actor, &[], 1);
     activate(state, fable, 0, &[Target::Object(model)]);
+    if has_subtype(state, model, Subtype::Illusion) {
+        // Phantasmal Image would be sacrificed before the token is created.
+        stifle_top(state, actor);
+    }
     settled(state);
     let mut tokens = state.players[actor.index()].battlefield.clone();
     tokens.retain(|object| !before.contains(object));
@@ -6030,5 +6043,258 @@ fn cube_copies_reflection_token_copies_the_prototype_values() {
             assert!(hasty(state, copy));
             next(&mut reload(state));
         });
+    }
+}
+
+// ---- Token copies of a permanent that is a copy "except" something ------------------------
+
+/// The ways to get a copy with an exception in the tests below.
+const CHANGED: [&str; 6] = [
+    "Phantasmal Image",
+    "Phyrexian Metamorph",
+    "Reanimate",
+    "Saheeli",
+    "Superior Spider-Man",
+    "Vaultborn Tyrant",
+];
+
+/// `actor`'s copy with the exception of `kind`: Spider-Man as a Baleful Strix,
+/// the artifact token that Vaultborn Tyrant leaves, or a copy of Llanowar Elves.
+fn changed_copy(state: &mut GameState, actor: PlayerId, kind: &str) -> ObjectId {
+    let copy = match kind {
+        "Superior Spider-Man" => spider_man_as_strix(state, actor),
+        "Vaultborn Tyrant" => copy_host(state, actor, true).0,
+        _ => {
+            let elves = put(state, actor, "Llanowar Elves", Zone::Battlefield);
+            let saheeli = put(state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+            if kind == "Saheeli" {
+                pool(state, actor, &[ManaColor::U, ManaColor::R], 1);
+                cast(state, saheeli, &[]);
+                settled(state);
+            }
+            copy_with(state, actor, saheeli, kind, elves)
+        }
+    };
+    has_exception(state, copy, kind);
+    copy
+}
+
+/// `object` has the exception of `kind`.
+fn has_exception(state: &GameState, object: ObjectId, kind: &str) {
+    match kind {
+        "Phantasmal Image" => {
+            assert_eq!(state.objects.get(object).card_def, id("Llanowar Elves"));
+            assert!(has_subtype(state, object, Subtype::Illusion));
+        }
+        "Superior Spider-Man" => is_spider_man(state, object),
+        _ => assert!(has_type(state, object, CardType::Artifact), "{kind}"),
+    }
+}
+
+fn on_battlefield(state: &GameState, object: ObjectId) -> bool {
+    state
+        .players
+        .iter()
+        .any(|player| player.battlefield.contains(&object))
+}
+
+fn elspeth_enters(state: &mut GameState, actor: PlayerId) {
+    let elspeth = put(state, actor, "Elspeth, Storm Slayer", Zone::Hand);
+    pool(state, actor, &[ManaColor::W; 2], 3);
+    cast(state, elspeth, &[]);
+    settled(state);
+}
+
+/// Whether the save of `state` has a row with the exceptions of `object`.
+fn saves_exceptions(state: &GameState, object: ObjectId) -> bool {
+    let save = serde_json::to_value(state).unwrap();
+    save["eternal_v1"]["c8b"]["copy_mods"]
+        .as_array()
+        .is_some_and(|rows| rows.iter().any(|row| row[0]["object"] == object.0))
+}
+
+/// #1644: what a copy effect added to a permanent is part of its copiable values
+/// (CR 707.2, 707.9), so Reflection of Kiki-Jiki's token of it has that too. With
+/// Elspeth, Storm Slayer each of the two tokens has it. Reanimate's Metamorph
+/// copies it from a token, and the save is accepted, also after the token left.
+/// Image's token is sacrificed when it becomes a target.
+#[test]
+fn cube_copies_reflection_token_has_what_a_copy_added() {
+    for (actor, count, kind) in [P0, P1].into_iter().flat_map(|actor| {
+        [1, 2]
+            .into_iter()
+            .flat_map(move |count| CHANGED.map(|kind| (actor, count, kind)))
+    }) {
+        let mut state = main_phase_of(actor);
+        let model = changed_copy(&mut state, actor, kind);
+        if count == 2 {
+            elspeth_enters(&mut state, actor);
+        }
+        let tokens = reflection_copies(&mut state, actor, model, count);
+        if kind == "Phantasmal Image" {
+            let mut targeted = state.clone();
+            coating_targets(&mut targeted, actor, tokens[0]);
+            assert!(!on_battlefield(&targeted, tokens[0]), "{actor:?} {count}");
+        }
+        live_and_reloaded(state, |state| {
+            for &token in &tokens {
+                has_exception(state, token, kind);
+            }
+            let copy = metamorph_returns_as(state, actor, tokens[0]);
+            has_exception(state, copy, kind);
+            assert!(hasty(state, copy), "{actor:?} {kind}");
+            next(&mut reload(state));
+            to_main_of(state, actor.opponent());
+            for &token in &tokens {
+                assert!(!on_battlefield(state, token), "{actor:?} {kind}");
+            }
+            has_exception(state, copy, kind);
+            next(&mut reload(state));
+        });
+    }
+}
+
+/// Phantasmal Image is a copy of a Reflection of Kiki-Jiki, and another one copies
+/// the Image. The token enters with the back face up, and it is an Illusion.
+#[test]
+fn cube_copies_reflection_token_of_a_back_face_has_what_a_copy_added() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let fable = "Fable of the Mirror-Breaker";
+        let fable = put(&mut state, actor, fable, Zone::Battlefield);
+        event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+        settled(&mut state);
+        let image = copy_with(&mut state, actor, fable, "Phantasmal Image", fable);
+        let token = reflection_copies(&mut state, actor, image, 1)[0];
+        live_and_reloaded(state, |state| {
+            next(state);
+            assert_eq!(state.objects.get(token).v4.face_index, 1);
+            assert_eq!(
+                engine::effective_name(state, token),
+                "Reflection of Kiki-Jiki"
+            );
+            assert!(has_subtype(state, token, Subtype::Goblin));
+            assert!(has_subtype(state, token, Subtype::Illusion), "{actor:?}");
+            coating_targets(state, actor, token);
+            assert!(!on_battlefield(state, token), "{actor:?}");
+        });
+    }
+}
+
+/// Esika's Chariot copies the artifact token that Vaultborn Tyrant left as it
+/// attacks. The new token is an artifact too, and stays one.
+#[test]
+fn cube_copies_chariots_copy_of_the_tyrants_token_is_an_artifact() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let token = changed_copy(&mut state, actor, "Vaultborn Tyrant");
+        let chariot = put(&mut state, actor, "Esika's Chariot", Zone::Battlefield);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        activate(&mut state, chariot, 0, &[]);
+        settle_choosing(&mut state, enforcer);
+        attack_with(&mut state, vec![chariot], |_, decision| match decision {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert_eq!(legal_targets, &[Target::Object(token)]);
+                Some(Action::ChooseTarget(Target::Object(token)))
+            }
+            _ => None,
+        });
+        let mut copies = named(&state, actor, "Vaultborn Tyrant");
+        copies.retain(|&object| object != token);
+        assert_eq!(copies.len(), 1);
+        live_and_reloaded(state, |state| {
+            has_exception(state, copies[0], "Vaultborn Tyrant");
+            metamorph_returns_as(state, actor, copies[0]);
+            to_main_of(state, actor.opponent());
+            has_exception(state, copies[0], "Vaultborn Tyrant");
+            next(&mut reload(state));
+        });
+    }
+}
+
+/// Phyrexian Metamorph entered as Baleful Strix and is Llanowar Elves through
+/// Assimilation Aegis. Reflection's token of it is no artifact, because only the
+/// newest copy counts. Its save has no row, as before.
+#[test]
+fn cube_copies_reflection_token_has_only_what_the_newest_copy_shows() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let strix = put(&mut state, actor, "Baleful Strix", Zone::Battlefield);
+        let metamorph = copy_with(&mut state, actor, strix, "Phyrexian Metamorph", strix);
+        let opponent = actor.opponent();
+        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, elves);
+        equip_aegis(&mut state, actor, aegis, metamorph, elves);
+        let token = reflection_copies(&mut state, actor, metamorph, 1)[0];
+        live_and_reloaded(state, |state| {
+            next(state);
+            assert_eq!(state.objects.get(token).card_def, id("Llanowar Elves"));
+            assert!(!has_type(state, token, CardType::Artifact), "{actor:?}");
+            assert!(!saves_exceptions(state, token), "{actor:?}");
+        });
+    }
+}
+
+/// A save from before token copies had the exceptions. Its token of Metamorph as
+/// Llanowar Elves is no artifact and stays that way, also in a copy of it. A new
+/// token in that game is one.
+#[test]
+fn cube_copies_older_save_of_a_plain_token_copy_plays_on() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let metamorph = changed_copy(&mut state, actor, "Phyrexian Metamorph");
+        let token = reflection_copies(&mut state, actor, metamorph, 1)[0];
+        assert!(saves_exceptions(&state, token));
+        let mut save = serde_json::to_value(&state).unwrap();
+        save["eternal_v1"]["c8b"]["copy_mods"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|row| row[0]["object"] != token.0);
+        let mut old: GameState = serde_json::from_value(save).unwrap();
+        next(&mut old);
+        live_and_reloaded(old, |state| {
+            assert!(!has_type(state, token, CardType::Artifact), "{actor:?}");
+            let image = copy_with(state, actor, token, "Phantasmal Image", token);
+            assert!(!has_type(state, image, CardType::Artifact), "{actor:?}");
+            metamorph_returns_as(state, actor, image);
+            next(&mut reload(state));
+            let new = reflection_copies(state, actor, metamorph, 1)[0];
+            assert!(has_type(state, new, CardType::Artifact), "{actor:?}");
+            assert!(!has_type(state, token, CardType::Artifact), "{actor:?}");
+            metamorph_returns_as(state, actor, new);
+            next(&mut reload(state));
+        });
+    }
+}
+
+/// Nothing records what Reflection's token copied, so a load accepts what a card
+/// in that game can add. Superior Spider-Man's name on a token's copy is refused
+/// in a save without that card, and accepted if one is in a library.
+#[test]
+fn cube_copies_load_refuses_a_tokens_exception_without_its_card() {
+    for (actor, another) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| [false, true].map(|another| (actor, another)))
+    {
+        let mut state = main_phase_of(actor);
+        if another {
+            put(&mut state, actor, "Superior Spider-Man", Zone::Library);
+        }
+        let spider_man = changed_copy(&mut state, actor, "Superior Spider-Man");
+        let token = reflection_copies(&mut state, actor, spider_man, 1)[0];
+        metamorph_returns_as(&mut state, actor, token);
+        let dies = ProposedEvent::zone_change(spider_man, Zone::Graveyard);
+        event::propose_and_commit(&mut state, dies);
+        next(&mut state);
+        next(&mut reload(&state));
+        state.objects.get_mut(spider_man).card_def = id("Llanowar Elves");
+        let decision = engine::advance_until_decision(&mut reload(&state));
+        let loads = matches!(decision, Decision::CastSpellOrPass { .. });
+        let refused = matches!(decision, Decision::Halted { .. });
+        assert_eq!(
+            (loads, refused),
+            (another, !another),
+            "{actor:?}: {decision:?}"
+        );
     }
 }

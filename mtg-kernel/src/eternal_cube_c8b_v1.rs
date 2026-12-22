@@ -150,6 +150,11 @@ impl C8bCopyModsV1 {
         }
     }
 
+    /// Whether they change more than the haste.
+    pub(crate) fn shows(&self) -> bool {
+        !self.is_empty() && *self != Self::haste()
+    }
+
     pub(crate) fn is_empty(&self) -> bool {
         #[cfg(feature = "popular-202612-fixtures")]
         if !self.creature_grant_v1.is_empty() {
@@ -1159,16 +1164,22 @@ pub(crate) fn note_copied_haste(state: &mut GameState, object: ObjectId) {
     }
 }
 
-/// Stages the haste for the tokens that the next event creates.
-pub(crate) fn stage_token_haste(state: &mut GameState) {
-    c8b_state(state).pending_token_mods = Some(C8bCopyModsV1::haste());
-}
-
-/// Ends `stage_token_haste`.
-pub(crate) fn unstage_token_haste(state: &mut GameState) {
+/// Runs `create`, which creates token copies of a permanent with the exceptions
+/// `mods`. The tokens have them before anything sees them enter.
+pub(crate) fn with_token_mods<T>(
+    state: &mut GameState,
+    mods: C8bCopyModsV1,
+    create: impl FnOnce(&mut GameState) -> T,
+) -> T {
+    if mods.is_empty() {
+        return create(state);
+    }
+    c8b_state(state).pending_token_mods = Some(mods);
+    let created = create(state);
     if let Some(eternal) = state.eternal_v1.as_mut() {
         eternal.c8b.pending_token_mods = None;
     }
+    created
 }
 
 /// Layer 1 copy-added Legendary supertype propagated from an Absorbing Man

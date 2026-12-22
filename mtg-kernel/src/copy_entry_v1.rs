@@ -1325,16 +1325,26 @@ pub(crate) fn capture_battlefield_copiable_values(
     })
 }
 
+/// What the copy effects on battlefield permanent `object` add to it. A copy of
+/// it has that too (CR 707.2, 707.9). A face-down permanent passes on nothing.
+pub(crate) fn copiable_exceptions(state: &GameState, object: ObjectId) -> C8bCopyModsV1 {
+    if !cfg!(feature = "eternal-fixtures")
+        || state
+            .objects
+            .try_get(object)
+            .is_none_or(|live| live.zone != crate::state::Zone::Battlefield)
+    {
+        return C8bCopyModsV1::default();
+    }
+    capture_battlefield_copiable_values(state, object)
+        .map(|values| values.mods)
+        .unwrap_or_default()
+}
+
 /// Whether a copy of battlefield permanent `object` has haste, because
 /// `object` is Reflection of Kiki-Jiki's token or has copied that haste.
 pub(crate) fn copiable_haste(state: &GameState, object: ObjectId) -> bool {
-    cfg!(feature = "eternal-fixtures")
-        && state
-            .objects
-            .try_get(object)
-            .is_some_and(|live| live.zone == crate::state::Zone::Battlefield)
-        && capture_battlefield_copiable_values(state, object)
-            .is_some_and(|values| values.mods.added_haste)
+    copiable_exceptions(state, object).added_haste
 }
 
 pub(crate) type CandidateValues = BTreeMap<ObjectId, CopiableValuesV1>;
@@ -2051,19 +2061,22 @@ fn link_could_have_card_def(state: &GameState, link: ObjectLinkV4, card_def: u16
 /// Such a copy of a card of the same name shows none of the values Saheeli's
 /// has.
 fn unrecorded_copy_possible(state: &GameState, link: ObjectLinkV4) -> bool {
-    let in_game = |name: &str| {
-        card_id_by_name(name).is_some_and(|card| {
-            state.objects.iter().any(|(object, live)| {
-                live.card_def == card
-                    || crate::standard_cards_v1::printing_beneath_copies(state, object) == card
-            })
-        })
-    };
     ["Thespian's Stage", "Shifting Woodland"]
         .iter()
         .any(|name| link_had_name(state, link, name))
-        || in_game("Assimilation Aegis")
-        || in_game("Curie, Emergent Intelligence")
+        || card_in_game(state, "Assimilation Aegis")
+        || card_in_game(state, "Curie, Emergent Intelligence")
+}
+
+/// Whether the card `name` is anywhere in the game, also if it is a copy of
+/// something else now.
+fn card_in_game(state: &GameState, name: &str) -> bool {
+    card_id_by_name(name).is_some_and(|card| {
+        state.objects.iter().any(|(object, live)| {
+            live.card_def == card
+                || crate::standard_cards_v1::printing_beneath_copies(state, object) == card
+        })
+    })
 }
 
 /// Whether `link`, which entered as a copy, showed `card_def` before `before`
@@ -2222,7 +2235,9 @@ fn validate_absorbing_provenance(
         return false;
     }
     authenticated_mods_for_link(state, donor, at, depth + 1).is_some_and(|donor_mods| {
-        donor_mods.added_artifact == added_artifact
+        donor_mods
+            .iter()
+            .any(|mods| mods.added_artifact == added_artifact)
             || (!added_artifact && newer_copy_hid_entry_copy(state, donor, card_def, at, depth + 1))
     })
 }
@@ -2594,12 +2609,10 @@ fn validate_saheeli_provenance(
     ) {
         return false;
     }
-    let Some(mut expected_mods) = authenticated_mods_for_link(state, model, saheeli_at, depth + 1)
-    else {
+    let Some(model_mods) = authenticated_mods_for_link(state, model, saheeli_at, depth + 1) else {
         return false;
     };
-    expected_mods.added_artifact = true;
-    if !mods_match(&values.mods, &expected_mods) {
+    if copied_mods(&values.mods, model_mods, |mods| mods.added_artifact = true).is_none() {
         return false;
     }
     // Same-turn live activation check on Saheeli herself.
@@ -2842,22 +2855,80 @@ fn spider_man_mods() -> C8bCopyModsV1 {
     mods
 }
 
-/// Computes the exact authenticated `C8bCopyModsV1` for `link` as of `before`
-/// strictly from committed copy/token receipts and donor lineage, never from
-/// global battlefield presence of unrelated cards.
+/// Every set of exceptions that a token whose creation left no receipt can have
+/// copied. The game must have a card that adds each of them. All sets have the
+/// haste of Reflection of Kiki-Jiki's token if she made one: `mods_match` also
+/// accepts a copy without it.
+fn unrecorded_token_mods(state: &GameState) -> Vec<C8bCopyModsV1> {
+    use crate::eternal_cube_c8b_v1 as c8b;
+    let mut all = vec![C8bCopyModsV1::default()];
+    if card_in_game(state, crate::eternal_cube_c8c_v1::ABSORBING_MAN) {
+        all.push(absorbing_mods(false));
+    }
+    if card_in_game(state, c8b::SUPERIOR_SPIDER_MAN) {
+        all.push(spider_man_mods());
+    }
+    if card_in_game(state, c8b::PHANTASMAL_IMAGE) {
+        for mut mods in all.clone() {
+            add_illusion(&mut mods);
+            all.push(mods);
+        }
+    }
+    if ["Phyrexian Metamorph", c8b::SAHEELI, c8b::VAULTBORN_TYRANT]
+        .iter()
+        .any(|name| card_in_game(state, name))
+    {
+        for mut mods in all.clone() {
+            mods.added_artifact = true;
+            all.push(mods);
+        }
+    }
+    let haste = crate::standard_cards_v1::has_had_reflection_token(state);
+    for mods in &mut all {
+        mods.added_haste = haste;
+    }
+    all
+}
+
+/// What Phantasmal Image's copy adds.
+fn add_illusion(mods: &mut C8bCopyModsV1) {
+    mods.merge_subtypes(&[Subtype::Illusion]);
+    mods.illusion_sacrifice = true;
+}
+
+/// The saved `mods` of a copy, if it can have copied a permanent with one of the
+/// `donor` sets and its own effect made the change `add`.
+fn copied_mods(
+    mods: &C8bCopyModsV1,
+    donor: Vec<C8bCopyModsV1>,
+    add: impl Fn(&mut C8bCopyModsV1),
+) -> Option<Vec<C8bCopyModsV1>> {
+    donor
+        .into_iter()
+        .any(|mut expected| {
+            add(&mut expected);
+            mods_match(mods, &expected)
+        })
+        .then(|| vec![mods.clone()])
+}
+
+/// Computes the authenticated `C8bCopyModsV1` for `link` as of `before` from
+/// committed copy/token receipts and donor lineage. It is one set, except for a
+/// token whose creation left no receipt: that one has every set it can have
+/// (`unrecorded_token_mods`). `None` if a receipt doesn't fit.
 fn authenticated_mods_for_link(
     state: &GameState,
     link: ObjectLinkV4,
     before: usize,
     depth: u8,
-) -> Option<C8bCopyModsV1> {
+) -> Option<Vec<C8bCopyModsV1>> {
     if depth > 8 {
         return None;
     }
     let live = state.objects.try_get(link.object)?;
 
     if let Some((_, applied)) = saheeli_applied_at_entry(state, link, before, depth + 1) {
-        return Some(applied.mods.clone());
+        return Some(vec![applied.mods.clone()]);
     }
 
     let history = &state.engine.event_history[..before];
@@ -2901,8 +2972,8 @@ fn authenticated_mods_for_link(
         }
         let mut mods = absorbing_mods(*added_artifact);
         mods.added_haste = authenticated_mods_for_link(state, *donor, at, depth + 1)
-            .is_some_and(|copied| copied.added_haste);
-        return Some(mods);
+            .is_some_and(|copied| copied.iter().any(|mods| mods.added_haste));
+        return Some(vec![mods]);
     }
 
     // As-enters copy on `link` (token or nontoken).
@@ -2975,9 +3046,8 @@ fn authenticated_mods_for_link(
             {
                 return None;
             }
-            let mut expected = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
-            rule.grant().apply(&mut expected);
-            return mods_match(&values.mods, &expected).then(|| values.mods.clone());
+            let donor_mods = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
+            return copied_mods(&values.mods, donor_mods, |mods| rule.grant().apply(mods));
         }
         if link_had_name(state, link, crate::eternal_cube_c8b_v1::PHANTASMAL_IMAGE) {
             if zone_and_zcc_at(state, donor.object, at)
@@ -2993,10 +3063,8 @@ fn authenticated_mods_for_link(
             {
                 return None;
             }
-            let mut expected = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
-            expected.merge_subtypes(&[Subtype::Illusion]);
-            expected.illusion_sacrifice = true;
-            return mods_match(&values.mods, &expected).then(|| values.mods.clone());
+            let donor_mods = authenticated_mods_for_link(state, *donor, at, depth + 1)?;
+            return copied_mods(&values.mods, donor_mods, add_illusion);
         }
         if link_had_name(state, link, crate::eternal_cube_c8b_v1::SUPERIOR_SPIDER_MAN) {
             if values.face_index != 0
@@ -3011,7 +3079,7 @@ fn authenticated_mods_for_link(
                 return None;
             }
             let expected = spider_man_mods();
-            return (values.mods == expected).then_some(expected);
+            return (values.mods == expected).then(|| vec![expected]);
         }
         return None;
     }
@@ -3174,9 +3242,8 @@ fn authenticated_mods_for_link(
                 ) {
                     return None;
                 }
-                let mut expected = authenticated_mods_for_link(state, *donor, died_at, depth + 1)?;
-                expected.added_artifact = true;
-                return mods_match(&values.mods, &expected).then(|| values.mods.clone());
+                let donor_mods = authenticated_mods_for_link(state, *donor, died_at, depth + 1)?;
+                return copied_mods(&values.mods, donor_mods, |mods| mods.added_artifact = true);
             }
             if card_id_by_name(crate::eternal_cube_c8b_v1::SPRINGHEART_NANTUKO)
                 == Some(producer.card_def)
@@ -3400,16 +3467,13 @@ fn authenticated_mods_for_link(
                 if !live_attached && !bestow_cast_attached {
                     return None;
                 }
-                let expected = authenticated_mods_for_link(state, *donor, *create_at, depth + 1)?;
-                return mods_match(&values.mods, &expected).then(|| values.mods.clone());
+                let donor_mods = authenticated_mods_for_link(state, *donor, *create_at, depth + 1)?;
+                return copied_mods(&values.mods, donor_mods, |_| {});
             }
             return None;
         }
-        // Another token copy has no receipt of the haste it copied either.
-        return Some(C8bCopyModsV1 {
-            added_haste: crate::standard_cards_v1::has_had_reflection_token(state),
-            ..Default::default()
-        });
+        // Another token copy has no receipt of what it copied.
+        return Some(unrecorded_token_mods(state));
     }
 
     // Noncast Phyrexian Metamorph donor: exact inherited values + added_artifact.
@@ -3420,7 +3484,7 @@ fn authenticated_mods_for_link(
             .map(|v| v.mods.clone())
             .unwrap_or_default();
         expected.added_artifact = true;
-        return Some(expected);
+        return Some(vec![expected]);
     }
 
     // Cast Phyrexian Metamorph donor: only `added_artifact: true` when copying.
@@ -3430,14 +3494,14 @@ fn authenticated_mods_for_link(
         let is_uncopied =
             same_incarnation && !crate::eternal_vintage_v1::active_copy(state, link.object);
         if is_uncopied {
-            return Some(C8bCopyModsV1::default());
+            return Some(vec![C8bCopyModsV1::default()]);
         }
         // It has no receipt of the haste it copied.
-        return Some(C8bCopyModsV1 {
+        return Some(vec![C8bCopyModsV1 {
             added_artifact: true,
             added_haste: crate::standard_cards_v1::has_had_reflection_token(state),
             ..Default::default()
-        });
+        }]);
     }
 
     #[cfg(feature = "popular-202612-fixtures")]
@@ -3463,7 +3527,7 @@ fn authenticated_mods_for_link(
         }
     }
 
-    Some(C8bCopyModsV1::default())
+    Some(vec![C8bCopyModsV1::default()])
 }
 
 /// Whether a copy with the saved `mods` can have copied a permanent with
@@ -4190,7 +4254,9 @@ pub(crate) fn validate_completed_copy(
         let Some(expected_mods) = authenticated_mods_for_link(state, donor_link, entry, 0) else {
             return false;
         };
-        if !mods_match(mods, &expected_mods)
+        if !expected_mods
+            .iter()
+            .any(|expected| mods_match(mods, expected))
             && (mods != &default_mods
                 || !newer_copy_hid_entry_copy(state, donor_link, copy.copied.card_def, entry, 0))
         {

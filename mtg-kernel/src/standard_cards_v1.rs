@@ -2949,7 +2949,13 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
                 if prototyped {
                     crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, true);
                 }
-                let created = event::try_propose_and_commit_batch(state, vec![proposal]);
+                let mut exceptions = crate::copy_entry_v1::copiable_exceptions(state, object);
+                // It has its own haste already.
+                exceptions.added_haste = false;
+                let created =
+                    crate::eternal_cube_c8b_v1::with_token_mods(state, exceptions, |state| {
+                        event::try_propose_and_commit_batch(state, vec![proposal])
+                    });
                 if prototyped {
                     crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, false);
                 }
@@ -3119,20 +3125,17 @@ pub(crate) fn try_create_token_copy_without_banner_owner(
     original: ObjectId,
     controller: PlayerId,
 ) -> Result<Option<ObjectId>, BoundCrossedV1> {
-    let haste = crate::copy_entry_v1::copiable_haste(state, original);
-    if haste {
-        crate::eternal_cube_c8b_v1::stage_token_haste(state);
-    }
+    let exceptions = crate::copy_entry_v1::copiable_exceptions(state, original);
+    let shows_exceptions = exceptions.shows();
     let prototyped = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, original);
     if prototyped {
         crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, true);
     }
-    let created = create_staged_token_copy(state, original, controller);
+    let created = crate::eternal_cube_c8b_v1::with_token_mods(state, exceptions, |state| {
+        create_staged_token_copy(state, original, controller, shows_exceptions)
+    });
     if prototyped {
         crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, false);
-    }
-    if haste {
-        crate::eternal_cube_c8b_v1::unstage_token_haste(state);
     }
     created
 }
@@ -3157,10 +3160,13 @@ fn token_copy_form(state: &GameState, original: ObjectId) -> Option<(u16, u8)> {
         .map(|nameless| (nameless, 0))
 }
 
+/// With `shows_exceptions` the token is created with the face it copies. Turning
+/// it over afterwards would take away the types and the name it copied.
 fn create_staged_token_copy(
     state: &mut GameState,
     original: ObjectId,
     controller: PlayerId,
+    shows_exceptions: bool,
 ) -> Result<Option<ObjectId>, BoundCrossedV1> {
     step_bound_v1::crossed_v1(state)?;
     let Some((card_def, face)) = token_copy_form(state, original) else {
@@ -3185,6 +3191,7 @@ fn create_staged_token_copy(
         || copied_abilities != 0
         || copied_nightmare
         || has_grant
+        || shows_exceptions
     {
         let mut proposal = ProposedEvent::create_token(card_def, controller);
         if let ProposedEvent::CreateToken(token) = &mut proposal {
