@@ -8,24 +8,32 @@ use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
 use mtg_kernel::rl::{
-    observe_policy_v5, policy_legal_action_candidates_v5, ActionSemanticV1, TargetRefV1,
+    observe_policy_v5, policy_legal_action_candidates_v5, ActionSemanticV1, CardStableRefV1,
+    TargetRefV1,
 };
 use mtg_kernel::state::{GameState, Step, Target, Zone};
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 
 fn board(active: PlayerId) -> GameState {
-    let deck = [
-        "Lightning Bolt",
-        "Crypt Rats",
-        "Mogg Fanatic",
-        "Ephemerate",
-        "Hallow",
-        "Hallow",
-        "Plains",
-        "Plains",
-    ]
-    .map(|name| card_id_by_name(name).unwrap());
+    board_with(
+        active,
+        [
+            "Lightning Bolt",
+            "Crypt Rats",
+            "Mogg Fanatic",
+            "Ephemerate",
+            "Hallow",
+            "Hallow",
+            "Plains",
+            "Plains",
+        ],
+    )
+}
+
+/// `active`'s first main phase. Both libraries hold `deck`.
+fn board_with<const N: usize>(active: PlayerId, deck: [&str; N]) -> GameState {
+    let deck = deck.map(|name| card_id_by_name(name).unwrap());
     let mut state = GameState::new_from_libraries_with_starting_player_v1(
         &deck,
         &deck,
@@ -413,6 +421,170 @@ fn opposing_hallows_choose_separately_for_each_crypt_rats_damage_recipient() {
             assert_eq!(totals, if activation == 1 { (22, 21) } else { (23, 23) });
             assert_eq!(state.objects.get(rats).zone, Zone::Battlefield);
             assert_eq!(state.objects.get(rats).damage, 0);
+        }
+    }
+}
+
+/// The public records of the current decision's answers.
+fn answers(state: &GameState) -> Vec<ActionSemanticV1> {
+    let mut state = state.clone();
+    let mut surface = PolicySurfaceV5::new();
+    let decision = surface.next_decision(&mut state).unwrap();
+    policy_legal_action_candidates_v5(&decision, &surface, &state)
+        .unwrap()
+        .into_iter()
+        .map(|candidate| candidate.record.semantic)
+        .collect()
+}
+
+/// `active` cast Crypt Rats, both players cast Hallow on it, and its ability
+/// waits with X = 1. Returns the game, the Rats and the reference to them on
+/// the battlefield.
+fn waiting_rats(active: PlayerId) -> (GameState, ObjectId, CardStableRefV1) {
+    let deck = [
+        "Crypt Rats",
+        "Hallow",
+        "Snap",
+        "Brainstorm",
+        "Plains",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Forest",
+    ];
+    let mut state = board_with(active, deck);
+    let black = ManaColor::B.pool_index();
+    state.players[active.index()].mana_pool[black] = 1;
+    state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+    let rats = cast(&mut state, active, "Crypt Rats", None);
+    shields(&mut state, rats, &[active, active.opponent()]);
+    settle(&mut state, |_, decision| {
+        panic!("unexpected choice before activation {decision:?}")
+    });
+    state.players[active.index()].mana_pool[black] = 1;
+    engine::advance_until_decision(&mut state);
+    let on_battlefield = state.objects.get(rats);
+    assert_eq!(on_battlefield.zone, Zone::Battlefield);
+    let permanent = CardStableRefV1 {
+        arena_id: rats.0,
+        card_db_id: on_battlefield.card_def,
+        owner: active.into(),
+        controller: active.into(),
+        zone: Zone::Battlefield,
+        zone_change_count: on_battlefield.zone_change_count,
+    };
+    act(&mut state, Action::ActivateAbility(rats, 0));
+    engine::advance_until_decision(&mut state);
+    assert_eq!(state.stack.len(), 1);
+    (state, rats, permanent)
+}
+
+/// Resolves the spell above the waiting ability. `pick` chooses a card when
+/// one is needed.
+fn resolve_spell(state: &mut GameState, pick: impl Fn(&[Target]) -> Target) {
+    for _ in 0..40 {
+        let action = match engine::advance_until_decision(state) {
+            Decision::CastSpellOrPass { .. } if state.stack.len() == 1 => return,
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::ChooseEffectTargets {
+                can_finish: true, ..
+            } => Action::FinishEffectSelection,
+            Decision::ChooseEffectTargets { legal_targets, .. } => {
+                Action::ChooseEffectTarget(pick(&legal_targets))
+            }
+            other => panic!("unexpected decision {other:?}"),
+        };
+        act(state, action);
+    }
+    panic!("the spell never resolved");
+}
+
+/// `active` returns the Rats to their hand with Snap, and then casts
+/// Brainstorm. Only they know whether the Rats are one of the two cards that
+/// they put back.
+fn rats_go_to(state: &mut GameState, active: PlayerId, rats: ObjectId, zone: Zone) {
+    let pool = &mut state.players[active.index()].mana_pool;
+    pool[ManaColor::U.pool_index()] = 2;
+    pool[ManaColor::C.pool_index()] = 1;
+    cast(state, active, "Snap", Some(Target::Object(rats)));
+    resolve_spell(state, |cards| panic!("unexpected choice {cards:?}"));
+    cast(state, active, "Brainstorm", None);
+    resolve_spell(state, |cards| {
+        let rats = Target::Object(rats);
+        if zone == Zone::Library && cards.contains(&rats) {
+            return rats;
+        }
+        *cards.iter().find(|&&card| card != rats).unwrap()
+    });
+    assert_eq!(state.objects.get(rats).zone, zone);
+}
+
+/// Lets the ability resolve. Returns who was asked which Hallow prevents the
+/// damage, and their answers, which must survive a reload. `active` always
+/// gains the life.
+fn prevention_choices(
+    state: &mut GameState,
+    active: PlayerId,
+) -> Vec<(PlayerId, Vec<ActionSemanticV1>)> {
+    let mut asked = Vec::new();
+    settle(state, |state, decision| {
+        let Decision::ChooseEffectTargets { player, .. } = decision else {
+            panic!("unexpected choice {decision:?}")
+        };
+        let shown = answers(state);
+        let saved = serde_json::to_vec(state).unwrap();
+        let reloaded: GameState = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(answers(&reloaded), shown);
+        asked.push((player, shown));
+        act(state, Action::ChooseEffectTarget(Target::Player(active)));
+    });
+    asked
+}
+
+fn sources(answers: &[ActionSemanticV1]) -> Vec<&CardStableRefV1> {
+    answers
+        .iter()
+        .map(|answer| match answer {
+            ActionSemanticV1::ChooseEffectTarget { source, .. } => source,
+            other => panic!("unexpected answer {other:?}"),
+        })
+        .collect()
+}
+
+/// Both answers name Crypt Rats as the permanent that they were when the
+/// ability was activated. So the opponent doesn't learn from them where the
+/// Rats are now.
+#[test]
+fn issue1777_hallow_answers_do_not_tell_where_the_source_went() {
+    for active in SEATS {
+        let [in_hand, in_library] = [Zone::Hand, Zone::Library].map(|zone| {
+            let (mut state, rats, permanent) = waiting_rats(active);
+            rats_go_to(&mut state, active, rats, zone);
+            let asked = prevention_choices(&mut state, active);
+            let players: Vec<PlayerId> = asked.iter().map(|(player, _)| *player).collect();
+            assert_eq!(players, [active, active.opponent()], "{zone:?}");
+            for (player, answers) in &asked {
+                assert_eq!(
+                    sources(answers),
+                    [&permanent, &permanent],
+                    "{player:?}, {zone:?}"
+                );
+            }
+            asked
+        });
+        assert_eq!(in_hand, in_library, "{active:?}");
+    }
+}
+
+/// While Crypt Rats are still on the battlefield, the answers name them there.
+#[test]
+fn issue1777_hallow_answers_name_a_source_that_stayed() {
+    for active in SEATS {
+        let (mut state, _, permanent) = waiting_rats(active);
+        let asked = prevention_choices(&mut state, active);
+        assert!(!asked.is_empty());
+        for (player, answers) in &asked {
+            assert_eq!(sources(answers), [&permanent, &permanent], "{player:?}");
         }
     }
 }
