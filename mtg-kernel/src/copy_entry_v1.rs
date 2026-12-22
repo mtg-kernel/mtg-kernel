@@ -3405,7 +3405,11 @@ fn authenticated_mods_for_link(
             }
             return None;
         }
-        return Some(C8bCopyModsV1::default());
+        // Another token copy has no receipt of the haste it copied either.
+        return Some(C8bCopyModsV1 {
+            added_haste: crate::standard_cards_v1::has_had_reflection_token(state),
+            ..Default::default()
+        });
     }
 
     // Noncast Phyrexian Metamorph donor: exact inherited values + added_artifact.
@@ -3459,11 +3463,7 @@ fn authenticated_mods_for_link(
         }
     }
 
-    // A token copy without a `TokenCopyCreated` receipt has none of it either.
-    Some(C8bCopyModsV1 {
-        added_haste: live.v4.is_token && crate::standard_cards_v1::has_had_reflection_token(state),
-        ..Default::default()
-    })
+    Some(C8bCopyModsV1::default())
 }
 
 /// Whether a copy with the saved `mods` can have copied a permanent with

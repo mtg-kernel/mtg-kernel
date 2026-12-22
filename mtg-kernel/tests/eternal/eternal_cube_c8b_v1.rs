@@ -5769,8 +5769,15 @@ fn cube_copies_reflection_token_that_enters_as_a_copy_has_no_haste() {
         let before = state.players[actor.index()].battlefield.clone();
         pool(&mut state, actor, &[], 1);
         activate(&mut state, fable, 0, &[Target::Object(image)]);
-        // The first option copies nothing, the next one the Elves.
-        settle_option(&mut state, u16::from(copier.is_some()));
+        // The first option copies nothing. Saheeli's Servo comes before the
+        // Elves.
+        let mut creatures = [P0, P1]
+            .map(|seat| state.players[seat.index()].battlefield.clone())
+            .concat();
+        creatures.retain(|&object| has_type(&state, object, CardType::Creature));
+        let at = creatures.iter().position(|&object| object == elves);
+        let option = u16::try_from(at.unwrap() + 1).unwrap();
+        settle_option(&mut state, copier.map_or(0, |_| option));
         let mut created = state.players[actor.index()].battlefield.clone();
         created.retain(|object| !before.contains(object));
         assert_eq!(created.len(), 1);
