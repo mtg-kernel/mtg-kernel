@@ -102,10 +102,10 @@ fn issue1342_survey_play_incomplete_cards() {
             &flat_v9_policy(),
             &game(0, json!({})),
             bolt(0),
-            |stage, time, _, session| {
+            |stage, time, live| {
                 assert!((stage, time) != ("score", 1), "made up");
                 if (stage, time) == ("menu", 2) {
-                    session.alter_current_v9(|_, rows| {
+                    live.session.alter_current_v9(|_, rows| {
                         let ActionSemanticV1::CastSpell { source, .. } = &mut rows[0].semantic
                         else {
                             panic!("the first action is not a spell");
@@ -123,9 +123,7 @@ fn issue1342_survey_play_incomplete_cards() {
     }
 
     // The menu was read, and then what the player sees of it was not.
-    let episode = game(0, json!({})).episode;
-    let decks = episode.configurations().unwrap();
-    let session = episode_session_v1(&episode, &decks).unwrap();
+    let session = session(&game(0, json!({})));
     let session = session.rebuilt_with_state_v1(bolt(0).unwrap(), &Default::default());
     let FastActorResponseV1::Decision(decision) = session.current_response() else {
         panic!("no open decision");

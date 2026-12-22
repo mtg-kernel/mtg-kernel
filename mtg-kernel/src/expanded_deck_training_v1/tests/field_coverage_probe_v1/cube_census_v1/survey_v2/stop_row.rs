@@ -104,6 +104,19 @@ impl Open {
         self.menu.as_array().map(Vec::len)
     }
 
+    /// `shown` is null, or another form of as many actions.
+    pub(super) fn shown_fits(&self) -> bool {
+        let length = self.shown.as_array().map(Vec::len);
+        self.shown.is_null() || (length == self.width() && self.shown != self.menu)
+    }
+
+    /// Section 7.4: every action of the menu is one of a London opening.
+    pub(super) fn in_opening(&self) -> bool {
+        let kinds = ["choose_london_mulligan", "choose_london_bottom"];
+        let mut menu = self.menu.as_array().into_iter().flatten();
+        menu.all(|action| kinds.iter().any(|kind| action["action_kind"] == *kind))
+    }
+
     pub(super) fn choices(&self) -> Value {
         json!({"drawn": self.drawn, "submitted": self.submitted, "confirmed": self.confirmed})
     }
