@@ -1100,9 +1100,9 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
         if let Some(end) = span.end {
             if !end.split
                 || end.from != Zone::Stack
-                || !projection
+                || projection
                     .current_span(parent)
-                    .is_some_and(|s| s.start_item == end.item)
+                    .is_none_or(|s| s.start_item != end.item)
                 || !is_public(state.objects.get(parent).zone)
             {
                 continue;
