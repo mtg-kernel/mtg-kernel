@@ -22,7 +22,8 @@ const VIEWERS: [Viewer; 3] = [
     ("new_pauper_v4", HumanDecisionProjectorV1::new_pauper_v4),
 ];
 
-/// The second card of the human's library. No question may name it.
+/// A card in the human's library that they haven't seen. No question may name
+/// it.
 const HIDDEN: &str = "Fireblast";
 
 /// A game in which `me` is asked, and both players' views of it.
@@ -99,29 +100,6 @@ impl Table {
         assert!(prompt.actions.iter().any(|a| a.label == "Pass priority"));
     }
 
-    /// Both players pass until someone has to decide something else.
-    #[cfg(feature = "eternal-fixtures")]
-    fn pass_to_a_question(&mut self) {
-        for _ in 0..8 {
-            let decision = self.decision();
-            let viewer = if decision.acting_player == PlayerSeatV1::from(self.me) {
-                &mut self.mine
-            } else {
-                &mut self.theirs
-            };
-            let prompt = viewer.project_current(&self.session, decision).unwrap();
-            let Some(pass) = prompt.actions.iter().find(|a| a.label == "Pass priority") else {
-                return;
-            };
-            let request = HumanActionRequestV1 {
-                prompt_seq: prompt.prompt_seq,
-                action_index: pass.action_index,
-            };
-            viewer.submit(&mut self.session, request).unwrap();
-        }
-        panic!("no question");
-    }
-
     fn zone(&self, card: ObjectId) -> Zone {
         self.state().objects.get(card).zone
     }
@@ -179,7 +157,7 @@ fn to_the_question(state: &mut GameState, target: Option<ObjectId>) {
 }
 
 /// Runs `check` with every viewer and both answers, in the game as it was
-/// played and after saving and loading it at the question.
+/// played and after saving and loading it at the first question.
 fn everywhere(state: &GameState, me: PlayerId, check: impl Fn(Table, bool)) {
     let saved = serde_json::to_vec(state).unwrap();
     let reloaded: GameState = serde_json::from_slice(&saved).unwrap();
@@ -256,7 +234,8 @@ fn issue1775_cleansing_wildfire_asks_the_lands_controller_about_the_search() {
 
 /// `me` draws `card` as the first card of their turn, and is asked about its
 /// miracle. Returns the game, the card and an untapped Plains. The second
-/// Mountain can pay generic mana.
+/// Mountain can pay generic mana. A session passes priority for both players in
+/// the draw step, so what waits on the stack resolves before the next question.
 #[cfg(feature = "eternal-fixtures")]
 fn first_draw(me: PlayerId, card: &str) -> (GameState, ObjectId, ObjectId) {
     let mut state = game(me.opponent(), me, &[card, HIDDEN]);
@@ -275,7 +254,7 @@ const KEEP: &str = "Keep Terminus hidden in your hand";
 
 /// Miracle: "You may reveal this card from your hand as you draw it if it's
 /// the first card you've drawn this turn" (702.94a). The opponent learns the
-/// card from a reveal.
+/// card from a reveal. The question about the cost comes next.
 #[cfg(feature = "eternal-fixtures")]
 #[test]
 fn issue1775_a_miracle_asks_whether_to_reveal_the_drawn_card() {
@@ -287,12 +266,17 @@ fn issue1775_a_miracle_asks_whether_to_reveal_the_drawn_card() {
             table.choose(|label| label == if yes { REVEAL } else { KEEP });
             assert_eq!(table.opponent_sees("Terminus"), yes);
             assert_eq!(table.zone(terminus), Zone::Hand);
-            table.goes_on();
+            if yes {
+                table.asks(["Do not cast Terminus", "Pay {W} to cast Terminus"]);
+            } else {
+                table.goes_on();
+            }
         });
     }
 }
 
-/// The same question comes while a spell that draws the card still resolves.
+/// The same question comes in a main phase, once a spell has drawn the card.
+/// The player has no white mana, so the reveal leads to no second question.
 #[cfg(feature = "eternal-fixtures")]
 #[test]
 fn issue1775_a_spell_that_draws_a_miracle_card_asks_too() {
@@ -315,34 +299,34 @@ fn issue1775_a_spell_that_draws_a_miracle_card_asks_too() {
     }
 }
 
-/// The reveal leads to a second question, when the miracle's trigger
-/// resolves: "you may cast it by paying [cost] rather than its mana cost"
-/// (702.94a).
+/// The second question comes when the miracle's trigger resolves: "you may cast
+/// it by paying [cost] rather than its mana cost" (702.94a). The spell then
+/// resolves in the same step.
 #[cfg(feature = "eternal-fixtures")]
 #[test]
 fn issue1775_a_revealed_miracle_asks_for_its_cost() {
     for me in SEATS {
-        for (name, cost) in [
-            ("Terminus", "{W}"),
-            ("Triumph of Saint Katherine", "{1}{W}"),
+        for (name, cost, resolved) in [
+            ("Terminus", "{W}", Zone::Graveyard),
+            ("Triumph of Saint Katherine", "{1}{W}", Zone::Battlefield),
         ] {
             let pay = format!("Pay {cost} to cast {name}");
             let decline = format!("Do not cast {name}");
-            let (state, card, plains) = first_draw(me, name);
+            let (mut state, card, plains) = first_draw(me, name);
+            let reveal = Action::ChooseEffectOption(1);
+            engine::issue_and_step_for_test(&mut state, reveal).unwrap();
+            to_the_question(&mut state, None);
+            assert_eq!(state.step, Step::Draw);
             everywhere(&state, me, |mut table, yes| {
-                table.choose(|label| label == format!("Reveal {name} for its miracle"));
-                table.pass_to_a_question();
                 table.asks([&decline, &pay]);
                 table.choose(|label| label == if yes { &pay } else { &decline });
                 // The game may still ask which card to cast, which can only
                 // be this one.
-                for _ in 0..2 {
-                    if yes && table.zone(card) != Zone::Stack {
-                        assert_eq!(table.prompt().actions.len(), 1);
-                        table.choose(|label| label.contains(name));
-                    }
+                if yes && table.zone(card) == Zone::Hand {
+                    assert_eq!(table.prompt().actions.len(), 1);
+                    table.choose(|label| label.contains(name));
                 }
-                let zone = if yes { Zone::Stack } else { Zone::Hand };
+                let zone = if yes { resolved } else { Zone::Hand };
                 assert_eq!(table.zone(card), zone);
                 assert_eq!(table.state().objects.get(plains).tapped, yes);
                 table.goes_on();
