@@ -1129,6 +1129,10 @@ fn producer_copies_export_through_damage() {
     }
 }
 
+#[cfg(feature = "eternal-fixtures")]
+#[path = "producer_receipt_tests.rs"]
+mod producer_receipts;
+
 /// Copies and tokens whose original has moved on, or that are gone
 /// themselves.
 #[cfg(feature = "eternal-fixtures")]
@@ -5047,10 +5051,10 @@ mod copied_permanent {
 
     const AEGIS: &str = "Assimilation Aegis";
     const SAHEELI: &str = "Saheeli, Sublime Artificer";
-    const BOTH: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+    pub(super) const BOTH: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
     const BLUE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 1)];
     const TWO: [(ManaColor, u8); 1] = [(ManaColor::C, 2)];
-    const THREE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 2)];
+    pub(super) const THREE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 2)];
 
     /// What makes the copy.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5087,7 +5091,7 @@ mod copied_permanent {
         card_id_by_name(name).unwrap()
     }
 
-    fn shown(state: &GameState, id: ObjectId) -> &'static str {
+    pub(super) fn shown(state: &GameState, id: ObjectId) -> &'static str {
         CARD_DEFS[usize::from(state.objects.get(id).card_def)].name
     }
 
@@ -5212,7 +5216,7 @@ mod copied_permanent {
 
     /// Passes, never attacks, keeps triggers in their order, and takes the
     /// first of `picks` that a choice offers, or nothing.
-    fn reply(decision: &Decision, picks: &[ObjectId]) -> Action {
+    pub(super) fn reply(decision: &Decision, picks: &[ObjectId]) -> Action {
         let pick = |legal: &[Target]| {
             picks
                 .iter()
@@ -5240,7 +5244,11 @@ mod copied_permanent {
 
     /// Replies until a player has priority and `done` holds. Each Pithing
     /// Needle names itself, so that it stops no ability.
-    fn reply_until(state: &mut GameState, picks: &[ObjectId], done: impl Fn(&GameState) -> bool) {
+    pub(super) fn reply_until(
+        state: &mut GameState,
+        picks: &[ObjectId],
+        done: impl Fn(&GameState) -> bool,
+    ) {
         for _ in 0..200 {
             let decision = advance_until_decision(state);
             if matches!(decision, Decision::CastSpellOrPass { .. }) && done(state) {
@@ -5261,7 +5269,7 @@ mod copied_permanent {
         panic!("the game never got there");
     }
 
-    fn settle(state: &mut GameState, picks: &[ObjectId]) {
+    pub(super) fn settle(state: &mut GameState, picks: &[ObjectId]) {
         reply_until(state, picks, |state| state.stack.is_empty());
     }
 
@@ -5342,7 +5350,7 @@ mod copied_permanent {
     /// `me` casts `name`, which is free. The game keeps the payment for the
     /// last spell that was cast. While that names a card that went back to the
     /// hand, the opponent's exports refuse, copy or not.
-    fn cast_free(state: &mut GameState, me: PlayerId, name: &str) {
+    pub(super) fn cast_free(state: &mut GameState, me: PlayerId, name: &str) {
         let spell = in_hand(state, me, name);
         cast(state, me, spell, &[], &[]);
     }
@@ -5496,7 +5504,7 @@ mod copied_permanent {
     }
 
     /// The number that an export gives `object`, if it shows it.
-    fn number(out: &InfosetV1, object: ObjectId) -> Option<ObjectId> {
+    pub(super) fn number(out: &InfosetV1, object: ObjectId) -> Option<ObjectId> {
         let n = out.tracked_natives.iter().position(|&id| id == object)? as u32;
         let at = out.handles.iter().position(|h| *h == HandleV1::C { n })?;
         Some(ObjectId(at as u32))
