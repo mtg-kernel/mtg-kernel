@@ -760,7 +760,7 @@ fn issue1621_a_face_down_permanent_pays_a_bargain_under_the_lattice() {
 
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
-fn issue1621_a_face_down_creature_can_be_blighted() {
+fn issue1621_popular_a_face_down_creature_can_be_blighted() {
     for player in [P0, P1] {
         for name in HIDDEN_CARDS {
             let (mut state, hidden) = manifested(player, name);
@@ -801,7 +801,7 @@ fn halts(mut state: GameState) -> bool {
 /// animated land survives it. Neither has to be a creature any more then.
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
-fn issue1621_a_blighted_creature_may_be_a_land_or_already_dead() {
+fn issue1621_popular_a_blighted_creature_may_be_a_land_or_already_dead() {
     for player in [P0, P1] {
         for land in [true, false] {
             let mut state = main_phase_of(player);
