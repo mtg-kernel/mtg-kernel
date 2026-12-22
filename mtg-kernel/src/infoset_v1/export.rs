@@ -906,7 +906,8 @@ fn live_storm_markers_v1(
 /// Both records come before the cast marker that starts the spell's span, and
 /// the usual rule links neither. Link those two records of that one cast, for
 /// as long as the span lasts. An earlier cast of the same card and a card
-/// that has left the stack get no link.
+/// that has left the stack get no link. Version 1 links nothing here and
+/// refuses the waiting spell.
 fn live_life_payments_v1(
     state: &GameState,
     projection: &ProjectionV1,
@@ -1290,6 +1291,14 @@ fn export_versioned(
                 ));
             }
         }
+    } else if let Some(field) = copy_record_field_v1(state) {
+        // Version 1 never had a rule for a copy on a permanent. It refuses
+        // before any check that reads a name, so that the refusal does not
+        // depend on a card the viewer can't see.
+        return Err(refuse(
+            RefusalCodeV1::R2,
+            format!("an unregistered tuple holds an object and numbers under `{field}`"),
+        ));
     }
     if state
         .objects
@@ -2211,7 +2220,11 @@ fn export_versioned(
             })
     };
     let storm_markers = live_storm_markers_v1(state, &projection)?;
-    let life_payments = live_life_payments_v1(state, &projection);
+    let life_payments = if visibility_v2 {
+        live_life_payments_v1(state, &projection)
+    } else {
+        BTreeSet::new()
+    };
     // Amendment 43.5's tombstones are `H:<e>:<k>`: e numbers past every
     // event and history-like record, k counts them in walk order.
     let paid_e = (state.engine.event_history.len() + record_count_v1(&tagged)) as u32;
@@ -2278,11 +2291,13 @@ fn export_versioned(
                         // The cast makes a spell that cost X life public right
                         // after its payment. As in the cast receipt, a viewer
                         // who had not seen the card gets an unnamed tombstone.
-                        let paid_life = matches!(
-                            &state.engine.event_history[e],
-                            crate::event::CommittedEvent::CastLifeXPaidV1 { spell, .. }
-                                if *spell == o
-                        );
+                        // Version 1 keeps refusing.
+                        let paid_life = visibility_v2
+                            && matches!(
+                                &state.engine.event_history[e],
+                                crate::event::CommittedEvent::CastLifeXPaidV1 { spell, .. }
+                                    if *spell == o
+                            );
                         if !event_kind_ok(e) && !seen && !paid_life {
                             return Err(refuse(
                                 RefusalCodeV1::R2,
@@ -3110,13 +3125,25 @@ const HISTORY_RECORDS_V1: &[&str] = &[
 /// otherwise live. They stay when it leaves, so they are history-like too.
 /// So do the last two, the colors of mana spent on a Phyrexian Metamorph (it
 /// may copy a sunburst artifact) and on Engineered Explosives or a copy of
-/// it. A game without a copy keeps those two live.
+/// it. A game without a copy keeps those two live. Version 1 refuses a game
+/// with a copy.
 const COPY_RECORDS_V1: [(&str, &str); 4] = [
     ("/standard_v1/copied_card_defs", "copied_card_defs"),
     ("/eternal_v1/e7a/stage_hosts", "stage_hosts"),
     ("/eternal_v1/lurrus/colors_spent", "colors_spent"),
     ("/eternal_v1/s1b/explosives", "explosives"),
 ];
+
+/// The field that holds the first copy on a permanent, if the game has one.
+fn copy_record_field_v1(state: &GameState) -> Option<&'static str> {
+    let mut copies = state.standard_v1.as_ref()?.saved_copy_printings_v1();
+    let (_, aegis, _) = copies.next()?;
+    Some(if aegis.is_some() {
+        "aegis"
+    } else {
+        "copied_card_defs"
+    })
+}
 
 /// The events in `event_log`, by their place, that made a permanent which is
 /// still on the battlefield. The engine hasn't read this log yet: Phantasmal
@@ -3146,7 +3173,7 @@ fn rewrite_state(
     ts: &mut dyn FnMut(u64) -> Option<u64>,
 ) -> Result<(), ExportErrorV1> {
     let copy_record = ClassV1::Record(copy_record_v1(tagged));
-    let copied = tagged.pointer(COPY_RECORDS_V1[0].0).is_some();
+    let copied = copy_record_field_v1(state).is_some();
     let copies = COPY_RECORDS_V1
         .map(|(path, _)| tagged.pointer_mut(path).filter(|_| copied).map(Value::take));
     // Both players see such a permanent, so the entry names it as it is now.

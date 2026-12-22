@@ -782,13 +782,29 @@ fn refuse_altered(
 /// after a payload round trip, and in Eternal builds from renumbered exports.
 /// Each time both players must see the same result.
 pub(super) fn check(native: &GameState, lists: &[Vec<u16>; 2], label: &str, next: Next) {
+    check_exports(native, lists, label, next, |_, _| true);
+}
+
+/// As [`check`], for the exports that `wanted` picks by mode and viewer.
+pub(super) fn check_exports(
+    native: &GameState,
+    lists: &[Vec<u16>; 2],
+    label: &str,
+    next: Next,
+    wanted: impl Fn(&str, PlayerId) -> bool,
+) {
     let template = import_template();
     let mut original =
         FastActorSessionV1::import_infoset_with_surface_v1(&template, native.clone(), 0, None);
     play(&mut original, next, label);
     let expected = public_outcome(original.game_state());
+    #[cfg(feature = "eternal-fixtures")]
+    let mut renumbered = [false; 2];
     for (mode, export) in EXPORT_MODES {
         for viewer in [PlayerId::P0, PlayerId::P1] {
+            if !wanted(mode, viewer) {
+                continue;
+            }
             let at = format!("{label}, {mode}, {viewer:?}");
             let out = export(&token_input(native, viewer, lists))
                 .unwrap_or_else(|e| panic!("{at}: {e:?}"));
@@ -829,9 +845,10 @@ pub(super) fn check(native: &GameState, lists: &[Vec<u16>; 2], label: &str, next
                 );
             }
             // The native observation journal is serde-skipped. Rebuild the
-            // canonical game after export, with all archived references.
+            // canonical game after each viewer's first export, with all
+            // archived references.
             #[cfg(feature = "eternal-fixtures")]
-            if mode == "v1" {
+            if !std::mem::replace(&mut renumbered[viewer.index()], true) {
                 use crate::flat_policy_v6::tests::action_coverage::{
                     relabeled_state_v1, renumbering_v1,
                 };
@@ -2140,20 +2157,44 @@ mod life_payment {
         }
     }
 
+    /// Version 1 has no rule for a life payment. It refuses a viewer who had
+    /// not seen the card, and while the spell waits everybody else as well.
+    const V1_HIDDEN: &str = "a CastLifeXPaidV1 event names a hidden object";
+    const V1_WAITING: &str = "the export's stack continuation does not authenticate: \
+         spell X disagrees with its additional life payment";
+
     /// `check`, and what each payment names in every export: the spell, while
     /// that cast waits on the stack. Later it names a placeholder, which
     /// shows the card only to the viewers in `knew`. The rest of the payment
     /// is unchanged, and the receipt of the same cast shows both players the
-    /// card.
+    /// card. Version 1 exports only a resolved spell, to the viewers in `knew`.
     fn check_payments(state: &GameState, lists: &[Vec<u16>; 2], label: &str, knew: &[PlayerId]) {
-        let next = if state.stack.is_empty() {
+        let resolved = state.stack.is_empty();
+        let next = if resolved {
             Next::Priority
         } else {
             Next::Settle
         };
-        check(state, lists, label, next);
+        let exports =
+            |mode: &str, viewer: PlayerId| mode != "v1" || (resolved && knew.contains(&viewer));
+        for viewer in [PlayerId::P0, PlayerId::P1] {
+            if !exports("v1", viewer) {
+                let detail = if knew.contains(&viewer) {
+                    V1_WAITING
+                } else {
+                    V1_HIDDEN
+                };
+                let result = export_v1_default(&token_input(state, viewer, lists));
+                let at = format!("{label}, v1, {viewer:?}");
+                assert_export_refused(result, RefusalCodeV1::R2, detail, &at);
+            }
+        }
+        check_exports(state, lists, label, next, exports);
         for (mode, export) in EXPORT_MODES {
             for viewer in [PlayerId::P0, PlayerId::P1] {
+                if !exports(mode, viewer) {
+                    continue;
+                }
                 let at = format!("{label}, {mode}, {viewer:?}");
                 let out = export(&token_input(state, viewer, lists)).unwrap();
                 let history = &out.state.engine.event_history;
@@ -2204,9 +2245,9 @@ mod life_payment {
     }
 
     /// Each player casts `name` from a hand the other has not seen, for no
-    /// life and for two. Both views export while the spell waits, once it has
-    /// resolved and on the caster's next turn. The exported spell resolves
-    /// with the same X as the real one.
+    /// life and for two. After version 1 both views export while the spell
+    /// waits, once it has resolved and on the caster's next turn. The exported
+    /// spell resolves with the same X as the real one.
     fn check_life_spell(name: &str, mana: &[(ManaColor, u8)]) {
         for me in [PlayerId::P0, PlayerId::P1] {
             for x in [0, 2] {
@@ -2320,7 +2361,7 @@ mod life_payment {
             cast_and_resolve(&mut state, me, goblin, &red);
             let spell = in_hand(&state, me, DELUGE);
             pay_life(&mut state, me, spell, &DELUGE_MANA, 2);
-            for (mode, export) in EXPORT_MODES {
+            for (mode, export) in &EXPORT_MODES[1..] {
                 for viewer in [PlayerId::P0, PlayerId::P1] {
                     let at = format!("caster {me:?}, {mode}, {viewer:?}");
                     let out = export(&token_input(&state, viewer, &lists))
@@ -2338,10 +2379,11 @@ mod life_payment {
         }
     }
 
-    /// Games that look the same to a viewer export the same bytes. The
-    /// opponent does not learn which of two copies the life paid for, how
-    /// often that copy had moved, or whether the caster holds the other. The
-    /// caster learns nothing of the opponent's hand.
+    /// Games that look the same to a viewer export the same bytes, or version
+    /// 1 refuses them in the same words. The opponent does not learn which of
+    /// two copies the life paid for, how often that copy had moved, or whether
+    /// the caster holds the other. The caster learns nothing of the opponent's
+    /// hand.
     #[test]
     fn issue1532_a_life_payment_shows_neither_player_a_hidden_card() {
         let two = [DELUGE, DELUGE, "Swamp", "Mountain", "Lotus Petal"];
@@ -2387,11 +2429,12 @@ mod life_payment {
                     for (mode, export) in EXPORT_MODES {
                         let at = format!("{when}, {mode}, caster {me:?}, viewer {viewer:?}");
                         let bytes = |state: &GameState| {
-                            export(&token_input(state, viewer, &lists))
-                                .unwrap_or_else(|error| panic!("{at}: {error:?}"))
-                                .bytes
+                            export(&token_input(state, viewer, &lists)).map(|out| out.bytes)
                         };
                         let first = bytes(&worlds[0]);
+                        if mode != "v1" {
+                            assert!(first.is_ok(), "{at}: {:?}", first.as_ref().err());
+                        }
                         assert!(
                             worlds[1..].iter().all(|state| bytes(state) == first),
                             "{at} saw a hidden card"
@@ -2404,7 +2447,8 @@ mod life_payment {
 
     /// Reckless Impulse shows both players the card before it is cast. Its
     /// payment names the card to both of them once the spell has resolved, as
-    /// it did before #1532. The spell also exports while it waits.
+    /// it did before #1532. After version 1 the spell also exports while it
+    /// waits.
     #[test]
     fn issue1532_a_card_shown_before_its_cast_keeps_its_export() {
         let both = [PlayerId::P0, PlayerId::P1];
@@ -2482,11 +2526,12 @@ mod life_payment {
     }
 
     /// Two games differ only in which creature the caster has face down. The
-    /// opponent may not look at it. Every export after v1 refuses both games
-    /// in the same words, before the life payment, while the spell waits and
-    /// after it has resolved.
+    /// opponent may not look at it. Every export after version 1 refuses both
+    /// games in the same words, before the life payment, while the spell waits
+    /// and after it has resolved. Version 1 shows such a creature. It refuses
+    /// both games in the same words once the life is paid.
     #[test]
-    fn issue1532_a_face_down_creature_keeps_the_newer_exports_closed() {
+    fn issue1532_a_paid_life_shows_no_face_down_creature() {
         let morphs = ["Exalted Angel", "Birchlore Rangers"];
         for me in [PlayerId::P0, PlayerId::P1] {
             let lists = decks(
@@ -2514,11 +2559,16 @@ mod life_payment {
                     } else {
                         pass_until_stack_empty(state);
                     }
-                    for (mode, export) in &EXPORT_MODES[1..] {
+                    for (mode, export) in EXPORT_MODES {
+                        let detail = match mode {
+                            "v1" if when == "before the cast" => continue,
+                            "v1" => V1_HIDDEN,
+                            _ => "active face-down object is not representable in infoset v2",
+                        };
                         assert_export_refused(
                             export(&token_input(state, me.opponent(), &lists)),
                             RefusalCodeV1::R2,
-                            "active face-down object is not representable in infoset v2",
+                            detail,
                             &format!("{when}, {mode}, caster {me:?}"),
                         );
                     }
@@ -2608,6 +2658,85 @@ mod copied_permanent {
     fn put(state: &mut GameState, object: ObjectId, zone: Zone) {
         propose_and_commit(state, ProposedEvent::zone_change(object, zone));
         assert_eq!(state.objects.get(object).zone, zone);
+    }
+
+    /// The exports that know what a copy on a permanent is. Version 1 doesn't,
+    /// so it refuses every game with the record of one, for both viewers and
+    /// always in the same words.
+    fn modes(
+        state: &GameState,
+        lists: &[Vec<u16>; 2],
+        label: &str,
+    ) -> &'static [(&'static str, ExportModeV1)] {
+        const ALL: &[(&str, ExportModeV1)] = &EXPORT_MODES;
+        let saved = serde_json::to_value(state).unwrap();
+        let field = if saved.pointer("/standard_v1/aegis_copies").is_some() {
+            "aegis"
+        } else if saved.pointer("/standard_v1/copied_card_defs").is_some() {
+            "copied_card_defs"
+        } else {
+            return ALL;
+        };
+        for viewer in BOTH {
+            assert_export_refused(
+                export_v1_default(&token_input(state, viewer, lists)),
+                RefusalCodeV1::R2,
+                &format!("an unregistered tuple holds an object and numbers under `{field}`"),
+                &format!("{label}, v1, {viewer:?}"),
+            );
+        }
+        &ALL[1..]
+    }
+
+    /// The shared check, for the exports in [`modes`].
+    fn check(state: &GameState, lists: &[Vec<u16>; 2], label: &str, next: Next) {
+        let known = modes(state, lists, label);
+        check_exports(state, lists, label, next, |mode, _| {
+            known.iter().any(|(name, _)| *name == mode)
+        });
+    }
+
+    /// `games` look the same to `viewer`, so each export in [`modes`] has the
+    /// same bytes for all of them.
+    fn check_alike(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
+        let mut first = Vec::new();
+        for (index, game) in games.iter().enumerate() {
+            for (position, &(mode, export)) in modes(game, lists, label).iter().enumerate() {
+                let at = format!("{label}, {mode}, {viewer:?}");
+                let out = export(&token_input(game, viewer, lists));
+                let bytes = out.unwrap_or_else(|error| panic!("{at}: {error:?}")).bytes;
+                if index == 0 {
+                    first.push(bytes);
+                } else {
+                    let same = bytes == first[position];
+                    assert!(same, "{at} can tell game {index} from game 0");
+                }
+            }
+        }
+    }
+
+    /// `state` as it is, and every export of it in [`modes`] as a loaded game.
+    /// Each comes with the numbers that `objects` have there.
+    fn with_loaded_games<const N: usize>(
+        state: &GameState,
+        lists: &[Vec<u16>; 2],
+        label: &str,
+        objects: [ObjectId; N],
+    ) -> Vec<(String, GameState, [ObjectId; N])> {
+        let template = import_template();
+        let mut games = vec![(label.to_string(), state.clone(), objects)];
+        for &(mode, export) in modes(state, lists, label) {
+            for viewer in BOTH {
+                let at = format!("{label}, {mode}, {viewer:?}");
+                let out = export(&token_input(state, viewer, lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                let payload = PayloadV1::new(&out, &template, viewer, 0).expect("fresh surface");
+                let loaded = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
+                let numbers = objects.map(|object| number(&out, object).unwrap());
+                games.push((at, loaded.game_state().clone(), numbers));
+            }
+        }
+        games
     }
 
     /// Passes, never attacks, keeps triggers in their order, and takes the
@@ -2893,7 +3022,7 @@ mod copied_permanent {
         reloaded.reveal_meaning_v3 = state.reveal_meaning_v3.clone();
         let rows = copied_cards(state);
         assert!(!rows.is_empty(), "{label}");
-        for (mode, export) in EXPORT_MODES {
+        for &(mode, export) in modes(state, lists, label) {
             for viewer in BOTH {
                 let at = format!("{label}, {mode}, {viewer:?}");
                 let out = export(&token_input(state, viewer, lists)).unwrap();
@@ -2962,7 +3091,7 @@ mod copied_permanent {
             let Positions { games, lists, copy } = copy_positions(by, me, strixes);
             let mut refused = Vec::new();
             for (label, state) in &games {
-                for (mode, export) in EXPORT_MODES {
+                for &(mode, export) in modes(state, &lists, label) {
                     for viewer in BOTH {
                         if let Err(error) = export(&token_input(state, viewer, &lists)) {
                             refused.push(format!("{label}, {mode}, {viewer:?}: {error:?}"));
@@ -2977,11 +3106,7 @@ mod copied_permanent {
             );
             for (label, state) in &games {
                 let at = format!("{by:?}, {me:?}, {label}");
-                // Until #1534 is fixed, Absorbing Man triggers in every zone in
-                // his controller's main phase, also as a placeholder. So the
-                // check of his copy stops before that phase.
-                let turns = if by == By::AbsorbingMan { 1 } else { 2 };
-                check(state, &lists, &at, Next::Turns(turns));
+                check(state, &lists, &at, Next::Turns(2));
                 check_records(state, &lists, &at, copy, def(by.cards()[0]));
             }
         }
@@ -3040,7 +3165,7 @@ mod copied_permanent {
         let mut original =
             FastActorSessionV1::import_infoset_with_surface_v1(&template, state.clone(), 0, None);
         play(&mut original, Next::Settle, label);
-        for (mode, export) in EXPORT_MODES {
+        for &(mode, export) in modes(state, lists, label) {
             for viewer in BOTH {
                 let at = format!("{label}, {mode}, {viewer:?}");
                 let result = export(&token_input(state, viewer, lists));
@@ -3157,20 +3282,25 @@ mod copied_permanent {
     }
 
     /// Thespian's Stage is a copy of Great Furnace and uses the ability it
-    /// kept. That ability stays valid after the Stage went back to its hand.
+    /// kept to copy another land. That ability stays valid after the Stage
+    /// went back to its hand. A Stage that is still there shows the new land.
     #[test]
     fn issue1560_the_kept_ability_of_a_departed_stage_exports_and_resolves() {
         for me in BOTH {
             let [own, furnace] = By::Stage.cards();
-            let (mut state, lists) = deal(me, &[own], &["Lightning Bolt", furnace]);
-            let furnace = in_hand(&state, me.opponent(), furnace);
-            put(&mut state, furnace, Zone::Battlefield);
+            let theirs = ["Lightning Bolt", furnace, "Strip Mine"];
+            let (mut state, lists) = deal(me, &[own], &theirs);
+            let [furnace, second] =
+                [furnace, theirs[2]].map(|name| in_hand(&state, me.opponent(), name));
+            for land in [furnace, second] {
+                put(&mut state, land, Zone::Battlefield);
+            }
             let stage = in_hand(&state, me, own);
             play_copy(&mut state, me, stage, furnace);
             pass_turns(&mut state, 2, &[]);
             float(&mut state, me, &TWO);
             act(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
-            act(&mut state, Action::ChooseTarget(Target::Object(furnace))).unwrap();
+            act(&mut state, Action::ChooseTarget(Target::Object(second))).unwrap();
             advance_until_decision(&mut state);
             for zone in [Zone::Battlefield, Zone::Graveyard, Zone::Hand] {
                 let mut left = state.clone();
@@ -3179,7 +3309,13 @@ mod copied_permanent {
                 }
                 let label = format!("the kept ability waits, {zone:?}");
                 let after = check_waiting(left, &lists, &label, me, stage);
+                let now = if zone == Zone::Battlefield {
+                    theirs[2]
+                } else {
+                    own
+                };
                 assert_eq!(after.objects.get(stage).zone, zone);
+                assert_eq!(shown(&after, stage), now, "{label}");
             }
         }
     }
@@ -3360,22 +3496,10 @@ mod copied_permanent {
                     world(&both, &others, false, false),
                 ];
                 for (viewer, worlds) in [(me.opponent(), same_to_opponent), (me, same_to_me)] {
-                    for (position, (when, first)) in worlds[0].iter().enumerate() {
-                        for (mode, export) in EXPORT_MODES {
-                            let at = format!("{by:?}, {when}, {mode}, owner {me:?}, {viewer:?}");
-                            let bytes = |state: &GameState| {
-                                export(&token_input(state, viewer, &lists))
-                                    .unwrap_or_else(|error| panic!("{at}: {error:?}"))
-                                    .bytes
-                            };
-                            let first = bytes(first);
-                            for (index, world) in worlds.iter().enumerate() {
-                                assert!(
-                                    bytes(&world[position].1) == first,
-                                    "{at} can tell game {index} from game 0"
-                                );
-                            }
-                        }
+                    for (position, (when, _)) in worlds[0].iter().enumerate() {
+                        let games: Vec<_> = worlds.iter().map(|world| &world[position].1).collect();
+                        let label = format!("{by:?}, {when}, owner {me:?}");
+                        check_alike(&games, &lists, viewer, &label);
                     }
                 }
             }
@@ -3452,9 +3576,11 @@ mod copied_permanent {
                 } else {
                     vec![me.opponent()]
                 };
+                let label = format!("{left:?}, owner {me:?}");
+                let [modes, _] = games.each_ref().map(|game| modes(game, &lists, &label));
                 for viewer in viewers {
-                    for (mode, export) in EXPORT_MODES {
-                        let at = format!("{left:?}, {mode}, owner {me:?}, {viewer:?}");
+                    for &(mode, export) in modes {
+                        let at = format!("{label}, {mode}, {viewer:?}");
                         let [first, second] = games.each_ref().map(|game| {
                             let out = export(&token_input(game, viewer, &lists));
                             out.map(|out| out.sha256)
@@ -3525,7 +3651,7 @@ mod copied_permanent {
                         me.0
                     ),
                 };
-                for (mode, export) in EXPORT_MODES {
+                for &(mode, export) in modes(&games[0].1, &lists, "no Woodland in the list") {
                     for viewer in BOTH {
                         let result = export(&token_input(&games[0].1, viewer, &lists));
                         let error = result.map(|out| out.sha256).unwrap_err();

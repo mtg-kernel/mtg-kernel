@@ -2806,12 +2806,14 @@ mod redirected_storm {
 /// cannot see it gets no export.
 #[cfg(feature = "eternal-fixtures")]
 mod phased_out_tidebinder {
-    use super::continuation_tests::{check, Next};
-    use super::{copy_game, copy_game_starting, hand_card, token_input, EXPORT_MODES};
+    use super::continuation_tests::{check_exports, Next};
+    use super::{assert_export_refused, copy_game, copy_game_starting, hand_card};
+    use super::{token_input, EXPORT_MODES};
     use crate::card_def::card_id_by_name;
     use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
     use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
     use crate::ids::{ObjectId, PlayerId};
+    use crate::infoset_v1::RefusalCodeV1;
     use crate::mana::ManaColor;
     use crate::state::{GameState, ObjectLinkV4, Target, Zone};
 
@@ -3078,7 +3080,8 @@ mod phased_out_tidebinder {
     /// Both players can export the game before and after Snap (#1532), and it
     /// goes on from each export like the original. An export has the record
     /// of the Tidebinder when the game has it, which is only before Snap, and
-    /// it shows nothing of the cards that its player has not seen.
+    /// it shows nothing of the cards that its player has not seen. Version 1
+    /// keeps the two refusals it always had.
     #[test]
     fn a_returned_bloodletter_adds_no_refusal_while_the_paid_spell_waits() {
         for owner in [P0, P1] {
@@ -3098,10 +3101,22 @@ mod phased_out_tidebinder {
                 let at = format!("{owner:?}'s Bloodletter, {kept} records");
                 let game = &games[0].0;
                 assert_eq!(records(game), kept, "{at}");
-                check(game, &lists, &at, Next::Settle);
-                for viewer in [P0, P1] {
+                check_exports(game, &lists, &at, Next::Settle, |mode, _| mode != "v1");
+                for (viewer, v1_refusal) in [
+                    (
+                        P0,
+                        "the export's stack continuation does not authenticate: \
+                         spell X disagrees with its additional life payment",
+                    ),
+                    (P1, "a CastLifeXPaidV1 event names a hidden object"),
+                ] {
                     for (mode, export) in EXPORT_MODES {
                         let at = format!("{at}, {viewer:?}, {mode}");
+                        if mode == "v1" {
+                            let result = export(&token_input(game, viewer, &lists));
+                            assert_export_refused(result, RefusalCodeV1::R2, v1_refusal, &at);
+                            continue;
+                        }
                         let exported = |game: &GameState| {
                             export(&token_input(game, viewer, &lists))
                                 .unwrap_or_else(|error| panic!("{at}: {error:?}"))
@@ -3119,14 +3134,14 @@ mod phased_out_tidebinder {
 
     /// On their own turn, P1's Bloodletter would double what P0 loses. Only
     /// the record of the Tidebinder explains why P0 lost 1 life. Every export
-    /// keeps it, and an exported game that lacks it is refused.
+    /// after version 1 keeps it, and an exported game that lacks it is refused.
     #[test]
     fn an_export_keeps_the_record_that_explains_the_payment() {
         let (lists, drawn) = covenant_decks(P1);
         let (state, _) = paid_while_bound(&lists, drawn, P1, P1);
         assert_eq!(records(&state), 1);
         for viewer in [P0, P1] {
-            for (mode, export) in EXPORT_MODES {
+            for (mode, export) in &EXPORT_MODES[1..] {
                 let at = format!("{viewer:?}, {mode}");
                 let out = export(&token_input(&state, viewer, &lists))
                     .unwrap_or_else(|error| panic!("{at}: {error:?}"));
