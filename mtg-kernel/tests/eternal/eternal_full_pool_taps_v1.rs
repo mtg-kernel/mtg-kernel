@@ -1279,8 +1279,23 @@ fn issue1661_the_only_plot_beside_a_full_skycloud_expanse_can_be_taken() {
                 if !asks {
                     let passed = &surface.suppressions()[0];
                     assert_eq!(passed.reason, SuppressionReason::NoRealOption, "{label}");
-                    assert_ne!(state.step, Step::Main1, "{label}");
+                    // The mana is gone, and the opponent may play the Island
+                    // they drew for their own turn.
+                    let opponent = player.opponent();
+                    assert_eq!(state.active_player, opponent, "{label}");
+                    let mana = state.players[player.index()].mana_pool;
+                    assert_eq!(mana, [0; 6], "{label}");
                     assert_eq!(state.objects.get(paladin).zone, Zone::Hand, "{label}");
+                    let island = Decision::CastSpellOrPass {
+                        player: opponent,
+                        castable_spells: Vec::new(),
+                        mana_abilities: Vec::new(),
+                        land_drops: state.players[opponent.index()].hand.clone(),
+                        activatable_abilities: Vec::new(),
+                        plot_actions: Vec::new(),
+                    };
+                    assert_eq!(state.players[opponent.index()].hand.len(), 1, "{label}");
+                    assert_eq!(decision, SurfaceDecision::Decision(island), "{label}");
                     continue;
                 }
                 assert_eq!(
