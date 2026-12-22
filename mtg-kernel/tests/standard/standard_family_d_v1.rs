@@ -2134,6 +2134,68 @@ fn make_disappear_casualty_can_sacrifice_a_transformed_incubator() {
     assert_eq!(state.stack[2].targets, vec![Target::Object(burst)]);
 }
 
+/// P0's Mishra's Foundry as an artifact creature until end of turn.
+fn animated_foundry(state: &mut GameState) -> ObjectId {
+    let foundry = put(state, PlayerId::P0, "Mishra's Foundry", Zone::Battlefield);
+    add_mana(state, PlayerId::P0, &[], 2);
+    next(state);
+    crate::issue_v1::step(state, Action::ActivateAbility(foundry, 0)).unwrap();
+    settled(state);
+    assert_eq!(power_toughness(state, foundry), (2, 2));
+    foundry
+}
+
+#[test]
+fn issue1621_an_animated_land_pays_for_casualty() {
+    let mut state = ready();
+    let foundry = animated_foundry(&mut state);
+    let burst = make_disappear_a_burn_with(&mut state, true);
+    assert_eq!(state.objects.get(foundry).zone, Zone::Graveyard);
+    let reloaded = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    for mut state in [state, reloaded] {
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseEffectTargets { .. })
+        ));
+        crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
+        next(&mut state);
+        assert!(state.stack[2].is_copy);
+        assert_eq!(state.stack[2].targets, vec![Target::Object(burst)]);
+    }
+}
+
+#[test]
+fn issue1621_an_animated_land_pays_for_bargain() {
+    let mut state = ready();
+    let foundry = animated_foundry(&mut state);
+    let furnace = put(&mut state, PlayerId::P1, "Great Furnace", Zone::Battlefield);
+    let ouphe = put(&mut state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
+    add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 1);
+    assert!(castable(&mut state, ouphe));
+    crate::issue_v1::step(&mut state, Action::CastSpell(ouphe)).unwrap();
+    for _ in 0..3 {
+        let action = match next(&mut state) {
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+            Decision::ChooseCostTargets { .. } => Action::ChooseCostTarget(foundry),
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        crate::issue_v1::step(&mut state, action).unwrap();
+    }
+    assert_eq!(state.objects.get(foundry).zone, Zone::Graveyard);
+    let reloaded = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    for mut state in [state, reloaded] {
+        assert!(matches!(
+            settle(&mut state),
+            Some(Decision::ChooseTargets { .. })
+        ));
+        let target = Action::ChooseTarget(Target::Object(furnace));
+        crate::issue_v1::step(&mut state, target).unwrap();
+        settled(&mut state);
+        assert_eq!(state.objects.get(furnace).zone, Zone::Exile);
+    }
+}
+
 #[test]
 fn make_disappear_with_casualty_copies_itself() {
     let mut state = ready();
