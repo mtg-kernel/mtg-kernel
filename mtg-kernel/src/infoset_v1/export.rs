@@ -900,6 +900,39 @@ fn live_storm_markers_v1(
     Ok(markers)
 }
 
+/// A waiting trigger of the monarch or the initiative names both its source and
+/// its exact history row, and that row holds the same binding once more. The
+/// source may have left since. Keep it in the row, or the two no longer agree
+/// after an import. The waiting trigger already shows everything this link shows.
+fn live_designation_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
+    use crate::effect::EffectOp::{ResolveInitiativeTrigger, ResolveMonarchTrigger};
+    use crate::event::CommittedEvent::{InitiativeTrigger, MonarchTrigger};
+    let engine = &state.engine;
+    let stack = state
+        .stack
+        .iter()
+        .chain(engine.pending_effect.iter().map(|p| &p.resolving_item))
+        .filter_map(|row| row.inline_effect.as_ref());
+    let waiting = engine.pending_triggers.iter().map(|t| &t.effect);
+    stack.chain(waiting).filter_map(move |effect| {
+        let (at, source, row) = match *effect {
+            ResolveMonarchTrigger { binding } => (
+                binding.history_index,
+                binding.source,
+                MonarchTrigger { binding },
+            ),
+            ResolveInitiativeTrigger { binding } => (
+                binding.history_index,
+                binding.source,
+                InitiativeTrigger { binding },
+            ),
+            _ => return None,
+        };
+        let at = at as usize;
+        (engine.event_history.get(at) == Some(&row)).then_some((at, source.source))
+    })
+}
+
 /// The exported state of one viewer at one decision.
 pub(crate) fn export_v1(
     input: &ExportInputV1<'_>,
@@ -2206,7 +2239,8 @@ fn export_versioned(
             && r.class != ClassV1::Live
             && live_cast_origins.contains(&(r.object, r.generations.clone()))
     };
-    let storm_markers = live_storm_markers_v1(state, &projection)?;
+    let mut waiting_markers = live_storm_markers_v1(state, &projection)?;
+    waiting_markers.extend(live_designation_markers_v1(state));
     // Amendment 43.5's tombstones are `H:<e>:<k>`: e numbers past every
     // event and history-like record, k counts them in walk order.
     let paid_e = (state.engine.event_history.len() + record_count_v1(&tagged)) as u32;
@@ -2241,7 +2275,7 @@ fn export_versioned(
                 if r.class == ClassV1::Live
                     || linkable(&r)
                     || live_cast_origin(&r)
-                    || matches!(r.class, ClassV1::Event(e) if storm_markers.contains(&(e, o)))
+                    || matches!(r.class, ClassV1::Event(e) if waiting_markers.contains(&(e, o)))
                     || (raw_history && !pin)
                 {
                     let g = r

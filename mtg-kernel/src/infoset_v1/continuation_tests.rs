@@ -747,13 +747,24 @@ fn refuse_altered(
 /// after a payload round trip, and in Eternal builds from renumbered exports.
 /// Each time both players must see the same result.
 pub(super) fn check(native: &GameState, lists: &[Vec<u16>; 2], label: &str, next: Next) {
+    check_views(native, lists, label, next, &[PlayerId::P0, PlayerId::P1]);
+}
+
+/// `check` for the exports of these viewers only.
+fn check_views(
+    native: &GameState,
+    lists: &[Vec<u16>; 2],
+    label: &str,
+    next: Next,
+    viewers: &[PlayerId],
+) {
     let template = import_template();
     let mut original =
         FastActorSessionV1::import_infoset_with_surface_v1(&template, native.clone(), 0, None);
     play(&mut original, next, label);
     let expected = public_outcome(original.game_state());
     for (mode, export) in EXPORT_MODES {
-        for viewer in [PlayerId::P0, PlayerId::P1] {
+        for &viewer in viewers {
             let at = format!("{label}, {mode}, {viewer:?}");
             let out = export(&token_input(native, viewer, lists))
                 .unwrap_or_else(|e| panic!("{at}: {e:?}"));
@@ -2433,6 +2444,292 @@ mod gone_tokens {
             check(&state, &lists, &format!("{me:?}"), Next::Settle);
             pass_until_stack_empty(&mut state);
             check(&state, &lists, &format!("{me:?}, later"), Next::Priority);
+        }
+    }
+}
+
+/// The monarch's draw waits on the stack, and what made its player the monarch
+/// is a real card (#1713). No token or copy is in these games, and every build that
+/// exports has the cards.
+mod monarch_draw {
+    use super::*;
+    use crate::state::Step;
+
+    const ADMIRAL: &str = "Azure Fleet Admiral";
+    const MINE: [&str; 6] = [
+        ADMIRAL, "Island", "Mountain", "Mountain", "Island", "Island",
+    ];
+
+    /// What became of the Admiral that made its controller the monarch.
+    #[derive(Clone, Copy, Debug)]
+    enum Source {
+        Stays,
+        DiedBeforeTheDraw,
+        DiedWhileTheDrawWaits,
+        ReturnedWhileTheDrawWaits,
+    }
+
+    fn pass(state: &mut GameState, times: usize) {
+        for _ in 0..times {
+            act(state, Action::Pass).unwrap();
+            advance_until_decision(state);
+        }
+    }
+
+    /// `me` is the monarch, and their draw at the end of the turn waits. The
+    /// opponent has a response left, so that no pass is forced.
+    fn waiting_draw(me: PlayerId, source: Source) -> (GameState, [Vec<u16>; 2]) {
+        waiting_draw_from(me, source, MINE, 0)
+    }
+
+    /// As above, from the library `mine`. `which` of the Admirals in hand is
+    /// cast.
+    fn waiting_draw_from(
+        me: PlayerId,
+        source: Source,
+        mine: [&str; 6],
+        which: usize,
+    ) -> (GameState, [Vec<u16>; 2]) {
+        let id = |name: &str| card_id_by_name(name).unwrap();
+        let opponent = me.opponent();
+        let (response, mana, zone) = match source {
+            Source::ReturnedWhileTheDrawWaits => {
+                let mana = vec![(ManaColor::U, 1), (ManaColor::C, 1)];
+                ("Snap", mana, Zone::Hand)
+            }
+            _ => ("Lightning Bolt", vec![(ManaColor::R, 1)], Zone::Graveyard),
+        };
+        let theirs = [response, "Lightning Bolt", "Island", "Mountain", "Mountain"];
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[me.index()] = mine.map(id).to_vec();
+        lists[opponent.index()] = theirs.map(id).to_vec();
+        let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+        float(&mut state, me, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
+        let hand = state.players[me.index()].hand.iter().copied();
+        let admiral = hand
+            .filter(|&card| state.objects.get(card).card_def == id(ADMIRAL))
+            .nth(which)
+            .unwrap();
+        act(&mut state, Action::CastSpell(admiral)).unwrap();
+        pass_until_stack_empty(&mut state);
+        assert_eq!(state.monarch, Some(me));
+        let answer = |state: &mut GameState| {
+            pass(state, 1);
+            float(state, opponent, &mana);
+            let spell = hand_card(state, opponent, id(response));
+            act(state, Action::CastSpell(spell)).unwrap();
+            act(state, Action::ChooseTarget(Target::Object(admiral))).unwrap();
+            advance_until_decision(state);
+            // For Snap's choice of lands there are none.
+            pass(state, 2);
+            assert_eq!(state.objects.get(admiral).zone, zone);
+        };
+        if matches!(source, Source::DiedBeforeTheDraw) {
+            answer(&mut state);
+        }
+        while state.step != Step::End || state.stack.is_empty() {
+            let action = match advance_until_decision(&mut state) {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+                other => panic!("{other:?}"),
+            };
+            act(&mut state, action).unwrap();
+            advance_until_decision(&mut state);
+        }
+        if matches!(
+            source,
+            Source::DiedWhileTheDrawWaits | Source::ReturnedWhileTheDrawWaits
+        ) {
+            answer(&mut state);
+        }
+        float(&mut state, opponent, &[(ManaColor::R, 1)]);
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, admiral);
+        (state, lists)
+    }
+
+    /// The source of a waiting trigger is back in the hand of `me`. Their view
+    /// plays on. The opponent's is refused: such a view may not say whether a
+    /// card in the hand is the one that left.
+    fn check_returned(
+        state: &GameState,
+        lists: &[Vec<u16>; 2],
+        me: PlayerId,
+        label: &str,
+        next: Next,
+    ) {
+        check_views(state, lists, label, next, &[me]);
+        for (mode, export) in EXPORT_MODES {
+            assert_export_refused(
+                export(&token_input(state, me.opponent(), lists)),
+                RefusalCodeV1::R1,
+                crate::infoset_v1::export::R1_SAME_NAME_HAND_REVEAL_DETAIL,
+                &format!("{label}, {mode}"),
+            );
+        }
+    }
+
+    fn check_waiting_draw(source: Source) {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (state, lists) = waiting_draw(me, source);
+            check(&state, &lists, &format!("{me:?}, {source:?}"), Next::Settle);
+        }
+    }
+
+    #[test]
+    fn issue1713_the_monarchs_draw_resumes_while_its_source_stays() {
+        check_waiting_draw(Source::Stays);
+    }
+
+    #[test]
+    fn issue1713_the_monarchs_draw_resumes_after_its_source_died_earlier() {
+        check_waiting_draw(Source::DiedBeforeTheDraw);
+    }
+
+    #[test]
+    fn issue1713_the_monarchs_draw_resumes_after_its_source_died() {
+        check_waiting_draw(Source::DiedWhileTheDrawWaits);
+    }
+
+    #[test]
+    fn issue1713_the_monarchs_draw_resumes_after_its_source_returned_to_a_hand() {
+        let source = Source::ReturnedWhileTheDrawWaits;
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (state, lists) = waiting_draw(me, source);
+            check_returned(&state, &lists, me, &format!("{me:?}"), Next::Settle);
+        }
+    }
+
+    /// The Admiral is back in a hand. The opponent's view is refused the same way
+    /// whether it is one or the other of two Admirals there, and whatever else is
+    /// there.
+    #[test]
+    fn issue1713_the_monarchs_draw_does_not_show_which_card_returned() {
+        let source = Source::ReturnedWhileTheDrawWaits;
+        let two = [ADMIRAL, ADMIRAL, "Island", "Mountain", "Island", "Island"];
+        let mut other = MINE;
+        other.swap(1, 3);
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for (mine, which) in [(two, 0), (two, 1), (MINE, 0), (other, 0)] {
+                let (state, lists) = waiting_draw_from(me, source, mine, which);
+                let label = format!("{me:?}, {mine:?}, {which}");
+                check_returned(&state, &lists, me, &label, Next::Settle);
+            }
+        }
+    }
+
+    /// The history row of an exported draw names the same source as the draw.
+    /// While the source stays, the row had this link already, and its bytes are
+    /// the same as before the link was kept for sources that left.
+    #[test]
+    fn issue1713_the_monarchs_draw_and_its_history_row_agree_while_its_source_stays() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (state, lists) = waiting_draw(me, Source::Stays);
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let out = export(&token_input(&state, viewer, &lists)).unwrap().state;
+                    let Some(crate::effect::EffectOp::ResolveMonarchTrigger { binding }) =
+                        &out.stack[0].inline_effect
+                    else {
+                        panic!("{me:?}, {mode}, {viewer:?}");
+                    };
+                    assert_eq!(binding.source.source, out.stack[0].source);
+                    assert_eq!(
+                        out.engine.event_history[binding.history_index as usize],
+                        CommittedEvent::MonarchTrigger { binding: *binding },
+                        "{me:?}, {mode}, {viewer:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The initiative's trigger waits, and the opponent destroys or returns the
+    /// Hunter that gave it. The next pass resolves the trigger.
+    #[test]
+    fn issue1713_the_initiatives_trigger_resumes_after_its_source_left() {
+        const HUNTER: &str = "Avenging Hunter";
+        let id = |name: &str| card_id_by_name(name).unwrap();
+        let mine = [HUNTER, "Forest", "Mountain", "Forest", "Island", "Island"];
+        for (response, mana, zone) in [
+            (
+                "Snuff Out",
+                [(ManaColor::B, 1), (ManaColor::C, 3)],
+                Zone::Graveyard,
+            ),
+            ("Snap", [(ManaColor::U, 1), (ManaColor::C, 1)], Zone::Hand),
+        ] {
+            let theirs = [response, "Lightning Bolt", "Island", "Mountain", "Mountain"];
+            for me in [PlayerId::P0, PlayerId::P1] {
+                let opponent = me.opponent();
+                let mut lists = [Vec::new(), Vec::new()];
+                lists[me.index()] = mine.map(id).to_vec();
+                lists[opponent.index()] = theirs.map(id).to_vec();
+                let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+                float(&mut state, opponent, &[(ManaColor::R, 1)]);
+                float(&mut state, me, &[(ManaColor::G, 1), (ManaColor::C, 4)]);
+                let hunter = hand_card(&state, me, id(HUNTER));
+                act(&mut state, Action::CastSpell(hunter)).unwrap();
+                advance_until_decision(&mut state);
+                // The Hunter enters, and then its own ability resolves.
+                let started = |state: &GameState| {
+                    let mut events = state.engine.event_history.iter();
+                    events.any(|e| matches!(e, CommittedEvent::InitiativeTrigger { .. }))
+                };
+                while !started(&state) {
+                    pass(&mut state, 1);
+                }
+                assert_eq!(state.stack.len(), 1);
+                let label = format!("{me:?}, {response}");
+                check(&state, &lists, &format!("{label} waits"), Next::Priority);
+                pass(&mut state, 1);
+                float(&mut state, opponent, &mana);
+                let spell = hand_card(&state, opponent, id(response));
+                act(&mut state, Action::CastSpell(spell)).unwrap();
+                act(&mut state, Action::ChooseTarget(Target::Object(hunter))).unwrap();
+                advance_until_decision(&mut state);
+                float(&mut state, opponent, &[(ManaColor::R, 1)]);
+                pass(&mut state, 2);
+                assert_eq!(state.objects.get(hunter).zone, zone);
+                assert_eq!(state.stack.len(), 1);
+                pass(&mut state, 1);
+                if zone == Zone::Hand {
+                    check_returned(&state, &lists, me, &label, Next::Priority);
+                } else {
+                    check(&state, &lists, &label, Next::Priority);
+                }
+            }
+        }
+    }
+
+    /// An ordinary save changes no object number, so each of these games loads
+    /// and plays on like the original.
+    #[test]
+    fn issue1713_the_monarchs_draw_resumes_from_an_ordinary_save() {
+        let template = import_template();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            for source in [
+                Source::Stays,
+                Source::DiedBeforeTheDraw,
+                Source::DiedWhileTheDrawWaits,
+                Source::ReturnedWhileTheDrawWaits,
+            ] {
+                let (state, _) = waiting_draw(me, source);
+                let at = format!("{me:?}, {source:?}");
+                let saved = serde_json::to_string(&state).unwrap();
+                let loaded: GameState = serde_json::from_str(&saved).unwrap();
+                let [original, resumed] = [state, loaded].map(|state| {
+                    let mut session = FastActorSessionV1::import_infoset_with_surface_v1(
+                        &template, state, 0, None,
+                    );
+                    play(&mut session, Next::Settle, &at);
+                    let state = session.game_state();
+                    let cards = state.players[me.index()].library.len();
+                    (public_outcome(state), cards)
+                });
+                assert_eq!(original, resumed, "{at}");
+                assert_eq!(original.1, 2, "{at}");
+            }
         }
     }
 }
