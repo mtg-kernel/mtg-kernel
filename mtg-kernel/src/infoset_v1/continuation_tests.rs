@@ -558,6 +558,7 @@ pub(super) enum Next {
     Target,
     Settle,
     Turns(u32),
+    Decline,
     KeepTargets,
     BoltToken,
 }
@@ -618,6 +619,14 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 );
             }
             panic!("{at}: turn {goal} never came");
+        }
+        Next::Decline => {
+            answer(
+                session,
+                |a| matches!(a, Semantic::FinishEffectSelection { .. }),
+                at,
+            );
+            play(session, Next::Settle, at);
         }
         Next::Payment => {
             answer(
@@ -3357,6 +3366,76 @@ mod copied_permanent {
         panic!("\n{}", rows.join("\n"));
     }
 
+    /// For hosted runs only, not for a pull request: the first Phantasmal
+    /// Image or Superior Spider-Man of a game waits for its choice. Does the
+    /// loaded game play on like the original, as it is and if the export named
+    /// unread entries in every game?
+    #[test]
+    fn rows1560_of_first_copy_choices() {
+        use crate::infoset_v1::projection::off1560;
+        let elves = "Llanowar Elves";
+        let four: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::B, 1), (ManaColor::C, 2)];
+        let mut rows = Vec::new();
+        for (name, mana, zone) in [
+            ("Phantasmal Image", &BLUE[..], Zone::Battlefield),
+            ("Superior Spider-Man", four, Zone::Graveyard),
+        ] {
+            for (named, mask) in [("as it is", 0), ("named in every game", 1 << 20)] {
+                for me in BOTH {
+                    let label = format!("{name}, {me:?}, {named}");
+                    off1560::set(mask);
+                    add_rows(&mut rows, &label, |rows| {
+                        let (mut state, lists) = deal(me, &[name], &["Lightning Bolt", elves]);
+                        let card = in_hand(&state, me, name);
+                        let donor = in_hand(&state, me.opponent(), elves);
+                        put(&mut state, donor, zone);
+                        settle(&mut state, &[]);
+                        cast_to_copy_choice(&mut state, me, card, mana, &[]);
+                        check(&state, &lists, "the choice", Next::Turns(1));
+                        rows.push(format!("ROW {label}: plays on"));
+                    });
+                    off1560::set(0);
+                }
+            }
+        }
+        panic!("\n{}", rows.join("\n"));
+    }
+
+    /// For hosted runs only, not for a pull request: Echoing Deeps entered as
+    /// a copy of a land in a graveyard.
+    #[test]
+    fn rows1560_of_echoing_deeps() {
+        let [deeps, furnace] = ["Echoing Deeps", "Great Furnace"];
+        let mut rows = Vec::new();
+        for me in BOTH {
+            add_rows(&mut rows, &format!("{deeps}, {me:?}"), |rows| {
+                let (mut state, lists) = deal(me, &[deeps], &["Lightning Bolt", furnace]);
+                let card = in_hand(&state, me, deeps);
+                let donor = in_hand(&state, me.opponent(), furnace);
+                put(&mut state, donor, Zone::Graveyard);
+                settle(&mut state, &[]);
+                act(&mut state, Action::PlayLand(card)).unwrap();
+                settle(&mut state, &[]);
+                assert_eq!(shown(&state, card), furnace);
+                let mut games = vec![("copied", state.clone())];
+                for (when, zone) in [
+                    ("in a graveyard", Zone::Graveyard),
+                    ("back in hand", Zone::Hand),
+                ] {
+                    let mut left = state.clone();
+                    put(&mut left, card, zone);
+                    settle(&mut left, &[]);
+                    games.push((when, left));
+                }
+                for (when, state) in games {
+                    check(&state, &lists, when, Next::Turns(2));
+                    rows.push(format!("ROW {deeps}, {me:?}, {when}: plays on"));
+                }
+            });
+        }
+        panic!("\n{}", rows.join("\n"));
+    }
+
     /// For hosted runs only, not for a pull request: a permanent left, and a
     /// player chooses before the spell has resolved. Does the trigger on that
     /// departure reach the loaded game? No permanent is a copy here.
@@ -3397,7 +3476,7 @@ mod copied_permanent {
                     }
                 };
                 let played = catch_unwind(AssertUnwindSafe(|| {
-                    check(&state, &lists, "unread", Next::Payment);
+                    check(&state, &lists, "unread", Next::Decline);
                 }));
                 let played = match &played {
                     Ok(()) => "plays on",
@@ -4714,6 +4793,26 @@ mod copied_permanent {
         #[test]
         fn random1560_copies_from_110000() {
             run_from(110_000, pairs_without_saga);
+        }
+
+        #[test]
+        fn random1560_fresh_from_200000() {
+            run_from(200_000, pairs);
+        }
+
+        #[test]
+        fn random1560_fresh_from_300000() {
+            run_from(300_000, pairs_without_saga);
+        }
+
+        #[test]
+        fn random1560_fresh_from_400000() {
+            run_from(400_000, pairs_without_saga);
+        }
+
+        #[test]
+        fn random1560_fresh_from_500000() {
+            run_from(500_000, pairs_without_saga);
         }
 
         #[test]

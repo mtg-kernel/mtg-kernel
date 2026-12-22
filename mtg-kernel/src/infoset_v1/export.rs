@@ -3164,7 +3164,7 @@ fn rewrite_state(
     });
     // Both players see such a permanent, so the entry names it as it is now.
     // A game without a copy keeps the placeholder there.
-    let entries = if copied && !off1560::off(17) {
+    let entries = if (copied || off1560::off(20)) && !off1560::off(17) {
         unread_entries_v1(state)
     } else {
         BTreeSet::new()
