@@ -4486,6 +4486,23 @@ mod tests {
     }
 
     #[test]
+    fn catalog_check_name_lookup_matches_first_definition() {
+        let check = |name: &str| {
+            let first = CARD_DEFS.iter().position(|def| def.name == name);
+            assert_eq!(card_id_by_name(name), first.map(|id| id as u16), "{name:?}");
+        };
+        check("");
+        for def in &CARD_DEFS {
+            check(def.name);
+            check(&format!("{} ", def.name));
+            if let Some((last, _)) = def.name.char_indices().next_back() {
+                check(&def.name[..last]);
+                check(&format!("{}!", &def.name[..last]));
+            }
+        }
+    }
+
+    #[test]
     fn lookup_by_name_round_trips_id() {
         for (i, def) in CARD_DEFS.iter().enumerate() {
             assert_eq!(

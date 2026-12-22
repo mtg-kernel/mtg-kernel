@@ -897,6 +897,12 @@ enum Tapper {
     Cam,
     /// Greatsword of Tyr's attack trigger.
     Greatsword,
+    /// Bind the Monster's entry trigger.
+    Bind,
+    /// Floodpits Drowner's entry trigger.
+    Drowner,
+    /// Braided Net's first ability.
+    Net,
 }
 
 /// Takes `action` in the game and in a JSON reload of it. Both must offer the
@@ -918,27 +924,40 @@ fn act_and_reload(state: &mut GameState, action: Action) -> Decision {
 /// Gurmag Angler. A tapped Angler attacked on the opponent's last turn.
 /// Returns the Angler and the Cryoshatter.
 fn shattered_angler(player: PlayerId, tapped: bool) -> (GameState, ObjectId, ObjectId) {
+    let (state, angler, shatter) = shattered_creature(player, "Gurmag Angler", 0, tapped);
+    assert_eq!(power_toughness(&state, angler), (0, 5));
+    (state, angler, shatter)
+}
+
+/// As `shattered_angler`, for the opponent's creature `name` with this many
+/// +1/+1 counters.
+fn shattered_creature(
+    player: PlayerId,
+    name: &str,
+    counters: i32,
+    tapped: bool,
+) -> (GameState, ObjectId, ObjectId) {
     let opponent = player.opponent();
     let mut state = islands();
     let first = if tapped { opponent } else { player };
     state.active_player = first;
     state.priority_player = first;
-    let angler = put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
+    let creature = put(&mut state, opponent, name, Zone::Battlefield);
+    state.objects.get_mut(creature).counters.plus1_plus1 = counters;
     if tapped {
         pass_until(&mut state, |state| state.step == Step::DeclareAttackers);
-        act(&mut state, Action::DeclareAttackers(vec![angler]));
+        act(&mut state, Action::DeclareAttackers(vec![creature]));
         pass_until(&mut state, |state| {
             state.active_player == player && state.step == Step::Main1
         });
     }
     let shatter = put(&mut state, player, "Cryoshatter", Zone::Hand);
     pool(&mut state, player, &[ManaColor::U], 0);
-    cast(&mut state, shatter, &[Target::Object(angler)]);
+    cast(&mut state, shatter, &[Target::Object(creature)]);
     settled(&mut state);
-    assert_eq!(state.objects.get(angler).tapped, tapped);
-    assert_eq!(power_toughness(&state, angler), (0, 5));
-    assert!(enchants(&state, shatter, angler));
-    (state, angler, shatter)
+    assert_eq!(state.objects.get(creature).tapped, tapped);
+    assert!(enchants(&state, shatter, creature));
+    (state, creature, shatter)
 }
 
 fn enchants(state: &GameState, aura: ObjectId, creature: ObjectId) -> bool {
@@ -975,8 +994,8 @@ fn aim_at(state: &mut GameState, creature: ObjectId) {
     panic!("nothing aimed at the creature");
 }
 
-/// `player` pays for `tapper` and aims it at `creature`. Returns Dispatch,
-/// the Cam or the creature equipped with the Greatsword.
+/// `player` pays for `tapper` and aims it at `creature`. Returns the card
+/// used, or the creature equipped with the Greatsword.
 fn use_tapper(
     state: &mut GameState,
     player: PlayerId,
@@ -1011,8 +1030,40 @@ fn use_tapper(
             act_and_reload(state, Action::DeclareAttackers(vec![attacker]));
             attacker
         }
+        Tapper::Bind => {
+            let bind = put(state, player, "Bind the Monster", Zone::Hand);
+            pool(state, player, &[ManaColor::U], 0);
+            assert!(castable(state, bind));
+            act_and_reload(state, Action::CastSpell(bind));
+            bind
+        }
+        Tapper::Drowner => {
+            let drowner = put(state, player, "Floodpits Drowner", Zone::Hand);
+            pool(state, player, &[ManaColor::U], 1);
+            assert!(castable(state, drowner));
+            act_and_reload(state, Action::CastSpell(drowner));
+            drowner
+        }
+        Tapper::Net => {
+            let net = put(state, player, "Braided Net", Zone::Hand);
+            pool(state, player, &[ManaColor::U], 2);
+            cast(state, net, &[]);
+            settled(state);
+            assert!(activatable(state, net, 0));
+            act_and_reload(state, Action::ActivateAbility(net, 0));
+            net
+        }
     };
     aim_at(state, creature);
+    if tapper == Tapper::Bind {
+        // The Aura spell resolves. Its trigger has no target.
+        act_and_reload(state, Action::Pass);
+        act_and_reload(state, Action::Pass);
+        let top = state.stack.last().expect("Bind the Monster's trigger");
+        assert_eq!(top.source, source);
+        assert_eq!(top.kind, StackItemKind::TriggeredAbility);
+        assert!(enchants(state, source, creature));
+    }
     source
 }
 
@@ -1381,6 +1432,116 @@ fn issue1492_cryoshatters_trigger_does_not_destroy_a_creature_that_returned() {
         );
         assert_eq!(zone(&state, angler), Zone::Battlefield);
         assert!(!state.objects.get(angler).tapped);
+    }
+}
+
+#[test]
+fn issue1548_bind_the_monster_does_not_tap_a_tapped_creature_again() {
+    for player in [P0, P1] {
+        let (mut state, serpent, shatter) = shattered_creature(player, "Cryptic Serpent", 0, true);
+        assert_eq!(power_toughness(&state, serpent), (1, 5));
+        let start = state.engine.event_history.len();
+        let life = state.players[player.index()].life;
+        let bind = use_tapper(&mut state, player, Tapper::Bind, serpent);
+        assert_eq!(resolve_stack(&mut state, shatter, 0), 0);
+        assert_untouched(&state, start, serpent, shatter);
+        assert!(state.objects.get(serpent).tapped);
+        assert!(enchants(&state, bind, serpent));
+        assert_eq!(state.players[player.index()].life, life - 1);
+        let damage = CommittedEvent::Damage {
+            source: serpent,
+            target: Target::Player(player),
+            amount: 1,
+        };
+        assert!(state.engine.event_history[start..].contains(&damage));
+    }
+}
+
+#[test]
+fn issue1548_floodpits_drowner_stuns_a_tapped_creature_without_tapping_it_again() {
+    for player in [P0, P1] {
+        let (mut state, serpent, shatter) = shattered_creature(player, "Cryptic Serpent", 0, true);
+        let start = state.engine.event_history.len();
+        let drowner = use_tapper(&mut state, player, Tapper::Drowner, serpent);
+        assert_eq!(resolve_stack(&mut state, shatter, 0), 0);
+        assert_untouched(&state, start, serpent, shatter);
+        assert!(state.objects.get(serpent).tapped);
+        assert_eq!(state.objects.get(serpent).counters.stun, 1);
+        assert_eq!(zone(&state, drowner), Zone::Battlefield);
+    }
+}
+
+#[test]
+fn issue1548_braided_net_locks_a_tapped_creature_without_tapping_it_again() {
+    for player in [P0, P1] {
+        let (mut state, ballista, shatter) =
+            shattered_creature(player, "Walking Ballista", 2, true);
+        // The opponent could use Ballista's counters before Net locks it.
+        let mut unlocked = state.clone();
+        act(&mut unlocked, Action::Pass);
+        assert!(activatable(&mut unlocked, ballista, 1));
+        assert_eq!(unlocked.priority_player, player.opponent());
+
+        let start = state.engine.event_history.len();
+        let net = use_tapper(&mut state, player, Tapper::Net, ballista);
+        assert_eq!(resolve_stack(&mut state, shatter, 0), 0);
+        assert_untouched(&state, start, ballista, shatter);
+        assert!(state.objects.get(ballista).tapped);
+        assert_eq!(state.objects.get(ballista).counters.plus1_plus1, 2);
+        assert_eq!(state.objects.get(net).counters.net, 2);
+        act_and_reload(&mut state, Action::Pass);
+        assert!(!activatable(&mut state, ballista, 1), "locked by Net");
+        assert_eq!(state.priority_player, player.opponent());
+    }
+}
+
+#[test]
+fn issue1548_tapping_an_untapped_creature_triggers_cryoshatter_once() {
+    for player in [P0, P1] {
+        for tapper in [Tapper::Bind, Tapper::Drowner, Tapper::Net] {
+            let (mut state, serpent, shatter) =
+                shattered_creature(player, "Cryptic Serpent", 0, false);
+            let start = state.engine.event_history.len();
+            let life = state.players[player.index()].life;
+            use_tapper(&mut state, player, tapper, serpent);
+            assert_eq!(resolve_stack(&mut state, shatter, 0), 1, "{tapper:?}");
+            assert_eq!(
+                creature_events(&state, start, serpent),
+                [
+                    CommittedEvent::Tap { object: serpent },
+                    moved(player, serpent, Zone::Battlefield, Zone::Graveyard),
+                ],
+                "{tapper:?}"
+            );
+            let lost = i32::from(tapper == Tapper::Bind);
+            assert_eq!(state.players[player.index()].life, life - lost);
+        }
+    }
+}
+
+#[test]
+fn issue1548_a_creature_that_left_and_returned_is_left_alone() {
+    for player in [P0, P1] {
+        for tapper in [Tapper::Bind, Tapper::Drowner, Tapper::Net] {
+            let (mut state, serpent, shatter) =
+                shattered_creature(player, "Cryptic Serpent", 0, true);
+            let start = state.engine.event_history.len();
+            let life = state.players[player.index()].life;
+            use_tapper(&mut state, player, tapper, serpent);
+            respond_with_ephemerate(&mut state, serpent);
+            assert_eq!(resolve_stack(&mut state, shatter, 0), 0, "{tapper:?}");
+            assert_eq!(
+                creature_events(&state, start, serpent),
+                [
+                    moved(player, serpent, Zone::Battlefield, Zone::Exile),
+                    moved(player, serpent, Zone::Exile, Zone::Battlefield),
+                ],
+                "{tapper:?}"
+            );
+            assert!(!state.objects.get(serpent).tapped, "{tapper:?}");
+            assert_eq!(state.objects.get(serpent).counters.stun, 0);
+            assert_eq!(state.players[player.index()].life, life);
+        }
     }
 }
 
