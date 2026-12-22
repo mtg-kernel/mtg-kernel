@@ -68,6 +68,9 @@ struct Tap {
     restriction: Option<Restriction>,
     empty: bool,
     printed_observer: bool,
+    // Don't ask for room for Badgermole Cub's {G} when the source is
+    // sacrificed for its own mana (`OutputRoomV1::Ignored`).
+    ignores_cub: bool,
 }
 
 const PLAIN: Tap = Tap {
@@ -77,6 +80,7 @@ const PLAIN: Tap = Tap {
     restriction: None,
     empty: false,
     printed_observer: false,
+    ignores_cub: false,
 };
 
 /// These taps carry a spending rule outside restricted_mana_abilities.
@@ -196,9 +200,11 @@ fn sacrifices(
     source: ObjectId,
     cost: CreatureCost,
     victims: Vec<ObjectId>,
+    room: OutputRoomV1,
 ) -> Vec<Sacrifice> {
     let tap = Tap {
         cost: ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1,
+        ignores_cub: room == OutputRoomV1::Ignored,
         ..PLAIN
     };
     victims
@@ -261,7 +267,7 @@ pub(super) fn filter_cost_targets(
     let Some(cost) = projected_creature_cost(state, player, source) else {
         return targets;
     };
-    sacrifices(state, player, source, cost, targets)
+    sacrifices(state, player, source, cost, targets, OutputRoomV1::Required)
         .into_iter()
         .filter(|row| row.selectors.contains(color))
         .map(|row| row.victim)
@@ -462,90 +468,43 @@ pub(crate) fn arena_exert_output(state: &GameState, source: ObjectId) -> (ManaCo
     }
 }
 
-/// The player's pool once an ability's own mana cost is paid. None if it
-/// cannot be paid.
-fn pool_after_cost(
-    state: &GameState,
-    player: PlayerId,
-    source: ObjectId,
-    cost: &Cost,
-) -> Option<[usize; 6]> {
-    if *cost == Cost::zero() {
-        return Some(state.players[player.index()].mana_pool.map(usize::from));
-    }
-    let plan = mana::can_pay_excluding_source(cost, 0, player, state, source)?;
-    Some(pool_after_payment(state, player, &plan))
-}
-
 /// Badgermole Cub's {G} for a source that leaves as part of its own {T}
 /// cost (#1619). `before` still has the source on the battlefield. The Cubs
 /// are counted in `state`, where the rest of the cost may already be paid.
-fn departed_tap_bonus(
+pub(super) fn departed_tap_bonus(
     before: &GameState,
     state: &GameState,
     player: PlayerId,
     source: ObjectId,
-) -> usize {
+) -> [usize; 6] {
+    let mut bonus = [0; 6];
     if object_has_type(before, source, CardType::Creature) {
-        crate::eternal_cube_c9a_v1::badgermole_sacrifice_mana(state, player, source)
-    } else {
-        0
+        bonus[ManaColor::G.pool_index()] =
+            crate::eternal_cube_c9a_v1::badgermole_sacrifice_mana(state, player, source);
     }
+    bonus
 }
 
-/// Whether the Cubs' {G} fits beside the mana in `made` when `source` is
-/// tapped and sacrificed for it. True if no Cub adds any: then the usual
-/// checks of `made` alone decide.
-pub(super) fn departed_tap_fits(
+/// Whether `pool` has room for these Treasures, sacrificed in this order by
+/// a payment during an effect. Each adds one mana, which is spent at once,
+/// and the Cubs' {G}, which stays.
+pub(super) fn treasures_fit(
     state: &GameState,
     player: PlayerId,
-    source: ObjectId,
-    mana_cost: &Cost,
-    made: [usize; 6],
+    pool: [u8; 6],
+    treasures: &[(ObjectId, ManaColor)],
 ) -> bool {
-    let cap = usize::from(u8::MAX);
-    let seat = &state.players[player.index()];
-    // Each permanent adds at most one {G}. Don't look for Cubs with room.
-    if *mana_cost == Cost::zero()
-        && seat
-            .mana_pool
-            .iter()
-            .zip(made)
-            .all(|(&n, extra)| usize::from(n) + extra + seat.battlefield.len() <= cap)
-    {
-        return true;
-    }
-    let green = departed_tap_bonus(state, state, player, source);
-    if green == 0 {
-        return true;
-    }
-    pool_after_cost(state, player, source, mana_cost).is_some_and(|mut pool| {
-        pool[ManaColor::G.pool_index()] += green;
-        pool.into_iter()
-            .zip(made)
-            .all(|(n, extra)| n + extra <= cap)
-    })
-}
-
-/// A resolution payment sacrifices its Treasures in this order before it
-/// spends any other mana. Each adds one mana, which is spent at once, and
-/// the Cubs' {G}, which stays. The first Treasure whose mana has no room.
-pub(super) fn treasure_without_room(
-    state: &GameState,
-    player: PlayerId,
-    treasures: impl Iterator<Item = (ObjectId, ManaColor)>,
-) -> Option<ObjectId> {
-    let mut pool = state.players[player.index()].mana_pool.map(usize::from);
-    let green = ManaColor::G.pool_index();
-    for (id, color) in treasures {
+    let mut pool = pool.map(usize::from);
+    treasures.iter().all(|&(id, color)| {
         pool[color.pool_index()] += 1;
-        pool[green] += departed_tap_bonus(state, state, player, id);
-        if pool.iter().any(|&n| n > usize::from(u8::MAX)) {
-            return Some(id);
+        let bonus = departed_tap_bonus(state, state, player, id);
+        for (amount, extra) in pool.iter_mut().zip(bonus) {
+            *amount += extra;
         }
+        let fits = pool.iter().all(|&amount| amount <= usize::from(u8::MAX));
         pool[color.pool_index()] -= 1;
-    }
-    None
+        fits
+    })
 }
 
 impl Tap {
@@ -582,8 +541,15 @@ impl Tap {
                 return fits;
             }
         }
-        let Some(mut pool) = pool_after_cost(state, player, source, &self.mana_cost) else {
-            return false;
+        let mut pool = if self.mana_cost == Cost::zero() {
+            state.players[player.index()].mana_pool.map(usize::from)
+        } else {
+            let Some(plan) =
+                mana::can_pay_excluding_source(&self.mana_cost, 0, player, state, source)
+            else {
+                return false;
+            };
+            pool_after_payment(state, player, &plan)
         };
         if self.restriction.is_none() {
             let (color, amount) = production;
@@ -593,8 +559,15 @@ impl Tap {
         // Most observers run only if the source survived its own cost.
         // Badgermole Cub still sees a creature that was tapped for mana.
         if self.cost == ManaAbilityCostDef::TapAndSacrificeSelf || target == Some(source) {
-            pool[ManaColor::G.pool_index()] += departed_tap_bonus(before, state, player, source);
-            return pool.into_iter().all(|n| n <= cap);
+            let bonus = if self.ignores_cub {
+                [0; 6]
+            } else {
+                departed_tap_bonus(before, state, player, source)
+            };
+            return pool
+                .into_iter()
+                .zip(bonus)
+                .all(|(n, extra)| n + extra <= cap);
         }
         let permanents = state
             .players
@@ -647,8 +620,9 @@ impl Replacement {
             }
         } else if PLAIN.fits(state, player, source, (self.output(), 1), false, None) {
             let mut raw = ManaColorSetV1::new();
-            available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw);
-            if !menu(state, player, source, &raw).is_some_and(|menu| menu.plain) {
+            let room = OutputRoomV1::Required;
+            available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw, room);
+            if !menu(state, player, source, &raw, room).is_some_and(|menu| menu.plain) {
                 result.push(self.output());
             }
         }
@@ -704,6 +678,7 @@ pub(super) fn menu(
     player: PlayerId,
     source: ObjectId,
     raw: &ManaColorSetV1,
+    room: OutputRoomV1,
 ) -> Option<Menu> {
     if raw.is_empty() {
         return None;
@@ -728,6 +703,7 @@ pub(super) fn menu(
                     source,
                     cost,
                     sacrificeable_mana_cost_creatures(player, state),
+                    room,
                 )
             }),
         plain: false,
@@ -851,6 +827,8 @@ pub(super) fn menu(
         };
         if let Some(rich) = rich {
             tap.cost = rich.cost;
+            tap.ignores_cub = room == OutputRoomV1::Ignored
+                && rich.cost == ManaAbilityCostDef::TapAndSacrificeSelf;
             tap.damage = rich.controller_damage;
             tap.restriction = printed_restriction(def.name, rich.cost);
             amount = match rich.amount {

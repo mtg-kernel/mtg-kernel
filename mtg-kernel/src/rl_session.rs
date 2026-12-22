@@ -3334,7 +3334,8 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                     state,
                     &mut choices,
                 );
-                let single_choice = choices.len() == 1;
+                let single_choice =
+                    crate::engine::single_mana_choice_v1(*player, *object, state, choices.len());
                 #[cfg(feature = "popular-202612-fixtures")]
                 let single_choice =
                     if crate::popular_w07_v1::tablet_choice(state, *object, choices.as_slice()) {

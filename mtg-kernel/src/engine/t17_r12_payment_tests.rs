@@ -431,6 +431,36 @@ fn issue1619_making_room_first_keeps_the_events_of_a_payment() {
     }
 }
 
+/// With room for a {G} from every permanent, the number of colors decides the
+/// form of a mana action, as it always did, and they are counted once.
+#[test]
+fn issue1619_a_source_is_counted_again_only_near_a_full_pool() {
+    let mut state = world();
+    cub_and_creature_treasures(&mut state, P0, 1);
+    for name in ["Mountain", "Mox Pearl", "Black Lotus", "Geothermal Crevice"] {
+        put(&mut state, P0, name, Zone::Battlefield);
+    }
+    let battlefield = state.players[0].battlefield.clone();
+    let room = 255 - 3 - u8::try_from(battlefield.len()).unwrap();
+    for floating in [0, 100, room, room + 1] {
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = floating;
+        MANA_CHOICE_RECOUNTS.set(0);
+        let mut singles = 0;
+        for &source in &battlefield {
+            let offered = available_mana_ability_choices(P0, source, &state).len();
+            assert_eq!(
+                single_mana_choice_v1(P0, source, &state, offered),
+                offered == 1,
+                "{floating} green, {source:?}"
+            );
+            singles += usize::from(offered == 1);
+        }
+        assert_eq!(singles, 2, "the Mountain and the Mox");
+        let recounts = if floating > room { singles } else { 0 };
+        assert_eq!(MANA_CHOICE_RECOUNTS.get(), recounts, "{floating} green");
+    }
+}
+
 fn springheart_held(state: &GameState, source: ObjectId) -> EffectContinuation {
     let contract = AbilitySourceContractV4::capture(state, source);
     let mut ctx = ExecCtx::no_targets(source, P0);
