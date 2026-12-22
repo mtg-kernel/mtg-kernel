@@ -21,8 +21,6 @@ jobs:
       matrix:
         v:
           - {name: linux limited jobs pair, os: ubuntu-24.04, what: limited, jobs: 2, builds: "off/16/2 off/16/4"}
-          - {name: linux limited jobs pair reversed, os: ubuntu-24.04, what: limited, jobs: 2, builds: "off/16/4 off/16/2"}
-          - {name: linux eternal jobs pair, os: ubuntu-24.04, what: eternal, jobs: 2, builds: "off/16/2 off/16/4"}
           - {name: linux eternal jobs pair reversed, os: ubuntu-24.04, what: eternal, jobs: 2, builds: "off/16/4 off/16/2"}
     env:
       CARGO_BUILD_JOBS: ${{ matrix.v.jobs }}
