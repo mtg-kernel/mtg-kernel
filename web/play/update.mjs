@@ -49,20 +49,23 @@ async function open() {
   await page.goto(play);
 }
 
-// The number of files in every cache of this origin, by name.
-const stored = tab => tab.evaluate(async () => {
+// The number of files in every cache of this origin, by name, without the note
+// about the last installed version.
+const stored = tab => tab.evaluate(async newest => {
   const counts = {};
-  for (const name of await caches.keys()) counts[name] = (await (await caches.open(name)).keys()).length;
+  for (const name of await caches.keys()) {
+    if (name !== newest) counts[name] = (await (await caches.open(name)).keys()).length;
+  }
   return counts;
-});
-const holding = (...numbers) =>
-  ({ ...unrelated, [newest]: 1, ...Object.fromEntries(numbers.map(number => [cache(number), size])) });
+}, newest);
+const holding = (...numbers) => ({ ...unrelated, ...Object.fromEntries(numbers.map(number => [cache(number), size])) });
 
 // Wait on the names alone. Opening a cache by name would create it again if
 // the worker had just removed it.
 async function settles(tab, expected, message) {
   const names = Object.keys(expected).sort();
-  const current = () => tab.evaluate(async () => (await caches.keys()).sort());
+  const current = () => tab.evaluate(async newest =>
+    (await caches.keys()).filter(name => name !== newest).sort(), newest);
   for (let tries = 0; tries < 150 && !isDeepStrictEqual(await current(), names); tries++) {
     await new Promise(resolve => setTimeout(resolve, 100));
   }
@@ -94,7 +97,7 @@ async function resumesOffline(number) {
 // Install the next release while the open tab keeps the current one in use. An
 // empty cache stands in for a failed first try, and this tab for another one
 // that is just removing that cache. The install has to wait for it.
-async function publish(number) {
+async function publish(number, { leavesNote = true } = {}) {
   release = number;
   await page.evaluate(async ({ lock, leftover }) => {
     const registration = await navigator.serviceWorker.getRegistration();
@@ -121,6 +124,8 @@ async function publish(number) {
       setTimeout(() => reject(new Error("the update is still " + next.state)), 60000);
     });
   }, { lock: prefix, leftover: cache(number) });
+  // An older worker leaves no note. The registration alone has to protect it.
+  if (!leavesNote) await page.evaluate(name => caches.delete(name), newest);
   // The running game reloads on its own release. The waiting files stay.
   await page.reload();
   await resumes(number - 1);
@@ -143,7 +148,7 @@ try {
   assert.deepEqual(await stored(page), holding(1));
 
   // Closing the Play tab lets the update take over in the open browser.
-  await publish(2);
+  await publish(2, { leavesNote: false });
   const elsewhere = await context.newPage();
   await elsewhere.goto(site + "engine/basilisk-3.manifest.json");
   await page.close();
@@ -162,17 +167,19 @@ try {
   await resumesOffline(3);
   assert.deepEqual(await stored(page), holding(3));
 
-  // The registration can be late to show a finished update. Here it shows none,
-  // but the update has already left its name, so its files must stay.
-  const installedLast = name => page.evaluate(async ({ newest, url, name }) =>
-    (await caches.open(newest)).put(url, new Response(name)), { newest, url: play, name });
+  // The registration can be a moment late to show a finished update. Here it
+  // shows none, but the update left a note just now, so its files must stay.
+  const installed = (version, minutesAgo) => page.evaluate(async ({ newest, url, version, minutesAgo }) =>
+    (await caches.open(newest)).put(url, new Response(JSON.stringify({ version, time: Date.now() - minutesAgo * 60000 }))),
+  { newest, url: play, version, minutesAgo });
   await page.evaluate(async name => (await caches.open(name)).put("/kept", new Response("kept")), cache(4));
-  await installedLast("release-4");
+  await installed("release-4", 0);
   await opensAgain();
   assert.deepEqual(await stored(page), { ...holding(3), [cache(4)]: 1 }, "a finished update needs its files");
 
-  // Files that were left behind go whenever Play opens, also from a bookmark.
-  await installedLast("release-3");
+  // An old note without a waiting update is from an install that never ended.
+  // Its files go when Play opens, also from a bookmark.
+  await installed("release-4", 2);
   await opensAgain();
   assert.deepEqual(await stored(page), holding(3), "files left behind should go when Play opens");
   assert.deepEqual(errors, []);
