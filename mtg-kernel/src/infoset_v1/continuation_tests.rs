@@ -1862,9 +1862,10 @@ mod departed {
         cast_sage_until_its_token_enters(&mut state, me, sage);
         pass_until_stack_empty(&mut state);
         let token = sage_token(&state);
+        // Both players' turns in one round share this number.
         let first = state.turn;
         play_until(&mut state, &[], &|state| {
-            state.turn == first + 1 && state.step == Step::Main1
+            state.active_player == opponent && state.step == Step::Main1
         });
         float(
             &mut state,
@@ -1876,7 +1877,7 @@ mod departed {
         pass_until_stack_empty(&mut state);
         assert_eq!(state.monarch, Some(opponent));
         play_until(&mut state, &[token], &|state| {
-            state.turn == first + 2 && state.step == Step::End && !state.stack.is_empty()
+            state.turn == first + 1 && state.step == Step::End && !state.stack.is_empty()
         });
         assert_eq!(state.monarch, Some(me));
         assert_eq!(state.stack.len(), 1);
@@ -1911,9 +1912,10 @@ mod departed {
         let mut theirs = vec![THORN, "Snap", "Lightning Bolt"];
         theirs.extend(["Mountain"; 4]);
         let (mut state, lists) = game(me, &mine, &theirs);
+        // Both players' turns in one round share this number.
         let first = state.turn;
         play_until(&mut state, &[], &|state| {
-            state.turn == first + 1 && state.step == Step::Main1
+            state.active_player == opponent && state.step == Step::Main1
         });
         float(
             &mut state,
@@ -1924,7 +1926,7 @@ mod departed {
         act(&mut state, Action::CastSpell(thorn)).unwrap();
         pass_until_stack_empty(&mut state);
         play_until(&mut state, &[], &|state| {
-            state.turn == first + 2 && state.step == Step::Main1
+            state.turn == first + 1 && state.step == Step::Main1
         });
         float(&mut state, opponent, &[(ManaColor::R, 1)]);
         let mana = [(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 3)];
