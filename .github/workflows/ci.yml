@@ -2794,9 +2794,11 @@ jobs:
         if: matrix.shard == 0
         run: uv run --no-sync python python/tools/generate_pauper_manifests.py --check --repo-root .
 
+      # Shard 0 keeps the W5 suite, the longest of these. The others run on the
+      # shard with the least work: 2 on Windows, 1 on Linux, which has two shards.
       # Offline RunPod lease tools: bounded fakes, no provider, network or subprocess call.
       - name: Lease guard tests
-        if: matrix.shard == 0 && runner.os == 'Linux'
+        if: matrix.shard == 1 && runner.os == 'Linux'
         run: |
           uv run --no-sync python -m unittest discover -v -s python/tools/phase1_cloud -p 'test_*.py'
           uv run --no-sync python -m unittest discover -v -s tools/search_sharing_allocation -p 'test_cloud_lease.py'
@@ -2805,7 +2807,7 @@ jobs:
 
       # G(i) campaign, qualification, lease and archive tools: fakes and local processes, no provider or network.
       - name: G(i) tools tests
-        if: matrix.shard == 0
+        if: matrix.shard == (runner.os == 'Windows' && 2 || 1)
         shell: bash
         run: |
           cd python/tools/tests && PYTHONPATH=.. uv run --no-sync python -m unittest -v \
@@ -2814,18 +2816,23 @@ jobs:
 
       # Tests that live beside top-level tools/ scripts (no Rust binary, no network).
       - name: Top-level tools tests
-        if: matrix.shard == 0
+        if: matrix.shard == (runner.os == 'Windows' && 2 || 1)
         shell: bash
         run: |
           uv run --no-sync python -m unittest discover -v -s tools/search_experiment/tests -p 'test_*.py'
           uv run --no-sync python -m unittest discover -v -s tools/stage4a/tests -p 'test_*.py'
           uv run --no-sync python -m unittest discover -v -s tools/t1_diagnosis -p 'test_*.py'
           uv run --no-sync python -m unittest discover -v -s tools/ci/tests -p 'test_*.py'
-          uv run --no-sync python -m unittest discover -v -s tools/w5/tests -p 'test_*.py'
           uv run --no-sync python -m unittest discover -v -s tools/sd1/tests -p 'test_*.py'
           uv run --no-sync python -m unittest discover -v -s tools/native_fixture_bench/tests -p 'test_*.py'
           uv run --no-sync python -m unittest discover -v -s tools/checkpoint_codec_bench/tests -p 'test_*.py'
           uv run --no-sync python -m unittest discover -v -s tools/cube_v1/tests -p 'test_*.py'
+
+      - name: W5 tools tests
+        if: matrix.shard == 0
+        shell: bash
+        run: |
+          uv run --no-sync python -m unittest discover -v -s tools/w5/tests -p 'test_*.py'
 
       # A partial retry keeps the build job's artifact from the prior attempt;
       # take the newest attempt.
