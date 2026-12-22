@@ -76,7 +76,8 @@ pub(crate) fn prototype_profile(def: &CardDef) -> Option<PrototypeProfileV1> {
 #[serde(deny_unknown_fields)]
 pub struct Pf2cStateV1 {
     /// Battlefield incarnations that entered as prototyped spells (or copied
-    /// a prototyped permanent).
+    /// a prototyped permanent). A later copy effect can cover the mark, see
+    /// `is_prototyped_permanent`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub prototyped_permanents: Vec<ObjectLinkV4>,
     /// Last-known power captured when a Boulderbranch Golem leaves the
@@ -306,7 +307,21 @@ pub(crate) fn is_prototyped_stack_spell(state: &GameState, object: ObjectId) -> 
 }
 
 /// Whether `object` on the battlefield is currently a prototyped permanent.
+/// The mark belongs to Saheeli's copy if it is there, and otherwise to the
+/// permanent beneath its copies. A newer copy effect covers it.
 pub(crate) fn is_prototyped_permanent(state: &GameState, object: ObjectId) -> bool {
+    use crate::copy_order_v1::{copies, CopyKindV1};
+    has_prototype_mark(state, object)
+        && copies(state, object).is_none_or(|copies| {
+            copies
+                .last()
+                .is_none_or(|&newest| newest == CopyKindV1::Saheeli)
+        })
+}
+
+/// Whether battlefield permanent `object` has the mark, even if a copy effect
+/// covers it.
+fn has_prototype_mark(state: &GameState, object: ObjectId) -> bool {
     let Some(pf2c) = read_state(state) else {
         return false;
     };
@@ -356,7 +371,7 @@ pub(crate) fn clear_prototyped(state: &mut GameState, object: ObjectId) {
 /// Saves `object`'s current prototype status before a temporary Saheeli copy
 /// overwrites it (only when not already saved for this incarnation).
 pub(crate) fn save_saheeli_prototype(state: &mut GameState, object: ObjectId) {
-    if !is_prototyped_permanent(state, object) {
+    if !has_prototype_mark(state, object) {
         return;
     }
     let link = live_link(state, object);
@@ -367,7 +382,8 @@ pub(crate) fn save_saheeli_prototype(state: &mut GameState, object: ObjectId) {
 }
 
 /// Restores `object`'s pre-Saheeli prototype status when a temporary Saheeli
-/// copy ends at cleanup or on departure.
+/// copy ends at cleanup or on departure. The permanent may be phased out, or
+/// a newer copy may still cover the mark. Its color is part of its saved look.
 pub(crate) fn restore_saheeli_prototype(state: &mut GameState, object: ObjectId) {
     let Some(live) = state.objects.try_get(object) else {
         return;
@@ -389,10 +405,9 @@ pub(crate) fn restore_saheeli_prototype(state: &mut GameState, object: ObjectId)
             false
         }
     });
+    clear_prototyped(state, object);
     if was_prototyped {
-        note_prototyped_entry(state, object);
-    } else {
-        clear_prototyped(state, object);
+        pf2c_state(state).prototyped_permanents.push(link);
     }
 }
 
@@ -569,15 +584,13 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: crate::ids::PlayerId) {
         return;
     }
     let now = TurnV1::now(state);
+    // A phased-out permanent keeps its marks (702.26d).
+    let holds = |link: &ObjectLinkV4| crate::state::battlefield_incarnation_holds(state, *link);
     let live_proto: Vec<ObjectLinkV4> = pf2c
         .prototyped_permanents
         .iter()
         .copied()
-        .filter(|link| {
-            state.objects.try_get(link.object).is_some_and(|live| {
-                live.zone == Zone::Battlefield && live.zone_change_count == link.zone_change_count
-            })
-        })
+        .filter(holds)
         .collect();
     let live_switches: Vec<(ObjectLinkV4, TurnV1)> = pf2c
         .pt_switches
@@ -595,11 +608,7 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: crate::ids::PlayerId) {
         .saheeli_prev_prototyped
         .iter()
         .copied()
-        .filter(|link| {
-            state.objects.try_get(link.object).is_some_and(|live| {
-                live.zone == Zone::Battlefield && live.zone_change_count == link.zone_change_count
-            })
-        })
+        .filter(holds)
         .collect();
     let has_pending_golem_trigger = state.stack.iter().any(|item| {
         item.kind == StackItemKind::TriggeredAbility

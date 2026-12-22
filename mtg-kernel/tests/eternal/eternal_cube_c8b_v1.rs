@@ -3330,3 +3330,182 @@ fn cube_copies_second_woodland_copy_goes_over_saheelis() {
         });
     }
 }
+
+// ---- What a covering copy effect hides -----------------------------------------------
+
+fn is_golem(state: &GameState, object: ObjectId, size: (i32, i32), value: u16, colors: u8) {
+    let live = state.objects.get(object);
+    assert_eq!(live.card_def, id("Boulderbranch Golem"));
+    assert_eq!(power_toughness(state, object), size);
+    assert_eq!(engine::object_mana_value(state, object), value);
+    assert_eq!(engine::object_color_mask(state, object), colors);
+}
+
+fn is_prototyped_golem(state: &GameState, object: ObjectId) {
+    is_golem(state, object, (3, 3), 4, mana_color_mask(ManaColor::G));
+}
+
+fn is_full_golem(state: &GameState, object: ObjectId) {
+    is_golem(state, object, (6, 5), 7, 0);
+}
+
+/// `actor` casts a Boulderbranch Golem for its prototype cost.
+fn cast_prototyped_golem(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    let golem = put(state, actor, "Boulderbranch Golem", Zone::Hand);
+    pool(state, actor, &[ManaColor::G], 3);
+    assert!(castable(state, golem));
+    act(state, Action::CastSpell(golem));
+    if let Decision::ChooseCastMode { .. } = next(state) {
+        act(state, Action::ChooseCastMode(engine::CastMode::Alternative));
+    }
+    settled(state);
+    assert_eq!(zone(state, golem), Zone::Battlefield);
+    is_prototyped_golem(state, golem);
+    golem
+}
+
+/// `actor`'s main phase with Saheeli cast this turn.
+fn with_saheeli(actor: PlayerId) -> (GameState, ObjectId) {
+    let mut state = main_phase_of(actor);
+    let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+    pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+    cast(&mut state, saheeli, &[]);
+    settled(&mut state);
+    (state, saheeli)
+}
+
+/// `actor` casts Assimilation Aegis, which exiles the opponent's `card`.
+fn aegis_exiling(state: &mut GameState, actor: PlayerId, card: ObjectId) -> ObjectId {
+    let aegis = put(state, actor, "Assimilation Aegis", Zone::Hand);
+    pool(state, actor, &[ManaColor::U, ManaColor::W], 1);
+    cast(state, aegis, &[]);
+    settle_choosing(state, card);
+    assert_eq!(zone(state, card), Zone::Exile);
+    aegis
+}
+
+/// `actor` equips `host` with `aegis`, so it becomes the exiled `card`.
+fn equip_aegis(
+    state: &mut GameState,
+    actor: PlayerId,
+    aegis: ObjectId,
+    host: ObjectId,
+    card: ObjectId,
+) {
+    pool(state, actor, &[ManaColor::W; 2], 0);
+    activate(state, aegis, 0, &[Target::Object(host)]);
+    settled(state);
+    assert_eq!(
+        state.objects.get(host).card_def,
+        state.objects.get(card).card_def
+    );
+}
+
+/// `actor` destroys `target` with Disenchant.
+fn disenchant_by(state: &mut GameState, actor: PlayerId, target: ObjectId) {
+    let spell = put(state, actor, "Disenchant", Zone::Hand);
+    pool(state, actor, &[ManaColor::W], 1);
+    cast(state, spell, &[Target::Object(target)]);
+    settled(state);
+    assert_eq!(zone(state, target), Zone::Graveyard);
+}
+
+/// Plays on to the next first main phase of `player`, with nothing waiting.
+fn to_main_of(state: &mut GameState, player: PlayerId) {
+    pass_until(state, |s| {
+        s.active_player == player
+            && s.step == Step::Main1
+            && s.stack.is_empty()
+            && s.engine.pending_triggers.is_empty()
+    });
+}
+
+/// `player` plays Talon Gates of Madara, and `object` phases out.
+fn phase_out(state: &mut GameState, player: PlayerId, object: ObjectId) {
+    let gates = put(state, player, "Talon Gates of Madara", Zone::Hand);
+    next(state);
+    act(state, Action::PlayLand(gates));
+    settle_choosing(state, object);
+    assert_eq!(zone(state, object), Zone::Command);
+}
+
+/// Assimilation Aegis makes a prototyped Golem a copy of a Golem card, which
+/// is not prototyped. Then Saheeli makes it a copy of another prototyped one.
+/// As each copy ends, the values beneath it show again.
+#[test]
+fn cube_copies_prototype_values_belong_to_the_copy_that_shows() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let golem = cast_prototyped_golem(&mut state, actor);
+        let other = cast_prototyped_golem(&mut state, actor);
+        let opponent = actor.opponent();
+        let full = put(
+            &mut state,
+            opponent,
+            "Boulderbranch Golem",
+            Zone::Battlefield,
+        );
+        is_full_golem(&state, full);
+        let aegis = aegis_exiling(&mut state, actor, full);
+        equip_aegis(&mut state, actor, aegis, golem, full);
+        is_full_golem(&state, golem);
+        is_full_golem(&reload(&state), golem);
+        saheeli_copies(&mut state, saheeli, golem, other);
+        live_and_reloaded(state, |state| {
+            next(state);
+            is_prototyped_golem(state, golem);
+            to_next_main(state, actor);
+            is_full_golem(state, golem);
+            disenchant_by(state, actor, aegis);
+            is_prototyped_golem(state, golem);
+            is_prototyped_golem(state, other);
+        });
+    }
+}
+
+/// Saheeli's copy ends beneath an Assimilation Aegis copy. The Golem's own
+/// prototype values wait there and show once the Aegis is gone.
+#[test]
+fn cube_copies_prototype_values_return_from_beneath_an_aegis_copy() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let golem = cast_prototyped_golem(&mut state, actor);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        let opponent = actor.opponent();
+        let enforcer = put(&mut state, opponent, "Myr Enforcer", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, golem, elves);
+        let aegis = aegis_exiling(&mut state, actor, enforcer);
+        equip_aegis(&mut state, actor, aegis, golem, enforcer);
+        live_and_reloaded(state, |state| {
+            to_next_main(state, actor);
+            assert_eq!(state.objects.get(golem).card_def, id("Myr Enforcer"));
+            assert_eq!(power_toughness(state, golem), (4, 4));
+            disenchant_by(state, actor, aegis);
+            is_prototyped_golem(state, golem);
+        });
+    }
+}
+
+/// A prototyped Golem that was phased out for a turn is still prototyped, also
+/// if Saheeli's copy ended while it was away.
+#[test]
+fn cube_copies_prototyped_golem_phases_in_prototyped() {
+    for actor in [P0, P1] {
+        for copied in [false, true] {
+            let (mut state, saheeli) = with_saheeli(actor);
+            let golem = cast_prototyped_golem(&mut state, actor);
+            if copied {
+                let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+                saheeli_copies(&mut state, saheeli, golem, elves);
+            }
+            phase_out(&mut state, actor, golem);
+            live_and_reloaded(state, |state| {
+                to_main_of(state, actor.opponent());
+                assert_eq!(zone(state, golem), Zone::Command);
+                to_main_of(state, actor);
+                assert_eq!(zone(state, golem), Zone::Battlefield);
+                is_prototyped_golem(state, golem);
+            });
+        }
+    }
+}

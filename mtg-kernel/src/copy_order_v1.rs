@@ -160,6 +160,16 @@ fn layers(state: &GameState, host: ObjectLinkV4) -> Option<Vec<CopyKindV1>> {
     (kinds.len() < 2 || kinds.iter().all(|kind| kind.is_aegis())).then_some(kinds)
 }
 
+/// The copy effects on `object`, oldest first. `None` if an older save has two
+/// or more there without their order.
+pub(crate) fn copies(state: &GameState, object: ObjectId) -> Option<Vec<CopyKindV1>> {
+    let host = ObjectLinkV4 {
+        object,
+        zone_change_count: state.objects.try_get(object)?.zone_change_count,
+    };
+    layers(state, host)
+}
+
 /// The newest copy on `object`, if its order is saved.
 pub(crate) fn top(state: &GameState, object: ObjectId) -> Option<CopyKindV1> {
     let host = ObjectLinkV4 {
@@ -172,11 +182,7 @@ pub(crate) fn top(state: &GameState, object: ObjectId) -> Option<CopyKindV1> {
 /// Whether the newest copy on `object` comes from Curie's ability. `None` if
 /// an older save has two or more copies there without their order.
 pub(crate) fn curie_copy_is_newest(state: &GameState, object: ObjectId) -> Option<bool> {
-    let host = ObjectLinkV4 {
-        object,
-        zone_change_count: state.objects.try_get(object)?.zone_change_count,
-    };
-    Some(layers(state, host)?.last() == Some(&CopyKindV1::Curie))
+    Some(copies(state, object)?.last() == Some(&CopyKindV1::Curie))
 }
 
 /// The definition beneath every copy in `host`'s row, if it has one.
