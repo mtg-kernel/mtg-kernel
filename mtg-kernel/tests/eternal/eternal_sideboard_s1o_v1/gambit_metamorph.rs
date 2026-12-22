@@ -2,8 +2,8 @@
 //! other replacement effects (CR 616.1c), which then see what it would enter as (CR 614.12).
 
 use super::{
-    act, cast, cast_gambit, choose_mage_name, gambit_pick, game, next, objects, pool, priority,
-    put, set, settle, settled, zone, GAMBIT, P0, P1,
+    act, cast, cast_gambit, choose_mage_name, deck, gambit_pick, game, next, objects,
+    play_observed, pool, priority, put, set, settle, settled, zone, Policy, GAMBIT, P0, P1,
 };
 use mtg_kernel::card_def::{CardType, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, CastMode, Decision, UnsupportedMechanic};
@@ -455,4 +455,50 @@ fn stronghold_gambit_stops_for_a_copy_of_a_face_down_creature() {
             assert_eq!(zone(&state, baloth), Zone::Hand);
         }
     }
+}
+
+/// Whole games through public sessions, each played twice. The question comes right after the
+/// choices for the Gambit.
+#[test]
+fn stronghold_gambit_and_metamorph_decks_finish_and_replay_through_public_sessions() {
+    let red = deck(&[
+        ("Mountain", 14),
+        ("Sol Ring", 4),
+        (GAMBIT, 10),
+        (METAMORPH, 12),
+    ]);
+    let green = deck(&[
+        ("Forest", 16),
+        ("Mind Stone", 4),
+        (METAMORPH, 8),
+        (BALOTH, 12),
+    ]);
+    let mut copies = 0;
+    for (pair, first_seed) in [
+        ([red.clone(), green.clone()], 0x1636_0000_u64),
+        ([green, red], 0x1636_0010),
+    ] {
+        for seed in first_seed..first_seed + 2 {
+            for policy in [
+                Policy::Ranked,
+                Policy::Random(seed + 0x100),
+                Policy::Random(seed + 0x200),
+            ] {
+                let mut after_gambit = false;
+                let game = play_observed(pair.clone(), None, seed, policy, &mut |_, action| {
+                    let semantic = &action["semantic"];
+                    let source = semantic["source"]["card_db_id"]
+                        .as_u64()
+                        .map(|id| CARD_DEFS[id as usize].name);
+                    if after_gambit && source == Some(METAMORPH) {
+                        copies += usize::from(semantic["action_kind"] == "choose_effect_target");
+                    }
+                    after_gambit = source == Some(GAMBIT);
+                });
+                let replay = play_observed(pair.clone(), None, seed, policy, &mut |_, _| {});
+                assert_eq!(game.transcript_sha256, replay.transcript_sha256);
+            }
+        }
+    }
+    assert!(copies > 0, "no Metamorph copied anything");
 }
