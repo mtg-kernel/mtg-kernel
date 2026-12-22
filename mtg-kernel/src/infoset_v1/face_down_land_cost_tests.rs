@@ -553,3 +553,79 @@ fn issue1738_menus_and_exports_do_not_show_the_face_down_card() {
         assert!(forest == bolt, "{outlet:?}, {lands}, {me:?}");
     }
 }
+
+/// Boarding Party's cascade finds Monstrous Emergence, which `me` can pay for
+/// with the creature card in their hand. An export for the opponent has a
+/// Forest in that hidden place instead, so there nobody could pay. The offer
+/// says nothing about lands, so it stays open in every export, and `me` can
+/// decline it.
+#[test]
+fn issue1738_an_offer_that_a_hidden_hand_pays_for_stays_open_in_exports() {
+    let template = import_template();
+    let ids = |names: &[&str]| names.iter().map(|name| def(name)).collect::<Vec<_>>();
+    let troll = def("Troll of Khazad-dum");
+    for me in SEATS {
+        let them = me.opponent();
+        let mine = [
+            "Boarding Party",
+            "Troll of Khazad-dum",
+            "Monstrous Emergence",
+        ];
+        let mine = [&mine[..], &["Forest"; 5][..]].concat();
+        let theirs = [&["Island"; 6][..], &["Llanowar Elves"][..]].concat();
+        let mut lists = [ids(&mine), ids(&theirs)];
+        if me == PlayerId::P1 {
+            lists.swap(0, 1);
+        }
+        let mut state = copy_game_starting(&lists, &[me, me, them, them], me);
+        put(&mut state, them, "Llanowar Elves");
+        float(&mut state, me, &[(ManaColor::R, 1), (ManaColor::C, 5)]);
+        advance_until_decision(&mut state);
+        let party = hand_card(&state, me, def("Boarding Party"));
+        act(&mut state, Action::CastSpell(party)).unwrap();
+        drive(&mut state, |_, decision| match decision {
+            Decision::CastSpellOrPass { .. } => Some(Action::Pass),
+            Decision::ChooseEffectOption { player, .. } => {
+                assert_eq!(*player, me);
+                None
+            }
+            other => panic!("{me:?}: unexpected choice: {other:?}"),
+        });
+        for ((mode, export), viewer) in EXPORT_MODES
+            .into_iter()
+            .flat_map(|mode| SEATS.map(|viewer| (mode, viewer)))
+        {
+            let at = format!("{me:?}, {mode}, {viewer:?}");
+            let out = match export(&token_input(&state, viewer, &lists)) {
+                Ok(out) => out,
+                Err(ExportErrorV1::Refused { .. }) if mode != "v1" => continue,
+                Err(error) => panic!("{at}: {error:?}"),
+            };
+            let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+            let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
+            let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
+            let game = imported.game_state();
+            let hand = &game.players[me.index()].hand;
+            let holds_troll = hand
+                .iter()
+                .any(|id| game.objects.get(*id).card_def == troll);
+            assert_eq!(holds_troll, viewer == me, "{at}");
+            let menu = imported.diagnostic_current_action_semantics().unwrap();
+            let offered = menu
+                .iter()
+                .filter(|action| matches!(action, Semantic::ChooseEffectOption { .. }))
+                .count();
+            assert_eq!((offered, menu.len()), (2, 2), "{at}: {menu:?}");
+            let decline = |a: &Semantic| {
+                matches!(
+                    a,
+                    Semantic::ChooseEffectOption {
+                        option_index: 1,
+                        ..
+                    }
+                )
+            };
+            answer(&mut imported, decline, &at);
+        }
+    }
+}
