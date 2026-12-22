@@ -1048,7 +1048,7 @@ jobs:
 
   # Every Limited group uses one feature set. One job per system builds the
   # library tests and the Limited process binaries once, as two parallel
-  # parts, instead of each of 22 groups compiling them again. A third part
+  # parts, instead of each group compiling them again. A third part
   # builds the default-feature library test binary once to list its cases:
   # the Limited-only shards need only that list, and each of them used to
   # build the binary for it (16 minutes on hosted Linux).
@@ -1232,14 +1232,8 @@ jobs:
         # Pull requests run the Limited groups on Linux only; Windows-only
         # group sets other than windows-pr run them on Windows only.
         os: ${{ fromJSON(needs.detect-changes.outputs.scope == 'pr' && '["ubuntu-24.04"]' || contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) && '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}
-        # Slowest groups first: GitHub creates matrix jobs in this order, and
-        # while other runs hold the account's hosted runners the groups start
-        # one by one (run 44377022866: from minute 25 to 38 after the shared
-        # build). The model shards (12 to 44 minutes there) and the
-        # Limited-only shards (23 to 31) are listed before the short groups so
-        # that they are created first. Whether that starts them earlier is not
-        # guaranteed (runners need not start jobs in creation order) and is to
-        # be measured.
+        # List the model and Limited-only shards first so GitHub creates
+        # those jobs first. Runners can still start them in any order.
         group:
           - limited-model
           - limited-model-1
@@ -1254,6 +1248,9 @@ jobs:
           - limited-only
           - limited-only-1
           - limited-only-2
+          - limited-only-3
+          - limited-only-4
+          - limited-only-5
           - limited-v5
           - limited
           - limited-protocols
@@ -1691,9 +1688,11 @@ jobs:
           retention-days: 14
 
       # The default-feature case names come from the limited-build job's
-      # default-list part, so a shard builds nothing: it runs its share of
-      # the cases (on 2026-11-18 the two shards of that day ran 35 minutes
-      # of cases each; three shards hold about 23 minutes each).
+      # default-list part. Each shard runs its share of both steps below.
+      # With Linux times from run 50977059305 (2026-12-22) and an assumed
+      # five minutes per Drake seat, the longest job including setup takes
+      # an estimated 12:45 with six shards or 14:01 with five. The longest
+      # model job takes an estimated 13:25.
       - name: Download the default-feature library case list
         if: ${{ !cancelled() && startsWith(matrix.group, 'limited-only') }}
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -1717,7 +1716,7 @@ jobs:
           fi
           list=$(find limited-default-list -mindepth 2 -maxdepth 2 -type f -name default-library-list.json | sort -V | tail -n 1)
           test -n "$list" || { echo "Missing the default library case list" >&2; exit 1; }
-          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --shard-index "$shard" --shard-count 3 --isolated-cases --skip-ignored --limited-only-workflow .github/workflows/ci.yml --default-library-list "$list"
+          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --shard-index "$shard" --shard-count 6 --isolated-cases --skip-ignored --limited-only-workflow .github/workflows/ci.yml --default-library-list "$list"
 
       # The cases both builds compile run in the workspace suite with default
       # features only, so one that fails only under Limited went unseen
@@ -1740,7 +1739,7 @@ jobs:
           fi
           list=$(find limited-default-list -mindepth 2 -maxdepth 2 -type f -name default-library-list.json | sort -V | tail -n 1)
           test -n "$list" || { echo "Missing the default library case list" >&2; exit 1; }
-          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --shard-index "$shard" --shard-count 3 --isolated-cases --skip-ignored --limited-shared-workflow .github/workflows/ci.yml --default-library-list "$list"
+          python python/tools/run_rust_lib_filters.py --features limited-fdn-fixtures --shard-index "$shard" --shard-count 6 --isolated-cases --skip-ignored --limited-shared-workflow .github/workflows/ci.yml --default-library-list "$list"
 
       - name: Report the hosted Linux runner's memory use
         if: always() && steps.memory_guard.outcome == 'success'
