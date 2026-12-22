@@ -148,6 +148,10 @@ def call(name, arguments):
     raise ValueError(f"{name} of a {type(arguments[0]).__name__}")
 
 
+# Tests that run a step's own commands need the tools of a hosted Linux machine.
+STEP_TOOLS = sys.platform.startswith("linux") and all(map(shutil.which, ("bash", "tar", "zstd")))
+
+
 def evaluate(expression, **context):
     evaluator = Evaluator(expression, context)
     value = evaluator.either()
@@ -760,10 +764,9 @@ class MatrixTests(unittest.TestCase):
         unpack = steps["Unpack the shared Eternal integration build as current output"]
         self.assertIn('if [ -z "$archive" ]; then', unpack)
         # The build names its commit, and a part stamps the files as current only for its own checkout.
-        self.assertIn("git rev-parse HEAD > target/release/mtg-ci-build-commit\n          tar -cf eternal-integration.tar",
-                      build)
+        self.assertIn("git rev-parse HEAD > target/release/mtg-ci-build-commit\n          tar -cf - ", build)
         check = unpack.index('if [ "$built" != "$(git rev-parse HEAD)" ]; then')
-        self.assertLess(unpack.index('tar -xf "$archive" -C target'), check)
+        self.assertLess(unpack.index('"$archive" | tar -xf - -C target'), check)
         self.assertLess(check, unpack.index("rm -rf -- target\n            exit 0"))
         self.assertLess(unpack.index("rm -rf -- target\n            exit 0"), unpack.index("find target -exec touch"))
         # The inventory job compares the build job's list with every part's executed names.
@@ -944,8 +947,7 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(ARTIFACT_USE.findall(text), ["actions/upload-artifact@v4", "actions/download-artifact@v4",
                                                       "actions/upload-artifact@main"])
 
-    @unittest.skipUnless(sys.platform.startswith("linux") and shutil.which("bash") and shutil.which("tar"),
-                         "runs the step's own bash on Linux")
+    @unittest.skipUnless(STEP_TOOLS, "runs the step's own bash on Linux")
     def test_a_part_trusts_only_a_build_of_its_own_commit(self):
         # The unpack step itself, run on three archives: a build of this checkout's commit is stamped as
         # current; a build of another commit, or one that names no commit, is thrown away with a warning.
@@ -978,8 +980,10 @@ class MatrixTests(unittest.TestCase):
                     (built / "mtg-ci-build-commit").write_text(marker + "\n", encoding="utf-8")
                 staging = root / "temp" / f"shared-{name}-build" / f"{name}-build-ubuntu-24.04-1"
                 staging.mkdir(parents=True)
-                subprocess.run(["tar", "-cf", str(staging / f"{name}.tar"), "-C", str(root / "built"),
-                                "release"], check=True)
+                archive = staging / f"{name}.tar"
+                subprocess.run(["tar", "-cf", str(archive), "-C", str(root / "built"), "release"], check=True)
+                if f"/{name}.tar.zst" in script:
+                    subprocess.run(["zstd", "-q", "--rm", "--long=31", str(archive)], check=True)
                 work = root / "work"
                 work.mkdir()
                 environment = {**os.environ, "PATH": f"{root / 'bin'}{os.pathsep}{os.environ['PATH']}",
@@ -994,6 +998,63 @@ class MatrixTests(unittest.TestCase):
                 else:
                     self.assertIn(f"::warning::The shared {title} build is of commit", result.stdout)
                     self.assertFalse((work / "target").exists())
+
+    def test_the_two_large_builds_are_packed_with_the_window_they_are_unpacked_with(self):
+        # zstd refuses an archive whose window is larger than the one it was told to allow.
+        packages = [(job_block("limited-build", "rust-limited-groups"), job_block("rust-limited-groups", "rust-tests"),
+                     "limited-${{ matrix.part }}"),
+                    (job_block("eternal-integration-build", "rust-eternal-integration-parts"),
+                     job_block("rust-eternal-integration-parts", "eternal-integration-inventory"),
+                     "eternal-integration")]
+        for build, parts, name in packages:
+            with self.subTest(package=name):
+                self.assertIn("          tar -cf - --exclude=release/incremental -C target release | "
+                              f"zstd -q -T0 -3 --long=31 -o {name}.tar.zst\n", build)
+                # Packed already: the upload must not spend a minute on it again.
+                (upload,) = [step for step in build.split("\n      - name: ") if f"path: {name}.tar.zst\n" in step]
+                self.assertIn("          if-no-files-found: error\n", upload)
+                self.assertIn("          compression-level: 0\n", upload)
+                self.assertEqual(parts.count('zstd -dc --long=31 "$archive" | tar -xf - -C target\n'), 1)
+
+    @unittest.skipUnless(STEP_TOOLS, "runs the steps' own bash on Linux")
+    def test_limited_groups_unpack_what_the_build_packed(self):
+        # Both steps themselves: pack the two parts, unpack those a group asks for, stop if one is missing.
+        def script(block, name):
+            (step,) = [step for step in block.split("\n      - name: ") if step.startswith(name)]
+            return textwrap.dedent(step.split("        run: |\n", 1)[1])
+
+        pack = script(job_block("limited-build", "rust-limited-groups"), "Package the shared Limited")
+        unpack = script(job_block("rust-limited-groups", "rust-tests"), "Unpack the shared Limited build")
+        self.assertNotIn("${{", unpack)
+
+        def run(command, directory, **environment):
+            return subprocess.run(["bash", "-eo", "pipefail", "-c", command], cwd=directory, text=True,
+                                  env={**os.environ, "RUNNER_OS": "Linux", **environment}, capture_output=True)
+
+        for built, wanted in (("tests", "tests"), ("binaries tests", "binaries tests"), ("tests", "binaries tests")):
+            with self.subTest(built=built, wanted=wanted), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                for part in built.split():
+                    release = root / part / "target" / "release"
+                    (release / "incremental").mkdir(parents=True)
+                    (release / part).write_text(part, encoding="utf-8")
+                    os.utime(release / part, (1, 1))
+                    packed = run(pack.replace("${{ matrix.part }}", part), root / part)
+                    self.assertEqual(packed.returncode, 0, packed.stderr)
+                    staging = root / "temp" / "shared-limited-build" / f"limited-build-ubuntu-24.04-{part}-1"
+                    staging.mkdir(parents=True)
+                    (root / part / f"limited-{part}.tar.zst").rename(staging / f"limited-{part}.tar.zst")
+                work = root / "work"
+                work.mkdir()
+                result = run(unpack, work, RUNNER_TEMP=str(root / "temp"), PARTS=wanted)
+                if built != wanted:
+                    self.assertNotEqual(result.returncode, 0)
+                    self.assertIn("Missing shared Limited binaries artifact", result.stderr)
+                    continue
+                self.assertEqual(result.returncode, 0, result.stderr)
+                files = {path.name: path.stat().st_mtime for path in (work / "target" / "release").iterdir()}
+                self.assertEqual(sorted(files), wanted.split())
+                self.assertGreater(min(files.values()), 1_000_000)
 
     def test_the_eternal_integration_jobs_run_where_the_group_ran_and_gate_the_merge(self):
         text = WORKFLOW.read_text(encoding="utf-8")
@@ -1171,7 +1232,36 @@ class MatrixTests(unittest.TestCase):
             (line,) = [line for line in limited.splitlines() if marker in line]
             self.assertIn('--default-library-list "$list"', line)
         # The shared Limited build's own download pattern does not pick up the list.
-        self.assertIn("pattern: limited-build-${{ matrix.os }}-*", limited)
+        self.assertIn("pattern: limited-build-${{ matrix.os }}-", limited)
+
+    def test_only_limited_groups_that_start_servers_download_them(self):
+        # The servers are 6 GB unpacked, the library's test program is 0.5 GB.
+        limited = job_block("rust-limited-groups", "rust-tests")
+        steps = limited.split("\n      - name: ")[1:]
+        names = [step.split("\n", 1)[0] for step in steps]
+        fetch = steps[names.index("Download the shared Limited build")]
+        unpack = steps[names.index("Unpack the shared Limited build as current output")]
+        (pattern,) = re.findall(r"^          pattern: (.+)$", fetch, re.MULTILINE)
+        (parts,) = re.findall(r"^          PARTS: (.+)$", unpack, re.MULTILINE)
+        self.assertIn("          for part in $PARTS; do\n", unpack)
+
+        def filled(value, group):
+            return re.sub(r"\$\{\{ (.+?) \}\}", lambda found: str(evaluate(
+                found[1], **{"matrix.os": "ubuntu-24.04", "matrix.group": group})), value)
+
+        tests_only = ("limited-model", "limited-only")
+        for group in matrix_groups(limited):
+            with self.subTest(group=group):
+                alone = group.startswith(tests_only)
+                self.assertEqual(filled(pattern, group), "limited-build-ubuntu-24.04-" + "tests-" * alone + "*")
+                self.assertEqual(filled(parts, group), "tests" if alone else "binaries tests")
+        # Those groups run library filters and nothing that needs a server or another test program.
+        for step in steps[names.index("Unpack the shared Limited build as current output") + 1:]:
+            condition = re.search(r"^        if: (.+)$", step, re.MULTILINE)
+            with self.subTest(step=step.split("\n", 1)[0]):
+                self.assertTrue("matrix.group" in condition[1] or "steps.memory_guard" in condition[1])
+                if any(name in condition[1] for name in tests_only):
+                    self.assertNotRegex(step, r"\bcargo |/release/| --bin | --test | run_rust_integration_tests")
 
     def test_the_budget_step_knows_exactly_the_pull_request_windows_groups(self):
         block = job_block("rust-test-groups", "limited-build")
