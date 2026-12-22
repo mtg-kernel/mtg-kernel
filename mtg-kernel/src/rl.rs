@@ -18516,6 +18516,41 @@ mod borrowed_common_observation_v42_tests {
                         ),
                     );
                 }
+                // Two valid requests that differ only in the substep index.
+                let first_of_two = BorrowedCommonObservationV42::build(
+                    (scope, &state),
+                    &surface,
+                    actor,
+                    3,
+                    7,
+                    (0, 2),
+                )
+                .unwrap();
+                for (substep, reused) in [((0, 2), true), ((1, 2), false)] {
+                    assert_eq!(
+                        first_of_two.matches((scope, &state), &surface, actor, 3, 7, substep),
+                        reused
+                    );
+                    same_result(
+                        common_family_observation_storage_from_borrowed(
+                            (scope, &state),
+                            &surface,
+                            actor,
+                            3,
+                            7,
+                            substep,
+                            Some(&first_of_two),
+                        ),
+                        common_family_observation_storage_scoped(
+                            (scope, &state),
+                            &surface,
+                            actor,
+                            3,
+                            7,
+                            substep,
+                        ),
+                    );
+                }
                 assert_eq!(original, serde_json::to_vec(&state).unwrap());
             }
         }

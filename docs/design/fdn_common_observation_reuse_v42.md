@@ -20,6 +20,8 @@ Verification for this source is pinned Rust 1.94.1 formatting, diff checks and s
 
 ## Extension to the later scopes, 2026-12-22
 
-The eleven scopes added after Prepared V57 (Next Five V59 through Kaito V75) were never added to the reuse list, so each of their complete observations ran the whole common build, with its complete state check, 25 times on one unchanged world. `CommonProjectionScopeV42::shares_common_build` now lists every scope without a wildcard arm, so a new scope has to choose. The request identity, the outer checks and the ten older scopes are unchanged.
+The eleven scopes added after Prepared V57 (Next Five V59 through Kaito V75) were never added to the reuse list, so each of their complete observations ran the whole common build, with its complete state check, 26 times on one unchanged world: once for the outer observation and 25 times in the family assembly. It now runs twice, once for each. `CommonProjectionScopeV42::shares_common_build` now lists every scope without a wildcard arm, so a new scope has to choose. The request identity, the outer checks and the ten older scopes are unchanged.
+
+The source identities (`producer_sha256`) of these observations cover `rl.rs` and `akroma_family_public_v40.rs`. They, and the commitments over them, change with this edit as with every edit to either file, so an artifact recorded by an older build is still refused. Every other value is the same as with the full rebuild.
 
 Two more tests cover this. `rl::borrowed_common_observation_v42_tests::one_complete_assembly_builds_the_common_view_once_in_every_sharing_scope_both_seats` compares every family value with the full rebuild in all thirteen sharing scopes and counts one common build against 25. `rl_session::kaito_v75::tests::paid_kaito_shared_common_build_equals_full_rebuild_through_discard_and_restore_both_seats` does the same at five decisions of a paid Kaito game, including after a restore.
