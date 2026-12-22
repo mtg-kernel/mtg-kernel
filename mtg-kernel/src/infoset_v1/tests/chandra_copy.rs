@@ -2,6 +2,9 @@
 //! stolen, redirected or countered (#1331). Once that spell leaves the stack,
 //! an export replaces the historical references to it, and to a target that
 //! moved, with placeholders. The payload must still load and make the copy.
+//!
+//! Chandra has left too. The exporter refuses any game with a planeswalker's
+//! loyalty on the battlefield (#1552).
 use super::{
     copy_game, hand_card, pass_until_stack_empty, token_input, FastActorSessionV1, PayloadV1,
     EXPORT_MODES,
@@ -50,6 +53,13 @@ fn cast(
     }
     let spell = hand_card(state, player, id(name));
     issue_and_step_for_test(state, Action::CastSpell(spell)).unwrap();
+    // Blue Elemental Blast asks only while a red spell is on the stack.
+    if matches!(
+        advance_until_decision(state),
+        Decision::ChooseSpellMode { .. }
+    ) {
+        issue_and_step_for_test(state, Action::ChooseSpellMode(1)).unwrap();
+    }
     if let Some(target) = target {
         issue_and_step_for_test(state, Action::ChooseTarget(target)).unwrap();
     }
@@ -63,7 +73,8 @@ fn snapshot(trigger: &StackItem) -> &StackItem {
     spell
 }
 
-/// P0 has priority with Chandra's trigger on top of the stack.
+/// P0 has priority with Chandra's trigger on top of the stack. P0 has
+/// destroyed Chandra in response.
 fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
     let mut lists = [
         [
@@ -72,6 +83,7 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
             "Counterspell",
             "Llanowar Elves",
             "Swords to Plowshares",
+            "Blue Elemental Blast",
         ]
         .map(id)
         .to_vec(),
@@ -80,7 +92,7 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
     for list in &mut lists {
         list.extend([id("Island"); 6]);
     }
-    let mut state = copy_game(&lists, &[P0, P1, P0, P0, P0, P0]);
+    let mut state = copy_game(&lists, &[P0, P1, P0, P0, P0, P0, P0]);
     let elves = hand_card(&state, P0, id("Llanowar Elves"));
     propose_and_commit(
         &mut state,
@@ -157,6 +169,19 @@ fn waiting(theft: Theft, countered: bool) -> (GameState, [Vec<u16>; 2]) {
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { player: P0, .. }
     ));
+    cast(
+        &mut state,
+        P0,
+        "Blue Elemental Blast",
+        &[(ManaColor::U, 1)],
+        Some(Target::Object(chandra)),
+    );
+    pass_both(&mut state);
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    assert_eq!(state.objects.get(chandra).zone, Zone::Graveyard);
     let exiled = theft == Theft::TargetsDepartedElves;
     assert_eq!(state.objects.get(elves).zone == Zone::Exile, exiled);
     assert_eq!(state.stack.len(), if countered { 1 } else { 2 });
