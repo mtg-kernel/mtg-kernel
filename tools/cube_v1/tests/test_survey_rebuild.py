@@ -102,6 +102,8 @@ class RebuildTests(unittest.TestCase):
         self.rows[0].update(group="Multicolor", name=" \u00e9\"\\\n ")
         self.ids[0].update(name=self.rows[0]["name"], has_definition=False, card_id=None)
         self.files["gaps.json"]["fdn_only"].append(self.ids[0]["name"])
+        omitted = self.files["removals.json"][0]
+        next(row for row in self.ids if row["name"] == omitted).update(has_definition=False, card_id=None)
         self.files["removals.json"].insert(0, self.ids[0]["name"])
         self.write()
         self.run_tool()

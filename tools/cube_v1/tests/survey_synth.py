@@ -301,11 +301,11 @@ class Run:
 
 def damage_fixture(root, fixture):
     kind = {"broken_ending": "broken_check", "early": "refusal_other", "no_refs": "refusal_other", "narrow": "step_error",
-            "token": "refusal_encoding", "drawn": "panic", "sourced": "terminal_halted",
+            "token": "refusal_encoding", "sourced": "terminal_halted",
             "empty": "terminal_before_menu", "group": "refusal_other", "initial": "refusal_other"}.get(fixture, fixture)
     if kind not in STAGES and kind != "panic_draw":
         kind = "natural"
-    steps = {"early": 0, "no_refs": 1, "narrow": 1, "sourced": 3, "drawn": 0}.get(fixture, 4)
+    steps = {"early": 0, "no_refs": 1, "narrow": 1, "sourced": 3}.get(fixture, 4)
     signed = fixture in ("confirmation", "known")
     purpose = "confirmation" if fixture == "confirmation" else "survey" if signed else "rehearsal"
     run = Run(root, kinds=(kind,), steps=steps, purpose=purpose, signed=signed)
@@ -333,11 +333,6 @@ def damage_fixture(root, fixture):
         run.stops[0]["decision"].update(substep=1, substeps=2, physical_decision=3)
     elif fixture == "initial":
         run.stops[0]["decision"]["substeps"] = 2
-    elif fixture == "drawn":
-        stop = run.stops[0]
-        stop["stage"] = "draw"
-        stop["choices"]["submitted"] = None
-        stop["last_applied"] = stop["last_sourced"] = dict(state="none")
     elif fixture == "terminal_limit":
         run.stops[0]["decision"] = run.stops[0]["decision"].copy()
     elif fixture == "sourced":

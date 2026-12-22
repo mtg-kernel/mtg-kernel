@@ -127,8 +127,7 @@ class ReaderTests(unittest.TestCase):
                 run = synth.Run(self.root, kind, kinds=(kind,))
                 codes = []
                 if kind == "panic":
-                    run.rules["classes"][kind] = "stop"
-                    codes = ["last_unknown"]
+                    codes = ["void_class", "last_unknown"]
                 elif kind in synth.NO_ROWS:
                     run.rules["classes"][kind] = "stop"
                     codes = ["cards_incomplete"]
@@ -320,7 +319,7 @@ class ReaderTests(unittest.TestCase):
         self.check_runs([run], ["game"])
 
     def test_endings_and_optional_words(self):
-        for kind in ("step_halted", "refusal_other", "other_scored", "panic_draw"):
+        for kind in ("step_halted", "refusal_other", "other_scored"):
             run = synth.Run(self.root, kind, kinds=(kind,))
             run.rules["classes"][run.games[0]["class"]] = "stop"
             self.check_runs([run])
@@ -343,6 +342,9 @@ class ReaderTests(unittest.TestCase):
             stop.update(stage="terminal" if kind == "panic" else "check", refs=[], cards=[],
                         cards_complete=False, choices=synth.NO_CHOICE.copy(), menu=None,
                         decision=None, shown=None, input_digest=None)
+            if kind == "broken_check":
+                self.check_runs([run], ["ledger"])
+                continue
             self.check_runs([run], ["void_class", "cards_incomplete"])
             stop["decision"] = synth.decision(4, 1)
             self.check_runs([run], ["class"])
@@ -515,9 +517,9 @@ class ReaderTests(unittest.TestCase):
             ("natural", "pool.schema", 1, "game"),
             ("natural", "removals", ["unknown"], "format"),
             ("natural", "rules.approval_sha256", 0, "format"),
-            ("natural", "rules.classes", lambda d: {k: v for k, v in d.items() if k != "panic"}, "format"),
+            ("natural", "rules.classes", lambda d: {k: v for k, v in d.items() if k != "refusal_other"}, "format"),
             ("natural", "rules.classes.broken_check", "stop", "format"),
-            ("natural", "rules.classes.panic", 1, "format"),
+            ("natural", "rules.classes.step_error", 1, "format"),
             ("natural", "rules.final_count", 2, "count"),
             ("natural", "rules.name_phases", [], "format"),
             ("natural", "rules.repeats", -1, "format"),
@@ -562,8 +564,8 @@ class ReaderTests(unittest.TestCase):
             ("refusal_other", "stops.0.refusal_kind", {}, "class"),
             ("broken_check", "stops.0.seed", 9, "class"),
             ("panic_draw", "stops.0.stage", 1, "class"),
-            ("drawn", "stops.0.stage", "step", "class"),
-            ("drawn", "stops.0.stage", "menu", "class"),
+            ("panic", "stops.0.choices.submitted", 3, "class"),
+            ("panic_draw", "stops.0.choices.drawn", True, "format"),
             ("natural", "timing.elapsed_ns", -1, "format"),
             ("natural", "timing.games", True, "format"),
             ("natural", "timing.schema", 1, "format"),
@@ -574,6 +576,11 @@ class ReaderTests(unittest.TestCase):
             ("survey", "permit.json", "two finals", "count"),
             ("survey", "permit.json", "missing screen", "count"),
             ("survey", "repeat/deal.json", "different deal", "mismatch"),
+            ("natural", "rules.classes.panic", "stop", "format"),
+            ("natural", "rules.repeats", 65, "format"),
+            ("panic_draw", "stops.0.input_digest", False, "format"),
+            ("panic_draw", "stops.0.choices.confirmed", 0, "class"),
+            ("refusal_other", "stops.0.menu", None, "ledger"),
         ]
 
     def test_damage_table(self):
@@ -623,3 +630,30 @@ class ReaderTests(unittest.TestCase):
         else:
             runs[2] = synth.Run(self.root, "different", phase="repeat", offset=1)
         self.check_runs(runs, [code], "survey")
+
+    def test_panic_snapshot(self):
+        run = synth.Run(self.root, kinds=("panic_draw",))
+        self.check_runs([run], ["void_class"])
+        game, stop = run.games[0], run.stops[0]
+        game["opening"] = None
+        game["ending"] = stop["ending"] = dict(classification="bad", code="bad", reason="bad",
+                                               outcome="bad", winner=None, reward=[3, 2])
+        game["streams"]["uniform"].update(draws=19, end=4)
+        stop["decision"].update(width=0, actor="bad", substep=9)
+        stop["input_digest"] = "unavailable"
+        stop["choices"]["drawn"] = 99
+        stop["stage"] = "step"
+        self.check_runs([run], ["void_class"])
+        stop["choices"]["submitted"] = 99
+        stop["last_applied"] = stop["last_sourced"] = dict(state="unknown")
+        self.check_runs([run], ["void_class", "last_unknown"])
+        run.ledger[0]["policy_word"] = 1
+        self.check_runs([run], ["stream"])
+
+    def test_independent_approvals_and_repeat_bounds(self):
+        c.BOUNDARY = 900
+        run = synth.Run(self.root, purpose="confirmation", signed=True)
+        run.permit["approvals"] = [dict(name="permit", sha256="f" * 64)]
+        for count in (0, 64):
+            run.rules["repeats"] = count
+            self.check_runs([run])

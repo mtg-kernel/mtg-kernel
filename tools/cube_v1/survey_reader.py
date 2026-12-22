@@ -53,13 +53,13 @@ def validate_rules(rules):
         hex_digits(rules["approval_sha256"])
     keys(rules["classes"], " ".join(STAGES))
     check(all(v in ("stop", "void") for v in rules["classes"].values()))
-    check(rules["classes"]["broken_check"] == "void", "format", "broken_check must void")
+    check(all(rules["classes"][kind] == "void" for kind in UNCERTAIN), "format", "panic or check rule")
     for field, options in (("name_fields", FIELDS), ("name_phases", ("screen", "final"))):
         values = array(rules[field])
         check(values and values == [v for v in options if v in values], "format", field)
     widths = [number(n, 1, 64) for n in array(rules["screen_workers"])]
     check(widths and widths == sorted(set(widths)), "format", "screen_workers")
-    number(rules["repeats"])
+    number(rules["repeats"], 0, 64)
     for key in ("screen_count", "final_count"):
         number(rules[key], 1, 100000)
 
@@ -152,7 +152,7 @@ def ending(game, deal):
     keys(obj, "classification outcome code winner reward reason")
     reason = text(obj["reason"])
     category = obj["classification"]
-    if kind == "broken_check":
+    if kind in UNCERTAIN:
         for field in ("classification", "outcome", "code"):
             text(obj[field])
         if obj["winner"] is not None:
@@ -161,7 +161,7 @@ def ending(game, deal):
         for value in obj["reward"]:
             number(value, -(1 << 63))
         return
-    if kind not in ("terminal_before_menu", "panic"):
+    if kind != "terminal_before_menu":
         expected = {"natural": "natural", "terminal_halted": "halted",
                     "terminal_limit": "truncated", "step_error": "halted"}
         check(category == expected[kind], "class", "ending classification")
@@ -190,14 +190,13 @@ def ending(game, deal):
                    code=code, reason=reason), "class", "ending")
 
 
-def opening(game, episode, stage):
+def opening(game, episode):
     obj = game["opening"]
     kind = game["class"]
     if obj is None:
-        check(kind in (*NO_SESSION, "broken_check") or
-              (kind == "panic" and stage in ("configure", "reset")), "game", "missing opening")
+        check(kind in (*NO_SESSION, *UNCERTAIN), "game", "missing opening")
         return None
-    check(kind not in NO_SESSION and stage not in ("configure", "reset"), "game", "unexpected session")
+    check(kind not in NO_SESSION, "game", "unexpected session")
     keys(obj, "cube_actions hand_knowledge_by_name_v2 hand_departures_by_name_v1 mulligan_modes "
          "library_sha256 pregame_decisions first_turn")
     flags = ("cube_actions", "hand_knowledge_by_name_v2", "hand_departures_by_name_v1")
@@ -211,7 +210,7 @@ def opening(game, episode, stage):
         for value in counts:
             number(value)
     check(obj["first_turn"] is None or type(obj["first_turn"]) is str)
-    if kind == "broken_check":
+    if kind in UNCERTAIN:
         return None
     check([obj[f] for f in flags] == [True, True, False] and modes == ["learned"] * 2
           and obj["library_sha256"] == c.library(episode), "game", "opening")
@@ -255,32 +254,33 @@ def source(action):
     return None
 
 
-def menus(row, width, *, broken=False):
+def menus(row, width, *, uncertain=False):
     for k in ("menu", "shown"):
         items = row[k]
         if items is None:
             continue
         array(items)
-        if not broken:
+        if not uncertain:
             check(len(items) == width and width, "ledger", "menu width")
         for action in items:
             text(action["action_kind"])
             validate_action(action)
-            if not broken:
+            if not uncertain:
                 source(action)
-    if not broken and row["shown"] is not None and row["menu"] is not None:
+    if not uncertain and row["shown"] is not None:
+        check(row["menu"] is not None, "ledger", "shown without menu")
         check(encode(row["shown"]) != encode(row["menu"]), "ledger", "identical shown")
 
 
-def decision(row, step, physical, deal, last, *, broken=False):
+def decision(row, step, physical, deal, last, *, uncertain=False):
     d = row["decision"]
     keys(d, "step revision physical_decision substep substeps actor kind width")
-    if broken:
+    if uncertain:
         for field in ("step", "revision", "physical_decision", "substep", "substeps", "width"):
             number(d[field])
         text(d["actor"])
         text(d["kind"])
-        menus(row, d["width"], broken=True)
+        menus(row, d["width"], uncertain=True)
         return None, d["width"], physical
     check(number(d["step"]) == step == number(d["revision"])
           and number(d["physical_decision"]) == physical, "ledger", "decision counters")
@@ -413,43 +413,33 @@ def check_stop(game, stop, last, physical, uniform, policy, deal):
               and drawn is None and submitted is None, "class", "unexpected decision")
         return False
 
+    uncertain = kind in UNCERTAIN
     if stop["input_digest"] is not None:
-        hex_digits(stop["input_digest"])
-    broken = kind == "broken_check"
+        if uncertain:
+            text(stop["input_digest"])
+        else:
+            hex_digits(stop["input_digest"])
     if stop["decision"] is None:
         check(kind in UNCERTAIN and drawn is None and submitted is None, "class", "missing decision")
-        items = stop["menu"] if stop["menu"] is not None else stop["shown"]
-        if items is not None:
-            menus(stop, len(array(items)), broken=broken)
+        menus(stop, None, uncertain=True)
         return False
 
-    actor, width, _ = decision(stop, game["ledger_rows"], physical, deal, last, broken=broken)
+    actor, width, _ = decision(stop, game["ledger_rows"], physical, deal, last, uncertain=uncertain)
+    if uncertain:
+        if drawn is not None:
+            number(drawn)
+        check(submitted is None or number(submitted) == drawn, "class", "submission")
+        return submitted is not None
     if kind in ("refusal_encoding", "refusal_other"):
         check(drawn is None and submitted is None, "class", "policy refusal choices")
         if kind == "refusal_other" and game["streams"]["policy"][actor]["draws"] == policy[actor].draws + 1:
             policy[actor].word()
         return False
-    if kind == "step_error":
-        check(drawn is not None and submitted is not None, "class", "step error choices")
-    else:
-        check(kind in UNCERTAIN, "class", "unexpected open decision")
-    if stage == "step":
-        check(submitted is not None, "class", "step without submission")
-    if submitted is not None:
-        check(number(submitted) == drawn and stage in ("step", "check", "terminal"),
-              "class", "submission")
-    if drawn is not None:
-        check(stage in ("draw", "step", "terminal", "check"), "class", "unexpected draw")
-        check(width and number(drawn) == uniform.word() % width, "stream", "open uniform choice")
-        if not broken:
-            policy[actor].word()
-    elif kind == "panic" and stage != "menu":
-        # A panic can fall between taking a word and recording its choice.
-        if game["streams"]["policy"][actor]["draws"] == policy[actor].draws + 1:
-            policy[actor].word()
-            if stage in ("draw", "check", "terminal") and game["streams"]["uniform"]["draws"] == uniform.draws + 1:
-                uniform.word()
-    return kind in UNCERTAIN and submitted is not None
+    check(kind == "step_error" and drawn is not None, "class", "step error choices")
+    check(submitted is not None and number(submitted) == drawn, "class", "submission")
+    check(number(drawn) == uniform.word() % width, "stream", "open uniform choice")
+    policy[actor].word()
+    return False
 
 
 def check_game(game, stop, episode, rows, deal, lookup):
@@ -469,7 +459,7 @@ def check_game(game, stop, episode, rows, deal, lookup):
         for key in ("seed", "class", "counters", "ending", "streams"):
             same(stop[key], game[key], "class", f"stop {key}")
     ending(game, deal)
-    pregame = opening(game, episode, stop and stop["stage"])
+    pregame = opening(game, episode)
     actor_counts = [0, 0]
     uniform, policy = c.game_streams(seed)
     physical = 0
@@ -485,7 +475,7 @@ def check_game(game, stop, episode, rows, deal, lookup):
              "policy_choice uniform_word choices source reply after")
         check(row["menu"] is not None, "ledger", "missing menu")
         actor, width, physical = decision(row, step, physical, deal, last)
-        if kind != "broken_check":
+        if kind not in UNCERTAIN:
             check_opening_menu(row["menu"], pregame is None or step < sum(pregame))
         if pregame is not None and step < sum(pregame):
             actor_counts[actor] += 1
@@ -515,7 +505,7 @@ def check_game(game, stop, episode, rows, deal, lookup):
             sourced = applied
         reply = "terminal" if step + 1 == n and kind in TERMINAL else "decision"
         check(row["reply"] == reply or
-              (step + 1 == n and kind in UNCERTAIN and row["reply"] == "terminal"), "ledger", "reply")
+              (step + 1 == n and kind == "panic" and row["reply"] == "terminal"), "ledger", "reply")
         after = row["after"]
         keys(after, "policy_steps physical_decisions")
         check(number(after["policy_steps"]) == step + 1
@@ -529,14 +519,14 @@ def check_game(game, stop, episode, rows, deal, lookup):
     if stop is not None:
         if check_stop(game, stop, last, physical, uniform, policy, deal):
             applied = sourced = UNKNOWN
-        if kind not in (*TERMINAL, "broken_check"):
+        if kind not in (*TERMINAL, *UNCERTAIN):
             check_opening_menu(stop["menu"], pregame is None)
         cards(stop, lookup)
         last_action(stop["last_applied"], applied, lookup)
         last_action(stop["last_sourced"], sourced, lookup)
         if applied == sourced:
             same(stop["last_applied"], stop["last_sourced"], "last_action", "same action")
-    if kind == "broken_check":
+    if kind in UNCERTAIN:
         streams = game["streams"]
         keys(streams, "uniform policy")
         seats = array(streams["policy"])
