@@ -98,7 +98,9 @@ fn harbinger_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
 /// ("Nonbasic lands are Islands.") or wave E9a's Blood Moon and Magus of the
 /// Moon ("Nonbasic lands are Mountains."), the later effect winning
 /// (613.7), with that effect's timestamp and the color of the mana ability
-/// it gives.
+/// it gives. Vision Charm, Spreading Seas and Multiversal Passage set land
+/// types too. A permanent that stopped being a land has no land type to set,
+/// and keeps the abilities a land would lose (205.3d, 305.7).
 fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype, ManaColor)> {
     let islands = harbinger_timestamp(state, object)
         .map(|timestamp| (timestamp, Subtype::Island, ManaColor::U));
@@ -116,6 +118,7 @@ fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype
         .into_iter()
         .flatten()
         .max_by_key(|(timestamp, _, _)| *timestamp)
+        .filter(|_| crate::engine::object_has_type(state, object, CardType::Land))
 }
 
 /// Harbinger of the Seas and the moons (305.7: such a land loses its land
@@ -179,7 +182,10 @@ pub(crate) fn adjust_subtypes(state: &GameState, object: ObjectId, subtype_ids: 
 fn additional_land_types(state: &GameState, object: ObjectId) -> Vec<(Subtype, u64)> {
     let mut types =
         crate::eternal_sideboard_s1d_v1::statics::extra_land_type_timestamps(state, object);
-    if let Some(timestamp) = crate::eternal_legacy_e7a_v1::extra_forest_timestamp(state, object) {
+    // Yavimaya's reader looks at the printed land only.
+    if let Some(timestamp) = crate::eternal_legacy_e7a_v1::extra_forest_timestamp(state, object)
+        .filter(|_| crate::engine::object_has_type(state, object, CardType::Land))
+    {
         types.push((Subtype::Forest, timestamp));
     }
     if let Some(timestamp) =

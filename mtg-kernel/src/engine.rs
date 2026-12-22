@@ -37726,9 +37726,11 @@ fn effective_subtype_ids_inner(
         subtype_ids.push(card_def::Subtype::Aura.stable_id());
     }
     // Yavimaya, Cradle of Growth: "Each land is a Forest in addition to its
-    // other land types."
+    // other land types." Its reader looks at the printed land only.
     #[cfg(feature = "eternal-fixtures")]
-    if crate::eternal_legacy_e7a_v1::is_extra_forest(state, id) {
+    if crate::eternal_legacy_e7a_v1::is_extra_forest(state, id)
+        && object_has_type(state, id, CardType::Land)
+    {
         subtype_ids.push(card_def::Subtype::Forest.stable_id());
     }
     // Navigator's Compass: a basic land type in addition to the others.

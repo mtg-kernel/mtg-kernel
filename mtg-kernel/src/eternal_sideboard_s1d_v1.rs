@@ -1950,7 +1950,8 @@ pub(crate) mod statics {
     }
 
     /// Navigator's Compass: the basic land types `object` has gained until
-    /// end of turn, each with the timestamp of the effect that gave it.
+    /// end of turn, each with the timestamp of the effect that gave it. It
+    /// has none while it isn't a land (205.3d).
     pub(crate) fn extra_land_type_timestamps(
         state: &GameState,
         object: ObjectId,
@@ -1974,6 +1975,7 @@ pub(crate) mod statics {
                 record.turn == now
                     && record.land.object == object
                     && record.land.zone_change_count == live.zone_change_count
+                    && crate::engine::object_has_type(state, object, CardType::Land)
             })
             .map(|record| (record.subtype, record.timestamp))
             .collect()
