@@ -927,11 +927,12 @@ fn waiting_rows_v1(state: &GameState) -> impl Iterator<Item = &crate::state::Sta
         .chain(resolving.map(|p| &p.resolving_item))
 }
 
-/// The effects of triggers on the stack, resolving, or waiting to go there.
+/// The effects of triggers on the stack, resolving, or waiting to go there. A
+/// trigger can also wait behind another choice, such as one of the legend rule.
 fn waiting_effects_v1(state: &GameState) -> impl Iterator<Item = &crate::effect::EffectOp> + '_ {
     waiting_rows_v1(state)
         .filter_map(|row| row.inline_effect.as_ref())
-        .chain(state.engine.pending_triggers.iter().map(|t| &t.effect))
+        .chain(crate::engine::queued_triggers_v1(state).map(|t| &t.effect))
 }
 
 /// The waiting ability of a Bonder's Ornament is checked against its payment
@@ -956,6 +957,9 @@ fn live_denial_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, Obj
 /// its exact history row, and that row holds the same binding once more. The
 /// source may have left since. Keep it in the row, or the two no longer agree
 /// after an import. The waiting trigger already shows everything this link shows.
+/// A binding could also name what its source is attached to, but no card makes
+/// a player the monarch from an attached permanent. The sources are creatures,
+/// Forth Eorlingas! and combat damage.
 fn live_designation_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
     use crate::effect::EffectOp::{ResolveInitiativeTrigger, ResolveMonarchTrigger};
     use crate::event::CommittedEvent::{InitiativeTrigger, MonarchTrigger};

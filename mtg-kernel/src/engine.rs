@@ -6907,7 +6907,7 @@ fn storm_trigger_queue_metadata_v1(trigger: &PendingTrigger) -> bool {
 /// 3): pending; deferred by a resolution's play; waiting for placement;
 /// held by the legend rule, as a pass's pending triggers or behind its
 /// choice; Wildwood's and raid's captures; dredge's; and Garruk's.
-fn queued_triggers_v1(state: &GameState) -> impl Iterator<Item = &PendingTrigger> {
+pub(crate) fn queued_triggers_v1(state: &GameState) -> impl Iterator<Item = &PendingTrigger> {
     let deferred = state
         .standard_v1
         .as_ref()
