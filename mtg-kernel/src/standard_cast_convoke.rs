@@ -308,8 +308,8 @@ pub(super) fn payment(
             None
         }
     }
-    let mana = mana::or_last_resort(
-        || {
+    let mana = selected(state, p)?
+        .search(|| {
             let mut fallback = None;
             assign(
                 state,
@@ -321,10 +321,8 @@ pub(super) fn payment(
                 &mut fallback,
             )
             .or(fallback)
-        },
-        Option::is_some,
-    )?
-    .plan;
+        })?
+        .plan;
     Some(SpellManaPaymentV1 {
         mana,
         convoke_tapped: excluded,

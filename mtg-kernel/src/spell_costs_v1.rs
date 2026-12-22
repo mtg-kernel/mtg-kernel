@@ -218,11 +218,12 @@ pub(super) struct SelectedSpellManaCostsV1 {
     /// Emerge from artifact (Crabomination, wave C9a): reduces generic mana by
     /// the sacrificed artifact's mana value.
     pub(super) emerge_artifact: bool,
-    /// The X menu has too many values to check each of them, and it offers
-    /// every value up to the highest one. No quote for this spell then makes
-    /// a last try: that can pay an X although a higher or lower one stays
-    /// unpayable.
-    wide_x: bool,
+    /// No quote for this spell makes a last try, for one of two reasons. The
+    /// X menu has too many values to check each of them, and it offers every
+    /// value up to the highest one: a last try can pay an X although a higher
+    /// or lower one stays unpayable. Or an optional additional cost has a
+    /// choice like those in `has_unchecked_choice`.
+    usual_search_only: bool,
 }
 
 impl SelectedSpellManaCostsV1 {
@@ -559,6 +560,17 @@ impl SelectedSpellManaCostsV1 {
         Some(payment)
     }
 
+    /// What `quote` finds, with a last try unless something that is chosen
+    /// later could make its payment impossible.
+    pub(super) fn search<T>(&self, quote: impl Fn() -> Option<T>) -> Option<T> {
+        let mut components = self.component_groups.iter().flat_map(|group| group.iter());
+        if self.usual_search_only || components.any(super::has_unchecked_choice) {
+            mana::without_last_resort(quote)
+        } else {
+            mana::or_last_resort(quote, Option::is_some)
+        }
+    }
+
     /// Determine the payment without changing state. Freeze this result before
     /// any nonmana sacrifice can remove a cost reducer. Reserved objects are
     /// unavailable as mana sources or as Delve cards.
@@ -572,12 +584,9 @@ impl SelectedSpellManaCostsV1 {
         reserved: &[ObjectId],
     ) -> Option<SpellManaPaymentV1> {
         let Some(power) = self.teamwork else {
-            let quote = || self.mana_payment_plan(x, player, state, increase, reduction, reserved);
-            return if self.wide_x {
-                mana::without_last_resort(quote)
-            } else {
-                mana::or_last_resort(quote, Option::is_some)
-            };
+            return self.search(|| {
+                self.mana_payment_plan(x, player, state, increase, reduction, reserved)
+            });
         };
         // Teamwork: some untapped creatures with total power `power` or more
         // that the mana payment can do without. Creatures without positive
@@ -592,10 +601,9 @@ impl SelectedSpellManaCostsV1 {
         let plan = |chosen: &[ObjectId]| {
             self.teamwork_payment(x, player, state, (increase, reduction), reserved, chosen)
         };
-        mana::or_last_resort(
-            || teamwork_search(&candidates, &mut Vec::new(), i64::from(power), &plan, state),
-            Option::is_some,
-        )
+        self.search(|| {
+            teamwork_search(&candidates, &mut Vec::new(), i64::from(power), &plan, state)
+        })
     }
 
     /// The teamwork payment that taps `chosen`: their total power must reach
@@ -616,10 +624,8 @@ impl SelectedSpellManaCostsV1 {
         let mut excluded = reserved.to_vec();
         excluded.extend(chosen.iter().copied());
         let (increase, reduction) = generic_modifiers;
-        let mut payment = mana::or_last_resort(
-            || self.mana_payment_plan(x, player, state, increase, reduction, &excluded),
-            Option::is_some,
-        )?;
+        let mut payment = self
+            .search(|| self.mana_payment_plan(x, player, state, increase, reduction, &excluded))?;
         payment.convoke_tapped = chosen.to_vec();
         Some(payment)
     }
@@ -963,7 +969,7 @@ fn selected_spell_mana_costs_with_escape(
         emerge_artifact: cfg!(feature = "eternal-fixtures")
             && method == CastMethodV4::Alternative
             && crate::eternal_cube_c9a_v1::is_emerge_artifact(definition.name),
-        wide_x: false,
+        usual_search_only: false,
     };
     match method {
         CastMethodV4::Normal => {
@@ -1319,10 +1325,19 @@ fn selected_spell_mana_costs_for_source_grant_v1(
         state,
         grant == Some(super::sphinx_lore_cast_v1::CostGrant::Breach),
     )?;
-    selected.wide_x = state
+    let wide_x = state
         .objects
         .try_get(source)
         .is_some_and(|object| super::supports_wide_cast_x_v59(object.card_def, definition));
+    // Collect Evidence only exiles cards from the graveyard, which pay no
+    // mana. The others sacrifice or shrink a permanent.
+    let unchecked_choice = definition.optional_additional_cost.is_some_and(|kind| {
+        !matches!(
+            kind,
+            card_def::OptionalAdditionalCostDef::CollectEvidence { .. }
+        )
+    });
+    selected.usual_search_only = wide_x || unchecked_choice;
     if state.engine.pending_cast.as_ref().is_some_and(|pending| {
         pending.spell == source
             && pending.cast_mode == Some(super::CastMode::Alternative)

@@ -487,12 +487,16 @@ mod last_resort {
 
     /// Each set leaves out some of the lands and other payers.
     const MAX_PAYER_SETS: u32 = 128;
-    /// Each step tries to pay one mana symbol, or the generic mana.
+    /// Each step tries to pay one mana symbol, or the generic mana. This is
+    /// the limit of the last try, and of the usual one in `limited_search`.
     const MAX_SYMBOL_STEPS: u32 = 16_384;
 
     thread_local! {
         static ATTEMPT: Cell<Option<Attempt>> = const { Cell::new(None) };
         static WORK: Cell<Option<Work>> = const { Cell::new(None) };
+        /// The symbol steps that a `limited_search` has asked for. One more
+        /// than the limit means that it ran out.
+        static LIMITED_STEPS: Cell<Option<u32>> = const { Cell::new(None) };
     }
 
     #[cfg(test)]
@@ -541,7 +545,7 @@ mod last_resort {
         let _end = EndAttempt(None);
         ATTEMPT.set(Some(Attempt::Usual));
         let usual = quote();
-        if paid(&usual) || ATTEMPT.get() != Some(Attempt::Missed) {
+        if paid(&usual) || ATTEMPT.get() != Some(Attempt::Missed) || ran_out() {
             return usual;
         }
         ATTEMPT.set(Some(Attempt::Last));
@@ -555,10 +559,34 @@ mod last_resort {
 
     /// Runs `quote` with the usual search only. A menu that offers every
     /// amount up to the highest one uses this: a last try can pay a high
-    /// amount although a lower one stays unpayable.
+    /// amount although a lower one stays unpayable. So does a cost whose
+    /// later choices are not checked against the payment.
     pub(crate) fn without_last_resort<T>(quote: impl FnOnce() -> T) -> T {
         let _end = EndAttempt(ATTEMPT.replace(Some(Attempt::Usual)));
         quote()
+    }
+
+    /// Goes back to the limit before this one.
+    struct EndLimit(Option<u32>);
+
+    impl Drop for EndLimit {
+        fn drop(&mut self) {
+            LIMITED_STEPS.set(self.0);
+        }
+    }
+
+    /// Whether `payable` finds a payment with a limit on its usual search
+    /// too. If that runs out, the answer is no and there is no last try,
+    /// because the payment itself would repeat the search without a limit.
+    pub(crate) fn limited_search(payable: impl FnOnce() -> bool) -> bool {
+        let _end = EndLimit(LIMITED_STEPS.replace(Some(0)));
+        payable() && !ran_out()
+    }
+
+    fn ran_out() -> bool {
+        LIMITED_STEPS
+            .get()
+            .is_some_and(|steps| steps > MAX_SYMBOL_STEPS)
     }
 
     #[must_use]
@@ -593,9 +621,16 @@ mod last_resort {
         ATTEMPT.get() == Some(Attempt::Last)
     }
 
-    /// Whether the symbol search may go on. Only the last try is limited.
+    /// Whether the symbol search may go on. The usual search only has a limit
+    /// in `limited_search`.
     pub(super) fn take_symbol_step() -> bool {
         if !trying() {
+            if let Some(steps) = LIMITED_STEPS.get() {
+                LIMITED_STEPS.set(Some((steps + 1).min(MAX_SYMBOL_STEPS + 1)));
+                if ran_out() {
+                    return false;
+                }
+            }
             note(0);
             return true;
         }
@@ -639,6 +674,10 @@ mod last_resort {
         quote()
     }
 
+    pub(crate) fn limited_search(payable: impl FnOnce() -> bool) -> bool {
+        payable()
+    }
+
     #[must_use]
     pub(crate) struct SharedLimit;
 
@@ -659,7 +698,7 @@ mod last_resort {
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
 pub(crate) use last_resort::count_work;
-pub(crate) use last_resort::{or_last_resort, share_limit, without_last_resort};
+pub(crate) use last_resort::{limited_search, or_last_resort, share_limit, without_last_resort};
 
 /// Whether tapping everything could give `player` more mana than one color
 /// of the pool can hold. If it can't, there is always room for tap triggers,

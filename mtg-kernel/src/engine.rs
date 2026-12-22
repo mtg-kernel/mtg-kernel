@@ -12100,7 +12100,7 @@ fn payable_activation_mana_x_v1(
     };
     let maximum = u16::from(u8::MAX);
     if mana::pool_may_fill(pending.controller, state) {
-        return PayableCastX::checked(0, maximum, payable);
+        return payable_x_with_gaps(0, maximum, None, payable);
     }
     payable_cast_x_runs(0, maximum, false, None, payable)
 }
@@ -13507,7 +13507,56 @@ fn can_pay_activation_components(
     can_pay_activation_components_with_x(components, player, source, state, 0)
 }
 
+/// Whether the player chooses one of their permanents for this cost after the
+/// offer, from a menu that doesn't check if the rest can still pay the mana.
+/// Such a cost gets no last try. That would offer more spells and abilities
+/// for which one of the choices leaves no way to pay.
+fn has_unchecked_choice(component: &CostComponent) -> bool {
+    matches!(
+        component,
+        CostComponent::SacrificeLands(_)
+            | CostComponent::SacrificeControlled { .. }
+            | CostComponent::SacrificeOtherControlledCreatures(_)
+            | CostComponent::TapUntappedControlledPermanent(_)
+            | CostComponent::TapUntappedControlledPermanentsV1 { .. }
+            | CostComponent::TapControlled { .. }
+            | CostComponent::Crew(_)
+            | CostComponent::ExileCraftArtifactMaterial
+            | CostComponent::RemovePlusOneCountersFromControlledCreatures(_)
+    )
+}
+
+/// Runs a search for the mana of an activation. Unlike a spell, an ability
+/// also doesn't check the permanent that it returns to its owner's hand.
+fn activation_mana_search<T>(components: &[CostComponent], search: impl FnOnce() -> T) -> T {
+    let unchecked = components.iter().any(|component| {
+        has_unchecked_choice(component)
+            || matches!(
+                component,
+                CostComponent::ReturnControlledPermanentToOwnersHand(_)
+                    | CostComponent::ReturnControlledUnblockedAttackerToOwnersHand
+            )
+    });
+    if unchecked {
+        mana::without_last_resort(search)
+    } else {
+        search()
+    }
+}
+
 fn can_pay_activation_components_with_x(
+    components: &[CostComponent],
+    player: PlayerId,
+    source: ObjectId,
+    state: &GameState,
+    x_value: u8,
+) -> bool {
+    activation_mana_search(components, || {
+        activation_components_payable(components, player, source, state, x_value)
+    })
+}
+
+fn activation_components_payable(
     components: &[CostComponent],
     player: PlayerId,
     source: ObjectId,
@@ -14443,7 +14492,9 @@ fn try_pay_cost_components_spending_mana(
     let mana_cost =
         activation_mana_payment_with_x(printed_components, x_value, player, source, state);
     let mana_plan = mana_cost.map(|cost| {
-        mana::plan_activation_mana_v1(&cost, x_value, player, state, source, &reserved)
+        activation_mana_search(components, || {
+            mana::plan_activation_mana_v1(&cost, x_value, player, state, source, &reserved)
+        })
     });
     if mana_plan.as_ref().is_some_and(Option::is_none) {
         return Ok(None);
@@ -19070,9 +19121,32 @@ fn payable_cast_x(
     // too many values to check each of them, so it still searches for the
     // highest one and offers every value below it.
     if !wide && mana::pool_may_fill(pending.controller, state) {
-        return PayableCastX::checked(minimum, maximum, payable);
+        return payable_x_with_gaps(minimum, maximum, breakpoint, payable);
     }
     payable_cast_x_runs(minimum, maximum, wide, breakpoint, payable)
+}
+
+/// The payable values, when some values below them may not be payable. The
+/// highest one that the usual search pays, on each side of a `breakpoint`, is
+/// found as `payable_cast_x_runs` finds it. Every other value is checked by
+/// itself, and left out if its search takes too long.
+fn payable_x_with_gaps(
+    minimum: u16,
+    maximum: u16,
+    breakpoint: Option<u16>,
+    payable: impl Fn(u16) -> bool,
+) -> Option<PayableCastX> {
+    let usual = payable_cast_x_runs(minimum, maximum, false, breakpoint, |x| {
+        mana::without_last_resort(|| payable(x))
+    });
+    let highest = usual
+        .iter()
+        .flat_map(|options| &options.runs)
+        .map(|run| run.end - 1)
+        .collect::<Vec<_>>();
+    PayableCastX::checked(minimum, maximum, |x| {
+        highest.contains(&u32::from(x)) || mana::limited_search(|| payable(x))
+    })
 }
 
 fn payable_cast_x_runs(

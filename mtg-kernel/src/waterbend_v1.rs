@@ -185,7 +185,6 @@ fn completion_exists(
     chosen: &[ObjectId],
     more: usize,
 ) -> bool {
-    let _limit = crate::mana::share_limit();
     let Some(plan) = crate::mana::plan_activation_mana_v1(cost, 0, player, state, source, chosen)
     else {
         return false;
@@ -268,14 +267,17 @@ pub(crate) fn activation_allowed(
     }
     let cost = crate::engine::activation_mana_payment(ability.cost, live.controller, source, state)
         .unwrap_or_else(Cost::zero);
-    completion_exists(
-        state,
-        live.controller,
-        source,
-        &cost,
-        &[],
-        usize::from(taps),
-    )
+    // The payment makes no last try either (`activation_mana_search`).
+    crate::mana::without_last_resort(|| {
+        completion_exists(
+            state,
+            live.controller,
+            source,
+            &cost,
+            &[],
+            usize::from(taps),
+        )
+    })
 }
 
 /// Keeps only the waterbend taps after which the rest of the pending
@@ -322,6 +324,8 @@ pub(crate) fn retain_payable_taps(
     candidates.retain(|candidate| {
         let mut with = chosen.clone();
         with.push(candidate.object);
-        completion_exists(state, pending.controller, source, &cost, &with, more)
+        crate::mana::without_last_resort(|| {
+            completion_exists(state, pending.controller, source, &cost, &with, more)
+        })
     });
 }
