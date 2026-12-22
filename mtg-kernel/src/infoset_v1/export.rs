@@ -900,11 +900,13 @@ fn live_storm_markers_v1(
     Ok(markers)
 }
 
-/// A monarch's draw that waits names both its source and its exact history row,
-/// and that row holds the same binding once more. The source may have left
-/// since. Keep it in the row, or the two no longer agree after an import. The
-/// waiting draw already shows everything this link shows.
-fn live_monarch_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
+/// A waiting trigger of the monarch or the initiative names both its source and
+/// its exact history row, and that row holds the same binding once more. The
+/// source may have left since. Keep it in the row, or the two no longer agree
+/// after an import. The waiting trigger already shows everything this link shows.
+fn live_designation_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
+    use crate::effect::EffectOp::{ResolveInitiativeTrigger, ResolveMonarchTrigger};
+    use crate::event::CommittedEvent::{InitiativeTrigger, MonarchTrigger};
     let engine = &state.engine;
     let stack = state
         .stack
@@ -913,12 +915,21 @@ fn live_monarch_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, Ob
         .filter_map(|row| row.inline_effect.as_ref());
     let waiting = engine.pending_triggers.iter().map(|t| &t.effect);
     stack.chain(waiting).filter_map(move |effect| {
-        let crate::effect::EffectOp::ResolveMonarchTrigger { binding } = effect else {
-            return None;
+        let (at, source, row) = match *effect {
+            ResolveMonarchTrigger { binding } => (
+                binding.history_index,
+                binding.source,
+                MonarchTrigger { binding },
+            ),
+            ResolveInitiativeTrigger { binding } => (
+                binding.history_index,
+                binding.source,
+                InitiativeTrigger { binding },
+            ),
+            _ => return None,
         };
-        let at = binding.history_index as usize;
-        let row = crate::event::CommittedEvent::MonarchTrigger { binding: *binding };
-        (engine.event_history.get(at) == Some(&row)).then_some((at, binding.source.source))
+        let at = at as usize;
+        (engine.event_history.get(at) == Some(&row)).then_some((at, source.source))
     })
 }
 
@@ -2186,7 +2197,7 @@ fn export_versioned(
             && live_cast_origins.contains(&(r.object, r.generations.clone()))
     };
     let mut waiting_markers = live_storm_markers_v1(state, &projection)?;
-    waiting_markers.extend(live_monarch_markers_v1(state));
+    waiting_markers.extend(live_designation_markers_v1(state));
     // Amendment 43.5's tombstones are `H:<e>:<k>`: e numbers past every
     // event and history-like record, k counts them in walk order.
     let paid_e = (state.engine.event_history.len() + record_count_v1(&tagged)) as u32;
