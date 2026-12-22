@@ -102,6 +102,27 @@ pub(super) fn printed_restriction(name: &str, cost: ManaAbilityCostDef) -> Optio
     }
 }
 
+/// Whether the mana that this printed tap makes moves from the ordinary pool
+/// to the restricted one before other permanents add theirs. So it needs room
+/// only until then. These are the sources of `record_floating_mana` and of the
+/// functions named `restrict_produced_mana`.
+pub(super) fn own_mana_moves_out(
+    state: &GameState,
+    source: ObjectId,
+    cost: ManaAbilityCostDef,
+) -> bool {
+    let live = state.objects.get(source);
+    let name = card_def::CARD_DEFS[usize::from(live.card_def)].name;
+    printed_restriction(name, cost).is_some()
+        || match name {
+            crate::eternal_cube_c3c_v1::MIGHTSTONE
+            | crate::eternal_sideboard_s1q_v1::POWERSTONE_TOKEN => true,
+            // Barracks of the Thousand.
+            "Thousand Moons Smithy" => live.v4.face_index == 1,
+            _ => false,
+        }
+}
+
 // Tower and Quarry have a fixed printed yield and a creature cost. The
 // selector belongs to the ability as announced. What it adds depends on
 // which abilities are still active after paying that particular cost.
@@ -629,6 +650,14 @@ impl Tap {
         let fullest = pool.into_iter().max().unwrap_or(0);
         if surely_fits_v1(state, |most| fullest + most <= cap) {
             return true;
+        }
+        if printed && self.restriction.is_none() && own_mana_moves_out(state, source, self.cost) {
+            let (color, amount) = production;
+            let own = &mut pool[color.pool_index()];
+            if *own > cap {
+                return false;
+            }
+            *own -= amount;
         }
         // Most observers run only if the source survived its own cost.
         // Badgermole Cub still sees a creature that was tapped for mana.

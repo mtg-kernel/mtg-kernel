@@ -21013,6 +21013,22 @@ fn available_mana_ability_choices_unreplaced_into(
         }
     }
 
+    let restricted_tap_offered = |restriction| {
+        let Some(restriction) = mana::resolved_source_restriction_v60(state, source, restriction)
+        else {
+            return false;
+        };
+        #[cfg(feature = "eternal-fixtures")]
+        {
+            room == OutputRoomV1::Ignored
+                || replaced_mana_v1::restricted_tap_fits(state, player, source, restriction)
+        }
+        #[cfg(not(feature = "eternal-fixtures"))]
+        {
+            let _ = restriction;
+            true
+        }
+    };
     let primary_ability_count =
         if def.mana_ability_def.is_some() || def.mana_ability_includes_chosen_color {
             u16::from(!primary.is_empty())
@@ -21085,6 +21101,13 @@ fn available_mana_ability_choices_unreplaced_into(
                         state,
                     )
                     .is_some()
+                    // Plaza of Heroes: the action then makes the restricted
+                    // mana, and keeps its place (#1684).
+                    || primary_payable
+                        && def.restricted_mana_abilities.iter().any(|restricted| {
+                            restricted.colors.contains(&color)
+                                && restricted_tap_offered(restricted.restriction)
+                        })
                 {
                     out.push(color);
                 }
@@ -21093,19 +21116,9 @@ fn available_mana_ability_choices_unreplaced_into(
     }
     if primary_payable {
         for restricted in def.restricted_mana_abilities {
-            let Some(restriction) =
-                mana::resolved_source_restriction_v60(state, source, restricted.restriction)
-            else {
-                continue;
-            };
-            #[cfg(feature = "eternal-fixtures")]
-            if room == OutputRoomV1::Required
-                && !replaced_mana_v1::restricted_tap_fits(state, player, source, restriction)
-            {
+            if !restricted_tap_offered(restricted.restriction) {
                 continue;
             }
-            #[cfg(not(feature = "eternal-fixtures"))]
-            let _ = restriction;
             for &color in restricted.colors {
                 if !out.contains(color) {
                     out.push(color);
@@ -21417,10 +21430,17 @@ fn mana_payment_with_room<'a>(
         if !free && !paid && bonus == [0; 6] {
             return Some(usual);
         }
+        let left = replaced_mana_v1::pool_after_payment(state, player, &usual);
+        if free && replaced_mana_v1::own_mana_moves_out(state, source, ability.cost) {
+            if (0..6).any(|index| left[index] + incoming[index] > cap) {
+                return None;
+            }
+            incoming = [0; 6];
+        }
         for (amount, extra) in incoming.iter_mut().zip(bonus) {
             *amount += extra;
         }
-        replaced_mana_v1::pool_after_payment(state, player, &usual)
+        left
     };
     #[cfg(not(feature = "eternal-fixtures"))]
     let left: [usize; 6] = {
