@@ -8,10 +8,11 @@ mod tests;
 use super::*;
 use crate::card_def::CARD_DEFS;
 use crate::ids::ObjectId;
-use crate::rl::{card_name, CardStableRefV1};
+use crate::rl::CardStableRefV1;
 use crate::rl_session::FastActorDecisionKindV1;
 use crate::state::GameState;
 use serde::Deserialize;
+use std::cmp::Ordering;
 
 /// Why a game stopped, in the words of section 5.3.
 #[derive(Debug)]
@@ -86,19 +87,20 @@ impl Open {
         }
     }
 
-    pub(super) fn read_menu(&mut self, session: &FastActorSessionV1) {
+    pub(super) fn read_menu(&mut self, session: &FastActorSessionV1) -> Result<(), Stop> {
         self.menu = json!(session.diagnostic_current_action_semantics());
-        add_references("menu", &self.menu, session.game_state(), &mut self.refs);
+        add_references("menu", &self.menu, session.game_state(), &mut self.refs)
     }
 
-    pub(super) fn read_shown(&mut self, session: &FastActorSessionV1) {
+    pub(super) fn read_shown(&mut self, session: &FastActorSessionV1) -> Result<(), Stop> {
         let shown = json!(session.actor_visible_semantics_v9());
         let whole = !shown.is_null();
         if shown != self.menu {
             self.shown = shown;
-            add_references("shown", &self.shown, session.game_state(), &mut self.refs);
+            add_references("shown", &self.shown, session.game_state(), &mut self.refs)?;
         }
         self.whole = whole;
+        Ok(())
     }
 
     pub(super) fn width(&self) -> Option<usize> {
@@ -199,12 +201,21 @@ const REFERENCE_KEYS: [&str; 6] = [
 ];
 
 /// Section 7.5: one row for every reference in `actions`, with its names now.
-fn add_references(form: &str, actions: &Value, state: &GameState, rows: &mut Vec<Value>) {
+/// A wrong reference is a failed check. It gets no row and ends the list.
+fn add_references(
+    form: &str,
+    actions: &Value,
+    state: &GameState,
+    rows: &mut Vec<Value>,
+) -> Result<(), Stop> {
     for (action, semantic) in actions.as_array().into_iter().flatten().enumerate() {
         let mut found = Vec::new();
         find_references(semantic, "", &mut found);
         for (occurrence, (role, card)) in found.into_iter().enumerate() {
-            let [name, live_name] = names(card, state);
+            let [name, live_name] = names(card, state).map_err(|why| {
+                let error = format!("wrong reference: {form} {action} {role} is {card}, but {why}");
+                Stop::new("broken_check", "check", error)
+            })?;
             rows.push(json!({
                 "in": form,
                 "action": action,
@@ -221,6 +232,7 @@ fn add_references(form: &str, actions: &Value, state: &GameState, rows: &mut Vec
             }));
         }
     }
+    Ok(())
 }
 
 /// An object's keys come sorted, so this finds references in the order of the
@@ -254,17 +266,21 @@ fn find_references<'v>(value: &'v Value, path: &str, found: &mut Vec<(String, &'
 /// The name of the reference's card ID, and that of the live object. They
 /// differ for a face-down card, whose reference has the ID of a stand-in.
 ///
-/// If only the second one is missing, the object has left since. A reference
-/// that cannot be read has neither, so its list is incomplete.
-fn names(card: &Value, state: &GameState) -> [Option<String>; 2] {
-    let Ok(card) = CardStableRefV1::deserialize(card) else {
-        return [None, None];
-    };
-    let known = usize::from(card.card_db_id) < CARD_DEFS.len();
+/// The second one is missing only if the object has left since. If it cannot be
+/// found for another reason, the error says why the reference is wrong.
+fn names(card: &Value, state: &GameState) -> Result<[Option<&'static str>; 2], String> {
+    let card = CardStableRefV1::deserialize(card).map_err(err)?;
     let live = state.objects.try_get(ObjectId(card.arena_id));
-    let live = live.filter(|object| object.zone_change_count == card.zone_change_count);
-    [
-        known.then(|| card_name(card.card_db_id)),
-        live.map(|object| card_name(object.card_def)),
-    ]
+    let live = live.ok_or("there is no such object")?;
+    let live_name = match live.zone_change_count.cmp(&card.zone_change_count) {
+        Ordering::Greater => None,
+        Ordering::Equal => Some(name(live.card_def).ok_or("the object's card has no name")?),
+        Ordering::Less => return Err(format!("the object's count is {}", live.zone_change_count)),
+    };
+    Ok([name(card.card_db_id), live_name])
+}
+
+/// The kernel's name for a card, if it has that card.
+fn name(card: u16) -> Option<&'static str> {
+    CARD_DEFS.get(usize::from(card)).map(|def| def.name)
 }

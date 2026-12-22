@@ -3,7 +3,7 @@
 use super::*;
 use crate::card_def::card_id_by_name;
 use crate::policy_observation_v6::tests::{put, ready_state_for};
-use crate::rl::card_ref;
+use crate::rl::{card_name, card_ref};
 use crate::state::Zone;
 
 fn reference(arena_id: u32) -> Value {
@@ -78,13 +78,28 @@ fn issue1342_survey_play_names_the_live_card() {
     let id = put(&mut state, player, "Lightning Bolt", Zone::Battlefield);
     let mut card = json!(card_ref(&state, id).unwrap());
     card["card_db_id"] = json!(card_id_by_name("Island").unwrap());
-    let [island, bolt] = ["Island", "Lightning Bolt"].map(|name| Some(name.to_owned()));
-    assert_eq!(names(&card, &state), [island.clone(), bolt]);
+    let [island, bolt] = ["Island", "Lightning Bolt"].map(Some);
+    assert_eq!(names(&card, &state), Ok([island, bolt]));
     // The object has moved since, so it is no longer the same card.
-    card["zone_change_count"] = json!(1);
-    assert_eq!(names(&card, &state), [island, None]);
-    // Nothing can be looked up here, which is not the same as a card that has
-    // left.
+    state.objects.get_mut(id).zone_change_count = 2;
+    assert_eq!(names(&card, &state), Ok([island, None]));
+    // It cannot have moved less often than its reference says.
+    for (count, live_name) in [(1, Some(None)), (2, Some(bolt)), (3, None)] {
+        card["zone_change_count"] = json!(count);
+        let names = names(&card, &state).ok();
+        assert_eq!(names, live_name.map(|live_name| [island, live_name]));
+    }
+    // This is no number at all.
     card["arena_id"] = json!("made up");
-    assert_eq!(names(&card, &state), [None, None]);
+    assert!(names(&card, &state).is_err());
+}
+
+#[test]
+fn issue1342_survey_play_knows_the_name_of_every_card() {
+    for card in 0..CARD_DEFS.len() as u16 {
+        let due = card_name(card);
+        assert!(!due.is_empty());
+        assert_eq!(name(card), Some(due.as_str()));
+    }
+    assert_eq!(name(u16::MAX), None);
 }

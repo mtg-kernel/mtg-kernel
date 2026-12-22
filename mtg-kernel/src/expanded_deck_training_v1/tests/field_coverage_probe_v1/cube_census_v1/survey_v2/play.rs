@@ -3,7 +3,8 @@
 //! `play_game(base, game, ledger)` is the only entry. What the live parts show
 //! goes into a `Record` at once, so a panic cannot take it away again. The
 //! checks of section 5.4 are the `check` stages, and most of them compare the
-//! live parts with that record.
+//! live parts with that record. Only references to cards are checked earlier,
+//! while they are read.
 
 mod tests;
 
@@ -113,8 +114,8 @@ fn decide(
     let seat = usize::from(seat(decision.acting_player));
     stages.live.record.open = Open::new(&decision);
     stages.run("menu", |live| {
-        live.record.open.read_menu(live.session);
-        live.record.open.read_shown(live.session);
+        live.record.open.read_menu(live.session)?;
+        live.record.open.read_shown(live.session)?;
         live.record.read_opening(live.session);
         Ok(())
     })?;

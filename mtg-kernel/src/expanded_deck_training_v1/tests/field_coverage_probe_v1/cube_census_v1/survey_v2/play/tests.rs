@@ -557,11 +557,14 @@ fn check_opening_ends(game: &Value, rows: &[Value], open: &Value) {
 }
 
 /// Rebuilds `refs`, `cards` and `cards_complete` from the canonical text of
-/// the menus. Only the names are taken from the rows.
+/// the menus. Only the names are taken from the rows. A wrong reference ends
+/// the list.
 fn check_cards(stop: &Value) {
     let mut refs = stop["refs"].as_array().unwrap().iter();
     let mut cards: BTreeSet<&str> = BTreeSet::new();
-    let mut complete = !stop["menu"].is_null();
+    let error = stop["error"].as_str().unwrap();
+    let ends_early = error.starts_with("wrong reference: ");
+    let mut complete = !stop["menu"].is_null() && !ends_early;
     for form in ["menu", "shown"] {
         let actions = stop[form].as_array().into_iter().flatten();
         for (index, action) in actions.enumerate() {
@@ -571,7 +574,10 @@ fn check_cards(stop: &Value) {
                 let rest = serde_json::Deserializer::from_str(&text[start..]);
                 let card = rest.into_iter::<Value>().next().unwrap().unwrap();
                 assert_eq!(card.as_object().unwrap().len(), 6);
-                let row = refs.next().expect("a row for every reference");
+                let Some(row) = refs.next() else {
+                    assert!(ends_early);
+                    continue;
+                };
                 let role = row["role"].as_str().unwrap();
                 let found = role.split('.').fold(action, |value, key| match value {
                     Value::Array(items) => &items[key.parse::<usize>().unwrap()],

@@ -2,7 +2,6 @@
 //! `check_cards` has already compared `refs` with the text of the menus.
 
 use super::*;
-use crate::rl::{ActionSemanticV1, CardStableRefV1};
 
 /// A source that is found under both names.
 fn source(name: &str) -> Value {
@@ -81,50 +80,36 @@ fn issue1342_survey_play_last_choices() {
     assert_eq!(sourced["source"], source("Lightning Bolt"));
 }
 
-/// The same game with two wrong references. An ID without a name makes the
-/// list incomplete and hides nothing else. A card that is no longer there is
-/// ordinary.
+/// Changes one value of an action's source in the open menu.
+fn change_source(live: &mut Live<'_, '_>, action: usize, key: &str, value: u32) {
+    live.session.alter_current_v9(|_, rows| {
+        let mut semantic = json!(rows[action].semantic);
+        semantic["source"][key] = json!(value);
+        rows[action].semantic = serde_json::from_value(semantic).unwrap();
+    });
+}
+
+/// An ID without a name makes the list incomplete, and it hides nothing else.
 #[test]
 fn issue1342_survey_play_incomplete_cards() {
-    type Break = fn(&mut CardStableRefV1);
-    let bolt_name = json!("Lightning Bolt");
-    let cases: [(Break, [&Value; 2], bool); 2] = [
-        (
-            |card| card.card_db_id = u16::MAX,
-            [&Value::Null, &bolt_name],
-            false,
-        ),
-        (
-            |card| card.zone_change_count += 1,
-            [&bolt_name, &Value::Null],
-            true,
-        ),
-    ];
     let cards = json!(["Island", "Lightning Bolt"]);
-    for (break_it, names, complete) in cases {
-        let seen = watch(
-            &flat_v9_policy(),
-            &game(0, json!({})),
-            bolt(0),
-            |stage, time, live| {
-                assert!((stage, time) != ("score", 1), "made up");
-                if (stage, time) == ("menu", 2) {
-                    live.session.alter_current_v9(|_, rows| {
-                        let ActionSemanticV1::CastSpell { source, .. } = &mut rows[0].semantic
-                        else {
-                            panic!("the first action is not a spell");
-                        };
-                        break_it(source);
-                    });
-                }
-            },
-        );
-        let stop = seen.stopped("panic", "score");
-        let first = &stop["refs"][0];
-        assert_eq!([&first["name"], &first["live_name"]], names);
-        assert_eq!(stop["cards"], cards);
-        assert_eq!(stop["cards_complete"], complete);
-    }
+    let seen = watch(
+        &flat_v9_policy(),
+        &game(0, json!({})),
+        bolt(0),
+        |stage, time, live| {
+            assert!((stage, time) != ("score", 1), "made up");
+            if (stage, time) == ("menu", 2) {
+                change_source(live, 0, "card_db_id", u16::MAX.into());
+            }
+        },
+    );
+    let stop = seen.stopped("panic", "score");
+    let first = &stop["refs"][0];
+    assert_eq!(first["name"], Value::Null);
+    assert_eq!(first["live_name"], "Lightning Bolt");
+    assert_eq!(stop["cards"], cards);
+    assert_eq!(stop["cards_complete"], false);
 
     // The menu was read, and then what the player sees of it was not.
     let session = session(&game(0, json!({})));
@@ -133,12 +118,75 @@ fn issue1342_survey_play_incomplete_cards() {
         panic!("no open decision");
     };
     let mut open = Open::new(&decision);
-    open.read_menu(&session);
+    open.read_menu(&session).unwrap();
     let stop = Stop::new("panic", "menu", "made up");
     let row = stop_row(&stop, &json!({}), open, [Value::Null, Value::Null]);
     assert_eq!(row["refs"].as_array().unwrap().len(), 2);
     assert_eq!(row["cards"], cards);
     assert_eq!(row["cards_complete"], false);
+}
+
+/// No sound game has such references. The first one ends the game before the
+/// menu is scored, even if scoring would fail. The references before it stay.
+#[test]
+fn issue1342_survey_play_wrong_references() {
+    type Break = fn(&mut Live<'_, '_>);
+    let cases: [(Break, &str); 3] = [
+        (
+            |live| change_source(live, 1, "arena_id", u32::MAX),
+            "there is no such object",
+        ),
+        (
+            |live| change_source(live, 1, "zone_change_count", 1),
+            "the object's count is 0",
+        ),
+        (
+            |live| {
+                *live.session = live.session.census_edited_clone_v1(|state| {
+                    let mut objects = state.objects.iter_mut();
+                    let island = objects.find(|(_, object)| object.card_def == card("Island"));
+                    island.unwrap().1.card_def = u16::MAX;
+                });
+            },
+            "the object's card has no name",
+        ),
+    ];
+    for (break_it, why) in cases {
+        for base in [flat_v9_policy(), endless_policy()] {
+            let game = game(0, json!({}));
+            let seen = watch(&base, &game, bolt(0), |stage, time, live| {
+                if (stage, time) == ("menu", 2) {
+                    break_it(live);
+                }
+            });
+            let stop = seen.stopped("broken_check", "check");
+            let source = &stop["menu"][1]["source"];
+            let error = format!("wrong reference: menu 1 source is {source}, but {why}");
+            assert_eq!(stop["error"], error);
+            assert_eq!(stop["refs"].as_array().unwrap().len(), 1);
+            assert_eq!(stop["cards"], json!(["Lightning Bolt"]));
+            assert_eq!(seen.game["streams"], streams(0, 0, [0, 0]));
+        }
+    }
+
+    // The menu is right, but not what the player sees of the sixth trigger.
+    let game = game(0, json!({}));
+    let seen = watch(
+        &flat_v9_policy(),
+        &game,
+        hidden_triggers(0),
+        |stage, time, live| {
+            if (stage, time) == ("menu", 2) {
+                *live.session = live.session.census_edited_clone_v1(|state| {
+                    let trigger = &mut state.engine.pending_triggers[5];
+                    trigger.source_contract.as_mut().unwrap().zone_change_count = 9;
+                });
+            }
+        },
+    );
+    let stop = seen.broken("wrong reference: shown ");
+    let action = stop["refs"].as_array().unwrap().len() - 18;
+    assert_eq!(stop["shown"][action]["trigger_index"], 5);
 }
 
 /// The menu shows that both Guides have gone to the library. The player must
