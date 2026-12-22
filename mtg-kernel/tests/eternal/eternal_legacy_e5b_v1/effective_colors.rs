@@ -3,7 +3,7 @@
 use super::*;
 use mtg_kernel::card_def::mana_color_mask;
 use mtg_kernel::standard_cards_v1::StandardTargetV1;
-use mtg_kernel::state::AbilitySourceContractV4;
+use mtg_kernel::state::{AbilitySourceContractV4, StackTargetContractV4};
 use ManaColor::{G, R, U, W};
 
 const LATTICE: &str = "Mycosynth Lattice";
@@ -732,5 +732,484 @@ fn ajani_zero_counts_a_returned_avenger_before_creating_the_damage_trigger() {
                 assert_eq!(engine::object_color_mask(s, cats[0]), mana_color_mask(W));
             });
         }
+    }
+}
+
+// ---- The Replicate copy of Consign to Memory and its original (#1454) ----------
+
+/// `player` casts Up the Beanstalk. Returns its entry trigger, alone on the
+/// stack, and the card that trigger would draw.
+fn beanstalk_entry(state: &mut GameState, player: PlayerId) -> (Target, ObjectId) {
+    let bean = put(state, player, "Up the Beanstalk", Zone::Hand);
+    pool(state, player, &[G], 1);
+    cast(state, bean, &[]);
+    pass_until(state, |s| top_trigger(s).is_some());
+    assert_eq!(state.stack.len(), 1);
+    let top = state.players[player.index()].library[0];
+    (top_trigger(state).unwrap(), top)
+}
+
+/// The player with priority casts `consign` and pays Replicate `copies`
+/// times. `menu` is the whole announcement, which never lists the spell
+/// itself; its first entry becomes the target.
+fn replicate_consign(state: &mut GameState, consign: ObjectId, menu: &[Target], copies: u8) {
+    let Decision::CastSpellOrPass { player, .. } = next(state) else {
+        panic!("expected priority");
+    };
+    pool(state, player, &[U], copies);
+    cast(state, consign, &[]);
+    assert_eq!(next(state), target_prompt(player, consign, menu.to_vec()));
+    act(state, Action::ChooseTarget(menu[0]));
+    assert_eq!(
+        next(state),
+        Decision::ChooseEffectOption {
+            player,
+            source: consign,
+            option_count: u16::from(copies) + 1,
+        }
+    );
+    act(state, Action::ChooseEffectOption(u16::from(copies)));
+}
+
+/// Passes to the target choice of the next copy, which `source`'s ability
+/// makes for `player`, and checks the exact menu in order.
+fn expect_copy_menu(
+    state: &mut GameState,
+    reload: bool,
+    player: PlayerId,
+    source: ObjectId,
+    menu: &[Target],
+) {
+    let prompt = settle(state).expect("the copy's target choice");
+    assert_eq!(
+        prompt,
+        Decision::ChooseEffectTargets {
+            player,
+            source,
+            selected_count: 0,
+            min_targets: 0,
+            max_targets: 1,
+            legal_targets: menu.to_vec(),
+            can_finish: true,
+        }
+    );
+    assert_eq!(checkpoint(state, reload), prompt);
+}
+
+fn stack_target(state: &GameState, index: usize) -> Target {
+    Target::StackItem(state.stack[index].v4.stack_item_id)
+}
+
+/// Both players pass and the top stack item resolves.
+fn resolve_top(state: &mut GameState, reload: bool) {
+    act(state, Action::Pass);
+    act(state, Action::Pass);
+    priority_checkpoint(state, reload);
+}
+
+fn draws_of(state: &GameState, player: PlayerId, card: ObjectId) -> usize {
+    let draw = CommittedEvent::Draw {
+        player,
+        object: Some(card),
+    };
+    let history = &state.engine.event_history;
+    history.iter().filter(|event| **event == draw).count()
+}
+
+#[test]
+fn issue1454_replicate_copy_may_counter_its_colorless_original() {
+    for player in [P0, P1] {
+        let opponent = player.opponent();
+        for counter_original in [true, false] {
+            let mut state = with_sources(player, &[LATTICE]);
+            let (trigger, top) = beanstalk_entry(&mut state, player);
+            let consign = put(&mut state, opponent, "Consign to Memory", Zone::Hand);
+            let original_target = Target::Object(consign);
+            act(&mut state, Action::Pass);
+            replicate_consign(&mut state, consign, &[trigger], 1);
+            play_both(state, |s, reload| {
+                priority_checkpoint(s, reload);
+                assert_eq!(s.priority_player, opponent);
+                assert_eq!(s.players[opponent.index()].mana_pool, [0; 6]);
+                assert_eq!(s.stack.len(), 3);
+                assert_eq!(stack_target(s, 0), trigger);
+                let original = s.stack[1].clone();
+                assert_eq!(original.kind, StackItemKind::Spell);
+                assert_eq!(original.source, consign);
+                assert_eq!(s.stack[2].kind, StackItemKind::TriggeredAbility);
+                assert_eq!(s.stack[2].source, consign);
+                let replicate = s.stack[2].v4.stack_item_id;
+                assert_eq!(engine::object_color_mask(s, consign), 0);
+
+                expect_copy_menu(s, reload, opponent, consign, &[trigger, original_target]);
+                let objects = s.objects.len();
+                assert_eq!(s.engine.next_stack_item_id, replicate.0);
+                let target = if counter_original {
+                    act(s, Action::ChooseEffectTarget(original_target));
+                    original_target
+                } else {
+                    act(s, Action::FinishEffectSelection);
+                    trigger
+                };
+                priority_checkpoint(s, reload);
+                assert_eq!(s.stack.len(), 3);
+                assert_eq!(stack_target(s, 0), trigger);
+                assert_eq!(s.stack[1], original);
+                let copy = s.stack[2].clone();
+                assert!(copy.is_copy);
+                assert_eq!(copy.controller, opponent);
+                assert_eq!(copy.v4.stack_item_id.0, replicate.0 + 1);
+                assert_eq!(s.engine.next_stack_item_id, replicate.0 + 1);
+                assert_eq!(copy.source.0 as usize, objects);
+                assert_eq!(s.objects.len(), objects + 1);
+                assert_eq!(copy.targets, [target]);
+                assert_eq!(copy.v4.target_contracts.len(), 1);
+                assert_eq!(
+                    copy.v4.target_contracts.first().copied(),
+                    StackTargetContractV4::try_capture(s, target)
+                );
+
+                resolve_top(s, reload);
+                assert_eq!(s.stack.len(), 1);
+                if counter_original {
+                    assert_eq!(stack_target(s, 0), trigger);
+                    assert_eq!(zone(s, consign), Zone::Graveyard);
+                } else {
+                    let left = s.stack[0].v4.stack_item_id;
+                    assert_eq!(left, original.v4.stack_item_id);
+                    assert_eq!(zone(s, consign), Zone::Stack);
+                }
+                assert_eq!(draws_of(s, player, top), 0);
+
+                settled(s);
+                assert_eq!(zone(s, consign), Zone::Graveyard);
+                assert_eq!(hand_contains(s, player, top), counter_original);
+                assert_eq!(draws_of(s, player, top), usize::from(counter_original));
+                assert_eq!(s.objects.len(), objects + 1);
+                assert_eq!(s.engine.next_stack_item_id, replicate.0 + 1);
+            });
+        }
+    }
+}
+
+#[test]
+fn issue1454_each_replicate_copy_sees_the_original_below_earlier_copies() {
+    for player in [P0, P1] {
+        let opponent = player.opponent();
+        let mut state = with_sources(player, &[LATTICE]);
+        let (trigger, top) = beanstalk_entry(&mut state, player);
+        let consign = put(&mut state, opponent, "Consign to Memory", Zone::Hand);
+        let original = Target::Object(consign);
+        act(&mut state, Action::Pass);
+        replicate_consign(&mut state, consign, &[trigger], 2);
+        play_both(state, |s, reload| {
+            expect_copy_menu(s, reload, opponent, consign, &[trigger, original]);
+            act(s, Action::FinishEffectSelection);
+            let _ = next(s);
+            // The first copy is on the stack above the original.
+            assert!(s.stack[2].is_copy);
+            let first = s.stack[2].source;
+            let menu = [trigger, original, Target::Object(first)];
+            expect_copy_menu(s, reload, opponent, consign, &menu);
+            act(s, Action::ChooseEffectTarget(original));
+            priority_checkpoint(s, reload);
+            assert_eq!(s.stack.len(), 4);
+            assert_eq!(s.stack[2].source, first);
+            assert_eq!(s.stack[2].targets, [trigger]);
+            assert!(s.stack[3].is_copy);
+            assert_eq!(s.stack[3].targets, [original]);
+
+            resolve_top(s, reload);
+            assert_eq!(s.stack.len(), 2);
+            assert_eq!(stack_target(s, 0), trigger);
+            assert_eq!(s.stack[1].source, first);
+            assert_eq!(zone(s, consign), Zone::Graveyard);
+            settled(s);
+            assert_eq!(zone(s, top), Zone::Library, "the first copy countered it");
+        });
+    }
+}
+
+/// The active player answers their own entry trigger with Consign to Memory
+/// while controlling Chandra, Hope's Beacon. Both abilities copy the same
+/// spell, but only its own Replicate trigger offers the original.
+#[test]
+fn issue1454_original_keeps_its_stack_place_and_chandra_never_offers_it() {
+    for player in [P0, P1] {
+        let opponent = player.opponent();
+        for chandra_first in [true, false] {
+            let mut state = with_sources(player, &[LATTICE]);
+            let chandra = put(&mut state, player, "Chandra, Hope's Beacon", Zone::Hand);
+            pool(&mut state, player, &[R, R], 4);
+            cast(&mut state, chandra, &[]);
+            settled(&mut state);
+            assert_eq!(zone(&state, chandra), Zone::Battlefield);
+            let (trigger, top) = beanstalk_entry(&mut state, player);
+            act(&mut state, Action::Pass);
+            let burn = put(&mut state, opponent, "Lightning Bolt", Zone::Hand);
+            pool(&mut state, opponent, &[R], 0);
+            cast(&mut state, burn, &[Target::Player(player)]);
+            let burn_target = Target::Object(burn);
+            priority_checkpoint(&mut state, false);
+            act(&mut state, Action::Pass);
+            let consign = put(&mut state, player, "Consign to Memory", Zone::Hand);
+            let original = Target::Object(consign);
+            replicate_consign(&mut state, consign, &[trigger, burn_target], 1);
+            play_both(state, |s, reload| {
+                let Decision::OrderTriggers { pending, .. } = next(s) else {
+                    panic!("expected both copy triggers");
+                };
+                assert_eq!(pending.len(), 2);
+                let replicate = usize::from(pending[1].source == consign);
+                assert_eq!(pending[replicate].source, consign);
+                assert_eq!(pending[1 - replicate].source, chandra);
+                // The first listed trigger goes on the stack first.
+                let order = if chandra_first {
+                    vec![replicate, 1 - replicate]
+                } else {
+                    vec![1 - replicate, replicate]
+                };
+                act(s, Action::OrderTriggers(order));
+                priority_checkpoint(s, reload);
+                assert_eq!(s.stack.len(), 5);
+                assert_eq!(stack_target(s, 0), trigger);
+                assert_eq!(s.stack[1].source, burn);
+                assert_eq!(s.stack[2].source, consign);
+                let waiting = stack_target(s, 3);
+
+                if chandra_first {
+                    let menu = [trigger, burn_target, waiting];
+                    expect_copy_menu(s, reload, player, chandra, &menu);
+                    act(s, Action::FinishEffectSelection);
+                    // Chandra's copy counters the entry trigger, then the
+                    // Replicate trigger resolves.
+                    expect_copy_menu(s, reload, player, consign, &[burn_target, original]);
+                    act(s, Action::ChooseEffectTarget(original));
+                } else {
+                    let menu = [trigger, burn_target, original, waiting];
+                    expect_copy_menu(s, reload, player, consign, &menu);
+                    act(s, Action::ChooseEffectTarget(original));
+                    // The copy counters the original before Chandra's trigger
+                    // resolves.
+                    expect_copy_menu(s, reload, player, chandra, &[trigger, burn_target]);
+                    assert_eq!(zone(s, consign), Zone::Graveyard);
+                    act(s, Action::FinishEffectSelection);
+                }
+                priority_checkpoint(s, reload);
+                settled(s);
+                assert_eq!(zone(s, consign), Zone::Graveyard);
+                assert_eq!(zone(s, burn), Zone::Graveyard);
+                assert_eq!(zone(s, top), Zone::Library, "entry draw was countered");
+                assert_eq!(s.players[player.index()].life, 17);
+                assert_eq!(s.players[player.index()].mana_pool, [0; 6]);
+            });
+        }
+    }
+}
+
+#[test]
+fn issue1454_original_is_offered_only_while_it_is_colorless() {
+    for player in [P0, P1] {
+        let opponent = player.opponent();
+        for (order, remove, offered) in [
+            (&[][..], None, false),
+            (&[PAINTER, LATTICE], None, true),
+            (&[LATTICE, PAINTER], None, false),
+            (&[LATTICE], Some(LATTICE), false),
+            (&[LATTICE, PAINTER], Some(PAINTER), true),
+        ] {
+            let mut state = with_sources(player, order);
+            let (trigger, top) = beanstalk_entry(&mut state, player);
+            let consign = put(&mut state, opponent, "Consign to Memory", Zone::Hand);
+            act(&mut state, Action::Pass);
+            replicate_consign(&mut state, consign, &[trigger], 1);
+            play_both(state, |s, reload| {
+                priority_checkpoint(s, reload);
+                if let Some(name) = remove {
+                    remove_in_response(s, name, reload);
+                }
+                let mut menu = vec![trigger];
+                if offered {
+                    menu.push(Target::Object(consign));
+                }
+                expect_copy_menu(s, reload, opponent, consign, &menu);
+                assert_eq!(
+                    engine::object_color_mask(s, consign) == 0,
+                    offered,
+                    "{order:?} {remove:?}"
+                );
+                act(s, Action::FinishEffectSelection);
+                priority_checkpoint(s, reload);
+                assert_eq!(s.stack[2].targets, [trigger]);
+                settled(s);
+                assert_eq!(zone(s, consign), Zone::Graveyard);
+                assert_eq!(zone(s, top), Zone::Library, "entry draw was countered");
+            });
+        }
+    }
+}
+
+#[test]
+fn issue1454_countered_original_is_not_offered() {
+    for player in [P0, P1] {
+        let opponent = player.opponent();
+        let mut state = with_sources(player, &[LATTICE]);
+        let (trigger, top) = beanstalk_entry(&mut state, player);
+        let consign = put(&mut state, opponent, "Consign to Memory", Zone::Hand);
+        act(&mut state, Action::Pass);
+        replicate_consign(&mut state, consign, &[trigger], 1);
+        let counter = put(&mut state, player, "Counterspell", Zone::Hand);
+        pool(&mut state, player, &[U, U], 0);
+        play_both(state, |s, reload| {
+            priority_checkpoint(s, reload);
+            act(s, Action::Pass);
+            cast(s, counter, &[Target::Object(consign)]);
+            priority_checkpoint(s, reload);
+            resolve_top(s, reload);
+            assert_eq!(s.stack.len(), 2);
+            assert_eq!(zone(s, consign), Zone::Graveyard);
+            expect_copy_menu(s, reload, opponent, consign, &[trigger]);
+            act(s, Action::FinishEffectSelection);
+            settled(s);
+            assert_eq!(zone(s, top), Zone::Library, "entry draw was countered");
+        });
+    }
+}
+
+/// Remand returns Consign to Memory while its first Replicate trigger waits,
+/// and the same card is cast again (CR 400.7). Each trigger may offer only
+/// the exact spell that produced it.
+#[test]
+fn issue1454_recast_original_belongs_only_to_its_own_replicate_trigger() {
+    for player in [P0, P1] {
+        let opponent = player.opponent();
+        let mut state = with_sources(player, &[LATTICE]);
+        let (trigger, _) = beanstalk_entry(&mut state, player);
+        act(&mut state, Action::Pass);
+        let burn = put(&mut state, opponent, "Lightning Bolt", Zone::Hand);
+        pool(&mut state, opponent, &[R], 0);
+        cast(&mut state, burn, &[Target::Player(player)]);
+        let burn_target = Target::Object(burn);
+        let consign = put(&mut state, opponent, "Consign to Memory", Zone::Hand);
+        let recast = Target::Object(consign);
+        replicate_consign(&mut state, consign, &[trigger, burn_target], 1);
+        let remand = put(&mut state, player, "Remand", Zone::Hand);
+        pool(&mut state, player, &[U], 1);
+        play_both(state, |s, reload| {
+            priority_checkpoint(s, reload);
+            assert_eq!(s.stack.len(), 4);
+            let first = s.stack[2].v4.stack_item_id;
+            let first_generation = s.objects.get(consign).zone_change_count;
+            let first_replicate = stack_target(s, 3);
+            act(s, Action::Pass);
+            cast(s, remand, &[recast]);
+            priority_checkpoint(s, reload);
+            resolve_top(s, reload);
+            assert!(hand_contains(s, opponent, consign));
+            assert_eq!(s.stack.len(), 3);
+            assert_eq!(stack_target(s, 2), first_replicate);
+            let top = s.players[player.index()].library[0];
+
+            act(s, Action::Pass);
+            let menu = [trigger, burn_target, first_replicate];
+            replicate_consign(s, consign, &menu, 1);
+            priority_checkpoint(s, reload);
+            assert_eq!(s.stack.len(), 5);
+            assert_eq!(s.stack[3].source, consign);
+            assert_ne!(s.stack[3].v4.stack_item_id, first);
+            assert!(s.objects.get(consign).zone_change_count > first_generation);
+
+            // The second trigger's copy counters the second cast.
+            let menu = [trigger, burn_target, first_replicate, recast];
+            expect_copy_menu(s, reload, opponent, consign, &menu);
+            act(s, Action::ChooseEffectTarget(recast));
+            priority_checkpoint(s, reload);
+            resolve_top(s, reload);
+            assert_eq!(zone(s, consign), Zone::Graveyard);
+            assert_eq!(s.stack.len(), 3);
+            assert_eq!(stack_target(s, 2), first_replicate);
+
+            // The first trigger's spell is gone. Its copy keeps the entry
+            // trigger as its target.
+            expect_copy_menu(s, reload, opponent, consign, &[trigger, burn_target]);
+            act(s, Action::FinishEffectSelection);
+            settled(s);
+            assert_eq!(zone(s, top), Zone::Library, "entry draw was countered");
+            assert_eq!(s.players[player.index()].life, 17);
+        });
+    }
+}
+
+/// Lutri copies an unreplicated Consign to Memory. The entry trigger stays
+/// the copy's only possible target, so no choice is offered.
+#[test]
+fn issue1454_lutri_copy_still_excludes_the_original() {
+    for player in [P0, P1] {
+        let opponent = player.opponent();
+        let mut state = with_sources(player, &[LATTICE]);
+        let (trigger, top) = beanstalk_entry(&mut state, player);
+        let consign = put(&mut state, opponent, "Consign to Memory", Zone::Hand);
+        let lutri = put(&mut state, opponent, "Lutri, the Spellchaser", Zone::Hand);
+        pool(&mut state, opponent, &[U], 0);
+        act(&mut state, Action::Pass);
+        cast(&mut state, consign, &[trigger]);
+        play_both(state, |s, reload| {
+            priority_checkpoint(s, reload);
+            assert_eq!(s.stack.len(), 2);
+            pool(s, opponent, &[U, U], 1);
+            cast(s, lutri, &[]);
+            let Some(Decision::ChooseTargets { legal_targets, .. }) = settle(s) else {
+                panic!("expected the target of Lutri's trigger");
+            };
+            assert_eq!(legal_targets, [Target::Object(consign)]);
+            act(s, Action::ChooseTarget(Target::Object(consign)));
+            priority_checkpoint(s, reload);
+            assert_eq!(s.stack.len(), 3);
+            assert_eq!(s.stack[2].source, lutri);
+            resolve_top(s, reload);
+            assert_eq!(s.stack.len(), 3);
+            assert_eq!(s.stack[1].source, consign);
+            assert!(s.stack[2].is_copy);
+            assert_eq!(s.stack[2].targets, [trigger]);
+            settled(s);
+            assert_eq!(zone(s, consign), Zone::Graveyard);
+            assert_eq!(zone(s, top), Zone::Library, "entry draw was countered");
+        });
+    }
+}
+
+/// Another Replicate card, whose printed targets already include every spell
+/// on the stack, keeps its menu: the burn spell and the original, once each.
+#[test]
+fn issue1454_lose_focus_replicate_menu_is_unchanged() {
+    for player in [P0, P1] {
+        let opponent = player.opponent();
+        let mut state = with_sources(player, &[]);
+        let burn = bolt(&mut state, Target::Player(opponent));
+        let burn_target = Target::Object(burn);
+        let focus = put(&mut state, opponent, "Lose Focus", Zone::Hand);
+        pool(&mut state, opponent, &[U, U], 1);
+        priority_checkpoint(&mut state, false);
+        act(&mut state, Action::Pass);
+        cast(&mut state, focus, &[burn_target]);
+        assert_eq!(
+            next(&mut state),
+            Decision::ChooseEffectOption {
+                player: opponent,
+                source: focus,
+                option_count: 2,
+            }
+        );
+        act(&mut state, Action::ChooseEffectOption(1));
+        play_both(state, |s, reload| {
+            priority_checkpoint(s, reload);
+            let menu = [burn_target, Target::Object(focus)];
+            expect_copy_menu(s, reload, opponent, focus, &menu);
+            act(s, Action::FinishEffectSelection);
+            settle_first(s);
+            assert_eq!(zone(s, burn), Zone::Graveyard);
+            assert_eq!(zone(s, focus), Zone::Graveyard);
+            assert_eq!(s.players[opponent.index()].life, 20);
+        });
     }
 }
