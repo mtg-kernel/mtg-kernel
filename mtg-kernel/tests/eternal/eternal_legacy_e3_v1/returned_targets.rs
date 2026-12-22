@@ -307,6 +307,18 @@ fn exile_own(state: &mut GameState, creature: ObjectId) {
     });
 }
 
+/// The menu for the next slot, and whether the player may leave its target.
+fn next_slot(state: &mut GameState) -> (Vec<Target>, bool) {
+    match next(state) {
+        Decision::ChooseEffectTargets {
+            legal_targets,
+            can_finish,
+            ..
+        } => (legal_targets, can_finish),
+        other => panic!("expected the next slot, got {other:?}"),
+    }
+}
+
 /// Commandeer answers both slots of the Command with `targets`. `may_finish`
 /// says for each slot whether the player may leave its target instead.
 fn commandeer(
@@ -325,14 +337,7 @@ fn commandeer(
         assert_eq!(can_finish, may_finish[slot], "slot {slot}");
         answer(state, Some(target), reload);
         if slot == 0 {
-            prompt = match next(state) {
-                Decision::ChooseEffectTargets {
-                    legal_targets,
-                    can_finish,
-                    ..
-                } => (legal_targets, can_finish),
-                other => panic!("expected the second slot, got {other:?}"),
-            };
+            prompt = next_slot(state);
         }
     }
     priority(state);
@@ -503,6 +508,147 @@ fn issue1399_commandeer_keeps_a_departed_target_beside_a_changed_one() {
             // Swords to Plowshares gave its controller 4 life.
             assert_eq!(state.players[actor.index()].life, 24);
         });
+    }
+}
+
+/// The Command's two target words are separate, so one artifact creature can be
+/// both targets. Aiming the first word at the returned one doesn't stop the
+/// player from leaving the second with the object that it was (115.7d).
+#[test]
+fn issue1399_commandeer_may_leave_a_target_that_another_slot_now_names() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        let mut game = first_main(caster);
+        let other = put(&mut game, actor, "Myr Enforcer", Zone::Battlefield);
+        let (command, enforcer) = command(&mut game, caster, Some(Target::Object(other)));
+        blink(&mut game, other);
+        give_priority(&mut game, actor);
+        let old = row(&game, command).v4.target_contracts.clone();
+        compare_replay(game, |state, reload| {
+            let (offered, can_finish) =
+                menu(state, actor, "Commandeer", command).expect("the first slot");
+            assert!(offered.contains(&Target::Object(other)));
+            assert!(!can_finish);
+            answer(state, Some(Target::Object(other)), reload);
+            let (offered, can_finish) = next_slot(state);
+            assert!(offered.contains(&Target::Object(other)));
+            assert!(can_finish);
+            answer(state, None, reload);
+            priority(state);
+            checkpoint(state, reload);
+            let live = StackTargetContractV4::of_object(state, other);
+            assert_ne!(old[1], live);
+            assert_eq!(row(state, command).v4.target_contracts, [live, old[1]]);
+            settled(state);
+            assert_eq!(state.objects.get(other).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(enforcer).zone, Zone::Battlefield);
+            assert_eq!(state.objects.get(enforcer).damage, 0);
+            assert_eq!(lives(state), [20, 20]);
+        });
+    }
+}
+
+/// Searing Blaze's creature belongs to its target player. A new player makes a
+/// creature that was still a legal target illegal, so it can't stay. One that
+/// had already left was illegal before and can (115.7d).
+#[test]
+fn issue1399_commandeer_cannot_leave_a_target_that_its_own_change_made_illegal() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        // Whether the old creature left and came back, and whether it stays.
+        for (blinked, leave) in [(false, false), (true, false), (true, true)] {
+            let mut game = first_main(caster);
+            let theirs = put(&mut game, actor, "Myr Enforcer", Zone::Battlefield);
+            let own = put(&mut game, caster, "Myr Enforcer", Zone::Battlefield);
+            let blaze = put(&mut game, caster, "Searing Blaze", Zone::Hand);
+            pool(&mut game, caster, &[ManaColor::R; 2], 0);
+            let targets = [Target::Player(actor), Target::Object(theirs)];
+            cast(&mut game, blaze, &targets);
+            priority(&mut game);
+            if blinked {
+                blink(&mut game, theirs);
+            }
+            give_priority(&mut game, actor);
+            let old = row(&game, blaze).v4.target_contracts.clone();
+            compare_replay(game, |state, reload| {
+                let (offered, can_finish) =
+                    menu(state, actor, "Commandeer", blaze).expect("the first slot");
+                assert!(offered.contains(&Target::Player(caster)));
+                assert!(!can_finish);
+                answer(state, Some(Target::Player(caster)), reload);
+                let offered = next_slot(state);
+                assert_eq!(offered, (vec![Target::Object(own)], blinked));
+                answer(state, (!leave).then_some(Target::Object(own)), reload);
+                priority(state);
+                checkpoint(state, reload);
+                let creature = if leave {
+                    old[1]
+                } else {
+                    StackTargetContractV4::of_object(state, own)
+                };
+                assert_eq!(
+                    row(state, blaze).v4.target_contracts,
+                    [StackTargetContractV4::Player(caster), creature]
+                );
+                settled(state);
+                assert_eq!(state.players[caster.index()].life, 19);
+                assert_eq!(state.players[actor.index()].life, 20);
+                assert_eq!(state.objects.get(theirs).damage, 0);
+                assert_eq!(state.objects.get(own).damage, u32::from(!leave));
+            });
+        }
+    }
+}
+
+/// Changing the Command's first target reports its second one again. Bonecrusher
+/// Giant has come back as a new object, which becomes a target only if the
+/// player chooses it.
+#[test]
+fn issue1399_a_returned_creature_that_was_not_chosen_is_not_a_target() {
+    for caster in [P0, P1] {
+        let actor = caster.opponent();
+        let mut game = first_main(caster);
+        let giant = put(&mut game, actor, "Bonecrusher Giant", Zone::Battlefield);
+        let petal = put(&mut game, actor, "Lotus Petal", Zone::Battlefield);
+        let (command, enforcer) = command(&mut game, caster, Some(Target::Object(giant)));
+        blink(&mut game, giant);
+        give_priority(&mut game, actor);
+        let old = row(&game, command).v4.target_contracts.clone();
+        for chosen in [false, true] {
+            compare_replay(game.clone(), |state, reload| {
+                let (offered, can_finish) =
+                    menu(state, actor, "Commandeer", command).expect("the first slot");
+                assert!(offered.contains(&Target::Object(petal)));
+                assert!(!can_finish);
+                answer(state, Some(Target::Object(petal)), reload);
+                let (offered, can_finish) = next_slot(state);
+                assert!(offered.contains(&Target::Object(giant)));
+                assert!(can_finish);
+                answer(state, chosen.then_some(Target::Object(giant)), reload);
+                priority(state);
+                checkpoint(state, reload);
+                let live = StackTargetContractV4::of_object(state, giant);
+                assert_ne!(old[1], live);
+                assert_eq!(
+                    row(state, command).v4.target_contracts,
+                    [
+                        StackTargetContractV4::of_object(state, petal),
+                        if chosen { live } else { old[1] }
+                    ]
+                );
+                settled(state);
+                assert_eq!(state.objects.get(petal).zone, Zone::Graveyard);
+                assert_eq!(state.objects.get(enforcer).zone, Zone::Battlefield);
+                assert_eq!(state.objects.get(giant).damage, 2 * u32::from(chosen));
+                // The Giant hit the player who aimed the Command at it and the
+                // one who cast Ephemerate on it.
+                assert_eq!(state.players[caster.index()].life, 18);
+                assert_eq!(
+                    state.players[actor.index()].life,
+                    if chosen { 16 } else { 18 }
+                );
+            });
+        }
     }
 }
 
