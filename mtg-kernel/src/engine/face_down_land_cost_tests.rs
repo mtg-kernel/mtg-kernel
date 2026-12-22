@@ -223,6 +223,10 @@ fn crop_rotation_offer(me: PlayerId, caster: Caster) -> (GameState, Offer) {
     (state, offer)
 }
 
+fn reload(state: &GameState) -> GameState {
+    serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+}
+
 /// `state` after its first `gone` Mountains left the battlefield, saved and
 /// loaded again. Without a Mountain it is a save of an older game, which let
 /// the face-down Forest pay.
@@ -232,7 +236,24 @@ fn without_lands(state: &GameState, offer: &Offer, gone: usize) -> GameState {
         let leave = ProposedEvent::zone_change(*land, Zone::Graveyard);
         event::propose_and_commit(&mut state, leave);
     }
-    serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap()
+    reload(&state)
+}
+
+/// Checks that the open question takes no answer, `pick` or another, and that
+/// nothing changes.
+fn refuses(state: &mut GameState, pick: &Action, label: &str) {
+    let before = serde_json::to_vec(state).unwrap();
+    for answer in [
+        Action::ChooseEffectOption(0),
+        Action::ChooseEffectOption(1),
+        pick.clone(),
+        Action::FinishEffectSelection,
+    ] {
+        let refused = act(state, answer.clone()).is_err();
+        assert!(refused, "{label}: {answer:?}");
+        let after = serde_json::to_vec(state).unwrap();
+        assert!(before == after, "{label}: the refusal changed it");
+    }
 }
 
 /// An older game offered Crop Rotation when a face-down Forest was the only
@@ -273,18 +294,7 @@ fn issue1738_an_older_offer_to_cast_stops_before_anything_is_paid() {
                 "{label}"
             );
             if asks {
-                let before = serde_json::to_vec(&older).unwrap();
-                for answer in [
-                    Action::ChooseEffectOption(0),
-                    Action::ChooseEffectOption(1),
-                    pick.clone(),
-                    Action::FinishEffectSelection,
-                ] {
-                    let refused = act(&mut older, answer.clone()).is_err();
-                    assert!(refused, "{label}: {answer:?}");
-                    let after = serde_json::to_vec(&older).unwrap();
-                    assert!(before == after, "{label}: the refusal changed it");
-                }
+                refuses(&mut older, &pick, &label);
             }
             let decision = advance_until_decision(&mut older);
             let halted = matches!(decision, Decision::Halted { .. });
@@ -306,6 +316,227 @@ fn issue1738_an_older_offer_to_cast_stops_before_anything_is_paid() {
             assert_ne!(zone, Zone::Exile, "{label}: it was cast");
             let zone = control.objects.get(offer.hidden).zone;
             assert_eq!(zone, Zone::Battlefield, "{label}");
+        }
+    }
+}
+
+const CROP: &str = "Crop Rotation";
+const BOLT: &str = "Lightning Bolt";
+const CRYPT: &str = "Tormod's Crypt";
+
+type Names = &'static [&'static str];
+
+/// The cards around Crabomination's question to its controller.
+#[derive(Clone, Copy, Debug)]
+struct Board {
+    /// Its controller's permanents besides a face-down Forest.
+    mine: Names,
+    /// The opponent's cards, the library from the top.
+    library: Names,
+    graveyard: Names,
+    hand: Names,
+}
+
+/// The game at Crabomination's question to `me`, and the cards on offer. With
+/// Tormod's Crypt `me` first exiles the opponent's graveyard in response.
+fn crabomination_asks(me: PlayerId, board: Board) -> (GameState, Vec<ObjectId>) {
+    let them = me.opponent();
+    let mut state = main_phase(me);
+    face_down(&mut state, me, "Forest");
+    let mut crypt = None;
+    for &name in board.mine {
+        let card = put(&mut state, me, name, Zone::Battlefield);
+        if name == CRYPT {
+            crypt = Some(card);
+        }
+    }
+    for (names, zone) in [
+        (board.library, Zone::Library),
+        (board.graveyard, Zone::Graveyard),
+        (board.hand, Zone::Hand),
+    ] {
+        for name in names {
+            put(&mut state, them, name, zone);
+        }
+    }
+    let crab = put(&mut state, me, "Crabomination", Zone::Hand);
+    let entry = ProposedEvent::zone_change(crab, Zone::Battlefield);
+    event::propose_and_commit(&mut state, entry);
+    let mut offered = Vec::new();
+    drive_until(&mut state, |state, decision| match decision {
+        Decision::CastSpellOrPass { player, .. } => {
+            assert!(!state.stack.is_empty(), "{me:?}, {board:?}: no question");
+            match crypt {
+                Some(card) if *player == me && state.stack.len() == 1 => {
+                    crypt = None;
+                    Some(Action::ActivateAbility(card, 0))
+                }
+                _ => Some(Action::Pass),
+            }
+        }
+        Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Player(them))),
+        Decision::ChooseEffectTargets {
+            player,
+            legal_targets,
+            ..
+        } => {
+            assert_eq!(*player, me);
+            offered = legal_targets
+                .iter()
+                .map(|target| match target {
+                    Target::Object(card) => *card,
+                    other => panic!("not a card: {other:?}"),
+                })
+                .collect();
+            None
+        }
+        other => panic!("{me:?}, {board:?}: unexpected choice: {other:?}"),
+    });
+    assert!(crypt.is_none(), "{CRYPT} was not used");
+    (state, offered)
+}
+
+fn card_names(state: &GameState, cards: &[ObjectId]) -> Vec<&'static str> {
+    let name = |card| card_def::CARD_DEFS[usize::from(state.objects.get(card).card_def)].name;
+    cards.iter().copied().map(name).collect()
+}
+
+/// `card` is still offered, and picking it casts it.
+fn casts(state: &mut GameState, card: ObjectId, label: &str) {
+    act(state, Action::ChooseEffectTarget(Target::Object(card))).unwrap();
+    let decision = advance_until_decision(state);
+    let halted = matches!(decision, Decision::Halted { .. });
+    assert!(!halted, "{label}: {decision:?}");
+    assert_eq!(state.objects.get(card).zone, Zone::Stack, "{label}");
+}
+
+/// An older game didn't count Shatterskull's land side as a land, so with
+/// nothing else to sacrifice Crabomination offered only Lightning Bolt and
+/// not Crop Rotation. Its save stops where the history shows that Crop
+/// Rotation was exiled with it. Where the opponent's library and graveyard are
+/// both empty now, Tormod's Crypt may have exiled it before, so the save goes
+/// on. Without the land side the list is right and every save goes on.
+#[test]
+fn issue1738_an_older_list_without_a_castable_card_stops_where_that_shows() {
+    let board = |library: Names, graveyard: Names, hand: Names| Board {
+        mine: &[],
+        library,
+        graveyard,
+        hand,
+    };
+    let together = board(&[], &[CROP], &[BOLT]);
+    let apart = Board {
+        mine: &[CRYPT],
+        ..together
+    };
+    let boards = [
+        (board(&[CROP, "Island"], &[BOLT], &[]), true),
+        (board(&["Island", "Island"], &[CROP], &[BOLT]), true),
+        // One Crop Rotation is still in the graveyard, so one was exiled.
+        (board(&[], &[CROP, CROP], &[BOLT]), true),
+        (together, false),
+        (apart, false),
+    ];
+    for (me, (board, stops)) in SEATS.into_iter().flat_map(|me| boards.map(|b| (me, b))) {
+        let label = format!("{me:?}, {board:?}");
+        let (offered, cards) = crabomination_asks(me, board);
+        assert_eq!(card_names(&offered, &cards), [BOLT], "{label}");
+        casts(&mut reload(&offered), cards[0], &label);
+
+        let mut older = offered;
+        let pass = put(&mut older, me, "Shatterskull Smashing", Zone::Battlefield);
+        older.objects.get_mut(pass).v4.face_index = 1;
+        let mut older = reload(&older);
+        if !stops {
+            casts(&mut older, cards[0], &label);
+            continue;
+        }
+        let pick = Action::ChooseEffectTarget(Target::Object(cards[0]));
+        refuses(&mut older, &pick, &label);
+        let decision = advance_until_decision(&mut older);
+        let halted = matches!(decision, Decision::Halted { .. });
+        assert!(halted, "{label}: {decision:?}");
+        assert_eq!(older.objects.get(cards[0]).zone, Zone::Exile, "{label}");
+        assert_eq!(older.objects.get(pass).zone, Zone::Battlefield, "{label}");
+    }
+}
+
+/// Stifle is exiled as well. The game doesn't offer it, although it could
+/// target Crabomination's own ability, which is on the stack until it has
+/// resolved (608.2n). That is an older fault, and it must not stop the game.
+#[test]
+fn issue1738_an_exiled_stifle_does_not_stop_the_game() {
+    let board = Board {
+        mine: &["Mountain"],
+        library: &[CROP, "Island"],
+        graveyard: &["Stifle"],
+        hand: &[BOLT],
+    };
+    for me in SEATS {
+        let (offered, cards) = crabomination_asks(me, board);
+        let names = card_names(&offered, &cards);
+        assert!(names.starts_with(&[CROP]) && names.ends_with(&[BOLT]));
+        for card in cards {
+            casts(&mut offered.clone(), card, &format!("{me:?}, live"));
+            casts(&mut reload(&offered), card, &format!("{me:?}, saved"));
+        }
+    }
+}
+
+/// Zuran Orb takes the only land without a question. Witch-Blessed Meadow is
+/// one, and it is Witch Enchanter in the graveyard. Volrath's Shapeshifter
+/// can't have that text yet, so the game stops for good. After a Mountain the
+/// text is still that of Birds of Paradise, and the game goes on.
+#[test]
+fn issue1738_a_sacrificed_land_side_can_stop_volraths_shapeshifter() {
+    use crate::full_text_v1::{active_definition, top_creature_text};
+    let lands = ["Witch Enchanter", "Mountain"];
+    for (me, land) in SEATS.into_iter().flat_map(|me| lands.map(|l| (me, l))) {
+        let mut state = main_phase(me);
+        let birds = put(&mut state, me, "Birds of Paradise", Zone::Graveyard);
+        let volrath = put(&mut state, me, "Volrath's Shapeshifter", Zone::Battlefield);
+        let orb = put(&mut state, me, "Zuran Orb", Zone::Battlefield);
+        let hidden = face_down(&mut state, me, "Forest");
+        let paid = put(&mut state, me, land, Zone::Battlefield);
+        let stops = land == "Witch Enchanter";
+        state.objects.get_mut(paid).v4.face_index = u8::from(stops);
+        let life = state.players[me.index()].life;
+        act(&mut state, Action::ActivateAbility(orb, 0)).unwrap();
+        for (mut state, at) in [(reload(&state), "saved"), (state, "live")] {
+            let label = format!("{me:?}, {land}, {at}");
+            let decision = advance_until_decision(&mut state);
+            let graveyard = &state.players[me.index()].graveyard;
+            assert_eq!(*graveyard, [birds, paid], "{label}");
+            let zone = state.objects.get(hidden).zone;
+            assert_eq!(zone, Zone::Battlefield, "{label}");
+            if !stops {
+                let text = active_definition(&state, volrath).unwrap().name;
+                assert_eq!(text, "Birds of Paradise", "{label}");
+                drive_until(&mut state, |state, decision| match decision {
+                    Decision::CastSpellOrPass { .. } => {
+                        (!state.stack.is_empty()).then_some(Action::Pass)
+                    }
+                    other => panic!("{label}: unexpected choice: {other:?}"),
+                });
+                assert_eq!(state.players[me.index()].life, life + 2, "{label}");
+                continue;
+            }
+            let stop = Decision::Halted {
+                mechanic: UnsupportedMechanic::FullTextDonorOutsideSetV1,
+                source: volrath,
+            };
+            assert_eq!(decision, stop, "{label}");
+            let host = AbilitySourceContractV4::capture(&state, volrath);
+            let text = top_creature_text(&state, host).unwrap();
+            assert_eq!(text.donor().object, paid, "{label}");
+            assert_eq!(text.definition().name, "Witch Enchanter", "{label}");
+            assert_eq!(state.players[me.index()].life, life, "{label}");
+            for mut state in [reload(&state), state] {
+                let before = state.state_hash();
+                assert!(act(&mut state, Action::Pass).is_err(), "{label}");
+                assert_eq!(advance_until_decision(&mut state), stop, "{label}");
+                assert_eq!(state.state_hash(), before, "{label}");
+            }
         }
     }
 }
