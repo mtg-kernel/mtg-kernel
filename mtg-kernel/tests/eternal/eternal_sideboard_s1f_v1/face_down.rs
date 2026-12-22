@@ -9,6 +9,8 @@ use ManaColor::{R, U};
 /// Stops in the opponent's first main phase.
 fn manifested(player: PlayerId, name: &str) -> (GameState, ObjectId) {
     let mut state = main_phase(player);
+    // `opponent_sees` can show shroud only under this contract.
+    state.public_shroud_v1 = true;
     entered(&mut state, player, "Abhorrent Oculus");
     let hidden = put(&mut state, player, name, Zone::Library);
     run_until(
