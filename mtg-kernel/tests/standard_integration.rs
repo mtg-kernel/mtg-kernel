@@ -23,5 +23,7 @@ mod standard_lands_v1;
 mod standard_magezero_catalog_v1;
 #[path = "standard/standard_magezero_family_ef_v1.rs"]
 mod standard_magezero_family_ef_v1;
+#[path = "standard/standard_schooner_v1.rs"]
+mod standard_schooner_v1;
 #[path = "standard/standard_sessions_completion_v1.rs"]
 mod standard_sessions_completion_v1;

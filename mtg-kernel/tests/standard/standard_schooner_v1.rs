@@ -1,0 +1,412 @@
+//! Issue #1735: Subterranean Schooner. "Whenever Subterranean Schooner
+//! attacks, target creature that crewed it this turn explores. Crew 1."
+#![cfg(feature = "standard-magezero-fixtures")]
+
+use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
+use mtg_kernel::engine::{self, Action, Decision, UnsupportedMechanic};
+use mtg_kernel::event::{self, ProposedEvent};
+use mtg_kernel::ids::{ObjectId, PlayerId};
+use mtg_kernel::state::{
+    GameObject, GameState, ObjectStateV4, StackTargetContractV4, Step, Target, Zone,
+};
+
+const P0: PlayerId = PlayerId::P0;
+const P1: PlayerId = PlayerId::P1;
+const SCHOONER: &str = "Subterranean Schooner";
+/// A 1/1 artifact creature: exactly enough for Crew 1.
+const CREW: &str = "Gingerbrute";
+
+/// `player`'s first main phase, both libraries full of `library` cards.
+fn game(player: PlayerId, library: &str) -> GameState {
+    let card = card_id_by_name(library).unwrap();
+    let mut state = GameState::new_from_libraries(
+        &[card; 20],
+        &[card; 20],
+        |id| CARD_DEFS[id as usize].object_name.into(),
+        0x1735,
+    );
+    state.active_player = player;
+    state.priority_player = player;
+    state.step = Step::Main1;
+    state
+}
+
+/// Puts `name` onto the battlefield, ready to attack.
+fn put(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
+    let card_def = card_id_by_name(name).unwrap_or_else(|| panic!("{name}"));
+    let object = state.objects.push(GameObject {
+        card_def,
+        name: CARD_DEFS[card_def as usize].object_name.into(),
+        owner: player,
+        controller: player,
+        zone: Zone::Hand,
+        tapped: false,
+        summoning_sick: false,
+        damage: 0,
+        counters: Default::default(),
+        attachments: Vec::new(),
+        v4: ObjectStateV4::from_card_def(card_def),
+        spell_copy_origin: None,
+        plotted_turn: None,
+        zone_change_count: 0,
+    });
+    state.players[player.index()].hand.push(object);
+    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Battlefield));
+    state.objects.get_mut(object).summoning_sick = false;
+    object
+}
+
+/// Exiles `object` and returns it: a new object, ready to attack.
+fn blink(state: &mut GameState, object: ObjectId) {
+    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
+    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Battlefield));
+    state.objects.get_mut(object).summoning_sick = false;
+}
+
+fn next(state: &mut GameState) -> Decision {
+    let decision = engine::advance_until_decision(state);
+    assert!(!matches!(decision, Decision::Halted { .. }), "{decision:?}");
+    decision
+}
+
+fn act(state: &mut GameState, action: Action) {
+    crate::issue_v1::step(state, action.clone()).unwrap_or_else(|err| panic!("{action:?}: {err}"));
+}
+
+/// Saves and loads the game when `saved`.
+fn reload(state: &mut GameState, saved: bool) {
+    if saved {
+        *state = serde_json::from_str(&serde_json::to_string(state).unwrap()).unwrap();
+    }
+}
+
+/// Crews `vehicle` by tapping exactly `members`, and lets it resolve.
+fn crew(state: &mut GameState, vehicle: ObjectId, members: &[ObjectId]) {
+    act(state, Action::ActivateAbility(vehicle, 0));
+    for &member in members {
+        act(state, Action::ChooseEffectTarget(Target::Object(member)));
+    }
+    act(state, Action::FinishEffectSelection);
+    loop {
+        match next(state) {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+            Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+            other => panic!("unexpected decision while crewing: {other:?}"),
+        }
+    }
+    for &member in members {
+        assert!(state.objects.get(member).tapped);
+    }
+}
+
+/// Moves to combat and attacks with exactly `attackers`.
+fn attack(state: &mut GameState, attackers: &[ObjectId]) {
+    loop {
+        match next(state) {
+            Decision::DeclareAttackers { eligible, .. } => {
+                assert!(attackers.iter().all(|attacker| eligible.contains(attacker)));
+                act(state, Action::DeclareAttackers(attackers.to_vec()));
+                return;
+            }
+            Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+            other => panic!("unexpected decision before attacks: {other:?}"),
+        }
+    }
+}
+
+/// The attack trigger's question: its controller, the Vehicle and the menu.
+fn target_choice(state: &mut GameState) -> (PlayerId, ObjectId, Vec<Target>) {
+    match next(state) {
+        Decision::ChooseTargets {
+            player,
+            spell,
+            remaining: 1,
+            legal_targets,
+            can_finish: false,
+        } => (player, spell, legal_targets),
+        other => panic!("expected the Schooner's target choice, got {other:?}"),
+    }
+}
+
+/// Passes until the stack is empty, answering an explore's graveyard question
+/// with `option`. Returns how many such questions were asked.
+fn resolve_stack(state: &mut GameState, option: u16) -> usize {
+    let mut asked = 0;
+    loop {
+        match next(state) {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return asked,
+            Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+            Decision::ChooseEffectOption {
+                option_count: 2, ..
+            } => {
+                asked += 1;
+                act(state, Action::ChooseEffectOption(option));
+            }
+            other => panic!("unexpected decision: {other:?}"),
+        }
+    }
+}
+
+/// Declares no blockers and stops after combat damage.
+fn finish_combat(state: &mut GameState) {
+    loop {
+        match next(state) {
+            Decision::DeclareBlockers { .. } => act(state, Action::DeclareBlockers(Vec::new())),
+            Decision::CastSpellOrPass { .. }
+                if matches!(state.step, Step::EndCombat | Step::Main2) =>
+            {
+                return
+            }
+            Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+            other => panic!("unexpected decision in combat: {other:?}"),
+        }
+    }
+}
+
+/// Crews, attacks, targets the crew, explores and deals damage. `option` is
+/// the answer for a nonland card; `None` expects a land and no question.
+/// With `saved`, the game is saved and loaded at every point on the way.
+fn attack_and_explore(
+    player: PlayerId,
+    library: &str,
+    option: Option<u16>,
+    saved: bool,
+) -> GameState {
+    let mut state = game(player, library);
+    let schooner = put(&mut state, player, SCHOONER);
+    let member = put(&mut state, player, CREW);
+    let idle = put(&mut state, player, CREW);
+    let theirs = put(&mut state, player.opponent(), CREW);
+    let top = state.players[player.index()].library[0];
+
+    crew(&mut state, schooner, &[member]);
+    reload(&mut state, saved);
+    attack(&mut state, &[schooner]);
+    reload(&mut state, saved);
+    // Neither the creature that stayed idle nor the opponent's is offered.
+    assert_eq!(
+        target_choice(&mut state),
+        (player, schooner, vec![Target::Object(member)])
+    );
+    reload(&mut state, saved);
+    for wrong in [idle, theirs, schooner] {
+        let mut refused = state.clone();
+        let answer = Action::ChooseTarget(Target::Object(wrong));
+        assert!(crate::issue_v1::step(&mut refused, answer).is_err());
+    }
+    act(&mut state, Action::ChooseTarget(Target::Object(member)));
+    // The target is chosen, but the trigger isn't on the stack yet. This is
+    // where the game used to stop.
+    assert_eq!(
+        state.engine.pending_triggers[0].targets,
+        vec![Target::Object(member)]
+    );
+    reload(&mut state, saved);
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].targets, vec![Target::Object(member)]);
+    reload(&mut state, saved);
+
+    let asked = resolve_stack(&mut state, option.unwrap_or(0));
+    assert_eq!(asked, usize::from(option.is_some()));
+    let (zone, counters) = match option {
+        None => (Zone::Hand, 0),
+        Some(0) => (Zone::Library, 1),
+        Some(_) => (Zone::Graveyard, 1),
+    };
+    assert_eq!(state.objects.get(top).zone, zone);
+    if zone == Zone::Library {
+        assert_eq!(state.players[player.index()].library[0], top);
+    }
+    assert_eq!(
+        state.objects.get(member).counters.plus1_plus1,
+        counters,
+        "the crew explored, once"
+    );
+    for other in [idle, theirs, schooner] {
+        assert_eq!(state.objects.get(other).counters.plus1_plus1, 0);
+    }
+
+    finish_combat(&mut state);
+    assert_eq!(state.players[player.opponent().index()].life, 17);
+    state
+}
+
+#[test]
+fn issue1735_the_creature_that_crewed_the_schooner_explores_in_both_seats() {
+    for player in [P0, P1] {
+        for (library, option) in [("Island", None), (CREW, Some(0)), (CREW, Some(1))] {
+            let live = attack_and_explore(player, library, option, false);
+            let loaded = attack_and_explore(player, library, option, true);
+            assert_eq!(live, loaded, "{player:?} {library} {option:?}");
+        }
+    }
+}
+
+/// Two Schooners attack together: each trigger offers only its own crew.
+#[test]
+fn issue1735_a_creature_that_crewed_another_vehicle_is_not_offered() {
+    for player in [P0, P1] {
+        let mut state = game(player, "Island");
+        let ships = [
+            put(&mut state, player, SCHOONER),
+            put(&mut state, player, SCHOONER),
+        ];
+        let members = [put(&mut state, player, CREW), put(&mut state, player, CREW)];
+        let top = state.players[player.index()].library[..2].to_vec();
+        for (&ship, &member) in ships.iter().zip(&members) {
+            crew(&mut state, ship, &[member]);
+        }
+        attack(&mut state, &ships);
+        match next(&mut state) {
+            Decision::OrderTriggers { pending, .. } => {
+                assert_eq!(pending.len(), 2);
+                act(&mut state, Action::OrderTriggers(vec![0, 1]));
+            }
+            other => panic!("expected the two attack triggers, got {other:?}"),
+        }
+        let mut asked = Vec::new();
+        for _ in 0..2 {
+            let (chooser, ship, legal) = target_choice(&mut state);
+            let index = ships.iter().position(|&id| id == ship).unwrap();
+            assert_eq!(chooser, player);
+            assert_eq!(legal, vec![Target::Object(members[index])]);
+            let mut refused = state.clone();
+            let wrong = Target::Object(members[1 - index]);
+            assert!(crate::issue_v1::step(&mut refused, Action::ChooseTarget(wrong)).is_err());
+            let right = Target::Object(members[index]);
+            act(&mut state, Action::ChooseTarget(right));
+            asked.push(index);
+        }
+        asked.sort_unstable();
+        assert_eq!(asked, vec![0, 1]);
+        assert_eq!(resolve_stack(&mut state, 0), 0);
+        for card in top {
+            assert_eq!(state.objects.get(card).zone, Zone::Hand);
+        }
+        finish_combat(&mut state);
+        assert_eq!(state.players[player.opponent().index()].life, 14);
+    }
+}
+
+/// A creature that left and came back is a new object (400.7): it didn't crew.
+/// Without a legal target the trigger is removed (603.3d) and combat goes on.
+#[test]
+fn issue1735_a_creature_that_left_after_crewing_is_not_offered() {
+    for player in [P0, P1] {
+        for another_crewed in [true, false] {
+            let mut state = game(player, "Island");
+            let schooner = put(&mut state, player, SCHOONER);
+            let first = put(&mut state, player, CREW);
+            let second = put(&mut state, player, CREW);
+            let top = state.players[player.index()].library[0];
+            if another_crewed {
+                crew(&mut state, schooner, &[first, second]);
+            } else {
+                crew(&mut state, schooner, &[first]);
+            }
+            blink(&mut state, first);
+            attack(&mut state, &[schooner]);
+            if another_crewed {
+                assert_eq!(
+                    target_choice(&mut state),
+                    (player, schooner, vec![Target::Object(second)])
+                );
+                act(&mut state, Action::ChooseTarget(Target::Object(second)));
+                assert_eq!(resolve_stack(&mut state, 0), 0);
+                assert_eq!(state.objects.get(top).zone, Zone::Hand);
+            } else {
+                assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+                assert!(state.stack.is_empty());
+                assert!(state.engine.pending_triggers.is_empty());
+                assert_eq!(state.objects.get(top).zone, Zone::Library);
+            }
+            finish_combat(&mut state);
+            assert_eq!(state.players[player.opponent().index()].life, 17);
+        }
+    }
+}
+
+/// A Schooner that left and came back must be crewed again, and only the new
+/// crew crewed the new object.
+#[test]
+fn issue1735_a_schooner_that_returned_offers_only_its_new_crew() {
+    for player in [P0, P1] {
+        let mut state = game(player, "Island");
+        let schooner = put(&mut state, player, SCHOONER);
+        let before = put(&mut state, player, CREW);
+        let after = put(&mut state, player, CREW);
+        let top = state.players[player.index()].library[0];
+        crew(&mut state, schooner, &[before]);
+        blink(&mut state, schooner);
+        crew(&mut state, schooner, &[after]);
+        attack(&mut state, &[schooner]);
+        assert_eq!(
+            target_choice(&mut state),
+            (player, schooner, vec![Target::Object(after)])
+        );
+        act(&mut state, Action::ChooseTarget(Target::Object(after)));
+        assert_eq!(resolve_stack(&mut state, 0), 0);
+        assert_eq!(state.objects.get(top).zone, Zone::Hand);
+    }
+}
+
+/// With the trigger on the stack: it resolves without its Vehicle (113.7a),
+/// and does nothing once its target is a new object (400.7, 608.2b).
+#[test]
+fn issue1735_leaving_in_response_keeps_or_stops_the_explore() {
+    for player in [P0, P1] {
+        for vehicle_leaves in [true, false] {
+            let mut state = game(player, "Island");
+            let schooner = put(&mut state, player, SCHOONER);
+            let member = put(&mut state, player, CREW);
+            let top = state.players[player.index()].library[0];
+            crew(&mut state, schooner, &[member]);
+            attack(&mut state, &[schooner]);
+            target_choice(&mut state);
+            act(&mut state, Action::ChooseTarget(Target::Object(member)));
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(state.stack.len(), 1);
+            blink(&mut state, if vehicle_leaves { schooner } else { member });
+            assert_eq!(resolve_stack(&mut state, 0), 0);
+            let zone = if vehicle_leaves {
+                Zone::Hand
+            } else {
+                Zone::Library
+            };
+            assert_eq!(state.objects.get(top).zone, zone);
+        }
+    }
+}
+
+/// A saved game whose chosen target was changed to a creature that didn't
+/// crew the Schooner is still refused.
+#[test]
+fn issue1735_a_saved_target_that_did_not_crew_is_still_refused() {
+    let mut state = game(P0, "Island");
+    let schooner = put(&mut state, P0, SCHOONER);
+    let member = put(&mut state, P0, CREW);
+    let idle = put(&mut state, P0, CREW);
+    crew(&mut state, schooner, &[member]);
+    attack(&mut state, &[schooner]);
+    target_choice(&mut state);
+    act(&mut state, Action::ChooseTarget(Target::Object(member)));
+    let pending = &mut state.engine.pending_triggers[0];
+    pending.targets[0] = Target::Object(idle);
+    let StackTargetContractV4::Object { object, .. } = &mut pending.target_contracts[0] else {
+        panic!("a creature target");
+    };
+    *object = idle;
+    reload(&mut state, true);
+    let decision = engine::advance_until_decision(&mut state);
+    assert!(
+        matches!(
+            decision,
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                source,
+            } if source == schooner
+        ),
+        "{decision:?}"
+    );
+}
