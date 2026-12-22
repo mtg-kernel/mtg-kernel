@@ -12684,6 +12684,33 @@ pub(crate) fn count_controlled_lands(player: PlayerId, state: &GameState) -> u32
         .count() as u32
 }
 
+/// How many lands have to be sacrificed to cast `card` (Crop Rotation, Raze).
+pub(crate) fn lands_to_sacrifice_v1(state: &GameState, card: ObjectId) -> u32 {
+    let def = state
+        .objects
+        .try_get(card)
+        .and_then(|object| card_def::CARD_DEFS.get(usize::from(object.card_def)));
+    let cost = def.and_then(|def| def.additional_cost).unwrap_or_default();
+    cost.iter()
+        .map(|component| match component {
+            CostComponent::SacrificeLands(count)
+            | CostComponent::SacrificeControlled {
+                count,
+                filter: PermanentFilter::Land,
+            } => u32::from(*count),
+            _ => 0,
+        })
+        .sum()
+}
+
+/// Whether `player` controls too few lands to cast `card`. An older save may
+/// offer such a card, because a face-down card used to count as a land. This
+/// asks nothing else about the cast: whether another cost can be paid may
+/// depend on a hidden hand, which an export fills with other cards.
+pub(crate) fn lacks_lands_to_cast_v1(state: &GameState, player: PlayerId, card: ObjectId) -> bool {
+    count_controlled_lands(player, state) < lands_to_sacrifice_v1(state, card)
+}
+
 /// Samples one reusable board-dependent value from current state. Effects
 /// and mana abilities call this at resolution/activation time so intervening
 /// battlefield changes are reflected exactly once.
@@ -25638,6 +25665,14 @@ pub(crate) fn validate_pending_cast_metered(
     #[cfg(feature = "popular-202612-fixtures")]
     crate::popular_w04_v1::validate_march(state, pending)?;
     resolution_cast_v1::validate_pending_child(state, pending)?;
+    // Taking this spell back would lose what an older game already paid for
+    // it, such as Amped Raptor's energy.
+    if resolution_cast_v1::active(state)
+        && pending.sacrifice_chosen.is_empty()
+        && lacks_lands_to_cast_v1(state, pending.controller, pending.spell)
+    {
+        return Err("a spell cast during a resolution has no land left to sacrifice".into());
+    }
     mandatory_cast_cost_v1::validate_pending(state, pending)?;
     greatwurm_cast_v1::validate_pending(state, pending)?;
     sphinx_lore_cast_v1::validate(state, pending)?;

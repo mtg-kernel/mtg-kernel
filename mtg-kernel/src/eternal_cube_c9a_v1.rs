@@ -997,86 +997,36 @@ pub(crate) fn resolution_cast_card(
         .find(|binding| binding.object == object)
 }
 
-/// Whether Crabomination's list can hold every exiled card its controller can
-/// cast; any other list can. A save keeps only the offered cards, so what was
-/// exiled is read back from the history: up to one card each from the
-/// opponent's library, graveyard and hand, in that order, as its newest
-/// exiles. An earlier effect may have exiled the first of those cards. Then
-/// the list may fit any of the ways to read them.
-pub(crate) fn list_can_be_complete(
-    state: &GameState,
-    pending: &EffectContinuation,
-    choice: &E3ChoiceV1,
-) -> bool {
-    const ORDER: [Zone; 3] = [Zone::Library, Zone::Graveyard, Zone::Hand];
-    let E3ChoiceKindV1::C9aV1(C9aChoiceV1::CrabominationCastV1) = choice.kind else {
-        return true;
-    };
-    let Some(&Target::Player(opponent)) = pending.ctx.targets.first() else {
-        return true;
-    };
-    let zones = &state.players[opponent.index()];
-    // A zone that has a card left had one to exile.
-    let has_left = [
-        !zones.library.is_empty(),
-        zones.graveyard.iter().any(|&card| {
-            let object = state.objects.get(card);
-            !object.v4.is_token
-                && !CARD_DEFS[usize::from(object.card_def)].is_token
-                && object.spell_copy_origin.is_none()
-        }),
-        !zones.hand.is_empty(),
-    ];
-    let mut listed = choice.bindings.clone();
-    listed.sort_by_key(|card| card.object);
-    let mut castable = Vec::new();
-    let mut exiled_from = [false; 3];
-    let mut earlier = ORDER.len();
-    let mut readable = false;
-    for event in state.engine.event_history.iter().rev() {
+/// Whether Crabomination exiled a card that takes a land to cast, can be cast
+/// now, and isn't in its list. An older game counted other permanents as
+/// lands. A save keeps only the offered cards, but the event log still has
+/// every card that this resolution exiled: it is emptied before a spell or
+/// ability resolves. A card that isn't in the log proves nothing.
+pub(crate) fn leaves_out_a_land_spell(state: &GameState, choice: &E3ChoiceV1) -> bool {
+    if !matches!(
+        choice.kind,
+        E3ChoiceKindV1::C9aV1(C9aChoiceV1::CrabominationCastV1)
+    ) {
+        return false;
+    }
+    state.engine.event_log.iter().any(|event| {
         let &CommittedEvent::ZoneChange {
-            object, from, to, ..
+            object,
+            to: Zone::Exile,
+            ..
         } = event
         else {
-            continue;
+            return false;
         };
-        let place = ORDER[..earlier].iter().position(|&zone| zone == from);
-        let (Some(place), Zone::Exile) = (place, to) else {
-            break;
-        };
-        // The history of a game rebuilt for one player can name a stand-in.
-        let Some(live) = state
-            .objects
-            .try_get(object)
-            .filter(|live| live.zone == Zone::Exile && state.exile.contains(&object))
-        else {
-            return true;
-        };
-        if live.owner != opponent {
-            break;
-        }
-        let card = bind(state, object);
-        if !live.v4.is_token
+        crate::engine::lands_to_sacrifice_v1(state, object) > 0
+            && !choice.bindings.iter().any(|card| card.object == object)
             && crate::engine::resolution_cast_v1::can_cast_exiled_without_mana(
                 state,
                 choice.player,
-                card,
+                bind(state, object),
                 None,
             )
-        {
-            castable.push(card);
-            castable.sort_by_key(|card| card.object);
-        }
-        earlier = place;
-        exiled_from[place] = true;
-        if (0..ORDER.len()).all(|at| exiled_from[at] || !has_left[at]) {
-            if castable == listed {
-                return true;
-            }
-            readable = true;
-        }
-    }
-    !readable
+    })
 }
 
 /// Authenticates the free resolution cast authorized by Crabomination's ETB.

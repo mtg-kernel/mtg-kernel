@@ -7,7 +7,7 @@ use crate::effect::{
 };
 use crate::eternal_cards_v1::e3::{
     dungeons::{self, occurrences},
-    E3ChoiceV1,
+    while_resolving, E3ChoiceV1,
 };
 use crate::eternal_cards_v1::EternalOpV1;
 use crate::event::CommittedEvent;
@@ -279,7 +279,7 @@ fn validate_menu(
         !live_hand(state, pending.ctx.controller, reveal.card)
             || state.objects.get(reveal.card.object).card_def != reveal.card_def
     }) || dungeons::mad_wizard_choice(
-        state,
+        &while_resolving(state, pending),
         pending,
         drawn.into_iter().map(|reveal| reveal.card).collect(),
         Vec::new(),

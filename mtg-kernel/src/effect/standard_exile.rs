@@ -836,6 +836,8 @@ pub(crate) fn batch_candidates(
     pending: &EffectContinuation,
     choice: &ExileBatchChoice,
 ) -> Vec<EffectObjectBinding> {
+    // The list has to be the same while its controller chooses.
+    let offered_in = crate::eternal_cards_v1::e3::while_resolving(state, pending);
     choice
         .scans
         .iter()
@@ -843,7 +845,7 @@ pub(crate) fn batch_candidates(
         .filter(|card| {
             !choice.cast.contains(card)
                 && crate::engine::can_cast_exiled_without_mana(
-                    state,
+                    &offered_in,
                     pending.ctx.controller,
                     *card,
                     None,

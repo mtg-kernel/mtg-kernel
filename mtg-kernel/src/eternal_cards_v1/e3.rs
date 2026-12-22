@@ -879,27 +879,18 @@ pub(crate) fn validate_selection(
             return Err("eternal choice candidate left its zone".to_string());
         }
     }
-    // Every offered card can still be cast, as it has to be once it is
-    // chosen. An older save may offer one that nothing pays for any more.
-    // Beseech the Mirror's card is hidden from the opponent, whose own copy
-    // of the game can hold another card there.
-    let casts = choice
-        .candidates
-        .iter()
-        .filter_map(|&candidate| dungeons::resolution_cast_card(choice, &[candidate]))
-        .collect::<Vec<_>>();
-    if !casts.is_empty() && !matches!(choice.kind, E3ChoiceKindV1::E5aV1(_)) {
-        let limit = dungeons::resolution_cast_limit(choice);
-        let offered_in = while_resolving(state, pending);
-        if casts
-            .iter()
-            .any(|&card| !castable_now(&offered_in, choice.player, card, limit))
-        {
-            return Err("eternal choice offers a card that can't be cast".to_string());
-        }
-        if !crate::eternal_cube_c9a_v1::list_can_be_complete(&offered_in, pending, choice) {
-            return Err("eternal choice lacks a card that can be cast".to_string());
-        }
+    // An older save may offer a spell without a land to sacrifice for it, or
+    // leave out a spell that has one now. Both stop before an answer counts.
+    let lacks_land = choice.candidates.iter().any(|&candidate| {
+        dungeons::resolution_cast_card(choice, &[candidate]).is_some_and(|card| {
+            crate::engine::lacks_lands_to_cast_v1(state, choice.player, card.object)
+        })
+    });
+    if lacks_land {
+        return Err("eternal choice offers a spell without a land to sacrifice".to_string());
+    }
+    if crate::eternal_cube_c9a_v1::leaves_out_a_land_spell(state, choice) {
+        return Err("eternal choice leaves out a spell that can be cast".to_string());
     }
     Ok(())
 }
@@ -907,7 +898,7 @@ pub(crate) fn validate_selection(
 /// `state` as it was when `pending` made its offer. The engine puts the
 /// resolving spell or ability back onto the stack only while its controller
 /// chooses, so the offer didn't count it as a target for a card like Stifle.
-fn while_resolving(state: &GameState, pending: &EffectContinuation) -> GameState {
+pub(crate) fn while_resolving(state: &GameState, pending: &EffectContinuation) -> GameState {
     let item = &pending.resolving_item;
     let index = crate::engine::resolution_cast_v1::resolving_index(state, item.v4.stack_item_id);
     let mut state = state.clone();
@@ -917,50 +908,26 @@ fn while_resolving(state: &GameState, pending: &EffectContinuation) -> GameState
     state
 }
 
-/// Whether `player` can cast `card` during this resolution.
-fn castable_now(
-    state: &GameState,
-    player: PlayerId,
-    card: EffectObjectBinding,
-    limit: Option<u16>,
-) -> bool {
-    use crate::engine::resolution_cast_v1 as cast;
-    if card.expected_zone == Zone::Graveyard {
-        cast::can_cast_from_graveyard_v1(state, player, card)
-    } else {
-        cast::can_cast_exiled_without_mana(state, player, card, limit)
-    }
-}
-
-/// Checks that a cast `op` offers with a yes or no can still be made. An
-/// older save may offer one that nothing pays for any more, and Amped Raptor
-/// takes the energy first.
+/// Checks that a cast `op` offers with a yes or no still has its land to
+/// sacrifice. An older save may offer one without, and Amped Raptor takes the
+/// energy first.
 pub(crate) fn validate_offered_cast(
     state: &GameState,
     pending: &EffectContinuation,
     op: &EffectOp,
 ) -> Result<(), String> {
-    use crate::eternal_e9b_v1::{cascade_bound, E9bOpV1};
+    use crate::eternal_e9b_v1::E9bOpV1;
     use crate::eternal_legacy_e5b_v1::E5bOpV1;
     let EffectOp::StandardV1(crate::standard_cards_v1::StandardOpV1::EternalV1(op)) = op else {
         return Ok(());
     };
-    let (card, limit) = match op {
-        EternalOpV1::E5bV1(E5bOpV1::RaptorCastV1 { card }) => (card, None),
-        EternalOpV1::E9bV1(E9bOpV1::CascadeCastV1 { card }) => {
-            let bound = cascade_bound(state, pending.ctx.source);
-            (card, Some(bound.saturating_sub(1)))
-        }
+    let card = match op {
+        EternalOpV1::E5bV1(E5bOpV1::RaptorCastV1 { card })
+        | EternalOpV1::E9bV1(E9bOpV1::CascadeCastV1 { card }) => card.object,
         _ => return Ok(()),
     };
-    let card = EffectObjectBinding {
-        object: card.object,
-        expected_zone: Zone::Exile,
-        expected_zone_change_count: card.zone_change_count,
-    };
-    let offered_in = while_resolving(state, pending);
-    if !castable_now(&offered_in, pending.ctx.controller, card, limit) {
-        return Err("the offered card can't be cast".to_string());
+    if crate::engine::lacks_lands_to_cast_v1(state, pending.ctx.controller, card) {
+        return Err("the offered spell has no land to sacrifice".to_string());
     }
     Ok(())
 }
