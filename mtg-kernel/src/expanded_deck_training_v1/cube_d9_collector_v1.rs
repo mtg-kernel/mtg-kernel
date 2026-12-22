@@ -20,7 +20,10 @@
 //!   (lead ruling, 2026-12-06);
 //! - the driver decision cap, the authoritative starter, the last submitted
 //!   action and the sampled pilot path are kept by `PlayAccountV1` inside the
-//!   collector loop (M4 sections 2 and 4).
+//!   collector loop (M4 sections 2 and 4);
+//! - the [`ByNameFastSessionCollector`] entry plays the same episode with only
+//!   `hand_knowledge_by_name_v2` on, and gives its caller the starter and hand
+//!   rules that the attempt's own reset selected.
 //!
 //! The pin the collector reports is computed from what it loaded:
 //! - `checkpoint_sha256`: the checkpoint file the loader read and verified;
@@ -47,8 +50,8 @@ use super::{
 use crate::card_def::{CARD_DEFS, KERNEL_CARDDB_HASH};
 use crate::cube_draft_v1::GameEnd;
 use crate::cube_pilot_adapter_v1::{
-    D9DecodingMode, FastSessionCollector, FastSessionOutcome, FastSessionRefusal,
-    FastSessionRequest, M3_SAMPLE_TEMP1_WIDE_V1,
+    ByNameFastSessionCollector, D9DecodingMode, FastSessionCollector, FastSessionOutcome,
+    FastSessionRefusal, FastSessionRequest, FastSessionResetProof, M3_SAMPLE_TEMP1_WIDE_V1,
 };
 use crate::cube_seat_v1::PilotSampleCounts;
 use crate::cube_training_driver_v1::PilotPin;
@@ -235,15 +238,31 @@ impl M2FastSessionCollectorV1 {
         request: &FastSessionRequest,
         starting_player: u8,
     ) -> FastSessionOutcome {
+        self.play_hand_rule_v1(request, starting_player, false, &mut None)
+    }
+
+    /// [`Self::play_v1`] under either hand rule: `by_name` sets that one field
+    /// of the episode. What the reset selected goes to the caller's `proof`
+    /// before the first decision, so a later panic keeps it.
+    pub(super) fn play_hand_rule_v1(
+        &self,
+        request: &FastSessionRequest,
+        starting_player: u8,
+        by_name: bool,
+        proof: &mut Option<FastSessionResetProof>,
+    ) -> FastSessionOutcome {
         if let Err(message) = check_request_v1(request) {
             return session_error_v1(D9_REQUEST_REFUSED_CODE, message);
         }
-        let episode = episode_v1(request, starting_player);
+        let episode = ExpandedEpisodeV1 {
+            hand_knowledge_by_name_v2: by_name,
+            ..episode_v1(request, starting_player)
+        };
         let mut policy = match self.duplicate_policy_v1() {
             Ok(policy) => policy,
             Err(message) => return session_error_v1(D9_COLLECTOR_ERROR_CODE, message),
         };
-        let mut account = PlayAccountV1::new_v1(request);
+        let mut account = PlayAccountV1::new_v1(request, proof);
         let played = collect_episode_hooked_with_options_v1(
             &mut policy,
             &self.learner,
@@ -271,6 +290,16 @@ impl FastSessionCollector for M2FastSessionCollectorV1 {
     }
 }
 
+impl ByNameFastSessionCollector for M2FastSessionCollectorV1 {
+    fn play_attempt_by_name(
+        &self,
+        request: &FastSessionRequest,
+        proof: &mut Option<FastSessionResetProof>,
+    ) -> FastSessionOutcome {
+        self.play_hand_rule_v1(request, 0, true, proof)
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     // One stock attempt on this test thread can hand off its validated rows
@@ -286,6 +315,17 @@ pub(super) fn episode_for_test_v1(
     starting_player: u8,
 ) -> ExpandedEpisodeV1 {
     episode_v1(request, starting_player)
+}
+
+/// What a by-name attempt proves when its reset returns `session`.
+#[cfg(test)]
+pub(super) fn reset_proof_for_test_v1(
+    request: &FastSessionRequest,
+    session: &FastActorSessionV1,
+) -> Option<FastSessionResetProof> {
+    let mut proof = None;
+    PlayAccountV1::new_v1(request, &mut proof).started_v1(session);
+    proof
 }
 
 /// M3.5: the release decoding and a positive-zero keep offset, which is the
@@ -343,11 +383,13 @@ fn episode_v1(request: &FastSessionRequest, starting_player: u8) -> ExpandedEpis
 /// driver decision cap, the authoritative starter, the last submitted action
 /// and its actor, and the sampled pilot path (M4 sections 2 and 4). Every
 /// count is of submitted actions; a refused decision is never counted here.
-struct PlayAccountV1 {
+struct PlayAccountV1<'a> {
+    seats: [usize; 2],
     sampling_seeds: [u64; 2],
     max_decisions: u64,
     decisions: u64,
-    starting_player: Option<u8>,
+    /// The caller's slot, empty until the reset returns.
+    proof: &'a mut Option<FastSessionResetProof>,
     last_acting_player: Option<u8>,
     last_action_source: Option<u16>,
     sample: Option<PilotSampleCounts>,
@@ -359,9 +401,10 @@ fn known_card_v1(source: Option<u16>) -> Option<u16> {
     source.filter(|&id| usize::from(id) < CARD_DEFS.len())
 }
 
-impl PlayAccountV1 {
-    fn new_v1(request: &FastSessionRequest) -> Self {
+impl<'a> PlayAccountV1<'a> {
+    fn new_v1(request: &FastSessionRequest, proof: &'a mut Option<FastSessionResetProof>) -> Self {
         Self {
+            seats: request.seats,
             // The seed split of this module's header: native parity runs must
             // give M2's collector these streams, not ones from the game seed.
             sampling_seeds: crate::paired_bo1_harness_v1::paired_policy_seeds_v1(
@@ -369,7 +412,7 @@ impl PlayAccountV1 {
             ),
             max_decisions: request.caps.max_decisions,
             decisions: 0,
-            starting_player: None,
+            proof,
             last_acting_player: None,
             last_action_source: None,
             sample: request.sample_pilot_path.then(PilotSampleCounts::default),
@@ -378,11 +421,17 @@ impl PlayAccountV1 {
     }
 }
 
-impl CollectionPlayHookV1 for PlayAccountV1 {
-    /// Records the starter from the initialized game state after reset, and
-    /// gives both physical seats' sampler streams from the action seed.
+impl CollectionPlayHookV1 for PlayAccountV1<'_> {
+    /// Records the starter and the hand rules from the initialized game state
+    /// after reset, and gives both physical seats' sampler streams from the
+    /// action seed.
     fn started_v1(&mut self, session: &FastActorSessionV1) -> [u64; 2] {
-        self.starting_player = Some(session.game_state().starting_player.0);
+        let state = session.game_state();
+        *self.proof = Some(FastSessionResetProof {
+            first_player_seat: self.seats[usize::from(state.starting_player.0 & 1)],
+            hand_knowledge_by_name_v2: state.hand_knowledge_by_name_v2,
+            hand_departures_by_name_v1: state.hand_departures_by_name_v1,
+        });
         self.sampling_seeds
     }
 
@@ -464,19 +513,19 @@ fn wire_text_v1<T: Serialize>(value: &T) -> String {
 fn outcome_v1(
     request: &FastSessionRequest,
     played: Result<ExpandedTrajectoryV1, CollectEpisodeErrorV1>,
-    account: PlayAccountV1,
+    account: PlayAccountV1<'_>,
 ) -> FastSessionOutcome {
     let seat_of = |player: u8| request.seats[usize::from(player & 1)];
     let PlayAccountV1 {
         decisions,
-        starting_player,
+        proof,
         last_acting_player,
         last_action_source,
         sample,
         capped,
         ..
     } = account;
-    let first_player_seat = starting_player.map(seat_of);
+    let first_player_seat = proof.map(|proof| proof.first_player_seat);
     let last_acting_seat = last_acting_player.map(seat_of);
     let finished =
         |end: GameEnd, physical: Option<u64>, steps: Option<u64>| FastSessionOutcome::Finished {
