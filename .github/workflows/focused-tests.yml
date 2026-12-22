@@ -122,7 +122,15 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      COMMIT: ${{ needs.commit.outputs.sha }}
     steps:
+      # Without a commit the checkout would take the branch this run started
+      # from. Its code must not run, or pass as the branch under test.
+      - name: Require the commit that was looked up
+        run: |
+          [ -n "$COMMIT" ] || { echo "::error::no commit was looked up"; exit 1; }
+
       # Compressed memory (zram): see the note at the first swap step of
       # ci.yml (job rust-quality).
       - name: Add swap space for the build
@@ -138,8 +146,12 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
-          ref: ${{ needs.commit.outputs.sha }}
+          ref: ${{ env.COMMIT }}
           persist-credentials: false
+
+      - name: Check that it is that commit
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
 
       - name: Guard the hosted Linux runner's memory
         id: memory_guard
@@ -161,14 +173,6 @@ jobs:
           key: cargo-registry-tests-ubuntu-24.04-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           restore-keys: |
             cargo-registry-tests-ubuntu-24.04-
-
-      # Without a commit the checkout above would take the branch this run
-      # started from, and pass on the wrong code.
-      - name: Check the commit
-        env:
-          COMMIT: ${{ needs.commit.outputs.sha }}
-        run: |
-          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
 
       # Inputs reach the shell only through the environment and are checked
       # here: a typed test name may hold only what a Rust path can.
