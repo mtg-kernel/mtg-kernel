@@ -337,6 +337,9 @@ struct PutBackV1 {
 
 struct WalkV1<'a> {
     state: &'a GameState,
+    // A live copy of a copy still authenticates against its immediate
+    // parent's arena object, even after that parent ceased (Chain Lightning).
+    retained_copy_parents: BTreeSet<ObjectId>,
     visibility_v2: bool,
     viewer: PlayerId,
     objs: Vec<ObjectTrackV1>,
@@ -432,8 +435,23 @@ fn project_versioned(
             o.zone = Some(Zone::Library);
         }
     }
+    let mut retained_copy_parents = BTreeSet::new();
+    for row in state.stack.iter().filter(|row| row.is_copy) {
+        let mut child = row.source;
+        while let Some(origin) = state
+            .objects
+            .try_get(child)
+            .and_then(|o| o.spell_copy_origin)
+        {
+            if !origin.parent_was_copy || !retained_copy_parents.insert(origin.parent) {
+                break;
+            }
+            child = origin.parent;
+        }
+    }
     let mut w = WalkV1 {
         state,
+        retained_copy_parents,
         visibility_v2,
         viewer,
         objs,
@@ -1299,6 +1317,55 @@ impl WalkV1<'_> {
                     vec![]
                 };
                 self.settle(&observed);
+            }
+            CommittedEvent::SpellCopyCreatedV1 { copy, origin, .. } => {
+                // A producer puts a fresh object directly on the stack. It
+                // never leaves a hand and never emits SpellCast. Only open
+                // a span from a public parent, never from a hidden printing
+                // or a historical template in a previously exported world.
+                let seen = self.objs.get(origin.parent.0 as usize).is_some_and(|p| {
+                    p.tracked
+                        && p.zone == Some(Zone::Stack)
+                        && p.moves == origin.parent_stack_zone_change_count
+                });
+                if seen
+                    && self
+                        .objs
+                        .get(copy.0 as usize)
+                        .is_some_and(|o| !o.exists && !o.hidden_v2)
+                    && self
+                        .state
+                        .objects
+                        .try_get(*copy)
+                        .is_some_and(|o| o.spell_copy_origin == Some(*origin))
+                {
+                    let o = &mut self.objs[copy.0 as usize];
+                    o.exists = true;
+                    o.zone = Some(Zone::Stack);
+                    self.settle(&[*copy]);
+                } else {
+                    self.settle(&[]);
+                }
+            }
+            CommittedEvent::SpellCopyCeasedV1 {
+                copy,
+                stack_item_id,
+            } => {
+                // No zone change. Damage before this point keeps its
+                // event-time proof. Unreferenced copies get no live handle.
+                let created = self
+                    .objs
+                    .get(copy.0 as usize)
+                    .and_then(|o| o.spans.last())
+                    .and_then(|span| self.state.engine.event_history.get(span.start_event));
+                if !self.retained_copy_parents.contains(copy)
+                    && matches!(created,
+                    Some(CommittedEvent::SpellCopyCreatedV1 { copy: made, stack_item_id: row, .. })
+                        if made == copy && row == stack_item_id)
+                {
+                    self.objs[copy.0 as usize].exists = false;
+                }
+                self.settle(&[]);
             }
             CommittedEvent::SpellCast { spell, .. } => {
                 let id = *spell;

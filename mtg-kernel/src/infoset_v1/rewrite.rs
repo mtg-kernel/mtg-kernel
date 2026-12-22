@@ -404,7 +404,7 @@ impl WalkerV1<'_> {
                         | "LibraryPermissionV1"
                 ));
         for (k, object, gens) in pairs {
-            let generations = gens
+            let mut generations = gens
                 .iter()
                 .map(|g| {
                     map[g]
@@ -413,6 +413,12 @@ impl WalkerV1<'_> {
                         .ok_or_else(|| r2(format!("generation `{g}` is not a u32")))
                 })
                 .collect::<Result<Vec<u32>, _>>()?;
+            // The retarget prompt names the freshly allocated copy, whose
+            // generation is implicit in expected_spell_copy_source_object.
+            // There is no serialized field to rewrite for this epoch.
+            if parent == "pending_spell_copy" && k.as_deref() == Some("copy_source") {
+                generations.push(0);
+            }
             let paid_cost = parent == "paid_cost_refs" && k.as_deref() == Some("object");
             let r = RefV1 {
                 class,
