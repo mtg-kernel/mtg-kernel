@@ -1159,23 +1159,27 @@ fn issue1454_recast_original_belongs_only_to_its_own_replicate_trigger() {
     }
 }
 
-/// Saves the game at its copy prompt with the menu changed by `change`, and
-/// loads it.
+/// Saves the game at its copy prompt with the selected candidates and the
+/// menu changed by `change`, and loads it.
 fn with_saved_menu(
     state: &GameState,
-    change: impl FnOnce(&mut Vec<EffectTargetCandidate>),
+    change: impl FnOnce(&mut Vec<EffectTargetCandidate>, &mut Vec<EffectTargetCandidate>),
 ) -> GameState {
     let mut saved = state.clone();
     let pending = saved.engine.pending_effect.as_mut().unwrap();
-    let Some(PendingEffectChoice::SelectTargets { legal, .. }) = pending.choice.as_mut() else {
+    let Some(PendingEffectChoice::SelectTargets {
+        selected, legal, ..
+    }) = pending.choice.as_mut()
+    else {
         panic!("expected the copy's target choice");
     };
-    change(legal);
+    change(selected, legal);
     restored(&saved)
 }
 
 /// A save at the copy prompt loads only with every current candidate, each
-/// as often as the game offers it. Their order does not matter.
+/// as often as the game offers it, and none already selected: the first
+/// answer completes this prompt. The menu's order does not matter.
 #[test]
 fn issue1454_saved_copy_menu_needs_each_candidate_once() {
     for player in [P0, P1] {
@@ -1188,11 +1192,19 @@ fn issue1454_saved_copy_menu_needs_each_candidate_once() {
         replicate_consign(&mut state, consign, &[trigger], 1);
         expect_copy_menu(&mut state, false, opponent, consign, &[trigger, original]);
 
-        let trigger_twice = with_saved_menu(&state, |menu| menu[1] = menu[0].clone());
-        let original_twice = with_saved_menu(&state, |menu| menu[0] = menu[1].clone());
+        let trigger_twice = with_saved_menu(&state, |_, menu| menu[1] = menu[0].clone());
+        let original_twice = with_saved_menu(&state, |_, menu| menu[0] = menu[1].clone());
         // The menu this prompt had before the original was offered.
-        let trigger_only = with_saved_menu(&state, |menu| menu.truncate(1));
-        for mut changed in [trigger_twice, original_twice, trigger_only] {
+        let trigger_only = with_saved_menu(&state, |_, menu| menu.truncate(1));
+        let both_selected = with_saved_menu(&state, |selected, menu| selected.append(menu));
+        let one_selected = with_saved_menu(&state, |selected, menu| selected.push(menu.remove(0)));
+        for mut changed in [
+            trigger_twice,
+            original_twice,
+            trigger_only,
+            both_selected,
+            one_selected,
+        ] {
             assert_eq!(
                 validate_pending_effect_choice(&changed),
                 Err("copy target candidates changed".to_string())
@@ -1210,9 +1222,9 @@ fn issue1454_saved_copy_menu_needs_each_candidate_once() {
             );
         }
 
-        let mut unchanged = with_saved_menu(&state, |_| {});
+        let mut unchanged = with_saved_menu(&state, |_, _| {});
         assert_eq!(next(&mut unchanged), next(&mut state));
-        let mut reordered = with_saved_menu(&state, |menu| menu.swap(0, 1));
+        let mut reordered = with_saved_menu(&state, |_, menu| menu.swap(0, 1));
         assert_eq!(validate_pending_effect_choice(&reordered), Ok(()));
         for branch in [&mut state, &mut unchanged, &mut reordered] {
             act(branch, Action::ChooseEffectTarget(original));
