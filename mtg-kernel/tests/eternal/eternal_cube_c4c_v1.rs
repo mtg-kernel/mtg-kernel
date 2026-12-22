@@ -3031,17 +3031,92 @@ fn issue1574_an_older_damage_choice_stops_if_it_left_out_the_armor() {
     }
 }
 
-/// In `active`'s turn, `actor`'s opponent chooses the target of Cut Down. The
-/// only creature is `actor`'s Armor, animated under Dress Down with
-/// Warleader's Call, and with a second artifact if `opal`. Returns the Armor
-/// and Cut Down.
-fn issue1574_cut_down(
+/// Without trample, the amount that is lethal to a blocker limits no choice.
+/// So an older save goes on if only the Armor's toughness has changed.
+#[test]
+fn issue1574_an_older_damage_choice_without_trample_ignores_the_armors_toughness() {
+    for actor in [P0, P1] {
+        let active = actor.opponent();
+        for (older, upper_half) in [(true, true), (true, false), (false, true), (false, false)] {
+            let mut state = issue1574_main_phase(active);
+            mtg_kernel::combat_damage_v1::enable_foundations_combat_v1(&mut state).unwrap();
+            let mystic = put(&mut state, active, "Elvish Mystic", Zone::Battlefield);
+            let angler = put(&mut state, active, "Gurmag Angler", Zone::Battlefield);
+            for _ in 0..2 {
+                put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+            }
+            let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+            let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+            issue1574_priority(&mut state, actor);
+            issue1574_cast_dress_down(&mut state, actor);
+            issue1574_priority(&mut state, actor);
+            issue1574_activate(&mut state, actor, armor);
+            settled(&mut state);
+            if older {
+                issue1574_reload_with_recorded_card(&mut state, "Mishra's Factory");
+            }
+            let warp = put(&mut state, active, "Agony Warp", Zone::Hand);
+            pool(&mut state, active, &[ManaColor::U, ManaColor::B], 0);
+            cast(
+                &mut state,
+                warp,
+                &[Target::Object(armor), Target::Object(angler)],
+            );
+            settled(&mut state);
+            let size = if older { (-1, 2) } else { (0, 3) };
+            assert_eq!(power_toughness(&state, armor), size);
+
+            pass_until(&mut state, |state| state.step == Step::DeclareAttackers);
+            act(&mut state, Action::DeclareAttackers(vec![mystic]));
+            run_until(
+                &mut state,
+                |state| state.step == Step::CombatDamage,
+                |_, decision| match decision {
+                    Decision::DeclareBlockers { .. } => Some(Action::DeclareBlockers(vec![
+                        (armor, mystic),
+                        (elves, mystic),
+                    ])),
+                    _ => None,
+                },
+            );
+            if older {
+                issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+            } else {
+                issue1574_checkpoint(&mut state, true);
+            }
+            assert_eq!(power_toughness(&state, armor), (0, 3));
+            let first = match next(&mut state) {
+                Decision::ChooseCombatDamageRange {
+                    source,
+                    recipient: Target::Object(first),
+                    minimum: 0,
+                    maximum: 1,
+                    ..
+                } if source == mystic => first,
+                other => panic!("expected the Mystic's damage choice, got {other:?}"),
+            };
+            act(&mut state, Action::ChooseCombatDamageRange { upper_half });
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            for blocker in [armor, elves] {
+                let damage = u32::from((blocker == first) == upper_half);
+                assert_eq!(state.objects.get(blocker).damage, damage);
+                assert_eq!(zone(&state, blocker), Zone::Battlefield);
+            }
+            assert_eq!(zone(&state, mystic), Zone::Graveyard);
+            assert_eq!(life(&state, actor), 20);
+        }
+    }
+}
+
+/// In `active`'s turn, `actor`'s opponent has priority. The only creature is
+/// `actor`'s Armor, animated under Dress Down with Warleader's Call, and with
+/// a second artifact if `opal`. Returns the Armor.
+fn issue1574_only_the_armor(
     actor: PlayerId,
     active: PlayerId,
     opal: bool,
     older: bool,
-) -> (GameState, ObjectId, ObjectId) {
-    let caster = actor.opponent();
+) -> (GameState, ObjectId) {
     let mut state = issue1574_main_phase(active);
     put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
     let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
@@ -3054,7 +3129,20 @@ fn issue1574_cut_down(
     issue1574_activate(&mut state, actor, armor);
     settled(&mut state);
     issue1574_set_age(&mut state, armor, if opal { 3 } else { 2 }, older);
-    issue1574_priority(&mut state, caster);
+    issue1574_priority(&mut state, actor.opponent());
+    (state, armor)
+}
+
+/// `actor`'s opponent chooses the target of Cut Down. Returns the Armor and
+/// Cut Down.
+fn issue1574_cut_down(
+    actor: PlayerId,
+    active: PlayerId,
+    opal: bool,
+    older: bool,
+) -> (GameState, ObjectId, ObjectId) {
+    let caster = actor.opponent();
+    let (mut state, armor) = issue1574_only_the_armor(actor, active, opal, older);
     let cut = put(&mut state, caster, "Cut Down", Zone::Hand);
     pool(&mut state, caster, &[ManaColor::B], 0);
     cast(&mut state, cut, &[]);
@@ -3099,6 +3187,53 @@ fn issue1574_an_older_cut_down_is_taken_back_only_if_the_armor_is_too_big_now() 
                 settled(&mut state);
                 assert_eq!(zone(&state, armor), Zone::Graveyard);
                 assert_eq!(zone(&state, cut), Zone::Graveyard);
+            }
+        }
+    }
+}
+
+/// An activated ability whose only target is too big now stops the game before
+/// its costs are paid, as before #1574. The abilities of Escape Tunnel and
+/// Legacy's Allure use the same check.
+#[test]
+fn issue1574_an_older_escape_tunnel_stops_only_if_the_armor_is_too_big_now() {
+    for actor in [P0, P1] {
+        for active in [P0, P1] {
+            for (opal, older) in [(true, true), (false, true), (false, false)] {
+                let (mut state, armor) = issue1574_only_the_armor(actor, active, opal, older);
+                let tunnel = put(
+                    &mut state,
+                    actor.opponent(),
+                    "Escape Tunnel",
+                    Zone::Battlefield,
+                );
+                activate(&mut state, tunnel, 1, &[]);
+                match next(&mut state) {
+                    Decision::ChooseTargets { legal_targets, .. } => {
+                        assert_eq!(legal_targets, vec![Target::Object(armor)])
+                    }
+                    other => panic!("expected Escape Tunnel's target, got {other:?}"),
+                }
+                if older {
+                    issue1574_reload_with_recorded_card(&mut state, "Iron Man Armor");
+                } else {
+                    issue1574_checkpoint(&mut state, true);
+                }
+                if opal {
+                    // The Armor was a 1/1 and is a 3/3 now.
+                    assert_eq!(power_toughness(&state, armor), (3, 3));
+                    let answer = Action::ChooseTarget(Target::Object(armor));
+                    issue1574_assert_stops(&mut state, tunnel, answer);
+                    assert!(state.stack.is_empty());
+                    assert_eq!(zone(&state, tunnel), Zone::Battlefield);
+                    assert!(!state.objects.get(tunnel).tapped, "nothing was paid");
+                } else {
+                    // As a 2/2 it stays a legal target.
+                    assert_eq!(power_toughness(&state, armor), (2, 2));
+                    choose_target(&mut state, Target::Object(armor));
+                    settled(&mut state);
+                    assert_eq!(zone(&state, tunnel), Zone::Graveyard);
+                }
             }
         }
     }
