@@ -1307,4 +1307,48 @@ mod phasing {
             }
         }
     }
+
+    /// Absorbing Man copies Alpine Moon until its controller's next turn and
+    /// phases out as that copy. It returns as itself and copies Alpine Moon
+    /// again. As before, the game asks for that copy's name, and the land the
+    /// first copy named is free.
+    #[test]
+    fn issue1542_absorbing_man_asks_again_after_it_was_phased_out() {
+        for owner in SEATS {
+            let other = owner.opponent();
+            let (mut state, moon, volcanic) = moon_and_land(owner, VOLCANIC);
+            let tar_pit = put(&mut state, other, TAR_PIT, Zone::Battlefield);
+            let man = put(&mut state, owner, "Absorbing Man", Zone::Battlefield);
+            // On to `owner`'s next precombat main phase, where Absorbing Man
+            // becomes a copy that names `land`.
+            let copy_moon = |state: &mut GameState, land| {
+                next_main(state, other);
+                run_until(
+                    state,
+                    |state| {
+                        state.active_player == owner
+                            && state.objects.get(man).card_def == id(ALPINE)
+                    },
+                    |_, decision| match decision {
+                        Decision::ChooseTargets { .. } => {
+                            Some(Action::ChooseTarget(Target::Object(moon)))
+                        }
+                        _ => None,
+                    },
+                );
+                assert_eq!(state.step, Step::Main1);
+                name(state, owner, man, land);
+            };
+            copy_moon(&mut state, TAR_PIT);
+            check_land(&state, tar_pit, true);
+            phase_out(&mut state, other, man);
+            for mut game in [state.clone(), restored(&state)] {
+                check_land(&game, tar_pit, false);
+                copy_moon(&mut game, VOLCANIC);
+                assert_eq!(alpine_chosen_name(&game, moon), Some(VOLCANIC));
+                check_land(&game, tar_pit, false);
+                check_land(&game, volcanic, true);
+            }
+        }
+    }
 }

@@ -734,8 +734,8 @@ pub(crate) fn delayed_triggers(
 /// that left their zones are dropped: Alpine Moon's names, Ghost Vacuum's
 /// exiles and Spirits, and Drop of Honey's triggered state once its trigger
 /// left the stack. A phased-out Alpine Moon hasn't left and keeps its name
-/// (702.26d). A permanent that only became a copy of one until end of turn no
-/// longer is one then.
+/// (702.26d). A permanent that only became a copy of one loses it: a copy until
+/// end of turn no longer is one then, and Absorbing Man can be a new copy next.
 pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
     let Some(s1g) = read_state(state) else {
         return;
@@ -743,6 +743,12 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
     if s1g.is_empty() {
         return;
     }
+    let is_absorbing_man = |moon: ObjectLinkV4| {
+        state.eternal_v1.as_ref().is_some_and(|eternal| {
+            let mut copies = eternal.c8c.absorbing_copies.iter();
+            copies.any(|copy| copy.host == moon)
+        })
+    };
     let alpine_names = s1g
         .alpine_names
         .iter()
@@ -750,7 +756,8 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: PlayerId) {
         .filter(|&(moon, _)| {
             link_live_in(state, moon, Zone::Battlefield)
                 || (battlefield_incarnation_holds(state, moon)
-                    && Some(state.objects.get(moon.object).card_def) == static_ids().alpine_moon)
+                    && Some(state.objects.get(moon.object).card_def) == static_ids().alpine_moon
+                    && !is_absorbing_man(moon))
         })
         .collect::<Vec<_>>();
     let vacuum_exiles = s1g
