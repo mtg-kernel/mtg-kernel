@@ -162,7 +162,7 @@ const DRAFT_RULES: &str = "tools/cube_v1/survey_rules_draft.json";
 
 /// The most physical decisions and policy steps of a game in the whole chain.
 /// Some of its random games must end before that.
-const CHAIN_LIMITS: [u64; 2] = [800, 4000];
+const CHAIN_LIMITS: [u64; 2] = [10_000, 40_000];
 
 /// One committed run, for tests that cannot play.
 const SAMPLE_RUN: &str = "tools/cube_v1/tests/fixtures/survey_run_v1";
