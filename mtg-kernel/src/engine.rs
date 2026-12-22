@@ -37681,7 +37681,8 @@ fn effective_subtype_ids_inner(
     {
         // A later subtype replacement (including Swift or Oko) supersedes
         // this grant even if Crew subsequently restores the creature type.
-        if !cfg!(feature = "eternal-fixtures")
+        // Without Eternal cards that is only checked beside a creature Aura.
+        if (!cfg!(feature = "eternal-fixtures") && override_effect.is_none())
             || replacement_timestamp.is_none_or(|replacement| timestamp > replacement)
         {
             subtype_ids.extend(animation.subtypes.iter().map(|subtype| subtype.stable_id()));
@@ -37729,7 +37730,7 @@ fn effective_subtype_ids_inner(
     // other land types." Its reader looks at the printed land only.
     #[cfg(feature = "eternal-fixtures")]
     if crate::eternal_legacy_e7a_v1::is_extra_forest(state, id)
-        && object_has_type(state, id, CardType::Land)
+        && crate::eternal_legacy_e8a_v1::statics::takes_land_types(state, id)
     {
         subtype_ids.push(card_def::Subtype::Forest.stable_id());
     }

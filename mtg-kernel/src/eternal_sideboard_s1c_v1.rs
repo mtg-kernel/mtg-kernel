@@ -599,7 +599,7 @@ pub(crate) mod statics {
         }) && crate::eternal_legacy_e8a_v1::statics::land_type_sources(state, URBORG)
             .next()
             .is_some()
-            && crate::engine::object_has_type(state, object, CardType::Land)
+            && crate::eternal_legacy_e8a_v1::statics::takes_land_types(state, object)
     }
 
     /// The timestamp of the latest Urborg, Tomb of Yawgmoth whose ability

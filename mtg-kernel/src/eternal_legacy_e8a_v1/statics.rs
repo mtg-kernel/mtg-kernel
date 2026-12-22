@@ -142,9 +142,7 @@ fn harbinger_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
 /// (613.7), with that effect's timestamp and the color of the mana ability
 /// it gives. Vision Charm, Spreading Seas and Multiversal Passage set land
 /// types too. A permanent that stopped being a land has no land type to set,
-/// and keeps the abilities a land would lose (205.3d, 305.7). One that Swift
-/// Reconfiguration made a Vehicle is still set here: it would otherwise keep
-/// the mana of the basic land types it lost (305.6).
+/// and keeps the abilities a land would lose (205.3d, 305.7).
 fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype, ManaColor)> {
     let islands = harbinger_timestamp(state, object)
         .map(|timestamp| (timestamp, Subtype::Island, ManaColor::U));
@@ -162,15 +160,21 @@ fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype
         .into_iter()
         .flatten()
         .max_by_key(|(timestamp, _, _)| *timestamp)
-        .filter(|_| {
-            crate::engine::object_has_type(state, object, CardType::Land)
-                || crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
-                    state,
-                    object,
-                    CardType::Land,
-                )
-                .is_some()
-        })
+        .filter(|_| takes_land_types(state, object))
+}
+
+/// Whether effects can set or add land types on `object`: it is a land now.
+/// A land that Swift Reconfiguration made a Vehicle still counts, though it is
+/// no land (205.3d). It would otherwise keep the mana of the basic land types
+/// it lost (305.6), so all its land types stay as they were.
+pub(crate) fn takes_land_types(state: &GameState, object: ObjectId) -> bool {
+    crate::engine::object_has_type(state, object, CardType::Land)
+        || crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
+            state,
+            object,
+            CardType::Land,
+        )
+        .is_some()
 }
 
 /// Harbinger of the Seas and the moons (305.7: such a land loses its land
@@ -236,7 +240,7 @@ fn additional_land_types(state: &GameState, object: ObjectId) -> Vec<(Subtype, u
         crate::eternal_sideboard_s1d_v1::statics::extra_land_type_timestamps(state, object);
     // Yavimaya's reader looks at the printed land only.
     if let Some(timestamp) = crate::eternal_legacy_e7a_v1::extra_forest_timestamp(state, object)
-        .filter(|_| crate::engine::object_has_type(state, object, CardType::Land))
+        .filter(|_| takes_land_types(state, object))
     {
         types.push((Subtype::Forest, timestamp));
     }

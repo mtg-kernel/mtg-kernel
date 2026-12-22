@@ -1975,7 +1975,7 @@ pub(crate) mod statics {
                 record.turn == now
                     && record.land.object == object
                     && record.land.zone_change_count == live.zone_change_count
-                    && crate::engine::object_has_type(state, object, CardType::Land)
+                    && crate::eternal_legacy_e8a_v1::statics::takes_land_types(state, object)
             })
             .map(|record| (record.subtype, record.timestamp))
             .collect()
