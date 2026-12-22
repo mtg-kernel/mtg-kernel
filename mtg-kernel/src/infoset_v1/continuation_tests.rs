@@ -547,8 +547,8 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 }
 
 /// The next choice a checked position offers, and how to answer it. `Settle`
-/// passes until the stack is empty. Only Eternal builds have the cards for the
-/// last three.
+/// passes until the stack is empty, and `Ward` also answers each payment on
+/// the way. Only Eternal builds have the cards for the last four.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -559,6 +559,7 @@ pub(super) enum Next {
     Settle,
     KeepTargets,
     BoltToken,
+    Ward { pay: bool },
 }
 
 fn answer(session: &mut FastActorSessionV1, wanted: impl Fn(&Semantic) -> bool, at: &str) {
@@ -581,6 +582,22 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                     return;
                 }
                 answer(session, |a| matches!(a, Semantic::Pass { .. }), at);
+            }
+            panic!("{at}: the stack never emptied");
+        }
+        Next::Ward { pay } => {
+            for _ in 0..16 {
+                if session.game_state().stack.is_empty() {
+                    return;
+                }
+                answer(
+                    session,
+                    |a| match a {
+                        Semantic::ChooseEffectBoolean { value, .. } => *value == pay,
+                        a => matches!(a, Semantic::Pass { .. }),
+                    },
+                    at,
+                );
             }
             panic!("{at}: the stack never emptied");
         }
@@ -916,7 +933,7 @@ fn producer_copies_export_through_damage() {
 }
 
 /// Copies and tokens whose original has moved on, or that are gone
-/// themselves.
+/// themselves, and a ward whose grantor is gone.
 #[cfg(feature = "eternal-fixtures")]
 mod departed {
     use super::*;
@@ -1263,5 +1280,55 @@ mod departed {
         pass_until_stack_empty(&mut state);
         check(&state, &lists, "nothing names the token", Next::Priority);
         copies_are_gone(&state, &lists, &[], "nothing names the token");
+    }
+
+    /// `me` exiles Hexing Squelcher while the ward it gave Llanowar Elves
+    /// waits above a Lightning Bolt. The ward doesn't need Squelcher any more
+    /// (113.7a), so every export plays on to its payment, for both viewers.
+    #[test]
+    fn issue1604_a_ward_that_outlived_its_grantor_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let (mut state, lists) = game(
+                me,
+                &["Lightning Bolt", "Swords to Plowshares", "Island"],
+                &["Hexing Squelcher", "Llanowar Elves", "Counterspell"],
+            );
+            let [squelcher, elves] = ["Hexing Squelcher", "Llanowar Elves"].map(|name| {
+                let card = hand_card(&state, opponent, card_id_by_name(name).unwrap());
+                put(&mut state, card, Zone::Battlefield);
+                advance_until_decision(&mut state);
+                card
+            });
+            // The opponent keeps a response, so that no pass is forced.
+            float(&mut state, opponent, &[(ManaColor::U, 2)]);
+            let red = [(ManaColor::R, 1)];
+            let aim = Target::Object(elves);
+            let bolt = cast(&mut state, me, "Lightning Bolt", &red, aim);
+            let white = [(ManaColor::W, 1)];
+            let aim = Target::Object(squelcher);
+            cast(&mut state, me, "Swords to Plowshares", &white, aim);
+            // Squelcher's own ward asks first, and `me` pays.
+            pass(&mut state, 2);
+            act(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+            pass(&mut state, 2);
+            assert_eq!(state.objects.get(squelcher).zone, Zone::Exile);
+            let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+            assert_eq!(waiting, [bolt, elves]);
+            assert_eq!(state.players[me.index()].life, 18);
+            for (pay, zone, life) in [(true, Zone::Graveyard, 16), (false, Zone::Battlefield, 18)] {
+                let label = format!("ward without Squelcher, {me:?}, pay {pay}");
+                check(&state, &lists, &label, Next::Ward { pay });
+                // The same answers in the game itself.
+                let mut state = state.clone();
+                pass(&mut state, 2);
+                act(&mut state, Action::ChooseEffectBoolean(pay)).unwrap();
+                pass_until_stack_empty(&mut state);
+                assert_eq!(state.objects.get(elves).zone, zone, "{label}");
+                assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard, "{label}");
+                assert_eq!(state.players[me.index()].life, life, "{label}");
+                check(&state, &lists, &label, Next::Priority);
+            }
+        }
     }
 }
