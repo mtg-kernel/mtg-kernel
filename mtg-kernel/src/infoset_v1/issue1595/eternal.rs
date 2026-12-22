@@ -919,6 +919,132 @@ fn final_discard_observations_hide_the_bound_hand() {
     }
 }
 
+// Keep the native journal for both exports. At the second pause only
+// the original's offer is live, even though both have the same printing.
+#[test]
+fn robbery_exports_and_resumes_the_copy_offer_then_the_original_offer() {
+    let template = import_template();
+    for p in SEATS {
+        let (mut s, lists, rows) = chandra(p, ROBBERY, &["Forest"], None);
+        let [original, copy] = rows.as_slice() else {
+            panic!("expected the spell and Chandra's copy");
+        };
+        assert_ne!(original.source, copy.source);
+        assert_ne!(original.v4.stack_item_id, copy.v4.stack_item_id);
+        let forest = hand_card(&s, p, id("Forest"));
+        let before = s.players[p.index()].library.len();
+        // The copy discards its only card and draws two. The original declines.
+        for (waiting, cost) in [(&rows[..], Cost::Discard), (&rows[..1], Cost::Decline)] {
+            let d = resolve(&mut s);
+            offered(&s, waiting, d.clone(), true);
+            let resolving = waiting.last().unwrap();
+            let pay = cost != Cost::Decline;
+            for viewer in SEATS {
+                let view = observe_v2(&s, &HarnessSurfaceV2::new(), viewer, 0).unwrap();
+                assert!(view.known_hand_cards[viewer.opponent().index()].is_empty());
+                let top = &view.projection.stack.last().unwrap().source;
+                assert_eq!(top.arena_id, resolving.source.0);
+                let offer = view
+                    .projection
+                    .engine_context
+                    .pending_optional_cost
+                    .unwrap();
+                assert_eq!(offer.spell_resume_source.as_ref(), Some(top));
+                let destination = (!resolving.is_copy).then_some(Zone::Graveyard);
+                assert_eq!(offer.spell_resume_zone, destination);
+                for (mode, export) in &EXPORT_MODES[1..] {
+                    let at = format!("{p:?} {cost:?} {viewer:?} {mode}");
+                    let out = export(&token_input(&s, viewer, &lists))
+                        .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                    for card in &out.state.players[viewer.opponent().index()].hand {
+                        assert!(
+                            matches!(out.handles[card.0 as usize],
+                            HandleV1::U { owner, pinned: false, known_name: false, .. }
+                                if owner == viewer.opponent().0),
+                            "{at}"
+                        );
+                    }
+                    let stack = &out.state.stack;
+                    assert_eq!(stack.len(), waiting.len(), "{at}");
+                    for (row, native) in stack.iter().zip(waiting) {
+                        assert_eq!(row.v4.stack_item_id, native.v4.stack_item_id, "{at}");
+                        assert_eq!(row.is_copy, native.is_copy, "{at}");
+                        let source = out.tracked_natives.get(row.source.0 as usize);
+                        assert_eq!(source, Some(&native.source), "{at}");
+                    }
+                    let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+                    let mut imported = PayloadV1::from_bytes(&payload.to_bytes())
+                        .and_then(|payload| payload.import())
+                        .unwrap_or_else(|e| panic!("{at}: {e}"));
+                    offered(imported.game_state(), stack, d.clone(), true);
+                    if resolving.is_copy {
+                        ceased(imported.game_state(), &[]);
+                    } else {
+                        assert!(!out.tracked_natives.contains(&copy.source), "{at}");
+                        let history = &imported.game_state().engine.event_history;
+                        assert!(history.iter().any(|e| matches!(e,
+                            Event::SpellResolutionOptionalCostOfferedV1 { stack_item_id, item }
+                                if *stack_item_id == copy.v4.stack_item_id && item.is_copy
+                                    && matches!(out.handles[item.source.0 as usize], HandleV1::H { .. })
+                        )), "{at}");
+                    }
+                    let mut pick = |wanted: &dyn Fn(&Semantic) -> bool| {
+                        let menu = imported.diagnostic_current_action_semantics().unwrap();
+                        let index = menu
+                            .iter()
+                            .position(wanted)
+                            .unwrap_or_else(|| panic!("{at}: {menu:?}"));
+                        resume_with(&mut imported, index as u32)
+                            .unwrap_or_else(|e| panic!("{at}: {e}"));
+                    };
+                    pick(
+                        &|a| matches!(a, Semantic::ChooseOptionalCostUse { use_cost, .. } if *use_cost == pay),
+                    );
+                    if pay {
+                        pick(
+                            &|a| matches!(a, Semantic::ChooseOptionalCostWhich { choice, .. } if *choice == cost),
+                        );
+                    }
+                    let after = imported.game_state();
+                    assert_eq!(after.players[p.index()].library.len(), before - 2, "{at}");
+                    assert_eq!(after.players[p.index()].hand.len(), 2, "{at}");
+                    if resolving.is_copy {
+                        assert_eq!(after.stack, stack[..1], "{at}");
+                        ceased(after, &[&stack[1]]);
+                    } else {
+                        assert!(after.stack.is_empty(), "{at}");
+                        assert!(after.engine.pending_optional_cost.is_none(), "{at}");
+                        assert_eq!(
+                            after.objects.get(stack[0].source).zone,
+                            Zone::Graveyard,
+                            "{at}"
+                        );
+                        let departures: Vec<_> = after
+                            .engine
+                            .event_history
+                            .iter()
+                            .filter_map(|e| match e {
+                                Event::SpellCopyCeasedV1 { stack_item_id, .. } => {
+                                    Some(*stack_item_id)
+                                }
+                                _ => None,
+                            })
+                            .collect();
+                        assert_eq!(departures, [copy.v4.stack_item_id], "{at}");
+                    }
+                }
+            }
+            // Answer on the same game and a real save of this exact pause.
+            priority(answer(&mut s, Action::ChooseOptionalCost(cost)), p);
+            ceased(&s, &[copy]);
+            assert_eq!(s.objects.get(forest).zone, Zone::Graveyard);
+            assert_eq!(s.players[p.index()].library.len(), before - 2);
+        }
+        assert!(s.stack.is_empty());
+        assert_eq!(s.objects.get(original.source).zone, Zone::Graveyard);
+    }
+}
+
 // Use the live producer-copy mapping on main since #1494. Package the
 // engine decision with a fresh surface, never the payer's private one.
 #[test]
