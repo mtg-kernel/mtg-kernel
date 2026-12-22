@@ -1,7 +1,7 @@
 //! Costs the automatic payment used to refuse although the player could pay.
 
 use super::*;
-use ManaColor::{B, W};
+use ManaColor::{B, C, W};
 
 /// Answers the choice `source` is waiting on with `option`, in the game as
 /// played and in a copy saved and loaded at that choice.
@@ -489,6 +489,122 @@ fn issue1415_academy_pays_the_last_two_blue_of_128_replicates() {
                     }
                     assert_eq!(played, loaded);
                 }
+            });
+        }
+    }
+}
+
+#[test]
+fn issue1431_polukranos_can_tap_mana_vault_before_a_full_workshop() {
+    let tap = |object, actor, amounts: &[usize]| {
+        let mut events = vec![CommittedEvent::Tap { object }];
+        events.extend(amounts.iter().map(|&amount| CommittedEvent::ManaAdded {
+            player: actor,
+            colors: vec![C; amount],
+        }));
+        events
+    };
+    for actor in [P0, P1] {
+        // Mana Vault's place in payment order, the tapped Towers besides
+        // Workshop, and the player's life.
+        for (vault_first, towers, life) in [
+            (Some(true), 254, 3),
+            (Some(true), 254, 1),
+            (Some(true), 253, 3),
+            (Some(false), 254, 3),
+            (None, 254, 1),
+        ] {
+            let mut state = game(actor);
+            let hydra = put(&mut state, actor, "Polukranos Reborn", Zone::Battlefield);
+            for name in [
+                "Mycosynth Lattice",
+                "Forensic Gadgeteer",
+                "Zirda, the Dawnwaker",
+            ] {
+                put(&mut state, actor, name, Zone::Battlefield);
+            }
+            let first = (vault_first == Some(true))
+                .then(|| put(&mut state, actor, "Mana Vault", Zone::Battlefield));
+            let workshop = put(&mut state, actor, "Urza's Workshop", Zone::Battlefield);
+            if vault_first == Some(false) {
+                put(&mut state, actor, "Mana Vault", Zone::Battlefield);
+            }
+            for _ in 0..towers {
+                let tower = put(&mut state, actor, "Urza's Tower", Zone::Battlefield);
+                state.objects.get_mut(tower).tapped = true;
+            }
+            state.players[actor.index()].life = life;
+            from_priority(state, actor, |game, start| {
+                // The reductions leave {3}{W/P}, and the Lattice lets
+                // colorless mana pay all of it.
+                let cost = mana::Cost {
+                    pips: &[mana::Pip::Phyrexian(W)],
+                    generic: 3,
+                    x_count: 0,
+                };
+                let (plan, events, left) = match (first, towers) {
+                    // Vault pays three. Workshop pays one and leaves 254.
+                    (Some(vault), 254) => {
+                        let mut events = tap(vault, actor, &[3]);
+                        events.extend(tap(workshop, actor, &[1, 254]));
+                        let plan = mana::PaymentPlan {
+                            taps: vec![(vault, C), (workshop, C)],
+                            extra_spent: vec![(vault, 2)],
+                            surplus: [0, 0, 0, 0, 0, 254],
+                            ..Default::default()
+                        };
+                        (plan, events, 254)
+                    }
+                    // The same taps already fit when Workshop makes 254.
+                    (Some(vault), _) => {
+                        let mut events = tap(vault, actor, &[1]);
+                        events.extend(tap(workshop, actor, &[1, 255]));
+                        let plan = mana::PaymentPlan {
+                            taps: vec![(vault, C), (workshop, C)],
+                            surplus: [0, 0, 0, 0, 0, 255],
+                            pool_used: [0, 0, 0, 0, 0, 2],
+                            ..Default::default()
+                        };
+                        (plan, events, 253)
+                    }
+                    (None, _) => {
+                        let plan = mana::PaymentPlan {
+                            taps: vec![(workshop, C)],
+                            surplus: [0, 0, 0, 0, 0, 254],
+                            pool_used: [0, 0, 0, 0, 0, 3],
+                            ..Default::default()
+                        };
+                        (plan, tap(workshop, actor, &[1, 254]), 251)
+                    }
+                };
+                assert_eq!(
+                    mana::can_pay_spell(&cost, 0, actor, game, false),
+                    Some(plan)
+                );
+                let Decision::CastSpellOrPass {
+                    activatable_abilities,
+                    ..
+                } = next(game)
+                else {
+                    panic!("expected priority");
+                };
+                let offers = activatable_abilities
+                    .iter()
+                    .filter(|&&ability| ability == (hydra, 0));
+                assert_eq!(offers.count(), 1);
+                act(game, Action::ActivateAbility(hydra, 0));
+                assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+                assert_eq!(game.stack.len(), 1);
+                assert_eq!(game.stack[0].source, hydra);
+                assert_eq!(payment_events(game, start), events);
+                let paid = &game.players[actor.index()];
+                assert_eq!(paid.mana_pool, [0, 0, 0, 0, 0, left]);
+                assert_eq!(paid.life, life);
+                assert!(!game.player_lost_life_this_turn_v1(actor));
+                settled(game);
+                let transformed = game.objects.get(hydra);
+                assert_eq!(transformed.v4.face_index, 1);
+                assert_eq!(transformed.name, "Polukranos, Engine of Ruin");
             });
         }
     }
