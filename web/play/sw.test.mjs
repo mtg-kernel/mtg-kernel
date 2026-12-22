@@ -182,8 +182,11 @@ test("a failed return to the running version doesn't cost the waiting one its fi
 
 test("an install that can't store its list downloads nothing", async () => {
   const { world } = await waiting();
+  let downloads = 0;
+  world.during.download = () => { downloads++; };
   world.during.list = () => { throw new Error("full"); };
   await assert.rejects(world.worker("c").install(), /full/);
+  assert.equal(downloads, 0);
   assert(!world.complete("c"));
 });
 

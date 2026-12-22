@@ -17,10 +17,13 @@ const { chromium, webkit } = createRequire(new URL("../../viewer/package.json", 
 const engine = process.argv[3] === "webkit" ? webkit : chromium;
 const stamp = /const version = "[0-9a-f]{64}"/;
 let release = 1;
-let lastFile;
+let lastFile, downloading;
 
 const server = await serve(process.argv[2], async (path, body) => {
-  if (path.endsWith("/play/basilisk-4.bin")) await lastFile;
+  if (path.endsWith("/play/basilisk-4.bin")) {
+    downloading?.();
+    await lastFile;
+  }
   if (path.endsWith("/play/sw.js")) {
     assert.match(String(body), stamp);
     return String(body).replace(stamp, 'const version = "release-' + release + '"');
@@ -132,9 +135,11 @@ try {
   // This tab does that here. The install has to fail, and a second try to work.
   release = 2;
   let finish;
+  const started = new Promise(resolve => { downloading = resolve; });
   lastFile = new Promise(resolve => { finish = resolve; });
   await findUpdate();
-  await page.waitForFunction(name => caches.delete(name), cache(2));
+  await started;
+  assert(await page.evaluate(name => caches.delete(name), cache(2)), "the download should have a cache by now");
   finish();
   assert.equal(await updateEnds(), "redundant", "an update without its files must not wait to take over");
 
