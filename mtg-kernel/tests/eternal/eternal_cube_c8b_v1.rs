@@ -2839,7 +2839,11 @@ fn saved_orders(state: &GameState) -> Vec<(ObjectId, Vec<String>)> {
                 ObjectId(u32::try_from(host).unwrap()),
                 copies
                     .iter()
-                    .map(|copy| copy.as_str().unwrap().to_owned())
+                    // Aegis's row also names the Aegis: {"Aegis": {..}}.
+                    .map(|copy| match copy {
+                        Value::Object(aegis) => aegis.keys().next().unwrap().clone(),
+                        name => name.as_str().unwrap().to_owned(),
+                    })
                     .collect(),
             )
         })
