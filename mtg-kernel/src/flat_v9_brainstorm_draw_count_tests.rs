@@ -214,21 +214,21 @@ fn brainstorm_choice(actor: PlayerId, riddler: bool, response: Response) -> Game
 }
 
 /// Casts Brainstorm and makes each of `plays` once everything above
-/// Brainstorm has resolved. Stops at Brainstorm's own first choice. `dredge`
-/// is the card a response's draw returns; without it each choice declines.
+/// Brainstorm has resolved. Stops at Brainstorm's own first choice. A choice
+/// of a response takes `answer` where it can, and declines otherwise.
 fn respond(
     game: &mut Game,
     plays: Vec<(PlayerId, ObjectId, Option<Target>)>,
-    dredge: Option<ObjectId>,
+    answer: Option<Target>,
 ) {
-    respond_from(game, plays, dredge, false);
+    respond_from(game, plays, answer, false);
 }
 
 /// `respond`, with a reload before each decision if `reload`.
 fn respond_from(
     game: &mut Game,
     mut plays: Vec<(PlayerId, ObjectId, Option<Target>)>,
-    dredge: Option<ObjectId>,
+    answer: Option<Target>,
     reload: bool,
 ) {
     game.act(Action::CastSpell(game.brainstorm));
@@ -245,13 +245,20 @@ fn respond_from(
                 assert_eq!(plays, Vec::new(), "every response was played");
                 return;
             }
-            Decision::ChooseEffectTargets { legal_targets, .. } => match dredge {
-                Some(card) => {
-                    assert_eq!(legal_targets, [Target::Object(card)]);
-                    game.act(Action::ChooseEffectTarget(Target::Object(card)));
-                }
-                None => game.act(Action::FinishEffectSelection),
-            },
+            Decision::ChooseEffectTargets { legal_targets, .. } => {
+                let chosen = answer.filter(|target| legal_targets.contains(target));
+                game.act(chosen.map_or(Action::FinishEffectSelection, Action::ChooseEffectTarget));
+            }
+            // Ancestral Recall in Brainstorm's place draws for its caster.
+            Decision::ChooseTargets { .. } => {
+                game.act(Action::ChooseTarget(Target::Player(game.actor)));
+            }
+            Decision::Discard { choices, .. } => {
+                let card = choices
+                    .into_iter()
+                    .find(|&card| answer == Some(Target::Object(card)));
+                game.act(Action::Discard(vec![card.expect("a card to discard")]));
+            }
             Decision::CastSpellOrPass {
                 player,
                 castable_spells,
@@ -675,7 +682,11 @@ fn issue1177_a_dredged_response_leaves_brainstorm_its_miracle_stop() {
             islands,
             original,
         };
-        respond(&mut saved, vec![(actor, stone, None)], Some(dredger));
+        respond(
+            &mut saved,
+            vec![(actor, stone, None)],
+            Some(Target::Object(dredger)),
+        );
         assert_eq!(saved.state.players[actor.index()].draws_this_turn, 1);
         let label = format!("{actor:?}");
         let (stops, count) = continues_alike(&label, &saved, |label, game| {
@@ -1093,6 +1104,398 @@ fn issue1177_riddlers_extra_mind_stone_draw_stays_out_of_brainstorms_count() {
                 engine::advance_until_decision(&mut game.state);
             }
         }
+    }
+}
+
+// ---- Whose attempt a result closes --------------------------------------------
+
+/// The game before Brainstorm is cast.
+fn game_before(
+    state: GameState,
+    actor: PlayerId,
+    brainstorm: ObjectId,
+    islands: [ObjectId; 2],
+) -> Game {
+    let original = (0..u32::try_from(state.objects.len()).unwrap()).collect();
+    Game {
+        state,
+        actor,
+        brainstorm,
+        islands,
+        original,
+    }
+}
+
+fn put_jace(state: &mut GameState, owner: PlayerId) {
+    let name = "Jace, Wielder of Mysteries";
+    let jace = put(state, owner, name, Zone::Battlefield);
+    crate::planeswalker_v1::add_loyalty_counters(state, jace, 4);
+}
+
+/// How many attempts the save charged one at a time, and how many a native
+/// draw completed.
+fn recorded_attempts(game: &Game) -> (usize, usize) {
+    let saved = serde_json::to_value(&game.state).unwrap();
+    let rows = saved["engine"]["event_history"].as_array().unwrap();
+    let count = |kind| {
+        let of_kind = rows.iter().filter(|row| owned_draw(row, kind).is_object());
+        of_kind.count()
+    };
+    (count("DrawAttemptV1"), count("Completed"))
+}
+
+/// The same save with one more draw of the caster, which nothing explains,
+/// before the row that `at` finds.
+fn with_one_more_draw(game: &Game, at: impl Fn(&serde_json::Value) -> bool) -> Game {
+    let draw = CommittedEvent::Draw {
+        player: game.actor,
+        object: Some(game.islands[0]),
+    };
+    game.edited(|rows| {
+        let at = rows.iter().rposition(at).unwrap();
+        rows.insert(at, serde_json::to_value(draw).unwrap());
+    })
+}
+
+#[track_caller]
+fn assert_refused(game: &Game, reason: &str, label: &str) {
+    let error = validate_pending_effect_choice(&game.state).expect_err(label);
+    assert!(error.contains(reason), "{label}: {error}");
+}
+
+/// The save loads with Brainstorm's identity as the highest one. One more draw
+/// after every response has resolved is refused.
+#[track_caller]
+fn assert_later_draws_count(game: &Game, label: &str) {
+    let renumbered = with_highest_identity(game);
+    let loaded = validate_pending_effect_choice(&renumbered.state);
+    assert_eq!(loaded, Ok(()), "{label}");
+    let marker = |row: &serde_json::Value| owned_draw(row, "GeneratedDrawV1").is_object();
+    assert_refused(&with_one_more_draw(&renumbered, marker), OMITTED, label);
+}
+
+/// What the opponent's Mind Stone draw above Brainstorm becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OpponentDraw {
+    Card,
+    Dredge,
+    /// Brainstorm's caster controls a Hullbreacher too.
+    Treasure,
+}
+
+/// The opponent's Quantum Riddler and dredge card make their Mind Stone record
+/// its attempt. Stops at Brainstorm's first choice.
+fn opponent_stone_choice(actor: PlayerId, draw: OpponentDraw) -> Game {
+    let opponent = actor.opponent();
+    let mut state = ready_state_for(actor);
+    put_jace(&mut state, actor);
+    put(&mut state, opponent, "Hullbreacher", Zone::Battlefield);
+    if draw == OpponentDraw::Treasure {
+        put(&mut state, actor, "Hullbreacher", Zone::Battlefield);
+    }
+    for seat in SEATS {
+        put(&mut state, seat, "Quantum Riddler", Zone::Battlefield);
+        add_mana_v1(&mut state, seat, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+    }
+    let stone = put(&mut state, opponent, "Mind Stone", Zone::Battlefield);
+    let dredger = put(&mut state, opponent, "Shenanigans", Zone::Graveyard);
+    for (name, zone) in [("Island", Zone::Library), ("Forest", Zone::Hand)] {
+        for _ in 0..2 {
+            put(&mut state, opponent, name, zone);
+        }
+    }
+    let islands = [(); 2].map(|()| put(&mut state, actor, "Island", Zone::Hand));
+    let brainstorm = put(&mut state, actor, "Brainstorm", Zone::Hand);
+    let mut game = game_before(state, actor, brainstorm, islands);
+    let answer = (draw == OpponentDraw::Dredge).then_some(Target::Object(dredger));
+    respond(&mut game, vec![(opponent, stone, None)], answer);
+    game
+}
+
+/// The result of an attempt ends it, whoever drew. After the opponent's Mind
+/// Stone drew, dredged or made a Treasure, one more draw of Brainstorm's
+/// caster has no attempt to belong to.
+#[test]
+fn issue1177_the_opponents_draw_ends_its_own_attempt() {
+    for actor in SEATS {
+        for (draw, zones) in [
+            (OpponentDraw::Card, [3, 1, 0]),
+            (OpponentDraw::Dredge, [3, 1, 0]),
+            (OpponentDraw::Treasure, [2, 2, 1]),
+        ] {
+            let name = format!("{actor:?}, the opponent's {draw:?}");
+            let game = opponent_stone_choice(actor, draw);
+            assert_eq!(recorded_attempts(&game), (1, 0), "{name}");
+            let seat = &game.state.players[actor.opponent().index()];
+            let own_treasures = game.state.players[actor.index()]
+                .battlefield
+                .iter()
+                .filter(|&&object| game.state.objects.get(object).name.starts_with("Treasure"))
+                .count();
+            let found = [seat.hand.len(), seat.library.len(), own_treasures];
+            assert_eq!(found, zones, "{name}");
+            assert_later_draws_count(&game, &name);
+            assert_eq!(check_draws(&name, game, (0, 0, 20), 1), 5);
+        }
+    }
+}
+
+/// The caster's Ancestral Recall takes Brainstorm's place. Chandra, Hope's
+/// Beacon copies it, and the copy draws for the opponent, whose dredge card
+/// makes it record three attempts. The copy leaves no cast and no zone change.
+#[test]
+fn issue1177_a_copys_attempts_end_with_the_copy() {
+    for actor in SEATS {
+        let opponent = actor.opponent();
+        let mut state = ready_state_for(actor);
+        put_jace(&mut state, actor);
+        let chandra = put(
+            &mut state,
+            actor,
+            "Chandra, Hope's Beacon",
+            Zone::Battlefield,
+        );
+        crate::planeswalker_v1::add_loyalty_counters(&mut state, chandra, 5);
+        put(&mut state, opponent, "Hullbreacher", Zone::Battlefield);
+        for seat in SEATS {
+            put(&mut state, seat, "Quantum Riddler", Zone::Battlefield);
+        }
+        put(&mut state, opponent, "Shenanigans", Zone::Graveyard);
+        for _ in 0..4 {
+            put(&mut state, opponent, "Island", Zone::Library);
+        }
+        for _ in 0..2 {
+            put(&mut state, opponent, "Forest", Zone::Hand);
+        }
+        let islands = [(); 2].map(|()| put(&mut state, actor, "Island", Zone::Hand));
+        let recall = put(&mut state, actor, "Ancestral Recall", Zone::Hand);
+        add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+        let mut game = game_before(state, actor, recall, islands);
+        respond(&mut game, Vec::new(), Some(Target::Player(opponent)));
+
+        let name = format!("{actor:?}, a copy for the opponent");
+        assert_eq!(recorded_attempts(&game), (3, 0), "{name}");
+        assert_later_draws_count(&game, &name);
+        let (_, count) = continues_alike(&name, &game, |label, game| {
+            let drawer = &game.state.players[opponent.index()];
+            assert_eq!((drawer.hand.len(), drawer.library.len()), (5, 1), "{label}");
+            assert_eq!(game.treasures(), 3, "{label}");
+            assert_eq!(game.state.players[actor.index()].hand.len(), 2, "{label}");
+        });
+        assert_eq!(count, 5, "{name}");
+    }
+}
+
+/// A spell above the resolving one whose three draws left no attempt records.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unrecorded {
+    /// Chandra, Hope's Beacon copies the caster's own Ancestral Recall, which
+    /// takes Brainstorm's place.
+    ChandrasCopy,
+    /// The Ancestral Recall that Emeritus of Ideation prepared.
+    PreparedRecall,
+}
+
+/// Three cards are drawn above the resolving spell. Only then does Psychic
+/// Frog discard Shenanigans, so its first draw is the first that could be a
+/// dredge. Stops at that choice.
+fn unrecorded_choice(actor: PlayerId, above: Unrecorded) -> Game {
+    let mut state = ready_state_for(actor);
+    put(&mut state, actor.opponent(), "Island", Zone::Library);
+    for _ in 0..7 {
+        put(&mut state, actor, "Forest", Zone::Library);
+    }
+    put(&mut state, actor, "Quantum Riddler", Zone::Battlefield);
+    let frog = put(&mut state, actor, "Psychic Frog", Zone::Battlefield);
+    let mut plays = Vec::new();
+    let name = match above {
+        Unrecorded::ChandrasCopy => {
+            let name = "Chandra, Hope's Beacon";
+            let chandra = put(&mut state, actor, name, Zone::Battlefield);
+            crate::planeswalker_v1::add_loyalty_counters(&mut state, chandra, 5);
+            "Ancestral Recall"
+        }
+        Unrecorded::PreparedRecall => {
+            let recall = prepare_recall(&mut state, actor);
+            add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+            plays.push((actor, recall, Some(Target::Player(actor))));
+            "Brainstorm"
+        }
+    };
+    plays.push((actor, frog, None));
+    let dredger = put(&mut state, actor, "Shenanigans", Zone::Hand);
+    let islands = [(); 2].map(|()| put(&mut state, actor, "Island", Zone::Hand));
+    let spell = put(&mut state, actor, name, Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1)]);
+    let mut game = game_before(state, actor, spell, islands);
+    respond(&mut game, plays, Some(Target::Object(dredger)));
+    game
+}
+
+/// Casts Emeritus of Ideation and returns the Ancestral Recall it prepares.
+fn prepare_recall(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    let emeritus = put(state, actor, "Emeritus of Ideation", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::U, 2), (ManaColor::C, 3)]);
+    engine::issue_and_step_for_test(state, Action::CastSpell(emeritus)).unwrap();
+    for _ in 0..8 {
+        match engine::advance_until_decision(state) {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => {
+                let e7b = crate::eternal_vintage_e7b_v1::read_state(state).unwrap();
+                let [(_, recall)] = e7b.prepared.as_slice() else {
+                    panic!("Emeritus of Ideation enters prepared");
+                };
+                return *recall;
+            }
+            Decision::CastSpellOrPass { .. } => {
+                engine::issue_and_step_for_test(state, Action::Pass).unwrap();
+            }
+            other => panic!("unexpected decision for the Emeritus: {other:?}"),
+        }
+    }
+    panic!("Emeritus of Ideation never resolved");
+}
+
+/// A copy and a prepared spell leave the stack without a zone change. Their
+/// own records show that their draws were over before the spell below drew.
+#[test]
+fn issue1177_a_ceased_spells_unrecorded_draws_stay_its_own() {
+    for actor in SEATS {
+        for (above, hand, library) in [
+            (Unrecorded::ChandrasCopy, 8, 1),
+            (Unrecorded::PreparedRecall, 6, 3),
+        ] {
+            let name = format!("{actor:?} {above:?}");
+            let game = unrecorded_choice(actor, above);
+            assert_eq!(recorded_attempts(&game), (0, 0), "{name}");
+            let drawn = game.state.players[actor.index()].draws_this_turn;
+            assert_eq!(drawn, 3, "{name}");
+            assert_later_draws_count(&game, &name);
+            let (stops, count) = continues_alike(&name, &game, |label, game| {
+                let seat = &game.state.players[actor.index()];
+                assert_eq!(seat.draws_this_turn, 6, "{label}");
+                assert_eq!(seat.hand.len(), hand, "{label}");
+                assert_eq!(seat.library.len(), library, "{label}");
+            });
+            let choices = stops.iter().filter(|stop| stop.can_finish).count();
+            assert_eq!((choices, count), (3, 5), "{name}");
+        }
+    }
+}
+
+// ---- Two results of one attempt ------------------------------------------------
+
+/// Hullbreacher replaces the draws of two Mind Stones above Brainstorm while
+/// the caster's library still holds a card, so neither offers Jace. The first
+/// is made with one card in hand: it charges one attempt, to which Quantum
+/// Riddler adds a second Treasure. Karakas returns a second card before the
+/// other Mind Stone. Polluted Delta then takes the library's last card, so
+/// Brainstorm's draws offer Jace.
+#[test]
+fn issue1177_one_recorded_attempt_can_own_two_results() {
+    for actor in SEATS {
+        let opponent = actor.opponent();
+        let mut state = ready_state_for(actor);
+        put(&mut state, opponent, "Island", Zone::Library);
+        let last = put(&mut state, actor, "Island", Zone::Library);
+        put_jace(&mut state, actor);
+        put(&mut state, actor, "Quantum Riddler", Zone::Battlefield);
+        put(&mut state, opponent, "Hullbreacher", Zone::Battlefield);
+        let [first, second] =
+            [(); 2].map(|()| put(&mut state, actor, "Mind Stone", Zone::Battlefield));
+        let name = "Ragavan, Nimble Pilferer";
+        let ragavan = put(&mut state, actor, name, Zone::Battlefield);
+        let karakas = put(&mut state, actor, "Karakas", Zone::Battlefield);
+        let delta = put(&mut state, actor, "Polluted Delta", Zone::Battlefield);
+        let island = put(&mut state, actor, "Island", Zone::Hand);
+        let brainstorm = put(&mut state, actor, "Brainstorm", Zone::Hand);
+        add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 2)]);
+        let plays = vec![
+            (actor, first, None),
+            (actor, karakas, Some(Target::Object(ragavan))),
+            (actor, second, None),
+            (actor, delta, None),
+        ];
+        let mut game = game_before(state, actor, brainstorm, [island, ragavan]);
+        respond(&mut game, plays, Some(Target::Object(last)));
+
+        let name = format!("{actor:?}");
+        assert_eq!(recorded_attempts(&game), (2, 0), "{name}");
+        assert_later_draws_count(&game, &name);
+        // The first attempt's second Treasure does not pass to the second
+        // attempt, which was made with two cards in hand.
+        let moved = with_highest_identity(&game).edited(|rows| {
+            let made: Vec<_> = (0..rows.len())
+                .filter(|&at| rows[at].get("CreateToken").is_some())
+                .collect();
+            assert_eq!(made.len(), 3);
+            let extra = rows.remove(made[1]);
+            rows.insert(made[2], extra);
+        });
+        assert_refused(&moved, OMITTED, &format!("{name}: a moved Treasure"));
+        assert_eq!(check_draws(&name, game, (3, 0, 19), 1), 5);
+    }
+}
+
+// ---- A draw whose first attempt offered no choice --------------------------------
+
+/// The first turn's draw step has no draw. Mind Stone's draw there is dredged,
+/// so Brainstorm's first draw is the one Hullbreacher leaves alone, and it
+/// takes the library's last card. Its second offers Jace. Brainstorm marked no
+/// earlier choice, so the save shows its first attempt alone, right after the
+/// dredge. In every numbering that dredge is Mind Stone's.
+#[test]
+fn issue1177_a_response_before_an_unmarked_first_draw_keeps_its_dredge() {
+    for actor in SEATS {
+        let opponent = actor.opponent();
+        let mut state = ready_state_for(actor);
+        state.step = Step::Draw;
+        put(&mut state, opponent, "Island", Zone::Library);
+        for _ in 0..2 {
+            put(&mut state, actor, "Forest", Zone::Library);
+        }
+        put_jace(&mut state, actor);
+        put(&mut state, actor, "Quantum Riddler", Zone::Battlefield);
+        put(&mut state, opponent, "Hullbreacher", Zone::Battlefield);
+        let dredger = put(&mut state, actor, "Shenanigans", Zone::Graveyard);
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        let islands = [(); 2].map(|()| put(&mut state, actor, "Island", Zone::Hand));
+        let brainstorm = put(&mut state, actor, "Brainstorm", Zone::Hand);
+        add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        let mut game = game_before(state, actor, brainstorm, islands);
+        let answer = Some(Target::Object(dredger));
+        respond(&mut game, vec![(actor, stone, None)], answer);
+
+        let name = format!("{actor:?}");
+        // Mind Stone's attempt and Brainstorm's first, with no marker.
+        assert_eq!(recorded_attempts(&game), (2, 0), "{name}");
+        let journal = serde_json::to_value(&game.state).unwrap();
+        let rows = journal["engine"]["event_history"].as_array().unwrap();
+        let marked = |row| owned_draw(row, "GeneratedDrawV1").is_object();
+        assert!(!rows.iter().any(marked), "{name}");
+        for (kind, game) in [
+            ("as saved", game.clone()),
+            ("renumbered", with_highest_identity(&game)),
+        ] {
+            let loaded = validate_pending_effect_choice(&game.state);
+            assert_eq!(loaded, Ok(()), "{name}, {kind}");
+            let first_charge =
+                |row: &serde_json::Value| owned_draw(row, "DrawAttemptV1").is_object();
+            assert_refused(
+                &with_one_more_draw(&game, first_charge),
+                "restored draw lost its original replacement offer",
+                &format!("{name}, {kind}"),
+            );
+        }
+        let (stops, count) = continues_alike(&name, &game, |label, game| {
+            let seat = &game.state.players[actor.index()];
+            assert_eq!(game.treasures(), 2, "{label}");
+            assert_eq!(seat.draws_this_turn, 1, "{label}");
+            // Shenanigans and the drawn Forest.
+            assert_eq!(seat.hand.len(), 2, "{label}");
+            assert_eq!(seat.library.len(), 2, "{label}");
+        });
+        let choices = stops.iter().filter(|stop| stop.can_finish).count();
+        assert_eq!((choices, count), (2, 5), "{name}");
     }
 }
 
