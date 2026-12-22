@@ -4723,6 +4723,103 @@ mod copied_permanent {
             }
         }
 
+        /// Mana, and cards picked at random from the whole catalog.
+        fn any_cards(seed: u64) -> Vec<(&'static str, usize)> {
+            let mut rng = SplitMix64::seed(seed ^ 0x2560);
+            let mut deck = vec![
+                ("Black Lotus", 3),
+                ("Mox Sapphire", 2),
+                ("Mox Jet", 1),
+                ("Mox Ruby", 1),
+                ("Mox Pearl", 1),
+                ("Mox Emerald", 1),
+                ("Sol Ring", 2),
+                ("Mana Crypt", 2),
+                ("City of Brass", 5),
+                ("Mana Confluence", 5),
+                ("Engineered Explosives", 1),
+                ("Pentad Prism", 1),
+            ];
+            while deck.len() < 44 {
+                let card = &CARD_DEFS[(rng.next_u64() % CARD_DEFS.len() as u64) as usize];
+                if card.is_castable() || card.is_playable_land() {
+                    deck.push((card.name, 1));
+                }
+            }
+            deck
+        }
+
+        /// While nothing in the game has been a copy, every export is the
+        /// same, byte for byte, with the #1560 repair and without it.
+        fn unchanged(tally: &mut Tally, seed: u64) {
+            use crate::infoset_v1::projection::off1560;
+            off1560::set(0);
+            let (mut game, lists) = begin(&any_cards(seed), seed);
+            let mut rng = SplitMix64::seed(seed ^ 0x51ed);
+            tally.add("games");
+            for at in 0..DECISIONS {
+                let FastActorResponseV1::Decision(decision) = game.current_response() else {
+                    tally.add("games that ended");
+                    return;
+                };
+                if !copied(game.game_state()).is_empty() {
+                    tally.add("games that stop at their first copy");
+                    return;
+                }
+                tally.add("decisions");
+                for viewer in BOTH {
+                    for (mode, export) in EXPORT_MODES {
+                        let [with, without] = [0, (1 << 19) - 1].map(|mask| {
+                            off1560::set(mask);
+                            let result = export_now(&game, viewer, &lists, export);
+                            off1560::set(0);
+                            match result {
+                                Ok(out) => (true, out.bytes),
+                                Err(error) => (false, format!("{error:?}").into_bytes()),
+                            }
+                        });
+                        if with == without {
+                            let told = if with.0 { "exports" } else { "refusals" };
+                            tally.add(format!("{mode}: equal {told}"));
+                        } else {
+                            tally.add(format!("{mode}: DIFFERENT"));
+                            tally.note(format!(
+                                "DIFFERENT: seed {seed}, decision {at}, {viewer:?}, {mode}"
+                            ));
+                        }
+                    }
+                }
+                let rows = game
+                    .diagnostic_current_action_semantics()
+                    .unwrap_or_default();
+                let row = choose(&rows, &mut rng);
+                if let Err(error) = game.step(decision.episode_id, decision.step, row as u32) {
+                    tally.note(format!("seed {seed}: {error:?}"));
+                    return;
+                }
+            }
+        }
+
+        #[test]
+        fn random1560_unchanged_part_0() {
+            run(60, unchanged);
+        }
+
+        #[test]
+        fn random1560_unchanged_part_1() {
+            run(61, unchanged);
+        }
+
+        #[test]
+        fn random1560_unchanged_part_2() {
+            run(62, unchanged);
+        }
+
+        #[test]
+        fn random1560_unchanged_part_3() {
+            run(63, unchanged);
+        }
+
         fn run(part: u64, one: fn(&mut Tally, u64)) -> ! {
             run_from(part * 10_000, one)
         }
