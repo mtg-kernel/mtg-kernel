@@ -53,6 +53,7 @@ use crate::card_def::{
 use crate::effect::{
     self, EffectObjectBinding, EffectOp, ExecCtx, ObjectRef, StormCopyBindingV1, TargetRef,
 };
+use crate::eternal_cards_v1::owned_draws_v1::denial::ResolvingDenial;
 use crate::event::{self, ActiveReplacement, CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId, StackItemId};
@@ -2602,27 +2603,19 @@ fn pending_cast_targeting_is_complete(pending: &PendingCast, spec: TargetSpec) -
     }
 }
 
-fn is_color(state: &GameState, id: ObjectId, color: mana::ManaColor) -> bool {
-    if state.text_color_changes_v1.is_some() {
+pub(crate) fn is_color(state: &GameState, id: ObjectId, color: mana::ManaColor) -> bool {
+    // Auras, animations and the chosen spell form can change color without a text change.
+    // A spell copy carries its chosen form on its own live stack item.
+    if cfg!(feature = "eternal-fixtures")
+        || state.text_color_changes_v1.is_some()
+        || (cfg!(feature = "limited-fdn-fixtures")
+            && state.objects.get(id).zone == Zone::Battlefield)
+        || (cfg!(feature = "standard-magezero-fixtures")
+            && state.objects.get(id).zone == Zone::Stack)
+    {
         return object_color_mask(state, id) & card_def::mana_color_mask(color) != 0;
     }
     let def_idx = state.objects.get(id).card_def;
-    // Painter's Servant adds its chosen color to every card, spell and
-    // permanent (eternal wave E9a).
-    #[cfg(feature = "eternal-fixtures")]
-    if crate::eternal_legacy_e9a_v1::statics::painter_mask_after(
-        state,
-        crate::eternal_premodern_p1a_v1::statics::color_override_timed(state, id)
-            .and_then(|(_, timestamp)| timestamp),
-    ) & card_def::mana_color_mask(color)
-        != 0
-    {
-        return true;
-    }
-    #[cfg(feature = "eternal-fixtures")]
-    if let Some(mask) = crate::eternal_premodern_p1a_v1::statics::color_override(state, id) {
-        return mask & card_def::mana_color_mask(color) != 0;
-    }
     card_def::CARD_DEFS[def_idx as usize]
         .colors
         .contains(&color)
@@ -8475,7 +8468,7 @@ pub(crate) fn validate_spell_stack_source(
     state: &GameState,
     item: &StackItem,
 ) -> Result<(), String> {
-    validate_spell_stack_source_inner(state, item, true)
+    validate_spell_stack_source_inner(state, item, true, None)
 }
 
 /// A ceased copy has no physical publication in its current incarnation.
@@ -9750,6 +9743,7 @@ fn validate_spell_stack_source_inner(
     state: &GameState,
     item: &StackItem,
     require_publication: bool,
+    resolving_denial: Option<&StackItem>,
 ) -> Result<(), String> {
     validate_spell_source_contract_fields_inner(state, item, require_publication)?;
     if item.kind != StackItemKind::Spell {
@@ -9769,10 +9763,11 @@ fn validate_spell_stack_source_inner(
     if item.v4.stack_item_id == StackItemId::default() {
         return Err("spell source has no stack-incarnation identity".to_string());
     }
-    let mut matches = state
-        .stack
-        .iter()
-        .filter(|candidate| candidate.v4.stack_item_id == item.v4.stack_item_id);
+    // Count the resolving spell alongside all live rows for each uniqueness
+    // check. A conflicting row must still fail even if its other fields differ.
+    let members = || state.stack.iter().chain(resolving_denial);
+    let mut matches =
+        members().filter(|candidate| candidate.v4.stack_item_id == item.v4.stack_item_id);
     let live = matches
         .next()
         .ok_or("spell source has no live stack membership")?;
@@ -9782,9 +9777,7 @@ fn validate_spell_stack_source_inner(
     if live != item {
         return Err("spell source contract belongs to a different stack item".to_string());
     }
-    if state
-        .stack
-        .iter()
+    if members()
         .filter(|candidate| {
             candidate.kind == StackItemKind::Spell && candidate.source == item.source
         })
@@ -9802,9 +9795,7 @@ fn validate_spell_stack_source_inner(
         .v4
         .source_contract
         .ok_or("spell stack item lost its source contract")?;
-    if state
-        .stack
-        .iter()
+    if members()
         .filter(|candidate| {
             candidate.kind == StackItemKind::Spell
                 && candidate.v4.source_contract == Some(source_contract)
@@ -10018,6 +10009,60 @@ fn targeting_source_for_spell_form(
         source
     })
 }
+
+fn live_fire_ice_source(state: &GameState, source: &TargetingSource) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && source.zone != Zone::Battlefield
+        && card_def::CARD_DEFS
+            .get(usize::from(source.card_def))
+            .is_some_and(|def| def.name == crate::eternal_premodern_p1a_v1::FIRE_ICE)
+        && state.objects.try_get(source.object).is_some_and(|live| {
+            live.card_def == source.card_def
+                && live.zone == source.zone
+                && live.zone_change_count == source.zone_change_count
+        })
+}
+
+/// Before choosing a half, protection and hexproof still read the physical
+/// card's combined colors. Preview the candidate only for target completion.
+fn spell_form_targets_can_complete(
+    spec: TargetSpec,
+    chosen: &[Target],
+    controller: PlayerId,
+    source: Option<TargetingSource>,
+    form: u8,
+    state: &GameState,
+) -> bool {
+    let complete = |game| {
+        target_prefix_can_complete_for_controller_and_source(spec, chosen, controller, source, game)
+    };
+    let Some(spell) = source.filter(|s| live_fire_ice_source(state, s)) else {
+        return complete(state);
+    };
+    let mut preview = state.clone();
+    if let Some(pending) = preview
+        .engine
+        .pending_cast
+        .as_mut()
+        .filter(|pending| pending.spell == spell.object)
+    {
+        pending.mode_chosen = Some(form);
+    } else {
+        // At priority there is no announcement. Keep the actual zone and
+        // incarnation, and let Painter and Lattice apply to the half as usual.
+        let card = preview.objects.get_mut(spell.object);
+        // The spell will be face up on the stack. Concealment in exile
+        // would otherwise mask both halves' colors during this query.
+        if card.zone == Zone::Exile {
+            card.v4.face_down_v1 = None;
+        }
+        let def = &card_def::CARD_DEFS[usize::from(card.card_def)];
+        card.v4.effective_color_mask =
+            crate::eternal_premodern_p3a_v1::statics::split_or_omen_colors(def, form == 1);
+    }
+    complete(&preview)
+}
+
 fn targeting_source_for_pending_cast(
     state: &GameState,
     pending: &PendingCast,
@@ -10603,19 +10648,7 @@ fn legal_targets_unrestricted_v1(
                 .map(|item| Target::Object(item.source))
                 .collect()
         }
-        TargetSpec::InstantSpellOnStack => {
-            let announcing = state.engine.pending_cast.as_ref().map(|p| p.spell);
-            state
-                .stack
-                .iter()
-                .filter(|item| item.kind == StackItemKind::Spell && Some(item.source) != announcing)
-                .filter(|item| {
-                    let def_idx = state.objects.get(item.source).card_def;
-                    card_def::CARD_DEFS[def_idx as usize].has_type(CardType::Instant)
-                })
-                .map(|item| Target::Object(item.source))
-                .collect()
-        }
+        TargetSpec::InstantSpellOnStack => spell_targets_with_any_type(state, &[CardType::Instant]),
         TargetSpec::BlueSpellOnStack => spell_targets_of_color(
             state,
             crate::text_color_change_v1::target_origin_color(
@@ -11358,7 +11391,8 @@ fn legal_targets_unrestricted_v1(
                     || !has_effective_keyword(state, object, Keywords::HEXPROOF)))
     });
     if source.is_some_and(|s| {
-        if full_text_a2_live {
+        // Fire // Ice uses the same live half and color layers as protection from a color.
+        if full_text_a2_live || live_fire_ice_source(state, &s) {
             object_is_monocolored(state, s.object)
         } else {
             targeting_source_is_monocolored(s)
@@ -12241,13 +12275,7 @@ fn viable_printed_spell_modes(
         Vec::with_capacity(1 + usize::from(def.mode2.is_some()) + usize::from(def.mode3.is_some()));
     let spell = source;
     let source = targeting_source_for_object(state, source);
-    if target_prefix_can_complete_for_controller_and_source(
-        def.target_spec,
-        &[],
-        controller,
-        source,
-        state,
-    ) {
+    if spell_form_targets_can_complete(def.target_spec, &[], controller, source, 0, state) {
         modes.push(0);
     }
     if let Some(mode2) = &def.mode2 {
@@ -17244,6 +17272,28 @@ pub(crate) fn completable_next_cast_targets(
     spec: TargetSpec,
     state: &GameState,
 ) -> Vec<Target> {
+    // A free cast searches each form with a local target prefix. Color
+    // readers consult the game's announcement, which has no chosen half yet.
+    #[cfg(feature = "eternal-fixtures")]
+    if matches!(pending.mode_chosen, Some(0 | 1))
+        && state.engine.pending_cast.as_ref().is_some_and(|live| {
+            let source = live.source_contract;
+            live.mode_chosen.is_none()
+                && live.spell == pending.spell
+                && live.controller == pending.controller
+                && source == pending.source_contract
+                && source.controller == live.controller
+                && source.zone == Zone::Stack
+                && source.spell_copy_origin.is_none()
+                && targeting_source_for_object(state, live.spell)
+                    .is_some_and(|s| live_fire_ice_source(state, &s))
+                && source == StackSourceContractV4::capture(state, live.spell, source.cast_method)
+        })
+    {
+        let mut preview = state.clone();
+        preview.engine.pending_cast.as_mut().unwrap().mode_chosen = pending.mode_chosen;
+        return cast_target_choices(def, pending, spec, &preview).0;
+    }
     cast_target_choices(def, pending, spec, state).0
 }
 
@@ -17974,14 +18024,16 @@ fn pending_cast_form_timing_ok(
         || sorcery_timing
 }
 
-/// Whether `def` has a second spell form (Adventure, Split right half, or Omen;
-/// never Bestow or Overload, which are alternative costs that cannot combine
-/// with escape per CR 118.9a) that Underworld Breach can escape.
+/// An Adventure, split right half or Omen has its own printed mana cost.
+/// Bestow and overload are alternative costs (CR 118.9a).
+fn has_printed_second_form(def: &card_def::CardDef) -> bool {
+    supported_omen(def).is_some()
+        || (supported_adventure(def).is_some()
+            && !crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name))
+}
+
 pub(crate) fn escape_supports_second_form_v1(def: &card_def::CardDef) -> bool {
-    cfg!(feature = "eternal-fixtures")
-        && (supported_omen(def).is_some()
-            || (supported_adventure(def).is_some()
-                && !crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name)))
+    cfg!(feature = "eternal-fixtures") && has_printed_second_form(def)
 }
 
 fn pending_escape_allows_second_form(
@@ -18154,11 +18206,12 @@ fn viable_pending_spell_forms(
             });
             let mut selected = pending.clone();
             selected.mode_chosen = Some(form);
-            if target_prefix_can_complete_for_controller_and_source(
+            if spell_form_targets_can_complete(
                 spec,
                 &pending.targets_chosen,
                 pending.controller,
                 source,
+                form,
                 state,
             ) && resolution_cast_v1::form_allowed(state, pending.spell, method)
                 && muldrotha_v1::form_allowed(state, pending, method)
@@ -18267,11 +18320,14 @@ fn payable_pending_spell_modes(
 }
 
 /// Both an explicit choice and a forced singleton commit to the same
-/// payment. Tapping for a library spell uses the independent mana permission.
-fn select_pending_cast_mode(state: &mut GameState, mode: CastMode) {
+/// payment. Only a printed tap payment switches to the mana permission.
+fn select_pending_cast_mode(state: &mut GameState, def: &card_def::CardDef, mode: CastMode) {
     let pending = state.engine.pending_cast.as_mut().expect("pending cast");
     pending.cast_mode = Some(mode);
-    if mode == CastMode::Alternative && pending.origin_zone == Zone::Library {
+    if mode == CastMode::Alternative
+        && pending.origin_zone == Zone::Library
+        && printed_tap_payment(def)
+    {
         let (spell, player) = (pending.spell, pending.controller);
         crate::eternal_e5a_v1::permissions::clear_library_citadel_cast(state, spell, player);
     }
@@ -18283,10 +18339,13 @@ fn payable_cast_modes(
     state: &GameState,
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Vec<CastMode> {
-    if crate::eternal_legacy_e8a_v1::graveyard_life_choice(
+    if crate::eternal_legacy_e8a_v1::independent_life_choice(
         def,
+        pending.spell,
         pending.origin_zone,
         pending.source_contract.cast_method,
+        pending.controller,
+        state,
     ) {
         return [CastMode::Normal, CastMode::Alternative]
             .into_iter()
@@ -18634,21 +18693,28 @@ fn kicker_min_x(def: &card_def::CardDef, kicked: bool) -> u16 {
 /// clears Citadel's life-payment alternative cost (CR 118.9a) and re-seeds X
 /// so Bestow pays its own mana cost.
 fn select_pending_spell_mode(state: &mut GameState, mode: u8) {
-    let Some((spell, controller, origin_zone, kicked, card_def)) =
-        state.engine.pending_cast.as_ref().map(|pending| {
-            (
-                pending.spell,
-                pending.controller,
-                pending.origin_zone,
-                pending.kicked == Some(true),
-                state.objects.get(pending.spell).card_def,
-            )
-        })
-    else {
+    let Some(pending) = state.engine.pending_cast.as_mut() else {
         return;
     };
-    let def = &card_def::CARD_DEFS[usize::from(card_def)];
-    state.engine.pending_cast.as_mut().unwrap().mode_chosen = Some(mode);
+    let spell = pending.spell;
+    let controller = pending.controller;
+    let origin_zone = pending.origin_zone;
+    let kicked = pending.kicked == Some(true);
+    let def = &card_def::CARD_DEFS[usize::from(state.objects.get(spell).card_def)];
+    pending.mode_chosen = Some(mode);
+    if cfg!(feature = "eternal-fixtures")
+        && mode == 1
+        && origin_zone == Zone::Hand
+        && pending.hand_free_cast_v1.is_some()
+        && has_printed_second_form(def)
+    {
+        // Only the creature can rely on Aluren's flash timing. An instant
+        // Adventure can pay normally, or use Omniscience if available.
+        let free =
+            crate::eternal_cards_v1::e3::free_hand_cast_selected(state, spell, controller, mode);
+        let pending = state.engine.pending_cast.as_mut().unwrap();
+        pending.hand_free_cast_v1 = free.then_some(HandFreeCastV1::Undecided);
+    }
     if cfg!(feature = "eternal-fixtures")
         && mode == 1
         && origin_zone == Zone::Library
@@ -18685,6 +18751,7 @@ fn set_hand_free_cast(state: &mut GameState, choice: HandFreeCastV1) {
 fn free_cast_projection_quote(
     def: &card_def::CardDef,
     pending: &PendingCast,
+    method: CastMethodV4,
     kicked: bool,
     state: &GameState,
     meter: &crate::step_bound_v1::PreviewMeterV1,
@@ -18697,20 +18764,20 @@ fn free_cast_projection_quote(
         &projected,
     ))
     .max(kicker_min_x(def, kicked));
-    pending_cast_offer_metered_v1(
-        def,
-        pending,
-        CastMethodV4::Normal,
-        kicked,
-        x,
-        &projected,
-        meter,
-    )
-    .is_some()
+    pending_cast_offer_metered_v1(def, pending, method, kicked, x, &projected, meter).is_some()
 }
 
-/// Whether the hand card `id` can be cast without paying its mana cost
-/// under Omniscience or Aluren in any of its printed forms.
+fn hand_free_cast_preview(state: &GameState, id: ObjectId, player: PlayerId) -> Option<GameState> {
+    if !crate::eternal_cards_v1::e3::hand_free_permission_any_form(state, id, player) {
+        return None;
+    }
+    let mut projected = state.clone();
+    crate::eternal_cards_v1::e3::set_free_quote(&mut projected, Some(id));
+    Some(projected)
+}
+
+/// Check the ordinary spell's modes. A second spell form has its own
+/// timing, targets and price, checked separately at priority.
 fn hand_free_cast_quote_ok(
     def: &card_def::CardDef,
     id: ObjectId,
@@ -18718,11 +18785,9 @@ fn hand_free_cast_quote_ok(
     state: &GameState,
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> bool {
-    if !crate::eternal_cards_v1::e3::hand_free_permission_any_form(state, id, player) {
+    let Some(projected) = hand_free_cast_preview(state, id, player) else {
         return false;
-    }
-    let mut projected = state.clone();
-    crate::eternal_cards_v1::e3::set_free_quote(&mut projected, Some(id));
+    };
     if normal_cast_cost_depends_on_targets(def) {
         return cast_target_prefix_is_payable(
             def,
@@ -19328,11 +19393,12 @@ fn is_castable_with_cost_grant(
                     return false;
                 };
                 cast_form_timing_ok(types, Keywords::NONE, player, state)
-                    && target_prefix_can_complete_for_controller_and_source(
+                    && spell_form_targets_can_complete(
                         target_spec,
                         &[],
                         player,
                         targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
+                        1,
                         state,
                     )
                     && spell_costs_v1::selected_spell_offer_with_grant_v1(
@@ -19606,6 +19672,39 @@ fn is_castable_with_cost_grant(
                 && (main_timing_ok || aluren_timing || sneak_timing)
                 && ((paid_or_free() && !viable_modes().is_empty())
                     || (main_timing_ok && kicked_ok()));
+            let second_form_payable = || {
+                let zone = state.objects.get(id).zone;
+                let payable = |game: &GameState| {
+                    spell_costs_v1::selected_spell_offer_with_grant_v1(
+                        def,
+                        id,
+                        zone,
+                        CastMethodV4::Omen,
+                        false,
+                        1,
+                        0,
+                        &[],
+                        &[],
+                        player,
+                        game,
+                        &[],
+                        grant,
+                        meter,
+                    )
+                    .is_some()
+                };
+                payable(state)
+                    || (!meter.crossed()
+                        && cfg!(feature = "eternal-fixtures")
+                        && zone == Zone::Hand
+                        && grant.is_none()
+                        && has_printed_second_form(def)
+                        && hand_free_cast_preview(state, id, player).is_some_and(|preview| {
+                            crate::eternal_cards_v1::e3::free_hand_cast_selected(
+                                &preview, id, player, 1,
+                            ) && payable(&preview)
+                        }))
+            };
             let omen_ok = || {
                 !meter.crossed()
                     && supported_omen(def).is_some_and(|omen| {
@@ -19618,23 +19717,7 @@ fn is_castable_with_cost_grant(
                                 targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
                                 state,
                             )
-                            && spell_costs_v1::selected_spell_offer_with_grant_v1(
-                                def,
-                                id,
-                                state.objects.get(id).zone,
-                                CastMethodV4::Omen,
-                                false,
-                                1,
-                                0,
-                                &[],
-                                &[],
-                                player,
-                                state,
-                                &[],
-                                grant,
-                                meter,
-                            )
-                            .is_some()
+                            && second_form_payable()
                     })
             };
             let bestow_ok = || {
@@ -19717,30 +19800,15 @@ fn is_castable_with_cost_grant(
                                         state, player, id,
                                     )))))
                         && cast_form_timing_ok(adventure.types, Keywords::NONE, player, state)
-                        && target_prefix_can_complete_for_controller_and_source(
+                        && spell_form_targets_can_complete(
                             adventure.target_spec,
                             &[],
                             player,
                             targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
-                            state,
-                        )
-                        && spell_costs_v1::selected_spell_offer_with_grant_v1(
-                            def,
-                            id,
-                            state.objects.get(id).zone,
-                            CastMethodV4::Omen,
-                            false,
                             1,
-                            0,
-                            &[],
-                            &[],
-                            player,
                             state,
-                            &[],
-                            grant,
-                            meter,
                         )
-                        .is_some()
+                        && second_form_payable()
                     })
             };
             main_ok || omen_ok() || bestow_ok() || adventure_ok()
@@ -23710,6 +23778,11 @@ pub(crate) fn finalized_cast_method(
                 pending.origin_zone,
                 staged_method,
             )
+            && !crate::eternal_legacy_e8a_v1::bitter_triumph_from_library(
+                def,
+                pending.origin_zone,
+                staged_method,
+            )
         {
             CastMethodV4::Alternative
         } else {
@@ -26094,6 +26167,23 @@ pub(crate) fn validate_pending_cast_metered(
             pending.controller,
             pending.spell,
         );
+    let library_triumph =
+        crate::eternal_legacy_e8a_v1::bitter_triumph_from_library(def, pending.origin_zone, method);
+    let citadel_choice = library_triumph && citadel_cast;
+    if library_triumph
+        && crate::eternal_e5a_v1::permissions::library_cast_payment(
+            state,
+            pending.controller,
+            pending.spell,
+        ) != Some(citadel_cast)
+    {
+        return Err("Bitter Triumph's library payment disagrees with its permission".into());
+    }
+    if citadel_choice
+        && pending_cast_quote_metered_v1(def, pending, method, false, 0, state, meter).is_none()
+    {
+        return Err("Bitter Triumph's additional cost and Citadel payment are not payable".into());
+    }
     let has_cast_mode_choice = def.alt_cost.is_some()
         && crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_none()
         && (!citadel_cast || library_tap)
@@ -26102,13 +26192,15 @@ pub(crate) fn validate_pending_cast_metered(
             || crate::standard_cards_v1::room_cast_mana_value(def, CastMethodV4::Alternative)
                 .is_some());
     if pending.origin_zone == Zone::Library
+        && !citadel_choice
         && ((!has_cast_mode_choice && pending.cast_mode != Some(CastMode::Normal))
             || (pending.cast_mode == Some(CastMode::Alternative) && (citadel_cast || !library_tap)))
     {
         return Err("library cast lacks a matching tap payment permission".into());
     }
+    let independent_choice = graveyard_choice || citadel_choice;
     let seeded_cast_mode =
-        if (method == CastMethodV4::Normal && has_cast_mode_choice) || graveyard_choice {
+        if (method == CastMethodV4::Normal && has_cast_mode_choice) || independent_choice {
             None
         } else {
             Some(CastMode::Normal)
@@ -26124,9 +26216,8 @@ pub(crate) fn validate_pending_cast_metered(
         pending.optional_additional_cost_paid.is_none()
     } && pending.optional_additional_cost_chosen.is_empty()
         && !pending.optional_additional_cost_selection_finished;
-    // Earlier snapshots preselected discard for a flashback or escape.
-    let old_discard_seed = graveyard_choice
-        && method != CastMethodV4::Normal
+    // Earlier snapshots preselected discard for flashback, escape or Citadel.
+    let old_discard_seed = (citadel_choice || (graveyard_choice && method != CastMethodV4::Normal))
         && pending.cast_mode == Some(CastMode::Normal);
     let later_fields_are_seeded = |require_seeded_cast_mode: bool| {
         (!require_seeded_cast_mode || pending.cast_mode == seeded_cast_mode || old_discard_seed)
@@ -26173,7 +26264,7 @@ pub(crate) fn validate_pending_cast_metered(
         return Err("pending cast advanced past incomplete targeting".to_string());
     }
     if (method == CastMethodV4::Normal && has_cast_mode_choice
-        || graveyard_choice && pending.cast_mode == Some(CastMode::Alternative))
+        || independent_choice && pending.cast_mode == Some(CastMode::Alternative))
         && pending.cast_mode.is_some()
         && (pending.kicked.is_none()
             || pending.mode_chosen.is_none()
@@ -26671,7 +26762,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             abort_cast(state, pending, cast_method);
             return None;
         };
-        select_pending_cast_mode(state, mode);
+        select_pending_cast_mode(state, def, mode);
         return drain_pending_cast_or_decide(state);
     }
     if pending.cast_mode == Some(CastMode::Normal)
@@ -26680,6 +26771,14 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         let kicked = pending.kicked == Some(true);
         let overload = pending.mode_chosen == Some(1)
             && crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name);
+        let method = if cfg!(feature = "eternal-fixtures")
+            && pending.mode_chosen == Some(1)
+            && has_printed_second_form(def)
+        {
+            CastMethodV4::Omen
+        } else {
+            CastMethodV4::Normal
+        };
         let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
         let pay = if overload {
             pending_cast_quote_metered_v1(
@@ -26695,7 +26794,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         } else {
             let mut paying = pending.clone();
             paying.hand_free_cast_v1 = Some(HandFreeCastV1::PayManaCost);
-            free_cast_projection_quote(def, &paying, kicked, state, &meter)
+            free_cast_projection_quote(def, &paying, method, kicked, state, &meter)
         };
         let free = !overload
             && !meter.crossed()
@@ -26704,7 +26803,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             && pending_cast_quote_metered_v1(
                 def,
                 &pending,
-                CastMethodV4::Normal,
+                method,
                 kicked,
                 kicker_min_x(def, kicked),
                 state,
@@ -30286,7 +30385,16 @@ fn validated_stack_item_target_spec_inner(
     state: &GameState,
     require_publication: bool,
 ) -> Result<Option<TargetSpec>, String> {
-    validate_spell_stack_source_inner(state, item, require_publication)?;
+    validated_stack_item_target_spec_with_denial(item, state, require_publication, None)
+}
+
+fn validated_stack_item_target_spec_with_denial(
+    item: &StackItem,
+    state: &GameState,
+    require_publication: bool,
+    denial: Option<ResolvingDenial<'_>>,
+) -> Result<Option<TargetSpec>, String> {
+    validate_spell_stack_source_inner(state, item, require_publication, None)?;
     crate::lathril_receipts_v1::validate_live(state, item)?;
     if crate::event::lathril_item_selected_v1(state, item) {
         crate::event::validate_published_lathril_v1(state, item)?;
@@ -30298,7 +30406,14 @@ fn validated_stack_item_target_spec_inner(
     crate::ajani_full_v42::lifecycle::validate_item(state, item)?;
     crate::krenko_v1::validate_item(state, item)?;
     crate::fishing_pole_v39::lifecycle::validate_item(state, item)?;
-    validated_stack_item_target_metadata(item, state, true, require_publication)
+    let resolving_denial = denial.and_then(|paid| paid.reciprocal_row(state, item));
+    validated_stack_item_target_metadata_with_denial(
+        item,
+        state,
+        true,
+        require_publication,
+        resolving_denial,
+    )
 }
 
 /// Pure metadata portion shared by the private prospective placement probe.
@@ -30308,6 +30423,22 @@ fn validated_stack_item_target_metadata(
     state: &GameState,
     require_publication: bool,
     require_targeting_events: bool,
+) -> Result<Option<TargetSpec>, String> {
+    validated_stack_item_target_metadata_with_denial(
+        item,
+        state,
+        require_publication,
+        require_targeting_events,
+        None,
+    )
+}
+
+fn validated_stack_item_target_metadata_with_denial(
+    item: &StackItem,
+    state: &GameState,
+    require_publication: bool,
+    require_targeting_events: bool,
+    resolving_denial: Option<&StackItem>,
 ) -> Result<Option<TargetSpec>, String> {
     if !item.v4.full_text_activation_v1.is_empty() && item.kind != StackItemKind::ActivatedAbility {
         return Err("full-text producer belongs only to an activated ability".into());
@@ -30783,7 +30914,8 @@ fn validated_stack_item_target_metadata(
             if live.zone_change_count != zone_change_count {
                 continue;
             }
-            let mut matches = state.stack.iter().filter(|candidate| {
+            let members = state.stack.iter().chain(resolving_denial);
+            let mut matches = members.filter(|candidate| {
                 candidate.kind == StackItemKind::Spell
                     && candidate.source == object
                     && candidate.v4.source_contract.is_some_and(|source_contract| {
@@ -30798,9 +30930,10 @@ fn validated_stack_item_target_metadata(
                 if matches.next().is_some() {
                     return Err("stack target contract names duplicate stack items".to_string());
                 }
-                validate_spell_stack_source(state, target_item).map_err(|error| {
-                    format!("targeted spell has invalid source provenance: {error}")
-                })?;
+                validate_spell_stack_source_inner(state, target_item, true, resolving_denial)
+                    .map_err(|error| {
+                        format!("targeted spell has invalid source provenance: {error}")
+                    })?;
             } else {
                 // A later incarnation is an ordinary stale target. A ceased
                 // virtual copy deliberately retains its final Stack marker
@@ -31408,13 +31541,34 @@ pub(crate) fn counter_stack_item_by_id_to_zone(
     stack_item_id: StackItemId,
     counter_zone: Zone,
 ) -> Result<Option<StackItem>, crate::step_bound_v1::StopV1> {
+    counter_stack_item_metered(state, stack_item_id, counter_zone, None)
+}
+
+pub(crate) fn counter_paid_denial_target(
+    state: &mut GameState,
+    stack_item_id: StackItemId,
+    denial: ResolvingDenial<'_>,
+) -> Result<Option<StackItem>, StopV1> {
+    counter_stack_item_metered(state, stack_item_id, Zone::Graveyard, Some(denial))
+}
+
+fn counter_stack_item_metered(
+    state: &mut GameState,
+    stack_item_id: StackItemId,
+    counter_zone: Zone,
+    denial: Option<ResolvingDenial<'_>>,
+) -> Result<Option<StackItem>, StopV1> {
     crate::step_bound_v1::crossed_v1(state)?;
     // Round 23 (audit finding 16): a string-bearing refusal is classified
     // before the outer meter check.
     let countered =
-        counter_stack_item_in_zone(state, stack_item_id, counter_zone).map_err(|stop| match stop {
-            StopV1::Refused(refusal) => crate::step_bound_v1::classify_refusal_v1(state, refusal),
-            crossed => crossed,
+        counter_stack_item_in_zone(state, stack_item_id, counter_zone, denial).map_err(|stop| {
+            match stop {
+                StopV1::Refused(refusal) => {
+                    crate::step_bound_v1::classify_refusal_v1(state, refusal)
+                }
+                crossed => crossed,
+            }
         });
     crate::step_bound_v1::crossed_v1(state)?;
     countered
@@ -31424,6 +31578,7 @@ fn counter_stack_item_in_zone(
     state: &mut GameState,
     stack_item_id: StackItemId,
     counter_zone: Zone,
+    denial: Option<ResolvingDenial<'_>>,
 ) -> Result<Option<StackItem>, crate::step_bound_v1::StopV1> {
     // Its enclosing replays are work of this interval.
     crate::step_bound_v1::validate_metered_v1(state, crate::drake_hatcher_v1::custody::validate)?;
@@ -31470,7 +31625,7 @@ fn counter_stack_item_in_zone(
         crate::vampire_gourmand_dispatch_v2::acquire_counter(state, &item)?;
     let fixed_removal_owner = crate::fixed_source_damage_v3::acquire_removal(state, &item)?;
     effect::frenzied_goblin_resolution_v1::preflight_unstarted_removal(state, &item)?;
-    validated_stack_item_target_spec(&item, state)?;
+    validated_stack_item_target_spec_with_denial(&item, state, true, denial)?;
     if item.kind == StackItemKind::Spell
         && (card_def::CARD_DEFS[state.objects.get(item.source).card_def as usize]
             .spell_cannot_be_countered
@@ -34956,6 +35111,14 @@ fn bestow_host_counter_bonus(state: &GameState, host: ObjectId) -> i128 {
 /// Effective card-type query for one live object face. Nonbattlefield cards
 /// are always front-face objects because every zone change resets the face.
 pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> bool {
+    // Unable to Scream adds both types, including to a face-down host,
+    // only while no later layer 4 setter has replaced them.
+    #[cfg(feature = "eternal-fixtures")]
+    if matches!(card_type, CardType::Artifact | CardType::Creature)
+        && crate::eternal_sideboard_s1e_v1::scream_type_timestamp(state, id).is_some()
+    {
+        return true;
+    }
     if let Some(timestamp) = crate::continuous_characteristics_v1::land_type_timestamp(state, id) {
         #[cfg(feature = "eternal-fixtures")]
         let overridden_by_swift_reconfig =
@@ -34995,18 +35158,6 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
     // type-setting effect applies (wave S1f).
     #[cfg(feature = "eternal-fixtures")]
     if card_type == CardType::Artifact && crate::eternal_sideboard_s1f_v1::adds_artifact(state, id)
-    {
-        return true;
-    }
-    // Unable to Scream: "is a Toy artifact creature ... in addition to its
-    // other types", a face-down host included (wave S1e), unless a later
-    // Swift Reconfiguration removes Creature.
-    #[cfg(feature = "eternal-fixtures")]
-    if matches!(card_type, CardType::Artifact | CardType::Creature)
-        && crate::eternal_sideboard_s1e_v1::scream_timestamp(state, id).is_some_and(|scream_ts| {
-            crate::eternal_cube_c9b_v1::swift_reconfiguration_timestamp(state, id)
-                .is_none_or(|sr_ts| scream_ts > sr_ts)
-        })
     {
         return true;
     }
@@ -35136,55 +35287,100 @@ pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> 
     })
 }
 
-/// Effective W/U/B/R/G/C mask already materialized on the object's current
-/// incarnation. Missing objects fail closed as colorless.
+/// The latest layer 5 setting on this battlefield incarnation, before Lattice
+/// and Painter. Keep the mask and timestamp together even for a colorless Moon.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn battlefield_color_setting(state: &GameState, id: ObjectId) -> Option<(u8, u64)> {
+    use crate::continuous_characteristics_v1 as characteristics;
+
+    let object = state.objects.try_get(id)?;
+    if object.zone != Zone::Battlefield {
+        return None;
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    let mongrel = crate::eternal_premodern_p1a_v1::statics::color_override_timed(state, id)
+        .and_then(|(mask, timestamp)| timestamp.map(|ts| (mask, ts)));
+    // The Elk sets green even over face-down layer 1 characteristics.
+    #[cfg(feature = "eternal-fixtures")]
+    let elk = crate::eternal_e5a_v1::statics::elk_timestamp(state, id)
+        .map(|timestamp| (card_def::mana_color_mask(ManaColor::G), timestamp));
+    let moon = characteristics::land_override_timestamp(state, id).map(|timestamp| (0, timestamp));
+    let aura = characteristics::creature_override(state, id)
+        .map(|(aura, timestamp)| (card_def::mana_colors_mask(aura.colors), timestamp));
+    let upgrade = object
+        .v4
+        .creature_upgrade
+        .as_ref()
+        .and_then(|upgrade| upgrade.color);
+    // SurgeBlue may also be a granted ability. The black Zombie copy exception
+    // stored in this field belongs to layer 1 and cannot overwrite Painter.
+    #[cfg(feature = "eternal-fixtures")]
+    let upgrade = upgrade.filter(|&(mask, _)| mask == card_def::mana_color_mask(ManaColor::U));
+    let animation = characteristics::animation_color_setting(state, id);
+    let settings = [moon, aura, upgrade, animation].into_iter();
+    #[cfg(feature = "eternal-fixtures")]
+    let settings = [mongrel, elk].into_iter().chain(settings);
+    settings.flatten().max_by_key(|&(_, timestamp)| timestamp)
+}
+
+/// Effective W/U/B/R/G/C mask on the object's current incarnation.
 pub fn object_color_mask(state: &GameState, id: ObjectId) -> u8 {
-    // Painter's Servant: "All cards that aren't on the battlefield, spells,
-    // and permanents are the chosen color in addition to their other
-    // colors." (eternal wave E9a)
+    #[cfg(all(
+        feature = "standard-magezero-fixtures",
+        not(feature = "eternal-fixtures")
+    ))]
+    if let Some((mask, _)) = battlefield_color_setting(state, id) {
+        return mask;
+    }
     #[cfg(feature = "eternal-fixtures")]
     {
-        // A later color-setting effect (Wild Mongrel) overwrites an earlier
-        // Painter's addition (613.7).
-        let setter = crate::eternal_premodern_p1a_v1::statics::color_override_timed(state, id)
-            .and_then(|(_, timestamp)| timestamp);
-        // Mycosynth Lattice: "All cards that aren't on the battlefield,
-        // spells, and permanents are colorless", unless a later setting
-        // overwrites it; a later Painter's Servant still adds its color
-        // (wave S1f).
+        let setting = battlefield_color_setting(state, id);
+        let setter = setting.map(|(_, timestamp)| timestamp);
+        // A later setting overwrites Lattice and all earlier Painter additions.
         if let Some(lattice) =
             crate::eternal_sideboard_s1f_v1::colorless_timestamp(state, id, setter)
         {
             return crate::eternal_legacy_e9a_v1::statics::painter_mask_after(state, Some(lattice));
         }
-        let painted = crate::eternal_legacy_e9a_v1::statics::painter_mask_after(state, setter);
-        if painted != 0 {
-            return unpainted_object_color_mask(state, id) | painted;
-        }
+        let mask = setting
+            .map(|(mask, _)| mask)
+            .unwrap_or_else(|| unpainted_object_color_mask(state, id));
+        mask | crate::eternal_legacy_e9a_v1::statics::painter_mask_after(state, setter)
     }
+    #[cfg(not(feature = "eternal-fixtures"))]
     unpainted_object_color_mask(state, id)
 }
 
 fn unpainted_object_color_mask(state: &GameState, id: ObjectId) -> u8 {
+    #[cfg(not(feature = "standard-magezero-fixtures"))]
     if crate::continuous_characteristics_v1::land_colorless(state, id) {
         return 0;
     }
-    // Wild Mongrel's chosen color; a split card's half on the stack
-    // (eternal wave P1a); modal DFC back-face cast (Vintage Cube wave C8a).
+    // A split half or a modal DFC back face on the stack has its own colors.
     #[cfg(feature = "eternal-fixtures")]
     if let Some(mask) = crate::eternal_premodern_p1a_v1::statics::color_override(state, id)
         .or_else(|| crate::eternal_cube_c8a_v1::color_override(state, id))
     {
         return mask;
     }
-    if let Some(object) = state.objects.try_get(id) {
-        if object.zone == Zone::Stack
-            && object
-                .v4
-                .spell_cast_origin
-                .and_then(|origin| origin.finalized_method)
-                == Some(CastMethodV4::Omen)
-        {
+    if let Some(object) = state.objects.try_get(id).filter(|o| o.zone == Zone::Stack) {
+        let is_omen = match object.v4.spell_cast_origin {
+            Some(origin) => origin.finalized_method == Some(CastMethodV4::Omen),
+            #[cfg(feature = "standard-magezero-fixtures")]
+            None if object.spell_copy_origin.is_some() => {
+                // A ceased copy keeps Zone::Stack. Only its own live spell carries the form.
+                let source = StackSourceContractV4::capture(state, id, CastMethodV4::Omen);
+                state.stack.iter().any(|item| {
+                    item.kind == StackItemKind::Spell
+                        && item.source == id
+                        && item.is_copy
+                        && item.v4.cast_method == Some(CastMethodV4::Omen)
+                        && item.v4.source_contract == Some(source)
+                })
+            }
+            None => false,
+        };
+        if is_omen {
             let definition = &card_def::CARD_DEFS[object.card_def as usize];
             let cost = supported_adventure(definition)
                 .map(|adventure| adventure.cost)
@@ -35211,6 +35407,7 @@ fn unpainted_object_color_mask(state: &GameState, id: ObjectId) -> u8 {
     if let Some(color) = crate::standard_creatures_v1::color(state, id) {
         return color;
     }
+    #[cfg(not(feature = "standard-magezero-fixtures"))]
     if let Some((characteristics, _)) =
         crate::continuous_characteristics_v1::creature_override(state, id)
     {
@@ -35218,6 +35415,7 @@ fn unpainted_object_color_mask(state: &GameState, id: ObjectId) -> u8 {
     }
     // An animation with listed colors sets them; one without leaves the
     // object's colors unchanged (XMage only sets a colored token's color).
+    #[cfg(not(feature = "standard-magezero-fixtures"))]
     if let Some((animation, timestamp)) = crate::continuous_characteristics_v1::animation(state, id)
     {
         if let Some(mask) = crate::continuous_characteristics_v1::animation_color_mask(
@@ -37184,8 +37382,15 @@ fn effective_subtype_ids_inner(
             }
         }
     }
-    if let Some((animation, _)) = crate::continuous_characteristics_v1::animation(state, id) {
-        subtype_ids.extend(animation.subtypes.iter().map(|subtype| subtype.stable_id()));
+    if let Some((animation, timestamp)) = crate::continuous_characteristics_v1::animation(state, id)
+    {
+        // A later subtype replacement (including Swift or Oko) supersedes
+        // this grant even if Crew subsequently restores the creature type.
+        if !cfg!(feature = "eternal-fixtures")
+            || replacement_timestamp.is_none_or(|replacement| timestamp > replacement)
+        {
+            subtype_ids.extend(animation.subtypes.iter().map(|subtype| subtype.stable_id()));
+        }
     }
     if let Some((_, subtype)) = live_plus_one_counter_characteristics(state, id) {
         if object_has_type(state, id, CardType::Creature) {
@@ -37244,8 +37449,10 @@ fn effective_subtype_ids_inner(
     }
     // Unable to Scream: "is a Toy artifact creature" (eternal wave S1e).
     #[cfg(feature = "eternal-fixtures")]
-    if crate::eternal_sideboard_s1e_v1::is_toy(state, id) {
-        subtype_ids.push(card_def::Subtype::Toy.stable_id());
+    if let Some(timestamp) = crate::eternal_sideboard_s1e_v1::scream_type_timestamp(state, id) {
+        if replacement_timestamp.is_none_or(|replacement| timestamp > replacement) {
+            subtype_ids.push(card_def::Subtype::Toy.stable_id());
+        }
     }
     // Ghost Vacuum: "Each of them is a 1/1 Spirit in addition to its other
     // types" (eternal wave S1g), a creature type while it is a creature
@@ -39200,7 +39407,7 @@ pub(crate) fn step_without_linked_aura_v1(
                     "a cast-mode action requires a currently offered payable mode".to_string(),
                 );
             }
-            select_pending_cast_mode(state, mode);
+            select_pending_cast_mode(state, def, mode);
             Ok(())
         }
         Action::ChooseKicker(kicked) => {
@@ -43247,24 +43454,28 @@ fn materialize_begin_cast_with_quote_v1(
     });
     let free_room_door_choice = without_mana_cost
         && crate::standard_cards_v1::room_cast_mana_value(def, CastMethodV4::Alternative).is_some();
-    let cast_mode =
-        if crate::eternal_legacy_e8a_v1::graveyard_life_choice(def, origin_zone, cast_method) {
-            None
-        } else if (without_mana_cost && !free_room_door_choice)
-            || (citadel_cast
-                && !crate::eternal_e5a_v1::permissions::library_tap_allowed(
-                    state, player, spell_id,
-                ))
-            || airbent_cast
-            || hand_free_cast_v1 == Some(HandFreeCastV1::WithoutManaCost)
-            || cast_method != CastMethodV4::Normal
-            || crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_some()
-            || def.alt_cost.is_none()
-        {
-            Some(CastMode::Normal)
-        } else {
-            None
-        };
+    let cast_mode = if crate::eternal_legacy_e8a_v1::independent_life_choice(
+        def,
+        spell_id,
+        origin_zone,
+        cast_method,
+        player,
+        state,
+    ) {
+        None
+    } else if (without_mana_cost && !free_room_door_choice)
+        || (citadel_cast
+            && !crate::eternal_e5a_v1::permissions::library_tap_allowed(state, player, spell_id))
+        || airbent_cast
+        || hand_free_cast_v1 == Some(HandFreeCastV1::WithoutManaCost)
+        || cast_method != CastMethodV4::Normal
+        || crate::eternal_pauper_pf1c_v1::beam_me_up_cost(def).is_some()
+        || def.alt_cost.is_none()
+    {
+        Some(CastMode::Normal)
+    } else {
+        None
+    };
     let additional_cost_discarded = if def.additional_cost.is_none() {
         Some(vec![])
     } else {

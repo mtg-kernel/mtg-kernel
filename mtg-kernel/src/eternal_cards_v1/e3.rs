@@ -439,6 +439,13 @@ pub struct E3ChoiceV1 {
 }
 
 impl E3ChoiceV1 {
+    pub(crate) fn is_ugin_search(&self) -> bool {
+        matches!(
+            self.kind,
+            E3ChoiceKindV1::E5aV1(crate::eternal_e5a_v1::E5aChoiceV1::UginSearchV1)
+        )
+    }
+
     pub(crate) fn is_extraction_search(&self) -> bool {
         #[cfg(feature = "popular-202612-fixtures")]
         if matches!(

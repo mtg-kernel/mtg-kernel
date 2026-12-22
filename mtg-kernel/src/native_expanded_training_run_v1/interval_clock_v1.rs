@@ -367,6 +367,137 @@ mod tests {
     }
 
     #[test]
+    fn issue1342_cube_one_update_clock_preserves_the_short_t9_record() {
+        // fresh_run would admit a plan the length of the observer.
+        let mut script = Script::new(T9_THROUGH_UPDATES_V1);
+        script.clock.plan_v1(true, 1);
+        script.dispatch(0, 3 * MS);
+        script.published(0, 13 * MS);
+        let record = script.finish(Ok(true), 18 * MS);
+        let interval = &record["interval"];
+        assert_eq!(record["schema"], INTERVAL_CLOCK_SCHEMA_V1);
+        assert_eq!(record["unit"], "ns");
+        assert_eq!(record["valid"], false);
+        assert_eq!(interval["through_updates"], 16);
+        assert!(interval["scope"]
+            .as_str()
+            .unwrap()
+            .contains("iterations/000015/complete.json"));
+        assert_eq!(interval["complete"], false);
+        assert!(interval["elapsed_ns"].is_null());
+        assert_eq!(interval["collect_dispatch_ns"], json!([0]));
+        assert_eq!(interval["published_ns"], json!([10 * MS]));
+        assert_eq!(interval["events_after_endpoint"], 0);
+        assert_eq!(interval["unlisted_reasons"], 0);
+        assert_eq!(
+            reasons(&record),
+            [
+                "the plan has 1 iterations, fewer than 16",
+                "published 1 of 16 updates",
+            ]
+        );
+        assert_eq!(record["outside_interval"]["setup_ns"], 3 * MS);
+        assert!(record["outside_interval"]["final_ns"].is_null());
+        assert_eq!(record["process"]["invocation_ns"], 18 * MS);
+        assert_eq!(
+            record["run"],
+            json!({"returned":"ok","complete":true,"error":null})
+        );
+    }
+
+    #[test]
+    fn issue1342_cube_one_update_clock_separates_the_pair_from_the_return() {
+        let setup = 3 * MS + 1;
+        let end = setup + 10 * MS;
+        let mut script = Script::fresh_run(1, 1, setup);
+        let record = script.finish(Ok(true), end + 5 * MS);
+        let interval = &record["interval"];
+        assert_eq!(record["valid"], true);
+        assert_eq!(interval["complete"], true);
+        assert_eq!(interval["through_updates"], 1);
+        assert!(interval["scope"]
+            .as_str()
+            .unwrap()
+            .contains("iterations/000000/complete.json"));
+        assert_eq!(interval["collect_dispatch_ns"], json!([0]));
+        assert_eq!(interval["published_ns"], json!([10 * MS]));
+        assert_eq!(interval["elapsed_ns"], 10 * MS);
+        assert_eq!(interval["events_after_endpoint"], 0);
+        assert!(reasons(&record).is_empty());
+        assert_eq!(interval["unlisted_reasons"], 0);
+        assert_eq!(record["outside_interval"]["setup_ns"], setup);
+        assert_eq!(record["outside_interval"]["final_ns"], 5 * MS);
+        assert_eq!(record["process"]["invocation_ns"], end + 5 * MS);
+
+        // Each generic record below has an endpoint. None suffices for Cube.
+        let partial = script.finish(Ok(false), end);
+        assert_eq!(partial["valid"], true);
+        assert_eq!(partial["run"]["complete"], false);
+        let failed = script.finish(Err("completion failed"), end + MS);
+        assert_eq!(failed["valid"], false);
+        assert_eq!(failed["interval"], *interval);
+        assert_eq!(
+            failed["run"],
+            json!({"returned":"error","complete":null,"error":"completion failed"})
+        );
+        script.dispatch(1, end + MS);
+        script.published(1, end + 2 * MS);
+        let extra = script.finish(Ok(true), end + 3 * MS);
+        assert_eq!(extra["valid"], true);
+        assert_eq!(extra["interval"]["events_after_endpoint"], 2);
+        assert_eq!(extra["interval"]["elapsed_ns"], 10 * MS);
+    }
+
+    #[test]
+    fn issue1342_cube_one_update_clock_refuses_prior_work_or_a_reused_clock() {
+        let mut missing = Script::new(1);
+        missing.dispatch(0, MS);
+        missing.published(0, 2 * MS);
+        assert_eq!(missing.finish(Ok(true), 3 * MS)["valid"], false);
+
+        let mut prior = Script::new(1);
+        prior.clock.plan_v1(false, 1);
+        let mut skipped = Script::fresh_run(1, 0, 0);
+        skipped.clock.completed_before_v1(0);
+        let mut restarted = Script::fresh_run(1, 0, 0);
+        restarted.clock.prior_attempts_v1(0);
+        for mut script in [prior, skipped, restarted] {
+            script.dispatch(0, MS);
+            script.published(0, 2 * MS);
+            let record = script.finish(Ok(true), 3 * MS);
+            assert_eq!(record["valid"], false);
+            assert!(record["interval"]["elapsed_ns"].is_null());
+            assert_eq!(reasons(&record).len(), 1);
+        }
+
+        let mut stale = Script::fresh_run(1, 1, 0);
+        stale.clock.plan_v1(true, 1);
+        let record = stale.finish(Ok(true), 11 * MS);
+        assert_eq!(record["valid"], false);
+        assert_eq!(reasons(&record), ["the plan was admitted twice"]);
+    }
+
+    #[test]
+    fn issue1342_cube_one_update_clock_needs_both_edges_in_order() {
+        let mut script = Script::fresh_run(1, 0, 0);
+        script.dispatch(0, 2 * MS);
+        let missing = script.finish(Err("update failed"), 3 * MS);
+        assert_eq!(missing["valid"], false);
+        assert!(missing["interval"]["elapsed_ns"].is_null());
+        assert_eq!(missing["interval"]["published_ns"], json!([]));
+        script.published(0, MS);
+        let reversed = script.finish(Ok(true), 3 * MS);
+        assert_eq!(reversed["valid"], false);
+        assert!(reversed["interval"]["elapsed_ns"].is_null());
+
+        let mut repeated = Script::fresh_run(1, 1, 0);
+        repeated.published(0, 11 * MS);
+        let extra = repeated.finish(Ok(true), 12 * MS);
+        assert_eq!(extra["interval"]["events_after_endpoint"], 1);
+        assert_eq!(extra["interval"]["published_ns"], json!([10 * MS]));
+    }
+
+    #[test]
     fn the_interval_is_first_dispatch_to_the_sixteenth_publication_in_integer_ns() {
         let setup = 3 * MS + 1;
         let script = Script::fresh_run(16, 16, setup);

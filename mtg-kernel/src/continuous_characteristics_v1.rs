@@ -196,29 +196,37 @@ pub(crate) fn land_override_source_timestamp(
         .then_some(source.v4.layer_timestamp.unwrap_or(0))
 }
 
-/// Witness sets only Creature in layer 4. Later Moon replaces that with only
+/// Witness and Oko set only Creature in layer 4. Later Moon replaces that with only
 /// Land; a later animation can subsequently add Creature/Artifact again.
 pub(crate) fn land_type_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
     let timestamp = land_override_timestamp(state, host)?;
+    #[cfg(feature = "eternal-fixtures")]
+    if crate::eternal_e5a_v1::statics::elk_timestamp(state, host).is_some_and(|elk| elk > timestamp)
+    {
+        return None;
+    }
     creature_override(state, host)
         .is_none_or(|(_, other)| timestamp > other)
         .then_some(timestamp)
 }
 
 pub(crate) fn land_colorless(state: &GameState, host: ObjectId) -> bool {
-    land_override_timestamp(state, host).is_some_and(|timestamp| {
-        creature_override(state, host).is_none_or(|(_, other)| timestamp > other)
-            && state
-                .objects
-                .get(host)
-                .v4
-                .creature_upgrade
-                .as_ref()
-                .and_then(|upgrade| upgrade.color)
-                .is_none_or(|(_, other)| timestamp > other)
-            && animation(state, host)
-                .is_none_or(|(a, other)| a.colors.is_empty() || timestamp > other)
-    })
+    land_type_timestamp(state, host)
+        .is_some_and(|timestamp| survives_creature_colors(state, host, timestamp))
+}
+
+/// Check a color setter against creature Auras, upgrades and animations.
+pub(crate) fn survives_creature_colors(state: &GameState, host: ObjectId, timestamp: u64) -> bool {
+    creature_override(state, host).is_none_or(|(_, other)| timestamp > other)
+        && state
+            .objects
+            .get(host)
+            .v4
+            .creature_upgrade
+            .as_ref()
+            .and_then(|upgrade| upgrade.color)
+            .is_none_or(|(_, other)| timestamp > other)
+        && animation(state, host).is_none_or(|(a, other)| a.colors.is_empty() || timestamp > other)
 }
 
 pub(crate) fn later_land_animation(state: &GameState, host: ObjectId, timestamp: u64) -> bool {
@@ -382,6 +390,29 @@ pub(crate) fn animation(
     state: &GameState,
     id: ObjectId,
 ) -> Option<(crate::card_def::AnimationDef, u64)> {
+    let candidates = animation_candidates(state, id)?;
+    if creature_override(state, id).is_some() {
+        return None;
+    }
+    candidates.max_by_key(|(_, timestamp)| *timestamp)
+}
+
+/// An animation without listed colors, such as Zoetic Glyph, leaves colors intact.
+/// Compare the latest actual setting with creature Auras in layer 5, since
+/// an activation already on the stack can resolve after an Aura attaches.
+#[cfg(feature = "standard-magezero-fixtures")]
+pub(crate) fn animation_color_setting(state: &GameState, id: ObjectId) -> Option<(u8, u64)> {
+    animation_candidates(state, id)?
+        .filter_map(|(animation, timestamp)| {
+            animation_color_mask(state, id, animation, timestamp).map(|mask| (mask, timestamp))
+        })
+        .max_by_key(|(_, timestamp)| *timestamp)
+}
+
+fn animation_candidates(
+    state: &GameState,
+    id: ObjectId,
+) -> Option<impl Iterator<Item = (crate::card_def::AnimationDef, u64)> + '_> {
     if !cfg!(any(
         feature = "standard-magezero-fixtures",
         feature = "limited-fdn-fixtures"
@@ -393,7 +424,7 @@ pub(crate) fn animation(
         return None;
     }
     let definition = CARD_DEFS.get(object.card_def as usize)?;
-    if !definition.is_executable() || creature_override(state, id).is_some() {
+    if !definition.is_executable() {
         return None;
     }
     let own = object
@@ -404,7 +435,7 @@ pub(crate) fn animation(
         object: id,
         zone_change_count: object.zone_change_count,
     });
-    let attached = object.attachments.iter().filter_map(|aura| {
+    let attached = object.attachments.iter().filter_map(move |aura| {
         let source = state.objects.try_get(*aura)?;
         if source.zone != Zone::Battlefield || source.v4.attached_to != host {
             return None;
@@ -418,9 +449,7 @@ pub(crate) fn animation(
         };
         Some((animation, source.v4.layer_timestamp.unwrap_or(0)))
     });
-    own.into_iter()
-        .chain(attached)
-        .max_by_key(|(_, timestamp)| *timestamp)
+    Some(own.into_iter().chain(attached))
 }
 
 /// Effective color mask of an active `CardDef::animation` at `timestamp`,

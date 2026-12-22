@@ -1,7 +1,9 @@
 //! MageZero Standard family G: creatures with triggered and static
 //! abilities, built for the five mono-color decks first.
 #![cfg(feature = "standard-magezero-fixtures")]
-use mtg_kernel::card_def::{card_id_by_name, CardCapability, Keywords, Subtype, CARD_DEFS};
+use mtg_kernel::card_def::{
+    card_id_by_name, CardCapability, Keywords, Subtype, TargetSpec, CARD_DEFS,
+};
 use mtg_kernel::effect::EffectBooleanChoicePurpose;
 use mtg_kernel::engine::{self, Action, CostKind, Decision};
 use mtg_kernel::event::{self, ProposedEvent};
@@ -9,6 +11,9 @@ use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::{ManaColor, Pip};
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 use mtg_kernel::trigger;
+
+#[path = "../common/color_targets_v1.rs"]
+mod color_targets_v1;
 
 /// Name, subtypes, power/toughness, keywords and trigger count.
 #[allow(clippy::type_complexity)]
@@ -2903,6 +2908,507 @@ fn cast_form(state: &mut GameState, spell: ObjectId, form: u8) {
         crate::issue_v1::step(state, Action::ChooseSpellMode(form)).unwrap();
     }
     settled(state);
+}
+
+fn blast_against_adventure_forms(blast_name: &str, spec: TargetSpec) {
+    use mtg_kernel::state::CastMethodV4::{Normal, Omen};
+    use ManaColor::{C, G, R, U, W};
+
+    // Exact mana leaves one payable form. The engine records an Adventure as Omen.
+    for caster in [PlayerId::P0, PlayerId::P1] {
+        let responder = caster.opponent();
+        for (card, printed, method, color, generic, destination) in [
+            ("Questing Druid", G, Omen, R, 1, Zone::Graveyard), // Seek the Beast
+            ("Questing Druid", G, Normal, G, 1, Zone::Battlefield),
+            ("Imodane's Recruiter", R, Omen, W, 4, Zone::Exile), // Train Troops
+            ("Imodane's Recruiter", R, Normal, R, 2, Zone::Graveyard),
+        ] {
+            let mut state = color_targets_v1::main_phase(caster);
+            let spell = put(&mut state, caster, card, Zone::Hand);
+            let blast = put(&mut state, responder, blast_name, Zone::Hand);
+            let library = state.players[caster.index()].library.clone();
+            let mut game = color_targets_v1::Replay::new(state);
+            game.colors(spell, Zone::Hand, &[printed]);
+            let mut cost = vec![C; generic];
+            cost.push(color);
+            game.float(caster, &cost);
+            assert!(game.offered(spell));
+            game.act(Action::CastSpell(spell));
+            game.assert_paid(spell, method);
+            game.colors(spell, Zone::Stack, &[color]);
+            assert_eq!(game.live.stack.len(), 1);
+            let original = game.live.stack[0].clone();
+
+            game.act(Action::Pass);
+            game.float(responder, &[U]);
+            let legal = spec == TargetSpec::AnySpellOnStack || color == R;
+            let target = [Target::Object(spell)];
+            game.targets(spec, if legal { &target } else { &[] });
+            assert_eq!(
+                game.offered(blast),
+                legal,
+                "{blast_name} vs {card} {method:?}"
+            );
+            if legal {
+                game.cast_at(blast, spell, &target);
+                assert_eq!(game.live.stack.len(), 2);
+                assert_eq!(game.live.stack[0], original);
+                assert_eq!(game.live.stack[1].v4.target_spec, Some(spec));
+                game.colors(spell, Zone::Stack, &[color]);
+                game.pass_both();
+                assert_eq!(game.live.objects.get(blast).zone, Zone::Graveyard);
+                if color != R {
+                    // Hydroblast resolved without countering the same stack item.
+                    assert_eq!(game.live.stack, [original]);
+                    game.colors(spell, Zone::Stack, &[color]);
+                    game.pass_both();
+                }
+            } else {
+                assert_eq!(game.live.objects.get(blast).zone, Zone::Hand);
+                game.act(Action::Pass);
+            }
+
+            let state = &game.live;
+            assert!(state.stack.is_empty());
+            game.colors(spell, destination, &[printed]);
+            assert_eq!(
+                state.objects.get(spell).v4.on_adventure,
+                destination == Zone::Exile
+            );
+            // A countered Seek the Beast neither exiles cards nor grants play permissions.
+            assert_eq!(state.players[caster.index()].library, library);
+            assert!(state.engine.exile_play_permissions.is_empty());
+            if destination == Zone::Exile {
+                assert_eq!(state.exile, [spell]);
+                let knights = battlefield_tokens(state, caster, "Knight Vigilance Token");
+                assert_eq!(knights.len(), 2);
+                for knight in knights {
+                    game.colors(knight, Zone::Battlefield, &[W]);
+                    assert_eq!(engine::effective_power(state, knight), 2);
+                    assert_eq!(engine::effective_toughness(state, knight), 2);
+                    assert!(engine::has_effective_keyword(
+                        state,
+                        knight,
+                        Keywords::VIGILANCE
+                    ));
+                }
+            } else {
+                assert!(state.exile.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn blue_elemental_blast_targets_only_red_adventure_or_creature_spells() {
+    blast_against_adventure_forms("Blue Elemental Blast", TargetSpec::RedSpellOnStack);
+}
+
+#[test]
+fn hydroblast_counters_only_red_adventure_or_creature_spells() {
+    blast_against_adventure_forms("Hydroblast", TargetSpec::AnySpellOnStack);
+}
+
+fn hydroblast_chandra_copy(card: &str, printed: ManaColor, color: ManaColor, generic: usize) {
+    use mtg_kernel::state::{
+        CastMethodV4::{Normal, Omen},
+        StackItemKind, StackSourceContractV4, StackTargetContractV4,
+    };
+    use ManaColor::{C, R, U, W};
+
+    for caster in [PlayerId::P0, PlayerId::P1] {
+        let opponent = caster.opponent();
+        let mut state = color_targets_v1::main_phase(caster);
+        let chandra = put(&mut state, caster, "Chandra, Hope's Beacon", Zone::Hand);
+        let original = put(&mut state, caster, card, Zone::Hand);
+        let negate = put(&mut state, opponent, "Negate", Zone::Hand);
+        let blast = put(&mut state, opponent, "Hydroblast", Zone::Hand);
+        let library = state.players[caster.index()].library.clone();
+        let mut game = color_targets_v1::Replay::new(state);
+        game.float(caster, &[C, C, C, C, R, R]);
+        game.act(Action::CastSpell(chandra));
+        game.assert_paid(chandra, Normal);
+        game.pass_both();
+        game.colors(chandra, Zone::Battlefield, &[R]);
+
+        // Only the untargeted Adventure is payable. Negate it under Chandra's trigger.
+        let mut cost = vec![C; generic];
+        cost.push(color);
+        game.float(caster, &cost);
+        game.act(Action::CastSpell(original));
+        game.colors(original, Zone::Stack, &[color]);
+        assert_eq!(game.live.players[caster.index()].mana_pool, [0; 6]);
+        assert_eq!(game.live.stack.len(), 2);
+        let spell = &game.live.stack[0];
+        assert_eq!(spell.source, original);
+        assert_eq!(spell.v4.cast_method, Some(Omen));
+        assert!(spell.targets.is_empty());
+        let cast_id = spell.v4.stack_item_id;
+        let cast = spell.v4.source_contract.unwrap();
+        let trigger = &game.live.stack[1];
+        assert_eq!(trigger.kind, StackItemKind::TriggeredAbility);
+        assert_eq!(trigger.source, chandra);
+        game.act(Action::Pass);
+        game.float(opponent, &[C, U]);
+        game.cast_at(negate, original, &[Target::Object(original)]);
+        game.pass_both();
+        assert_eq!(game.live.stack.len(), 1);
+        assert_eq!(game.live.stack[0].source, chandra);
+        game.colors(original, Zone::Graveyard, &[printed]);
+        assert_eq!(game.live.objects.get(negate).zone, Zone::Graveyard);
+        game.pass_both();
+
+        assert_eq!(game.live.stack.len(), 1);
+        let item = game.live.stack[0].clone();
+        let copy = item.source;
+        assert_ne!(copy, original);
+        assert_ne!(item.v4.stack_item_id, cast_id);
+        assert_eq!(item.kind, StackItemKind::Spell);
+        assert_eq!(item.controller, caster);
+        assert!(item.is_copy && item.targets.is_empty());
+        assert_eq!(item.v4.cast_method, Some(Omen));
+        assert_eq!(
+            item.v4.source_contract,
+            Some(StackSourceContractV4::capture(&game.live, copy, Omen))
+        );
+        let source = game.live.objects.get(copy);
+        assert!(source.v4.spell_cast_origin.is_none());
+        let origin = source.spell_copy_origin.unwrap();
+        assert_eq!(origin.parent, original);
+        assert_eq!(
+            origin.parent_stack_zone_change_count,
+            cast.zone_change_count
+        );
+        game.colors(copy, Zone::Stack, &[color]);
+
+        // Chandra is a red permanent, so check the spell menu independently.
+        game.act(Action::Pass);
+        game.float(opponent, &[U]);
+        let target = [Target::Object(copy)];
+        let red: &[Target] = if color == R { &target } else { &[] };
+        game.targets(TargetSpec::RedPermanent, &[Target::Object(chandra)]);
+        game.targets(TargetSpec::RedSpellOnStack, red);
+        assert!(game.offered(blast));
+        game.act(Action::CastSpell(blast));
+        game.act(Action::ChooseSpellMode(0));
+        game.targets(TargetSpec::AnySpellOnStack, &target);
+        game.act(Action::ChooseTarget(target[0]));
+        game.assert_paid(blast, Normal);
+        assert_eq!(game.live.stack.len(), 2);
+        assert_eq!(game.live.stack[0], item);
+        let response = &game.live.stack[1];
+        assert_eq!(response.v4.target_spec, Some(TargetSpec::AnySpellOnStack));
+        assert_eq!(response.targets, target);
+        assert_eq!(
+            response.v4.target_contracts,
+            [StackTargetContractV4::of_object(&game.live, copy)]
+        );
+        game.colors(copy, Zone::Stack, &[color]);
+        game.pass_both();
+        assert_eq!(game.live.objects.get(blast).zone, Zone::Graveyard);
+        if color == W {
+            assert_eq!(game.live.stack, [item]);
+            game.colors(copy, Zone::Stack, &[W]);
+            game.pass_both();
+        }
+
+        // The virtual source keeps its last zone, but no live Adventure form.
+        let state = &game.live;
+        assert!(state.stack.is_empty());
+        game.colors(copy, Zone::Stack, &[printed]);
+        game.targets(TargetSpec::RedSpellOnStack, &[]);
+        assert!(state.exile.is_empty());
+        assert!(state.engine.exile_play_permissions.is_empty());
+        assert!(!state.objects.get(original).v4.on_adventure);
+        assert!(!state.objects.get(copy).v4.on_adventure);
+        let player = &state.players[caster.index()];
+        assert_eq!(player.library, library);
+        assert_eq!(player.graveyard, [original]);
+        assert!(player.battlefield.contains(&chandra));
+        let knights: Vec<_> = player
+            .battlefield
+            .iter()
+            .copied()
+            .filter(|&id| id != chandra)
+            .collect();
+        assert_eq!(knights.len(), if color == W { 2 } else { 0 });
+        let knight_def = card_id_by_name("Knight Vigilance Token").unwrap();
+        for knight in knights {
+            let token = state.objects.get(knight);
+            assert!(token.v4.is_token);
+            assert_eq!(token.card_def, knight_def);
+            game.colors(knight, Zone::Battlefield, &[W]);
+            assert_eq!(engine::effective_power(state, knight), 2);
+            assert_eq!(engine::effective_toughness(state, knight), 2);
+            assert!(engine::has_effective_keyword(
+                state,
+                knight,
+                Keywords::VIGILANCE
+            ));
+        }
+    }
+}
+
+#[test]
+fn hydroblast_counters_chandras_red_seek_the_beast_copy_after_negate() {
+    hydroblast_chandra_copy("Questing Druid", ManaColor::G, ManaColor::R, 1);
+}
+
+#[test]
+fn hydroblast_leaves_chandras_white_train_troops_copy_to_resolve_after_negate() {
+    hydroblast_chandra_copy("Imodane's Recruiter", ManaColor::R, ManaColor::W, 4);
+}
+
+#[test]
+fn dispel_counters_seek_the_beast_and_ardenvale_fealty() {
+    use mtg_kernel::state::CastMethodV4::Omen;
+    use ManaColor::{C, R, U, W};
+
+    for caster in [PlayerId::P0, PlayerId::P1] {
+        let opponent = caster.opponent();
+        for (card, pip) in [("Questing Druid", R), ("Virtue of Loyalty", W)] {
+            let mut state = color_targets_v1::main_phase(caster);
+            let spell = put(&mut state, caster, card, Zone::Hand);
+            let dispel = put(&mut state, opponent, "Dispel", Zone::Hand);
+            let library = state.players[caster.index()].library.clone();
+            let mut game = color_targets_v1::Replay::new(state);
+            game.float(caster, &[C, pip]);
+            game.act(Action::CastSpell(spell));
+            game.assert_paid(spell, Omen);
+            assert_eq!(game.live.stack.len(), 1);
+            let adventure = game.live.stack[0].clone();
+
+            game.act(Action::Pass);
+            game.float(opponent, &[U]);
+            let target = [Target::Object(spell)];
+            game.targets(TargetSpec::InstantSpellOnStack, &target);
+            game.cast_at(dispel, spell, &target);
+            assert_eq!(game.live.stack.len(), 2);
+            assert_eq!(game.live.stack[0], adventure);
+            assert_eq!(
+                game.live.stack[1].v4.target_spec,
+                Some(TargetSpec::InstantSpellOnStack)
+            );
+            game.pass_both();
+
+            let state = &game.live;
+            assert!(state.stack.is_empty());
+            assert_eq!(state.objects.get(dispel).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(spell).zone, Zone::Graveyard);
+            assert_eq!(state.players[opponent.index()].graveyard, [dispel]);
+            assert_eq!(state.players[caster.index()].graveyard, [spell]);
+            assert!(!state.objects.get(spell).v4.on_adventure);
+            assert!(state.exile.is_empty());
+            assert!(state.engine.exile_play_permissions.is_empty());
+            assert_eq!(state.players[caster.index()].library, library);
+            assert!(state.players[caster.index()].battlefield.is_empty());
+        }
+    }
+}
+
+#[test]
+fn dispel_excludes_questing_druid_virtue_of_loyalty_and_train_troops() {
+    use mtg_kernel::state::CastMethodV4::{Normal, Omen};
+    use ManaColor::{C, G, U, W};
+    use TargetSpec::{
+        ArtifactOrEnchantmentSpellOnStack, CreatureSpellOnStack, SorcerySpellOnStack,
+    };
+
+    for caster in [PlayerId::P0, PlayerId::P1] {
+        let opponent = caster.opponent();
+        for (card, cost, method, spec) in [
+            ("Questing Druid", &[C, G][..], Normal, CreatureSpellOnStack),
+            (
+                "Virtue of Loyalty",
+                &[C, C, C, W, W][..],
+                Normal,
+                ArtifactOrEnchantmentSpellOnStack,
+            ),
+            (
+                "Imodane's Recruiter",
+                &[C, C, C, C, W][..],
+                Omen,
+                SorcerySpellOnStack,
+            ),
+        ] {
+            let mut state = color_targets_v1::main_phase(caster);
+            let spell = put(&mut state, caster, card, Zone::Hand);
+            let dispel = put(&mut state, opponent, "Dispel", Zone::Hand);
+            let mut game = color_targets_v1::Replay::new(state);
+            game.float(caster, cost);
+            game.act(Action::CastSpell(spell));
+            if card == "Virtue of Loyalty" {
+                // {3}{W}{W} also pays for Ardenvale Fealty. Choose the enchantment.
+                game.act(Action::ChooseSpellMode(0));
+            }
+            game.assert_paid(spell, method);
+            assert_eq!(game.live.stack.len(), 1);
+            game.act(Action::Pass);
+            game.float(opponent, &[U]);
+            game.targets(spec, &[Target::Object(spell)]);
+            game.targets(TargetSpec::InstantSpellOnStack, &[]);
+            assert!(!game.offered(dispel), "{card}");
+            game.act(Action::Pass);
+
+            let state = &game.live;
+            assert!(state.stack.is_empty());
+            assert_eq!(state.objects.get(dispel).zone, Zone::Hand);
+            if method == Omen {
+                assert_eq!(state.exile, [spell]);
+                assert!(state.objects.get(spell).v4.on_adventure);
+                assert_eq!(
+                    battlefield_tokens(state, caster, "Knight Vigilance Token").len(),
+                    2
+                );
+            } else {
+                assert_eq!(state.players[caster.index()].battlefield, [spell]);
+                assert!(state.exile.is_empty());
+            }
+        }
+    }
+}
+
+#[test]
+fn dispel_lists_ardenvale_fealty_before_negate_and_can_counter_negate() {
+    use mtg_kernel::state::CastMethodV4::Omen;
+    use ManaColor::{C, U, W};
+
+    for caster in [PlayerId::P0, PlayerId::P1] {
+        let opponent = caster.opponent();
+        let mut state = color_targets_v1::main_phase(caster);
+        // Allocate Negate first so object order differs from stack order.
+        let negate = put(&mut state, opponent, "Negate", Zone::Hand);
+        let fealty = put(&mut state, caster, "Virtue of Loyalty", Zone::Hand);
+        let dispel = put(&mut state, caster, "Dispel", Zone::Hand);
+        let mut game = color_targets_v1::Replay::new(state);
+        game.float(caster, &[C, W]);
+        game.act(Action::CastSpell(fealty));
+        game.assert_paid(fealty, Omen);
+        game.act(Action::Pass);
+        game.float(opponent, &[C, U]);
+        game.cast_at(negate, fealty, &[Target::Object(fealty)]);
+        let pair = game.live.stack.clone();
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0].source, fealty);
+        assert_eq!(pair[1].source, negate);
+
+        game.act(Action::Pass);
+        game.float(caster, &[U]);
+        let targets = [Target::Object(fealty), Target::Object(negate)];
+        game.targets(TargetSpec::InstantSpellOnStack, &targets);
+        // The announced Dispel is excluded until the cast is complete.
+        game.cast_at(dispel, negate, &targets);
+        assert_eq!(game.live.stack.len(), 3);
+        assert_eq!(&game.live.stack[..2], pair.as_slice());
+        game.targets(
+            TargetSpec::InstantSpellOnStack,
+            &[targets[0], targets[1], Target::Object(dispel)],
+        );
+        game.pass_both();
+        assert_eq!(game.live.stack.as_slice(), &pair[..1]);
+        assert_eq!(game.live.objects.get(negate).zone, Zone::Graveyard);
+        assert_eq!(game.live.objects.get(dispel).zone, Zone::Graveyard);
+        game.pass_both();
+        assert!(game.live.stack.is_empty());
+        assert_eq!(game.live.exile, [fealty]);
+        assert!(game.live.objects.get(fealty).v4.on_adventure);
+        assert_eq!(
+            battlefield_tokens(&game.live, caster, "Knight Vigilance Token").len(),
+            1
+        );
+    }
+}
+
+#[test]
+fn dispel_counters_chandras_seek_the_beast_copy_after_negate() {
+    use mtg_kernel::state::{
+        CastMethodV4::{Normal, Omen},
+        StackItemKind, StackSourceContractV4,
+    };
+    use ManaColor::{C, R, U};
+
+    for caster in [PlayerId::P0, PlayerId::P1] {
+        let opponent = caster.opponent();
+        let mut state = color_targets_v1::main_phase(caster);
+        let chandra = put(&mut state, caster, "Chandra, Hope's Beacon", Zone::Hand);
+        let original = put(&mut state, caster, "Questing Druid", Zone::Hand);
+        let negate = put(&mut state, opponent, "Negate", Zone::Hand);
+        let dispel = put(&mut state, opponent, "Dispel", Zone::Hand);
+        let library = state.players[caster.index()].library.clone();
+        let mut game = color_targets_v1::Replay::new(state);
+        game.float(caster, &[C, C, C, C, R, R]);
+        game.act(Action::CastSpell(chandra));
+        game.assert_paid(chandra, Normal);
+        game.pass_both();
+
+        game.float(caster, &[C, R]);
+        game.act(Action::CastSpell(original));
+        assert_eq!(game.live.players[caster.index()].mana_pool, [0; 6]);
+        assert_eq!(game.live.stack.len(), 2);
+        let spell = &game.live.stack[0];
+        let cast_id = spell.v4.stack_item_id;
+        let cast = StackSourceContractV4::capture(&game.live, original, Omen);
+        assert_eq!(spell.kind, StackItemKind::Spell);
+        assert_eq!(spell.source, original);
+        assert!(spell.targets.is_empty() && !spell.is_copy);
+        assert_eq!(spell.v4.cast_method, Some(Omen));
+        assert_eq!(spell.v4.source_contract, Some(cast));
+        assert_eq!(game.live.stack[1].kind, StackItemKind::TriggeredAbility);
+        assert_eq!(game.live.stack[1].source, chandra);
+        game.act(Action::Pass);
+        game.float(opponent, &[C, U]);
+        game.cast_at(negate, original, &[Target::Object(original)]);
+        game.pass_both();
+        assert_eq!(game.live.objects.get(original).zone, Zone::Graveyard);
+        assert_eq!(game.live.objects.get(negate).zone, Zone::Graveyard);
+        assert_eq!(game.live.stack.len(), 1);
+        assert_eq!(game.live.stack[0].source, chandra);
+        game.targets(TargetSpec::InstantSpellOnStack, &[]);
+        game.pass_both();
+
+        assert_eq!(game.live.stack.len(), 1);
+        let item = game.live.stack[0].clone();
+        let copy = item.source;
+        assert_ne!(copy, original);
+        assert_ne!(item.v4.stack_item_id, cast_id);
+        assert_eq!(item.kind, StackItemKind::Spell);
+        assert_eq!(item.controller, caster);
+        assert!(item.is_copy && item.targets.is_empty());
+        assert_eq!(item.v4.cast_method, Some(Omen));
+        assert_eq!(
+            item.v4.source_contract,
+            Some(StackSourceContractV4::capture(&game.live, copy, Omen))
+        );
+        let source = game.live.objects.get(copy);
+        assert_eq!(source.zone, Zone::Stack);
+        assert!(source.v4.spell_cast_origin.is_none());
+        let origin = source.spell_copy_origin.unwrap();
+        assert_eq!(origin.parent, original);
+        assert_eq!(
+            origin.parent_stack_zone_change_count,
+            cast.zone_change_count
+        );
+        game.act(Action::Pass);
+        game.float(opponent, &[U]);
+        let target = [Target::Object(copy)];
+        game.targets(TargetSpec::InstantSpellOnStack, &target);
+        game.cast_at(dispel, copy, &target);
+        assert_eq!(game.live.stack.len(), 2);
+        assert_eq!(game.live.stack[0], item);
+        game.pass_both();
+
+        let state = &game.live;
+        assert!(state.stack.is_empty());
+        game.targets(TargetSpec::InstantSpellOnStack, &[]);
+        assert_eq!(state.objects.get(dispel).zone, Zone::Graveyard);
+        assert_eq!(state.players[caster.index()].graveyard, [original]);
+        assert_eq!(state.players[caster.index()].battlefield, [chandra]);
+        assert_eq!(state.players[caster.index()].library, library);
+        assert!(state.exile.is_empty());
+        assert!(state.engine.exile_play_permissions.is_empty());
+        assert!(!state.objects.get(original).v4.on_adventure);
+        assert!(!state.objects.get(copy).v4.on_adventure);
+    }
 }
 
 #[test]

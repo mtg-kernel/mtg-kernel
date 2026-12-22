@@ -715,6 +715,28 @@ fn merchant_scroll_finds_and_reveals_a_blue_instant() {
         .any(|entry| entry.object == counterspell));
 }
 
+#[path = "eternal_vintage_e4b_v1/library_search_colors.rs"]
+pub(super) mod library_search_colors;
+
+#[test]
+fn merchant_scroll_uses_library_colors_at_resolution() {
+    library_search_colors::check(
+        |state, player| {
+            let scroll = put(state, player, "Merchant Scroll", Zone::Hand);
+            pool(state, player, &[ManaColor::U], 1);
+            cast(state, scroll, &[]);
+            assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+            assert_eq!(zone(state, scroll), Zone::Stack);
+            scroll
+        },
+        library_search_colors::Matches {
+            printed: &["Counterspell"],
+            colorless: &[],
+            blue: &["Counterspell", "Lightning Bolt"],
+        },
+    );
+}
+
 #[test]
 fn flow_state_takes_two_with_an_instant_and_a_sorcery_in_the_graveyard() {
     for (graveyard, taken) in [
@@ -812,6 +834,53 @@ fn dismember_gives_minus_five_for_phyrexian_mana() {
         state.players[0].life, 16,
         "both black symbols paid with life"
     );
+}
+
+#[test]
+fn citadel_casts_prismatic_ending_for_one_life_with_zero_colors() {
+    use crate::eternal_cube_c1a_v1::citadel_x;
+    use mtg_kernel::state::ObjectLinkV4;
+
+    for caster in [P0, P1] {
+        let (mut position, ending) = citadel_x::position(caster, "Prismatic Ending");
+        let opponent = caster.opponent();
+        let pearl = put(&mut position, opponent, "Mox Pearl", Zone::Battlefield);
+        let ring = put(&mut position, opponent, "Sol Ring", Zone::Battlefield);
+        pool(
+            &mut position,
+            caster,
+            &[ManaColor::W, ManaColor::U, ManaColor::B],
+            0,
+        );
+
+        // Both targets are legal from the same position. Converge checks the
+        // mana value only when the spell resolves.
+        for (target, value) in [(pearl, 0), (ring, 1)] {
+            assert_eq!(engine::object_mana_value(&position, target), value);
+            let state =
+                citadel_x::resolve(position.clone(), caster, ending, target, 1, |on_stack| {
+                    let link = ObjectLinkV4 {
+                        object: ending,
+                        zone_change_count: on_stack.objects.get(ending).zone_change_count,
+                    };
+                    let lurrus = &on_stack.eternal_v1.as_ref().unwrap().lurrus;
+                    assert_eq!(lurrus.colors_spent, [(link, 0)]);
+                });
+            assert_eq!(zone(&state, ring), Zone::Battlefield);
+            assert!(state.players[opponent.index()].battlefield.contains(&ring));
+            assert_eq!(
+                state.players[opponent.index()].battlefield.contains(&pearl),
+                target != pearl
+            );
+            if target == pearl {
+                assert_eq!(zone(&state, pearl), Zone::Exile);
+                assert_eq!(state.exile, [pearl]);
+            } else {
+                assert_eq!(zone(&state, pearl), Zone::Battlefield);
+                assert!(state.exile.is_empty());
+            }
+        }
+    }
 }
 
 #[test]

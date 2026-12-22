@@ -394,12 +394,6 @@ fn controlled_permanents(state: &GameState, player: PlayerId) -> Vec<ObjectId> {
         .collect()
 }
 
-fn is_colorless(state: &GameState, object: ObjectId) -> bool {
-    // Painter's Servant colors every card, spell and permanent (wave E9a).
-    state.objects.get(object).v4.effective_color_mask == 0
-        && crate::eternal_legacy_e9a_v1::statics::painter_mask(state) == 0
-}
-
 /// The resolving ability's source, if it is still the incarnation that
 /// created the ability, on the battlefield.
 fn live_ability_source(ctx: &ExecCtx, state: &GameState) -> Option<ObjectId> {
@@ -1661,14 +1655,17 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
     };
     if live.zone != Zone::Battlefield
         || !crate::engine::object_has_type(state, object, CardType::Creature)
-        || !is_colorless(state, object)
     {
         return (0, 0);
     }
     let lords = active_permanents(state, IT_THAT_HERALDS, Some(live.controller))
         .filter(|&lord| lord != object)
         .count() as i128;
-    (lords, lords)
+    if lords > 0 && crate::eternal_e5a_v1::is_colorless(state, object) {
+        (lords, lords)
+    } else {
+        (0, 0)
+    }
 }
 
 /// Petrified Hamlet: "Activated abilities of sources with the chosen name
@@ -2587,18 +2584,14 @@ fn raptor_exile(state: &mut GameState, ctx: &ExecCtx) -> Option<EffectObjectBind
     None
 }
 
-/// Whether `player` controls a red permanent other than `source`.
-fn controls_other_red_permanent(state: &GameState, player: PlayerId, source: ObjectId) -> bool {
-    let red = crate::card_def::mana_colors_mask(&[ManaColor::R]);
-    controlled_permanents(state, player)
+/// Only the original Ajani is excluded. A returned Ajani is a new permanent.
+fn controls_other_red_permanent(ctx: &ExecCtx, state: &GameState) -> bool {
+    use crate::eternal_legacy_e9a_v1::statics::card_has_color;
+
+    let source = live_ability_source(ctx, state);
+    controlled_permanents(state, ctx.controller)
         .into_iter()
-        .any(|object| {
-            object != source
-                && (state.objects.get(object).v4.effective_color_mask
-                    | crate::eternal_legacy_e9a_v1::statics::painter_mask(state))
-                    & red
-                    != 0
-        })
+        .any(|object| Some(object) != source && card_has_color(state, object, ManaColor::R))
 }
 
 /// The creatures `player` controls.
@@ -2670,7 +2663,7 @@ fn counter_triggered_ability_or_colorless_spell(ctx: &ExecCtx, state: &mut GameS
             .stack
             .iter()
             .find(|entry| entry.kind == StackItemKind::Spell && entry.source == spell)
-            .filter(|_| is_colorless(state, spell))
+            .filter(|_| crate::eternal_e5a_v1::is_colorless(state, spell))
             .map(|entry| entry.v4.stack_item_id),
         _ => None,
     };
@@ -2996,14 +2989,14 @@ fn try_execute(op: &E5bOpV1, ctx: &ExecCtx, state: &mut GameState) -> ChargeV1 {
         }
         E5bOpV1::AjaniTokenThenDamageV1 => {
             crate::effect::try_execute_v1(&create_cat_warrior(), ctx, state)?;
-            if controls_other_red_permanent(state, controller, ctx.source) {
+            if controls_other_red_permanent(ctx, state) {
                 if let Some(source) = ctx.ability_source_contract {
                     queue_trigger(state, source, controller, E5bOpV1::AjaniDamageV1);
                 }
             }
         }
         E5bOpV1::AjaniDamageV1 => {
-            if controls_other_red_permanent(state, controller, ctx.source) {
+            if controls_other_red_permanent(ctx, state) {
                 let amount = i32::try_from(creature_count(state, controller)).unwrap_or(i32::MAX);
                 crate::effect::execute(
                     &EffectOp::DealDamage {

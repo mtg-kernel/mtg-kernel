@@ -1,0 +1,548 @@
+//! Land animation colors at targeting, resolution and cleanup.
+
+use super::*;
+use mtg_kernel::card_def::{mana_colors_mask, TargetSpec};
+use mtg_kernel::state::StackItemKind;
+use ManaColor::{B, C, G, R, U, W};
+
+// Float exactly the printed cost for each activation. C pays generic costs.
+const VINESTALK_MANA: &[ManaColor] = &[C, C, C, G, U];
+const REEF_MANA: &[ManaColor] = &[C, C, U, B];
+
+fn reload(state: &GameState) -> GameState {
+    serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+}
+
+// Keep the same two games throughout. Only the second one crosses JSON at
+// every decision, including priority with a paid activation on the stack.
+#[derive(Clone)]
+struct Replay {
+    live: GameState,
+    restored: GameState,
+    decision: Decision,
+}
+
+impl Replay {
+    fn new(mut live: GameState) -> Self {
+        let decision = next(&mut live);
+        let mut restored = reload(&live);
+        assert_eq!(next(&mut restored), decision);
+        assert_eq!(live, restored);
+        Self {
+            live,
+            restored,
+            decision,
+        }
+    }
+
+    fn advance(&mut self) {
+        self.decision = next(&mut self.live);
+        assert_eq!(next(&mut self.restored), self.decision);
+        self.restored = reload(&self.restored);
+        assert_eq!(next(&mut self.restored), self.decision);
+        assert_eq!(self.live, self.restored);
+    }
+
+    fn act(&mut self, action: Action) {
+        engine::step(&mut self.live, action.clone())
+            .unwrap_or_else(|err| panic!("{action:?} at {:?}: {err}", self.decision));
+        if let Action::ActivateAbility(source, index) = action {
+            let pending = self.live.engine.pending_activation.as_ref().unwrap();
+            assert_eq!((pending.source, pending.ability_index), (source, index));
+        }
+        engine::step(&mut self.restored, action).unwrap();
+        if self.live.engine.pending_activation.is_some() {
+            // Resume the announcement before the driver takes payment, too.
+            self.restored = reload(&self.restored);
+            assert_eq!(self.live, self.restored);
+        }
+        self.advance();
+    }
+
+    fn pass_both(&mut self) {
+        self.act(Action::Pass);
+        self.act(Action::Pass);
+    }
+
+    fn float(&mut self, player: PlayerId, mana: &[ManaColor]) {
+        for state in [&mut self.live, &mut self.restored] {
+            assert_eq!(pool(state, player), [0; 6]);
+            for color in mana {
+                state.players[player.index()].mana_pool[color.pool_index()] += 1;
+            }
+        }
+        self.advance();
+    }
+
+    fn target(&mut self, source: ObjectId, target: ObjectId) {
+        let target = Target::Object(target);
+        assert!(matches!(&self.decision,
+            Decision::ChooseTargets { spell, legal_targets, .. }
+                if *spell == source && legal_targets.contains(&target)
+        ));
+        self.act(Action::ChooseTarget(target));
+    }
+
+    fn cast_at_only_target(&mut self, spell: ObjectId, target: ObjectId, mode: u8) {
+        let player = self.live.objects.get(spell).owner;
+        assert!(matches!(&self.decision,
+            Decision::CastSpellOrPass { player: p, castable_spells, .. }
+                if *p == player && castable_spells.contains(&spell)
+        ));
+        self.act(Action::CastSpell(spell));
+        let target = Target::Object(target);
+        assert_eq!(
+            self.decision,
+            Decision::ChooseTargets {
+                player,
+                spell,
+                remaining: 1,
+                legal_targets: vec![target],
+                can_finish: false,
+            }
+        );
+        self.act(Action::ChooseTarget(target));
+        assert_eq!(pool(&self.live, player), [0; 6]);
+        assert_eq!(self.live.stack.len(), 1);
+        let item = &self.live.stack[0];
+        assert_eq!(item.kind, StackItemKind::Spell);
+        assert_eq!(item.source, spell);
+        assert_eq!(item.mode_chosen, mode);
+        assert_eq!(item.targets, [target]);
+    }
+
+    fn resolve_spell(&mut self, spell: ObjectId) {
+        assert_eq!(self.live.stack.len(), 1);
+        assert_eq!(self.live.stack[0].source, spell);
+        self.pass_both();
+        assert!(self.live.stack.is_empty());
+        assert_eq!(self.live.objects.get(spell).zone, Zone::Graveyard);
+    }
+
+    fn activate(
+        &mut self,
+        source: ObjectId,
+        index: u8,
+        cost: &[ManaColor],
+        target: Option<ObjectId>,
+    ) {
+        let player = self.live.objects.get(source).controller;
+        if self.live.priority_player != player {
+            self.act(Action::Pass);
+        }
+        if !cost.is_empty() {
+            self.float(player, cost);
+        }
+        assert!(matches!(&self.decision,
+            Decision::CastSpellOrPass { player: p, activatable_abilities, .. }
+                if *p == player && activatable_abilities.contains(&(source, index))
+        ));
+        self.act(Action::ActivateAbility(source, index));
+        if let Some(target) = target {
+            self.target(source, target);
+        }
+        assert_eq!(pool(&self.live, player), [0; 6]);
+        assert!(matches!(self.decision, Decision::CastSpellOrPass { .. }));
+        let top = self.live.stack.last().unwrap();
+        assert_eq!(top.kind, StackItemKind::ActivatedAbility);
+        assert_eq!(top.source, source);
+        assert_eq!(top.v4.activated_ability_index, Some(index));
+    }
+
+    fn colors(&self, id: ObjectId, expected: &[ManaColor]) {
+        for state in [&self.live, &self.restored] {
+            assert_eq!(state.objects.get(id).zone, Zone::Battlefield);
+            assert_eq!(
+                (
+                    engine::object_color_mask(state, id),
+                    engine::object_is_monocolored(state, id)
+                ),
+                (mana_colors_mask(expected), expected.len() == 1),
+                "{id:?} should be {expected:?} at {:?}",
+                state.step
+            );
+        }
+    }
+
+    fn animate(&mut self, land: ObjectId, cost: &[ManaColor], prior: &[ManaColor]) {
+        let before = self.live.objects.get(land).v4.animation_timestamp;
+        self.activate(land, 0, cost, None);
+        self.colors(land, prior);
+        assert_eq!(self.live.objects.get(land).v4.animation_timestamp, before);
+        self.pass_both();
+        let object = self.live.objects.get(land);
+        assert!(object.v4.animation_timestamp > before);
+        assert!(!object.tapped);
+        assert!(engine::object_has_type(
+            &self.live,
+            land,
+            CardType::Creature
+        ));
+    }
+
+    fn through_cleanup(&mut self, land: ObjectId) {
+        let active = self.live.active_player;
+        let generation = self.live.objects.get(land).zone_change_count;
+        assert_eq!(self.live.step, Step::Main2);
+        self.pass_both();
+        self.pass_both();
+        assert_eq!(self.live.active_player, active.opponent());
+        assert_eq!(self.live.step, Step::Upkeep);
+        let object = self.live.objects.get(land);
+        assert_eq!(object.zone_change_count, generation);
+        assert!(object.v4.animation_timestamp.is_none());
+        assert!(engine::object_has_type(&self.live, land, CardType::Land));
+        assert!(!engine::object_has_type(
+            &self.live,
+            land,
+            CardType::Creature
+        ));
+    }
+}
+
+struct Cauldron {
+    artifact: ObjectId,
+    surge: ObjectId,
+}
+
+impl Cauldron {
+    fn put(state: &mut GameState, player: PlayerId) -> Self {
+        Self {
+            artifact: put(state, player, "Agatha's Soul Cauldron", Zone::Battlefield),
+            surge: put(state, player, "Surge Engine", Zone::Graveyard),
+        }
+    }
+
+    fn grant(&self, game: &mut Replay, land: ObjectId) {
+        game.activate(self.artifact, 0, &[], Some(self.surge));
+        assert!(game.live.objects.get(self.artifact).tapped);
+        game.pass_both();
+        assert_eq!(game.live.objects.get(self.surge).zone, Zone::Exile);
+        game.target(self.artifact, land);
+        game.pass_both();
+        assert_eq!(game.live.objects.get(land).counters.plus1_plus1, 1);
+        assert!(!engine::has_effective_keyword(
+            &game.live,
+            land,
+            Keywords::DEFENDER
+        ));
+    }
+
+    fn blue(&self, game: &mut Replay, land: ObjectId) {
+        // One reserved slot follows the printed abilities. Surge's second
+        // ability is already legal without buying the first one.
+        let printed = CARD_DEFS[game.live.objects.get(land).card_def as usize]
+            .activated_abilities
+            .len();
+        game.activate(land, printed as u8 + 2, &[C, C, U], None);
+        let grant = game.live.stack.last().unwrap().v4.cauldron_grant.0.unwrap();
+        assert_eq!(grant.host.source, land);
+        assert_eq!((grant.donor.source, grant.local_index), (self.surge, 1));
+        game.pass_both();
+        game.colors(land, &[U]);
+    }
+}
+
+#[test]
+fn ordinary_vinestalk_loses_both_colors_at_cleanup() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_at(player, Step::Main2);
+        let land = put(&mut state, player, "Restless Vinestalk", Zone::Battlefield);
+        let mut game = Replay::new(state);
+        game.colors(land, &[]);
+        game.animate(land, VINESTALK_MANA, &[]);
+        game.colors(land, &[G, U]);
+        game.through_cleanup(land);
+        game.colors(land, &[]);
+    }
+}
+
+#[test]
+fn vinestalk_and_granted_surge_blue_follow_resolution_order() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_at(player, Step::Main2);
+        let land = put(&mut state, player, "Restless Vinestalk", Zone::Battlefield);
+        let cauldron = Cauldron::put(&mut state, player);
+        let mut game = Replay::new(state);
+        game.colors(land, &[]);
+        game.animate(land, VINESTALK_MANA, &[]);
+        game.colors(land, &[G, U]);
+        cauldron.grant(&mut game, land);
+        game.colors(land, &[G, U]);
+
+        let mut blue_last = game.clone();
+        blue_last.animate(land, VINESTALK_MANA, &[G, U]);
+        blue_last.colors(land, &[G, U]);
+        cauldron.blue(&mut blue_last, land);
+        blue_last.through_cleanup(land);
+        blue_last.colors(land, &[U]);
+
+        cauldron.blue(&mut game, land);
+        game.animate(land, VINESTALK_MANA, &[U]);
+        game.colors(land, &[G, U]);
+        game.through_cleanup(land);
+        game.colors(land, &[U]);
+        assert_eq!(game.live.objects.get(land).counters.plus1_plus1, 1);
+    }
+}
+
+#[test]
+fn foundry_animation_without_a_color_instruction_keeps_surge_blue() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_at(player, Step::Main2);
+        let land = put(&mut state, player, "Mishra's Foundry", Zone::Battlefield);
+        let cauldron = Cauldron::put(&mut state, player);
+        let mut game = Replay::new(state);
+        game.animate(land, &[C, C], &[]);
+        game.colors(land, &[]);
+        cauldron.grant(&mut game, land);
+        cauldron.blue(&mut game, land);
+        game.animate(land, &[C, C], &[U]);
+        game.colors(land, &[U]);
+    }
+}
+
+#[test]
+fn skrelv_allows_blue_vinestalk_to_block_until_it_turns_green_again() {
+    for attacker in [PlayerId::P0, PlayerId::P1] {
+        let defender = attacker.opponent();
+        let mut state = ready_at(attacker, Step::Main1);
+        let skrelv = put(
+            &mut state,
+            attacker,
+            "Skrelv, Defector Mite",
+            Zone::Battlefield,
+        );
+        let hajar = put(
+            &mut state,
+            attacker,
+            "Hajar, Loyal Bodyguard",
+            Zone::Battlefield,
+        );
+        let land = put(
+            &mut state,
+            defender,
+            "Restless Vinestalk",
+            Zone::Battlefield,
+        );
+        let brute = put(&mut state, defender, "Gingerbrute", Zone::Battlefield);
+        let cauldron = Cauldron::put(&mut state, defender);
+        let mut game = Replay::new(state);
+        game.activate(skrelv, 0, &[W], Some(hajar));
+        game.pass_both();
+        assert!(matches!(
+            game.decision,
+            Decision::ChooseEffectOption {
+                option_count: 5,
+                ..
+            }
+        ));
+        game.act(Action::ChooseEffectOption(G.pool_index() as u16));
+        let rules = mtg_kernel::standard_legends_v1::characteristics(&game.live, hajar).unwrap();
+        assert_eq!(rules.cant_be_blocked_by_color_mask, mana_colors_mask(&[G]));
+        game.pass_both(); // Beginning of combat.
+        game.pass_both(); // Declare attackers.
+        game.act(Action::DeclareAttackers(vec![hajar]));
+
+        game.animate(land, VINESTALK_MANA, &[]);
+        cauldron.grant(&mut game, land);
+        cauldron.blue(&mut game, land);
+        let check_blockers = |mut branch: Replay, expected: Vec<ObjectId>| {
+            assert_eq!(branch.live.step, Step::DeclareAttackers);
+            assert!(!branch.live.objects.get(land).tapped);
+            branch.pass_both();
+            let Decision::DeclareBlockers {
+                player,
+                attackers,
+                legal_blockers,
+            } = branch.decision
+            else {
+                panic!("expected blockers, got {:?}", branch.decision);
+            };
+            assert_eq!(player, defender);
+            assert_eq!(attackers, [hajar]);
+            assert_eq!(legal_blockers, [(hajar, expected)]);
+        };
+        check_blockers(game.clone(), vec![land, brute]);
+        game.animate(land, VINESTALK_MANA, &[U]);
+        check_blockers(game, vec![brute]);
+    }
+}
+
+#[test]
+fn pending_reef_animation_sets_blue_black_after_hidden_witness_protection() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_at(player, Step::Main1);
+        let reef = put(&mut state, player, "Restless Reef", Zone::Battlefield);
+        let one = put(&mut state, player, "Gingerbrute", Zone::Battlefield);
+        let two = put(&mut state, player, "Gingerbrute", Zone::Battlefield);
+        let cage = put(&mut state, player, "Collector's Cage", Zone::Hand);
+        let aura = put(&mut state, player, "Witness Protection", Zone::Library);
+        let mut game = Replay::new(state);
+        game.float(player, &[C, W]);
+        game.act(Action::CastSpell(cage));
+        assert_eq!(pool(&game.live, player), [0; 6]);
+        game.pass_both(); // Cage enters.
+        game.pass_both(); // Hideaway 5.
+        let Decision::ChooseEffectTargets {
+            source,
+            legal_targets,
+            ..
+        } = &game.decision
+        else {
+            panic!("expected hideaway, got {:?}", game.decision);
+        };
+        assert_eq!(*source, cage);
+        assert_eq!(legal_targets.len(), 5);
+        assert!(legal_targets.contains(&Target::Object(aura)));
+        game.act(Action::ChooseEffectTarget(Target::Object(aura)));
+        assert_eq!(game.live.objects.get(aura).zone, Zone::Exile);
+        assert!(game.live.objects.get(aura).v4.face_down_v1.is_some());
+
+        game.animate(reef, REEF_MANA, &[]);
+        game.colors(reef, &[U, B]);
+        let first = game.live.objects.get(reef).v4.animation_timestamp.unwrap();
+        game.activate(reef, 0, REEF_MANA, None);
+        game.colors(reef, &[U, B]);
+        let pending = game.live.stack.last().unwrap().v4.stack_item_id;
+        game.activate(cage, 0, &[C], Some(two));
+        assert!(game.live.objects.get(cage).tapped);
+        game.pass_both();
+        assert_eq!(
+            [one, two, reef].map(|id| engine::effective_power(&game.live, id)),
+            [1, 2, 4]
+        );
+        assert!(
+            matches!(game.decision, Decision::ChooseEffectBoolean { source, .. } if source == cage)
+        );
+        game.act(Action::ChooseEffectBoolean(true));
+        game.target(aura, reef);
+        assert_eq!(game.live.stack.len(), 2);
+        assert_eq!(game.live.stack[1].kind, StackItemKind::Spell);
+        assert_eq!(game.live.stack[1].source, aura);
+        game.pass_both();
+        assert_eq!(game.live.stack.len(), 1);
+        assert_eq!(game.live.stack[0].v4.stack_item_id, pending);
+        assert!(game.live.objects.get(reef).attachments.contains(&aura));
+        let attached = game.live.objects.get(aura).v4.layer_timestamp.unwrap();
+        assert!(attached > first);
+        game.colors(reef, &[G, W]);
+
+        game.pass_both();
+        assert!(game.live.stack.is_empty());
+        assert!(game.live.objects.get(reef).attachments.contains(&aura));
+        assert!(game.live.objects.get(reef).v4.animation_timestamp.unwrap() > attached);
+        game.colors(reef, &[U, B]);
+    }
+}
+
+// The spells and printed-color controls are shared Pauper prefix fixtures.
+// These are engine interactions, independent of Standard deck legality.
+#[test]
+fn reef_color_targets_follow_paid_animation_through_cleanup() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_at(player, Step::Main2);
+        let seer = put(&mut state, player, "Faerie Seer", Zone::Battlefield);
+        let hawk = put(&mut state, player, "Glint Hawk", Zone::Battlefield);
+        let angler = put(&mut state, player, "Gurmag Angler", Zone::Battlefield);
+        let reef = put(&mut state, player, "Restless Reef", Zone::Battlefield);
+        let mut game = Replay::new(state);
+        let check = |game: &Replay, animated: bool| {
+            game.colors(seer, &[U]);
+            game.colors(hawk, &[W]);
+            game.colors(angler, &[B]);
+            game.colors(reef, if animated { &[U, B] } else { &[] });
+            let mut blue = vec![Target::Object(seer)];
+            if animated {
+                blue.push(Target::Object(reef));
+            }
+            for state in [&game.live, &game.restored] {
+                assert!(state.text_color_changes_v1.is_none());
+                assert!(engine::object_has_type(state, reef, CardType::Land));
+                assert_eq!(
+                    engine::object_has_type(state, reef, CardType::Creature),
+                    animated
+                );
+                assert_eq!(
+                    engine::legal_targets_for(TargetSpec::BluePermanent, &[], state),
+                    blue
+                );
+                assert_eq!(
+                    engine::legal_targets_for(TargetSpec::NonblackCreature, &[], state),
+                    [Target::Object(seer), Target::Object(hawk)]
+                );
+            }
+        };
+        check(&game, false);
+        game.activate(reef, 0, REEF_MANA, None);
+        check(&game, false);
+        game.pass_both();
+        check(&game, true);
+        game.through_cleanup(reef);
+        check(&game, false);
+    }
+}
+
+#[test]
+fn reef_animation_makes_red_elemental_blast_castable() {
+    for owner in [PlayerId::P0, PlayerId::P1] {
+        let caster = owner.opponent();
+        let mut state = ready_at(caster, Step::Main2);
+        let reef = put(&mut state, owner, "Restless Reef", Zone::Battlefield);
+        let blast = put(&mut state, caster, "Red Elemental Blast", Zone::Hand);
+        let mut game = Replay::new(state);
+        game.float(caster, &[R]);
+        assert!(matches!(&game.decision,
+            Decision::CastSpellOrPass { castable_spells, .. } if !castable_spells.contains(&blast)
+        ));
+        game.animate(reef, REEF_MANA, &[]);
+        game.colors(reef, &[U, B]);
+        game.cast_at_only_target(blast, reef, 1);
+        game.resolve_spell(blast);
+        assert_eq!(game.live.objects.get(reef).zone, Zone::Graveyard);
+    }
+}
+
+#[test]
+fn reef_animation_leaves_only_the_nonblack_control_for_snuff_out() {
+    for owner in [PlayerId::P0, PlayerId::P1] {
+        let caster = owner.opponent();
+        let mut state = ready_at(caster, Step::Main2);
+        let reef = put(&mut state, owner, "Restless Reef", Zone::Battlefield);
+        let hawk = put(&mut state, owner, "Glint Hawk", Zone::Battlefield);
+        let snuff = put(&mut state, caster, "Snuff Out", Zone::Hand);
+        let mut game = Replay::new(state);
+        game.animate(reef, REEF_MANA, &[]);
+        game.colors(reef, &[U, B]);
+        game.float(caster, &[C, C, C, B]);
+        game.cast_at_only_target(snuff, hawk, 0);
+        game.resolve_spell(snuff);
+        assert_eq!(game.live.objects.get(hawk).zone, Zone::Graveyard);
+        game.colors(reef, &[U, B]);
+    }
+}
+
+#[test]
+fn reef_animating_in_response_changes_pyroblast_resolution() {
+    for owner in [PlayerId::P0, PlayerId::P1] {
+        let caster = owner.opponent();
+        let mut state = ready_at(caster, Step::Main2);
+        let reef = put(&mut state, owner, "Restless Reef", Zone::Battlefield);
+        let blast = put(&mut state, caster, "Pyroblast", Zone::Hand);
+        let mut game = Replay::new(state);
+        game.colors(reef, &[]);
+        game.float(caster, &[R]);
+        game.cast_at_only_target(blast, reef, 1);
+        let pending = game.live.stack[0].v4.stack_item_id;
+
+        let mut unchanged = game.clone();
+        unchanged.resolve_spell(blast);
+        unchanged.colors(reef, &[]);
+
+        game.animate(reef, REEF_MANA, &[]);
+        game.colors(reef, &[U, B]);
+        assert_eq!(game.live.stack[0].v4.stack_item_id, pending);
+        game.resolve_spell(blast);
+        assert_eq!(game.live.objects.get(reef).zone, Zone::Graveyard);
+    }
+}

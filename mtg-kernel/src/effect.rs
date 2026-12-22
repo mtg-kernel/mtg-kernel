@@ -5456,6 +5456,10 @@ pub fn choose_resumable_target(state: &mut GameState, target: Target) -> Result<
         None
     };
     let exact_five = matches!(purpose, EffectTargetSelectionPurpose::SelectObjectsV1 { rule, .. } if rule.action == ObjectSelectionActionV1::TapFiveThenTransformSource);
+    let ugin_search = matches!(
+        purpose,
+        EffectTargetSelectionPurpose::EternalV1 { choice } if choice.is_ugin_search()
+    );
     let neutral_choices = state.engine.spellbench_neutral_v1.choices;
     let continuation = state.engine.pending_effect.as_mut().unwrap();
     let PendingEffectChoice::SelectTargets {
@@ -5484,7 +5488,8 @@ pub fn choose_resumable_target(state: &mut GameState, target: Target) -> Result<
     {
         selected.append(legal);
     }
-    if selected.len() == usize::from(*max_targets) {
+    // Auto-finishing Ugin's search would reveal that this was the last match.
+    if selected.len() == usize::from(*max_targets) && !ugin_search {
         complete_resumable_target_selection(continuation, fiend_artisan, neutral_choices)?;
     }
     squad_rallier_resolution_v1::record_boundary(state)?;
@@ -21390,17 +21395,15 @@ fn library_filter_matches(
                 && def.cost.generic <= 1
         }
         LibraryCardFilter::BlueInstantV1 => {
-            // Painter's Servant may make every card blue (eternal wave E9a).
             def.has_type(CardType::Instant)
-                && (def.colors.contains(&crate::mana::ManaColor::U)
-                    || crate::eternal_legacy_e9a_v1::statics::painter_mask(state)
-                        & crate::card_def::mana_color_mask(crate::mana::ManaColor::U)
-                        != 0)
+                && crate::eternal_legacy_e9a_v1::statics::card_has_color(
+                    state,
+                    binding.object,
+                    crate::mana::ManaColor::U,
+                )
         }
         LibraryCardFilter::ColorlessCreatureV1 => {
-            is_creature
-                && def.colors.is_empty()
-                && crate::eternal_legacy_e9a_v1::statics::painter_mask(state) == 0
+            is_creature && crate::engine::object_color_mask(state, binding.object) == 0
         }
         LibraryCardFilter::InstantOrFlashV1 => {
             def.has_type(CardType::Instant) || def.keywords.has(crate::card_def::Keywords::FLASH)
@@ -27666,29 +27669,7 @@ fn eval_cond(cond: &EffectCond, ctx: &ExecCtx, state: &GameState) -> bool {
         EffectCond::TargetIsColor(idx, color) => match ctx.targets.get(*idx as usize) {
             Some(Target::Object(id)) => {
                 let effective = crate::text_color_change_v1::resolving_color(state, ctx, *color);
-                let wanted = crate::card_def::mana_color_mask(effective);
-                if state.text_color_changes_v1.is_some() {
-                    return crate::engine::object_color_mask(state, *id) & wanted != 0;
-                }
-                // Wave P1a's color override (Wild Mongrel's chosen color, a
-                // split half's own colors on the stack) replaces the printed
-                // colors; an earlier Painter's addition is overwritten (613.7).
-                if let Some((mask, setter)) =
-                    crate::eternal_premodern_p1a_v1::statics::color_override_timed(state, *id)
-                {
-                    return (mask
-                        | crate::eternal_legacy_e9a_v1::statics::painter_mask_after(
-                            state, setter,
-                        ))
-                        & wanted
-                        != 0;
-                }
-                let def_idx = state.objects.get(*id).card_def;
-                // Painter's Servant's added color (eternal wave E9a).
-                crate::card_def::CARD_DEFS[def_idx as usize]
-                    .colors
-                    .contains(&effective)
-                    || crate::eternal_legacy_e9a_v1::statics::painter_mask(state) & wanted != 0
+                crate::engine::is_color(state, *id, effective)
             }
             _ => false,
         },

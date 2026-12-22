@@ -234,9 +234,9 @@ pub(super) fn payment(
             delve_exiled,
         });
     }
-    // A creature may pay either a matching pip or generic mana. Keep the
-    // first recovered grant as a fallback across all assignments of the
-    // same chosen creatures, so an existing payment keeps its priority.
+    // A creature may pay either a matching pip or generic mana. Compare
+    // retries across all assignments of the same chosen creatures, using
+    // the same priority as the wide and capped balances.
     fn assign(
         state: &GameState,
         p: &PendingCast,
@@ -244,8 +244,8 @@ pub(super) fn payment(
         remaining_cost: (Vec<mana::Pip>, u32),
         creature_spell: bool,
         excluded: &[ObjectId],
-        fallback: &mut Option<mana::PaymentPlan>,
-    ) -> Option<mana::PaymentPlan> {
+        fallback: &mut Option<mana::TapSolution<()>>,
+    ) -> Option<mana::TapSolution<()>> {
         let (pips, generic) = remaining_cost;
         let Some((current, remaining)) = chosen.split_first() else {
             let spell = selected(state, p)?;
@@ -270,11 +270,7 @@ pub(super) fn payment(
                     .iter()
                     .any(|ty| matches!(ty, CardType::Instant | CardType::Sorcery)),
             )?;
-            if solution.retried_grant {
-                fallback.get_or_insert(solution.plan);
-                return None;
-            }
-            return Some(solution.plan);
+            return solution.defer_retry(fallback);
         };
         let colors = if improvises(state, p) {
             0
@@ -322,7 +318,8 @@ pub(super) fn payment(
         &excluded,
         &mut fallback,
     )
-    .or(fallback)?;
+    .or(fallback)?
+    .plan;
     Some(SpellManaPaymentV1 {
         mana,
         convoke_tapped: excluded,

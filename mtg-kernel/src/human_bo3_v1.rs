@@ -12,6 +12,7 @@ mod bloom_tender_v24;
 mod employment_v18;
 mod labels;
 mod librarian_v20;
+mod pauper;
 pub use librarian_v20::*;
 mod life_ward_v8;
 pub use bloom_tender_v24::*;
@@ -142,6 +143,7 @@ struct BoundHumanDecisionV1 {
 pub struct HumanDecisionProjectorV1 {
     human_seat: PlayerSeatV1,
     use_v4_binding: bool,
+    pauper_labels: bool,
     next_prompt_seq: u64,
     pending: Option<BoundHumanDecisionV1>,
     accepted: Option<HumanActionReceiptV1>,
@@ -196,6 +198,7 @@ impl HumanDecisionProjectorV1 {
         Self {
             human_seat,
             use_v4_binding: false,
+            pauper_labels: false,
             next_prompt_seq: 1,
             pending: None,
             accepted: None,
@@ -208,6 +211,15 @@ impl HumanDecisionProjectorV1 {
         Self {
             use_v4_binding: true,
             ..Self::new(human_seat)
+        }
+    }
+
+    /// Fixed-seat Pauper play with London mulligans. Uses the same validated
+    /// V4 references, public menu ordering and submission binding as V4.
+    pub fn new_pauper_v4(human_seat: PlayerSeatV1) -> Self {
+        Self {
+            pauper_labels: true,
+            ..Self::new_v4(human_seat)
         }
     }
 
@@ -246,8 +258,11 @@ impl HumanDecisionProjectorV1 {
         if expected.acting_player != self.human_seat {
             return Err(HumanDecisionErrorV1::NotHumanTurn);
         }
-        let (observation, actions, binding) = self.decision_input(session, expected)?;
+        let (mut observation, mut actions, binding) = self.decision_input(session, expected)?;
         let cube_labels = self.cube_labels(session);
+        if self.pauper_labels && session.is_cube_v1() {
+            return Err(HumanDecisionErrorV1::UnsupportedPrompt);
+        }
         if let Some(pending) = &self.pending {
             if pending.expected == expected
                 && pending.binding == binding
@@ -260,7 +275,7 @@ impl HumanDecisionProjectorV1 {
             .next_prompt_seq
             .checked_add(1)
             .ok_or(HumanDecisionErrorV1::PromptSequenceExhausted)?;
-        let project = || {
+        let mut project = || {
             #[cfg(feature = "eternal-fixtures")]
             if cube_labels {
                 return visible::cube::project(
@@ -270,6 +285,34 @@ impl HumanDecisionProjectorV1 {
                         actions: &actions,
                     },
                     self.next_prompt_seq,
+                );
+            }
+            if self.pauper_labels {
+                let grants =
+                    pauper::trigger_grants(session.game_state(), &mut observation, &mut actions)?;
+                let choice = session
+                    .game_state()
+                    .engine
+                    .pending_effect
+                    .as_ref()
+                    .and_then(|effect| effect.choice.as_ref())
+                    .filter(|choice| PlayerSeatV1::from(choice.player()) == self.human_seat);
+                return visible::project_with_labels(
+                    &observation,
+                    &actions,
+                    self.human_seat,
+                    self.next_prompt_seq,
+                    Some(&grants),
+                    |action, handles| {
+                        pauper::label(
+                            action,
+                            &observation,
+                            handles,
+                            self.human_seat,
+                            choice,
+                            &grants,
+                        )
+                    },
                 );
             }
             visible::project_decision(

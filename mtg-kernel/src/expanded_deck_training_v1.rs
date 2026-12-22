@@ -93,6 +93,7 @@ const FRESH_CHECKPOINT_SCHEMA: &str = "mtg-kernel-expanded-deck-fresh-checkpoint
 const MAX_FILE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_BATCH_BYTES: u64 = 512 * 1024 * 1024;
 
+pub(crate) mod cube_hand_v2;
 mod encoder_refusal_voids_v1;
 #[cfg(test)]
 mod engine_ceiling_probe_v1;
@@ -108,8 +109,11 @@ pub use encoder_refusal_voids_v1::{
 /// The D9 learned pilot on M2's native collector (M5 PR3).
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_d9_collector_v1;
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod cube_m3_dev_panel_v1;
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_t13_panel_v1;
+mod m3_progress_v1;
 mod phase1_parallel_collection;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
 pub mod public_features;
@@ -1691,7 +1695,7 @@ fn is_false_v1(value: &bool) -> bool {
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
+#[serde(deny_unknown_fields, remote = "Self")]
 pub struct ExpandedEpisodeV1 {
     pub id: String,
     pub seed: u64,
@@ -1772,16 +1776,24 @@ pub struct ExpandedEpisodeV1 {
     pub max_stack_objects: Option<u32>,
     /// Explicit Cube flat-action union admission for a `limited40-v1`
     /// episode. False is omitted and preserves every prior serialized byte.
-    /// Last so older positional arrays still decode.
+    /// Trailing default keeps older positional arrays readable.
     #[serde(default, skip_serializing_if = "is_false_v1")]
     pub cube_flat_action_contract: bool,
     /// FlatV9 (M2 task T6): the game keeps the FlatV9 history record
     /// (`flat_v9_history_v1`) from its start, so collection and every replay
     /// of the episode see the same history. Required, and only allowed, with
     /// a FlatV9 learner. False is omitted and preserves every prior
-    /// serialized byte. Last so older positional arrays still decode.
+    /// serialized byte.
     #[serde(default, skip_serializing_if = "is_false_v1")]
     pub flat_v9: bool,
+    /// Name-level hand observations for new Cube games. A replay must
+    /// use the recorded choice even if the same decks are dealt again.
+    #[serde(
+        default,
+        skip_serializing_if = "is_false_v1",
+        deserialize_with = "cube_hand_v2::present_true"
+    )]
+    pub hand_knowledge_by_name_v2: bool,
 }
 
 /// Named game-level runtime rules profiles an episode may select.
@@ -1957,6 +1969,7 @@ impl ExpandedEpisodeV1 {
     }
 
     fn configurations_checked_v1(&self) -> Result<[DeckConfigurationV1; 2], String> {
+        self.check_cube_hand_v2()?;
         self.validate_opening_v1()?;
         // The priority-window rules' own refusals, with the episode's other
         // field checks: a collection is refused before any of its games is
@@ -3959,6 +3972,7 @@ fn episode_session_v1(
     episode: &ExpandedEpisodeV1,
     configs: &[DeckConfigurationV1; 2],
 ) -> Result<FastActorSessionV1, String> {
+    episode.check_cube_hand_v2()?;
     ensure(
         !episode.cube_flat_action_contract
             || episode.deck_format == Some(crate::sideboard::DeckFormatV1::Limited40V1),
@@ -3982,6 +3996,7 @@ fn episode_session_v1(
                 modes,
                 windows,
                 episode.deck_format,
+                episode.hand_knowledge_by_name_v2,
             )
         } else {
             FastActorSessionV1::reset_pauper_london_windows_deck_format_v1(
@@ -4011,6 +4026,7 @@ fn episode_session_v1(
                 PlayerId(episode.starting_player),
                 windows,
                 episode.deck_format,
+                episode.hand_knowledge_by_name_v2,
             )
         } else {
             FastActorSessionV1::reset_with_explicit_decks_and_limits_flat_action_v3_environment_v2_with_starting_player_windows_and_deck_format_v1(
@@ -4148,7 +4164,10 @@ fn collect_episode_hooked_v1(
 struct CollectionEpisodeOptionsV1<'a> {
     omit_opponent_tensors: bool,
     typed_refusals: bool,
+    /// D9 and T13 count successful policy steps, including substeps.
     progress: Option<&'a std::sync::atomic::AtomicU64>,
+    /// M3 observes completed physical decisions on both seats.
+    physical_progress: Option<&'a mut m3_progress_v1::ActiveAttempt>,
     /// D9 (`cube_d9_collector_v1`): the pod runner's play accounting and the
     /// attempt's own sampler streams. None keeps every prior behavior.
     play: Option<&'a mut dyn CollectionPlayHookV1>,
@@ -4188,6 +4207,7 @@ fn collect_episode_hooked_with_options_v1(
         omit_opponent_tensors,
         typed_refusals,
         progress,
+        mut physical_progress,
         mut play,
     } = options;
     let configs = episode.configurations()?;
@@ -4253,6 +4273,9 @@ fn collect_episode_hooked_with_options_v1(
     let config_hashes = configs.each_ref().map(|c| hex(&c.mainboard_sha256_v1()));
     let mut session = episode_session_v1(episode, &configs)?;
     restore_reset_cut_v1(&mut session, episode)?;
+    let initial_physical = physical_progress
+        .as_ref()
+        .map_or(0, |_| session.physical_decision_count());
     let seeds = match play.as_deref_mut() {
         Some(play) => play.started_v1(&session),
         None => paired_policy_seeds_v1(episode.seed),
@@ -4267,8 +4290,7 @@ fn collect_episode_hooked_with_options_v1(
     let mut search_played = Vec::new();
     #[cfg(feature = "fixture-flat-v4-json")]
     let fixture = crate::spellbench_scorer_v1::fixture_transport_v1::begin_episode_v1()?;
-    // T15 attribution, kept only with typed refusals: the last submitted
-    // action's source card and seat.
+    // T15 keeps its own copy for a subsequent typed refusal.
     let mut last_action: Option<(Option<u16>, u8)> = None;
     loop {
         match session.current_response() {
@@ -4304,7 +4326,10 @@ fn collect_episode_hooked_with_options_v1(
                     search_played: (!search_played.is_empty()).then_some(search_played),
                     opponent_tensors_omitted: omit_opponent_tensors,
                 };
-                validate_trajectory(&result)?;
+                // D9 deals from the episode seed but samples from the attempt's
+                // two physical-seat streams. Replay the pair used at reset.
+                let play_seeds = play.is_some().then_some(seeds);
+                validate_trajectory_with_play_seeds_v1(&result, play_seeds)?;
                 #[cfg(feature = "fixture-flat-v4-json")]
                 if let Some(fixture) = fixture {
                     fixture.finish_v1(result.decisions.len())?;
@@ -4406,12 +4431,12 @@ fn collect_episode_hooked_with_options_v1(
                         .or_else(|| decision_sampler_identity_v1(scores.logits.len()))
                         .map(str::to_owned),
                 };
-                if typed_refusals {
-                    last_action = Some((
-                        session.current_action_source_card_v1(selected),
-                        seat(d.acting_player),
-                    ));
-                }
+                last_action = submitted_action_v1(
+                    typed_refusals,
+                    physical_progress.as_deref_mut(),
+                    record.actor,
+                    || session.current_action_source_card_v1(selected),
+                );
                 if let Some(play) = play.as_deref_mut() {
                     play.submitted_v1(&session, &d, selected);
                 }
@@ -4419,10 +4444,31 @@ fn collect_episode_hooked_with_options_v1(
                 if let Some(progress) = progress {
                     progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                if let Some(attempt) = physical_progress.as_deref() {
+                    attempt.after_step(initial_physical, session.physical_decision_count());
+                }
                 decisions.push(record);
             }
         }
     }
+}
+
+/// Read the selected source once, while the pre-step menu is still current.
+/// M3 also needs submissions on the ordinary non-natural retry path.
+fn submitted_action_v1(
+    typed_refusals: bool,
+    observed: Option<&mut m3_progress_v1::ActiveAttempt>,
+    actor: u8,
+    source: impl FnOnce() -> Option<u16>,
+) -> Option<(Option<u16>, u8)> {
+    if !typed_refusals && observed.is_none() {
+        return None;
+    }
+    let action = (source(), actor);
+    if let Some(attempt) = observed {
+        attempt.submitted(action);
+    }
+    typed_refusals.then_some(action)
 }
 
 /// The attribution of a typed V4 encoder refusal at decision `d`, computed
@@ -4723,6 +4769,7 @@ type TolerantCollectionV1 = (
     Option<Value>,
 );
 
+#[cfg(test)]
 fn collect_episode_tolerant_v1(
     policy: &mut FrozenPlayPolicyV1,
     learner: &ExpandedSeatBehaviorV1,
@@ -4741,6 +4788,7 @@ fn collect_episode_tolerant_v1(
         max_non_natural_episode_fraction,
         ex1,
         false,
+        None,
     )
 }
 
@@ -4754,6 +4802,7 @@ fn collect_episode_tolerant_with_options_v1(
     max_non_natural_episode_fraction: f32,
     ex1: Option<&ex1_collect_v1::Ex1CollectOptionsV1>,
     omit_opponent_tensors: bool,
+    observer: Option<&m3_progress_v1::Observer>,
 ) -> Result<TolerantCollectionV1, (String, Vec<NonNaturalLedgerEntryV1>)> {
     let mut ledger = Vec::new();
     let mut attempt_episode = episode.clone();
@@ -4761,6 +4810,8 @@ fn collect_episode_tolerant_with_options_v1(
     // and counted, its rows are never taught.
     let mut ex1_attempts = Vec::new();
     for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
+        let mut active =
+            m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
         let mut hook = ex1
             .map(|options| {
                 ex1_collect_v1::Ex1EpisodeHookV1::new(options, policy, &attempt_episode, slot)
@@ -4776,6 +4827,7 @@ fn collect_episode_tolerant_with_options_v1(
             hook.as_mut(),
             CollectionEpisodeOptionsV1 {
                 omit_opponent_tensors,
+                physical_progress: active.as_mut(),
                 ..Default::default()
             },
         );
@@ -4788,6 +4840,7 @@ fn collect_episode_tolerant_with_options_v1(
         if let Some(hook) = hook {
             ex1_attempts.push(hook.finish_v1(&attempt_episode, outcome.is_ok()));
         }
+        m3_progress_v1::finish(active, &outcome);
         match outcome {
             Ok(trajectory) => {
                 let record = ex1.map(|_| {
@@ -4846,6 +4899,7 @@ fn collect_slot_voiding_v1(
     max_non_natural_episode_fraction: f32,
     voids: &EncoderRefusalVoidsV1,
     omit_opponent_tensors: bool,
+    observer: Option<&m3_progress_v1::Observer>,
 ) -> encoder_refusal_voids_v1::VoidingSlotV1 {
     use encoder_refusal_voids_v1::{
         panic_message_v1, void_entry_v1, CollectionStopReasonV1 as Reason, SlotFailureV1,
@@ -4872,6 +4926,8 @@ fn collect_slot_voiding_v1(
     };
     let mut attempt_episode = episode.clone();
     for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
+        let mut active =
+            m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
         let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             encoder_refusal_voids_v1::panic_if_injected_v1(attempt_episode.seed);
             collect_episode_hooked_with_options_v1(
@@ -4883,6 +4939,7 @@ fn collect_slot_voiding_v1(
                 CollectionEpisodeOptionsV1 {
                     omit_opponent_tensors,
                     typed_refusals: true,
+                    physical_progress: active.as_mut(),
                     ..Default::default()
                 },
             )
@@ -4890,6 +4947,7 @@ fn collect_slot_voiding_v1(
         let outcome = match played {
             Ok(outcome) => outcome,
             Err(payload) => {
+                m3_progress_v1::caught_panic(active);
                 out.panicked = true;
                 out.result = fail(
                     Reason::OtherFatal,
@@ -4907,6 +4965,7 @@ fn collect_slot_voiding_v1(
             ),
             other => other,
         };
+        m3_progress_v1::finish(active, &outcome);
         let last = attempt == NON_NATURAL_RETRY_LIMIT;
         match outcome {
             Ok(trajectory) => {
@@ -5078,6 +5137,14 @@ fn validate_actual_behaviors_v1(
 }
 
 fn validate_trajectory(t: &ExpandedTrajectoryV1) -> Result<(), String> {
+    // Stored trajectories always replay from their recorded episode seed.
+    validate_trajectory_with_play_seeds_v1(t, None)
+}
+
+fn validate_trajectory_with_play_seeds_v1(
+    t: &ExpandedTrajectoryV1,
+    play_seeds: Option<[u64; 2]>,
+) -> Result<(), String> {
     validate_behavior_shape_v1(t)?;
     validate_opening_record_v1(&t.episode, t.opening_record.as_ref())?;
     // FlatV7 and FlatV8 resolve to the V4 generation (`resolve_contract_v1`)
@@ -5155,6 +5222,18 @@ fn validate_trajectory(t: &ExpandedTrajectoryV1) -> Result<(), String> {
             &replayed
         }
     };
+    if let Some(seeds) = play_seeds {
+        return validate_episode_records_with_seeds_v1(
+            t.episode.configurations()?,
+            &t.episode,
+            &t.configuration_sha256,
+            decisions,
+            &t.terminal,
+            t.learner_sampler.as_deref(),
+            None,
+            seeds,
+        );
+    }
     validate_episode_records_with_learner_sampler_v1(
         &t.episode,
         &t.configuration_sha256,
@@ -5252,7 +5331,37 @@ fn validate_episode_records_with_search_v1(
     decisions: &[DecisionRecordV1],
     terminal: &RlSessionTerminalV1,
     learner_sampler: Option<&str>,
+    search: Option<(u8, SeatRowCheckV1<'_>)>,
+) -> Result<(), String> {
+    validate_episode_records_with_seeds_v1(
+        configs,
+        episode,
+        configuration_sha256,
+        decisions,
+        terminal,
+        learner_sampler,
+        search,
+        paired_policy_seeds_v1(episode.seed),
+    )
+}
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+thread_local! {
+    // A successful collector outcome alone cannot show that live replay ran.
+    static LAST_REPLAYED_SEEDS_V1: std::cell::Cell<Option<[u64; 2]>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[allow(clippy::too_many_arguments)]
+fn validate_episode_records_with_seeds_v1(
+    configs: [DeckConfigurationV1; 2],
+    episode: &ExpandedEpisodeV1,
+    configuration_sha256: &[String; 2],
+    decisions: &[DecisionRecordV1],
+    terminal: &RlSessionTerminalV1,
+    learner_sampler: Option<&str>,
     mut search: Option<(u8, SeatRowCheckV1<'_>)>,
+    seeds: [u64; 2],
 ) -> Result<(), String> {
     ensure(
         learner_sampler.is_none_or(|identity| {
@@ -5328,7 +5437,7 @@ fn validate_episode_records_with_search_v1(
     )?;
     let mut physical = physical_offset;
     let mut index = 0usize;
-    let mut rng = paired_policy_seeds_v1(episode.seed).map(SplitMix64::seed);
+    let mut rng = seeds.map(SplitMix64::seed);
     let mut sampler = WideCategoricalScratchV1::default();
     let mut unclamped = UnclampedSoftmaxScratchV1::default();
     let mut uniform_zeros = Vec::new();
@@ -5448,7 +5557,10 @@ fn validate_episode_records_with_search_v1(
     ensure(
         physical == terminal.physical_decision_count,
         "terminal physical count differs",
-    )
+    )?;
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    LAST_REPLAYED_SEEDS_V1.set(Some(seeds));
+    Ok(())
 }
 
 /// `(terminal_return, episode_ordinal, rows)`. `episode_ordinal` is this
@@ -6002,14 +6114,14 @@ pub enum ExpandedTrainingCommandV1 {
 }
 
 pub fn execute_v1(command: ExpandedTrainingCommandV1) -> Result<Value, String> {
-    execute_command_v1(command, None, None, false, false).map(|(value, _)| value)
+    execute_command_v1(command, None, None, false, false, None).map(|(value, _)| value)
 }
 
 pub(crate) fn execute_collect_with_carried_v1(
     command: ExpandedTrainingCommandV1,
     carried: Option<&CarriedLearnerV1>,
 ) -> Result<Value, String> {
-    execute_command_v1(command, carried, None, true, false).map(|(value, _)| value)
+    execute_command_v1(command, carried, None, true, false, None).map(|(value, _)| value)
 }
 
 pub(crate) fn execute_update_with_carried_v1(
@@ -6017,7 +6129,7 @@ pub(crate) fn execute_update_with_carried_v1(
     carried: Option<CarriedLearnerV1>,
     want_next_carried: bool,
 ) -> Result<(Value, Option<PendingCarriedLearnerV1>), String> {
-    execute_command_v1(command, None, carried, true, want_next_carried)
+    execute_command_v1(command, None, carried, true, want_next_carried, None)
 }
 
 fn execute_command_v1(
@@ -6026,6 +6138,7 @@ fn execute_command_v1(
     carried_update: Option<CarriedLearnerV1>,
     from_run: bool,
     want_next_carried: bool,
+    observer: Option<m3_progress_v1::Observer>,
 ) -> Result<(Value, Option<PendingCarriedLearnerV1>), String> {
     match command {
         ExpandedTrainingCommandV1::ESupportedUpdate {
@@ -6317,6 +6430,7 @@ fn execute_command_v1(
             encoder_refusal_voids,
             output_directory,
             carried_collect,
+            observer.as_ref(),
         )
         .map(|value| (value, None)),
         ExpandedTrainingCommandV1::Collect {
@@ -6339,6 +6453,7 @@ fn execute_command_v1(
                 "invalid collection size",
             )?;
             validate_max_non_natural_episode_fraction_v1(max_non_natural_episode_fraction)?;
+            cube_hand_v2::check_batch(&episodes)?;
             let mut ids = BTreeSet::new();
             for episode in &episodes {
                 episode.configurations()?;
@@ -6398,7 +6513,7 @@ fn execute_command_v1(
             let mut ex1_outputs = Vec::new();
             let mut ledger = Vec::new();
             // IIFE: the loop body needs `?` for ordinary per-episode errors,
-            // but a non-Natural terminal (see `collect_episode_tolerant_v1`)
+            // but a non-Natural terminal (see `collect_episode_tolerant_with_options_v1`)
             // must still let the ledger gathered so far reach disk before the
             // command as a whole fails, so the loop's outcome is captured
             // here rather than propagated directly out of the match arm.
@@ -6415,19 +6530,22 @@ fn execute_command_v1(
                         .as_ref()
                         .map(|s| opponent_cache.load(s))
                         .transpose()?;
-                    let (trajectory, entries, ex1_record) = collect_episode_tolerant_v1(
-                        &mut policy,
-                        &learner,
-                        opponent,
-                        episode,
-                        index,
-                        max_non_natural_episode_fraction,
-                        ex1.as_ref(),
-                    )
-                    .map_err(|(collection_error, entries)| {
-                        ledger.extend(entries);
-                        collection_error
-                    })?;
+                    let (trajectory, entries, ex1_record) =
+                        collect_episode_tolerant_with_options_v1(
+                            &mut policy,
+                            &learner,
+                            opponent,
+                            episode,
+                            index,
+                            max_non_natural_episode_fraction,
+                            ex1.as_ref(),
+                            false,
+                            observer.as_ref(),
+                        )
+                        .map_err(|(collection_error, entries)| {
+                            ledger.extend(entries);
+                            collection_error
+                        })?;
                     ledger.extend(entries);
                     let name = format!("episode-{index:04}.json");
                     outputs.push(publish_json(&output_directory, &name, &trajectory)?);
@@ -8823,6 +8941,9 @@ fn read_trajectory_batch_bounded_v1(
         }
         episodes.push(episode);
     }
+    // Standalone updates can combine pins from separate collections.
+    // Check the decoded header of every trajectory before preparation.
+    cube_hand_v2::check_batch(episodes.iter().map(|t| &t.episode))?;
     Ok(episodes)
 }
 
@@ -10302,6 +10423,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100,
             max_policy_steps: 1000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -10846,6 +10968,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100,
             max_policy_steps: 1000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -10962,6 +11085,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11108,6 +11232,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11255,6 +11380,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11400,6 +11526,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11528,6 +11655,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11669,6 +11797,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11822,6 +11951,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -11965,6 +12095,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -12125,6 +12256,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -12287,6 +12419,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 200_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -12335,6 +12468,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -13761,6 +13895,7 @@ pub(crate) mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -13827,6 +13962,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -13876,6 +14012,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14006,6 +14143,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14070,6 +14208,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14120,6 +14259,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14185,6 +14325,7 @@ pub(crate) mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -14265,6 +14406,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14307,6 +14449,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14367,6 +14510,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14410,6 +14554,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -14562,6 +14707,7 @@ pub(crate) mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -14950,6 +15096,7 @@ pub(crate) mod tests {
                     max_physical_decisions: 100_000,
                     max_policy_steps: 1_000_000,
                     cube_flat_action_contract: false,
+                    hand_knowledge_by_name_v2: false,
                     flat_v9: false,
                     max_stack_objects: None,
                     runtime_rules: None,
@@ -15385,6 +15532,7 @@ pub(crate) mod tests {
                     max_physical_decisions: 100_000,
                     max_policy_steps: 1_000_000,
                     cube_flat_action_contract: false,
+                    hand_knowledge_by_name_v2: false,
                     flat_v9: false,
                     max_stack_objects: None,
                     runtime_rules: None,
@@ -15540,6 +15688,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -15685,6 +15834,7 @@ pub(crate) mod tests {
             london_keep_offset: None,
             deck_format: None,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
         };
         let trajectory = collect_episode(&mut policy, &learner, None, &episode).unwrap();
@@ -15806,6 +15956,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -16282,6 +16433,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100_000,
             max_policy_steps: 1_000_000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -16763,6 +16915,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100000,
             max_policy_steps: 1000000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -16918,6 +17071,7 @@ pub(crate) mod tests {
             max_physical_decisions: 100000,
             max_policy_steps: 1000000,
             cube_flat_action_contract: false,
+            hand_knowledge_by_name_v2: false,
             flat_v9: false,
             max_stack_objects: None,
             runtime_rules: None,
@@ -17162,6 +17316,8 @@ pub(crate) mod tests {
     mod collected_tensor_tests;
     #[cfg(feature = "eternal-fixtures")]
     mod cube_d9_collector_tests;
+    #[cfg(feature = "eternal-fixtures")]
+    mod cube_hand_tests;
     pub(crate) mod deck_format_tests;
     mod field_coverage_probe_v1;
     mod london_update_golden_tests;

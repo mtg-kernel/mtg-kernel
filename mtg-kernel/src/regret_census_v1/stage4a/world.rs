@@ -306,11 +306,53 @@ pub(crate) fn apply_deck_prior(
     prior: &DeckPrior,
     seed: u64,
 ) -> Result<usize, String> {
+    let pins = contract_pinned(state);
+    apply_prior_with_pins(state, actor, prior, seed, pins)
+}
+
+/// Spellbench's human-play prior also preserves historical public sources
+/// that have left the battlefield. See pauper_play.rs for attribution.
+pub(super) fn apply_fast_prior(
+    state: &mut GameState,
+    actor: PlayerId,
+    prior: &DeckPrior,
+    seed: u64,
+) -> Result<usize, String> {
+    let mut pinned = contract_pinned(state);
+    // Only objects in unknown hand or library slots can be relabeled.
+    // A ceased source has no such slot. Preserve a public trigger source
+    // awaiting its target even if it has moved to a hidden zone.
+    for trigger in &state.engine.pending_triggers {
+        if trigger.controller == actor
+            && crate::trigger::pending_trigger_hidden_source_v1(state, trigger)
+        {
+            pinned.extend(trigger.source_contract.as_ref().map(|c| c.source));
+        }
+    }
+    // Avenging Hunter is the only source of the Initiative in this pool.
+    if let Some(c) = state.engine.initiative_source.filter(|c| {
+        state.initiative.is_some()
+            && c.zone == Zone::Battlefield
+            && CARD_DEFS
+                .get(c.card_def as usize)
+                .is_some_and(|d| d.name == "Avenging Hunter")
+    }) {
+        pinned.insert(c.source);
+    }
+    apply_prior_with_pins(state, actor, prior, seed, pinned)
+}
+
+fn apply_prior_with_pins(
+    state: &mut GameState,
+    actor: PlayerId,
+    prior: &DeckPrior,
+    seed: u64,
+    pinned: HashSet<ObjectId>,
+) -> Result<usize, String> {
     let opp = actor.opponent();
     // Contract-pinned objects keep their definition and count as observed.
     // With none among the unknown slots this is the original prior, draw for
     // draw; otherwise the remainder (and so every slot's draw) changes.
-    let pinned = contract_pinned(state);
     let slots: Vec<ObjectId> = unknown_slots(state, actor, opp)
         .into_iter()
         .filter(|id| !pinned.contains(id))

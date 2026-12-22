@@ -14,6 +14,9 @@ use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, StackItemKind, Step, Target, Zone};
 
+#[path = "eternal_legacy_e5b_v1/effective_colors.rs"]
+mod effective_colors;
+
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 
@@ -712,6 +715,53 @@ fn eye_of_ugin_discounts_colorless_eldrazi_and_finds_colorless_creatures() {
     settle_first(&mut state);
     assert!(hand_contains(&state, P0, smasher));
     assert!(state.objects.get(eye).tapped);
+}
+
+fn paid_eye_search(state: &mut GameState, player: PlayerId) -> ObjectId {
+    let eye = put(state, player, "Eye of Ugin", Zone::Battlefield);
+    pool(state, player, &[], 7);
+    activate(state, eye, 0, &[]);
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    assert!(state.objects.get(eye).tapped);
+    eye
+}
+
+#[test]
+fn eye_of_ugin_uses_library_colors_at_resolution() {
+    use super::eternal_vintage_e4b_v1::library_search_colors;
+    library_search_colors::check(
+        paid_eye_search,
+        library_search_colors::Matches {
+            printed: &["Reality Smasher"],
+            colorless: &["Reality Smasher", "Wild Mongrel"],
+            blue: &[],
+        },
+    );
+}
+
+#[test]
+fn eye_of_ugin_offers_each_grist_in_library_order_under_lattice() {
+    const GRIST: &str = "Grist, the Hunger Tide";
+    let mut state = game(&[GRIST, "Island", "Wild Mongrel", GRIST]);
+    // Same-name ties use library position, even when arena IDs run the other way.
+    state.players[0].library.swap(0, 3);
+    let library = &state.players[0].library;
+    let expected = [library[0], library[3], library[2]];
+    let lattice = put(&mut state, P1, "Mycosynth Lattice", Zone::Hand);
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(lattice, Zone::Battlefield),
+    );
+    settled(&mut state);
+    paid_eye_search(&mut state, P0);
+    let prompt = settle(&mut state).expect("Eye of Ugin search");
+    let Decision::ChooseEffectTargets { legal_targets, .. } = &prompt else {
+        panic!("expected a search, got {prompt:?}");
+    };
+    assert_eq!(*legal_targets, expected.map(Target::Object));
+    super::eternal_vintage_e4b_v1::library_search_colors::check_answers(
+        &state, P0, &expected, &prompt,
+    );
 }
 
 #[test]

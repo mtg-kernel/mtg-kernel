@@ -3,11 +3,11 @@
 //! interpreter stages, validates and answers them like the E3 choices.
 
 use super::{bind, binding_live, e5a, execute, token, E5aOpV1, KOZILEKS_COMMAND};
-use crate::card_def::{CardType, OptionalAdditionalCostDef, TargetSpec, CARD_DEFS};
+use crate::card_def::{CardDef, CardType, OptionalAdditionalCostDef, TargetSpec, CARD_DEFS};
 use crate::effect::{EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, PlayerRef};
 use crate::eternal_cards_v1::e3::{E3ChoiceKindV1, E3ChoiceV1};
 use crate::event::{self, ProposedEvent};
-use crate::ids::PlayerId;
+use crate::ids::{ObjectId, PlayerId};
 use crate::state::{GameState, Target, Zone};
 use crate::step_bound_v1::{crossed_v1, StopV1};
 use serde::{Deserialize, Serialize};
@@ -72,7 +72,7 @@ fn offer(
 fn library_cards(
     state: &GameState,
     player: PlayerId,
-    keep: impl Fn(&crate::card_def::CardDef) -> bool,
+    keep: impl Fn(ObjectId, &CardDef) -> bool,
 ) -> Vec<EffectObjectBinding> {
     state.players[player.index()]
         .library
@@ -81,7 +81,7 @@ fn library_cards(
         .filter(|&card| {
             CARD_DEFS
                 .get(state.objects.get(card).card_def as usize)
-                .is_some_and(&keep)
+                .is_some_and(|def| keep(card, def))
         })
         .map(|card| bind(state, card))
         .collect()
@@ -165,15 +165,14 @@ pub(crate) fn drive(
             ))
         }
         E5aOpV1::UginSearchV1 => {
-            // Painter's Servant colors every card (wave E9a).
-            let painted = crate::eternal_legacy_e9a_v1::statics::painter_mask(state) != 0;
-            let cards = library_cards(state, player, |def| {
-                !painted && def.colors.is_empty() && !def.has_type(CardType::Land) && !def.is_token
-            });
-            if cards.is_empty() {
+            // Skipping a nonempty library would reveal that Ugin found no matches.
+            if state.players[player.index()].library.is_empty() {
                 shuffle(state, player)?;
                 return Ok(false);
             }
+            let cards = library_cards(state, player, |card, def| {
+                !def.has_type(CardType::Land) && !def.is_token && super::is_colorless(state, card)
+            });
             let max = u16::try_from(cards.len()).unwrap_or(u16::MAX);
             offer(
                 continuation,
@@ -244,7 +243,7 @@ pub(crate) fn drive(
             Ok(true)
         }
         E5aOpV1::BeseechV1 => {
-            let cards = library_cards(state, player, |_| true);
+            let cards = library_cards(state, player, |_, _| true);
             if cards.is_empty() {
                 shuffle(state, player)?;
                 return Ok(false);
@@ -265,7 +264,7 @@ pub(crate) fn drive(
             Ok(true)
         }
         E5aOpV1::VampiricV1 => {
-            let cards = library_cards(state, player, |_| true);
+            let cards = library_cards(state, player, |_, _| true);
             if cards.is_empty() {
                 shuffle(state, player)?;
                 return Ok(false);

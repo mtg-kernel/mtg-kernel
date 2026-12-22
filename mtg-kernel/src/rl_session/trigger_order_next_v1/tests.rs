@@ -109,6 +109,7 @@ fn fast_at_group(
         ),
         ModeV1::CubeV1 => FastActorSessionV1::reset_cube_flat_action_v1(
             7, 123, 8192, max_policy_steps, ids, [deck(cards), deck(cards)], PlayerId::P0, windows, format,
+            false,
         ),
     }
     .unwrap();

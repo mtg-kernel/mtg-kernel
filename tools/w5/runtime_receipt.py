@@ -35,6 +35,11 @@ every match of every pinned H request. The scorer is recorded (the board run rec
 **Cube segments** (Cube M2 T12). `--cube-pins` selects a receipt with no board, census, H plans or S0 (all Pauper
 arguments are refused with it, and without it nothing above changes):
 
+Use --cube-id-export IDS.json, --cube-pins-sha256 SHA256 and --cube-trainer TRAINER with the separately
+versioned Cube hand inputs. This issues an unsigned engineering receipt only. It regenerates the complete
+prefix, checks the step-zero source, validates every native config without model loading and binds the previous
+completion to the previous typed config. It cannot prove execution, resolved episodes or production eligibility.
+
   runtime_receipt.py --training-config SEGMENT.json [...] --cube-pins PINS.json --cube-pool POOL.json
       --cube-constants CONSTANTS.json --cube-base BASE.json
       [--production --cube-pins-sha256 EXPECTED_DIGEST --cube-trainer TRAINER] [--out RECEIPT.json]
@@ -216,12 +221,8 @@ M3_DECLARATION = {
     "path": "LANES/lead/reviews/cube-briefs-20261122/decl-20261124/m3/M3-STAGE1-DECLARATION-draft3.md",
     "signed_text_sha256": "31fde858a7c02d6aef6f7829e1138e1d71ffefd4b12c810ef68f94fa6447abbf",
 }
-M3_DEALER_SHA256 = "0e60d49f40eb9509210f4e2f71e8d2cd7dac65e393696427043978556e5af497"  # M3.3 item 1.1
-M3_POOL_INPUTS = {  # M3.4 item 1: the frozen cube list and gaps (A1.2) and the active fence_v3
-    "cube_list": "e647de154da68a25caf5c97f022a9466311b2bf9d604143f35ceef9ac6aaf02d",
-    "gaps": "efad86376670270180b2ada893958b0065a57e8a0905565af1aae4e72a188cdd",
-    "fence": "8d02e845f1be12d636d4e6b3f1347b4d42f002e6c7ce67ce339114bcf6775e5c",
-}
+M3_DEALER_SHA256 = rp.M3_DEALER_SHA256
+M3_POOL_INPUTS = rp.M3_POOL_INPUTS
 M3_POOL_COUNTS = {"fenced": 15, "active_nonbasic": 525, "basics": 5}  # M3.4 item 1
 M3_CONSTANTS = {"deck_size": 40, "colours_per_seat": 2, "nonland_spells": 23, "nonbasic_lands": 3,
                 "basic_split": "even_first_colour_extra"}  # A1.3, unchanged by M3.3 item 1.2
@@ -264,17 +265,7 @@ def non_natural_fraction(pairs_per_update) -> float | None:
     return max(1, math.floor(0.0625 * n)) / n
 
 
-def gate1_observed(raw: dict, pool: dict, constants: dict, base: dict) -> dict:
-    source = base.get("initial_source")
-    play_import = source.get("play_import") if isinstance(source, dict) else None
-    return {"kernel_carddb_hash": pool.get("kernel_carddb_hash"),
-            "id_export_sha256": (pool.get("input_sha256") or {}).get("id_export"),
-            "pool_sha256": raw["inputs"]["pool_sha256"],
-            "pairs_per_update": constants.get("pairs_per_update"),
-            "constants_sha256": raw["inputs"]["constants_sha256"],
-            "flatv9_play_import_sha256": play_import.get("sha256") if isinstance(play_import, dict) else None,
-            "flatv9_feature_transfer": source.get("feature_transfer") if isinstance(source, dict) else None,
-            "card_semantics": base.get("card_semantics")}
+gate1_observed = rp.gate1_observed
 
 
 def cube_requirements(raw: dict, pins: dict, pool: dict, constants: dict, base: dict) -> list[dict]:
@@ -342,6 +333,10 @@ def match_genesis_checkpoint(raw: dict, card_db: str, transfer: dict) -> bool:
         checkpoint = rp.read_cube_json(data)
     except (OSError, ValueError, rp.ParityError):
         return False
+    return genesis_matches(checkpoint, card_db, transfer)
+
+
+def genesis_matches(checkpoint, card_db, transfer):
     if not (isinstance(checkpoint, dict)
             and checkpoint.get("schema") == "mtg-kernel-expanded-deck-fresh-checkpoint/v1"
             and checkpoint.get("training_math") == M3_RECIPE["training_math"]
@@ -393,6 +388,7 @@ def match_previous_update_receipts(pins: dict, segments: list[dict], per_segment
             if sha256_bytes(raw) != pin["sha256"]:
                 return False
             complete = rp.read_cube_json(raw)
+            rp.check_legacy_cube(complete)
         except (OSError, ValueError, rp.ParityError):
             return False
         if not isinstance(complete, dict) or complete.get("schema") != "mtg-kernel-native-expanded-iteration/v1":
@@ -408,6 +404,211 @@ def match_previous_update_receipts(pins: dict, segments: list[dict], per_segment
     return True
 
 
+def native_validation(trainer, config):
+    result = subprocess.run([str(trainer.resolve()), "--validate-config", str(config.resolve())],
+                            capture_output=True, text=True, timeout=60)
+    if result.returncode != 0:
+        raise ReceiptError(f"native config admission failed: {result.stderr.strip()}")
+    return rp.read_cube_json(result.stdout)
+
+
+HAND_RECEIPT = "w5-runtime-receipt-cube/cube-hand-v2"
+
+
+def read_pinned_json(pin):
+    rp.require_cube(rp.file_pin(pin), "expected a pinned JSON input")
+    data = Path(pin["path"]).read_bytes()
+    rp.require_cube(rp.sha256(data) == pin["sha256"], "different pinned JSON bytes")
+    return rp.read_cube_json(data)
+
+
+def check_file_digest(path, expected):
+    with path.open("rb") as stream:
+        if hashlib.file_digest(stream, "sha256").hexdigest() != expected:
+            raise ReceiptError(f"file differs from its SHA-256 pin: {path}")
+
+
+def hand_genesis(base, card_db):
+    """Bind the ordinary source and the untrained projection. This does not load the model."""
+    source = base["initial_source"]
+    # Native FlatV9 conversion retains the original fresh V4 import and its model digests.
+    # The transfer, checkpoint and effective inference observation are FlatV9.
+    imported, original = rp.flat_feature_identity(4)
+    features, runtime = rp.flat_feature_identity(9)
+    transfer = {f"expected_{key}": value for key, value in features.items()}
+    checkpoint = read_pinned_json(source["checkpoint"])
+    recipe = {"loss_identity": "gae_advantage_value/v1", "trajectories": [],
+              "gamma_bits": f32_bits(1), "gae_lambda_bits": f32_bits(0.9), "entropy_coefficient_bits": 0,
+              "learning_rate_bits": f32_bits(0.0001), "value_coefficient_bits": f32_bits(0.5)}
+    rp.require_cube(rp.same_json(transfer, source["feature_transfer"])
+                    and genesis_matches(checkpoint, card_db, transfer)
+                    and all(rp.same_json(checkpoint.get(k), v) for k, v in recipe.items())
+                    and not checkpoint.keys() & {"e_supported", "soft_q", "search_targets", "ex1", "exploration",
+                                                  "registry_transfer", "archive_distillation", "input_contract"},
+                    "different Cube genesis, FlatV9 feature pair or optimizer")
+    play = read_pinned_json(source["play_import"])
+    origin = checkpoint["source_import"]
+    rp.require_cube(set(play) == {"schema", "initialization", "parameters"}
+                    and play["schema"] == "mtg-kernel-fresh-initialization-source/v1"
+                    and origin["schema"] == "mtg-kernel-fresh-play-initialization/v1"
+                    and origin["destination_card_db_hash"] == card_db
+                    and all(origin[k] == v for k, v in imported.items())
+                    and origin["features_source_sha256"] == original["features_source_sha256"]
+                    and origin["feature_descriptor_sha256"] == original["feature_descriptor_sha256"],
+                    "different Cube learner or fresh V4 import")
+    for key, label in (("initialization", "initialization_manifest_sha256"), ("parameters", "initial_weights_sha256")):
+        pin = play[key]
+        rp.require_cube(rp.file_pin(pin) and origin[label] == pin["sha256"], "different fresh source")
+        check_file_digest(Path(pin["path"]), pin["sha256"])
+
+    semantics = None
+    if "card_semantics" not in base:
+        rp.require_cube("card_semantics" not in checkpoint and "model_architecture_version" not in checkpoint,
+                        "ID-only genesis has an attachment")
+    else:
+        table = base["card_semantics"]
+        # Only the pinned Eternal trainer reads and validates the table.
+        # Its admitted binding and dimensions must match the saved section.
+        projection = checkpoint["card_semantics"]
+        rp.require_cube(checkpoint["model_architecture_version"] == "kernel-policy-value-net-8-v9-cube+cse1"
+                        and set(projection) == {"schema", "binding", "p_step", "weight", "first_moments", "second_moments"}
+                        and projection["schema"] == "card_semantics_e1" and rp.is_sha256(projection["binding"])
+                        and projection["binding"] != "0" * 64
+                        and rp.same_json(projection["p_step"], 0), "different Arm E projection")
+        size = len(projection["weight"])
+        for key in ("weight", "first_moments", "second_moments"):
+            values = projection[key]
+            rp.require_cube(isinstance(values, list) and len(values) == size > 0
+                            and all(type(x) is int and x == 0 for x in values), "non-pristine Arm E genesis")
+        semantics = {"table_sha256": table["table_sha256"], "binding": projection["binding"], "parameters": size}
+    model = {**imported, "card_db_hash": card_db, "schema": "mtg-kernel-actual-play-model/v1"}
+    return origin, model, runtime, semantics
+
+
+def check_hand_totals(record, command, start, end, n, previous_total):
+    """Check the boundary counters that the next segment imports. The two slot classes may overlap."""
+    context = command["context"]
+    summary = record["encoder_refusal_void_summary"]
+    policy = command["config"]
+    limit = policy["max_voided_slots_per_update"]
+    prior = context["prior_voided_slots"]
+    rp.require_cube(type(prior) is int and previous_total <= prior <= previous_total + (end - start - 1) * limit
+                    and rp.same_json(context, {"prior_voided_slots": prior, "prior_scheduled_slots": (end - 1) * n,
+                                               "run_config_sha256": record["run_config_sha256"], "iteration": end - 1})
+                    and rp.same_json(summary["scheduled_slots"], n), "different previous refusal context")
+
+    def slots(key, cap):
+        actual = summary[key]
+        rp.require_cube(isinstance(actual, list) and len(actual) <= cap
+                        and all(type(i) is int and 0 <= i < n for i in actual)
+                        and actual == sorted(set(actual)), "invalid retry slots")
+        return set(actual)
+
+    voids = slots("voided_slots", limit)
+    halts = slots("non_natural_slots", max(1, n // 16))
+    union = slots("retry_affected_union_slots", policy["max_retry_affected_slots_per_update"])
+    total = prior + len(voids)
+    counts = {"prior_voided_slots": prior, "prior_scheduled_slots": (end - 1) * n,
+              "voided_slots": total, "scheduled_slots": end * n}
+    rp.require_cube(union == voids | halts and rp.same_json(summary["cumulative"], counts)
+                    and all(games < 2000 or failures * 200 <= games
+                            for failures, games in ((prior, (end - 1) * n), (total, end * n))),
+                    "different cumulative retry counts")
+    return total
+
+
+def hand_predecessors(docs, validations, origin, model, features):
+    """Match each predecessor to its own validated plan, then to the next checkpoint."""
+    pins = docs["pins"]
+    spans = pins["config_segments"]
+    n = 2 * docs["constants"]["pairs_per_update"]
+    previous_total = 0
+    for prior, current, proof in zip(spans[:-1], spans[1:], validations[:-1], strict=True):
+        start, end = prior["update_start"], prior["update_end"]
+        index = end - start - 1  # complete.json uses local indices, the retry context uses absolute ones.
+        pin = pins["previous_update_receipts"][str(end)]
+        expected = Path(prior["output_directory"]) / "iterations" / f"{index:06}" / "complete.json"
+        rp.require_cube(Path(pin["path"]) == expected, "unrelated prior iteration")
+        record = read_pinned_json(pin)
+        typed = proof["cube_hand"]["run_config_sha256"]
+        runtime = proof["runtime"]
+        engine = record["engine"]
+        rp.require_cube(record["schema"] == rp.HAND_ITERATION and rp.same_json(record["iteration"], index)
+                        and record["run_config_sha256"] == typed
+                        and all(rp.same_json(record[k], v) for k, v in rp.HAND_PROFILE.items())
+                        and engine["git_commit"] == runtime["engine_commit"]
+                        and engine["tracked_tree_sha256"] == runtime["tracked_tree_sha256"],
+                        "previous completion does not match its validated Cube config and engine")
+        output = record["output_identity"]
+        checkpoint = current["checkpoint"]
+        installed = output["model"]
+        digests = {"weights_sha256", "model_parameter_sha256", "embedding_table_sha256"}
+        rp.require_cube(output["schema"] == "mtg-kernel-expanded-deck-inference/v2"
+                        and rp.same_json(output["adam_step"], end) and rp.same_json(output["source_import"], origin)
+                        and all(output[k] == v for k, v in features.items())
+                        and set(installed) == model.keys() | digests
+                        and all(installed[k] == v for k, v in model.items())
+                        and all(rp.is_sha256(h) and h != "0" * 64 for h in
+                                (output["state_sha256"], *(installed[k] for k in digests)))
+                        and output["checkpoint_sha256"] == checkpoint["sha256"], "different continuation checkpoint")
+        check_file_digest(Path(checkpoint["path"]), checkpoint["sha256"])
+        command = record["encoder_refusal_voids"]
+        rp.require_cube(set(command) == {"config", "context"}
+                        and rp.same_json(command["config"], docs["base"]["encoder_refusal_voids"]),
+                        "different predecessor refusal policy")
+        previous_total = check_hand_totals(record, command, start, end, n, previous_total)
+
+
+def check_hand_validation(record, pin, config, card_db, semantics):
+    runtime = record["runtime"]
+    digests = ("tracked_tree_sha256", "card_registry_sha256", "feature_identity_source_sha256")
+    rp.require_cube(set(runtime) == {"engine_commit", "card_db_hash", *digests}
+                    and runtime["card_db_hash"] == card_db
+                    and re.fullmatch("[0-9a-f]{40}", runtime["engine_commit"]) and runtime["engine_commit"] != "0" * 40
+                    and all(rp.is_sha256(runtime[k]) and runtime[k] != "0" * 64 for k in digests),
+                    "no pinned Cube runtime")
+    digest = record["cube_hand"]["run_config_sha256"]
+    expected = {"schema": rp.HAND_VALIDATION, "config_sha256": pin["sha256"],
+                "cube_hand": {**rp.HAND_PROFILE, "run_config_sha256": digest, "eternal_fixtures": True,
+                              "card_semantics": semantics}, "runtime": runtime,
+                "validation_scope": "config-shape-and-registered-cards-only", "model_loaded": False,
+                "native_execution": False, "episode_count": sum(1 for _ in rp.episodes(config)),
+                "iterations": len(config["iterations"]), "collection_workers": config["collection_workers"],
+                "preparation_workers": config["preparation_workers"]}
+    rp.require_cube(rp.is_sha256(digest) and digest != "0" * 64 and rp.same_json(record, expected),
+                    "unexpected native validation identity or scope")
+
+
+def hand_receipt_v2(args):
+    if args.production:
+        raise ReceiptError("Cube hand v2 validation cannot issue a production receipt")
+    raw, docs, configs = rp.hand_inputs_from_cli(args)
+    pins, base = docs["pins"], docs["base"]
+    card_db = pins["pool"]["kernel_carddb_hash"]
+    requirements = cube_requirements(raw, pins, docs["pool"], docs["constants"], base)
+    rp.require_cube(all(row["status"] != "fails" for row in requirements)
+                    and re.fullmatch("[0-9a-f]{16}", card_db)
+                    and rp.same_json(base["max_prepared_tensor_mebibytes"], M3_PREPARED_TENSOR_MEBIBYTES)
+                    and rp.same_json(raw["episode_runtime_profiles"], [{**M3_EPISODE_PROFILE, rp.HAND: True}]),
+                    "different Cube candidate requirements or runtime profile")
+    origin, model, features, semantics = hand_genesis(base, card_db)
+    trainer = args.cube_trainer
+    rp.require_cube(trainer is not None and trainer.is_file(), "need the pinned trainer for validation")
+    trainer = trainer.resolve()
+    records = []
+    for path, pin, config in zip(args.training_config, raw["inputs"]["training_configs"], configs, strict=True):
+        check_file_digest(trainer, pins["trainer_sha256"])
+        record = native_validation(trainer, path)
+        check_hand_validation(record, pin, config, card_db, semantics)
+        rp.require_cube(not records or records[0]["runtime"] == record["runtime"], "mixed Cube trainer identities")
+        records.append(record)
+    hand_predecessors(docs, records, origin, model, features)
+    return {"schema": HAND_RECEIPT, "pass": True, "signed": False, "production": False,
+            "native_execution": False, "model_loaded": False, "profile": rp.HAND_PROFILE,
+            "trainer_sha256": pins["trainer_sha256"], "native_config_validation": records,
+            "fixtures": [row["id"] for row in requirements if row["status"] == "fixture"], "raw": raw}
+
+
 def validate_cube_native_configs(trainer, expected_sha, raw, configs) -> list[dict]:
     if trainer is None or not rp.is_sha256(expected_sha):
         raise ReceiptError("production requires --cube-trainer with a trusted trainer_sha256 pin")
@@ -418,11 +619,8 @@ def validate_cube_native_configs(trainer, expected_sha, raw, configs) -> list[di
     validation = []
     card_db_hash = raw["pins"]["pool"]["kernel_carddb_hash"]
     for config, pin in zip(configs, raw["inputs"]["training_configs"]):
-        result = subprocess.run([str(trainer.resolve()), "--validate-config", str(config.resolve())],
-                                capture_output=True, text=True, timeout=60)
-        if result.returncode != 0:
-            raise ReceiptError(f"native config admission failed: {result.stderr.strip()}")
-        record = json.loads(result.stdout)
+        record = native_validation(trainer, config)
+        rp.check_legacy_cube(record)
         if record.get("schema") != "phase1-native-expanded-config-validation/v1" \
                 or record.get("validation_scope") != "config-shape-and-registered-cards-only" \
                 or record.get("native_execution") is not False or record.get("model_loaded") is not False \
@@ -447,6 +645,13 @@ def cube_main(args, parser) -> int:
                                         ("--cube-base", args.cube_base)) if value is None]
     if missing:
         parser.error(f"--cube-pins requires {', '.join(missing)}")
+    if args.cube_id_export is not None:
+        try:
+            return rp.emit_hand(hand_receipt_v2(args), args.out)
+        except (OSError, ReceiptError, rp.ParityError, KeyError, ValueError, TypeError, AttributeError,
+                IndexError, subprocess.SubprocessError) as exc:
+            print(f"error: {exc!r}", file=sys.stderr)
+            return 1
     try:
         raw_receipt_path = (args.out or Path("runtime-parity-raw.json")).with_suffix(".raw.json")
         raw_receipt_path.unlink(missing_ok=True)  # never reuse an earlier raw receipt
@@ -522,7 +727,7 @@ def cube_main(args, parser) -> int:
             try:
                 native_validation = validate_cube_native_configs(
                     args.cube_trainer, docs["pins"].get("trainer_sha256"), raw, args.training_config)
-            except (OSError, ReceiptError, ValueError, AttributeError, subprocess.SubprocessError) as exc:
+            except (OSError, ReceiptError, rp.ParityError, ValueError, AttributeError, subprocess.SubprocessError) as exc:
                 requirements.append(requirement("gate1.native_config_admission", "M3.10",
                                                 "all configs accepted by the pinned trainer", str(exc), False))
     failing = [r["id"] for r in requirements if r["status"] == "fails"]
@@ -574,11 +779,12 @@ def main(argv=None) -> int:
     parser.add_argument("--production", action="store_true", help=argparse.SUPPRESS)  # see "Cube segments"
     parser.add_argument("--cube-pins-sha256", help=argparse.SUPPRESS)
     parser.add_argument("--cube-trainer", type=Path, help=argparse.SUPPRESS)
+    parser.add_argument("--cube-id-export", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     if args.cube_pins is not None:
         return cube_main(args, parser)
     if args.production or any(v is not None for v in (args.cube_pool, args.cube_constants, args.cube_base,
-                                                       args.cube_pins_sha256, args.cube_trainer)):
+                                                       args.cube_pins_sha256, args.cube_trainer, args.cube_id_export)):
         parser.error("Cube arguments require --cube-pins")
     try:
         raw_receipt_path = (args.out or Path("runtime-parity-raw.json")).with_suffix(".raw.json")

@@ -199,6 +199,7 @@ pub(super) fn collect_parallel_v1(
     encoder_refusal_voids: Option<EncoderRefusalVoidsCommandV1>,
     output_directory: PathBuf,
     carried: Option<&super::CarriedLearnerV1>,
+    observer: Option<&m3_progress_v1::Observer>,
 ) -> Result<Value, String> {
     let started = Instant::now();
     if collection_sampler.is_encoder_checked_uniform_v1() {
@@ -221,6 +222,7 @@ pub(super) fn collect_parallel_v1(
         !episodes.is_empty() && episodes.len() <= 1024,
         "invalid collection size",
     )?;
+    super::cube_hand_v2::check_batch(&episodes)?;
     ensure(
         !trajectory_format.uses_zstd1_payload() || record_envelope.is_none(),
         "binary_zstd1 trajectory format cannot be double-wrapped with record_envelope zstd1",
@@ -327,6 +329,7 @@ pub(super) fn collect_parallel_v1(
             record_envelope,
             trajectory_format,
             voids: &voids,
+            observer,
             output_directory: &output_directory,
             contexts,
             schedule: &schedule,
@@ -380,6 +383,7 @@ pub(super) fn collect_parallel_v1(
                 max_non_natural_episode_fraction,
                 ex1.as_ref(),
                 trajectory_format.omits_opponent_tensors(),
+                observer,
             )
             .map_err(|(collection_error, entries)| {
                 ledger
@@ -536,6 +540,7 @@ struct VoidingRunV1<'a> {
     record_envelope: RecordEnvelopeV1,
     trajectory_format: TrajectoryRecordFormatV1,
     voids: &'a EncoderRefusalVoidsCommandV1,
+    observer: Option<&'a m3_progress_v1::Observer>,
     output_directory: &'a Path,
     contexts: Vec<CollectorV1>,
     schedule: &'a [usize],
@@ -571,6 +576,7 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
         record_envelope,
         trajectory_format,
         voids,
+        observer,
         output_directory,
         contexts,
         schedule,
@@ -636,6 +642,7 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                     max_non_natural_episode_fraction,
                     &voids.config,
                     trajectory_format.omits_opponent_tensors(),
+                    observer,
                 ))
             }));
             let mut slot = match played {
@@ -979,6 +986,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -1136,6 +1144,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -1252,6 +1261,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -1381,6 +1391,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -1477,6 +1488,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -1604,6 +1616,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,
@@ -1734,6 +1747,7 @@ mod tests {
                 max_physical_decisions: 100_000,
                 max_policy_steps: 1_000_000,
                 cube_flat_action_contract: false,
+                hand_knowledge_by_name_v2: false,
                 flat_v9: false,
                 max_stack_objects: None,
                 runtime_rules: None,

@@ -1020,6 +1020,7 @@ impl FastActorSessionV1 {
         starting_player: PlayerId,
         windows: [crate::priority_action_windows_v1::SeatPriorityWindowsV1; 2],
         deck_format: Option<crate::sideboard::DeckFormatV1>,
+        hand_knowledge_by_name_v2: bool,
     ) -> Result<Self, RlSessionError> {
         Self::reset_explicit_decks_v2_with_contract_v1(
             episode_id,
@@ -1032,6 +1033,7 @@ impl FastActorSessionV1 {
             windows,
             deck_format,
             FlatActionContractModeV1::CubeV1,
+            hand_knowledge_by_name_v2,
             |_| Ok(()),
         )
         .map(|(session, ())| session)
@@ -1058,6 +1060,7 @@ impl FastActorSessionV1 {
             [crate::priority_action_windows_v1::SeatPriorityWindowsV1::HarnessV2; 2],
             None,
             FlatActionContractModeV1::V2,
+            false,
             |state| {
                 if state.active_player != starting_player
                     || state

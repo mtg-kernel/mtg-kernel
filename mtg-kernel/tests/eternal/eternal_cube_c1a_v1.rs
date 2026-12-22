@@ -705,6 +705,14 @@ fn oust_does_nothing_when_its_target_left_before_it_resolved() {
 
 // ---- Path to Exile ------------------------------------------------------------------
 
+#[path = "eternal_cube_c1a_v1/metamorph_search.rs"]
+pub(super) mod metamorph_search;
+
+#[test]
+fn path_to_exile_offers_the_stolen_metamorphs_last_controller_a_search() {
+    metamorph_search::check("Path to Exile", Zone::Exile);
+}
+
 /// Settles a Path to Exile (or Winds of Abandon), answering its
 /// controller's choice to search and the search with `land` when `Some`,
 /// and declining (or finding nothing, for Winds) otherwise. Returns who was
@@ -1533,6 +1541,11 @@ fn damn_does_nothing_when_its_target_left_before_it_resolved() {
 // ---- Winds of Abandon ----------------------------------------------------------------
 
 #[test]
+fn normal_winds_of_abandon_makes_the_stolen_metamorphs_last_controller_search() {
+    metamorph_search::check("Winds of Abandon", Zone::Exile);
+}
+
+#[test]
 fn winds_of_abandon_exiles_a_creature_you_dont_control_and_its_controller_searches() {
     for (caster, victim_seat) in [(P0, P1), (P1, P0)] {
         let mut state = game(&["Forest", "Island", "Island"]);
@@ -1717,6 +1730,49 @@ fn winds_of_abandon_overload_with_no_creature_to_exile_does_nothing() {
 }
 
 // ---- Unexpectedly Absent -------------------------------------------------------------
+
+#[path = "eternal_cube_c1a_v1/citadel_x.rs"]
+pub(super) mod citadel_x;
+
+#[test]
+fn citadel_casts_unexpectedly_absent_with_x_zero_on_a_stolen_creature() {
+    for caster in [P0, P1] {
+        let owner = caster.opponent();
+        let (mut state, absent) = citadel_x::position(caster, "Unexpectedly Absent");
+        let target = put(&mut state, owner, "Wild Mongrel", Zone::Battlefield);
+        let dominate = put(&mut state, caster, "Dominate", Zone::Hand);
+        pool(&mut state, caster, &[ManaColor::U; 2], 0);
+        pool(&mut state, caster, &[ManaColor::W; 6], 0);
+
+        // Dominate's first payable X is two. The three white mana left over
+        // could pay for X = 1 on an ordinary cast of Unexpectedly Absent.
+        cast(&mut state, dominate, &[Target::Object(target)]);
+        assert!(matches!(
+            next(&mut state),
+            Decision::ChooseEffectOption { source, option_count, .. }
+                if source == dominate && option_count > 1
+        ));
+        act(&mut state, Action::ChooseEffectOption(0));
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(state.stack[0].v4.x_value, 2);
+        settled(&mut state);
+        assert_eq!(mana(&state, caster, ManaColor::W), 3);
+        let mut expected = state.players[owner.index()].library.clone();
+        expected.insert(0, target);
+
+        let state = citadel_x::resolve(state, caster, absent, target, 2, |on_stack| {
+            let stolen = on_stack.objects.get(target);
+            assert_eq!((stolen.owner, stolen.controller), (owner, caster));
+            assert!(on_stack.players[caster.index()]
+                .battlefield
+                .contains(&target));
+        });
+        assert_eq!(zone(&state, target), Zone::Library);
+        assert_eq!(state.players[owner.index()].library, expected);
+        assert!(!state.players[caster.index()].library.contains(&target));
+        assert!(!state.players[caster.index()].battlefield.contains(&target));
+    }
+}
 
 #[test]
 fn unexpectedly_absent_puts_the_permanent_beneath_the_top_x_cards() {

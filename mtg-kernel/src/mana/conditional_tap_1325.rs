@@ -340,6 +340,7 @@ fn academy_surplus_retry_keeps_the_first_island() {
             &sources,
             &state,
             actor,
+            super::TapPayment::Other,
         )
         .unwrap();
         assert_eq!(plan.taps, [(first, ManaColor::U), (second, ManaColor::U)]);

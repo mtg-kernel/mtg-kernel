@@ -18,8 +18,85 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 68 lets Chandra, Hope's Beacon copy a redirected spell with its
-/// current or last targets even if it changed controllers (#1331).
+/// 90 stops Debt to the Deathless, Last Breath, Return to Dust, Suspend,
+/// Overencumbered and Ghost Vacuum at the event that crosses the step
+/// limit, before their next operation (#1133).
+///
+/// 89 uses the chosen printed spell form when offering and paying for
+/// hand casts with Omniscience, including Ice (#1481).
+///
+/// 88 previews the colors of each half of Fire // Ice for cast offers
+/// and form choices. Checks for protection from monocolored use the
+/// spell's current colors (#1478).
+///
+/// 87 uses the chosen half's colors when a resolving copy of Ice
+/// rechecks its target before tapping it (#1476).
+///
+/// 86 uses the chosen half's colors when a copy of Fire rechecks its
+/// targets and applies damage prevention as it resolves (#1473).
+///
+/// 85 uses the chosen half's colors while a physical Fire // Ice spell
+/// resolves, including Fire's target and damage checks (#1470).
+///
+/// 84 lets Dispel target instant Adventures and their live copies by
+/// checking the chosen spell form on the stack (#1468).
+///
+/// 83 uses a live Standard spell copy's chosen form to determine its
+/// color for targeting and resolution (#1467).
+///
+/// 82 uses the current colors of original Standard spells on the stack
+/// and Limited permanents for targeting and resolution (#1465).
+///
+/// 81 checks the effective colors of Standard permanents when choosing
+/// targets and resolving spells, even without text changes (#1435).
+///
+/// 80 counts a returned Ajani as a new permanent when Ajani, Nacatl
+/// Avenger checks for another red permanent (#1456).
+///
+/// 79 checks effective colors when casting with Mystic Forge or searching
+/// with Ugin, Eye of the Storms (#1453). The opponent no longer sees how
+/// many cards match Ugin's search (#1457).
+///
+/// 78 uses effective colors when Consign to Memory targets or counters a
+/// spell, It That Heralds the End boosts other creatures, and Ajani,
+/// Nacatl Avenger checks for another red permanent (#1437).
+///
+/// 77 preserves the color chosen for Painter's Servant and the type and
+/// color effects of Mycosynth Lattice through later ability loss. Spending
+/// mana as any color still requires an active permission (#1446).
+///
+/// 76 uses each library card's effective color when Merchant Scroll or
+/// Eye of Ugin's search ability resolves, accounting for the entry order
+/// of Mycosynth Lattice and Painter's Servant (#1436).
+///
+/// 75 applies Standard land animations, creature upgrades and Auras in
+/// timestamp order when they set colors (#1434).
+///
+/// 74 lets spells and activated abilities use another source for a single
+/// colored symbol when a granted tap would leave too little mana for the
+/// generic cost (#1432).
+///
+/// 73 orders Painter's Servant, Mycosynth Lattice, color-setting Auras,
+/// Surge Engine and land animations by timestamp. Spells and their copies
+/// use the chosen spell form for color, including when Lattice leaves.
+/// Crew no longer restores an animated land's earlier creature subtype
+/// through Swift Reconfiguration (#1408, #1409).
+///
+/// 72 lets a player pay life for a Phyrexian symbol when a spell or
+/// activated ability needs the available mana for its generic cost (#1416).
+///
+/// 71 lets a player casting Bitter Triumph with Bolas's Citadel pay
+/// 3 life instead of discarding a card, in addition to Citadel's 2 life (#1398).
+///
+/// 70 lets spells and activated abilities pay generic costs from a full
+/// color to make room for triggered mana when other payments fail (#1361).
+///
+/// 69 applies Oko's Elk effect to face-down permanents and orders its
+/// type and color changes with Unable to Scream and Painter's Servant
+/// by timestamp (#1120, #1124).
+///
+/// 68 lets a paid Arcane Denial counter a Misdirection that targets
+/// it when both spells were cast from hand (#1346).
 ///
 /// 67 checks Phyrexian Tower and Lazotep Quarry mana replacements and
 /// pool capacity after paying the selected creature cost (#1333).
@@ -233,7 +310,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 68;
+pub const ENGINE_RULES_VERSION_V1: u32 = 90;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

@@ -97,7 +97,7 @@ type Result<T> = std::result::Result<T, RlContractError>;
 /// A raw JSON value whose deserializer rejects duplicate object keys at every
 /// nesting level. `serde_json::Value` otherwise accepts duplicates using
 /// last-key-wins semantics, which is unsafe at the policy artifact boundary.
-struct StrictJsonValue(serde_json::Value);
+pub(crate) struct StrictJsonValue(pub(crate) serde_json::Value);
 
 impl<'de> Deserialize<'de> for StrictJsonValue {
     fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
@@ -14767,7 +14767,7 @@ fn pending_effect_semantic_v4_akroma_inner_fake_v50(
                     ) || matches!(
                         purpose,
                         crate::effect::EffectTargetSelectionPurpose::EternalV1 { choice }
-                            if choice.is_extraction_search()
+                            if choice.is_extraction_search() || choice.is_ugin_search()
                     )) && acting_player != *player;
                     #[cfg(feature = "popular-202612-fixtures")]
                     let redact_search_shape = redact_search_shape || (acting_player != *player && matches!(

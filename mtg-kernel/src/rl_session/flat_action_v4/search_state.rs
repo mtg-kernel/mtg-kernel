@@ -613,6 +613,7 @@ impl FastActorSessionV1 {
         if let Err(error) = sample {
             // Opt-in local correctness diagnostics only. Never overwrite a prior
             // root, expose this private state in a policy input, or resume play.
+            #[cfg(not(target_arch = "wasm32"))]
             if let Some(path) = std::env::var_os("MTG_V4_SEARCH_FAILURE_STATE") {
                 use std::io::Write;
                 if let Ok(mut file) = std::fs::OpenOptions::new()
@@ -688,7 +689,10 @@ impl FastActorSessionV1 {
                 Err(failure) => {
                     // Recording only (mtg-kernel#380): keep the inner error that
                     // the sampler's rejection kind does not carry.
+                    #[cfg(not(target_arch = "wasm32"))]
                     let dump = std::env::var_os("MTG_V4_SEARCH_BOUNDARY_FAILURE_STATE");
+                    #[cfg(target_arch = "wasm32")]
+                    let dump = None::<std::ffi::OsString>;
                     if encoding_failure.is_some() || dump.is_some() {
                         let candidates =
                             &copy.current.as_ref().expect("installed above").candidates;
@@ -698,6 +702,7 @@ impl FastActorSessionV1 {
                             original_candidates,
                             candidates,
                         );
+                        #[cfg(not(target_arch = "wasm32"))]
                         if let Some(path) = dump {
                             write_boundary_failure_state_v1(
                                 path, actor, seed, &failure, self, &copy,
@@ -758,6 +763,7 @@ fn boundary_encoding_failure_v1(
 /// Opt-in local correctness diagnostics only (like
 /// `MTG_V4_SEARCH_FAILURE_STATE`): the first boundary encoding failure's
 /// root and sampled states. Never overwrites a file or resumes play.
+#[cfg(not(target_arch = "wasm32"))]
 fn write_boundary_failure_state_v1(
     path: std::ffi::OsString,
     actor: PlayerId,

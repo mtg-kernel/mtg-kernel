@@ -29,7 +29,15 @@ pub mod bulk {
 
     pub struct Decompressor;
 
+    pub fn decompress_to_buffer(_data: &[u8], _out: &mut [u8]) -> io::Result<usize> {
+        Err(unavailable())
+    }
+
     impl Decompressor {
+        pub fn upper_bound(_data: &[u8]) -> Option<usize> {
+            None
+        }
+
         pub fn new() -> io::Result<Self> {
             Err(unavailable())
         }

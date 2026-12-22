@@ -31,6 +31,8 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
+pub mod dealt_hand_v2;
+
 /// Schema tag of a [`GameLine`].
 pub const GAME_LINE_SCHEMA: &str = "cube_b_census_game/v1";
 /// Schema tag of the run record the census example writes.
@@ -544,6 +546,10 @@ fn mainboard_deck(value: &Value, label: &str) -> Result<Deck, String> {
         return Err(format!("{label}: empty mainboard"));
     }
     sorted.sort_unstable();
+    Ok(deck_from_sorted(&sorted))
+}
+
+fn deck_from_sorted(sorted: &[u16]) -> Deck {
     let mut deck = Deck::default();
     let mut at = 0;
     while at < sorted.len() {
@@ -554,11 +560,25 @@ fn mainboard_deck(value: &Value, label: &str) -> Result<Deck, String> {
         deck.push(sorted[at], run as u32);
         at += run;
     }
-    Ok(deck)
+    deck
 }
 
 fn optional_text(value: &Value) -> Option<String> {
     value.as_str().map(str::to_owned)
+}
+
+// DealtEpisode::play always uses the original Limited hand rule. Discarding
+// a request for by-name knowledge here would give the old game a new label.
+fn check_legacy_hand_profile(value: &Value, label: &str) -> Result<(), String> {
+    if value.get("cube_hand_profile").is_some()
+        || !matches!(
+            value.get("hand_knowledge_by_name_v2"),
+            None | Some(Value::Bool(false))
+        )
+    {
+        return Err(format!("{label}: unsupported census hand profile"));
+    }
+    Ok(())
 }
 
 /// Parses a `deal.py` schedule (`{"kernel_carddb_hash": ..., "iterations":
@@ -571,7 +591,19 @@ pub fn parse_dealt_schedule(
     carddb_hash: &str,
     caps: &GameCaps,
 ) -> Result<DealtSchedule, String> {
-    let doc: Value = serde_json::from_str(text).map_err(|error| format!("schedule: {error}"))?;
+    // A duplicate enclosing key could otherwise replace a marked episode.
+    let doc =
+        crate::rl::parse_strict_json_value(text).map_err(|error| format!("schedule: {error}"))?;
+    // The standalone pair dealer and four-game Read B share this reader.
+    if doc.get("schema").is_some_and(|schema| {
+        !matches!(
+            schema.as_str(),
+            Some("cube_deal_schedule/v1" | "cube_deal_read_b/v1")
+        )
+    }) {
+        return Err("unsupported dealt schedule schema".to_owned());
+    }
+    check_legacy_hand_profile(&doc, "schedule")?;
     let hash = doc["kernel_carddb_hash"]
         .as_str()
         .ok_or("schedule has no kernel_carddb_hash")?;
@@ -585,12 +617,15 @@ pub fn parse_dealt_schedule(
         .ok_or("schedule has no iterations list")?;
     let mut episodes = Vec::new();
     for (iteration, entry) in iterations.iter().enumerate() {
+        check_legacy_hand_profile(entry, &format!("iteration {iteration}"))?;
         let list = entry["episodes"]
             .as_array()
             .ok_or_else(|| format!("iteration {iteration} has no episodes list"))?;
         for (slot, item) in list.iter().enumerate() {
             let label = format!("iteration {iteration} episode {slot}");
+            check_legacy_hand_profile(item, &label)?;
             let episode = &item["episode"];
+            check_legacy_hand_profile(episode, &label)?;
             let id = episode["id"]
                 .as_str()
                 .ok_or_else(|| format!("{label}: no string id"))?;

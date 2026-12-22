@@ -12,6 +12,9 @@ use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, StackItemKind, Step, Target, Zone};
 
+#[path = "eternal_vintage_e5a_v1/library_colors.rs"]
+mod library_colors;
+
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 
@@ -611,6 +614,553 @@ fn bolas_citadel_casts_from_the_top_paying_life_and_plays_lands_from_it() {
     activate(&mut state, citadel, 0, &[]);
     settle_first(&mut state);
     assert_eq!(state.players[1].life, 10);
+}
+
+mod citadel_bitter_triumph {
+    use super::*;
+    use mtg_kernel::engine::CastMode::{Alternative, Normal};
+    use mtg_kernel::rl::{self, ActionSemanticV1};
+    use mtg_kernel::state::{
+        CastMethodV4, PaidCostRefV4, SpellCastRouteV4, StackSourceContractV4, StackTargetContractV4,
+    };
+    use mtg_kernel::surface::SurfaceDecision;
+
+    const CITADEL: &str = "Bolas's Citadel";
+
+    fn setup(
+        player: PlayerId,
+        life: i32,
+        grant: &str,
+        hand: &[&str],
+    ) -> (GameState, ObjectId, ObjectId) {
+        let mut state = first_main(player);
+        state.players[player.index()].life = life;
+        put(&mut state, player, grant, Zone::Battlefield);
+        let target = put(
+            &mut state,
+            player.opponent(),
+            "Gurmag Angler",
+            Zone::Battlefield,
+        );
+        let spell = put(&mut state, player, "Bitter Triumph", Zone::Library);
+        for name in hand {
+            put(&mut state, player, name, Zone::Hand);
+        }
+        (state, spell, target)
+    }
+
+    // Keep one uninterrupted game. Reload at each issued decision and again
+    // after the answer, before the driver commits any forced choices.
+    fn answer(state: &mut GameState, action: Action) -> Decision {
+        let offered = next(state);
+        let mut restored = reload(state);
+        assert_eq!(next(&mut restored), offered);
+        engine::step(state, action.clone()).unwrap();
+        engine::step(&mut restored, action).unwrap();
+        assert_eq!(*state, restored);
+        let mut restored = reload(&restored);
+        let decision = next(state);
+        assert_eq!(next(&mut restored), decision);
+        assert_eq!(*state, restored);
+        decision
+    }
+
+    fn payments(state: &GameState) -> Vec<CommittedEvent> {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| {
+                matches!(
+                    event,
+                    CommittedEvent::LifeLoss { .. }
+                        | CommittedEvent::ManaAdded { .. }
+                        | CommittedEvent::ZoneChange {
+                            from: Zone::Hand,
+                            ..
+                        }
+                )
+            })
+            .cloned()
+            .collect()
+    }
+
+    fn check_stack(
+        state: &GameState,
+        player: PlayerId,
+        spell: ObjectId,
+        target: ObjectId,
+        discard: Option<ObjectId>,
+    ) {
+        assert!(state.engine.pending_cast.is_none() && state.engine.pending_discard.is_none());
+        let [item] = state.stack.as_slice() else {
+            panic!("expected one finalized spell")
+        };
+        assert_eq!(item.kind, StackItemKind::Spell);
+        assert_eq!((item.source, item.controller), (spell, player));
+        assert_eq!(item.targets, [Target::Object(target)]);
+        assert_eq!(
+            item.v4.target_contracts,
+            [StackTargetContractV4::of_object(state, target)]
+        );
+        assert_eq!(item.v4.cast_method, Some(CastMethodV4::Normal));
+        let contract = StackSourceContractV4::capture(state, spell, CastMethodV4::Normal);
+        assert_eq!(item.v4.source_contract, Some(contract));
+        let origin = contract.spell_cast_origin.unwrap();
+        assert_eq!(origin.origin_zone, Zone::Library);
+        assert_eq!(origin.finalized_method, Some(CastMethodV4::Normal));
+        assert_eq!(
+            origin.route,
+            SpellCastRouteV4::LibraryPermissionV1 {
+                holder: player,
+                permission_zone_change_count: origin.origin_zone_change_count,
+            }
+        );
+        let casts = &state.eternal_v1.as_ref().unwrap().e5a.library_casts;
+        assert_eq!(casts.len(), 1);
+        assert_eq!(casts[0].card.object, spell);
+        assert_eq!(
+            casts[0].card.zone_change_count,
+            origin.origin_zone_change_count
+        );
+        assert_eq!(casts[0].holder, player);
+        assert!(casts[0].pay_life);
+        assert_eq!(item.v4.mana_spent.0, 0);
+        assert_eq!(item.discarded, discard.as_slice());
+        assert_eq!(
+            item.v4.paid_cost_refs,
+            discard
+                .map(|card| PaidCostRefV4::capture(state, card))
+                .as_slice()
+        );
+        let history = &state.engine.event_history;
+        let mut published = history.iter().filter_map(|event| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } => Some(receipt),
+            _ => None,
+        });
+        let receipt = published.next().unwrap();
+        assert!(published.next().is_none());
+        assert_eq!((receipt.spell, receipt.controller), (spell, player));
+        assert_eq!(
+            receipt.public_identity,
+            mtg_kernel::cast_identity_v1::PublicIdentityV1::Known {
+                card_def: id("Bitter Triumph")
+            }
+        );
+        assert_eq!(receipt.origin_zone, Zone::Library);
+        assert_eq!(
+            receipt.origin_zone_change_count,
+            origin.origin_zone_change_count
+        );
+        assert_eq!(receipt.stack_zone_change_count, contract.zone_change_count);
+        assert_eq!(receipt.stack_item_id, item.v4.stack_item_id);
+        assert_eq!(
+            history
+                .iter()
+                .filter(|event| matches!(event, CommittedEvent::SpellCast { .. }))
+                .count(),
+            1
+        );
+        assert_eq!(
+            history.get(receipt.spell_cast_history_index as usize),
+            Some(&CommittedEvent::SpellCast {
+                spell,
+                controller: player
+            })
+        );
+        assert_eq!(state.players[player.index()].spells_cast_this_turn, 1);
+    }
+
+    #[test]
+    fn forced_and_explicit_payments_keep_the_normal_library_cast() {
+        for player in [P0, P1] {
+            for (life, hand_count, mode) in [
+                (6, 0, Alternative),
+                (5, 0, Alternative),
+                (6, 1, Alternative),
+                (5, 1, Alternative),
+                (6, 1, Normal),
+                (5, 1, Normal),
+                (4, 1, Normal),
+                (6, 2, Normal),
+                (4, 2, Normal),
+            ] {
+                let (mut state, spell, target) = setup(
+                    player,
+                    life,
+                    CITADEL,
+                    &["Lightning Bolt", "Brainstorm"][..hand_count],
+                );
+                let hand = state.players[player.index()].hand.clone();
+                assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+                assert!(matches!(next(&mut state), Decision::CastSpellOrPass {
+                    player: actor, castable_spells, ..
+                } if actor == player && castable_spells == [spell]));
+                assert_eq!(
+                    answer(&mut state, Action::CastSpell(spell)),
+                    Decision::ChooseTargets {
+                        player,
+                        spell,
+                        remaining: 1,
+                        legal_targets: vec![Target::Object(target)],
+                        can_finish: false,
+                    }
+                );
+                let pending = state.engine.pending_cast.as_ref().unwrap();
+                assert_eq!(pending.cast_mode, None);
+                assert_eq!(pending.source_contract.cast_method, CastMethodV4::Normal);
+                let stack_id = state.stack[0].v4.stack_item_id;
+                let mut result = answer(&mut state, Action::ChooseTarget(Target::Object(target)));
+                if life >= 5 && !hand.is_empty() {
+                    assert_eq!(
+                        result,
+                        Decision::ChooseCastMode {
+                            player,
+                            spell,
+                            options: vec![Normal, Alternative]
+                        }
+                    );
+                    assert!(payments(&state).is_empty());
+                    result = answer(&mut state, Action::ChooseCastMode(mode));
+                }
+                if hand_count == 2 {
+                    assert_eq!(
+                        result,
+                        Decision::Discard {
+                            player,
+                            count: 1,
+                            choices: hand.clone()
+                        }
+                    );
+                    assert!(payments(&state).is_empty());
+                    result = answer(&mut state, Action::Discard(vec![hand[1]]));
+                }
+                let discard = (mode == Normal).then(|| *hand.last().unwrap());
+                let additional = match discard {
+                    Some(object) => CommittedEvent::ZoneChange {
+                        object,
+                        from: Zone::Hand,
+                        to: Zone::Graveyard,
+                        controller_before: player,
+                    },
+                    None => CommittedEvent::LifeLoss { player, amount: 3 },
+                };
+                let expected = [additional, CommittedEvent::LifeLoss { player, amount: 2 }];
+                assert_eq!(payments(&state), expected);
+                assert_eq!(state.stack[0].v4.stack_item_id, stack_id);
+                check_stack(&state, player, spell, target, discard);
+                let remaining = life - if discard.is_some() { 2 } else { 5 };
+                let caster = &state.players[player.index()];
+                assert_eq!(caster.life, remaining);
+                assert_eq!(caster.mana_pool, [0; 6]);
+                assert_eq!(
+                    caster.hand,
+                    hand[..hand_count - usize::from(discard.is_some())]
+                );
+                assert_eq!(caster.graveyard, discard.as_slice());
+                assert_eq!(zone(&state, target), Zone::Battlefield);
+                if remaining == 0 {
+                    assert_eq!(
+                        result,
+                        Decision::GameOver {
+                            winner: Some(player.opponent())
+                        }
+                    );
+                    assert!(caster.has_lost);
+                    assert_eq!(zone(&state, spell), Zone::Stack);
+                    continue;
+                }
+                assert!(
+                    matches!(result, Decision::CastSpellOrPass { player: p, .. } if p == player)
+                );
+                assert!(
+                    matches!(answer(&mut state, Action::Pass), Decision::CastSpellOrPass { player: p, .. } if p == player.opponent())
+                );
+                assert!(matches!(
+                    answer(&mut state, Action::Pass),
+                    Decision::CastSpellOrPass { .. }
+                ));
+                assert!(state.stack.is_empty());
+                assert_eq!(zone(&state, spell), Zone::Graveyard);
+                assert_eq!(zone(&state, target), Zone::Graveyard);
+                assert_eq!(state.players[player.index()].life, remaining);
+                assert_eq!(payments(&state), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn insufficient_combined_life_or_missing_permission_refuses_before_announcement() {
+        for player in [P0, P1] {
+            for (life, grant, hand) in [
+                (4, CITADEL, false),
+                (1, CITADEL, true),
+                (6, "Future Sight", false),
+                (6, "Mystic Forge", true),
+            ] {
+                let (mut state, spell, _) = setup(
+                    player,
+                    life,
+                    grant,
+                    if hand { &["Lightning Bolt"] } else { &[] },
+                );
+                if grant != CITADEL {
+                    pool(&mut state, player, &[ManaColor::B], 1);
+                }
+                assert!(!castable(&mut state, spell));
+                let mut restored = reload(&state);
+                assert_eq!(next(&mut restored), next(&mut state));
+                for game in [&mut state, &mut restored] {
+                    let before = game.clone();
+                    assert!(engine::step(game, Action::CastSpell(spell)).is_err());
+                    assert_eq!(*game, before);
+                    assert_eq!(game.players[player.index()].library[0], spell);
+                    assert!(payments(game).is_empty());
+                }
+            }
+        }
+    }
+
+    fn view(state: &GameState, player: PlayerId) -> rl::ObservationV5 {
+        let mut state = state.clone();
+        rl::enable_public_shroud_v1(&mut state);
+        let surface = mtg_kernel::policy_surface_v5::PolicySurfaceV5::new();
+        rl::observe_policy_v5(&state, &surface, player, 0, 0, 0, 1).unwrap()
+    }
+
+    #[test]
+    fn mode_actions_bind_the_caster_and_hidden_cards_stay_private() {
+        for player in [P0, P1] {
+            for mode in [Normal, Alternative] {
+                check_hidden_cards(player, mode);
+            }
+        }
+    }
+
+    fn check_hidden_cards(player: PlayerId, mode: engine::CastMode) {
+        let (mut state, spell, target) = setup(player, 6, CITADEL, &["Lightning Bolt", "Swamp"]);
+        let (mut other, _, _) = setup(player, 6, CITADEL, &["Brainstorm", "Swamp"]);
+        let discard = state.players[player.index()].hand[1];
+        let opponent = player.opponent();
+        let mut decision = next(&mut state);
+        assert_eq!(next(&mut other), decision);
+        assert_eq!(
+            view(&state, player).known_library_cards[player.index()][0]
+                .card
+                .stable
+                .arena_id,
+            spell.0
+        );
+        assert!(view(&state, opponent).known_library_cards[player.index()].is_empty());
+        let mut actions = vec![
+            Action::CastSpell(spell),
+            Action::ChooseTarget(Target::Object(target)),
+            Action::ChooseCastMode(mode),
+        ];
+        if mode == Normal {
+            actions.push(Action::Discard(vec![discard]));
+        }
+        for action in actions {
+            assert_eq!(view(&state, opponent), view(&other, opponent));
+            assert_ne!(view(&state, player).own_hand, view(&other, player).own_hand);
+            if matches!(action, Action::ChooseCastMode(_)) {
+                let prompt = SurfaceDecision::Decision(decision.clone());
+                let actions = rl::legal_action_candidates_v1(&prompt, &state).unwrap();
+                assert_eq!(
+                    actions,
+                    rl::legal_action_candidates_v1(&prompt, &reload(&state)).unwrap()
+                );
+                assert_eq!(actions.len(), 2);
+                for (index, mode) in [Normal, Alternative].into_iter().enumerate() {
+                    let record = &actions[index].record;
+                    assert_eq!(record.selected_index as usize, index);
+                    let ActionSemanticV1::ChooseCastMode {
+                        actor,
+                        source,
+                        mode: offered,
+                    } = &record.semantic
+                    else {
+                        panic!("expected cost choice")
+                    };
+                    assert_eq!(*actor, rl::PlayerSeatV1::from(player));
+                    assert_eq!(source.arena_id, spell.0);
+                    assert_eq!(*offered, mode);
+                    assert_eq!(record.display_text, None);
+                    rl::validate_selected_action(&actions, index, &record.stable_id).unwrap();
+                    let wrong = rl::make_legal_action_v1(
+                        record.selected_index,
+                        ActionSemanticV1::ChooseCastMode {
+                            actor: opponent.into(),
+                            source: source.clone(),
+                            mode,
+                        },
+                        None,
+                    )
+                    .unwrap();
+                    assert!(
+                        rl::validate_selected_action(&actions, index, &wrong.stable_id).is_err()
+                    );
+                }
+            }
+            decision = answer(&mut state, action.clone());
+            act(&mut other, action);
+            assert_eq!(next(&mut other), decision);
+        }
+        assert_eq!(view(&state, opponent), view(&other, opponent));
+        assert_ne!(view(&state, player).own_hand, view(&other, player).own_hand);
+        assert_eq!(
+            zone(&state, discard),
+            if mode == Normal {
+                Zone::Graveyard
+            } else {
+                Zone::Hand
+            }
+        );
+    }
+
+    fn rejects_restored(state: &GameState, change: impl FnOnce(&mut GameState)) {
+        let mut changed = state.clone();
+        change(&mut changed);
+        let mut restored = reload(&changed);
+        assert!(matches!(
+            engine::advance_until_decision(&mut restored),
+            Decision::Halted { .. }
+        ));
+        assert_eq!(restored.players, changed.players);
+        assert_eq!(restored.stack, changed.stack);
+        assert_eq!(restored.engine.event_history, changed.engine.event_history);
+    }
+
+    #[test]
+    fn restored_choices_require_the_original_grant_actor_and_payable_branch() {
+        for player in [P0, P1] {
+            let (mut empty, spell, _) = setup(player, 6, CITADEL, &[]);
+            cast(&mut empty, spell, &[]);
+            // A legacy discard seed must still have a card to pay with.
+            rejects_restored(&empty, |s| {
+                s.engine.pending_cast.as_mut().unwrap().cast_mode = Some(Normal)
+            });
+            let (mut state, spell, target) =
+                setup(player, 6, CITADEL, &["Lightning Bolt", "Brainstorm"]);
+            cast(&mut state, spell, &[]);
+            assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+            rejects_restored(&state, |s| {
+                s.engine.pending_cast.as_mut().unwrap().cast_mode = Some(Alternative)
+            });
+            // The previous Citadel announcement already selected discard.
+            let mut old = reload(&state);
+            old.engine.pending_cast.as_mut().unwrap().cast_mode = Some(Normal);
+            choose_target(&mut old, Target::Object(target));
+            assert!(matches!(next(&mut old), Decision::Discard { .. }));
+            rejects_restored(&old, |s| {
+                s.engine.pending_cast.as_mut().unwrap().cast_mode = Some(Alternative)
+            });
+            rejects_restored(&old, |s| {
+                s.engine.pending_discard.as_mut().unwrap().player = player.opponent()
+            });
+            let discard = old.players[player.index()].hand[0];
+            assert!(matches!(
+                answer(&mut old, Action::Discard(vec![discard])),
+                Decision::CastSpellOrPass { .. }
+            ));
+            check_stack(&old, player, spell, target, Some(discard));
+            assert_eq!(old.players[player.index()].life, 4);
+
+            choose_target(&mut state, Target::Object(target));
+            assert!(matches!(next(&mut state), Decision::ChooseCastMode { .. }));
+            rejects_restored(&state, |s| {
+                s.engine.pending_cast.as_mut().unwrap().controller = player.opponent()
+            });
+            rejects_restored(&state, |s| {
+                s.eternal_v1.as_mut().unwrap().e5a.library_casts.clear()
+            });
+            rejects_restored(&state, |s| {
+                s.eternal_v1.as_mut().unwrap().e5a.library_casts[0].holder = player.opponent()
+            });
+            rejects_restored(&state, |s| {
+                s.eternal_v1.as_mut().unwrap().e5a.library_casts[0]
+                    .card
+                    .zone_change_count += 1
+            });
+            engine::step(&mut state, Action::ChooseCastMode(Alternative)).unwrap();
+            assert!(payments(&state).is_empty());
+            rejects_restored(&state, |s| s.players[player.index()].life = 4);
+            rejects_restored(&state, |s| {
+                s.eternal_v1.as_mut().unwrap().e5a.library_casts[0].pay_life = false
+            });
+            rejects_restored(&state, |s| {
+                s.engine
+                    .pending_cast
+                    .as_mut()
+                    .unwrap()
+                    .additional_cost_discarded = Some(vec![discard])
+            });
+            assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+            check_stack(&state, player, spell, target, None);
+            rejects_restored(&state, |s| {
+                let item = &mut s.stack[0].v4;
+                item.cast_method = Some(CastMethodV4::Alternative);
+                let contract = item.source_contract.as_mut().unwrap();
+                contract.cast_method = CastMethodV4::Alternative;
+                contract
+                    .spell_cast_origin
+                    .as_mut()
+                    .unwrap()
+                    .finalized_method = item.cast_method;
+                s.objects.get_mut(spell).v4.spell_cast_origin = contract.spell_cast_origin;
+            });
+        }
+    }
+
+    #[test]
+    fn an_available_mana_permission_does_not_replace_citadels_payment() {
+        for player in [P0, P1] {
+            let (mut state, spell, target) = setup(player, 6, CITADEL, &["Lightning Bolt"]);
+            put(&mut state, player, "Future Sight", Zone::Battlefield);
+            pool(&mut state, player, &[ManaColor::B], 1);
+            let mana = state.players[player.index()].mana_pool;
+            cast(&mut state, spell, &[Target::Object(target)]);
+            assert!(matches!(next(&mut state), Decision::ChooseCastMode { .. }));
+            // Even a payable discard and enough floating mana cannot change
+            // the normal permission selected when the spell was announced.
+            rejects_restored(&state, |s| {
+                s.engine.pending_cast.as_mut().unwrap().cast_mode = Some(Normal);
+                s.eternal_v1.as_mut().unwrap().e5a.library_casts[0].pay_life = false;
+            });
+            assert!(matches!(
+                answer(&mut state, Action::ChooseCastMode(Alternative)),
+                Decision::CastSpellOrPass { .. }
+            ));
+            check_stack(&state, player, spell, target, None);
+            assert_eq!(state.players[player.index()].life, 1);
+            assert_eq!(state.players[player.index()].mana_pool, mana);
+        }
+    }
+
+    #[test]
+    fn ordinary_library_mana_permission_cannot_substitute_the_life_branch() {
+        for player in [P0, P1] {
+            let (mut state, spell, target) = setup(player, 6, "Future Sight", &["Lightning Bolt"]);
+            let discard = state.players[player.index()].hand[0];
+            pool(&mut state, player, &[ManaColor::B], 1);
+            cast(&mut state, spell, &[Target::Object(target)]);
+            rejects_restored(&state, |s| {
+                s.engine.pending_cast.as_mut().unwrap().cast_mode = Some(Alternative)
+            });
+            rejects_restored(&state, |s| {
+                s.engine.pending_cast.as_mut().unwrap().cast_mode = Some(Alternative);
+                s.eternal_v1.as_mut().unwrap().e5a.library_casts[0].pay_life = true;
+            });
+            let mut restored = reload(&state);
+            settled(&mut state);
+            settled(&mut restored);
+            assert_eq!(state, restored);
+            assert_eq!(state.players[player.index()].life, 6);
+            assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+            assert_eq!(zone(&state, discard), Zone::Graveyard);
+            assert_eq!(zone(&state, target), Zone::Graveyard);
+        }
+    }
 }
 
 #[test]

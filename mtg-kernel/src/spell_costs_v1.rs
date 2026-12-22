@@ -170,6 +170,9 @@ pub(super) struct SpellComponentChoicesV1 {
 }
 
 pub(super) struct SelectedSpellManaCostsV1 {
+    /// Reserved alongside Bitter Triumph's additional cost. Citadel still
+    /// commits its own payment separately after the spell's components.
+    citadel_life: u32,
     granted_flashback_v1: bool,
     breach_escape: bool,
     escape_second_form: bool,
@@ -693,7 +696,8 @@ impl SelectedSpellManaCostsV1 {
                 CostComponent::PayLife(amount) => Some(u32::from(*amount)),
                 _ => None,
             })
-            .sum::<u32>();
+            .sum::<u32>()
+            + self.citadel_life;
         if self.convoke {
             let (mana, convoke_tapped) =
                 mana::plan_spell_mana_total_with_convoke_subtypes_with_grant_v72(
@@ -893,6 +897,7 @@ fn selected_spell_mana_costs_with_escape(
     let splice =
         replicate.is_none() && crate::eternal_pauper_e8b_v1::splice_cost(definition).is_some();
     let mut selected = SelectedSpellManaCostsV1 {
+        citadel_life: 0,
         breach_escape,
         escape_second_form,
         granted_flashback_v1: false,
@@ -1249,6 +1254,31 @@ pub(super) fn selected_spell_mana_costs_for_source_v1(
     )
 }
 
+/// Both the base-cost removal and the mana-X restriction use the same
+/// selected spell. Citadel's library payment stays on its existing route.
+fn replaces_printed_mana_cost(
+    state: &GameState,
+    source: ObjectId,
+    player: PlayerId,
+    definition: &card_def::CardDef,
+    method: CastMethodV4,
+    mode: u8,
+) -> bool {
+    if !cfg!(feature = "eternal-fixtures") {
+        return false;
+    }
+    match method {
+        CastMethodV4::Normal => {
+            crate::eternal_cards_v1::e3::free_hand_cast_selected(state, source, player, mode)
+                || crate::eternal_e5a_v1::permissions::citadel_cast(state, source, player)
+        }
+        CastMethodV4::Omen if mode == 1 && super::has_printed_second_form(definition) => {
+            crate::eternal_cards_v1::e3::free_hand_cast_selected(state, source, player, mode)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn selected_spell_mana_costs_for_source_grant_v1(
     source: ObjectId,
@@ -1301,10 +1331,13 @@ fn selected_spell_mana_costs_for_source_grant_v1(
     if state.engine.pending_cast.as_ref().is_some_and(|pending| {
         pending.spell == source
             && pending.cast_mode == Some(super::CastMode::Alternative)
-            && crate::eternal_legacy_e8a_v1::graveyard_life_choice(
+            && crate::eternal_legacy_e8a_v1::independent_life_choice(
                 definition,
+                source,
                 pending.origin_zone,
                 method,
+                player,
+                state,
             )
     }) {
         selected.choose_life_instead_of_discard(definition)?;
@@ -1429,15 +1462,16 @@ fn selected_spell_mana_costs_for_source_grant_v1(
             return None;
         }
         selected.costs.remove(0);
-    } else if cfg!(feature = "eternal-fixtures")
-        && method == CastMethodV4::Normal
-        && (crate::eternal_cards_v1::e3::free_hand_cast_selected(state, source, player, mode)
-            || crate::eternal_e5a_v1::permissions::citadel_cast(state, source, player))
-    {
+    } else if replaces_printed_mana_cost(state, source, player, definition, method, mode) {
         // Omniscience, Aluren: "without paying its mana cost". Bolas's
         // Citadel: "pay life equal to its mana value rather than pay its
         // mana cost", paid as the cast completes.
         selected.costs.remove(0);
+        if crate::eternal_legacy_e8a_v1::bitter_triumph_life_cost(definition).is_some()
+            && crate::eternal_e5a_v1::permissions::citadel_cast(state, source, player)
+        {
+            selected.citadel_life = u32::from(definition.mana_value);
+        }
     } else if cfg!(feature = "eternal-fixtures")
         && crate::eternal_cube_c9a_v1::is_airbent_exile_cast(state, source, player)
     {
@@ -1673,8 +1707,14 @@ pub(super) fn selected_spell_quote_with_grant_wide_x_v59(
     grant: Option<super::sphinx_lore_cast_v1::CostGrant>,
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Option<SpellManaPaymentV1> {
-    let bitter =
-        crate::eternal_legacy_e8a_v1::graveyard_life_choice(definition, origin_zone, method);
+    let bitter = crate::eternal_legacy_e8a_v1::independent_life_choice(
+        definition,
+        source,
+        origin_zone,
+        method,
+        player,
+        state,
+    );
     if bitter || super::mandatory_cast_cost_v1::mana_branch(definition).is_some() {
         let pending = state
             .engine
@@ -1820,11 +1860,7 @@ fn selected_spell_quote_branch_grant_v1(
         && (super::resolution_cast_v1::free_cast_for(state, source, player)
             || (cfg!(feature = "eternal-fixtures")
                 && crate::eternal_cube_c9a_v1::is_airbent_exile_cast(state, source, player))
-            || (cfg!(feature = "eternal-fixtures")
-                && method == CastMethodV4::Normal
-                && (crate::eternal_cards_v1::e3::free_hand_cast_selected(
-                    state, source, player, mode,
-                ) || crate::eternal_e5a_v1::permissions::citadel_cast(state, source, player))))
+            || replaces_printed_mana_cost(state, source, player, definition, method, mode))
     {
         return None;
     }
@@ -1879,7 +1915,14 @@ fn selected_spell_quote_branch_grant_v1(
         state,
         grant,
     )?;
-    if crate::eternal_legacy_e8a_v1::graveyard_life_choice(definition, origin_zone, method) {
+    if crate::eternal_legacy_e8a_v1::independent_life_choice(
+        definition,
+        source,
+        origin_zone,
+        method,
+        player,
+        state,
+    ) {
         if forced_branch == Some(true) {
             selected.choose_life_instead_of_discard(definition)?;
         }
