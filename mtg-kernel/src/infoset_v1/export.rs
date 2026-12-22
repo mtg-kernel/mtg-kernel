@@ -1097,19 +1097,15 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
             };
             links.insert((at, *copy));
             links.insert((entry.start_event, *copy));
-            // The token's waiting ward already names this time on the
-            // battlefield. Once the spell or ability that it would counter
-            // has left, only its targeting event proves the ward (#1696).
-            let mut waiting = state.stack.iter().filter(|row| row.source == *copy);
-            if waiting.any(waiting_ward_v1) {
-                let targeted =
-                    history.of_kinds_v2(&[crate::event_history_v1::EventKindV1::Targeted]);
-                links.extend(targeted.filter_map(|(at, event)| {
-                    matches!(event, E::Targeted { target, target_zone_change_count, .. }
-                        if target == copy && *target_zone_change_count == entry.start_gen)
-                    .then_some((at, *copy))
-                }));
-            }
+            // The same holds for every event in which the token became a
+            // target on the battlefield. After it left, its waiting ward or
+            // a spell that still names it can need that event (#1696).
+            let targeted = history.of_kinds_v2(&[crate::event_history_v1::EventKindV1::Targeted]);
+            links.extend(targeted.filter_map(|(at, event)| {
+                matches!(event, E::Targeted { target, target_zone_change_count, .. }
+                    if target == copy && *target_zone_change_count == entry.start_gen)
+                .then_some((at, *copy))
+            }));
         }
         if origin.parent_was_copy {
             continue;

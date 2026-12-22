@@ -1464,17 +1464,21 @@ mod departed {
         }
     }
 
-    /// The opponent aims Lightning Bolt at `me`'s Sage token, and the ward that
-    /// Hexing Squelcher gives the token waits above it: the game, the
-    /// decklists, the original Sage, its token and the Bolt. The opponent has
-    /// priority, and `me` holds Swords to Plowshares.
-    fn warded_sage_token(me: PlayerId) -> (GameState, [Vec<u16>; 2], [ObjectId; 3]) {
+    /// The opponent aims `spell`, which costs `mana`, at `me`'s Sage token, and
+    /// the ward that Hexing Squelcher gives the token waits above it: the game,
+    /// the decklists, the original Sage, its token and the spell. The opponent
+    /// has priority, and `me` holds Swords to Plowshares.
+    fn warded_sage_token(
+        me: PlayerId,
+        spell: &str,
+        mana: &[(ManaColor, u8)],
+    ) -> (GameState, [Vec<u16>; 2], [ObjectId; 3]) {
         let opponent = me.opponent();
         let swords = "Swords to Plowshares";
         let (mut state, lists) = game(
             me,
             &["Lightning Bolt", SAGE, "Hexing Squelcher", swords],
-            &["Lightning Bolt", "Counterspell", swords],
+            &[spell, "Counterspell", swords],
         );
         propose_and_commit(&mut state, ProposedEvent::draw(me));
         float(&mut state, opponent, &[(ManaColor::R, 1)]);
@@ -1486,18 +1490,22 @@ mod departed {
         put(&mut state, squelcher, Zone::Battlefield);
         advance_until_decision(&mut state);
         pass(&mut state, 1);
-        let red = [(ManaColor::R, 1)];
         let aim = Target::Object(token);
-        let bolt = cast(&mut state, opponent, "Lightning Bolt", &red, aim);
+        let spell = cast(&mut state, opponent, spell, mana, aim);
+        // The smallest X that is allowed.
+        if let Decision::ChooseEffectOption { .. } = advance_until_decision(&mut state) {
+            act(&mut state, Action::ChooseEffectOption(0)).unwrap();
+            advance_until_decision(&mut state);
+        }
         // The opponent keeps a response, so that no pass is forced later.
         float(&mut state, opponent, &[(ManaColor::W, 1)]);
         let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
-        assert_eq!(waiting, [bolt, token]);
-        (state, lists, [sage, token, bolt])
+        assert_eq!(waiting, [spell, token]);
+        (state, lists, [sage, token, spell])
     }
 
-    /// `me` answers with Swords to Plowshares and exiles the token. The Bolt
-    /// and the ward still wait, and `me` has priority.
+    /// `me` answers with Swords to Plowshares and exiles the token. The
+    /// opponent's spell and the ward still wait, and `me` has priority.
     fn exile_warded_token(state: &mut GameState, me: PlayerId, token: ObjectId) {
         pass(state, 1);
         let white = [(ManaColor::W, 1)];
@@ -1506,7 +1514,7 @@ mod departed {
         pass(state, 2);
         assert_eq!(state.objects.get(token).zone, Zone::Exile);
         assert!(ceased_copy_v1(state, token));
-        assert_eq!(state.stack.len(), 2, "the Bolt and the ward");
+        assert_eq!(state.stack.len(), 2, "the spell and the ward");
     }
 
     /// Exports play on to the ward's payment, also after the token left. If the
@@ -1515,7 +1523,8 @@ mod departed {
     fn issue1696_the_ward_of_a_sage_token_exports_and_resumes() {
         for me in [PlayerId::P0, PlayerId::P1] {
             let opponent = me.opponent();
-            let (state, lists, [_, token, bolt]) = warded_sage_token(me);
+            let red = [(ManaColor::R, 1)];
+            let (state, lists, [_, token, bolt]) = warded_sage_token(me, "Lightning Bolt", &red);
 
             let mut countered = state.clone();
             let blue = [(ManaColor::U, 2)];
@@ -1559,7 +1568,9 @@ mod departed {
     fn issue1696_a_sage_wards_export_outlives_the_token_and_the_spell() {
         for me in [PlayerId::P0, PlayerId::P1] {
             let opponent = me.opponent();
-            let (mut state, lists, [sage, token, bolt]) = warded_sage_token(me);
+            let red = [(ManaColor::R, 1)];
+            let (mut state, lists, [sage, token, bolt]) =
+                warded_sage_token(me, "Lightning Bolt", &red);
             exile_warded_token(&mut state, me, token);
             pass(&mut state, 1);
             let blue = [(ManaColor::U, 2)];
@@ -1588,9 +1599,11 @@ mod departed {
                     let Err(ExportErrorV1::Refused { detail, .. }) = export(&input) else {
                         panic!("{at}: the original Sage is in a hand");
                     };
-                    // `me` knows that card, but its cast is no longer shown.
-                    let ward = "the export's stack continuation does not authenticate";
-                    assert!(viewer != me || detail.starts_with(ward), "{at}: {detail}");
+                    // `me` knows that card, but its cast is no longer shown,
+                    // so nothing proves where the token came from.
+                    let lost = "the export's stack continuation does not authenticate: \
+                                resolved permanent spell copy lost its exact ancestry";
+                    assert!(viewer != me || detail == lost, "{at}: {detail}");
                 }
             }
 
@@ -1599,7 +1612,52 @@ mod departed {
             assert_eq!(state.players[opponent.index()].life, life, "{me:?}");
             let label = format!("the ward is gone too, {me:?}");
             check(&state, &lists, &label, Next::Priority);
+            // An export can still list the exiled token, but it no longer says
+            // which spell the token was copied from.
             copies_are_gone(&state, &lists, &[], &label);
+        }
+    }
+
+    /// Dominate aims at the token, the token is exiled in response, and the
+    /// ward is paid. Dominate still waits, and it resolves only if the game
+    /// shows that it targeted the token. Exports from before and after the
+    /// payment keep that event, and Dominate does nothing (608.2b).
+    #[test]
+    fn issue1696_a_spell_outlives_the_sage_token_and_its_paid_ward() {
+        let reload = |state: &GameState| -> GameState {
+            serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+        };
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let opponent = me.opponent();
+            let mana = [(ManaColor::U, 2), (ManaColor::C, 4)];
+            let (mut state, lists, [_, token, dominate]) = warded_sage_token(me, "Dominate", &mana);
+            assert_eq!(state.stack[0].v4.x_value, 3);
+            exile_warded_token(&mut state, me, token);
+            for pay in [true, false] {
+                let label = format!("Dominate and the ward wait, {me:?}, pay {pay}");
+                check(&state, &lists, &label, Next::Ward { pay });
+            }
+
+            let life = state.players[opponent.index()].life - 2;
+            for mut state in [reload(&state), state] {
+                pass(&mut state, 2);
+                act(&mut state, Action::ChooseEffectBoolean(true)).unwrap();
+                advance_until_decision(&mut state);
+                let waiting: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
+                assert_eq!(waiting, [dominate], "the ward was paid");
+                let label = format!("only Dominate waits, {me:?}");
+                check(&state, &lists, &label, Next::Settle);
+
+                for mut state in [reload(&state), state] {
+                    pass_until_stack_empty(&mut state);
+                    let spell = state.objects.get(dominate);
+                    assert_eq!(spell.zone, Zone::Graveyard, "{label}");
+                    assert_eq!(state.players[opponent.index()].life, life, "{label}");
+                    for player in &state.players {
+                        assert!(!player.battlefield.contains(&token), "{label}");
+                    }
+                }
+            }
         }
     }
 
