@@ -41,7 +41,14 @@ fn game(me: PlayerId, top: &str) -> (GameState, [Vec<u16>; 2], ObjectId) {
     let islands = ["Island"; 6];
     let rest = [&HIDDEN[..], &["Blood Moon", "Wasteland"][..], &islands[..]].concat();
     let listed = [&[BALOTH, OCULUS, BARGAIN][..], &rest[..]].concat();
-    let theirs = [&["Lightning Bolt", EDICT, "Island"][..], &islands[..]].concat();
+    // An export fills the opponent's unknown hand with the first cards of their
+    // list in definition order: Island, Lightning Bolt, Mountain. With more
+    // Islands the Bolt would go to the library, and passes would be skipped.
+    let theirs = [
+        &["Lightning Bolt", EDICT, "Island"][..],
+        &["Mountain"; 6][..],
+    ]
+    .concat();
     let mut others = rest;
     others.remove(others.iter().position(|name| *name == top).unwrap());
     others.retain(|name| *name != "Island");
