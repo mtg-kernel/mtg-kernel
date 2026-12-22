@@ -809,8 +809,8 @@ fn issue1496_an_elk_that_was_a_charmed_island_is_no_mountain() {
 
 /// Swift Reconfiguration on `actor`'s animated Elemental land, which has the
 /// added `land_type`, taps for `colors` and is animated with `own`. As a
-/// Vehicle it is no land but keeps the type and the mana. Once the Aura is
-/// gone it is a land again.
+/// Vehicle it is no land. It has neither the type nor its mana, but keeps its
+/// own mana. Once the Aura is gone it is a land again with everything.
 fn check_reconfigured(
     mut state: GameState,
     actor: PlayerId,
@@ -835,8 +835,8 @@ fn check_reconfigured(
                 "{what}: {card_type:?}"
             );
         }
-        check_subtypes(&branch, land, &[Subtype::Vehicle, land_type], what);
-        assert_offers(&mut branch, land, colors, what);
+        check_subtypes(&branch, land, &[Subtype::Vehicle], what);
+        assert_offers(&mut branch, land, &sorted(own), what);
 
         // Its own animation is still there to activate.
         let mut funded = branch.clone();
@@ -848,10 +848,10 @@ fn check_reconfigured(
     }
 }
 
-/// By the rules an animated land that becomes a Vehicle loses an added land
-/// type and its mana. It keeps them here, as before #1496.
+/// An animated land that becomes a Vehicle loses an added land type and its
+/// mana (205.1a, 305.6).
 #[test]
-fn issue1496_a_reconfigured_creature_land_keeps_added_land_types_as_before() {
+fn issue1519_a_reconfigured_creature_land_has_no_added_land_type() {
     for actor in [P0, P1] {
         for (name, own, generic) in [
             (TAR_PIT, [ManaColor::U, ManaColor::B], 1),
@@ -881,8 +881,8 @@ fn animated_type_source(actor: PlayerId, name: &str) -> GameState {
     state
 }
 
-/// Under Dress Down a creature Urborg or Yavimaya still adds its land type to
-/// lands (613.6), but not to a land that became a Vehicle, as before #1540.
+/// A creature Urborg or Yavimaya adds its land type to lands, under Dress Down
+/// too (613.6), but never to a land that became a Vehicle.
 #[test]
 fn issue1540_a_dressed_down_urborg_adds_nothing_to_a_reconfigured_land() {
     use ManaColor::{B, G, U, W};
@@ -897,7 +897,8 @@ fn issue1540_a_dressed_down_urborg_adds_nothing_to_a_reconfigured_land() {
             settled(&mut state);
             let targets = [Target::Object(land)];
             cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
-            assert_offers(&mut state, land, &[W, U, color], "before Dress Down");
+            check_subtypes(&state, land, &[Subtype::Vehicle], "before Dress Down");
+            assert_offers(&mut state, land, &[W, U], "before Dress Down");
             let dress = cast_dress_down(&mut state, actor);
             for mut branch in [state.clone(), reload_mana_game(&state)] {
                 assert!(!engine::object_has_type(&branch, land, CardType::Land));
@@ -913,15 +914,15 @@ fn issue1540_a_dressed_down_urborg_adds_nothing_to_a_reconfigured_land() {
                 check_land(&mut with_land, tundra, &types, &[W, U, color], name);
 
                 remove_setter(&mut branch, actor, dress);
-                assert_offers(&mut branch, land, &[W, U, color], "Dress Down gone");
+                assert_offers(&mut branch, land, &[W, U], "Dress Down gone");
             }
         }
     }
 }
 
 /// An Urza's Saga whose first chapter was countered has no mana of its own. As
-/// a Vehicle it gets none from an Urborg or Yavimaya under Dress Down either,
-/// neither by hand nor in a payment.
+/// a Vehicle it gets none from an Urborg or Yavimaya either, with or without
+/// Dress Down, neither by hand nor in a payment.
 #[test]
 fn issue1540_a_dressed_down_urborg_gives_a_reconfigured_saga_no_mana() {
     for actor in [P0, P1] {
@@ -934,8 +935,14 @@ fn issue1540_a_dressed_down_urborg_gives_a_reconfigured_saga_no_mana() {
             cast_life(&mut state, actor);
             let targets = [Target::Object(saga)];
             cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            let before = state.clone();
             cast_dress_down(&mut state, actor);
-            for mut branch in [state.clone(), reload_mana_game(&state)] {
+            for mut branch in [
+                before.clone(),
+                reload_mana_game(&before),
+                state.clone(),
+                reload_mana_game(&state),
+            ] {
                 assert!(!engine::object_has_type(&branch, saga, CardType::Land));
                 assert_offers(&mut branch, saga, &[], name);
                 reject_tap(&branch, Action::ActivateManaAbility(saga));
@@ -945,12 +952,11 @@ fn issue1540_a_dressed_down_urborg_gives_a_reconfigured_saga_no_mana() {
     }
 }
 
-/// By the rules a Tropical Island that became a Vehicle has no mana at all:
-/// its abilities came with the land types it lost (305.6). Without Harbinger
-/// it still taps for both colors here. Harbinger leaves it blue, as before
-/// #1496, and gives it no green to cast Llanowar Elves with.
+/// A Tropical Island that became a Vehicle has no mana: its abilities came
+/// with the land types it lost (305.6). Harbinger, before or after the Aura,
+/// gives it none. Once the Aura is gone Harbinger's Island is back.
 #[test]
-fn issue1496_harbinger_leaves_a_reconfigured_dual_land_only_blue() {
+fn issue1519_harbinger_gives_a_reconfigured_dual_land_no_mana() {
     use ManaColor::{G, U};
     for actor in [P0, P1] {
         for setter_first in [false, true] {
@@ -962,28 +968,30 @@ fn issue1496_harbinger_leaves_a_reconfigured_dual_land_only_blue() {
             }
             cast_life(&mut state, actor);
             let targets = [Target::Object(tropical)];
-            cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
             if !setter_first {
-                assert_offers(&mut state, tropical, &[U, G], "before Harbinger");
+                assert_offers(&mut state, tropical, &[], "before Harbinger");
                 cast_setter(&mut state, actor, HARBINGER);
             }
             for mut branch in [state.clone(), reload_mana_game(&state)] {
                 assert!(!engine::object_has_type(&branch, tropical, CardType::Land));
-                assert_offers(&mut branch, tropical, &[U], &what);
-                check_payment(&branch, tropical, U, true, &what);
-                let elves = put(&mut branch, actor, "Llanowar Elves", Zone::Hand);
-                assert!(!castable(&mut branch, elves), "{what}");
+                check_subtypes(&branch, tropical, &[Subtype::Vehicle], &what);
+                assert_offers(&mut branch, tropical, &[], &what);
+                check_payment(&branch, tropical, U, false, &what);
+                check_payment(&branch, tropical, G, false, &what);
+                remove_setter(&mut branch, actor, swift);
+                check_land(&mut branch, tropical, &[Subtype::Island], &[U], &what);
             }
         }
     }
 }
 
 /// Harbinger makes a Creeping Tar Pit an Island, and a later Compass adds
-/// Swamp. As a Vehicle it keeps both colors, as before #1496. By the rules it
-/// has them too, from its own ability. A game saved while Deathrite Shaman's
-/// target is chosen, with that land to pay for it, plays on.
+/// Swamp. As a Vehicle it has neither type, but both colors from its own
+/// ability. A game saved while Deathrite Shaman's target is chosen, with that
+/// land to pay for it, plays on.
 #[test]
-fn issue1496_a_reconfigured_land_keeps_the_mana_of_harbinger_and_compass() {
+fn issue1519_a_reconfigured_tar_pit_keeps_its_own_mana_beside_harbinger_and_compass() {
     use ManaColor::{B, U};
     for actor in [P0, P1] {
         let opponent = actor.opponent();
@@ -1002,6 +1010,7 @@ fn issue1496_a_reconfigured_land_keeps_the_mana_of_harbinger_and_compass() {
 
         for mut branch in [state.clone(), reload_mana_game(&state)] {
             assert!(!engine::object_has_type(&branch, tar_pit, CardType::Land));
+            check_subtypes(&branch, tar_pit, &[Subtype::Vehicle], "a Vehicle");
             assert_offers(&mut branch, tar_pit, &[U, B], "a Vehicle");
             check_payment(&branch, tar_pit, U, true, "a Vehicle");
 
@@ -1271,4 +1280,1104 @@ fn issue1540_longbow_attached_after_dress_down_still_works() {
         assert!(resolved.objects.get(forest).tapped);
         assert_eq!(resolved.players[actor.opponent().index()].life, 19);
     }
+}
+
+// ---- Lands that became Vehicles (#1519) -----------------------------------------------
+
+const NISSA: &str = "Nissa, Who Shakes the World";
+
+/// Crew 5, which Swift Reconfiguration gives.
+const CREW_5: u8 = 253;
+
+/// `actor`'s Nissa makes `land` a creature with her +1.
+fn animate_with_nissa(state: &mut GameState, actor: PlayerId, land: ObjectId) {
+    let nissa = cast_from_pool(state, actor, NISSA, &[ManaColor::G; 2], 3, &[]);
+    act(state, Action::ActivateAbility(nissa, 0));
+    act(state, Action::ChooseTarget(Target::Object(land)));
+    if matches!(next(state), Decision::ChooseTargets { .. }) {
+        act(state, Action::FinishEffectSelection);
+    }
+    settled(state);
+    assert!(engine::object_has_type(state, land, CardType::Creature));
+}
+
+/// Crews `vehicle` with `pilot` alone.
+fn crew(state: &mut GameState, vehicle: ObjectId, pilot: ObjectId) {
+    act(state, Action::ActivateAbility(vehicle, CREW_5));
+    match next(state) {
+        Decision::ChooseEffectTargets { legal_targets, .. } => {
+            assert!(legal_targets.contains(&Target::Object(pilot)));
+        }
+        other => panic!("expected the crew choice, got {other:?}"),
+    }
+    act(state, Action::ChooseEffectTarget(Target::Object(pilot)));
+    act(state, Action::FinishEffectSelection);
+    settled(state);
+    assert!(state.objects.get(pilot).tapped);
+    assert!(engine::object_has_type(state, vehicle, CardType::Creature));
+}
+
+/// The priority player's untapped land that became a Vehicle and has no mana
+/// ability: no tap is offered or accepted, and no payment uses it.
+fn check_vehicle_without_mana(state: &mut GameState, land: ObjectId, what: &str) {
+    assert!(!state.objects.get(land).tapped, "{what}");
+    assert!(engine::object_has_type(state, land, CardType::Artifact));
+    assert!(!engine::object_has_type(state, land, CardType::Land));
+    check_subtypes(state, land, &[Subtype::Vehicle], what);
+    assert_offers(state, land, &[], what);
+    reject_tap(state, Action::ActivateManaAbility(land));
+    for color in COLORS {
+        reject_tap(state, Action::ActivateManaAbilityChoice(land, color));
+    }
+    for color in [ManaColor::U, ManaColor::B, ManaColor::R, ManaColor::G] {
+        check_payment(state, land, color, false, what);
+    }
+}
+
+/// `land` loses its mana as a Vehicle, crewed or not. Once the Aura is gone it
+/// has `types` and `colors` again.
+fn check_mana_needs_a_land(
+    (mut state, land): (GameState, ObjectId),
+    actor: PlayerId,
+    types: &[Subtype],
+    colors: &[ManaColor],
+    what: &str,
+) {
+    check_land(&mut state, land, types, colors, what);
+    let angler = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+    let targets = [Target::Object(land)];
+    let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+    let mut crewed = state.clone();
+    crew(&mut crewed, land, angler);
+    for (game, creature) in [(state, false), (crewed, true)] {
+        let what = format!("{what}, crewed: {creature}");
+        for mut branch in [game.clone(), reload_mana_game(&game)] {
+            assert_eq!(
+                engine::object_has_type(&branch, land, CardType::Creature),
+                creature,
+                "{what}"
+            );
+            check_vehicle_without_mana(&mut branch, land, &what);
+            remove_setter(&mut branch, actor, swift);
+            check_land(&mut branch, land, types, colors, &what);
+        }
+    }
+}
+
+/// The mana of a basic land type needs a land (305.6). A Volcanic Island that
+/// Nissa animated loses it as a Vehicle.
+#[test]
+fn issue1519_a_volcanic_island_has_no_mana_as_a_vehicle() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let land = put(&mut state, actor, "Volcanic Island", Zone::Battlefield);
+        animate_with_nissa(&mut state, actor, land);
+        let types = [Subtype::Elemental, Subtype::Island, Subtype::Mountain];
+        let colors = [ManaColor::U, ManaColor::R];
+        check_mana_needs_a_land((state, land), actor, &types, &colors, "Volcanic Island");
+    }
+}
+
+/// The same for a land that is a creature by itself, and for an animated basic
+/// land.
+#[test]
+fn issue1519_an_arbor_and_a_mountain_have_no_mana_as_vehicles() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
+        let types = [Subtype::Dryad, Subtype::Forest];
+        check_mana_needs_a_land((state, arbor), actor, &types, &[ManaColor::G], ARBOR);
+
+        let mut state = game(actor);
+        let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
+        animate_with_cub(&mut state, actor, mountain);
+        let types = [Subtype::Mountain];
+        let red = [ManaColor::R];
+        check_mana_needs_a_land((state, mountain), actor, &types, &red, "Mountain");
+    }
+}
+
+/// The same for a Multiversal Passage that chose Island. It sets its own type.
+#[test]
+fn issue1519_a_multiversal_passage_has_no_mana_as_a_vehicle() {
+    for actor in [P0, P1] {
+        let passage = animated_passage(actor);
+        let types = [Subtype::Island];
+        check_mana_needs_a_land(passage, actor, &types, &[ManaColor::U], "Passage");
+    }
+}
+
+/// Gush can return two Islands instead of its mana cost. That Passage is one
+/// of them only while it is a land.
+#[test]
+fn issue1519_gush_cannot_return_a_multiversal_passage_that_is_a_vehicle() {
+    for actor in [P0, P1] {
+        let (mut state, passage) = animated_passage(actor);
+        let island = put(&mut state, actor, "Island", Zone::Battlefield);
+        state.objects.get_mut(island).tapped = true;
+        let gush = put(&mut state, actor, "Gush", Zone::Hand);
+        assert!(castable(&mut state, gush));
+        let targets = [Target::Object(passage)];
+        let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            assert!(!castable(&mut branch, gush));
+            remove_setter(&mut branch, actor, swift);
+            assert!(castable(&mut branch, gush));
+        }
+    }
+}
+
+/// `actor` plays the land `name`. Unlike a land that a test puts there, it has
+/// the timestamp of its entry.
+fn play_land(state: &mut GameState, actor: PlayerId, name: &str) -> ObjectId {
+    let land = put(state, actor, name, Zone::Hand);
+    act(state, Action::PlayLand(land));
+    settled(state);
+    let live = state.objects.get(land);
+    assert_eq!(live.zone, Zone::Battlefield);
+    assert!(live.v4.layer_timestamp.is_some());
+    land
+}
+
+/// No effect gives a Tundra that became a Vehicle a land type or its mana,
+/// whether it came before the Aura or after it. Without the Aura the Tundra
+/// has what the effect gives a land.
+#[test]
+fn issue1519_added_and_set_land_types_do_not_reach_a_vehicle() {
+    use ManaColor::{U, W};
+    for actor in [P0, P1] {
+        for (source, source_first) in [
+            (URBORG, false),
+            (URBORG, true),
+            (YAVIMAYA, false),
+            (YAVIMAYA, true),
+            (MOON, false),
+            (MOON, true),
+            (MAGUS, false),
+            (MAGUS, true),
+            (HARBINGER, false),
+            (HARBINGER, true),
+            // These two need a land when they resolve.
+            (COMPASS, true),
+            (CHARM, true),
+        ] {
+            let what = format!("{source}, before the Aura: {source_first}");
+            let mut state = game(actor);
+            let tundra = put(&mut state, actor, "Tundra", Zone::Battlefield);
+            let apply = |state: &mut GameState| {
+                if SETTERS.contains(&source) {
+                    cast_setter(state, actor, source);
+                    let (land_type, color) = sets(source);
+                    return (vec![land_type], vec![color]);
+                }
+                if source == URBORG || source == YAVIMAYA {
+                    play_land(state, actor, source);
+                    let (land_type, color) = if source == URBORG {
+                        (Subtype::Swamp, ManaColor::B)
+                    } else {
+                        (Subtype::Forest, ManaColor::G)
+                    };
+                    let types = vec![Subtype::Plains, Subtype::Island, land_type];
+                    return (types, sorted(&[W, U, color]));
+                }
+                let (land_type, colors) = give_land_type(state, actor, tundra, &[W, U], source);
+                if source == CHARM {
+                    (vec![land_type], colors)
+                } else {
+                    (vec![Subtype::Plains, Subtype::Island, land_type], colors)
+                }
+            };
+            let early = source_first.then(|| apply(&mut state));
+            cast_life(&mut state, actor);
+            let targets = [Target::Object(tundra)];
+            let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            let (types, colors) = match early {
+                Some(given) => given,
+                None => apply(&mut state),
+            };
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                assert!(!engine::object_has_type(&branch, tundra, CardType::Land));
+                check_subtypes(&branch, tundra, &[Subtype::Vehicle], &what);
+                assert_offers(&mut branch, tundra, &[], &what);
+                remove_setter(&mut branch, actor, swift);
+                check_land(&mut branch, tundra, &types, &colors, &what);
+            }
+        }
+    }
+}
+
+/// Navigator's Compass makes a Creeping Tar Pit a Mountain, Vision Charm makes
+/// that an Island, and a later Urborg adds Swamp. Life animates both lands, and
+/// Swift Reconfiguration makes the Tar Pit a Vehicle under Dress Down. Returns
+/// the Tar Pit and the other player's Gurmag Angler.
+fn charmed_tar_pit_vehicle(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    use ManaColor::{B, U, W};
+    let mut state = game(actor);
+    let tar_pit = put(&mut state, actor, TAR_PIT, Zone::Battlefield);
+    let opponent = opponent_of(actor);
+    let angler = put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
+    compass_adds(&mut state, actor, tar_pit, 3);
+    charm_lands(&mut state, actor, [3, 1]);
+    check_land(&mut state, tar_pit, &[Subtype::Island], &[U], "charmed");
+    play_land(&mut state, actor, URBORG);
+    let both = [Subtype::Island, Subtype::Swamp];
+    check_land(&mut state, tar_pit, &both, &[U, B], "with Urborg");
+    cast_life(&mut state, actor);
+    let targets = [Target::Object(tar_pit)];
+    cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
+    cast_dress_down(&mut state, actor);
+    (state, tar_pit, angler)
+}
+
+/// That Vehicle has none of the land types, but both colors of its own ability.
+/// That pays the {B} of Bitter Triumph, also after a reload at the choice of
+/// the discard.
+#[test]
+fn issue1519_a_reconfigured_tar_pit_pays_black_after_vision_charm() {
+    use mtg_kernel::engine::CastMode;
+    use ManaColor::{B, U};
+    for actor in [P0, P1] {
+        let (mut state, tar_pit, angler) = charmed_tar_pit_vehicle(actor);
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            assert!(!engine::object_has_type(&branch, tar_pit, CardType::Land));
+            check_subtypes(&branch, tar_pit, &[Subtype::Vehicle], "a Vehicle");
+            assert_offers(&mut branch, tar_pit, &[U, B], "a Vehicle");
+            for color in [U, B] {
+                check_payment(&branch, tar_pit, color, true, "a Vehicle");
+            }
+        }
+
+        let discard = put(&mut state, actor, "Forest", Zone::Hand);
+        let triumph = put(&mut state, actor, "Bitter Triumph", Zone::Hand);
+        pool(&mut state, actor, &[], 1);
+        cast(&mut state, triumph, &[]);
+        loop {
+            match next(&mut state) {
+                // The discard, not 3 life.
+                Decision::ChooseCastMode { .. } => {
+                    act(&mut state, Action::ChooseCastMode(CastMode::Normal));
+                }
+                Decision::ChooseTargets { .. } => {
+                    act(&mut state, Action::ChooseTarget(Target::Object(angler)));
+                }
+                Decision::Discard { choices, .. } => {
+                    assert!(choices.contains(&discard));
+                    break;
+                }
+                other => panic!("expected the card to discard, got {other:?}"),
+            }
+        }
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            act(&mut branch, Action::Discard(vec![discard]));
+            settled(&mut branch);
+            assert!(branch.objects.get(tar_pit).tapped);
+            assert_eq!(branch.players[actor.index()].mana_pool, [0; 6]);
+            assert_eq!(branch.objects.get(angler).zone, Zone::Graveyard);
+        }
+    }
+}
+
+/// Crewed, that Vehicle is a 1/1 artifact creature, the size Life gave it, and
+/// Dress Down takes its mana as well. It attacks and deals its damage to the
+/// player or to a blocker. On its controller's next turn it is only a Vehicle
+/// again, with its own mana.
+#[test]
+fn issue1519_a_crewed_tar_pit_attacks_under_dress_down() {
+    use ManaColor::{B, U};
+    for actor in [P0, P1] {
+        let opponent = opponent_of(actor);
+        let (mut state, tar_pit, angler) = charmed_tar_pit_vehicle(actor);
+        let pilot = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+        crew(&mut state, tar_pit, pilot);
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            assert!(engine::object_has_type(
+                &branch,
+                tar_pit,
+                CardType::Artifact
+            ));
+            assert!(!engine::object_has_type(&branch, tar_pit, CardType::Land));
+            check_subtypes(&branch, tar_pit, &[Subtype::Vehicle], "crewed");
+            assert_eq!(engine::effective_power(&branch, tar_pit), 1);
+            assert_eq!(engine::effective_toughness(&branch, tar_pit), 1);
+            assert_offers(&mut branch, tar_pit, &[], "crewed");
+
+            pass_until(&mut branch, |state| state.step == Step::DeclareAttackers);
+            act(&mut branch, Action::DeclareAttackers(vec![tar_pit]));
+            while !matches!(next(&mut branch), Decision::DeclareBlockers { .. }) {
+                act(&mut branch, Action::Pass);
+            }
+            for blocked in [false, true] {
+                let mut combat = reload_mana_game(&branch);
+                let blocks = if blocked {
+                    vec![(angler, tar_pit)]
+                } else {
+                    Vec::new()
+                };
+                act(&mut combat, Action::DeclareBlockers(blocks));
+                pass_until(&mut combat, |state| state.step == Step::Main2);
+                let life = combat.players[opponent.index()].life;
+                if blocked {
+                    assert_eq!(life, 20);
+                    assert_eq!(combat.objects.get(angler).damage, 1);
+                    assert_eq!(combat.objects.get(tar_pit).zone, Zone::Graveyard);
+                    continue;
+                }
+                assert_eq!(life, 19);
+                assert!(combat.objects.get(tar_pit).tapped);
+                to_next_own_main(&mut combat, actor);
+                assert!(!engine::object_has_type(
+                    &combat,
+                    tar_pit,
+                    CardType::Creature
+                ));
+                check_subtypes(&combat, tar_pit, &[Subtype::Vehicle], "next turn");
+                assert_offers(&mut combat, tar_pit, &[U, B], "next turn");
+            }
+        }
+    }
+}
+
+/// A Dress Down that is Oko's Elk takes nothing from an Urborg or Yavimaya that
+/// Nissa or Badgermole Cub made a creature. So that one makes a Tundra a Swamp
+/// or Forest, but not a Celestial Colonnade that became a Vehicle.
+#[test]
+fn issue1519_type_sources_beside_an_elk_dress_down_add_nothing_to_a_vehicle() {
+    use ManaColor::{B, G, U, W};
+    for actor in [P0, P1] {
+        for (name, land_type, color) in
+            [(URBORG, Subtype::Swamp, B), (YAVIMAYA, Subtype::Forest, G)]
+        {
+            for nissa in [true, false] {
+                let what = format!("{name}, animated by Nissa: {nissa}");
+                let mut state = game(actor);
+                let source = put(&mut state, actor, name, Zone::Battlefield);
+                if nissa {
+                    animate_with_nissa(&mut state, actor, source);
+                } else {
+                    animate_with_cub(&mut state, actor, source);
+                }
+                let land = put(&mut state, actor, COLONNADE, Zone::Battlefield);
+                pool(&mut state, actor, &[W, U], 3);
+                act(&mut state, Action::ActivateAbility(land, 0));
+                settled(&mut state);
+                let targets = [Target::Object(land)];
+                cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
+                let dress = cast_dress_down(&mut state, actor);
+                coat_and_make_elk(&mut state, actor, dress);
+                // Only the Vehicle is left to pay with.
+                state.objects.get_mut(source).tapped = true;
+                for mut branch in [state.clone(), reload_mana_game(&state)] {
+                    assert!(engine::object_has_type(&branch, source, CardType::Creature));
+                    assert!(!engine::object_has_type(&branch, land, CardType::Land));
+                    check_subtypes(&branch, land, &[Subtype::Vehicle], &what);
+                    assert_offers(&mut branch, land, &[W, U], &what);
+                    reject_tap(&branch, Action::ActivateManaAbilityChoice(land, color));
+                    check_payment(&branch, land, color, false, &what);
+                    check_payment(&branch, land, U, true, &what);
+
+                    let tundra = put(&mut branch, actor, "Tundra", Zone::Battlefield);
+                    let types = [Subtype::Plains, Subtype::Island, land_type];
+                    check_land(&mut branch, tundra, &types, &[W, U, color], &what);
+                }
+            }
+        }
+    }
+}
+
+/// Nissa adds {G} when her controller taps a Forest. Beside Yavimaya that is
+/// every land, but not a Celestial Colonnade that became a Vehicle.
+#[test]
+fn issue1519_nissa_adds_nothing_for_a_vehicle_beside_yavimaya() {
+    use ManaColor::{G, U, W};
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let land = put(&mut state, actor, COLONNADE, Zone::Battlefield);
+        put(&mut state, actor, YAVIMAYA, Zone::Battlefield);
+        cast_from_pool(&mut state, actor, NISSA, &[G; 2], 3, &[]);
+        pool(&mut state, actor, &[W, U], 3);
+        act(&mut state, Action::ActivateAbility(land, 0));
+        settled(&mut state);
+        let mut vehicle = state.clone();
+        let targets = [Target::Object(land)];
+        cast_from_pool(&mut vehicle, actor, SWIFT, &[W], 0, &targets);
+        for (game, green) in [(state, 1), (vehicle, 0)] {
+            for mut branch in [game.clone(), reload_mana_game(&game)] {
+                act(&mut branch, Action::ActivateManaAbilityChoice(land, W));
+                assert!(branch.objects.get(land).tapped);
+                assert_eq!(mana(&branch, actor, W), 1);
+                assert_eq!(mana(&branch, actor, G), green);
+            }
+        }
+    }
+}
+
+/// Chapter I of Urza's Saga gave `actor`'s Thespian's Stage "{T}: Add {C}".
+/// As a copy of Volcanic Island it has that ability beside the two of its land
+/// types. Life makes it a creature and Swift Reconfiguration a Vehicle.
+/// Returns the Stage and the Aura.
+fn saga_stage_as_vehicle(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    use ManaColor::{C, R, U};
+    let (mut state, stage) = stage_waiting_for_chapter_two(actor);
+    settled(&mut state);
+    change_saga_copy(&mut state, actor, stage, "Volcanic Island");
+    to_next_own_main(&mut state, actor);
+    assert_offers(&mut state, stage, &[U, R, C], "a land");
+    cast_life(&mut state, actor);
+    let targets = [Target::Object(stage)];
+    let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+    assert!(!engine::object_has_type(&state, stage, CardType::Land));
+    (state, stage, swift)
+}
+
+/// The Stage that became a Vehicle has its {C} by hand, and it pays the {C} of
+/// a Thought-Knot Seer beside three blue mana. Without `pays` neither works.
+fn check_saga_mana(state: &GameState, actor: PlayerId, stage: ObjectId, pays: bool, what: &str) {
+    use ManaColor::{C, R, U};
+    for mut branch in [state.clone(), reload_mana_game(state)] {
+        let offered: &[ManaColor] = if pays { &[C] } else { &[] };
+        assert_offers(&mut branch, stage, offered, what);
+        for color in [U, R] {
+            reject_tap(&branch, Action::ActivateManaAbilityChoice(stage, color));
+        }
+        if !pays {
+            reject_tap(&branch, Action::ActivateManaAbilityChoice(stage, C));
+        }
+        let seer = put(&mut branch, actor, "Thought-Knot Seer", Zone::Hand);
+        pool(&mut branch, actor, &[U; 3], 0);
+        assert_eq!(castable(&mut branch, seer), pays, "{what}");
+        if pays {
+            cast(&mut branch, seer, &[]);
+            settled_choosing_first(&mut branch);
+            assert!(branch.objects.get(stage).tapped, "{what}");
+            assert_eq!(branch.objects.get(seer).zone, Zone::Battlefield);
+        }
+    }
+}
+
+/// As a Vehicle only the ability of chapter I is left. It is offered by hand
+/// and pays the {C} of a spell.
+#[test]
+fn issue1519_a_vehicle_keeps_the_mana_of_urzas_sagas_first_chapter() {
+    use ManaColor::{C, R, U};
+    for actor in [P0, P1] {
+        let (mut state, stage, swift) = saga_stage_as_vehicle(actor);
+        check_saga_mana(&state, actor, stage, true, "a Vehicle");
+        for color in [U, R] {
+            check_payment(&state, stage, color, false, "a Vehicle");
+        }
+        remove_setter(&mut state, actor, swift);
+        assert_offers(&mut state, stage, &[U, R, C], "a land again");
+    }
+}
+
+/// Karn, the Great Creator stops the abilities of an opponent's artifacts, and
+/// Clarion Conqueror those of every artifact. Then the Vehicle has no {C}
+/// either, by hand or in a payment. Its controller's own Karn changes nothing.
+#[test]
+fn issue1519_a_locked_vehicle_has_no_mana_from_the_saga() {
+    const KARN: &str = "Karn, the Great Creator";
+    const CONQUEROR: &str = "Clarion Conqueror";
+    for actor in [P0, P1] {
+        let opponent = opponent_of(actor);
+        let (state, stage, _) = saga_stage_as_vehicle(actor);
+        for (name, controller, pays) in [
+            (KARN, opponent, false),
+            (KARN, actor, true),
+            (CONQUEROR, opponent, false),
+            (CONQUEROR, actor, false),
+        ] {
+            let what = format!("{name}, own: {}", controller == actor);
+            let mut state = state.clone();
+            // Entering gives Karn his loyalty.
+            let source = put(&mut state, controller, name, Zone::Hand);
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(source, Zone::Battlefield),
+            );
+            settled(&mut state);
+            assert_eq!(state.objects.get(source).zone, Zone::Battlefield);
+            check_saga_mana(&state, actor, stage, pays, &what);
+            event::propose_and_commit(
+                &mut state,
+                ProposedEvent::zone_change(source, Zone::Graveyard),
+            );
+            settled(&mut state);
+            check_saga_mana(&state, actor, stage, true, &what);
+        }
+    }
+}
+
+/// Braided Net taps the Vehicle and locks it while it stays tapped. It has its
+/// {C} again once it has untapped.
+#[test]
+fn issue1519_a_tapped_vehicle_has_no_mana_from_the_saga() {
+    for actor in [P0, P1] {
+        let (state, stage, _) = saga_stage_as_vehicle(actor);
+        for by_net in [false, true] {
+            let what = format!("tapped by Braided Net: {by_net}");
+            let mut state = state.clone();
+            if by_net {
+                let blue = [ManaColor::U];
+                let net = cast_from_pool(&mut state, actor, "Braided Net", &blue, 2, &[]);
+                act(&mut state, Action::ActivateAbility(net, 0));
+                act(&mut state, Action::ChooseTarget(Target::Object(stage)));
+                settled(&mut state);
+            } else {
+                state.objects.get_mut(stage).tapped = true;
+            }
+            assert!(state.objects.get(stage).tapped, "{what}");
+            check_saga_mana(&state, actor, stage, false, &what);
+            to_next_own_main(&mut state, actor);
+            assert!(!state.objects.get(stage).tapped, "{what}");
+            check_saga_mana(&state, actor, stage, true, &what);
+        }
+    }
+}
+
+/// The {C} has the tap symbol in its cost. A Vehicle that came under its
+/// controller's control this turn has it until it is crewed. Then it is a
+/// creature with summoning sickness. One that was there before keeps it.
+#[test]
+fn issue1519_a_crewed_vehicle_with_summoning_sickness_has_no_mana_from_the_saga() {
+    for actor in [P0, P1] {
+        let (state, stage, _) = saga_stage_as_vehicle(actor);
+        for sick in [false, true] {
+            let what = format!("summoning sick: {sick}");
+            let mut state = state.clone();
+            state.objects.get_mut(stage).summoning_sick = sick;
+            let angler = put(&mut state, actor, "Gurmag Angler", Zone::Battlefield);
+            check_saga_mana(&state, actor, stage, true, &what);
+            crew(&mut state, stage, angler);
+            let what = format!("{what}, crewed");
+            check_saga_mana(&state, actor, stage, !sick, &what);
+        }
+    }
+}
+
+/// Spreading Seas makes a Tundra or an animated Creeping Tar Pit an Island.
+/// When the land becomes a Vehicle, the Seas can't enchant it any more and
+/// leaves. The Vehicle has no Island type and only mana of its own: none for
+/// the Tundra, {U} and {B} for the Tar Pit.
+#[test]
+fn issue1519_spreading_seas_leaves_a_land_that_becomes_a_vehicle() {
+    use ManaColor::{B, U, W};
+    type Case<'a> = (
+        &'a str,
+        &'a [Subtype],
+        &'a [Subtype],
+        &'a [ManaColor],
+        &'a [ManaColor],
+    );
+    // Its types, those under the Seas, its colors, those of the Vehicle.
+    let tundra = [Subtype::Plains, Subtype::Island];
+    let pit = [Subtype::Elemental, Subtype::Island];
+    let cases: [Case; 2] = [
+        ("Tundra", &tundra, &tundra[1..], &[W, U], &[]),
+        (TAR_PIT, &pit[..1], &pit, &[U, B], &[U, B]),
+    ];
+    for actor in [P0, P1] {
+        for (name, own, under_seas, colors, vehicle) in cases {
+            let mut state = game(actor);
+            let land = put(&mut state, actor, name, Zone::Battlefield);
+            if name == TAR_PIT {
+                pool(&mut state, actor, &[U, B], 1);
+                act(&mut state, Action::ActivateAbility(land, 0));
+                settled(&mut state);
+            } else {
+                cast_life(&mut state, actor);
+            }
+            let targets = [Target::Object(land)];
+            let seas = cast_from_pool(&mut state, actor, "Spreading Seas", &[U], 1, &targets);
+            check_land(&mut state, land, under_seas, &[U], name);
+            let swift = cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                assert_eq!(branch.objects.get(seas).zone, Zone::Graveyard);
+                assert!(!engine::object_has_type(&branch, land, CardType::Land));
+                check_subtypes(&branch, land, &[Subtype::Vehicle], name);
+                assert_offers(&mut branch, land, vehicle, name);
+                check_payment(&branch, land, B, name == TAR_PIT, name);
+                remove_setter(&mut branch, actor, swift);
+                check_land(&mut branch, land, own, colors, name);
+            }
+        }
+    }
+}
+
+/// Daze can return an Island instead of its mana cost. The Multiversal Passage
+/// that chose Island is one only while it is a land.
+#[test]
+fn issue1519_daze_cannot_return_a_multiversal_passage_that_is_a_vehicle() {
+    for actor in [P0, P1] {
+        let (mut state, passage) = animated_passage(actor);
+        let castable_beside_a_spell = |state: &GameState| {
+            let mut state = state.clone();
+            let daze = put(&mut state, actor, "Daze", Zone::Hand);
+            let ritual = put(&mut state, actor, "Dark Ritual", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::B], 0);
+            cast(&mut state, ritual, &[]);
+            castable(&mut state, daze)
+        };
+        assert!(castable_beside_a_spell(&state));
+        let targets = [Target::Object(passage)];
+        let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            assert!(!castable_beside_a_spell(&branch));
+            remove_setter(&mut branch, actor, swift);
+            assert!(castable_beside_a_spell(&branch));
+        }
+    }
+}
+
+// Games saved before #1519 in the middle of a cast. While Swift Reconfiguration
+// has another Aura's definition, the land has the type and the mana that the
+// Vehicle had before #1519. That is only a fixture. It shows what the checks do
+// with such a position, and doesn't replace a save that the older version wrote.
+
+/// Runs `cast` in a game with the older rule for the Vehicle that `swift`
+/// makes, or with `new` in the game as it is, and returns its reload.
+fn saved_during_a_cast(
+    mut state: GameState,
+    swift: ObjectId,
+    new: bool,
+    cast: impl FnOnce(&mut GameState),
+) -> GameState {
+    let swift_card = state.objects.get(swift).card_def;
+    if !new {
+        state.objects.get_mut(swift).card_def = card_id_by_name("Rancor").unwrap();
+    }
+    cast(&mut state);
+    state.objects.get_mut(swift).card_def = swift_card;
+    reload_mana_game(&state)
+}
+
+/// Nothing was paid, moved or committed between the two.
+fn check_nothing_happened(before: &GameState, after: &GameState) {
+    assert!(after.players == before.players);
+    assert!(after.objects == before.objects);
+    assert!(after.stack == before.stack);
+    let [old, new] = [before, after].map(|state| state.engine.event_history.len());
+    assert_eq!(old, new);
+}
+
+/// The loaded game gets `answer` at once, before it has looked at its decision
+/// again. It refuses that, and nothing happens. Returns the game after it.
+fn refuses_at_once(loaded: &GameState, answer: Action) -> GameState {
+    let mut game = loaded.clone();
+    let result = engine::step(&mut game, answer.clone());
+    assert!(result.is_err(), "{answer:?}");
+    check_nothing_happened(loaded, &game);
+    game
+}
+
+/// `actor`'s Multiversal Passage that chose Island is a Vehicle. Beside it are
+/// `count` tapped Islands, and `spell` is in hand.
+fn passage_vehicle_beside_islands(
+    actor: PlayerId,
+    count: usize,
+    spell: &str,
+) -> (GameState, [ObjectId; 3], Vec<ObjectId>) {
+    let (mut state, passage) = animated_passage(actor);
+    let targets = [Target::Object(passage)];
+    let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+    let islands = (0..count)
+        .map(|_| {
+            let island = put(&mut state, actor, "Island", Zone::Battlefield);
+            state.objects.get_mut(island).tapped = true;
+            island
+        })
+        .collect();
+    let spell = put(&mut state, actor, spell, Zone::Hand);
+    (state, [passage, swift, spell], islands)
+}
+
+/// The permanents that Gush can return now, with one left to choose.
+fn last_gush_choice(state: &mut GameState) -> Vec<ObjectId> {
+    match next(state) {
+        Decision::ChooseCostTargets {
+            remaining,
+            candidates,
+            ..
+        } => {
+            assert_eq!(remaining, 1);
+            candidates
+        }
+        other => panic!("expected the Islands for Gush, got {other:?}"),
+    }
+}
+
+/// The first of Gush's two Islands is chosen. If it was the Vehicle, the older
+/// save stops and nothing is paid. If it was a real Island, the game goes on.
+/// It no longer offers or accepts the Vehicle, and a real Island pays. The mana
+/// cost is in the pool all the time, and none of it is used.
+#[test]
+fn issue1519_an_old_save_while_gush_returns_islands() {
+    use mtg_kernel::engine::CastMode;
+    for actor in [P0, P1] {
+        for (vehicle_chosen, new) in [(true, false), (false, false), (false, true)] {
+            let (mut state, [passage, swift, gush], islands) =
+                passage_vehicle_beside_islands(actor, 3, "Gush");
+            pool(&mut state, actor, &[ManaColor::U], 4);
+            let first = if vehicle_chosen { passage } else { islands[0] };
+            let mut loaded = saved_during_a_cast(state, swift, new, |state| {
+                act(state, Action::CastSpell(gush));
+                act(state, Action::ChooseCastMode(CastMode::Alternative));
+                act(state, Action::ChooseCostTarget(first));
+                let offered = last_gush_choice(state);
+                assert_eq!(offered.contains(&passage), !vehicle_chosen && !new);
+            });
+            if vehicle_chosen {
+                let before = loaded.clone();
+                refuses_at_once(&loaded, Action::ChooseCostTarget(islands[0]));
+                refuses_at_once(&loaded, Action::ChooseCastMode(CastMode::Normal));
+                assert_eq!(
+                    engine::advance_until_decision(&mut loaded),
+                    Decision::Halted {
+                        mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                        source: gush,
+                    }
+                );
+                assert!(engine::step(&mut loaded, Action::ChooseCostTarget(islands[0])).is_err());
+                check_nothing_happened(&before, &loaded);
+                continue;
+            }
+            assert_eq!(last_gush_choice(&mut loaded), islands[1..]);
+            reject_tap(&loaded, Action::ChooseCostTarget(passage));
+            reject_tap(&loaded, Action::ChooseCastMode(CastMode::Normal));
+            act(&mut loaded, Action::ChooseCostTarget(islands[1]));
+            next(&mut loaded);
+            assert_eq!(mana_left(&loaded, actor), 5);
+            assert_eq!(loaded.stack.last().unwrap().source, gush);
+            for (land, zone) in [
+                (islands[0], Zone::Hand),
+                (islands[1], Zone::Hand),
+                (islands[2], Zone::Battlefield),
+                (passage, Zone::Battlefield),
+            ] {
+                assert_eq!(loaded.objects.get(land).zone, zone);
+            }
+        }
+    }
+}
+
+fn mana_left(state: &GameState, player: PlayerId) -> u8 {
+    state.players[player.index()].mana_pool.iter().sum()
+}
+
+/// `passage_vehicle_beside_islands` with Gush, or with Daze and a Dark Ritual
+/// on the stack for it. Returns the Ritual as well.
+fn cost_choice_board(
+    actor: PlayerId,
+    count: usize,
+    name: &str,
+) -> (GameState, [ObjectId; 3], Vec<ObjectId>, Option<ObjectId>) {
+    let (mut state, ids, islands) = passage_vehicle_beside_islands(actor, count, name);
+    let ritual = (name == "Daze").then(|| {
+        let ritual = put(&mut state, actor, "Dark Ritual", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::B], 0);
+        cast(&mut state, ritual, &[]);
+        next(&mut state);
+        assert_eq!(state.stack.len(), 1);
+        ritual
+    });
+    (state, ids, islands, ritual)
+}
+
+/// Casts `spell`, Daze on the `ritual`, and returns the decision after that.
+fn announce(state: &mut GameState, spell: ObjectId, ritual: Option<ObjectId>) -> Decision {
+    act(state, Action::CastSpell(spell));
+    if let Some(ritual) = ritual {
+        act(state, Action::ChooseTarget(Target::Object(ritual)));
+    }
+    next(state)
+}
+
+fn check_both_costs_offered(decision: &Decision) {
+    use mtg_kernel::engine::CastMode;
+    match decision {
+        Decision::ChooseCastMode { options, .. } => {
+            assert_eq!(options.len(), 2);
+            assert!(options.contains(&CastMode::Normal));
+            assert!(options.contains(&CastMode::Alternative));
+        }
+        other => panic!("expected the choice of the cost, got {other:?}"),
+    }
+}
+
+/// The choice between the mana cost and returned Islands is open for Gush or
+/// Daze, and the Vehicle was one of the Islands. After loading, only the mana
+/// cost can be paid. An answer that comes at once is refused and pays nothing.
+/// Then the game pays the mana without asking, exactly once, as a new game does
+/// in this position.
+#[test]
+fn issue1519_an_old_save_with_only_the_mana_cost_left_pays_it_once() {
+    use mtg_kernel::engine::CastMode;
+    for actor in [P0, P1] {
+        for (name, count, cost) in [("Gush", 1, 5), ("Daze", 0, 2)] {
+            let (mut state, [passage, swift, spell], islands, ritual) =
+                cost_choice_board(actor, count, name);
+            // Enough for two payments.
+            pool(&mut state, actor, &[ManaColor::U; 2], 2 * (cost - 1));
+            let mut fresh = state.clone();
+            let loaded = saved_during_a_cast(state, swift, false, |state| {
+                check_both_costs_offered(&announce(state, spell, ritual));
+            });
+            let now = announce(&mut fresh, spell, ritual);
+            assert!(matches!(now, Decision::CastSpellOrPass { .. }), "{now:?}");
+
+            let refused = [CastMode::Alternative, CastMode::Normal]
+                .map(|mode| refuses_at_once(&loaded, Action::ChooseCastMode(mode)));
+            for mut game in refused.into_iter().chain([loaded]) {
+                let now = next(&mut game);
+                assert!(matches!(now, Decision::CastSpellOrPass { .. }), "{now:?}");
+                reject_tap(&game, Action::ChooseCastMode(CastMode::Alternative));
+                check_nothing_happened(&fresh, &game);
+                assert_eq!(game.stack.last().unwrap().source, spell);
+                assert_eq!(mana_left(&game, actor), cost);
+                for &land in islands.iter().chain([&passage]) {
+                    assert_eq!(game.objects.get(land).zone, Zone::Battlefield);
+                }
+            }
+        }
+    }
+}
+
+/// With enough real Islands both costs are still there. The game asks again, or
+/// takes the answer at once, and does what was chosen. The Vehicle stays.
+#[test]
+fn issue1519_an_old_save_with_both_costs_left_keeps_the_choice() {
+    use mtg_kernel::engine::CastMode;
+    for actor in [P0, P1] {
+        for (name, count, cost, new) in [
+            ("Gush", 2, 5, false),
+            ("Gush", 2, 5, true),
+            ("Daze", 1, 2, false),
+            ("Daze", 1, 2, true),
+        ] {
+            let (mut state, [passage, swift, spell], islands, ritual) =
+                cost_choice_board(actor, count, name);
+            pool(&mut state, actor, &[ManaColor::U], cost - 1);
+            let loaded = saved_during_a_cast(state, swift, new, |state| {
+                check_both_costs_offered(&announce(state, spell, ritual));
+            });
+            for (mode, left, zone) in [
+                (CastMode::Normal, 0, Zone::Battlefield),
+                (CastMode::Alternative, cost, Zone::Hand),
+            ] {
+                for at_once in [true, false] {
+                    let mut game = loaded.clone();
+                    if !at_once {
+                        check_both_costs_offered(&next(&mut game));
+                    }
+                    engine::step(&mut game, Action::ChooseCastMode(mode)).unwrap();
+                    let now = next(&mut game);
+                    assert!(matches!(now, Decision::CastSpellOrPass { .. }), "{now:?}");
+                    assert_eq!(game.stack.last().unwrap().source, spell);
+                    assert_eq!(mana_left(&game, actor), left);
+                    assert_eq!(game.objects.get(passage).zone, Zone::Battlefield);
+                    for &island in &islands {
+                        assert_eq!(game.objects.get(island).zone, zone);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The Vehicle was one of the Islands and also the only source of the {U} in
+/// the mana cost. No cost is left, so the game takes the announcement back: the
+/// card is in hand, nothing is paid, and the spell below it stays.
+#[test]
+fn issue1519_an_old_save_with_no_cost_left_takes_the_cast_back() {
+    use mtg_kernel::engine::CastMode;
+    for actor in [P0, P1] {
+        for (name, count, generic) in [("Gush", 1, 4), ("Daze", 0, 1)] {
+            let (mut state, [passage, swift, spell], islands, ritual) =
+                cost_choice_board(actor, count, name);
+            pool(&mut state, actor, &[], generic);
+            let below = state.stack.clone();
+            let loaded = saved_during_a_cast(state, swift, false, |state| {
+                check_both_costs_offered(&announce(state, spell, ritual));
+            });
+            let refused = [CastMode::Alternative, CastMode::Normal]
+                .map(|mode| refuses_at_once(&loaded, Action::ChooseCastMode(mode)));
+            for mut game in refused.into_iter().chain([loaded]) {
+                assert!(!castable(&mut game, spell));
+                assert_eq!(game.objects.get(spell).zone, Zone::Hand);
+                assert!(game.stack == below);
+                assert_eq!(mana_left(&game, actor), generic);
+                assert!(!game.objects.get(passage).tapped);
+                for &land in islands.iter().chain([&passage]) {
+                    assert_eq!(game.objects.get(land).zone, Zone::Battlefield);
+                }
+            }
+        }
+    }
+}
+
+/// Returning Islands was already chosen as the cost, once with a first Island.
+/// The real Islands are just enough, so the game returns them without asking.
+/// It never changes to the mana cost, although that is in the pool.
+#[test]
+fn issue1519_an_old_save_that_chose_to_return_islands_pays_no_mana() {
+    use mtg_kernel::engine::CastMode;
+    for actor in [P0, P1] {
+        for (name, count, cost, first) in [
+            ("Gush", 2, 5, false),
+            ("Gush", 2, 5, true),
+            ("Daze", 1, 2, false),
+        ] {
+            let (mut state, [passage, swift, spell], islands, ritual) =
+                cost_choice_board(actor, count, name);
+            pool(&mut state, actor, &[ManaColor::U], cost - 1);
+            let loaded = saved_during_a_cast(state, swift, false, |state| {
+                check_both_costs_offered(&announce(state, spell, ritual));
+                act(state, Action::ChooseCastMode(CastMode::Alternative));
+                if first {
+                    act(state, Action::ChooseCostTarget(islands[0]));
+                }
+                match next(state) {
+                    Decision::ChooseCostTargets { candidates, .. } => {
+                        assert!(candidates.contains(&passage));
+                    }
+                    other => panic!("expected an Island to return, got {other:?}"),
+                }
+            });
+            let refused = [
+                Action::ChooseCastMode(CastMode::Normal),
+                Action::ChooseCostTarget(passage),
+            ]
+            .map(|answer| refuses_at_once(&loaded, answer));
+            for mut game in refused.into_iter().chain([loaded]) {
+                let now = next(&mut game);
+                assert!(matches!(now, Decision::CastSpellOrPass { .. }), "{now:?}");
+                assert_eq!(game.stack.last().unwrap().source, spell);
+                assert_eq!(mana_left(&game, actor), cost);
+                assert_eq!(game.objects.get(passage).zone, Zone::Battlefield);
+                for &island in &islands {
+                    assert_eq!(game.objects.get(island).zone, Zone::Hand);
+                }
+            }
+        }
+    }
+}
+
+/// Daze is choosing its target, and only the Vehicle could be returned for it.
+/// The target is still legal. After it the game takes the announcement back,
+/// as it does with every cast that can't be paid: Daze is in hand and nothing
+/// is paid. With an Island the cast goes on, and so does a new save.
+#[test]
+fn issue1519_an_old_save_while_daze_chooses_its_target() {
+    for actor in [P0, P1] {
+        for (islands, new) in [(0, false), (1, false), (1, true)] {
+            let (mut state, [passage, swift, daze], islands) =
+                passage_vehicle_beside_islands(actor, islands, "Daze");
+            let ritual = put(&mut state, actor, "Dark Ritual", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::B], 0);
+            cast(&mut state, ritual, &[]);
+            let mut loaded = saved_during_a_cast(state, swift, new, |state| {
+                act(state, Action::CastSpell(daze));
+                assert!(matches!(next(state), Decision::ChooseTargets { .. }));
+            });
+            act(&mut loaded, Action::ChooseTarget(Target::Object(ritual)));
+            assert!(matches!(
+                next(&mut loaded),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert_eq!(loaded.objects.get(passage).zone, Zone::Battlefield);
+            let Some(&island) = islands.first() else {
+                assert_eq!(loaded.objects.get(daze).zone, Zone::Hand);
+                assert_eq!(loaded.stack.len(), 1);
+                assert!(!castable(&mut loaded, daze));
+                continue;
+            };
+            assert_eq!(loaded.stack.last().unwrap().source, daze);
+            assert_eq!(loaded.objects.get(island).zone, Zone::Hand);
+        }
+    }
+}
+
+/// Kiora's Dismissal is choosing its targets, and only a Volcanic Island that
+/// became a Vehicle could pay for it. Saved before #1519, when it still had
+/// its mana, the game stops with nothing chosen or paid. With an Island the
+/// cast goes on, and so does a new save.
+#[test]
+fn issue1519_an_old_save_that_counts_on_the_mana_of_a_vehicle_stops() {
+    for actor in [P0, P1] {
+        for (island, new) in [(false, false), (true, false), (true, true)] {
+            let mut state = game(actor);
+            let volcanic = put(&mut state, actor, "Volcanic Island", Zone::Battlefield);
+            animate_with_cub(&mut state, actor, volcanic);
+            let targets = [Target::Object(volcanic)];
+            let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            let island = island.then(|| put(&mut state, actor, "Island", Zone::Battlefield));
+            let dismissal = put(&mut state, actor, "Kiora's Dismissal", Zone::Hand);
+            let mut loaded = saved_during_a_cast(state, swift, new, |state| {
+                act(state, Action::CastSpell(dismissal));
+                match next(state) {
+                    Decision::ChooseTargets { legal_targets, .. } => {
+                        assert_eq!(legal_targets, [Target::Object(swift)]);
+                    }
+                    other => panic!("expected the targets, got {other:?}"),
+                }
+            });
+            let target = Action::ChooseTarget(Target::Object(swift));
+            let Some(island) = island else {
+                let before = loaded.clone();
+                assert_eq!(
+                    engine::advance_until_decision(&mut loaded),
+                    Decision::Halted {
+                        mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                        source: dismissal,
+                    }
+                );
+                assert!(engine::step(&mut loaded, target).is_err());
+                assert!(loaded.players == before.players);
+                assert!(loaded.objects == before.objects);
+                assert!(loaded.stack == before.stack);
+                continue;
+            };
+            act(&mut loaded, target);
+            if matches!(next(&mut loaded), Decision::ChooseTargets { .. }) {
+                act(&mut loaded, Action::FinishEffectSelection);
+            }
+            settled(&mut loaded);
+            assert!(loaded.objects.get(island).tapped);
+            assert!(!loaded.objects.get(volcanic).tapped);
+            assert_eq!(loaded.objects.get(swift).zone, Zone::Hand);
+            let types = [Subtype::Island, Subtype::Mountain];
+            let colors = [ManaColor::U, ManaColor::R];
+            check_land(&mut loaded, volcanic, &types, &colors, "a land again");
+        }
+    }
+}
+
+/// Every land card with a basic land type taps for exactly the colors of its
+/// types and has no other mana ability. That is why a card that lost the types
+/// has no mana left from its definition. A card that breaks this needs its own
+/// rule.
+#[test]
+fn issue1519_lands_with_basic_types_have_only_the_mana_of_those_types() {
+    let mut seen = 0;
+    for def in CARD_DEFS.iter().filter(|def| def.is_land) {
+        let expected: Vec<ManaColor> = [
+            (Subtype::Plains, ManaColor::W),
+            (Subtype::Island, ManaColor::U),
+            (Subtype::Swamp, ManaColor::B),
+            (Subtype::Mountain, ManaColor::R),
+            (Subtype::Forest, ManaColor::G),
+        ]
+        .into_iter()
+        .filter(|(subtype, _)| def.subtypes.contains(subtype))
+        .map(|(_, color)| color)
+        .collect();
+        if expected.is_empty() {
+            continue;
+        }
+        seen += 1;
+        assert_eq!(sorted(def.mana_ability_choices), expected, "{}", def.name);
+        assert!(def.mana_ability_def.is_none(), "{}", def.name);
+        assert!(def.additional_mana_abilities.is_empty(), "{}", def.name);
+        assert!(def.restricted_mana_abilities.is_empty(), "{}", def.name);
+    }
+    assert!(seen >= 5);
 }
