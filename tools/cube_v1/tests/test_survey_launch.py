@@ -106,6 +106,11 @@ class LaunchTests(unittest.TestCase):
         self.refuses((path, sha(b"another permit")), "digest")
         self.refuses((path, sha256.upper()), "digest")
         self.refuses((self.folder / "absent.json", sha256), "absent.json")
+        self.refuses((self.folder, sha256), "not a regular file")
+        if os.name != "nt":  # There a link can need special rights.
+            link = self.folder / "link.json"
+            link.symlink_to(path)
+            self.refuses((link, sha256), "not a regular file")
         self.refuses(self.permit(executable_sha256=sha(b"another program")), "another program")
         spaced, repeated = b'{"out_dir": "run"}', b'{"out_dir":"a","out_dir":"run"}'
         for data in (spaced, repeated, b'["run"]', b'{"out_dir":"\\ud800"}'):

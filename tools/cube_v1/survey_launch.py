@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 
@@ -47,6 +48,9 @@ def file_sha256(path: Path) -> str:
 
 def check(binary: Path, permit_path: Path, sha256: str) -> Path:
     """The run folder of a recorded permit. The program itself checks the rest of the permit."""
+    # As in the other tools here, a link, a folder or a pipe is never opened as an input.
+    if not stat.S_ISREG(os.lstat(permit_path).st_mode):
+        raise ValueError(f"{permit_path} is not a regular file")
     data = permit_path.read_bytes()
     actual = hashlib.sha256(data).hexdigest()
     if actual != sha256:

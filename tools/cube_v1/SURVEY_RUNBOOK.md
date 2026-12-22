@@ -4,6 +4,8 @@ The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY
 
 **Real runs:** a survey or a confirmation needs a signed permit and a custody record first. This page does not cover them.
 
+**One survey, one platform.** Make all runs of a survey on one machine, and do not update its system in between. The scores use the system's own `tanh`, so another processor type or system library can change their last bits. The reader compares the screens with each other, but nothing would show that the final run came from another platform.
+
 **A rehearsal** has a made-up card list and low game numbers. Its verdict can be `clean`, but never `eligible`. Run the commands below in one Bash shell at the root of the repository, with Python 3.11 or newer. On Windows use Git Bash. Stop at the first command that fails.
 
 1. Build the test binary. Cargo prints its path. `R` is a new folder, and its path has no spaces.
@@ -34,9 +36,10 @@ The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY
    python -I -B tools/cube_v1/survey_rebuild.py $(recorded screen/deal.json) "$R/screen-rebuild"
    python -I -B tools/cube_v1/survey_rebuild.py $(recorded final/deal.json) "$R/final-rebuild" \
      --earlier $R/screen-rebuild/rebuild.json $(sha256sum < "$R/screen-rebuild/rebuild.json" | cut -d ' ' -f 1)
-   for deal in screen final; do
-     cmp "$R/$deal/pool.json" "$R/$deal-rebuild/pool.json" && cmp "$R/$deal/decks.jsonl" "$R/$deal-rebuild/decks.jsonl"
-   done
+   cmp "$R/screen/pool.json" "$R/screen-rebuild/pool.json"
+   cmp "$R/screen/decks.jsonl" "$R/screen-rebuild/decks.jsonl"
+   cmp "$R/final/pool.json" "$R/final-rebuild/pool.json"
+   cmp "$R/final/decks.jsonl" "$R/final-rebuild/decks.jsonl"
    ```
 
 5. Run the screens and the repeats, one after another. The screens are compared by time, so nothing else should run on the machine.
