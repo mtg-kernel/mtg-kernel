@@ -18022,14 +18022,16 @@ fn pending_cast_form_timing_ok(
         || sorcery_timing
 }
 
-/// Whether `def` has a second spell form (Adventure, Split right half, or Omen;
-/// never Bestow or Overload, which are alternative costs that cannot combine
-/// with escape per CR 118.9a) that Underworld Breach can escape.
+/// An Adventure, split right half or Omen has its own printed mana cost.
+/// Bestow and overload are alternative costs (CR 118.9a).
+fn has_printed_second_form(def: &card_def::CardDef) -> bool {
+    supported_omen(def).is_some()
+        || (supported_adventure(def).is_some()
+            && !crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name))
+}
+
 pub(crate) fn escape_supports_second_form_v1(def: &card_def::CardDef) -> bool {
-    cfg!(feature = "eternal-fixtures")
-        && (supported_omen(def).is_some()
-            || (supported_adventure(def).is_some()
-                && !crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name)))
+    cfg!(feature = "eternal-fixtures") && has_printed_second_form(def)
 }
 
 fn pending_escape_allows_second_form(
@@ -18689,21 +18691,28 @@ fn kicker_min_x(def: &card_def::CardDef, kicked: bool) -> u16 {
 /// clears Citadel's life-payment alternative cost (CR 118.9a) and re-seeds X
 /// so Bestow pays its own mana cost.
 fn select_pending_spell_mode(state: &mut GameState, mode: u8) {
-    let Some((spell, controller, origin_zone, kicked, card_def)) =
-        state.engine.pending_cast.as_ref().map(|pending| {
-            (
-                pending.spell,
-                pending.controller,
-                pending.origin_zone,
-                pending.kicked == Some(true),
-                state.objects.get(pending.spell).card_def,
-            )
-        })
-    else {
+    let Some(pending) = state.engine.pending_cast.as_mut() else {
         return;
     };
-    let def = &card_def::CARD_DEFS[usize::from(card_def)];
-    state.engine.pending_cast.as_mut().unwrap().mode_chosen = Some(mode);
+    let spell = pending.spell;
+    let controller = pending.controller;
+    let origin_zone = pending.origin_zone;
+    let kicked = pending.kicked == Some(true);
+    let def = &card_def::CARD_DEFS[usize::from(state.objects.get(spell).card_def)];
+    pending.mode_chosen = Some(mode);
+    if cfg!(feature = "eternal-fixtures")
+        && mode == 1
+        && origin_zone == Zone::Hand
+        && pending.hand_free_cast_v1.is_some()
+        && has_printed_second_form(def)
+    {
+        // Only the creature can rely on Aluren's flash timing. An instant
+        // Adventure can pay normally, or use Omniscience if available.
+        let free =
+            crate::eternal_cards_v1::e3::free_hand_cast_selected(state, spell, controller, mode);
+        let pending = state.engine.pending_cast.as_mut().unwrap();
+        pending.hand_free_cast_v1 = free.then_some(HandFreeCastV1::Undecided);
+    }
     if cfg!(feature = "eternal-fixtures")
         && mode == 1
         && origin_zone == Zone::Library
@@ -18740,6 +18749,7 @@ fn set_hand_free_cast(state: &mut GameState, choice: HandFreeCastV1) {
 fn free_cast_projection_quote(
     def: &card_def::CardDef,
     pending: &PendingCast,
+    method: CastMethodV4,
     kicked: bool,
     state: &GameState,
     meter: &crate::step_bound_v1::PreviewMeterV1,
@@ -18752,20 +18762,20 @@ fn free_cast_projection_quote(
         &projected,
     ))
     .max(kicker_min_x(def, kicked));
-    pending_cast_offer_metered_v1(
-        def,
-        pending,
-        CastMethodV4::Normal,
-        kicked,
-        x,
-        &projected,
-        meter,
-    )
-    .is_some()
+    pending_cast_offer_metered_v1(def, pending, method, kicked, x, &projected, meter).is_some()
 }
 
-/// Whether the hand card `id` can be cast without paying its mana cost
-/// under Omniscience or Aluren in any of its printed forms.
+fn hand_free_cast_preview(state: &GameState, id: ObjectId, player: PlayerId) -> Option<GameState> {
+    if !crate::eternal_cards_v1::e3::hand_free_permission_any_form(state, id, player) {
+        return None;
+    }
+    let mut projected = state.clone();
+    crate::eternal_cards_v1::e3::set_free_quote(&mut projected, Some(id));
+    Some(projected)
+}
+
+/// Check the ordinary spell's modes. A second spell form has its own
+/// timing, targets and price, checked separately at priority.
 fn hand_free_cast_quote_ok(
     def: &card_def::CardDef,
     id: ObjectId,
@@ -18773,11 +18783,9 @@ fn hand_free_cast_quote_ok(
     state: &GameState,
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> bool {
-    if !crate::eternal_cards_v1::e3::hand_free_permission_any_form(state, id, player) {
+    let Some(projected) = hand_free_cast_preview(state, id, player) else {
         return false;
-    }
-    let mut projected = state.clone();
-    crate::eternal_cards_v1::e3::set_free_quote(&mut projected, Some(id));
+    };
     if normal_cast_cost_depends_on_targets(def) {
         return cast_target_prefix_is_payable(
             def,
@@ -19662,6 +19670,39 @@ fn is_castable_with_cost_grant(
                 && (main_timing_ok || aluren_timing || sneak_timing)
                 && ((paid_or_free() && !viable_modes().is_empty())
                     || (main_timing_ok && kicked_ok()));
+            let second_form_payable = || {
+                let zone = state.objects.get(id).zone;
+                let payable = |game: &GameState| {
+                    spell_costs_v1::selected_spell_offer_with_grant_v1(
+                        def,
+                        id,
+                        zone,
+                        CastMethodV4::Omen,
+                        false,
+                        1,
+                        0,
+                        &[],
+                        &[],
+                        player,
+                        game,
+                        &[],
+                        grant,
+                        meter,
+                    )
+                    .is_some()
+                };
+                payable(state)
+                    || (!meter.crossed()
+                        && cfg!(feature = "eternal-fixtures")
+                        && zone == Zone::Hand
+                        && grant.is_none()
+                        && has_printed_second_form(def)
+                        && hand_free_cast_preview(state, id, player).is_some_and(|preview| {
+                            crate::eternal_cards_v1::e3::free_hand_cast_selected(
+                                &preview, id, player, 1,
+                            ) && payable(&preview)
+                        }))
+            };
             let omen_ok = || {
                 !meter.crossed()
                     && supported_omen(def).is_some_and(|omen| {
@@ -19674,23 +19715,7 @@ fn is_castable_with_cost_grant(
                                 targeting_source_for_spell_form(state, id, def, CastMethodV4::Omen),
                                 state,
                             )
-                            && spell_costs_v1::selected_spell_offer_with_grant_v1(
-                                def,
-                                id,
-                                state.objects.get(id).zone,
-                                CastMethodV4::Omen,
-                                false,
-                                1,
-                                0,
-                                &[],
-                                &[],
-                                player,
-                                state,
-                                &[],
-                                grant,
-                                meter,
-                            )
-                            .is_some()
+                            && second_form_payable()
                     })
             };
             let bestow_ok = || {
@@ -19781,23 +19806,7 @@ fn is_castable_with_cost_grant(
                             1,
                             state,
                         )
-                        && spell_costs_v1::selected_spell_offer_with_grant_v1(
-                            def,
-                            id,
-                            state.objects.get(id).zone,
-                            CastMethodV4::Omen,
-                            false,
-                            1,
-                            0,
-                            &[],
-                            &[],
-                            player,
-                            state,
-                            &[],
-                            grant,
-                            meter,
-                        )
-                        .is_some()
+                        && second_form_payable()
                     })
             };
             main_ok || omen_ok() || bestow_ok() || adventure_ok()
@@ -26760,6 +26769,14 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         let kicked = pending.kicked == Some(true);
         let overload = pending.mode_chosen == Some(1)
             && crate::eternal_sideboard_s1d_v1::statics::is_overload(def.name);
+        let method = if cfg!(feature = "eternal-fixtures")
+            && pending.mode_chosen == Some(1)
+            && has_printed_second_form(def)
+        {
+            CastMethodV4::Omen
+        } else {
+            CastMethodV4::Normal
+        };
         let meter = crate::step_bound_v1::PreviewMeterV1::carried(state);
         let pay = if overload {
             pending_cast_quote_metered_v1(
@@ -26775,7 +26792,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
         } else {
             let mut paying = pending.clone();
             paying.hand_free_cast_v1 = Some(HandFreeCastV1::PayManaCost);
-            free_cast_projection_quote(def, &paying, kicked, state, &meter)
+            free_cast_projection_quote(def, &paying, method, kicked, state, &meter)
         };
         let free = !overload
             && !meter.crossed()
@@ -26784,7 +26801,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
             && pending_cast_quote_metered_v1(
                 def,
                 &pending,
-                CastMethodV4::Normal,
+                method,
                 kicked,
                 kicker_min_x(def, kicked),
                 state,
