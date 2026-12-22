@@ -31,8 +31,8 @@ fn game(player: PlayerId, library: &str) -> GameState {
     state
 }
 
-/// Puts `name` onto the battlefield, ready to attack.
-fn put(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
+/// Puts `name` into `player`'s hand.
+fn hold(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
     let card_def = card_id_by_name(name).unwrap_or_else(|| panic!("{name}"));
     let object = state.objects.push(GameObject {
         card_def,
@@ -51,6 +51,12 @@ fn put(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
         zone_change_count: 0,
     });
     state.players[player.index()].hand.push(object);
+    object
+}
+
+/// Puts `name` onto the battlefield, ready to attack.
+fn put(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
+    let object = hold(state, player, name);
     event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Battlefield));
     state.objects.get_mut(object).summoning_sick = false;
     object
@@ -409,4 +415,180 @@ fn issue1735_a_saved_target_that_did_not_crew_is_still_refused() {
         ),
         "{decision:?}"
     );
+}
+
+/// Crews and attacks with a Schooner, and puts its trigger on the stack with
+/// the crew as its target. Returns the game and the crew.
+fn explore_on_the_stack(player: PlayerId, library: &str) -> (GameState, ObjectId) {
+    let mut state = game(player, library);
+    let schooner = put(&mut state, player, SCHOONER);
+    let member = put(&mut state, player, CREW);
+    crew(&mut state, schooner, &[member]);
+    attack(&mut state, &[schooner]);
+    target_choice(&mut state);
+    act(&mut state, Action::ChooseTarget(Target::Object(member)));
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(state.stack.len(), 1);
+    (state, member)
+}
+
+/// Passes until the stack is empty or an explore asks its graveyard question.
+/// Returns who is asked.
+fn explore_question(state: &mut GameState) -> Option<PlayerId> {
+    loop {
+        match next(state) {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return None,
+            Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+            Decision::ChooseEffectOption {
+                player,
+                option_count: 2,
+                ..
+            } => return Some(player),
+            other => panic!("unexpected decision: {other:?}"),
+        }
+    }
+}
+
+/// An older version asked the player whose trigger it was, even when the
+/// opponent had taken the creature. That question stays theirs, about the card
+/// already revealed, and isn't asked again.
+#[test]
+fn issue1735_an_older_save_with_the_question_open_keeps_its_player() {
+    for player in [P0, P1] {
+        for (option, zone) in [(0, Zone::Library), (1, Zone::Graveyard)] {
+            let opponent = player.opponent();
+            let (mut state, member) = explore_on_the_stack(player, CREW);
+            let tops = [player, opponent].map(|seat| state.players[seat.index()].library[0]);
+            assert_eq!(explore_question(&mut state), Some(player));
+            // As the older version left it: the creature is the opponent's.
+            state.players[player.index()]
+                .battlefield
+                .retain(|&id| id != member);
+            state.players[opponent.index()].battlefield.push(member);
+            state.objects.get_mut(member).controller = opponent;
+            reload(&mut state, true);
+            assert_eq!(explore_question(&mut state), Some(player));
+            act(&mut state, Action::ChooseEffectOption(option));
+            assert_eq!(explore_question(&mut state), None);
+            assert_eq!(state.objects.get(tops[0]).zone, zone);
+            assert_eq!(state.objects.get(tops[1]).zone, Zone::Library);
+            assert_eq!(state.objects.get(member).counters.plus1_plus1, 1);
+        }
+    }
+}
+
+/// Dominate is in the Eternal catalog only.
+#[cfg(feature = "eternal-fixtures")]
+mod stolen_explorer {
+    use super::*;
+    use mtg_kernel::mana::ManaColor;
+
+    /// With one trigger on the stack, `player` passes and the opponent takes
+    /// `explorer` with Dominate for X = 1.
+    fn dominate(state: &mut GameState, player: PlayerId, explorer: ObjectId, saved: bool) {
+        let thief = player.opponent();
+        assert_eq!(state.stack.len(), 1);
+        act(state, Action::Pass);
+        assert!(matches!(next(state), Decision::CastSpellOrPass { player, .. } if player == thief));
+        let spell = hold(state, thief, "Dominate");
+        let pool = &mut state.players[thief.index()].mana_pool;
+        pool[ManaColor::U.pool_index()] = 2;
+        pool[ManaColor::C.pool_index()] = 2;
+        next(state);
+        act(state, Action::CastSpell(spell));
+        match next(state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(explorer)));
+                act(state, Action::ChooseTarget(Target::Object(explorer)));
+            }
+            other => panic!("expected Dominate's target choice, got {other:?}"),
+        }
+        assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(state.stack.len(), 2);
+        reload(state, saved);
+        loop {
+            assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+            if state.stack.len() == 1 {
+                break;
+            }
+            act(state, Action::Pass);
+        }
+        assert_eq!(state.objects.get(explorer).controller, thief);
+        reload(state, saved);
+    }
+
+    /// The game with an explore trigger on the stack: a Schooner's, whose crew
+    /// explores, or that of a Cenote Scout that has just entered.
+    fn trigger_on_the_stack(
+        player: PlayerId,
+        by_schooner: bool,
+        library: &str,
+    ) -> (GameState, ObjectId) {
+        if by_schooner {
+            return explore_on_the_stack(player, library);
+        }
+        let mut state = game(player, library);
+        let scout = put(&mut state, player, "Cenote Scout");
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        (state, scout)
+    }
+
+    fn check(by_schooner: bool) {
+        for player in [P0, P1] {
+            for (library, option, zone) in [
+                ("Island", None, Zone::Hand),
+                (CREW, Some(0), Zone::Library),
+                (CREW, Some(1), Zone::Graveyard),
+            ] {
+                for saved in [false, true] {
+                    let what = format!("{player:?} {library} {option:?} saved: {saved}");
+                    let thief = player.opponent();
+                    let (mut state, explorer) = trigger_on_the_stack(player, by_schooner, library);
+                    let own = state.players[player.index()].library[0];
+                    let theirs = state.players[thief.index()].library[0];
+                    dominate(&mut state, player, explorer, saved);
+
+                    assert_eq!(
+                        explore_question(&mut state),
+                        option.map(|_| thief),
+                        "{what}"
+                    );
+                    if let Some(option) = option {
+                        // Both players have seen the new controller's top
+                        // card, and nobody has seen the other library.
+                        for seat in [P0, P1] {
+                            let known = state.known_library_cards(seat, thief);
+                            assert_eq!(known.len(), 1, "{what}");
+                            assert_eq!(known[0].object, theirs, "{what}");
+                            assert!(state.known_library_cards(seat, player).is_empty());
+                        }
+                        reload(&mut state, saved);
+                        assert_eq!(explore_question(&mut state), Some(thief), "{what}");
+                        act(&mut state, Action::ChooseEffectOption(option));
+                        assert_eq!(explore_question(&mut state), None, "{what}");
+                    }
+                    assert_eq!(state.objects.get(theirs).zone, zone, "{what}");
+                    assert_eq!(state.objects.get(own).zone, Zone::Library, "{what}");
+                    assert_eq!(state.players[player.index()].library[0], own, "{what}");
+                    let live = state.objects.get(explorer);
+                    assert_eq!(live.controller, thief, "{what}");
+                    let counters = i32::from(option.is_some());
+                    assert_eq!(live.counters.plus1_plus1, counters, "{what}");
+                }
+            }
+        }
+    }
+
+    /// The opponent takes the crew in response. That creature's controller
+    /// explores (701.44a): their top card, their choice, their hand.
+    #[test]
+    fn issue1735_a_stolen_crew_member_explores_for_its_new_controller() {
+        check(true);
+    }
+
+    /// The same for a creature with its own explore trigger.
+    #[test]
+    fn issue1735_a_stolen_cenote_scout_explores_for_its_new_controller() {
+        check(false);
+    }
 }
