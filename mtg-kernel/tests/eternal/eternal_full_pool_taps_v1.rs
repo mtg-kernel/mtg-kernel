@@ -1002,10 +1002,10 @@ fn issue1684_an_additional_ability_counts_wild_growth() {
 }
 
 /// Gaea's Cradle without a creature and Tolarian Academy without an artifact
-/// make no mana. Tapping them is legal and taps them, but nothing is tapped
-/// for mana, so Wild Growth adds nothing (106.12a), and a full pool is no
-/// reason to leave the action out. With one creature or artifact the land
-/// makes its mana, and Wild Growth adds {G}.
+/// make no mana. Tapping them for mana is still legal (106.12). But Wild
+/// Growth triggers only if the ability produces mana (106.12a), so it adds
+/// nothing, and a full pool is no reason to leave the action out. With one
+/// creature or artifact the land makes its mana, and Wild Growth adds {G}.
 #[test]
 fn issue1700_a_land_that_makes_no_mana_triggers_nothing() {
     for (name, color, counted) in [

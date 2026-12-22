@@ -654,7 +654,9 @@ pub(crate) fn nissa_mana(state: &GameState, land: ObjectId) -> usize {
     {
         return 0;
     }
-    // The mana menu asks this near a full pool, so it builds no list.
+    // The mana menu asks this near a full pool, so it counts the permanents
+    // without a list of them. The Forest check above can build a short list
+    // of the land's subtypes.
     let battlefields = state.players.iter().flat_map(|seat| &seat.battlefield);
     battlefields
         .filter(|&&id| {
