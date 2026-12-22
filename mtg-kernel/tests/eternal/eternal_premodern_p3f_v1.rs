@@ -1388,6 +1388,81 @@ mod records_survive_phasing {
         assert_eq!(state.objects.get(target).controller, player);
     }
 
+    /// Goes on to `player`'s next main phase. In that upkeep they are asked
+    /// once for the echo of `creature`, and choose `option`.
+    fn asked_for_echo_once(
+        state: &mut GameState,
+        player: PlayerId,
+        creature: ObjectId,
+        option: u16,
+    ) {
+        let mut asked = 0;
+        play_to_main(state, player, |state, decision| match decision {
+            Decision::ChooseEffectOption {
+                player: asks,
+                source,
+                ..
+            } => {
+                assert_eq!((*asks, *source), (player, creature));
+                assert_eq!((state.active_player, state.step), (player, Step::Upkeep));
+                asked += 1;
+                Some(Action::ChooseEffectOption(option))
+            }
+            _ => None,
+        });
+        assert_eq!(asked, 1, "{player:?}");
+    }
+
+    /// Echo is owed again by a player who gains control of the creature (#1607),
+    /// also by its first controller who paid before and takes it back
+    /// (702.30a). A creature taken before its first echo asks once, not twice.
+    #[test]
+    fn echo_is_owed_again_after_a_change_of_control() {
+        let hermit: (&str, &[ManaColor], u8, &str) = (
+            "Deranged Hermit",
+            &[ManaColor::G, ManaColor::G],
+            3,
+            "Forest",
+        );
+        for card in [ECHO[0], ECHO[1], hermit] {
+            for owner in SEATS {
+                let other = owner.opponent();
+                let (mut state, creature) = cast_with_echo(owner, card);
+                for _ in 0..card.1.len() + usize::from(card.2) {
+                    put(&mut state, other, card.3, Zone::Battlefield);
+                }
+                let mut unpaid = state.clone();
+                steal(&mut unpaid, other, creature);
+                live_and_reloaded(unpaid, |game| {
+                    asked_for_echo_once(game, other, creature, 0);
+                    to_main_of(game, owner);
+                    to_main_of(game, other);
+                });
+
+                to_main_of(&mut state, other);
+                asked_for_echo_once(&mut state, owner, creature, 0);
+                steal(&mut state, other, creature);
+                live_and_reloaded(state.clone(), |game| {
+                    // Without the fix only Avalanche Riders asks.
+                    asked_for_echo_once(game, other, creature, 0);
+                    assert_eq!(zone(game, creature), Zone::Battlefield);
+                    to_main_of(game, owner);
+                    to_main_of(game, other);
+                });
+                live_and_reloaded(state.clone(), |game| {
+                    asked_for_echo_once(game, other, creature, 1);
+                    assert_eq!(zone(game, creature), Zone::Graveyard, "{}", card.0);
+                });
+                steal(&mut state, owner, creature);
+                live_and_reloaded(state, |game| {
+                    to_main_of(game, other);
+                    asked_for_echo_once(game, owner, creature, 1);
+                    assert_eq!(zone(game, creature), Zone::Graveyard, "{}", card.0);
+                });
+            }
+        }
+    }
+
     /// `owner`'s main phase, with Llanowar Elves as their Ring-bearer.
     fn elves_bear_the_ring(owner: PlayerId) -> (GameState, ObjectId) {
         let mut state = main_of(owner);

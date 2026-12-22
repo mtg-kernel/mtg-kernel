@@ -841,6 +841,9 @@ pub(crate) fn record_control_gained(
     // here on (701.54a). A control change commits no event to notice it by.
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_pauper_e8b_v1::control_changed(state, object);
+    // Its new controller owes echo (702.30a).
+    #[cfg(feature = "eternal-fixtures")]
+    crate::eternal_premodern_p2b_v1::statics::control_changed(state, object);
     if crate::graveyard_order_v1::enabled(state) {
         let live = state.objects.get(object);
         state

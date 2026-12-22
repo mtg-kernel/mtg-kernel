@@ -59,6 +59,24 @@ pub(crate) fn apply_entry_counters(state: &mut GameState, object: ObjectId) {
     }
 }
 
+/// Called as another player gained control of `object`: a creature with echo
+/// owes it at that player's next upkeep, also if it was paid before
+/// (702.30a).
+pub(crate) fn control_changed(state: &mut GameState, object: ObjectId) {
+    let live = state.objects.get(object);
+    if live.zone != Zone::Battlefield
+        || live.v4.face_index != 0
+        || definition_name(state, object).is_none_or(|name| echo_cost(name).is_none())
+    {
+        return;
+    }
+    let link = live_link(state, object);
+    let owed = &mut p2b_state(state).echo_owed;
+    if !owed.contains(&link) {
+        owed.push(link);
+    }
+}
+
 // ---- Keywords and power -----------------------------------------------------------------
 
 /// Vintara Snapper: "This creature has shroud as long as you control no

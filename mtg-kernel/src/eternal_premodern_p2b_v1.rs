@@ -798,10 +798,10 @@ fn note_turned_face_up(state: &mut GameState, events: &[CommittedEvent]) {
 /// Echo (702.30a): "At the beginning of your upkeep, if this permanent came
 /// under your control since the beginning of your last upkeep, sacrifice it
 /// unless you pay its echo cost." The permanents owed are recorded as they
-/// enter. The controller's next upkeep uses the record up. If the permanent is
-/// phased out then, or has lost its abilities (Dress Down), it doesn't trigger,
-/// and by the next upkeep it no longer came under their control since the last
-/// one.
+/// enter and as they change controllers. The controller's next upkeep uses the
+/// record up. If the permanent is phased out then, or has lost its abilities
+/// (Dress Down), it doesn't trigger, and by the next upkeep it no longer came
+/// under their control since the last one.
 fn note_upkeep(state: &mut GameState, events: &[CommittedEvent]) {
     for event in events {
         let CommittedEvent::UpkeepBegan { player } = *event else {
