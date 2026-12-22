@@ -3558,6 +3558,25 @@ fn cube_copies_prototyped_golem_phases_in_prototyped() {
     }
 }
 
+/// `actor`'s Myr Enforcer is the opponent's Curie through Assimilation Aegis
+/// and has hit the opponent. Her draw is on the stack. Returns the Enforcer
+/// and the Aegis.
+fn enforcer_hits_as_curie(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    let mut state = main_phase_of(actor);
+    let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+    let curie = "Curie, Emergent Intelligence";
+    let curie = put(&mut state, actor.opponent(), curie, Zone::Battlefield);
+    let aegis = aegis_exiling(&mut state, actor, curie);
+    equip_aegis(&mut state, actor, aegis, enforcer, curie);
+    pass_until(&mut state, |s| s.step == Step::DeclareAttackers);
+    act(&mut state, Action::DeclareAttackers(vec![enforcer]));
+    pass_until(&mut state, |s| {
+        s.stack.last().is_some_and(|item| item.source == enforcer)
+    });
+    assert_eq!(state.priority_player, actor);
+    (state, enforcer, aegis)
+}
+
 /// Myr Enforcer is the opponent's Curie through Assimilation Aegis and has hit
 /// the opponent. While her draw waits, Disenchant destroys the Aegis and the
 /// Enforcer returns to its owner's hand, in either order. The draw counts the
@@ -3566,18 +3585,7 @@ fn cube_copies_prototyped_golem_phases_in_prototyped() {
 fn cube_copies_curies_waiting_draw_counts_the_power_her_creature_left_with() {
     for actor in [P0, P1] {
         for aegis_first in [true, false] {
-            let mut state = main_phase_of(actor);
-            let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
-            let curie = "Curie, Emergent Intelligence";
-            let curie = put(&mut state, actor.opponent(), curie, Zone::Battlefield);
-            let aegis = aegis_exiling(&mut state, actor, curie);
-            equip_aegis(&mut state, actor, aegis, enforcer, curie);
-            pass_until(&mut state, |s| s.step == Step::DeclareAttackers);
-            act(&mut state, Action::DeclareAttackers(vec![enforcer]));
-            pass_until(&mut state, |s| {
-                s.stack.last().is_some_and(|item| item.source == enforcer)
-            });
-            assert_eq!(state.priority_player, actor);
+            let (state, enforcer, aegis) = enforcer_hits_as_curie(actor);
             live_and_reloaded(state, |state| {
                 let leave = |state: &mut GameState, object: ObjectId, spell: &str| {
                     let spell = put(state, actor, spell, Zone::Hand);
@@ -3599,6 +3607,36 @@ fn cube_copies_curies_waiting_draw_counts_the_power_her_creature_left_with() {
                 settled(state);
                 let drawn = state.players[actor.index()].hand.len() - hand;
                 assert_eq!(drawn, if aegis_first { 4 } else { 1 }, "{actor:?}");
+            });
+        }
+    }
+}
+
+/// The base power a former Curie leaves with is recorded only for a draw that
+/// still waits. Once her draw has counted its cards, the Enforcer leaves like
+/// any other creature.
+#[test]
+fn cube_copies_curies_finished_draw_records_nothing_when_her_creature_leaves() {
+    for actor in [P0, P1] {
+        for waits in [true, false] {
+            let (mut state, enforcer, aegis) = enforcer_hits_as_curie(actor);
+            if !waits {
+                let hand = state.players[actor.index()].hand.len();
+                settled(&mut state);
+                assert_eq!(state.players[actor.index()].hand.len(), hand + 1);
+            }
+            live_and_reloaded(state, |state| {
+                for (object, spell) in [(aegis, "Disenchant"), (enforcer, "Echoing Truth")] {
+                    let spell = put(state, actor, spell, Zone::Hand);
+                    pool(state, actor, &[ManaColor::W, ManaColor::U], 1);
+                    cast(state, spell, &[Target::Object(object)]);
+                    pass_until(state, |s| zone(s, object) != Zone::Battlefield);
+                }
+                assert_eq!(state.stack.len(), usize::from(waits));
+                let save = serde_json::to_string(state).unwrap();
+                assert!(save.contains("CurieCombat"));
+                assert_eq!(save.contains("CurieDeparture"), waits, "{actor:?}");
+                settled(state);
             });
         }
     }
@@ -3689,6 +3727,108 @@ fn cube_copies_cauldron_as_aegis_does_not_offer_the_cauldrons_card() {
                 id("Agatha's Soul Cauldron")
             );
             assert_eq!(abilities_with_black_mana(state, actor, enforcer), 2);
+        });
+    }
+}
+
+/// Portable Hole exiles Llanowar Elves and is then Assimilation Aegis until
+/// end of turn. The Hole's own ability exiled the Elves, not the Aegis's, so
+/// the creature it is attached to stays itself (CR 607.2a).
+#[test]
+fn cube_copies_portable_hole_as_aegis_does_not_offer_the_holes_card() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let opponent = actor.opponent();
+        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let hole = put(&mut state, actor, "Portable Hole", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::W], 0);
+        cast(&mut state, hole, &[]);
+        settle_choosing(&mut state, elves);
+        assert_eq!(zone(&state, elves), Zone::Exile);
+        let model = put(&mut state, actor, "Assimilation Aegis", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, hole, model);
+        live_and_reloaded(state, |state| {
+            equip_aegis(state, actor, hole, enforcer, enforcer);
+            assert_eq!(state.objects.get(enforcer).card_def, id("Myr Enforcer"));
+            to_next_main(state, actor);
+            assert_eq!(state.objects.get(hole).card_def, id("Portable Hole"));
+            disenchant_by(state, actor, hole);
+            assert_eq!(zone(state, elves), Zone::Battlefield);
+        });
+    }
+}
+
+/// Every `creature_options` menu in `view`, an observed projection.
+fn creature_menus(view: &Value) -> Vec<&Value> {
+    match view {
+        Value::Object(fields) => fields
+            .iter()
+            .flat_map(|(name, value)| {
+                if name == "creature_options" {
+                    vec![value]
+                } else {
+                    creature_menus(value)
+                }
+            })
+            .collect(),
+        Value::Array(values) => values.iter().flat_map(creature_menus).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Assimilation Aegis has exiled Mogg Fanatic and Llanowar Elves. In between
+/// it was Agatha's Soul Cauldron and exiled Knight of Stromgald. The choice of
+/// what its creature becomes has two answers, and both seats see exactly the
+/// cards those answers stand for.
+#[test]
+fn cube_copies_aegis_choice_shows_only_the_cards_the_aegis_exiled() {
+    use mtg_kernel::effect::{execute, EffectOp, ExecCtx, ObjectRef};
+    use mtg_kernel::state::{AbilitySourceContractV4, StackTargetContractV4};
+
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let opponent = actor.opponent();
+        let fanatic = put(&mut state, opponent, "Mogg Fanatic", Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, fanatic);
+        let model = "Agatha's Soul Cauldron";
+        let model = put(&mut state, actor, model, Zone::Battlefield);
+        saheeli_copies_keeping(&mut state, saheeli, aegis, model, aegis);
+        let knight = cauldron_exiles_knight(&mut state, actor, aegis, enforcer);
+        to_next_main(&mut state, actor);
+        // The Aegis's own exile once more, as a second trigger would do it.
+        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let mut exile = ExecCtx::no_targets(aegis, actor);
+        exile.ability_source_contract = Some(AbilitySourceContractV4::capture(&state, aegis));
+        exile.targets = vec![Target::Object(elves)];
+        let target = StackTargetContractV4::try_capture(&state, Target::Object(elves));
+        exile.target_contracts = vec![target.unwrap()];
+        let op = EffectOp::ExileTargetLinkedToSource {
+            object: ObjectRef::Target(0),
+        };
+        execute(&op, &exile, &mut state);
+        assert!(state.engine.halted.is_none());
+        assert_eq!(state.exile, [fanatic, knight, elves]);
+        pool(&mut state, actor, &[ManaColor::W; 2], 0);
+        activate(&mut state, aegis, 0, &[Target::Object(enforcer)]);
+        match settle(&mut state) {
+            Some(Decision::ChooseEffectOption { option_count, .. }) => assert_eq!(option_count, 2),
+            other => panic!("expected the Aegis's choice, got {other:?}"),
+        }
+        live_and_reloaded(state, |state| {
+            let shown = serde_json::json!([
+                { "CopyExiledCreature": { "card_def": id("Mogg Fanatic") } },
+                { "CopyExiledCreature": { "card_def": id("Llanowar Elves") } },
+            ]);
+            for view in linked_exile_views(state).expect("the choice is observable") {
+                let menus = creature_menus(&view);
+                assert!(!menus.is_empty(), "{actor:?}: no menu shown");
+                assert!(menus.iter().all(|&menu| *menu == shown), "{menus:?}");
+            }
+            act(state, Action::ChooseEffectOption(1));
+            settled(state);
+            assert_eq!(state.objects.get(enforcer).card_def, id("Llanowar Elves"));
         });
     }
 }

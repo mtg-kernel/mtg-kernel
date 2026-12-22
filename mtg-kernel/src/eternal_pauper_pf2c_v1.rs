@@ -608,7 +608,11 @@ pub(crate) fn begin_turn(state: &mut GameState, _player: crate::ids::PlayerId) {
         .saheeli_prev_prototyped
         .iter()
         .copied()
-        .filter(holds)
+        .filter(|link| {
+            state.objects.try_get(link.object).is_some_and(|live| {
+                live.zone == Zone::Battlefield && live.zone_change_count == link.zone_change_count
+            })
+        })
         .collect();
     let has_pending_golem_trigger = state.stack.iter().any(|item| {
         item.kind == StackItemKind::TriggeredAbility
