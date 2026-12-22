@@ -130,10 +130,11 @@ impl Game {
         eternal.vintage.robots.push(link);
     }
 
-    fn cast_nissa(&mut self) {
-        let nissa = self.put_for(self.player, "Nissa, Who Shakes the World", Zone::Hand);
-        self.set_mana(&[(G, 2), (C, 3)]);
-        self.act(Action::CastSpell(nissa));
+    /// Casts a permanent spell with exactly `mana`, and lets it resolve.
+    fn cast(&mut self, name: &str, mana: &[(ManaColor, u8)]) {
+        let spell = self.put_for(self.player, name, Zone::Hand);
+        self.set_mana(mana);
+        self.act(Action::CastSpell(spell));
         for _ in 0..20 {
             match self.next() {
                 Decision::CastSpellOrPass { .. } if self.state.stack.is_empty() => return,
@@ -141,7 +142,7 @@ impl Game {
                 other => panic!("{other:?}"),
             }
         }
-        panic!("Nissa never resolved");
+        panic!("{name} never resolved");
     }
 
     fn set_mana(&mut self, mana: &[(ManaColor, u8)]) {
@@ -427,6 +428,30 @@ fn issue1683_wild_growth_counts_for_its_own_land() {
     }
 }
 
+/// Under Blood Moon a Volcanic Island only makes {R}, and automatic payments
+/// take its colors from the list that the menu uses. Underworld Breach costs
+/// {1}{R}. A floating green pays the {1} before the land is tapped, so Wild
+/// Growth's {G} has room, although tapping the land by hand has none.
+#[test]
+fn issue1683_a_payment_can_still_make_room_for_the_added_green() {
+    for mut game in games() {
+        let volcanic = game.put("Volcanic Island");
+        game.cast("Blood Moon", &[(R, 1), (C, 2)]);
+        assert!(!game.state.objects.get(volcanic).tapped);
+        game.enchant(GROWTH, volcanic);
+        check_single(&game, volcanic, &[(G, 254)], Some(vec![(R, 1), (G, 1)]));
+        check_single(&game, volcanic, &[(G, 255)], None);
+
+        let breach = game.put_for(game.player, "Underworld Breach", Zone::Hand);
+        game.set_mana(&[(G, 255)]);
+        game.act(Action::CastSpell(breach));
+        game.next();
+        assert_eq!(game.state.stack.last().unwrap().source, breach);
+        assert!(game.state.objects.get(volcanic).tapped);
+        assert_eq!(game.mana(), pool(&[(G, 255)]));
+    }
+}
+
 /// Utopia Sprawl adds its chosen color, which need not be green.
 #[test]
 fn issue1683_utopia_sprawl_needs_room_for_its_chosen_color() {
@@ -452,7 +477,7 @@ fn issue1683_utopia_sprawl_needs_room_for_its_chosen_color() {
 #[test]
 fn issue1683_nissa_needs_room_for_her_green() {
     for mut game in games() {
-        game.cast_nissa();
+        game.cast("Nissa, Who Shakes the World", &[(G, 2), (C, 3)]);
         let tropical = game.put("Tropical Island");
         let arbor = game.put("Dryad Arbor");
         check_colors(&game, tropical, &[(G, 253)], &each(&[G, U], 1));
