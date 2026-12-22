@@ -24,6 +24,8 @@ jobs:
           - {name: windows workspace 64, os: windows-2025, what: workspace, units: 64, level: 3, jobs: 4}
           - {name: windows workspace 16 O2, os: windows-2025, what: workspace, units: 16, level: 2, jobs: 4}
           - {name: windows workspace 16 compressed memory, os: windows-2025, what: workspace, units: 16, level: 3, jobs: 4, compress: true}
+          - {name: windows workspace 16 segment heap, os: windows-2025, what: workspace, units: 16, level: 3, jobs: 4, heap: true}
+          - {name: linux workspace 16, os: ubuntu-24.04, what: workspace, units: 16, level: 3, jobs: 4}
           - {name: linux limited 16, os: ubuntu-24.04, what: limited, units: 16, level: 3, jobs: 2}
           - {name: linux limited 64, os: ubuntu-24.04, what: limited, units: 64, level: 3, jobs: 2}
           - {name: linux limited 64 four jobs, os: ubuntu-24.04, what: limited, units: 64, level: 3, jobs: 4}
@@ -56,6 +58,12 @@ jobs:
           Start-Sleep 5
           Get-MMAgent | Format-List
           Get-Process | Where-Object Name -match 'Compression' | Format-Table Name, Id, WorkingSet64
+      - name: Give rustc.exe the newer Windows heap
+        if: matrix.v.heap
+        shell: cmd
+        run: |
+          reg add "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\rustc.exe" /v FrontEndHeapDebugOptions /t REG_DWORD /d 8 /f
+          reg query "HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\rustc.exe"
       - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
           persist-credentials: false
