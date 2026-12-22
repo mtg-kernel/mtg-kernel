@@ -1,6 +1,6 @@
 //! #1595. No fabricated stack rows, continuations, receipts or decisions.
-//! Line references in these tests are for b9ea123fd4e2. A payable copy
-//! currently returns Halted { InvalidEffectContinuation, source: copy.source }
+//! Line references and failure descriptions refer to b9ea123fd4e2.
+//! A payable copy returned Halted { InvalidEffectContinuation, source: copy.source }
 //! at engine.rs:33795-33798 (reported at 23067). The copy was popped at
 //! 32948, no cease was recorded and the earlier instructions already ran.
 
@@ -16,6 +16,8 @@ use crate::{
     state::{GameState, StackItem, Target, Zone},
 };
 
+#[cfg(feature = "eternal-fixtures")]
+mod encoders;
 #[cfg(feature = "eternal-fixtures")]
 mod eternal;
 #[cfg(not(feature = "eternal-fixtures"))]
@@ -203,7 +205,7 @@ fn reload(s: &GameState) -> GameState {
 }
 
 // Find the first budget that reaches this receipt. Its append is then the
-// crossing charge. No later instruction may run or reinsert the popped row.
+// crossing charge. No later instruction may run or change stack membership.
 fn interrupt_at(s: &GameState, action: Action, row: &StackItem, receipt: fn(&Event) -> bool) {
     use crate::engine::UnsupportedMechanic;
     use crate::step_bound_v1::{
@@ -218,6 +220,10 @@ fn interrupt_at(s: &GameState, action: Action, row: &StackItem, receipt: fn(&Eve
     take_driver_counts_v1();
     let normal = run(&mut pilot);
     let cost = take_driver_counts_v1().into_iter().sum::<u64>();
+    let mut fits = s.clone();
+    assert_eq!(with_bound_v1(cost, || run(&mut fits)), normal);
+    assert_eq!(fits, pilot);
+    assert_eq!(fits.state_hash(), pilot.state_hash());
     let index = pilot
         .engine
         .event_history
@@ -229,12 +235,14 @@ fn interrupt_at(s: &GameState, action: Action, row: &StackItem, receipt: fn(&Eve
         .unwrap_or_else(|| panic!("missing receipt before {normal:?}"));
     for bound in 0..cost {
         let mut stopped = s.clone();
+        take_driver_counts_v1();
         late_charges_v1::take();
         late_writes_v1::take();
         let d = with_bound_v1(bound, || run(&mut stopped));
         if stopped.engine.event_history.len() <= index {
             continue;
         }
+        assert_eq!(take_driver_counts_v1().last(), Some(&(bound + 1)));
         assert_eq!(
             d,
             Decision::Halted {
@@ -247,7 +255,15 @@ fn interrupt_at(s: &GameState, action: Action, row: &StackItem, receipt: fn(&Eve
             stopped.engine.event_history.get(index),
             pilot.engine.event_history.get(index)
         );
-        assert_eq!(stopped.stack, s.stack[..s.stack.len() - 1]);
+        if matches!(pilot.engine.event_history[index], Event::Draw { .. }) {
+            // Payment unlocked this draw. The second draw and the copy's
+            // departure are still ahead of the crossing.
+            assert_eq!(stopped.stack, s.stack);
+            ceased(&stopped, &[]);
+        } else {
+            assert_eq!(stopped.stack, s.stack[..s.stack.len() - 1]);
+        }
+        assert_eq!(stopped.engine.priority_round, s.engine.priority_round);
         assert!(late_charges_v1::take().is_empty());
         assert!(late_writes_v1::take().is_empty());
         return;

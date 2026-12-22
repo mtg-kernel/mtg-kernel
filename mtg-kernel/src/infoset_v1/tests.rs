@@ -17,6 +17,12 @@ use crate::state::SplitMix64;
 ))]
 #[path = "issue1595/mod.rs"]
 mod issue1595;
+#[cfg(any(
+    not(feature = "limited-fdn-fixtures"),
+    feature = "standard-magezero-fixtures"
+))]
+#[path = "issue1595/physical.rs"]
+mod issue1595_physical;
 
 /// Writes `value` to `W1_DUMP_DIR/<name>.json` when that variable is set
 /// (diagnostics for failing harness cases).
