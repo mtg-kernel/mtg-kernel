@@ -234,6 +234,25 @@ mod full_pool_tests {
         (values, CHECKED.get())
     }
 
+    /// The labels that a player sees on the menu of `source`.
+    fn shown(state: &GameState, player: PlayerId, source: ObjectId, count: u16) -> Vec<u16> {
+        let actions = (0..count)
+            .map(|option_index| ActionSemanticV1::ChooseEffectOption {
+                actor: PlayerSeatV1::from(player),
+                source: crate::rl::card_ref(state, source).unwrap(),
+                option_index,
+                option_count: count,
+            })
+            .collect::<Vec<_>>();
+        let (kind, labels) = display(state, &actions).unwrap();
+        assert!(kind == Kind::Replicate);
+        labels
+    }
+
+    fn reloaded(state: &GameState) -> GameState {
+        serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+    }
+
     /// `player` chooses how often to replicate a Stream of Thought, with some
     /// mana of one color floating. Each of the `lands` has some copies of an
     /// Aura, and Academy makes a blue for each of the `artifacts`.
@@ -301,17 +320,7 @@ mod full_pool_tests {
                     (counts.to_vec(), checks)
                 );
                 // The label and the record of the cast name the same counts.
-                let actions = (0..option_count)
-                    .map(|option_index| ActionSemanticV1::ChooseEffectOption {
-                        actor: PlayerSeatV1::from(player),
-                        source: crate::rl::card_ref(&state, stream).unwrap(),
-                        option_index,
-                        option_count,
-                    })
-                    .collect::<Vec<_>>();
-                let (kind, shown) = display(&state, &actions).unwrap();
-                assert!(kind == Kind::Replicate);
-                assert_eq!(shown, counts);
+                assert_eq!(shown(&state, player, stream, option_count), counts);
                 assert_eq!(
                     staged_cast_x_options_v1(def, &pending, &state).unwrap(),
                     Some(counts.to_vec())
@@ -358,28 +367,26 @@ mod full_pool_tests {
         }
     }
 
-    /// Six or seven replicates leave too much blue for Academy's Sprawls, and
-    /// can't be paid without Academy. To find that out, the search would try
-    /// the eight floating blue and the seven Towers in every order.
+    /// Eight replicates leave too much blue for Academy's Sprawls, and the
+    /// other lands are one mana short. To find that out, the search would try
+    /// the ten floating blue and six of the nine Towers in every order. Only
+    /// the seventh Tower that makes one blue instead of three mana shows it.
     #[test]
     fn issue1413_replicate_menu_leaves_out_a_count_whose_search_is_too_long() {
         let mut lands = vec![("Tolarian Academy", "Utopia Sprawl", 254)];
-        lands.extend([("Urza's Tower", "Abundant Growth", 1); 7]);
-        lands.extend([
-            ("Urza's Mine", "Abundant Growth", 0),
-            ("Urza's Power Plant", "Abundant Growth", 0),
-        ]);
-        let counts = [0, 1, 2, 3, 4, 5, 8, 9, 10, 11, 12, 13];
+        lands.extend([("Urza's Tower", "Abundant Growth", 1); 9]);
+        lands.extend([("Urza's Mine", "Abundant Growth", 0); 3]);
+        lands.push(("Urza's Power Plant", "Abundant Growth", 0));
+        let counts = (0..=17).filter(|&count| count != 8).collect::<Vec<u16>>();
         for player in [PlayerId::P0, PlayerId::P1] {
-            let (mut live, stream) = replicating_stream(player, (U, 8), 23, &lands);
+            let (mut live, stream) = replicating_stream(player, (U, 10), 26, &lands);
             let decision = Decision::ChooseEffectOption {
                 player,
                 source: stream,
-                option_count: 12,
+                option_count: 17,
             };
             assert_eq!(advance_until_decision(&mut live), decision);
-            let mut loaded: GameState =
-                serde_json::from_slice(&serde_json::to_vec(&live).unwrap()).unwrap();
+            let mut loaded = reloaded(&live);
             assert_eq!(advance_until_decision(&mut loaded), decision);
             for state in [&live, &loaded] {
                 let pending = state.engine.pending_cast.as_ref().unwrap();
@@ -389,28 +396,26 @@ mod full_pool_tests {
                         offered(|| staged_x_options_v1(Stage::Cast(state, def, pending)))
                     });
                 assert_eq!(found, counts);
-                // Down to thirteen, and then each of the other counts.
-                assert_eq!(checks, 243 + 255);
-                // Six and seven each stop at the limit, without a last try.
-                assert!((2 * 16_384..40_000).contains(&usual), "{usual}");
+                // Down to seventeen, and then each of the other counts.
+                assert_eq!(checks, 239 + 255);
+                // Eight stops at the limit, without a last try.
+                assert!((16_384..20_000).contains(&usual), "{usual}");
                 assert_eq!((payer_sets, symbol_steps), (0, 0));
-                // A quote for seven alone searches to the end, as it always
+                // A quote for eight alone searches to the end, as it always
                 // did. After such a long search it makes no last try either.
                 let method =
                     finalized_cast_method(pending, pending.source_contract.cast_method, def);
                 let (paid, [usual, payer_sets, symbol_steps]) = crate::mana::count_work(|| {
-                    pending_cast_quote_v1(def, pending, method, false, 7, state).is_some()
+                    pending_cast_quote_v1(def, pending, method, false, 8, state).is_some()
                 });
                 assert!(!paid);
                 assert!(usual > 16_384, "{usual}");
                 assert_eq!((payer_sets, symbol_steps), (0, 0));
-                for count in [6, 7] {
-                    let mut chosen = pending.clone();
-                    chosen.set_selected_x_v59(count);
-                    assert!(validate_pending_cast(state, &chosen).is_err(), "{count}");
-                }
-                // The counts around them, and the highest one, can be paid.
-                for (option, count) in [(5, 5), (6, 8), (11, 13)] {
+                let mut chosen = pending.clone();
+                chosen.set_selected_x_v59(8);
+                assert!(validate_pending_cast(state, &chosen).is_err());
+                // The counts around it, and the highest one, can be paid.
+                for (option, count) in [(7, 7), (8, 9), (16, 17)] {
                     let mut paid = state.clone();
                     issue_and_step_for_test(&mut paid, Action::ChooseEffectOption(option)).unwrap();
                     let pending = paid.engine.pending_cast.as_ref().unwrap();
@@ -419,6 +424,99 @@ mod full_pool_tests {
                     assert!(!matches!(next, Decision::Halted { .. }), "{next:?}");
                     assert!(paid.engine.pending_cast.is_none());
                     assert!(paid.stack.iter().any(|item| item.source == stream));
+                }
+            }
+        }
+    }
+
+    /// Under Mycosynth Lattice, 247 floating colorless pay for most of the
+    /// blue. The search first taps Academy for one black, thanks to Urborg.
+    /// Then the other lands can pay for 252 replicates, but not for more. It
+    /// has to see that before it has tried those lands in every order.
+    #[test]
+    fn issue1413_gigadrowse_can_be_replicated_253_and_254_times() {
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let mut live = ready_state_for(player);
+            let academy = put(&mut live, player, "Tolarian Academy", Zone::Battlefield);
+            // Gemstone Mine gets its counters as it enters.
+            let mine = put(&mut live, player, "Gemstone Mine", Zone::Hand);
+            issue_and_step_for_test(&mut live, Action::PlayLand(mine)).unwrap();
+            let mut others = vec![mine];
+            for name in ["Tropical Island", "Tundra", "Taiga"] {
+                others.push(put(&mut live, player, name, Zone::Battlefield));
+            }
+            let urborg = "Urborg, Tomb of Yawgmoth";
+            others.push(put(&mut live, player, urborg, Zone::Battlefield));
+            for name in ["Mycosynth Lattice", "Zirda, the Dawnwaker"] {
+                put(&mut live, player, name, Zone::Battlefield);
+            }
+            let monolith = put(&mut live, player, "Basalt Monolith", Zone::Battlefield);
+            live.objects.get_mut(monolith).tapped = true;
+            let spell = put(&mut live, player, "Gigadrowse", Zone::Hand);
+            live.players[player.index()].mana_pool = [0, 0, 0, 0, 0, 247];
+            issue_and_step_for_test(&mut live, Action::CastSpell(spell)).unwrap();
+            let target = Action::ChooseTarget(Target::Object(monolith));
+            issue_and_step_for_test(&mut live, target).unwrap();
+            let decision = Decision::ChooseEffectOption {
+                player,
+                source: spell,
+                option_count: 256,
+            };
+            assert_eq!(advance_until_decision(&mut live), decision);
+            let mut loaded = reloaded(&live);
+            assert_eq!(advance_until_decision(&mut loaded), decision);
+            let counts = (0..=255).collect::<Vec<u16>>();
+            for state in [&live, &loaded] {
+                let pending = state.engine.pending_cast.as_ref().unwrap();
+                let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
+                assert_eq!(
+                    offered(|| staged_x_options_v1(Stage::Cast(state, def, pending))),
+                    (counts.clone(), 1 + 255)
+                );
+                assert_eq!(shown(state, player, spell, 256), counts);
+                let method =
+                    finalized_cast_method(pending, pending.source_contract.cast_method, def);
+                // 252 takes Academy's black and one mana from each other
+                // land. The rest take Academy's nine blue and leave some.
+                for (count, blue_left) in
+                    [(252, None), (253, Some(2)), (254, Some(1)), (255, Some(0))]
+                {
+                    let (paid, [usual, payer_sets, symbol_steps]) = crate::mana::count_work(|| {
+                        pending_cast_quote_v1(def, pending, method, false, count, state).is_some()
+                    });
+                    assert!(paid, "{count}");
+                    assert!(usual < 2_000, "{usual} steps for {count}");
+                    assert_eq!((payer_sets, symbol_steps), (0, 0));
+
+                    // The player picks the count now, or picked it before the
+                    // game was saved.
+                    let mut picked = state.clone();
+                    issue_and_step_for_test(&mut picked, Action::ChooseEffectOption(count))
+                        .unwrap();
+                    let mut saved = state.clone();
+                    saved
+                        .engine
+                        .pending_cast
+                        .as_mut()
+                        .unwrap()
+                        .set_selected_x_v59(count);
+                    for mut paid in [picked, reloaded(&saved)] {
+                        let pending = paid.engine.pending_cast.clone().unwrap();
+                        assert_eq!(pending.selected_x_v59(), Some(count));
+                        assert_eq!(validate_pending_cast(&paid, &pending), Ok(()));
+                        let next = advance_until_decision(&mut paid);
+                        assert!(!matches!(next, Decision::Halted { .. }), "{next:?}");
+                        assert!(paid.engine.pending_cast.is_none());
+                        assert!(paid.stack.iter().any(|item| item.source == spell));
+                        assert!(paid.objects.get(academy).tapped);
+                        for &land in &others {
+                            assert_eq!(paid.objects.get(land).tapped, blue_left.is_none());
+                        }
+                        assert_eq!(
+                            paid.players[player.index()].mana_pool,
+                            [0, blue_left.unwrap_or(0), 0, 0, 0, 0]
+                        );
+                    }
                 }
             }
         }

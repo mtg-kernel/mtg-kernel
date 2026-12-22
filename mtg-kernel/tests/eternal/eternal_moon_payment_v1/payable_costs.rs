@@ -1279,6 +1279,68 @@ fn issue1413_rally_offers_no_creature_whose_mana_it_needs() {
     }
 }
 
+/// The offer of a cast with convoke or improvise lets Gaea's Cradle pay all
+/// the generic mana it can. After the player has chosen what to tap, the
+/// Mountain pays before Cradle, and one more green stays in the pool.
+#[test]
+fn issue1413_convoke_and_improvise_are_offered_only_if_they_can_finish() {
+    use engine::CastMode;
+    for (name, basic, others) in [
+        ("Knight-Errant of Eos", "Plains", 3),
+        ("Kappa Cannoneer", "Island", 4),
+    ] {
+        for actor in [P0, P1] {
+            for growths in [254, 253] {
+                let mut state = game(actor);
+                let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
+                let grown = put(&mut state, actor, basic, Zone::Battlefield);
+                attach_growth(&mut state, actor, grown);
+                let plain = put(&mut state, actor, basic, Zone::Battlefield);
+                let cradle = put(&mut state, actor, "Gaea's Cradle", Zone::Battlefield);
+                for _ in 0..growths {
+                    attach_growth(&mut state, actor, cradle);
+                }
+                let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+                for _ in 0..others {
+                    let other = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+                    state.objects.get_mut(other).tapped = true;
+                }
+                let spell = put(&mut state, actor, name, Zone::Hand);
+                from_priority(state, actor, |game, _| {
+                    cast(game, spell, &[]);
+                    // With 254 Growths there is room for one green, but two
+                    // would stay if the Enforcer paid. So the player is not
+                    // asked, and the spell is cast for its printed cost.
+                    if growths == 253 {
+                        assert!(matches!(
+                            next(game),
+                            Decision::ChooseCastMode { player, options, .. }
+                                if player == actor
+                                    && options == [CastMode::Normal, CastMode::Alternative]
+                        ));
+                        act(game, Action::ChooseCastMode(CastMode::Alternative));
+                        assert!(matches!(
+                            next(game),
+                            Decision::ChooseEffectTargets { legal_targets, can_finish: false, .. }
+                                if legal_targets == [Target::Object(enforcer)]
+                        ));
+                        act(game, Action::ChooseEffectTarget(Target::Object(enforcer)));
+                        act(game, Action::FinishEffectSelection);
+                    }
+                    assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+                    assert_eq!(game.stack.last().unwrap().source, spell);
+                    assert_eq!(game.objects.get(enforcer).tapped, growths == 253);
+                    for land in [mountain, plain, cradle] {
+                        assert!(game.objects.get(land).tapped);
+                    }
+                    assert!(!game.objects.get(grown).tapped);
+                    assert_eq!(game.players[actor.index()].mana_pool, [0, 0, 0, 0, 255, 0]);
+                });
+            }
+        }
+    }
+}
+
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
 fn issue1413_known_limitation_march_never_skips_a_land_that_fills_the_pool() {
