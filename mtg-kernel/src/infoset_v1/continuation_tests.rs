@@ -966,6 +966,181 @@ fn issue1646_a_token_land_paid_for_bargain_exports_and_resumes() {
     }
 }
 
+/// #1664: `me`'s Monastery Swiftspear died as a copy of Enduring Innocence
+/// and came back as an enchantment. Returns the game before and after `me`
+/// sacrifices it for Troublemaker Ouphe's bargain, and the card.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn enduring_bargain(me: PlayerId) -> ([GameState; 2], [Vec<u16>; 2], ObjectId) {
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    let mut lists = [Vec::new(), Vec::new()];
+    lists[me.index()] = [
+        "Assimilation Aegis",
+        "Monastery Swiftspear",
+        "Troublemaker Ouphe",
+    ]
+    .map(id)
+    .to_vec();
+    lists[me.opponent().index()] = ["Enduring Innocence", "Lightning Bolt", "Burst Lightning"]
+        .map(id)
+        .to_vec();
+    let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+    let swiftspear = hand_card(&state, me, id("Monastery Swiftspear"));
+    let innocence = hand_card(&state, me.opponent(), id("Enduring Innocence"));
+    let aegis = hand_card(&state, me, id("Assimilation Aegis"));
+    for creature in [swiftspear, innocence] {
+        let entry = ProposedEvent::zone_change(creature, Zone::Battlefield);
+        propose_and_commit(&mut state, entry);
+    }
+    // Resolves the stack and chooses `target` once.
+    let resolve = |state: &mut GameState, target: Option<ObjectId>| {
+        let mut target = target.map(Target::Object);
+        for _ in 0..40 {
+            let action = match advance_until_decision(state) {
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseTargets { .. } => target
+                    .take()
+                    .map_or(Action::FinishEffectSelection, Action::ChooseTarget),
+                other => panic!("unexpected decision: {other:?}"),
+            };
+            act(state, action).unwrap();
+        }
+        panic!("the stack never emptied");
+    };
+    resolve(&mut state, None);
+    let mana = [(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 1)];
+    float(&mut state, me, &mana);
+    act(&mut state, Action::CastSpell(aegis)).unwrap();
+    resolve(&mut state, Some(innocence));
+    float(&mut state, me, &[(ManaColor::C, 2)]);
+    act(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
+    resolve(&mut state, Some(swiftspear));
+    let copied = state.objects.get(swiftspear).card_def;
+    assert_eq!(copied, id("Enduring Innocence"));
+    let death = ProposedEvent::zone_change(swiftspear, Zone::Graveyard);
+    propose_and_commit(&mut state, death);
+    resolve(&mut state, None);
+    let live = state.objects.get(swiftspear);
+    assert_eq!(live.zone, Zone::Battlefield);
+    assert!(live.v4.enduring_enchantment_v1);
+    float(&mut state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    // The opponent keeps a response, so that no pass is forced.
+    float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+    advance_until_decision(&mut state);
+    let before = state.clone();
+    let ouphe = hand_card(&state, me, id("Troublemaker Ouphe"));
+    act(&mut state, Action::CastSpell(ouphe)).unwrap();
+    loop {
+        let action = match advance_until_decision(&mut state) {
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+            Decision::ChooseCostTargets { candidates, .. } => {
+                assert!(candidates.contains(&swiftspear));
+                Action::ChooseCostTarget(swiftspear)
+            }
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        act(&mut state, action).unwrap();
+    }
+    assert_eq!(state.objects.get(swiftspear).zone, Zone::Graveyard);
+    assert_eq!(state.stack.len(), 1);
+    ([before, state], lists, swiftspear)
+}
+
+/// The paid Ouphe resolves in the game itself, in a saved copy and in every
+/// export. If the game exports before the payment, it does after it too.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1664_a_returned_enchantment_paid_for_bargain_exports_and_resumes() {
+    let template = import_template();
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let ([before, waiting], lists, _) = enduring_bargain(me);
+        let resolves = |session: &mut FastActorSessionV1, at: &str| {
+            play(session, Next::Settle, at);
+            let state = session.game_state();
+            let ouphe = card_id_by_name("Troublemaker Ouphe").unwrap();
+            let battlefield = &state.players[me.index()].battlefield;
+            assert!(
+                battlefield
+                    .iter()
+                    .any(|&id| state.objects.get(id).card_def == ouphe),
+                "{at}"
+            );
+            public_outcome(state)
+        };
+        let saved = serde_json::from_slice(&serde_json::to_vec(&waiting).unwrap()).unwrap();
+        let [live, saved] = [(waiting.clone(), "live"), (saved, "saved")].map(|(game, at)| {
+            let mut session =
+                FastActorSessionV1::import_infoset_with_surface_v1(&template, game, 0, None);
+            resolves(&mut session, &format!("{me:?}, {at}"))
+        });
+        assert_eq!(live, saved);
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let at = format!("{me:?}, {mode}, {viewer:?}");
+                let out = match (
+                    export(&token_input(&before, viewer, &lists)),
+                    export(&token_input(&waiting, viewer, &lists)),
+                ) {
+                    (Ok(_), Ok(out)) => out,
+                    (Err(_), Err(_)) => continue,
+                    (before, after) => panic!(
+                        "{at}: {:?} before the payment, {:?} after it",
+                        before.err(),
+                        after.err()
+                    ),
+                };
+                let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+                let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
+                let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert_eq!(resolves(&mut imported, &at), live, "{at}");
+            }
+        }
+    }
+}
+
+/// What proves the payment is the stay that ended with the sacrifice. If the
+/// game remembers the creature's death for another stay, the payment is
+/// refused. The eternal catalog asks for no proof.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1664_the_death_of_another_stay_proves_no_payment() {
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let ([_, waiting], _, swiftspear) = enduring_bargain(me);
+        for shift in [0, 1, 2] {
+            let mut game = waiting.clone();
+            let mut deaths = 0;
+            for event in game.engine.event_history.iter_mut() {
+                if let CommittedEvent::WasCreatureBeforeLeavingBattlefield {
+                    object,
+                    zone_change_count,
+                } = event
+                {
+                    // Innocence itself left too, as Aegis exiled it.
+                    if *object == swiftspear {
+                        *zone_change_count += shift;
+                        deaths += 1;
+                    }
+                }
+            }
+            assert_eq!(deaths, 1);
+            let stops = loop {
+                match advance_until_decision(&mut game) {
+                    Decision::Halted { .. } => break true,
+                    Decision::CastSpellOrPass { .. } if game.stack.is_empty() => break false,
+                    Decision::CastSpellOrPass { .. } => {}
+                    other => panic!("unexpected decision: {other:?}"),
+                }
+                if act(&mut game, Action::Pass).is_err() {
+                    break true;
+                }
+            };
+            let expected = shift != 0 && !cfg!(feature = "eternal-fixtures");
+            assert_eq!(stops, expected, "{me:?}, {shift}");
+        }
+    }
+}
+
 /// Copies and tokens whose original has moved on, or that are gone
 /// themselves.
 #[cfg(feature = "eternal-fixtures")]
