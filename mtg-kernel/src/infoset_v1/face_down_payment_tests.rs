@@ -55,7 +55,6 @@ fn drive(state: &mut GameState, mut answer: impl FnMut(&GameState, &Decision) ->
 
 /// Pays with `paid` and targets `aim` until there is priority again.
 fn pay(state: &mut GameState, paid: ObjectId, aim: PlayerId) {
-    let waiting = state.stack.len();
     drive(state, |_, decision| match decision {
         Decision::ChooseCostTargets { candidates, .. } => {
             assert!(candidates.contains(&paid));
@@ -65,7 +64,7 @@ fn pay(state: &mut GameState, paid: ObjectId, aim: PlayerId) {
         Decision::CastSpellOrPass { .. } => None,
         other => panic!("unexpected choice: {other:?}"),
     });
-    assert_eq!(state.stack.len(), waiting + 1);
+    assert_eq!(payment(state).object, paid);
     let zone = state.objects.get(paid).zone;
     assert!(matches!(zone, Zone::Graveyard | Zone::Exile));
 }
