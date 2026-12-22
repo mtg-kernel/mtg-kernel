@@ -911,10 +911,10 @@ mod fire_ice {
         Damage, Draw, SpellCopyCeasedV1, SpellCopyCreatedV1, Tap,
     };
     use mtg_kernel::state::{
-        CastMethodV4::{self, Normal, Omen},
+        CastMethodV4::{self, Bestow, Normal, Omen},
         StackItem, StackItemKind, StackSourceContractV4, StackTargetContractV4,
     };
-    use ManaColor::{R, U, W};
+    use ManaColor::{G, R, U, W};
     use Target::{Object, Player};
 
     fn protected_scene(caster: PlayerId, creature: &str) -> (GameState, ObjectId, ObjectId) {
@@ -2606,6 +2606,191 @@ mod fire_ice {
                     resolve_paid_spell(&mut state, spell, CastMethodV4::Alternative, spent);
                     assert_eq!(zone(&state, spell), Zone::Battlefield);
                 }
+            }
+        }
+    }
+
+    const WAIVERS: [&str; 2] = ["Omniscience", "Aluren"];
+
+    /// The caster's main phase with `waiver` and Baleful Strix on their
+    /// battlefield and `name`, a card with bestow, in hand.
+    fn bestow_scene(caster: PlayerId, waiver: &str, name: &str) -> (GameState, ObjectId, ObjectId) {
+        let mut state = islands();
+        state.active_player = caster;
+        state.priority_player = caster;
+        put(&mut state, caster, waiver, Zone::Battlefield);
+        let host = put(&mut state, caster, "Baleful Strix", Zone::Battlefield);
+        let spell = put(&mut state, caster, name, Zone::Hand);
+        (state, spell, host)
+    }
+
+    fn choose_bestow(state: &mut GameState, spell: ObjectId, color: ManaColor, host: ObjectId) {
+        choose_hand_form(state, spell, 1);
+        choose_second_target(state, spell, color, vec![Object(host)], Object(host));
+    }
+
+    fn answer_option(state: &mut GameState, spell: ObjectId, option_count: u16, option: u16) {
+        let decision = next(state);
+        assert_eq!(
+            decision,
+            Decision::ChooseEffectOption {
+                player: state.objects.get(spell).owner,
+                source: spell,
+                option_count,
+            }
+        );
+        replay_decision(state, decision, |game| {
+            act(game, Action::ChooseEffectOption(option));
+        });
+    }
+
+    fn check_attached(state: &GameState, aura: ObjectId, host: ObjectId, size: (i32, i32)) {
+        assert_eq!(zone(state, aura), Zone::Battlefield);
+        let card = state.objects.get(aura);
+        assert_eq!(card.v4.attached_to.unwrap().object, host);
+        assert!(!engine::object_has_type(state, aura, CardType::Creature));
+        assert_eq!(power_toughness(state, host), size);
+        assert!(state.players[card.owner.index()].hand.is_empty());
+    }
+
+    #[test]
+    fn issue1485_nantuko_bestow_is_paid_once_without_a_waiver_prompt() {
+        for caster in [P0, P1] {
+            for waiver in WAIVERS {
+                let (mut state, nantuko, strix) =
+                    bestow_scene(caster, waiver, "Springheart Nantuko");
+                pool(&mut state, caster, &[G], 1);
+                check_hand_offer(&mut state, nantuko, &[G], true);
+                choose_bestow(&mut state, nantuko, G, strix);
+                let host = [Object(strix)];
+                finish_hand_cast(&mut state, nantuko, Bestow, G, &host, None, (2, true));
+                check_attached(&state, nantuko, strix, (2, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn issue1485_nantuko_the_creature_keeps_its_paid_and_free_choices() {
+        for caster in [P0, P1] {
+            for waiver in WAIVERS {
+                let (mut state, nantuko, _) = bestow_scene(caster, waiver, "Springheart Nantuko");
+                // Without {1}{G}, only the free creature is left.
+                for green in [0, 1] {
+                    let mut short = state.clone();
+                    pool(&mut short, caster, &[G][..green], 0);
+                    check_hand_offer(&mut short, nantuko, &[G], true);
+                    finish_hand_cast(&mut short, nantuko, Normal, G, &[], None, (0, false));
+                    assert_eq!(zone(&short, nantuko), Zone::Battlefield);
+                }
+
+                pool(&mut state, caster, &[G], 1);
+                check_hand_offer(&mut state, nantuko, &[G], true);
+                choose_hand_form(&mut state, nantuko, 0);
+                for (option, spent) in [(0, (2, true)), (1, (0, false))] {
+                    let mut branch = state.clone();
+                    answer_option(&mut branch, nantuko, 2, option);
+                    resolve_paid_spell(&mut branch, nantuko, Normal, spent);
+                    assert_eq!(zone(&branch, nantuko), Zone::Battlefield);
+                    assert!(branch.objects.get(nantuko).v4.attached_to.is_none());
+                    assert_eq!(power_toughness(&branch, nantuko), (1, 1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issue1485_phoenix_bestow_needs_only_its_own_mana_and_evidence() {
+        for caster in [P0, P1] {
+            for waiver in WAIVERS {
+                let (mut state, phoenix, strix) =
+                    bestow_scene(caster, waiver, "Detective's Phoenix");
+                let drifter = put(&mut state, caster, "Mulldrifter", Zone::Graveyard);
+                let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Graveyard);
+                // {R} pays for bestow but not for the {2}{R} creature.
+                pool(&mut state, caster, &[R], 0);
+                check_hand_offer(&mut state, phoenix, &[R], true);
+                choose_bestow(&mut state, phoenix, R, strix);
+                let evidence = next(&mut state);
+                replay_decision(&mut state, evidence, finish_cast);
+                resolve_paid_spell(&mut state, phoenix, Bestow, (1, true));
+                assert_eq!(zone(&state, drifter), Zone::Exile);
+                assert_eq!(zone(&state, bolt), Zone::Exile);
+                check_attached(&state, phoenix, strix, (3, 3));
+            }
+        }
+    }
+
+    #[test]
+    fn issue1485_hydra_bestow_chooses_a_real_x_and_the_free_creature_has_zero() {
+        for caster in [P0, P1] {
+            for waiver in WAIVERS {
+                let (mut state, hydra, strix) = bestow_scene(caster, waiver, "Nyxborn Hydra");
+                pool(&mut state, caster, &[G, G], 2);
+                check_hand_offer(&mut state, hydra, &[G], true);
+                let mut creature = state.clone();
+
+                // Bestow {X}{G}{G}: four mana allows X up to 2.
+                choose_bestow(&mut state, hydra, G, strix);
+                answer_option(&mut state, hydra, 3, 2);
+                resolve_paid_spell(&mut state, hydra, Bestow, (4, true));
+                assert_eq!(state.objects.get(hydra).counters.plus1_plus1, 2);
+                check_attached(&state, hydra, strix, (3, 3));
+
+                // The {X}{G} creature: X up to 3 when paid, 0 when free.
+                choose_hand_form(&mut creature, hydra, 0);
+                let mut free = creature.clone();
+                answer_option(&mut creature, hydra, 2, 0);
+                answer_option(&mut creature, hydra, 4, 3);
+                resolve_paid_spell(&mut creature, hydra, Normal, (4, true));
+                assert_eq!(creature.objects.get(hydra).counters.plus1_plus1, 3);
+                answer_option(&mut free, hydra, 2, 1);
+                resolve_paid_spell(&mut free, hydra, Normal, (0, false));
+                assert_eq!(zone(&free, hydra), Zone::Battlefield);
+                assert_eq!(free.objects.get(hydra).counters.plus1_plus1, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1485_a_cast_saved_at_the_old_waiver_prompt_continues_as_paid_bestow() {
+        for caster in [P0, P1] {
+            for waiver in WAIVERS {
+                let (mut state, nantuko, strix) =
+                    bestow_scene(caster, waiver, "Springheart Nantuko");
+                pool(&mut state, caster, &[G], 1);
+                act(&mut state, Action::CastSpell(nantuko));
+                choose_bestow(&mut state, nantuko, G, strix);
+                // Earlier rules stopped here to offer the waiver.
+                let pending = state.engine.pending_cast.as_ref().unwrap();
+                let undecided = Some(engine::HandFreeCastV1::Undecided);
+                assert_eq!(pending.hand_free_cast_v1, undecided);
+                let saved = serde_json::to_vec(&state).unwrap();
+                let load = || -> GameState { serde_json::from_slice(&saved).unwrap() };
+
+                // Neither answer to that prompt is accepted, before or after
+                // the loaded game moves on, and neither halts the game.
+                for option in [0, 1] {
+                    let answer = Action::ChooseEffectOption(option);
+                    let mut game = load();
+                    assert!(engine::step(&mut game, answer.clone()).is_err());
+                    assert!(game.engine.halted.is_none());
+                    let mut game = load();
+                    assert!(matches!(next(&mut game), Decision::CastSpellOrPass { .. }));
+                    assert!(engine::step(&mut game, answer).is_err());
+                    assert!(game.engine.halted.is_none());
+                }
+
+                // A save that already waived the bestow cost is still refused.
+                let mut waived = load();
+                let pending = waived.engine.pending_cast.as_mut().unwrap();
+                pending.hand_free_cast_v1 = Some(engine::HandFreeCastV1::WithoutManaCost);
+                assert!(matches!(
+                    engine::advance_until_decision(&mut waived),
+                    Decision::Halted { .. }
+                ));
+
+                let host = [Object(strix)];
+                finish_hand_cast(&mut load(), nantuko, Bestow, G, &host, None, (2, true));
             }
         }
     }
