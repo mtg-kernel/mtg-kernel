@@ -1,11 +1,13 @@
 //! Observable paid-Circle consumption without Hallow.
 use super::prevention_order_no_hallow_v1::choose_public;
 use super::{
-    activate_paying, cast, decoy, give_priority, life, link, pool, put, restored, settle, settled,
-    shield, shields, turn_of, CircleColorV1, Decision, GameState, ManaColor, ObjectId, Target,
-    Zone, BLUE_CIRCLE, P0, P1, RED_CIRCLE,
+    act, activate, activate_paying, cast, decoy, give_priority, life, link, next, pool, put,
+    restored, settle, settled, shield, shields, turn_of, Action, CircleColorV1, Decision,
+    GameState, ManaColor, ObjectId, Target, Zone, BLUE_CIRCLE, P0, P1, RED_CIRCLE,
 };
 use mtg_kernel::ids::PlayerId;
+use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
+use mtg_kernel::rl::{policy_legal_action_candidates_v5, ActionSemanticV1, CardStableRefV1};
 
 fn menu(state: &mut GameState, actor: PlayerId, source: ObjectId, count: u16) {
     let decision = settle(state);
@@ -343,5 +345,103 @@ fn several_spheres_can_save_a_circle_without_an_equivalent_first_menu_entry() {
             assert_eq!(life(&state, actor), 20);
             assert_eq!(shields(&state), usize::from(option == 1));
         }
+    }
+}
+
+/// `actor` returns `creature` to their hand with Snap, and then casts
+/// Brainstorm. Only they know whether it is one of the two cards that they put
+/// back. The ability below still waits.
+fn hide_creature(state: &mut GameState, actor: PlayerId, creature: ObjectId, zone: Zone) {
+    let card = Target::Object(creature);
+    for (name, generic) in [("Snap", 1), ("Brainstorm", 0)] {
+        give_priority(state, actor);
+        let spell = put(state, actor, name, Zone::Hand);
+        pool(state, actor, &[ManaColor::U], generic);
+        if name == "Snap" {
+            cast(state, spell, &[card]);
+        } else {
+            cast(state, spell, &[]);
+        }
+        loop {
+            let action = match next(state) {
+                Decision::CastSpellOrPass { .. } if state.stack.len() == 1 => break,
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseEffectTargets {
+                    can_finish: true, ..
+                } => Action::FinishEffectSelection,
+                Decision::ChooseEffectTargets { legal_targets, .. } => {
+                    if zone == Zone::Library && legal_targets.contains(&card) {
+                        Action::ChooseEffectTarget(card)
+                    } else {
+                        let other = legal_targets.iter().find(|&&target| target != card);
+                        Action::ChooseEffectTarget(*other.unwrap())
+                    }
+                }
+                other => panic!("unexpected choice {other:?}"),
+            };
+            act(state, action);
+        }
+    }
+    assert_eq!(state.objects.get(creature).zone, zone);
+}
+
+/// The public records of the current decision's answers.
+fn answers(mut state: GameState) -> Vec<ActionSemanticV1> {
+    let mut surface = PolicySurfaceV5::new();
+    let decision = surface.next_decision(&mut state).unwrap();
+    policy_legal_action_candidates_v5(&decision, &surface, &state)
+        .unwrap()
+        .into_iter()
+        .map(|candidate| candidate.record.semantic)
+        .collect()
+}
+
+/// Circle of Protection and Sphere of Law can both prevent Goblin
+/// Sharpshooter's damage. The answers name it as the permanent that it was, so
+/// the damaged player doesn't learn where it is now.
+#[test]
+fn issue1777_circle_answers_do_not_tell_where_the_source_went() {
+    for actor in [P0, P1] {
+        let defender = actor.opponent();
+        let [in_hand, in_library] = [Zone::Hand, Zone::Library].map(|zone| {
+            let mut state = turn_of(actor);
+            let circle = put(&mut state, defender, RED_CIRCLE, Zone::Battlefield);
+            put(&mut state, defender, "Sphere of Law", Zone::Battlefield);
+            decoy(&mut state, actor, CircleColorV1::Red);
+            let goblin = put(&mut state, actor, "Goblin Sharpshooter", Zone::Battlefield);
+            let source = link(&state, goblin);
+            let permanent = CardStableRefV1 {
+                arena_id: goblin.0,
+                card_db_id: state.objects.get(goblin).card_def,
+                owner: actor.into(),
+                controller: actor.into(),
+                zone: Zone::Battlefield,
+                zone_change_count: source.zone_change_count,
+            };
+            shield(&mut state, defender, circle, source);
+            give_priority(&mut state, actor);
+            activate(&mut state, goblin, 0, &[Target::Player(defender)]);
+            hide_creature(&mut state, actor, goblin, zone);
+            menu(&mut state, defender, goblin, 2);
+
+            let shown = answers(state.clone());
+            assert_eq!(answers(restored(&state)), shown, "{zone:?}");
+            assert_eq!(shown.len(), 2, "{zone:?}");
+            for answer in &shown {
+                assert!(
+                    matches!(answer, ActionSemanticV1::ChooseEffectOption { source, .. }
+                        if *source == permanent),
+                    "{zone:?}: {answer:?}"
+                );
+            }
+            for option in 0..2 {
+                let mut state = restored(&state);
+                act(&mut state, Action::ChooseEffectOption(option));
+                settled(&mut state);
+                assert_eq!(life(&state, defender), 20);
+            }
+            shown
+        });
+        assert_eq!(in_hand, in_library, "{actor:?}");
     }
 }

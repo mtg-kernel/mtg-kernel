@@ -8,24 +8,32 @@ use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
 use mtg_kernel::rl::{
-    observe_policy_v5, policy_legal_action_candidates_v5, ActionSemanticV1, TargetRefV1,
+    observe_policy_v5, policy_legal_action_candidates_v5, ActionSemanticV1, CardStableRefV1,
+    TargetRefV1,
 };
 use mtg_kernel::state::{GameState, Step, Target, Zone};
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 
 fn board(active: PlayerId) -> GameState {
-    let deck = [
-        "Lightning Bolt",
-        "Crypt Rats",
-        "Mogg Fanatic",
-        "Ephemerate",
-        "Hallow",
-        "Hallow",
-        "Plains",
-        "Plains",
-    ]
-    .map(|name| card_id_by_name(name).unwrap());
+    board_with(
+        active,
+        [
+            "Lightning Bolt",
+            "Crypt Rats",
+            "Mogg Fanatic",
+            "Ephemerate",
+            "Hallow",
+            "Hallow",
+            "Plains",
+            "Plains",
+        ],
+    )
+}
+
+/// `active`'s first main phase. Both libraries hold `deck`.
+fn board_with<const N: usize>(active: PlayerId, deck: [&str; N]) -> GameState {
+    let deck = deck.map(|name| card_id_by_name(name).unwrap());
     let mut state = GameState::new_from_libraries_with_starting_player_v1(
         &deck,
         &deck,
@@ -413,6 +421,456 @@ fn opposing_hallows_choose_separately_for_each_crypt_rats_damage_recipient() {
             assert_eq!(totals, if activation == 1 { (22, 21) } else { (23, 23) });
             assert_eq!(state.objects.get(rats).zone, Zone::Battlefield);
             assert_eq!(state.objects.get(rats).damage, 0);
+        }
+    }
+}
+
+/// The public records of the current decision's answers.
+fn answers(state: &GameState) -> Vec<ActionSemanticV1> {
+    let mut state = state.clone();
+    let mut surface = PolicySurfaceV5::new();
+    let decision = surface.next_decision(&mut state).unwrap();
+    policy_legal_action_candidates_v5(&decision, &surface, &state)
+        .unwrap()
+        .into_iter()
+        .map(|candidate| candidate.record.semantic)
+        .collect()
+}
+
+/// `active` cast Crypt Rats, both players cast Hallow on it, and its ability
+/// waits with X = 1. Returns the game, the Rats and the reference to them on
+/// the battlefield.
+fn waiting_rats(active: PlayerId) -> (GameState, ObjectId, CardStableRefV1) {
+    let deck = [
+        "Crypt Rats",
+        "Hallow",
+        "Snap",
+        "Brainstorm",
+        "Plains",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Forest",
+    ];
+    let mut state = board_with(active, deck);
+    let black = ManaColor::B.pool_index();
+    state.players[active.index()].mana_pool[black] = 1;
+    state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+    let rats = cast(&mut state, active, "Crypt Rats", None);
+    shields(&mut state, rats, &[active, active.opponent()]);
+    settle(&mut state, |_, decision| {
+        panic!("unexpected choice before activation {decision:?}")
+    });
+    state.players[active.index()].mana_pool[black] = 1;
+    engine::advance_until_decision(&mut state);
+    let on_battlefield = state.objects.get(rats);
+    assert_eq!(on_battlefield.zone, Zone::Battlefield);
+    let permanent = CardStableRefV1 {
+        arena_id: rats.0,
+        card_db_id: on_battlefield.card_def,
+        owner: active.into(),
+        controller: active.into(),
+        zone: Zone::Battlefield,
+        zone_change_count: on_battlefield.zone_change_count,
+    };
+    act(&mut state, Action::ActivateAbility(rats, 0));
+    engine::advance_until_decision(&mut state);
+    assert_eq!(state.stack.len(), 1);
+    (state, rats, permanent)
+}
+
+/// `active` has Pyrogoyf and cast Nethergoyf, and both players cast Hallow on
+/// it. Pyrogoyf's ability waits, and lets Nethergoyf deal 1 damage to the
+/// opponent. Returns the game, Nethergoyf and the reference to it on the
+/// battlefield.
+fn waiting_goyf(active: PlayerId) -> (GameState, ObjectId, CardStableRefV1) {
+    let deck = [
+        "Pyrogoyf",
+        "Nethergoyf",
+        "Hallow",
+        "Snap",
+        "Brainstorm",
+        "Plains",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Forest",
+    ];
+    let mut state = board_with(active, deck);
+    first_pyrogoyf(&mut state, active);
+
+    state.players[active.index()].mana_pool[ManaColor::B.pool_index()] = 1;
+    let goyf = cast(&mut state, active, "Nethergoyf", None);
+    shields(&mut state, goyf, &[active, active.opponent()]);
+    aim_pyrogoyf(&mut state, active.opponent(), 1);
+    let on_battlefield = state.objects.get(goyf);
+    assert_eq!(on_battlefield.zone, Zone::Battlefield);
+    let permanent = CardStableRefV1 {
+        arena_id: goyf.0,
+        card_db_id: on_battlefield.card_def,
+        owner: active.into(),
+        controller: active.into(),
+        zone: Zone::Battlefield,
+        zone_change_count: on_battlefield.zone_change_count,
+    };
+    (state, goyf, permanent)
+}
+
+/// `name`, a card of `owner`, in the hidden `zone` where `object` is now.
+fn hidden_card(
+    state: &GameState,
+    object: ObjectId,
+    name: &str,
+    owner: PlayerId,
+    zone: Zone,
+) -> CardStableRefV1 {
+    CardStableRefV1 {
+        arena_id: object.0,
+        card_db_id: card_id_by_name(name).unwrap(),
+        owner: owner.into(),
+        controller: owner.into(),
+        zone,
+        zone_change_count: state.objects.get(object).zone_change_count,
+    }
+}
+
+/// `active` casts Phyrexian Metamorph, and both players cast Hallow on it. It
+/// enters as a copy of `model`.
+fn copy_arrives(state: &mut GameState, active: PlayerId, model: ObjectId) -> ObjectId {
+    state.players[active.index()].mana_pool[ManaColor::U.pool_index()] = 1;
+    state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+    let copy = cast(state, active, "Phyrexian Metamorph", None);
+    shields(state, copy, &[active, active.opponent()]);
+    loop {
+        match engine::advance_until_decision(state) {
+            Decision::CastSpellOrPass { .. } => act(state, Action::Pass),
+            Decision::ChooseEffectTargets { source, .. } => {
+                assert_eq!(source, copy);
+                break;
+            }
+            other => panic!("unexpected decision {other:?}"),
+        }
+    }
+    act(state, Action::ChooseEffectTarget(Target::Object(model)));
+    copy
+}
+
+/// `active` casts their first Pyrogoyf. Its own arrival deals no damage,
+/// because every graveyard is empty.
+fn first_pyrogoyf(state: &mut GameState, active: PlayerId) {
+    state.players[active.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+    state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+    cast(state, active, "Pyrogoyf", None);
+    aim_pyrogoyf(state, active.opponent(), 1);
+    settle(state, |_, decision| {
+        panic!("unexpected choice {decision:?}")
+    });
+}
+
+/// Resolves the stack until `count` abilities of Pyrogoyf wait there, and
+/// targets `player` with each.
+fn aim_pyrogoyf(state: &mut GameState, player: PlayerId, count: usize) {
+    let target = Target::Player(player);
+    let mut aimed = 0;
+    for _ in 0..20 {
+        let action = match engine::advance_until_decision(state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&target));
+                aimed += 1;
+                Action::ChooseTarget(target)
+            }
+            Decision::OrderTriggers { pending, .. } => {
+                Action::OrderTriggers((0..pending.len()).collect())
+            }
+            Decision::CastSpellOrPass { .. } if aimed > 0 => {
+                assert_eq!((aimed, state.stack.len()), (count, count));
+                return;
+            }
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            other => panic!("unexpected decision {other:?}"),
+        };
+        act(state, action);
+    }
+    panic!("Pyrogoyf never triggered");
+}
+
+/// Resolves the spell above the waiting abilities. `pick` chooses a card when
+/// one is needed.
+fn resolve_spell(state: &mut GameState, pick: impl Fn(&[Target]) -> Target) {
+    engine::advance_until_decision(state);
+    let waiting = state.stack.len() - 1;
+    for _ in 0..40 {
+        let action = match engine::advance_until_decision(state) {
+            Decision::CastSpellOrPass { .. } if state.stack.len() == waiting => return,
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::ChooseEffectTargets {
+                can_finish: true, ..
+            } => Action::FinishEffectSelection,
+            Decision::ChooseEffectTargets { legal_targets, .. } => {
+                Action::ChooseEffectTarget(pick(&legal_targets))
+            }
+            other => panic!("unexpected decision {other:?}"),
+        };
+        act(state, action);
+    }
+    panic!("the spell never resolved");
+}
+
+/// `active` returns the creature to their hand with Snap, and then casts
+/// Brainstorm. Only they know whether it is one of the two cards that they
+/// put back.
+fn creature_goes_to(state: &mut GameState, active: PlayerId, creature: ObjectId, zone: Zone) {
+    let pool = &mut state.players[active.index()].mana_pool;
+    pool[ManaColor::U.pool_index()] = 2;
+    pool[ManaColor::C.pool_index()] = 1;
+    cast(state, active, "Snap", Some(Target::Object(creature)));
+    resolve_spell(state, |cards| panic!("unexpected choice {cards:?}"));
+    cast(state, active, "Brainstorm", None);
+    resolve_spell(state, |cards| {
+        let creature = Target::Object(creature);
+        if zone == Zone::Library && cards.contains(&creature) {
+            return creature;
+        }
+        *cards.iter().find(|&&card| card != creature).unwrap()
+    });
+    assert_eq!(state.objects.get(creature).zone, zone);
+}
+
+/// Lets the ability resolve. Returns who was asked which Hallow prevents the
+/// damage, and their answers, which must survive a reload. `active` always
+/// gains the life.
+fn prevention_choices(
+    state: &mut GameState,
+    active: PlayerId,
+) -> Vec<(PlayerId, Vec<ActionSemanticV1>)> {
+    let mut asked = Vec::new();
+    settle(state, |state, decision| {
+        let Decision::ChooseEffectTargets { player, .. } = decision else {
+            panic!("unexpected choice {decision:?}")
+        };
+        let shown = answers(state);
+        let saved = serde_json::to_vec(state).unwrap();
+        let reloaded: GameState = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(answers(&reloaded), shown);
+        asked.push((player, shown));
+        act(state, Action::ChooseEffectTarget(Target::Player(active)));
+    });
+    asked
+}
+
+fn sources(answers: &[ActionSemanticV1]) -> Vec<&CardStableRefV1> {
+    answers
+        .iter()
+        .map(|answer| match answer {
+            ActionSemanticV1::ChooseEffectTarget { source, .. } => source,
+            other => panic!("unexpected answer {other:?}"),
+        })
+        .collect()
+}
+
+/// Both answers name Crypt Rats as the permanent that they were when the
+/// ability was activated. So the opponent doesn't learn from them where the
+/// Rats are now.
+#[test]
+fn issue1777_hallow_answers_do_not_tell_where_the_source_went() {
+    for active in SEATS {
+        let [in_hand, in_library] = [Zone::Hand, Zone::Library].map(|zone| {
+            let (mut state, rats, permanent) = waiting_rats(active);
+            creature_goes_to(&mut state, active, rats, zone);
+            let asked = prevention_choices(&mut state, active);
+            let players: Vec<PlayerId> = asked.iter().map(|(player, _)| *player).collect();
+            assert_eq!(players, [active, active.opponent()], "{zone:?}");
+            for (player, answers) in &asked {
+                assert_eq!(
+                    sources(answers),
+                    [&permanent, &permanent],
+                    "{player:?}, {zone:?}"
+                );
+            }
+            asked
+        });
+        assert_eq!(in_hand, in_library, "{active:?}");
+    }
+}
+
+/// Pyrogoyf's ability lets another creature deal the damage. That creature
+/// isn't the source of the ability, and the answers name it the same way.
+#[test]
+fn issue1777_hallow_answers_do_not_tell_where_another_lhurgoyf_went() {
+    for active in SEATS {
+        let [in_hand, in_library] = [Zone::Hand, Zone::Library].map(|zone| {
+            let (mut state, goyf, permanent) = waiting_goyf(active);
+            creature_goes_to(&mut state, active, goyf, zone);
+            let asked = prevention_choices(&mut state, active);
+            let [(player, answers)] = &asked[..] else {
+                panic!("only one player is dealt damage: {asked:?}")
+            };
+            assert_eq!(*player, active.opponent(), "{zone:?}");
+            assert_eq!(sources(answers), [&permanent, &permanent], "{zone:?}");
+            asked
+        });
+        assert_eq!(in_hand, in_library, "{active:?}");
+    }
+}
+
+/// A second Pyrogoyf arrives, and both trigger, so its own ability waits too.
+/// Then the opponent takes it with Dominate, and it goes back to its owner. It
+/// was the opponent's creature when it left. The answers don't call it that,
+/// and still name the card where it is now.
+#[test]
+fn issue1777_hallow_answers_say_nothing_new_about_a_stolen_lhurgoyf() {
+    let deck = [
+        "Pyrogoyf",
+        "Pyrogoyf",
+        "Hallow",
+        "Dominate",
+        "Snap",
+        "Brainstorm",
+        "Plains",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Forest",
+    ];
+    for active in SEATS {
+        let thief = active.opponent();
+        for zone in [Zone::Hand, Zone::Library] {
+            let mut state = board_with(active, deck);
+            first_pyrogoyf(&mut state, active);
+            state.players[active.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+            state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 3;
+            let goyf = cast(&mut state, active, "Pyrogoyf", None);
+            shields(&mut state, goyf, &[active, thief]);
+            aim_pyrogoyf(&mut state, thief, 2);
+
+            // Exactly enough mana for X = 4, Pyrogoyf's mana value.
+            pass(&mut state, active);
+            state.players[thief.index()].mana_pool[ManaColor::U.pool_index()] = 2;
+            state.players[thief.index()].mana_pool[ManaColor::C.pool_index()] = 5;
+            cast(&mut state, thief, "Dominate", Some(Target::Object(goyf)));
+            resolve_spell(&mut state, |cards| panic!("unexpected choice {cards:?}"));
+            let stolen = state.objects.get(goyf);
+            assert_eq!(stolen.zone, Zone::Battlefield);
+            assert_eq!(stolen.controller, thief);
+
+            creature_goes_to(&mut state, active, goyf, zone);
+            let card = hidden_card(&state, goyf, "Pyrogoyf", active, zone);
+            let asked = prevention_choices(&mut state, active);
+            assert_eq!(asked.len(), 2, "{zone:?}");
+            for (player, answers) in &asked {
+                assert_eq!(*player, thief, "{zone:?}");
+                assert_eq!(sources(answers), [&card, &card], "{zone:?}");
+            }
+        }
+    }
+}
+
+/// Phyrexian Metamorph arrives as a copy of Nethergoyf and leaves again. No
+/// Metamorph was on the battlefield, so the answers don't say that. They still
+/// name the card where it is now.
+#[test]
+fn issue1777_hallow_answers_say_nothing_new_about_a_copied_lhurgoyf() {
+    let deck = [
+        "Pyrogoyf",
+        "Nethergoyf",
+        "Phyrexian Metamorph",
+        "Hallow",
+        "Snap",
+        "Brainstorm",
+        "Plains",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Forest",
+    ];
+    for active in SEATS {
+        for zone in [Zone::Hand, Zone::Library] {
+            let mut state = board_with(active, deck);
+            first_pyrogoyf(&mut state, active);
+            state.players[active.index()].mana_pool[ManaColor::B.pool_index()] = 1;
+            let goyf = cast(&mut state, active, "Nethergoyf", None);
+            aim_pyrogoyf(&mut state, active.opponent(), 1);
+            settle(&mut state, |_, decision| {
+                panic!("unexpected choice {decision:?}")
+            });
+
+            let copy = copy_arrives(&mut state, active, goyf);
+            aim_pyrogoyf(&mut state, active.opponent(), 1);
+            let copied = state.objects.get(copy);
+            assert_eq!(copied.zone, Zone::Battlefield);
+            assert_eq!(copied.card_def, state.objects.get(goyf).card_def);
+
+            creature_goes_to(&mut state, active, copy, zone);
+            let card = hidden_card(&state, copy, "Phyrexian Metamorph", active, zone);
+            let asked = prevention_choices(&mut state, active);
+            let [(player, answers)] = &asked[..] else {
+                panic!("only one player is dealt damage: {asked:?}")
+            };
+            assert_eq!(*player, active.opponent(), "{zone:?}");
+            assert_eq!(sources(answers), [&card, &card], "{zone:?}");
+        }
+    }
+}
+
+/// The same for a Phyrexian Metamorph that is a copy of Crypt Rats when its
+/// ability is activated. The original Rats stay and are dealt damage too.
+#[test]
+fn issue1777_hallow_answers_say_nothing_new_about_copied_crypt_rats() {
+    let deck = [
+        "Crypt Rats",
+        "Phyrexian Metamorph",
+        "Hallow",
+        "Snap",
+        "Brainstorm",
+        "Plains",
+        "Island",
+        "Swamp",
+        "Mountain",
+        "Forest",
+    ];
+    let black = ManaColor::B.pool_index();
+    for active in SEATS {
+        for zone in [Zone::Hand, Zone::Library] {
+            let mut state = board_with(active, deck);
+            state.players[active.index()].mana_pool[black] = 1;
+            state.players[active.index()].mana_pool[ManaColor::C.pool_index()] = 2;
+            let rats = cast(&mut state, active, "Crypt Rats", None);
+            settle(&mut state, |_, decision| {
+                panic!("unexpected choice {decision:?}")
+            });
+
+            let copy = copy_arrives(&mut state, active, rats);
+            engine::advance_until_decision(&mut state);
+            let copied = state.objects.get(copy);
+            assert_eq!(copied.zone, Zone::Battlefield);
+            assert_eq!(copied.card_def, state.objects.get(rats).card_def);
+            state.players[active.index()].mana_pool[black] = 1;
+            act(&mut state, Action::ActivateAbility(copy, 0));
+            engine::advance_until_decision(&mut state);
+            assert_eq!(state.stack.len(), 1);
+
+            creature_goes_to(&mut state, active, copy, zone);
+            let card = hidden_card(&state, copy, "Phyrexian Metamorph", active, zone);
+            let asked = prevention_choices(&mut state, active);
+            for player in SEATS {
+                assert!(asked.iter().any(|(asked, _)| *asked == player), "{zone:?}");
+            }
+            for (player, answers) in &asked {
+                assert_eq!(sources(answers), [&card, &card], "{player:?}, {zone:?}");
+            }
+        }
+    }
+}
+
+/// While Crypt Rats are still on the battlefield, the answers name them there.
+#[test]
+fn issue1777_hallow_answers_name_a_source_that_stayed() {
+    for active in SEATS {
+        let (mut state, _, permanent) = waiting_rats(active);
+        let asked = prevention_choices(&mut state, active);
+        assert!(!asked.is_empty());
+        for (player, answers) in &asked {
+            assert_eq!(sources(answers), [&permanent, &permanent], "{player:?}");
         }
     }
 }
