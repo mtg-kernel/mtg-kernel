@@ -721,6 +721,46 @@ fn issue1619_without_room_only_the_cubs_green_is_missing() {
     }
 }
 
+/// A known limit, as before #1619. Two creature Treasures could pay Karmic
+/// Guide's {3}{W}{W} if one of the three generic mana were green. The planner
+/// spends only the floating colorless mana, and then the {G} it counts for
+/// the second Treasure has no room. So the payment is refused and changes
+/// nothing. With one green less it is paid.
+#[test]
+fn issue1619_floating_colorless_mana_still_blocks_an_echo() {
+    let (green, colorless) = (ManaColor::G.pool_index(), ManaColor::C.pool_index());
+    for player in [P0, P1] {
+        for (floating, payable) in [(253, true), (254, false)] {
+            let mut state = world();
+            cub_and_creature_treasures(&mut state, player, 2);
+            let mut left = [0; 6];
+            left[green] = floating;
+            left[colorless] = 5;
+            state.players[player.index()].mana_pool = left;
+            let label = format!("{player:?}, {floating} green");
+            let white = [ManaColor::W; 2];
+            assert_eq!(
+                can_pay_effect_mana(player, &white, 3, &state),
+                payable,
+                "{label}"
+            );
+            let before = state.diagnostic_state_hash();
+            assert_eq!(
+                pay_effect_mana(player, &white, 3, &mut state),
+                Ok(payable),
+                "{label}"
+            );
+            if payable {
+                left[green] = 255;
+                left[colorless] = 2;
+            } else {
+                assert_eq!(state.diagnostic_state_hash(), before, "{label}");
+            }
+            assert_eq!(state.players[player.index()].mana_pool, left, "{label}");
+        }
+    }
+}
+
 /// With room for a {G} from every permanent, the number of colors decides the
 /// form of a mana action, as it always did, and they are counted once.
 #[test]
