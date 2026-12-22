@@ -117,6 +117,19 @@ impl Game {
         self.state.objects.get_mut(aura).v4.chosen_color = Some(color);
     }
 
+    /// Makes an artifact a 3/3 creature, as Tezzeret, Cruel Captain's emblem
+    /// does.
+    fn make_robot(&mut self, artifact: ObjectId) {
+        let object = self.state.objects.get_mut(artifact);
+        object.counters.plus1_plus1 = 3;
+        let link = ObjectLinkV4 {
+            object: artifact,
+            zone_change_count: object.zone_change_count,
+        };
+        let eternal = self.state.eternal_v1.get_or_insert_with(Default::default);
+        eternal.vintage.robots.push(link);
+    }
+
     fn cast_nissa(&mut self) {
         let nissa = self.put_for(self.player, "Nissa, Who Shakes the World", Zone::Hand);
         self.set_mana(&[(G, 2), (C, 3)]);
@@ -272,6 +285,13 @@ impl Game {
                 played
             })
             .collect()
+    }
+
+    /// `check` for a source whose only mana action makes no mana now.
+    #[track_caller]
+    fn check_empty(&self, source: ObjectId, floating: &[(ManaColor, u8)]) -> Vec<Game> {
+        let action = Action::ActivateManaAbility(source);
+        self.check(source, floating, &[(action, vec![])])
     }
 }
 
@@ -687,5 +707,74 @@ fn issue1684_an_additional_ability_counts_wild_growth() {
             &each(&[W, B, R], 1),
         );
         check_colors(&game, confluence, &[(G, 255)], &[]);
+    }
+}
+
+/// Gaea's Cradle without a creature and Tolarian Academy without an artifact
+/// make no mana. Tapping them is legal and taps them, but nothing is tapped
+/// for mana, so Wild Growth adds nothing (106.12a), and a full pool is no
+/// reason to leave the action out. With one creature or artifact the land
+/// makes its mana, and Wild Growth adds {G}.
+#[test]
+fn issue1700_a_land_that_makes_no_mana_triggers_nothing() {
+    for (name, color, counted) in [
+        ("Gaea's Cradle", G, "Llanowar Elves"),
+        ("Tolarian Academy", U, "Sol Ring"),
+    ] {
+        for mut game in games() {
+            let land = game.put(name);
+            game.enchant(GROWTH, land);
+            let empty = |game: &Game, floating: &[(ManaColor, u8)]| {
+                for played in game.check_empty(land, floating) {
+                    assert!(played.state.objects.get(land).tapped, "{name}");
+                    assert!(played.state.stack.is_empty(), "{name}");
+                }
+            };
+            empty(&game, &[]);
+            for full in [G, U] {
+                empty(&game, &[(full, 255)]);
+            }
+
+            game.put(counted);
+            let made = vec![(color, 1), (G, 1)];
+            check_single(&game, land, &[], Some(made.clone()));
+            let needed = 1 + u8::from(color == G);
+            let last = 255 - needed;
+            check_single(&game, land, &[(G, last)], Some(made));
+            check_single(&game, land, &[(G, last + 1)], None);
+        }
+    }
+}
+
+/// Everflowing Chalice without a counter makes no mana either. As a
+/// creature it then gets nothing from Badgermole Cub, and {G} with one counter.
+#[test]
+fn issue1700_an_artifact_creature_that_makes_no_mana_triggers_nothing() {
+    for mut game in games() {
+        let chalice = game.put("Everflowing Chalice");
+        game.put(CUB);
+        game.make_robot(chalice);
+        for played in game.check_empty(chalice, &[(G, 255)]) {
+            assert!(played.state.objects.get(chalice).tapped);
+        }
+        game.state.objects.get_mut(chalice).counters.charge = 1;
+        check_single(&game, chalice, &[(G, 254)], Some(vec![(C, 1), (G, 1)]));
+        check_single(&game, chalice, &[(G, 255)], None);
+    }
+}
+
+/// Mox Amber without a legendary creature or planeswalker makes no mana.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1700_popular_mox_amber_without_a_color_triggers_nothing() {
+    for mut game in games() {
+        let amber = game.put("Mox Amber");
+        game.put(CUB);
+        game.make_robot(amber);
+        for floating in [vec![], vec![(G, 255)]] {
+            for played in game.check_empty(amber, &floating) {
+                assert!(played.state.objects.get(amber).tapped);
+            }
+        }
     }
 }
