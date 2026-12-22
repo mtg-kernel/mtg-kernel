@@ -2321,26 +2321,64 @@ mod copied_permanent {
         }
     }
 
-    /// Absorbing Man is a copy of Goblin Bombardment and pays for its ability
-    /// with himself. The ability still deals its damage.
+    /// Absorbing Man is a copy of Seal of Fire and pays for its ability with
+    /// himself. The ability still deals its damage.
     #[test]
     fn issue1560_a_copy_that_pays_for_its_own_ability_exports_and_resolves() {
         for me in BOTH {
-            let [man, bombardment] = ["Absorbing Man", "Goblin Bombardment"];
-            let (mut state, lists) = deal(me, &[man, bombardment], &["Lightning Bolt"]);
-            let [man, bombardment] = [man, bombardment].map(|name| in_hand(&state, me, name));
-            for card in [man, bombardment] {
+            let [man, seal] = ["Absorbing Man", "Seal of Fire"];
+            let (mut state, lists) = deal(me, &[man, seal], &["Lightning Bolt"]);
+            let [man, seal] = [man, seal].map(|name| in_hand(&state, me, name));
+            for card in [man, seal] {
                 put(&mut state, card, Zone::Battlefield);
             }
-            pass_turns(&mut state, 1, &[bombardment]);
-            assert_eq!(shown(&state, man), "Goblin Bombardment");
+            pass_turns(&mut state, 1, &[seal]);
+            assert_eq!(shown(&state, man), "Seal of Fire");
             let face = Target::Player(me.opponent());
             act(&mut state, Action::ActivateAbility(man, 0)).unwrap();
             act(&mut state, Action::ChooseTarget(face)).unwrap();
             advance_until_decision(&mut state);
             assert_eq!(state.objects.get(man).zone, Zone::Graveyard);
             let after = check_waiting(state, &lists, "the damage waits", me, man);
-            assert_eq!(after.players[me.opponent().index()].life, 19);
+            assert_eq!(after.players[me.opponent().index()].life, 18);
+        }
+    }
+
+    /// Phyrexian Metamorph enters as a copy of Engineered Explosives, and the
+    /// game counts the one color of mana spent on it. The count still works
+    /// for an ability that waits after the copy was sacrificed for it. It
+    /// does not follow the card back to the hand.
+    #[test]
+    fn issue1560_a_copy_of_engineered_explosives_exports_and_resumes() {
+        let [own, _] = By::Metamorph.cards();
+        for me in BOTH {
+            let theirs = ["Lightning Bolt", "Engineered Explosives", "Llanowar Elves"];
+            let (mut state, lists) = deal(me, &[own, "Lotus Petal"], &theirs);
+            let copy = in_hand(&state, me, own);
+            let [donor, elves] =
+                [theirs[1], theirs[2]].map(|name| in_hand(&state, me.opponent(), name));
+            for card in [donor, elves] {
+                put(&mut state, card, Zone::Battlefield);
+            }
+            play_copy(&mut state, me, copy, donor);
+            assert_eq!(state.objects.get(copy).counters.charge, 1);
+            cast_free(&mut state, me, "Lotus Petal");
+
+            let mut left = state.clone();
+            put(&mut left, copy, Zone::Hand);
+            settle(&mut left, &[]);
+            float(&mut left, me.opponent(), &[(ManaColor::R, 1)]);
+            let label = "a former Explosives in a hand";
+            check(&left, &lists, label, Next::Turns(2));
+            check_records(&left, &lists, label, copy, def(own));
+
+            float(&mut state, me, &TWO);
+            act(&mut state, Action::ActivateAbility(copy, 0)).unwrap();
+            advance_until_decision(&mut state);
+            assert_eq!(state.objects.get(copy).zone, Zone::Graveyard);
+            let after = check_waiting(state, &lists, "the Explosives wait", me, copy);
+            let zones = [donor, elves].map(|id| after.objects.get(id).zone);
+            assert_eq!(zones, [Zone::Battlefield, Zone::Graveyard]);
         }
     }
 
