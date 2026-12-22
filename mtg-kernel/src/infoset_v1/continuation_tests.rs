@@ -2026,8 +2026,6 @@ mod departed {
         }
     }
 
-    /// The monarch's draw doesn't resume yet once its source has left the
-    /// battlefield, a real card or not. So these exports aren't played on.
     #[test]
     fn issue1692_a_gone_token_stays_the_source_of_the_monarchs_draw() {
         for me in [PlayerId::P0, PlayerId::P1] {
@@ -2038,7 +2036,9 @@ mod departed {
                 (Zone::Library, true),
             ] {
                 let (state, lists) = monarch_token_left(me, zone, draw);
-                check_gone_source(&state, &lists, &format!("{me:?}, {zone:?}, {draw}"));
+                let label = format!("{me:?}, {zone:?}, {draw}");
+                check_gone_source(&state, &lists, &label);
+                check(&state, &lists, &label, Next::Settle);
             }
         }
     }
