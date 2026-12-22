@@ -2819,6 +2819,7 @@ mod row_hashes {
     const STANDSTILL: &str = "Standstill";
     const ORNAMENT: &str = "Bonder's Ornament";
     const BOLT: &str = "Lightning Bolt";
+    const INCINERATE: &str = "Incinerate";
     /// Returns an instant or sorcery card from the graveyard to the hand.
     const RETURNS: &str = "Archaeomancer";
 
@@ -2994,7 +2995,7 @@ mod row_hashes {
             DENIAL, DENIAL, RETURNS, "Mountain", "Island", "Mountain", "Island",
         ];
         let theirs = [
-            BOLT, BOLT, BOLT, "Island", "Mountain", "Island", "Mountain", "Island",
+            BOLT, BOLT, INCINERATE, "Island", "Mountain", "Island", "Mountain", "Island",
         ];
         let (mut state, lists) = game(me, &mine, &theirs);
         pass(&mut state, 1);
@@ -3010,7 +3011,12 @@ mod row_hashes {
         step_until(&mut state, |state| {
             state.priority_player == me.opponent() && state.step == Step::Main1
         });
-        bolt_me(&mut state, me, 0);
+        // Not another Bolt: these exports get no decision marks, so the caster's
+        // own view couldn't tell which of the two left their hand first.
+        let mana = [(ManaColor::R, 1), (ManaColor::C, 1)];
+        let aim = Some(Target::Player(me));
+        cast(&mut state, me.opponent(), (INCINERATE, 0), &mana, aim);
+        pass(&mut state, 1);
         float(&mut state, me, &BLUE_AND_ONE);
         let again = shot("again", &state, me, Next::Through(Some(DENIAL)));
         (vec![waits, scheduled, triggers, again], lists)
@@ -3036,13 +3042,24 @@ mod row_hashes {
         );
         assert_eq!(state.stack.len(), 2);
         let waits = shot("waits", &state, me, Next::Through(None));
-        settle(&mut state);
-        assert_eq!(state.active_player, me);
-        cast(&mut state, me, (STANDSTILL, 0), &BLUE_AND_ONE, None);
-        settle(&mut state);
-        float(&mut state, me, &RED);
-        let again = shot("again", &state, me, Next::Through(Some(BOLT)));
-        (vec![waits, again], lists)
+        (vec![waits], lists)
+    }
+
+    /// The row of a finished sacrifice holds a generation without its object.
+    /// Every later export is refused for that, with or without a trigger.
+    const SACRIFICE_DETAIL: &str =
+        "generation field `departed_generation` under `SacrificeCompleted` pairs with no object";
+
+    #[test]
+    fn issue1691_standstill_is_refused_after_its_sacrifice() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (shots, lists) = standstill_shots(me, 0);
+            let mut state = shots[0].1.clone();
+            settle(&mut state);
+            assert!(delayed_trigger_rows_v1(&state).unwrap().is_empty());
+            let label = format!("{me:?}");
+            check_refused(&state, &lists, RefusalCodeV1::R2, SACRIFICE_DETAIL, &label);
+        }
     }
 
     fn activate(state: &mut GameState, me: PlayerId, ornament: ObjectId) {
@@ -3341,7 +3358,7 @@ mod row_hashes {
             (knowledge_shots, &[false, false]),
             (portent_shots, &[false, true, true, true]),
             (denial_shots, &[false, true, true, false]),
-            (standstill_shots, &[true, false]),
+            (standstill_shots, &[true]),
             (ornament_shots, &[false, false]),
         ];
         for me in [PlayerId::P0, PlayerId::P1] {
@@ -3432,7 +3449,8 @@ mod row_hashes {
     }
 
     /// Remand triggers Standstill again and returns the first spell to its
-    /// owner's hand. The first trigger still waits below it.
+    /// owner's hand. The first trigger still waits below it. The second one has
+    /// made the sacrifice by then, so that is what the export refuses.
     #[test]
     fn issue1691_a_returned_spell_with_a_waiting_standstill_is_refused() {
         for me in [PlayerId::P0, PlayerId::P1] {
@@ -3447,7 +3465,8 @@ mod row_hashes {
                 state.objects.get(bolt).zone == Zone::Hand
             });
             assert_eq!(state.stack.len(), 1);
-            check_hidden_spell(&state, &lists, &format!("{me:?}"));
+            let label = format!("{me:?}");
+            check_refused(&state, &lists, RefusalCodeV1::R2, SACRIFICE_DETAIL, &label);
         }
     }
 
