@@ -2775,6 +2775,23 @@ fn a_manifested_creature_is_shown_without_ward() {
 }
 
 #[test]
+fn a_manifested_card_turned_face_up_is_shown_with_its_printed_ward() {
+    for owner in [P0, P1] {
+        let (mut state, kappa) = manifested_by_oculus(owner, "Kappa Cannoneer");
+        pass_until(&mut state, |state| {
+            state.active_player == owner && state.step == Step::Main1
+        });
+        pool(&mut state, owner, &[ManaColor::U], 5);
+        assert!(activatable(&mut state, kappa, 255));
+        act(&mut state, Action::ActivateAbility(kappa, 255));
+        settled(&mut state);
+        assert!(state.objects.get(kappa).v4.face_down_v1.is_none());
+        assert_eq!(power_toughness(&state, kappa), (4, 4));
+        assert_shown_ward(&state, kappa, 4);
+    }
+}
+
+#[test]
 fn a_disguised_creature_is_shown_with_ward_two_until_it_loses_its_abilities() {
     for owner in [P0, P1] {
         let mut state = public_main_of(owner);

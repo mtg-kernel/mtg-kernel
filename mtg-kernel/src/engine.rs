@@ -21922,7 +21922,9 @@ fn turn_face_up_scoped(
     }
     let object = state.objects.get_mut(id);
     object.v4.face_down_v1 = None;
-    object.v4.ward_generic = 0;
+    // Face up again, the permanent has its printed ward.
+    object.v4.ward_generic =
+        crate::state::ObjectStateV4::from_card_def(object.card_def).ward_generic;
     let event = CommittedEvent::TurnedFaceUp {
         object: id,
         zone_change_count: object.zone_change_count,
