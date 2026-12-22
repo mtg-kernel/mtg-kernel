@@ -1411,3 +1411,59 @@ fn metamorph_mox_discard_or_payment_crossing_is_the_bound_halt() {
         "the copy's payment receipt was not reached"
     );
 }
+
+// ---------------------------------------------------------------------------
+// #1709: payments beside an almost full pool. A pool holds 255 of each color.
+// That is how the engine stores mana. The rules have no such limit.
+// ---------------------------------------------------------------------------
+
+/// The state as played, and saved and loaded.
+fn live_and_reloaded(state: GameState) -> [GameState; 2] {
+    let saved = serde_json::to_vec(&state).unwrap();
+    [state, serde_json::from_slice(&saved).unwrap()]
+}
+
+/// Avalanche Riders' echo {3}{R}, paid by a Mountain under Wild Growth and
+/// green mana from a full pool. The green goes first, which makes room for the
+/// Aura's {G}. So a payment that stops at a tap has already spent it.
+#[test]
+fn issue1709_a_lands_payment_spends_its_green_before_the_tap() {
+    let (red, green) = (ManaColor::R, ManaColor::G);
+    for player in [P0, P1] {
+        let mut state = world();
+        let mountain = put(&mut state, player, "Mountain", Zone::Battlefield);
+        let host = link(&state, mountain);
+        let growth = put(&mut state, player, "Wild Growth", Zone::Battlefield);
+        state.objects.get_mut(growth).v4.attached_to = Some(host);
+        state.objects.get_mut(mountain).attachments.push(growth);
+        state.players[player.index()].mana_pool[green.pool_index()] = 255;
+        for state in live_and_reloaded(state) {
+            assert!(can_pay_effect_mana(player, &[red], 3, &state));
+            let pay = |s: &mut GameState| pay_effect_mana(player, &[red], 3, s);
+            let mana = |made: ManaColor| CommittedEvent::ManaAdded {
+                player,
+                colors: vec![made],
+            };
+            for (receipt, red_left, green_left) in [
+                (CommittedEvent::Tap { object: mountain }, 0, 252),
+                (mana(red), 1, 252),
+                (mana(green), 0, 253),
+            ] {
+                let (_, (crossed, stopped)) =
+                    around_receipt(&state, pay, |event| *event == receipt);
+                assert!(stopped.is_err(), "{player:?}, {receipt:?}: {stopped:?}");
+                let mut left = [0; 6];
+                left[red.pool_index()] = red_left;
+                left[green.pool_index()] = green_left;
+                let pool = crossed.players[player.index()].mana_pool;
+                assert_eq!(pool, left, "{player:?}, {receipt:?}");
+            }
+            let mut paid = state.clone();
+            assert_eq!(pay(&mut paid), Ok(true), "{player:?}");
+            assert_eq!(paid.engine.halted, None, "{player:?}");
+            let mut left = [0; 6];
+            left[green.pool_index()] = 253;
+            assert_eq!(paid.players[player.index()].mana_pool, left, "{player:?}");
+        }
+    }
+}
