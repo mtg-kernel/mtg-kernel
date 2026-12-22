@@ -58,6 +58,17 @@ fn borrowing_escapes_and_data_errors() {
     assert_eq!(compare::<String>(r#""a\n\uD83C\uDCCF""#).unwrap(), "a\n🃏");
 }
 
+#[cfg(feature = "float_roundtrip")]
+#[test]
+fn float_roundtrip_reaches_serde_json() {
+    // The default serde_json parser rounds this value incorrectly.
+    let text = "6.6924491164e-260";
+    assert_eq!(
+        from_str::<f64>(text).unwrap().to_bits(),
+        text.parse::<f64>().unwrap().to_bits()
+    );
+}
+
 #[test]
 fn number_bits() {
     for input in [
