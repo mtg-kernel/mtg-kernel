@@ -4237,7 +4237,7 @@ pub(crate) fn validate_completed_copy(
                     if crate::eternal_vintage_v1::active_copy(state, copy.copied.source) {
                         saved_mods.added_artifact = true;
                     }
-                    if mods != &saved_mods
+                    if (mods != &saved_mods && !maybe_covered)
                         || reconstruct_face_at_entry(
                             state,
                             copy.copied.source,
