@@ -3354,6 +3354,192 @@ mod row_hashes {
         }
     }
 
+    /// Plays on without a panic: the last choice of a menu without a pass, and
+    /// otherwise only passes. Says what the players see once the stack is empty.
+    fn probe_outcome(session: &mut FastActorSessionV1) -> String {
+        for _ in 0..64 {
+            let Some(menu) = session.diagnostic_current_action_semantics() else {
+                let text = format!("{:?}", session.current_response());
+                return format!("STOPS {}", text.chars().take(300).collect::<String>());
+            };
+            let pass = menu.iter().position(|a| matches!(a, Semantic::Pass { .. }));
+            let state = session.game_state();
+            if pass.is_some() && state.stack.is_empty() {
+                let seats = state.players.iter().flat_map(|p| &p.battlefield).copied();
+                let creature = crate::card_def::CardType::Creature;
+                let power: Vec<_> = seats
+                    .filter(|&id| engine::object_has_type(state, id, creature))
+                    .map(|id| engine::effective_power(state, id))
+                    .collect();
+                return format!("{:?}, power {power:?}", public_outcome(state));
+            }
+            let index = pass.unwrap_or(menu.len() - 1) as u32;
+            if let Err(error) = resume_with(session, index) {
+                return format!("STOPS {error}");
+            }
+        }
+        "the stack never emptied".into()
+    }
+
+    fn until_trigger(state: &mut GameState) {
+        step_until(state, |state| {
+            matches!(&state.stack[..], [row] if row.targets.len() == 1
+                && row.kind == crate::state::StackItemKind::TriggeredAbility)
+        });
+    }
+
+    const MINSC: &str = "Minsc & Boo, Timeless Heroes";
+    const FOUR: [(ManaColor, u8); 3] = [(ManaColor::R, 1), (ManaColor::G, 1), (ManaColor::C, 2)];
+
+    /// The opponent's Bolt or Disenchant removes the source. The trigger or
+    /// ability of `me` still waits below it.
+    fn remove_source(state: &mut GameState, me: PlayerId, source: ObjectId, with: &str) {
+        pass(state, 1);
+        let mana: &[_] = if with == BOLT {
+            &RED
+        } else {
+            &[(ManaColor::W, 1), (ManaColor::C, 1)]
+        };
+        let aim = Some(Target::Object(source));
+        cast(state, me.opponent(), (with, 0), mana, aim);
+        pass(state, 2);
+        assert_eq!(state.objects.get(source).zone, Zone::Graveyard);
+    }
+
+    fn minsc_position(me: PlayerId, leaves: bool) -> (GameState, [Vec<u16>; 2]) {
+        let mine = [
+            MINSC, "Island", "Mountain", "Island", "Mountain", "Island", "Mountain",
+        ];
+        let theirs = [BOLT, BOLT, "Island", "Mountain", "Island", "Mountain"];
+        let (mut state, lists) = game(me, &mine, &theirs);
+        let minsc = cast(&mut state, me, (MINSC, 0), &FOUR, None);
+        settle(&mut state);
+        assert_eq!(state.players[me.index()].battlefield.len(), 2);
+        act(&mut state, Action::ActivateAbility(minsc, 1)).unwrap();
+        advance_until_decision(&mut state);
+        until_trigger(&mut state);
+        if leaves {
+            remove_source(&mut state, me, minsc, BOLT);
+        }
+        assert_eq!(state.stack.len(), 1);
+        (state, lists)
+    }
+
+    fn bombardment_position(me: PlayerId, leaves: bool) -> (GameState, [Vec<u16>; 2]) {
+        const BOMBARDMENT: &str = "Goblin Bombardment";
+        let mine = [
+            BOMBARDMENT,
+            "Llanowar Elves",
+            "Island",
+            "Mountain",
+            "Island",
+        ];
+        let theirs = ["Disenchant", BOLT, "Island", "Mountain", "Island"];
+        let (mut state, lists) = game(me, &mine, &theirs);
+        let green = [(ManaColor::G, 1)];
+        cast(&mut state, me, ("Llanowar Elves", 0), &green, None);
+        settle(&mut state);
+        let mana = [(ManaColor::R, 1), (ManaColor::C, 1)];
+        let source = cast(&mut state, me, (BOMBARDMENT, 0), &mana, None);
+        settle(&mut state);
+        act(&mut state, Action::ActivateAbility(source, 0)).unwrap();
+        loop {
+            let action = match advance_until_decision(&mut state) {
+                Decision::ChooseTargets { .. } => {
+                    Action::ChooseTarget(Target::Player(me.opponent()))
+                }
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    Action::ChooseCostTarget(candidates[0])
+                }
+                _ => break,
+            };
+            act(&mut state, action).unwrap();
+        }
+        if leaves {
+            remove_source(&mut state, me, source, "Disenchant");
+        }
+        assert_eq!(state.stack.len(), 1);
+        (state, lists)
+    }
+
+    fn halana_position(me: PlayerId, leaves: bool) -> (GameState, [Vec<u16>; 2]) {
+        const HALANA: &str = "Halana and Alena, Partners";
+        let mine = [HALANA, "Llanowar Elves", "Island", "Mountain", "Island"];
+        let theirs = [BOLT, BOLT, "Island", "Mountain", "Island"];
+        let (mut state, lists) = game(me, &mine, &theirs);
+        let green = [(ManaColor::G, 1)];
+        cast(&mut state, me, ("Llanowar Elves", 0), &green, None);
+        settle(&mut state);
+        let halana = cast(&mut state, me, (HALANA, 0), &FOUR, None);
+        settle(&mut state);
+        until_trigger(&mut state);
+        if leaves {
+            remove_source(&mut state, me, halana, BOLT);
+        }
+        assert_eq!(state.stack.len(), 1);
+        (state, lists)
+    }
+
+    /// Prints what each export of these positions does. It asserts nothing
+    /// about the result.
+    #[test]
+    fn probe_sacrificed_and_departed_cards_in_history_rows() {
+        use std::io::Write;
+        type Position = fn(PlayerId, bool) -> (GameState, [Vec<u16>; 2]);
+        let positions: [(&str, Position); 3] = [
+            ("Minsc", minsc_position),
+            ("Bombardment", bombardment_position),
+            ("Halana", halana_position),
+        ];
+        let template = import_template();
+        let mut out = String::new();
+        for (name, position) in positions {
+            for (me, leaves) in [
+                (PlayerId::P0, false),
+                (PlayerId::P0, true),
+                (PlayerId::P1, false),
+                (PlayerId::P1, true),
+            ] {
+                let at = format!("PROBE {name}, {me:?}, source left: {leaves}");
+                let Ok((mut state, lists)) = std::panic::catch_unwind(|| position(me, leaves))
+                else {
+                    out += &format!("{at}: the position was not reached\n");
+                    continue;
+                };
+                float(&mut state, me.opponent(), &RED);
+                let mut original = FastActorSessionV1::import_infoset_with_surface_v1(
+                    &template,
+                    state.clone(),
+                    0,
+                    None,
+                );
+                let expected = probe_outcome(&mut original);
+                out += &format!("{at}: original {expected}\n");
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    for (mode, export) in EXPORT_MODES {
+                        let result = match export(&token_input(&state, viewer, &lists)) {
+                            Err(error) => format!("REFUSED {error:?}"),
+                            Ok(export) => {
+                                let payload =
+                                    PayloadV1::new(&export, &template, viewer, 0).unwrap();
+                                let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
+                                match payload.import() {
+                                    Err(error) => format!("NOT LOADED {error}"),
+                                    Ok(mut session) => match probe_outcome(&mut session) {
+                                        seen if seen == expected => "same".into(),
+                                        seen => format!("DIFFERENT {seen}"),
+                                    },
+                                }
+                            }
+                        };
+                        out += &format!("{at}, {viewer:?}, {mode}: {result}\n");
+                    }
+                }
+            }
+        }
+        std::io::stderr().write_all(out.as_bytes()).unwrap();
+    }
+
     /// Both views are refused in every version.
     fn check_hidden_spell(state: &GameState, lists: &[Vec<u16>; 2], label: &str) {
         for (mode, export) in EXPORT_MODES {
