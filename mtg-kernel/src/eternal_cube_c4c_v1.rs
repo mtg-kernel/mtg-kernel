@@ -559,6 +559,34 @@ pub(crate) fn observes_attacks(state: &GameState) -> bool {
         .is_some()
 }
 
+/// Whether a copy effect gives the battlefield permanent `object` its current
+/// characteristics.
+fn is_copy_now(state: &GameState, object: ObjectId) -> bool {
+    crate::standard_cards_v1::active_aegis_copy(state, object)
+        || crate::eternal_vintage_v1::active_copy(state, object)
+        || crate::eternal_legacy_e7a_v1::active_copy(state, object)
+        || crate::eternal_cube_c8b_v1::active_copy(state, object)
+        || crate::eternal_cube_c8c_v1::active_copy(state, object)
+}
+
+/// Whether an Iron Man Armor that lost its printed abilities keeps the bonus
+/// its animation gave it: the animation is newer than the removal (613.7).
+/// The comparison uses the Armor's own timestamp, because `animation` can
+/// return a later Zoetic Glyph's. A copy of the Armor is left out: its
+/// timestamp can belong to the animation of the card it was before.
+fn armor_bonus_outlasts_removal(state: &GameState, object: ObjectId) -> bool {
+    def_name(state, object) == Some(IRON_MAN_ARMOR)
+        && !is_copy_now(state, object)
+        && state.objects.try_get(object).is_some_and(|live| {
+            live.v4.face_down_v1.is_none()
+                && live.v4.animation_timestamp.is_some_and(|timestamp| {
+                    crate::continuous_characteristics_v1::granted_ability_survives(
+                        state, object, timestamp,
+                    )
+                })
+        })
+}
+
 /// The "+1/+1 for each artifact and/or enchantment you control" of a
 /// Nettlecyst attached to `object`, and the "+1/+1 for each artifact you
 /// control" of an animated Iron Man Armor.
@@ -582,15 +610,10 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
             .count();
         total += i128::try_from(count).unwrap_or(0);
     }
-    // The resolved ability gives the Armor this bonus together with flying, so
-    // only a later removal takes it away (613.7). The comparison needs the
-    // Armor's own timestamp: `animation` can return a later Zoetic Glyph's.
-    if live.v4.face_down_v1.is_none()
-        && def_name(state, object) == Some(IRON_MAN_ARMOR)
+    if animated
+        && (active_named(state, object, IRON_MAN_ARMOR)
+            || armor_bonus_outlasts_removal(state, object))
         && crate::continuous_characteristics_v1::animation(state, object).is_some()
-        && live.v4.animation_timestamp.is_some_and(|timestamp| {
-            crate::continuous_characteristics_v1::granted_ability_survives(state, object, timestamp)
-        })
     {
         let count = controlled(state, live.controller)
             .into_iter()

@@ -1702,21 +1702,29 @@ fn issue1574_checkpoint(state: &mut GameState, reloaded: bool) {
     }
 }
 
-/// `actor`'s first main phase with an Iron Man Armor and two other artifacts.
-fn issue1574_board(actor: PlayerId) -> (GameState, ObjectId) {
+fn issue1574_main_phase(actor: PlayerId) -> GameState {
     let mut state = plains();
     state.active_player = actor;
     state.priority_player = actor;
+    state
+}
+
+/// `actor`'s first main phase with an Iron Man Armor and two other artifacts.
+fn issue1574_board(actor: PlayerId) -> (GameState, ObjectId) {
+    let mut state = issue1574_main_phase(actor);
     let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
     put(&mut state, actor, "Wurmcoil Engine", Zone::Battlefield);
     put(&mut state, actor, "Wurmcoil Engine", Zone::Battlefield);
     (state, armor)
 }
 
-/// Pays {2} for the Armor's animation and keeps priority.
+/// Puts the Armor's animation on the stack for {2} and keeps priority.
 fn issue1574_activate(state: &mut GameState, actor: PlayerId, armor: ObjectId) {
+    let below = state.stack.len();
     pool(state, actor, &[], 2);
     activate(state, armor, 0, &[]);
+    on_the_stack(state);
+    assert_eq!(state.stack.len(), below + 1);
 }
 
 fn issue1574_cast_dress_down(state: &mut GameState, actor: PlayerId) {
@@ -1887,6 +1895,47 @@ fn issue1574_zoetic_glyph_does_not_bring_back_a_removed_bonus() {
         // The Glyph's 5/4 and the counter.
         assert_eq!(power_toughness(&state, armor), (6, 5));
         assert!(!keyword(&state, armor, Keywords::FLYING));
+    });
+}
+
+#[test]
+fn issue1574_a_copy_of_the_armor_gets_no_bonus_from_another_cards_animation() {
+    issue1574_cases(|actor, reloaded| {
+        let mut state = issue1574_main_phase(actor);
+        let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+        let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+        let factory = put(&mut state, actor, "Mishra's Factory", Zone::Battlefield);
+        issue1574_cast_dress_down(&mut state, actor);
+        activate(&mut state, coating, 0, &[Target::Object(factory)]);
+        settled(&mut state);
+        // The Factory's own animation is newer than Dress Down.
+        pool(&mut state, actor, &[], 1);
+        activate(&mut state, factory, 0, &[]);
+        settled(&mut state);
+        assert_eq!(power_toughness(&state, factory), (2, 2));
+        let glyph = put(&mut state, actor, "Zoetic Glyph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 2);
+        cast(&mut state, glyph, &[Target::Object(factory)]);
+        settled(&mut state);
+        assert_eq!(power_toughness(&state, factory), (5, 4));
+
+        let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+        cast(&mut state, saheeli, &[]);
+        settled(&mut state);
+        activate(
+            &mut state,
+            saheeli,
+            0,
+            &[Target::Object(factory), Target::Object(armor)],
+        );
+        settled(&mut state);
+        issue1574_checkpoint(&mut state, reloaded);
+        settled(&mut state);
+        assert_eq!(engine::effective_name(&state, factory), "Iron Man Armor");
+        assert!(state.objects.get(factory).v4.animation_timestamp.is_some());
+        assert_eq!(attached_to(&state, glyph), Some(factory));
+        assert_eq!(power_toughness(&state, factory), (5, 4), "only the Glyph's");
     });
 }
 
