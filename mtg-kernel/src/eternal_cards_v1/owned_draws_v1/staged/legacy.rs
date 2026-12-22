@@ -381,6 +381,8 @@ pub(crate) fn visit_attempts(
     let mut one_draw = opener.is_some_and(makes_one_draw);
     // The last result, with any Riddler extras after it, was a response's.
     let mut responded = false;
+    // Hullbreacher replaced the last result.
+    let mut made_treasure = false;
     // Where the tokens of a response's last result end.
     let mut batch_end = 0;
     let mut start = None;
@@ -484,7 +486,12 @@ pub(crate) fn visit_attempts(
                 // for that one attempt. A dredge is already a complete attempt.
                 let ordinary = replacement_offer
                     && (matches!(row, CommittedEvent::Draw { .. }) || treasure(row, drawer));
-                if ordinary && extra_results > 0 {
+                // Hullbreacher leaves only a draw step's first draw alone, so
+                // it replaces every draw Riddler adds after one it replaced.
+                let another =
+                    responded && made_treasure && matches!(row, CommittedEvent::Draw { .. });
+                made_treasure = treasure(row, drawer);
+                if ordinary && extra_results > 0 && !another {
                     extra_results -= 1;
                 } else {
                     extra_results = if ordinary && !(responding && one_draw) {

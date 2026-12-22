@@ -1420,10 +1420,25 @@ fn issue1177_one_recorded_attempt_can_own_two_results() {
 
         let name = format!("{actor:?}");
         assert_eq!(recorded_attempts(&game), (2, 0), "{name}");
+        // An added draw also makes the second attempt's hand look one card
+        // smaller, as if Riddler had added a draw to it. Hullbreacher would
+        // have replaced that one too, so the draw is not the attempt's.
         assert_later_draws_count(&game, &name);
+        let renumbered = with_highest_identity(&game);
+        let right_after = renumbered.edited(|rows| {
+            let made = |row: &serde_json::Value| row.get("CreateToken").is_some();
+            let last = rows.iter().rposition(made).unwrap();
+            let draw = CommittedEvent::Draw {
+                player: actor,
+                object: Some(renumbered.islands[0]),
+            };
+            rows.insert(last + 1, serde_json::to_value(draw).unwrap());
+        });
+        let label = format!("{name}: a draw right after the last Treasure");
+        assert_refused(&right_after, OMITTED, &label);
         // The first attempt's second Treasure does not pass to the second
         // attempt, which was made with two cards in hand.
-        let moved = with_highest_identity(&game).edited(|rows| {
+        let moved = renumbered.edited(|rows| {
             let made: Vec<_> = (0..rows.len())
                 .filter(|&at| rows[at].get("CreateToken").is_some())
                 .collect();
@@ -1440,9 +1455,10 @@ fn issue1177_one_recorded_attempt_can_own_two_results() {
 
 /// The first turn's draw step has no draw. Mind Stone's draw there is dredged,
 /// so Brainstorm's first draw is the one Hullbreacher leaves alone, and it
-/// takes the library's last card. Its second offers Jace. Brainstorm marked no
-/// earlier choice, so the save shows its first attempt alone, right after the
-/// dredge. In every numbering that dredge is Mind Stone's.
+/// takes the library's last card. Its second offers Jace. Only Mind Stone's
+/// first attempt was a choice, so it alone has a marker. The save shows
+/// Brainstorm's first attempt right after the dredge, which is Mind Stone's in
+/// every numbering.
 #[test]
 fn issue1177_a_response_before_an_unmarked_first_draw_keeps_its_dredge() {
     for actor in SEATS {
@@ -1466,12 +1482,18 @@ fn issue1177_a_response_before_an_unmarked_first_draw_keeps_its_dredge() {
         respond(&mut game, vec![(actor, stone, None)], answer);
 
         let name = format!("{actor:?}");
-        // Mind Stone's attempt and Brainstorm's first, with no marker.
+        // Mind Stone's attempt and Brainstorm's first. Only Mind Stone's draw
+        // has a marker.
         assert_eq!(recorded_attempts(&game), (2, 0), "{name}");
         let journal = serde_json::to_value(&game.state).unwrap();
         let rows = journal["engine"]["event_history"].as_array().unwrap();
-        let marked = |row| owned_draw(row, "GeneratedDrawV1").is_object();
-        assert!(!rows.iter().any(marked), "{name}");
+        let markers: Vec<_> = rows
+            .iter()
+            .map(|row| owned_draw(row, "GeneratedDrawV1"))
+            .filter(|marker| marker.is_object())
+            .collect();
+        assert_eq!(markers.len(), 1, "{name}");
+        assert_ne!(markers[0]["item"], game.resolving_id(), "{name}");
         for (kind, game) in [
             ("as saved", game.clone()),
             ("renumbered", with_highest_identity(&game)),
