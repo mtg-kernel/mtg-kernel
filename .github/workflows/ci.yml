@@ -869,6 +869,8 @@ jobs:
             gloom_rain_stops_at_payment_before_sacrificing_or_adding_mana \
             tower_stops_at_the_real_sacrifice_or_return_before_adding_the_quoted_mana \
             conditional_tap_1325:: \
+            eternal_e5a_v1::phasing:: \
+            phased_out_tidebinder:: \
             cube_land_type_tap_and_paid_tap_bind_different_rows_on_both_seats \
             replaced_mana_tap_refuses_the_whole_frozen_and_cube_decision \
             replaced_mana_tap_keeps_the_window_to_sacrifice_and_reanimate \

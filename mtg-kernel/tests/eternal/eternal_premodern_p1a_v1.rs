@@ -905,16 +905,16 @@ fn a_split_card_half_on_the_stack_has_its_own_color_and_mana_value() {
 
 mod fire_ice {
     use super::*;
-    use mtg_kernel::card_def::mana_colors_mask;
+    use mtg_kernel::card_def::{mana_colors_mask, CardType};
     use mtg_kernel::engine::object_color_mask;
     use mtg_kernel::event::CommittedEvent::{
         Damage, Draw, SpellCopyCeasedV1, SpellCopyCreatedV1, Tap,
     };
     use mtg_kernel::state::{
-        CastMethodV4::{self, Normal, Omen},
+        CastMethodV4::{self, Bestow, Normal, Omen},
         StackItem, StackItemKind, StackSourceContractV4, StackTargetContractV4,
     };
-    use ManaColor::{R, U, W};
+    use ManaColor::{G, R, U, W};
     use Target::{Object, Player};
 
     fn protected_scene(caster: PlayerId, creature: &str) -> (GameState, ObjectId, ObjectId) {
@@ -2093,7 +2093,9 @@ mod fire_ice {
                 .event_history
                 .iter()
                 .filter_map(|event| match event {
-                    event::CommittedEvent::SpellCast { spell, controller } => {
+                    event::CommittedEvent::SpellCast { spell, controller }
+                        if *controller == caster =>
+                    {
                         Some((*spell, *controller))
                     }
                     _ => None,
@@ -2231,10 +2233,30 @@ mod fire_ice {
         (state, giant)
     }
 
+    /// Every creature on the battlefield, then both players.
+    fn any_target_menu(state: &GameState) -> Vec<Target> {
+        state
+            .players
+            .iter()
+            .flat_map(|seat| seat.battlefield.iter().copied())
+            .filter(|&object| engine::object_has_type(state, object, CardType::Creature))
+            .map(Object)
+            .chain([Player(P0), Player(P1)])
+            .collect()
+    }
+
+    /// Stomp lists both players first, then every creature.
+    fn stomp_menu(state: &GameState) -> Vec<Target> {
+        let mut menu = any_target_menu(state);
+        menu.rotate_right(2);
+        menu
+    }
+
     fn resolve_hand_stomp(state: &mut GameState, giant: ObjectId, choice: Option<u16>, paid: bool) {
         let opponent = state.objects.get(giant).owner.opponent();
         let target = Player(opponent);
-        choose_second_target(state, giant, R, vec![Player(P0), Player(P1)], target);
+        let menu = stomp_menu(state);
+        choose_second_target(state, giant, R, menu, target);
         let spent = if paid { (2, true) } else { (0, false) };
         finish_hand_cast(state, giant, Omen, R, &[target], choice, spent);
         assert_eq!(state.players[opponent.index()].life, 18);
@@ -2307,6 +2329,639 @@ mod fire_ice {
                 assert!(seat.graveyard.is_empty());
                 assert_eq!(zone(&branch, feral), Zone::Library);
                 assert!(seat.library.contains(&feral));
+            }
+        }
+    }
+
+    /// Resolves a fully paid spell cast this turn. A free cast leaves the
+    /// pool alone. A paid one spends all of it in these fixtures.
+    fn resolve_paid_spell(
+        state: &mut GameState,
+        spell: ObjectId,
+        method: CastMethodV4,
+        spent: (u16, bool),
+    ) {
+        let caster = state.objects.get(spell).owner;
+        let mana = state.players[caster.index()].mana_pool;
+        replay_paid(state, |game| {
+            assert_eq!(game.stack.len(), 1);
+            assert_eq!(game.stack[0].source, spell);
+            assert_eq!(game.stack[0].v4.cast_method, Some(method));
+            assert_eq!(cast_payment(game, spell), spent);
+            let left = game.players[caster.index()].mana_pool;
+            assert_eq!(left, if spent.0 == 0 { mana } else { [0; 6] });
+            settled(game);
+        });
+    }
+
+    /// Each card that taxes spells with a chosen name, and the extra mana it
+    /// charges its controller's opponent.
+    const NAMERS: [(&str, u8); 2] = [("Disruptor Flute", 3), ("Anointed Peacekeeper", 2)];
+
+    /// `player` casts `namer` in their main phase and chooses `named`.
+    fn resolve_namer(state: &mut GameState, player: PlayerId, namer: &str, named: &str) {
+        let source = put(state, player, namer, Zone::Hand);
+        pool(state, player, &[], 2);
+        if namer == "Anointed Peacekeeper" {
+            pool(state, player, &[W], 0);
+        }
+        cast(state, source, &[]);
+        let (group, index) = mtg_kernel::eternal_vintage_v1::nameable_definitions()
+            .iter()
+            .enumerate()
+            .find_map(|(group, ids)| {
+                ids.iter()
+                    .position(|&id| CARD_DEFS[usize::from(id)].object_name == named)
+                    .map(|index| (group, index))
+            })
+            .unwrap();
+        // The name is chosen by its first letter, then within that letter.
+        for option in [group, index] {
+            let option = u16::try_from(option).unwrap();
+            let Some(Decision::ChooseEffectOption {
+                player: chooser,
+                option_count,
+                ..
+            }) = settle(state)
+            else {
+                panic!("{namer} did not ask for a name");
+            };
+            assert_eq!(chooser, player);
+            assert!(option < option_count);
+            act(state, Action::ChooseEffectOption(option));
+        }
+        settled(state);
+        assert_eq!(zone(state, source), Zone::Battlefield);
+        assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
+    }
+
+    /// The opponent named Bonecrusher Giant and passed priority in their own
+    /// main phase, so the caster can cast Stomp but not the creature.
+    fn named_giant_on_opponents_turn(caster: PlayerId, namer: &str) -> (GameState, ObjectId) {
+        let (mut state, giant) = giant_on_opponents_turn(caster);
+        let opponent = caster.opponent();
+        state.priority_player = opponent;
+        resolve_namer(&mut state, opponent, namer, "Bonecrusher Giant");
+        pass_to(&mut state, caster);
+        (state, giant)
+    }
+
+    /// The opponent chose `named` before the caster's main phase.
+    fn named_on_casters_turn(caster: PlayerId, namer: &str, named: &str) -> GameState {
+        let opponent = caster.opponent();
+        let mut state = islands();
+        state.active_player = opponent;
+        state.priority_player = opponent;
+        resolve_namer(&mut state, opponent, namer, named);
+        state.active_player = caster;
+        state.priority_player = caster;
+        state
+    }
+
+    #[test]
+    fn issue1484_stomp_costs_two_mana_when_the_giant_is_named() {
+        for caster in [P0, P1] {
+            for (namer, _) in NAMERS {
+                let (mut state, giant) = named_giant_on_opponents_turn(caster, namer);
+                pool(&mut state, caster, &[R], 0);
+                check_hand_offer(&mut state, giant, &[R], false);
+                pool(&mut state, caster, &[], 1);
+                check_hand_offer(&mut state, giant, &[R], true);
+                resolve_hand_stomp(&mut state, giant, None, true);
+            }
+        }
+    }
+
+    /// Casts Stomp at the opponent with {R} and four colorless mana.
+    fn cast_stomp_with_surplus(state: &mut GameState, giant: ObjectId) {
+        let caster = state.objects.get(giant).owner;
+        pool(state, caster, &[R], 4);
+        check_hand_offer(state, giant, &[R], true);
+        let menu = stomp_menu(state);
+        choose_second_target(state, giant, R, menu, Player(caster.opponent()));
+    }
+
+    #[test]
+    fn issue1484_stomp_spends_only_two_of_five_mana_when_the_giant_is_named() {
+        for caster in [P0, P1] {
+            for (namer, _) in NAMERS {
+                let (mut state, giant) = named_giant_on_opponents_turn(caster, namer);
+                cast_stomp_with_surplus(&mut state, giant);
+                let mut left = [0; 6];
+                left[ManaColor::C.pool_index()] = 3;
+                replay_paid(&mut state, |game| {
+                    assert_eq!(game.players[caster.index()].mana_pool, left);
+                    assert_eq!(cast_payment(game, giant), (2, true));
+                    settled(game);
+                });
+                assert_eq!(state.players[caster.opponent().index()].life, 18);
+                assert_eq!(state.exile, [giant]);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1484_the_named_giant_still_pays_the_tax_from_its_adventure() {
+        for caster in [P0, P1] {
+            for (namer, tax) in NAMERS {
+                let (mut state, giant) = named_giant_on_opponents_turn(caster, namer);
+                cast_stomp_with_surplus(&mut state, giant);
+                replay_paid(&mut state, settled);
+                assert!(state.objects.get(giant).v4.on_adventure);
+                pass_until(&mut state, |s| {
+                    s.active_player == caster && s.step == Step::Main1
+                });
+                assert_eq!(state.players[caster.index()].mana_pool, [0; 6]);
+                pool(&mut state, caster, &[R], 1 + tax);
+                assert!(!castable(&mut state, giant), "{namer}: one mana short");
+                pool(&mut state, caster, &[], 1);
+                cast(&mut state, giant, &[]);
+                resolve_paid_spell(&mut state, giant, Normal, (3 + u16::from(tax), true));
+                assert_eq!(zone(&state, giant), Zone::Battlefield);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1484_peacekeeper_never_taxes_its_own_controller() {
+        for caster in [P0, P1] {
+            // Flute taxes every player, including the one who chose the name.
+            for (namer, tax) in [("Disruptor Flute", 3), ("Anointed Peacekeeper", 0)] {
+                let mut state = islands();
+                state.active_player = caster;
+                state.priority_player = caster;
+                resolve_namer(&mut state, caster, namer, "Bonecrusher Giant");
+                let giant = put(&mut state, caster, "Bonecrusher Giant", Zone::Hand);
+                let mut short = state.clone();
+                pool(&mut short, caster, &[R], 1 + tax);
+                check_hand_offer(&mut short, giant, &[R], true);
+                // One mana short of the creature, only Stomp is left.
+                assert!(matches!(next(&mut short), Decision::ChooseTargets { .. }));
+                let pending = short.engine.pending_cast.as_ref().unwrap();
+                assert_eq!(pending.mode_chosen, Some(1));
+
+                pool(&mut state, caster, &[R], 2 + tax);
+                check_hand_offer(&mut state, giant, &[R], true);
+                choose_hand_form(&mut state, giant, 0);
+                resolve_paid_spell(&mut state, giant, Normal, (3 + u16::from(tax), true));
+                assert_eq!(zone(&state, giant), Zone::Battlefield);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1484_flush_out_costs_two_mana_when_stormshriek_feral_is_named() {
+        for caster in [P0, P1] {
+            for (namer, tax) in NAMERS {
+                let mut state = named_on_casters_turn(caster, namer, "Stormshriek Feral");
+                let feral = put(&mut state, caster, "Stormshriek Feral", Zone::Hand);
+                let mut creature = state.clone();
+                pool(&mut state, caster, &[R], 0);
+                check_hand_offer(&mut state, feral, &[R], false);
+                pool(&mut state, caster, &[], 1);
+                check_hand_offer(&mut state, feral, &[R], true);
+                finish_hand_cast(&mut state, feral, Omen, R, &[], None, (2, true));
+                assert_eq!(zone(&state, feral), Zone::Library);
+
+                // The named creature still pays the tax.
+                pool(&mut creature, caster, &[R], 3 + tax);
+                let mut short = creature.clone();
+                cast(&mut short, feral, &[]);
+                assert!(matches!(next(&mut short), Decision::CastSpellOrPass { .. }));
+                assert_eq!(short.stack[0].v4.cast_method, Some(Omen));
+                pool(&mut creature, caster, &[], 1);
+                check_hand_offer(&mut creature, feral, &[R], true);
+                choose_hand_form(&mut creature, feral, 0);
+                resolve_paid_spell(&mut creature, feral, Normal, (5 + u16::from(tax), true));
+                assert_eq!(zone(&creature, feral), Zone::Battlefield);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1484_a_full_split_name_still_taxes_both_halves() {
+        for caster in [P0, P1] {
+            for (namer, tax) in NAMERS {
+                let mut state = named_on_casters_turn(caster, namer, "Fire // Ice");
+                let opponent = caster.opponent();
+                let island = put(&mut state, opponent, "Island", Zone::Battlefield);
+                let spell = put(&mut state, caster, "Fire // Ice", Zone::Hand);
+                let spent = (2 + u16::from(tax), true);
+
+                let mut ice = state.clone();
+                pool(&mut ice, caster, &[U], tax);
+                check_offer(&mut ice, spell, false);
+                pool(&mut ice, caster, &[], 1);
+                check_offer(&mut ice, spell, true);
+                resolve_hand_ice(&mut ice, spell, island, None, spent);
+
+                pool(&mut state, caster, &[R], tax);
+                check_offer(&mut state, spell, false);
+                pool(&mut state, caster, &[], 1);
+                check_offer(&mut state, spell, true);
+                let menu = any_target_menu(&state);
+                let target = Player(opponent);
+                resolve_offer(&mut state, spell, Normal, R, &menu, &[target; 2]);
+                check_result(&state, spell, &[U, R], &[(target, 2)]);
+                assert_eq!(cast_payment(&state, spell), spent);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1484_overload_keeps_the_named_cards_tax() {
+        for caster in [P0, P1] {
+            for (namer, tax) in NAMERS {
+                let mut state = named_on_casters_turn(caster, namer, "Vandalblast");
+                let ring = put(&mut state, caster.opponent(), "Sol Ring", Zone::Battlefield);
+                let blast = put(&mut state, caster, "Vandalblast", Zone::Hand);
+                pool(&mut state, caster, &[R], 3 + tax);
+                // One mana short of overload, only the targeted form is left.
+                let mut short = state.clone();
+                check_hand_offer(&mut short, blast, &[R], true);
+                assert!(matches!(next(&mut short), Decision::ChooseTargets { .. }));
+                let pending = short.engine.pending_cast.as_ref().unwrap();
+                assert_eq!(pending.mode_chosen, Some(0));
+
+                pool(&mut state, caster, &[], 1);
+                check_hand_offer(&mut state, blast, &[R], true);
+                choose_hand_form(&mut state, blast, 1);
+                resolve_paid_spell(&mut state, blast, Omen, (5 + u16::from(tax), true));
+                assert_eq!(zone(&state, ring), Zone::Graveyard);
+                assert_eq!(zone(&state, blast), Zone::Graveyard);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1484_a_face_down_or_transformed_spell_lacks_the_named_front() {
+        for caster in [P0, P1] {
+            for (namer, _) in NAMERS {
+                // A morph cast face down has no name. Lunarch Veteran cast
+                // with disturb has the name of its back face.
+                for (name, from, white, generic) in [
+                    ("Exalted Angel", Zone::Hand, 0, 3),
+                    ("Lunarch Veteran", Zone::Graveyard, 1, 1),
+                ] {
+                    let mut state = named_on_casters_turn(caster, namer, name);
+                    let spell = put(&mut state, caster, name, from);
+                    pool(&mut state, caster, &[W][..white], generic - 1);
+                    assert!(!castable(&mut state, spell), "{namer}: {name} is short");
+                    pool(&mut state, caster, &[], 1);
+                    cast(&mut state, spell, &[]);
+                    let spent = (white as u16 + u16::from(generic), white == 1);
+                    resolve_paid_spell(&mut state, spell, CastMethodV4::Alternative, spent);
+                    assert_eq!(zone(&state, spell), Zone::Battlefield);
+                }
+            }
+        }
+    }
+
+    const WAIVERS: [&str; 2] = ["Omniscience", "Aluren"];
+
+    /// The caster's main phase with `waiver` and Baleful Strix on their
+    /// battlefield and `name`, a card with bestow, in hand.
+    fn bestow_scene(caster: PlayerId, waiver: &str, name: &str) -> (GameState, ObjectId, ObjectId) {
+        let mut state = islands();
+        state.active_player = caster;
+        state.priority_player = caster;
+        put(&mut state, caster, waiver, Zone::Battlefield);
+        let host = put(&mut state, caster, "Baleful Strix", Zone::Battlefield);
+        let spell = put(&mut state, caster, name, Zone::Hand);
+        (state, spell, host)
+    }
+
+    fn choose_bestow(state: &mut GameState, spell: ObjectId, color: ManaColor, host: ObjectId) {
+        choose_hand_form(state, spell, 1);
+        choose_second_target(state, spell, color, vec![Object(host)], Object(host));
+    }
+
+    fn answer_option(state: &mut GameState, spell: ObjectId, option_count: u16, option: u16) {
+        let decision = next(state);
+        assert_eq!(
+            decision,
+            Decision::ChooseEffectOption {
+                player: state.objects.get(spell).owner,
+                source: spell,
+                option_count,
+            }
+        );
+        replay_decision(state, decision, |game| {
+            act(game, Action::ChooseEffectOption(option));
+        });
+    }
+
+    fn check_attached(state: &GameState, aura: ObjectId, host: ObjectId, size: (i32, i32)) {
+        assert_eq!(zone(state, aura), Zone::Battlefield);
+        let card = state.objects.get(aura);
+        assert_eq!(card.v4.attached_to.unwrap().object, host);
+        assert!(!engine::object_has_type(state, aura, CardType::Creature));
+        assert_eq!(power_toughness(state, host), size);
+        assert!(state.players[card.owner.index()].hand.is_empty());
+    }
+
+    #[test]
+    fn issue1485_nantuko_bestow_is_paid_once_without_a_waiver_prompt() {
+        for caster in [P0, P1] {
+            for waiver in WAIVERS {
+                let (mut state, nantuko, strix) =
+                    bestow_scene(caster, waiver, "Springheart Nantuko");
+                pool(&mut state, caster, &[G], 1);
+                check_hand_offer(&mut state, nantuko, &[G], true);
+                choose_bestow(&mut state, nantuko, G, strix);
+                let host = [Object(strix)];
+                finish_hand_cast(&mut state, nantuko, Bestow, G, &host, None, (2, true));
+                check_attached(&state, nantuko, strix, (2, 2));
+            }
+        }
+    }
+
+    #[test]
+    fn issue1485_nantuko_the_creature_keeps_its_paid_and_free_choices() {
+        for caster in [P0, P1] {
+            for waiver in WAIVERS {
+                let (mut state, nantuko, _) = bestow_scene(caster, waiver, "Springheart Nantuko");
+                // Without {1}{G}, only the free creature is left.
+                for green in [0, 1] {
+                    let mut short = state.clone();
+                    pool(&mut short, caster, &[G][..green], 0);
+                    check_hand_offer(&mut short, nantuko, &[G], true);
+                    finish_hand_cast(&mut short, nantuko, Normal, G, &[], None, (0, false));
+                    assert_eq!(zone(&short, nantuko), Zone::Battlefield);
+                }
+
+                pool(&mut state, caster, &[G], 1);
+                check_hand_offer(&mut state, nantuko, &[G], true);
+                choose_hand_form(&mut state, nantuko, 0);
+                for (option, spent) in [(0, (2, true)), (1, (0, false))] {
+                    let mut branch = state.clone();
+                    answer_option(&mut branch, nantuko, 2, option);
+                    resolve_paid_spell(&mut branch, nantuko, Normal, spent);
+                    assert_eq!(zone(&branch, nantuko), Zone::Battlefield);
+                    assert!(branch.objects.get(nantuko).v4.attached_to.is_none());
+                    assert_eq!(power_toughness(&branch, nantuko), (1, 1));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn issue1485_phoenix_bestow_needs_only_its_own_mana_and_evidence() {
+        for caster in [P0, P1] {
+            for waiver in WAIVERS {
+                let (mut state, phoenix, strix) =
+                    bestow_scene(caster, waiver, "Detective's Phoenix");
+                let drifter = put(&mut state, caster, "Mulldrifter", Zone::Graveyard);
+                let bolt = put(&mut state, caster, "Lightning Bolt", Zone::Graveyard);
+                // {R} pays for bestow but not for the {2}{R} creature.
+                pool(&mut state, caster, &[R], 0);
+                check_hand_offer(&mut state, phoenix, &[R], true);
+                choose_bestow(&mut state, phoenix, R, strix);
+                // Collecting evidence comes next, not a waiver prompt.
+                let evidence = next(&mut state);
+                assert_eq!(
+                    evidence,
+                    Decision::ChooseEffectTargets {
+                        player: caster,
+                        source: phoenix,
+                        selected_count: 0,
+                        min_targets: 1,
+                        max_targets: 2,
+                        legal_targets: vec![Object(drifter), Object(bolt)],
+                        can_finish: false,
+                    }
+                );
+                replay_decision(&mut state, evidence, finish_cast);
+                resolve_paid_spell(&mut state, phoenix, Bestow, (1, true));
+                assert_eq!(zone(&state, drifter), Zone::Exile);
+                assert_eq!(zone(&state, bolt), Zone::Exile);
+                check_attached(&state, phoenix, strix, (3, 3));
+            }
+        }
+    }
+
+    #[test]
+    fn issue1485_hydra_bestow_chooses_a_real_x_and_the_free_creature_has_zero() {
+        for caster in [P0, P1] {
+            for waiver in WAIVERS {
+                let (mut state, hydra, strix) = bestow_scene(caster, waiver, "Nyxborn Hydra");
+                pool(&mut state, caster, &[G, G], 2);
+                check_hand_offer(&mut state, hydra, &[G], true);
+                let mut creature = state.clone();
+
+                // Bestow {X}{G}{G}: four mana allows X up to 2.
+                choose_bestow(&mut state, hydra, G, strix);
+                answer_option(&mut state, hydra, 3, 2);
+                resolve_paid_spell(&mut state, hydra, Bestow, (4, true));
+                assert_eq!(state.objects.get(hydra).counters.plus1_plus1, 2);
+                check_attached(&state, hydra, strix, (3, 3));
+
+                // The {X}{G} creature: X up to 3 when paid, 0 when free.
+                choose_hand_form(&mut creature, hydra, 0);
+                let mut free = creature.clone();
+                answer_option(&mut creature, hydra, 2, 0);
+                answer_option(&mut creature, hydra, 4, 3);
+                resolve_paid_spell(&mut creature, hydra, Normal, (4, true));
+                assert_eq!(creature.objects.get(hydra).counters.plus1_plus1, 3);
+                answer_option(&mut free, hydra, 2, 1);
+                resolve_paid_spell(&mut free, hydra, Normal, (0, false));
+                assert_eq!(zone(&free, hydra), Zone::Battlefield);
+                assert_eq!(free.objects.get(hydra).counters.plus1_plus1, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn issue1485_a_cast_saved_at_the_old_waiver_prompt_continues_as_paid_bestow() {
+        for caster in [P0, P1] {
+            for waiver in WAIVERS {
+                let (mut state, nantuko, strix) =
+                    bestow_scene(caster, waiver, "Springheart Nantuko");
+                pool(&mut state, caster, &[G], 1);
+                act(&mut state, Action::CastSpell(nantuko));
+                choose_bestow(&mut state, nantuko, G, strix);
+                // Earlier rules stopped here to offer the waiver.
+                let pending = state.engine.pending_cast.as_ref().unwrap();
+                let undecided = Some(engine::HandFreeCastV1::Undecided);
+                assert_eq!(pending.hand_free_cast_v1, undecided);
+                let saved = serde_json::to_vec(&state).unwrap();
+                let load = || -> GameState { serde_json::from_slice(&saved).unwrap() };
+
+                // Neither answer to that prompt is accepted, before or after
+                // the loaded game moves on, and neither halts the game.
+                for option in [0, 1] {
+                    let answer = Action::ChooseEffectOption(option);
+                    let mut game = load();
+                    assert!(engine::step(&mut game, answer.clone()).is_err());
+                    assert!(game.engine.halted.is_none());
+                    let mut game = load();
+                    assert!(matches!(next(&mut game), Decision::CastSpellOrPass { .. }));
+                    assert!(engine::step(&mut game, answer).is_err());
+                    assert!(game.engine.halted.is_none());
+                }
+
+                // A save that already waived the bestow cost is still refused.
+                let mut waived = load();
+                let pending = waived.engine.pending_cast.as_mut().unwrap();
+                pending.hand_free_cast_v1 = Some(engine::HandFreeCastV1::WithoutManaCost);
+                assert!(matches!(
+                    engine::advance_until_decision(&mut waived),
+                    Decision::Halted { .. }
+                ));
+
+                let host = [Object(strix)];
+                finish_hand_cast(&mut load(), nantuko, Bestow, G, &host, None, (2, true));
+            }
+        }
+    }
+
+    #[test]
+    fn issue1485_hydra_saved_at_the_old_waiver_prompt_chooses_x_after_advancing() {
+        for caster in [P0, P1] {
+            let (mut state, hydra, strix) = bestow_scene(caster, "Omniscience", "Nyxborn Hydra");
+            pool(&mut state, caster, &[G, G], 1);
+            act(&mut state, Action::CastSpell(hydra));
+            choose_bestow(&mut state, hydra, G, strix);
+            // Earlier rules stopped here to offer the waiver.
+            let pending = state.engine.pending_cast.as_ref().unwrap();
+            let undecided = Some(engine::HandFreeCastV1::Undecided);
+            assert_eq!(pending.hand_free_cast_v1, undecided);
+            let saved = serde_json::to_vec(&state).unwrap();
+            let load = || -> GameState { serde_json::from_slice(&saved).unwrap() };
+
+            for x in [0, 1] {
+                // As an answer to the old prompt, the number is refused.
+                let mut game = load();
+                assert!(engine::step(&mut game, Action::ChooseEffectOption(x)).is_err());
+                assert!(game.engine.halted.is_none());
+
+                // Once that same game advances, the number chooses X.
+                answer_option(&mut game, hydra, 2, x);
+                let mut left = [0; 6];
+                left[ManaColor::C.pool_index()] = 1 - x;
+                replay_paid(&mut game, |game| {
+                    assert_eq!(game.stack.len(), 1);
+                    assert_eq!(game.stack[0].v4.cast_method, Some(Bestow));
+                    assert_eq!(cast_payment(game, hydra), (2 + x, true));
+                    let pool = game.players[caster.index()].mana_pool;
+                    assert_eq!(pool.map(u16::from), left);
+                    settled(game);
+                });
+                let x = i32::from(x);
+                assert_eq!(game.objects.get(hydra).counters.plus1_plus1, x);
+                check_attached(&game, hydra, strix, (1 + x, 1 + x));
+            }
+        }
+    }
+
+    #[test]
+    fn issue1485_hydra_bestow_can_need_the_x_that_herald_discounts() {
+        // Bestow {X}{G}{G} costs {1} more with Sphere of Resistance. Under
+        // Mycosynth Lattice, X = 6 makes the Hydra a colorless spell of mana
+        // value 7, which each It That Heralds the End makes {1} cheaper.
+        let scene = |caster: PlayerId, waiver: &str, heralds: i32, colorless: u8| {
+            let (mut state, hydra, strix) = bestow_scene(caster, waiver, "Nyxborn Hydra");
+            put(&mut state, caster, "Mycosynth Lattice", Zone::Battlefield);
+            put(
+                &mut state,
+                caster.opponent(),
+                "Sphere of Resistance",
+                Zone::Battlefield,
+            );
+            let mut hosts = vec![Object(strix)];
+            for _ in 0..heralds {
+                let herald = "It That Heralds the End";
+                hosts.push(Object(put(&mut state, caster, herald, Zone::Battlefield)));
+            }
+            pool(&mut state, caster, &[G, G], colorless);
+            check_hand_offer(&mut state, hydra, &[], true);
+            (state, hydra, strix, hosts)
+        };
+        for caster in [P0, P1] {
+            for waiver in WAIVERS {
+                // Seven Heralds and {G}{G} pay for X = 6 alone. Five Heralds
+                // and three mana pay for X = 0 alone.
+                for (heralds, colorless, x) in [(7, 0, 6u16), (5, 1, 0)] {
+                    let (mut state, hydra, strix, hosts) =
+                        scene(caster, waiver, heralds, colorless);
+                    choose_hand_form(&mut state, hydra, 1);
+                    let target = next(&mut state);
+                    assert_eq!(
+                        target,
+                        Decision::ChooseTargets {
+                            player: caster,
+                            spell: hydra,
+                            remaining: 1,
+                            legal_targets: hosts,
+                            can_finish: false,
+                        }
+                    );
+                    let finish = |game: &mut GameState| {
+                        // The only payable X needs no choice.
+                        assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
+                        assert_eq!(game.stack.len(), 1);
+                        assert_eq!(game.stack[0].v4.x_value, x);
+                        let spent = (2 + u16::from(colorless), true);
+                        resolve_paid_spell(game, hydra, Bestow, spent);
+                        let x = i32::from(x);
+                        assert_eq!(game.objects.get(hydra).counters.plus1_plus1, x);
+                        // The Heralds also boost the colorless host.
+                        let size = 1 + heralds + x;
+                        check_attached(game, hydra, strix, (size, size));
+                    };
+                    // Finish live and from a save at the target choice.
+                    let mut played = state.clone();
+                    replay_decision(&mut played, target, |game| {
+                        act(game, Action::ChooseTarget(Object(strix)));
+                        finish(game);
+                    });
+
+                    // Finish from a save at the old waiver prompt.
+                    act(&mut state, Action::ChooseTarget(Object(strix)));
+                    let pending = state.engine.pending_cast.as_ref().unwrap();
+                    let undecided = Some(engine::HandFreeCastV1::Undecided);
+                    assert_eq!(pending.hand_free_cast_v1, undecided);
+                    let saved = serde_json::to_vec(&state).unwrap();
+                    let load = || -> GameState { serde_json::from_slice(&saved).unwrap() };
+                    for option in [0, 1] {
+                        let mut game = load();
+                        let answer = Action::ChooseEffectOption(option);
+                        assert!(engine::step(&mut game, answer).is_err());
+                        assert!(game.engine.halted.is_none());
+                    }
+                    finish(&mut load());
+
+                    // With one {G} less in that save, no X can be paid and
+                    // the card returns to hand.
+                    let mut short = load();
+                    let mana = &mut short.players[caster.index()].mana_pool;
+                    mana[G.pool_index()] -= 1;
+                    let mana = *mana;
+                    assert!(matches!(next(&mut short), Decision::CastSpellOrPass { .. }));
+                    assert!(short.engine.pending_cast.is_none());
+                    assert!(short.stack.is_empty());
+                    assert_eq!(zone(&short, hydra), Zone::Hand);
+                    let seat = &short.players[caster.index()];
+                    assert_eq!(seat.mana_pool, mana);
+                    assert_eq!(seat.spells_cast_this_turn, 0);
+                }
+
+                // With six Heralds, X = 0 and X = 6 both cost three. {G}{G}
+                // pays for neither, so only the creature is offered.
+                let (mut state, hydra, _, _) = scene(caster, waiver, 6, 0);
+                let decision = next(&mut state);
+                assert_eq!(
+                    decision,
+                    Decision::ChooseEffectOption {
+                        player: caster,
+                        source: hydra,
+                        option_count: 2,
+                    }
+                );
+                replay_decision(&mut state, decision, |game| {
+                    let pending = game.engine.pending_cast.as_ref().unwrap();
+                    assert_eq!(pending.mode_chosen, Some(0));
+                });
             }
         }
     }
