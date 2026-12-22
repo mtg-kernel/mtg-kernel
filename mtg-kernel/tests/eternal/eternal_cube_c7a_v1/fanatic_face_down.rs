@@ -2,10 +2,10 @@
 //! Metamorph becomes the 2/2 without a name, never the hidden card (CR 707.2, 708.2a).
 
 use super::{
-    act, cast, first_answer, id, next, pool, power_toughness, put, run_until, settle_first,
-    settle_with, zone, P0, P1,
+    act, cast, first_answer, id, keyword, next, pool, power_toughness, put, run_until,
+    settle_first, settle_with, zone, P0, P1,
 };
-use mtg_kernel::card_def::{CardType, CARD_DEFS};
+use mtg_kernel::card_def::{CardType, Keywords, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, CastMode, Decision};
 use mtg_kernel::event::{self, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
@@ -379,6 +379,7 @@ fn the_copy_tells_nothing(build: Build, cards: [&str; 2]) {
             let live = game.state.objects.get(game.metamorph);
             assert_eq!(live.controller, actor);
             assert_eq!(live.v4.lifelink_keyword_counters, 1);
+            assert!(keyword(&game.state, game.metamorph, Keywords::LIFELINK));
             let eternal = game.state.eternal_v1.as_ref().unwrap();
             assert_eq!(eternal.c7a.pending_metamorph_copy, None);
             assert_eq!(eternal.vintage.copies.len(), 1);
@@ -546,17 +547,45 @@ fn an_older_save_of_the_choice_never_gives_the_hidden_card() {
             assert_eq!(resolve(&mut loaded), None);
             assert_nameless(&loaded, game.metamorph);
         }
+        #[cfg(not(feature = "eternal-anonymous-copy-fixtures"))]
+        assert_stopped(&mut loaded, &game.state, game.metamorph);
     }
 }
 
 // ---- Without the nameless form in the catalog --------------------------------------
 
+/// The answer stopped the game in the middle of the trigger. Nothing else has changed since
+/// the question (`asked`): Metamorph is still in the graveyard, the trigger is on the stack
+/// again, and nothing that follows a resolution has run.
+#[cfg(not(feature = "eternal-anonymous-copy-fixtures"))]
+fn assert_stopped(state: &mut GameState, asked: &GameState, metamorph: ObjectId) {
+    use mtg_kernel::engine::UnsupportedMechanic::AnonymousMetamorphOutsideCatalogV1;
+    use mtg_kernel::state::StackItemKind;
+
+    assert_eq!(
+        engine::advance_until_decision(state),
+        Decision::Halted {
+            mechanic: AnonymousMetamorphOutsideCatalogV1,
+            source: metamorph,
+        }
+    );
+    let live = state.objects.get(metamorph);
+    assert_eq!(CARD_DEFS[usize::from(live.card_def)].name, METAMORPH);
+    assert_eq!(live.zone, Zone::Graveyard);
+    assert!(matches!(asked.stack.as_slice(), [trigger]
+        if trigger.kind == StackItemKind::TriggeredAbility));
+    assert_eq!(state.stack, asked.stack);
+
+    let [asked, stopped] = [asked, &*state].map(|game| serde_json::to_value(game).unwrap());
+    let mut changed = Vec::new();
+    compare(String::new(), &asked, &stopped, &mut changed);
+    assert_eq!(changed, ["/engine/halted", "/engine/pending_effect"]);
+}
+
 /// The game stops before the entry, as it does for a Metamorph that is cast.
 #[test]
 #[cfg(not(feature = "eternal-anonymous-copy-fixtures"))]
 fn a_catalog_without_the_nameless_form_stops_before_the_entry() {
-    use mtg_kernel::engine::UnsupportedMechanic::AnonymousMetamorphOutsideCatalogV1;
-
     for (build, cards) in [
         (manifested as Build, MANIFESTED),
         (morphed as Build, MORPHS),
@@ -566,18 +595,10 @@ fn a_catalog_without_the_nameless_form_stops_before_the_entry() {
             let known = differences(&games);
             assert_same_views(&games);
             for game in &mut games {
+                let asked = game.state.clone();
                 let copy = Action::ChooseEffectTarget(Target::Object(game.original));
                 answer(&mut game.state, copy);
-                let live = game.state.objects.get(game.metamorph);
-                assert_eq!(CARD_DEFS[usize::from(live.card_def)].name, METAMORPH);
-                assert_eq!(live.zone, Zone::Graveyard);
-                assert_eq!(
-                    engine::advance_until_decision(&mut game.state),
-                    Decision::Halted {
-                        mechanic: AnonymousMetamorphOutsideCatalogV1,
-                        source: game.metamorph,
-                    }
-                );
+                assert_stopped(&mut game.state, &asked, game.metamorph);
                 let eternal = game.state.eternal_v1.as_ref().unwrap();
                 assert!(eternal.vintage.copies.is_empty());
                 assert_eq!(eternal.c7a.pending_metamorph_copy, None);
