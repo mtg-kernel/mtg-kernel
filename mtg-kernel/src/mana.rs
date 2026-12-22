@@ -3852,6 +3852,56 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1413_an_unpaid_cost_with_academys_green_is_tried_once_more() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::state::Zone;
+        use ManaColor::G;
+        for player in [PlayerId::P0, PlayerId::P1] {
+            // Academy makes two blue, or one green with Yavimaya.
+            let mut state = ready_state_for(player);
+            let [academy, yavimaya, myr, _] = [
+                "Tolarian Academy",
+                "Yavimaya, Cradle of Growth",
+                "Myr Enforcer",
+                "Myr Enforcer",
+            ]
+            .map(|name| put(&mut state, player, name, Zone::Battlefield));
+            let count = |quote: &dyn Fn() -> Option<PaymentPlan>| {
+                let runs = std::cell::Cell::new(0u32);
+                let (plan, work) = with_extra_work(|| {
+                    let counted = || {
+                        runs.set(runs.get() + 1);
+                        quote()
+                    };
+                    or_last_resort(counted, Option::is_some)
+                });
+                (plan.map(|plan| plan.taps), runs.get(), work)
+            };
+            // Both lands must make green, so no generic mana is payable. The
+            // last try takes three steps to find that Academy's second mana
+            // is missing. Its one replay tries both orders of the lands in
+            // five steps, or stops at the first if the total is too large.
+            for (generic, runs, symbol_steps) in [(0, 1, 0), (1, 2, 8), (2, 2, 4)] {
+                let cost = Cost {
+                    pips: &[Pip::Colored(G); 2],
+                    generic,
+                    x_count: 0,
+                };
+                let taps = (generic == 0).then(|| vec![(academy, G), (yavimaya, G)]);
+                let spell = || can_pay_spell(&cost, 0, player, &state, false);
+                let activation = || plan_activation_mana_v1(&cost, 0, player, &state, myr, &[]);
+                let expected = (taps.clone(), runs, (0, symbol_steps));
+                assert_eq!(count(&spell), expected, "spell with {generic} generic");
+                assert_eq!(count(&activation), expected, "ability with {generic}");
+                // The search for a whole spell already tries every order.
+                let whole = || can_pay_combined_spell(&[&cost], 0, player, &state, false);
+                assert_eq!(count(&whole), (taps, 1, (0, 0)), "whole with {generic}");
+            }
+        }
+    }
+
     #[test]
     fn unspent_multi_yield_mana_is_recorded_as_surplus() {
         let mut tower = src(0, &[ManaColor::C]);
