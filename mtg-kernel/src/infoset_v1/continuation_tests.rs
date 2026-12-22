@@ -2856,6 +2856,7 @@ mod monarch_draw {
 /// included (#1691).
 #[cfg(feature = "eternal-fixtures")]
 mod row_hashes {
+    use super::copied_permanent::modes;
     use super::gone_tokens::{game, pass};
     use super::*;
     use crate::eternal_cards_v1::owned_draws_v1::row_hashes::rebuild_v1;
@@ -3229,18 +3230,23 @@ mod row_hashes {
 
     type Game = fn(PlayerId, usize) -> (Vec<Shot>, [Vec<u16>; 2]);
 
-    /// Every position exports, imports and plays on, and no export holds a
-    /// hash from the original game.
+    /// Every position exports, imports and plays on in all versions that know
+    /// it, and no export holds a hash from the original game.
     fn check_shots(play: Game, which: usize) {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (shots, lists) = play(me, which);
             for (name, state, next, other) in shots {
                 let at = format!("{me:?}, {name}");
-                check_views(&state, &lists, &at, next, &[me]);
-                let opponent = &[me.opponent()];
+                let known = modes(&state, &lists, &at);
+                let check = |viewer: PlayerId, next: Next| {
+                    check_exports(&state, &lists, &at, next, |mode, seat| {
+                        seat == viewer && known.iter().any(|(name, _)| *name == mode)
+                    });
+                };
+                check(me, next);
                 match other {
-                    Other::Same => check_views(&state, &lists, &at, next, opponent),
-                    Other::Passes => check_views(&state, &lists, &at, Next::Priority, opponent),
+                    Other::Same => check(me.opponent(), next),
+                    Other::Passes => check(me.opponent(), Next::Priority),
                     Other::Refused => {
                         for (mode, export) in EXPORT_MODES {
                             assert_export_refused(
@@ -3254,7 +3260,7 @@ mod row_hashes {
                 }
                 let hashes = stored_hashes(&state);
                 assert!(!hashes.is_empty(), "{at}");
-                for (mode, export) in EXPORT_MODES {
+                for &(mode, export) in known {
                     for viewer in [PlayerId::P0, PlayerId::P1] {
                         if viewer != me && other == Other::Refused {
                             continue;
@@ -3345,9 +3351,10 @@ mod row_hashes {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (shots, lists) = play(me, which);
             for (name, state, _, other_view) in shots {
+                let known = modes(&state, &lists, name);
                 for seed in 0..=3 {
                     let (other, journal) = renumbered(&state, seed);
-                    for (mode, export) in EXPORT_MODES {
+                    for &(mode, export) in known {
                         for viewer in [PlayerId::P0, PlayerId::P1] {
                             if viewer != me && other_view == Other::Refused {
                                 continue;
@@ -4226,7 +4233,7 @@ mod copied_permanent {
     /// The exports that know what a copy on a permanent is. Version 1 doesn't,
     /// so it refuses every game with the record of one, for both viewers and
     /// always in the same words.
-    fn modes(
+    pub(super) fn modes(
         state: &GameState,
         lists: &[Vec<u16>; 2],
         label: &str,
