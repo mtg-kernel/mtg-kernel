@@ -14,7 +14,7 @@ filter is a substring of its name (several filters are or-ed). A filter can thus
   with that module's child filters (`module::child::`, or the whole name of a test directly in it), and the
   units are formed again. Whole names are never split further.
 
-Units go longest first to the part whose simulated wall time grows least. The simulation is libtest's own
+Units go longest first to minimize the longest part, breaking ties by total work. The simulation is libtest's
 schedule: names in sorted order, each started when one of THREADS test threads frees, timed from
 rust_workspace_lib_seconds.json. The times only balance the parts; they never decide which test runs.
 
@@ -151,7 +151,12 @@ def plan_parts(tests: list[str], count: int, weight: Callable[[str], float],
     walls = [0.0] * count
     for unit_filters, unit_tests in sorted(units, key=lambda unit: (-sum(map(weight, unit[1])), unit[0])):
         trial = [simulated_wall(members[part] + unit_tests, weight, threads) for part in range(count)]
-        target = min(range(count), key=lambda part: (trial[part], part))
+        # A long test sets a floor for the whole run. Among placements that
+        # finish by then, leave room for timing variation by spreading work
+        # across the parts, even those already running a long test.
+        longest = max(walls)
+        target = min(range(count), key=lambda part: (
+            max(longest, trial[part]), sum(map(weight, members[part])), part))
         members[target] += unit_tests
         filters[target] += unit_filters
         walls[target] = trial[target]

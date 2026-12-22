@@ -130,6 +130,15 @@ class PlanTests(unittest.TestCase):
         self.assertEqual(filters, [["z::slow"], [f"a::{index}" for index in range(6)]])
         self.assertEqual(walls, [100.0, 30.0])
 
+    def test_spare_threads_share_work_when_a_long_test_sets_the_finish_time(self):
+        tests = ["z::slow", "a::one", "b::one", "c::one", "d::one"]
+        filters, walls = plan.plan_parts(tests, 2, weights({"z::slow": 10}, 4), threads=2)
+        # Putting all four short tests together would finish that part in
+        # eight seconds but leave the slow test's second thread idle.
+        self.assertEqual(filters[0], ["d::", "z::slow"])
+        self.assertEqual(walls, [10, 8])
+        assert_parts(self, filters, tests)
+
     def test_simulated_wall_follows_name_order_on_each_free_thread(self):
         table = {"a": 10, "b": 1, "c": 1, "d": 5}
         self.assertEqual(plan.simulated_wall(["d", "c", "b", "a"], weights(table), threads=2), 10)
