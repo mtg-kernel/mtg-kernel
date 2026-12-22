@@ -282,10 +282,12 @@ fn check_rules(bytes: &[u8]) -> Result<Status, String> {
         rules.classes.keys().eq(STOP_CLASSES),
         "rules: classes are not the ten classes of a stop",
     )?;
-    ensure(
-        rules.classes["broken_check"] == Treatment::Void,
-        "rules: broken_check is not void",
-    )?;
+    for class in ["panic", "broken_check"] {
+        ensure(
+            rules.classes[class] == Treatment::Void,
+            &format!("rules: {class} is not void"),
+        )?;
+    }
     ensure(
         !rules.name_fields.is_empty() && ascending(&rules.name_fields),
         "rules: name_fields",
@@ -302,13 +304,14 @@ fn check_rules(bytes: &[u8]) -> Result<Status, String> {
             && rules.screen_workers.iter().all(|n| (1..=64).contains(n)),
         "rules: screen_workers",
     )?;
-    for (count, name) in [
-        (rules.screen_count, "screen_count"),
-        (rules.final_count, "final_count"),
+    for (count, bounds, name) in [
+        (rules.repeats, 0..=64, "repeats"),
+        (rules.screen_count, 1..=100_000, "screen_count"),
+        (rules.final_count, 1..=100_000, "final_count"),
     ] {
         ensure(
-            (1..=100_000).contains(&count),
-            &format!("rules: {name} is not 1 to 100,000"),
+            bounds.contains(&count),
+            &format!("rules: {name} is not in {bounds:?}"),
         )?;
     }
     Ok(rules.status)
@@ -1247,6 +1250,7 @@ mod tests {
             ("/approval_sha256", json!(digest), "approval_sha256"),
             ("/classes/natural", json!("stop"), "classes"),
             ("/classes/panic", json!("skip"), "unknown variant"),
+            ("/classes/panic", json!("stop"), "panic"),
             ("/classes/broken_check", json!("stop"), "broken_check"),
             ("/name_fields", json!([]), "name_fields"),
             (
@@ -1262,6 +1266,7 @@ mod tests {
             ("/screen_workers", json!([0, 1]), "screen_workers"),
             ("/screen_workers", json!([1, 65]), "screen_workers"),
             ("/repeats", json!(-1), "invalid value"),
+            ("/repeats", json!(65), "repeats"),
             ("/screen_count", json!(0), "screen_count"),
             ("/screen_count", json!(100_001), "screen_count"),
             ("/final_count", json!(0), "final_count"),
@@ -1342,6 +1347,7 @@ mod tests {
         for (place, new) in [
             ("/screen_workers", json!([1, 64])),
             ("/repeats", json!(0)),
+            ("/repeats", json!(64)),
             ("/screen_count", json!(1)),
             ("/final_count", json!(100_000)),
         ] {
@@ -1452,8 +1458,9 @@ mod tests {
         program.hosted = false;
         program.lock = CubeSeedLockV1::for_test(1000, &[]);
         kit.deal["purpose"] = json!(purpose);
+        // The two need not be the same.
         kit.deal["approvals"] = json!([approval("made up")]);
-        kit.permit["approvals"] = json!([approval("made up")]);
+        kit.permit["approvals"] = json!([approval("also made up")]);
         kit.permit["phase"] = json!("final");
         kit.permit["source_commit"] = json!("0".repeat(40));
         kit.permit["executable_sha256"] = json!(measure(&program.executable).unwrap().1);
@@ -1693,7 +1700,8 @@ mod tests {
         let decks = decode("decks.jsonl", &kit.files["decks.jsonl"]);
         let mut reversed = decks[1]["episode"]["registered"][0]["mainboard"].clone();
         reversed.as_array_mut().unwrap().reverse();
-        // A removed card, which the pool does without.
+        // A removed card, which the pool does without. The made-up card has no ID
+        // either, so this also shows that two names may both have none.
         let list = decode("list.json", &kit.files["list.json"]);
         let mut cards = list["cards"].as_array().unwrap().iter();
         let removed = cards.position(|card| card["name"] == "Glint Hawk").unwrap();
