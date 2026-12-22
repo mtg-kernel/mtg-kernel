@@ -459,10 +459,10 @@ class EvidenceTests(unittest.TestCase):
                 self.assertTrue(groups(other))
                 self.assertFalse(set(groups(other)) & set(pr_lookup.RUST_TEST_GROUPS))
         self.assertIn("    name: Rust tests (${{ matrix.os }})\n", block("rust-tests"))
-        python = block("python-env-build")
-        self.assertIn("    name: Build Python test binaries (${{ matrix.os }})\n", python)
-        self.assertIn("""os: ${{ fromJSON(contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) """
-                      """&& '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}""", python)
+        for suffix, system in (("", "windows-2025"), ("-linux", "ubuntu-24.04")):
+            python = block("python-env-build" + suffix)
+            self.assertIn("    name: Build Python test binaries (${{ matrix.os }})\n", python)
+            self.assertIn(f"        os: [{system}]\n", python)
         self.assertEqual(pr_lookup.PYTHON_BUILD_JOBS, tuple(f"Build Python test binaries ({os_})"
                                                             for os_ in ("ubuntu-24.04", "windows-2025")))
 

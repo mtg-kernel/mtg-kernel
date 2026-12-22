@@ -239,7 +239,8 @@ class RoutingTests(unittest.TestCase):
 
     def test_every_expression_that_reads_a_setting_is_found(self):
         self.assertEqual(sorted(self.expressions), ["detect-changes", "eternal-integration-build", "limited-build",
-                                                    "python-env-build", "python-tests",
+                                                    "python-env-build", "python-env-build-linux",
+                                                    "python-tests", "python-tests-linux",
                                                     "rust-eternal-integration-parts", "rust-limited-groups",
                                                     "rust-test-groups", "rust-tests", "rust-workspace-lib-parts",
                                                     "rust-workspace-lib-parts-linux", "workspace-lib-build",
@@ -1148,7 +1149,7 @@ class MatrixTests(unittest.TestCase):
 
 
 MAC_POOL = ["self-hosted", "Linux", "ARM64", "fleet-mac-linux"]
-MAC_JOBS = ("rust-test-groups", "rust-limited-groups", "python-tests")
+MAC_JOBS = ("rust-test-groups", "rust-limited-groups", "python-tests-linux")
 
 
 class MacRoutingTests(unittest.TestCase):
@@ -1163,7 +1164,7 @@ class MacRoutingTests(unittest.TestCase):
         chosen = {"needs.detect-changes.outputs.mac_groups": '["limited-only", "standard", "python-shard-0"]',
                   "vars.MTG_CI_MAC_GROUPS": '["limited-only", "standard", "python-shard-0"]'}
         for job, group in (("rust-test-groups", "standard"), ("rust-limited-groups", "limited-only"),
-                           ("python-tests", "python-shard-0")):
+                           ("python-tests-linux", "python-shard-0")):
             with self.subTest(job=job):
                 for trusted in (event(), event("push"), event("workflow_dispatch")):
                     self.assertEqual(self.route(job, "ubuntu-24.04", group, **trusted, **chosen), MAC_POOL)
@@ -1225,10 +1226,24 @@ class MacRoutingTests(unittest.TestCase):
         # No Eternal or workspace library row has been cleared for arm64.
         self.assertFalse([group for group in eligible if group.startswith(("eternal", "workspace-lib"))])
 
-    def test_python_shards_carry_their_group_names(self):
-        block = job_block("python-tests", "hosted-fallback")
-        for shard in (0, 1, 2):
-            self.assertIn(f"- {{shard: {shard}, group: python-shard-{shard}}}", block)
+    def test_python_shards_wait_for_their_own_build_and_cover_each_index(self):
+        block = job_block("python-tests", "python-env-build-linux")
+        linux = job_block("python-tests-linux", "trainer-tests")
+        for suffix, shards, count in (("", block, 5), ("-linux", linux, 2)):
+            build = job_block("python-env-build" + suffix, "python-tests" + suffix)
+            self.assertIn(f"    needs: [detect-changes, python-env-build{suffix}]\n", shards)
+            self.assertIn(f"        shard: {list(range(count))}\n", shards)
+            self.assertIn(f"        count: [{count}]\n", shards)
+            alias = "*" if suffix else "&"
+            self.assertIn(f"    steps: {alias}python-build\n", build)
+            self.assertIn(f"    steps: {alias}python-shards\n", shards)
+            self.assertIn(f"    env: {alias}python-binaries\n", shards)
+            self.assertIn("    needs: detect-changes\n", build)
+            self.assertIn("        suffix: ['']" if suffix else "        suffix: [.exe]", build)
+        for shard in (0, 1):
+            self.assertIn(f"- {{shard: {shard}, group: python-shard-{shard}}}", linux)
+        self.assertIn("--shard-index ${{ matrix.shard }} --shard-count ${{ matrix.count }} "
+                      "${{ matrix.os == 'windows-2025' && '--windows-tools' || '' }}", block)
         # An arm64 runner builds its own binaries instead of the shared x86-64 ones.
         self.assertIn("if: runner.arch == 'ARM64'", block)
         self.assertEqual(block.count("if: runner.arch != 'ARM64'"), 2)

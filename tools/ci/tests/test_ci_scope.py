@@ -52,7 +52,7 @@ class TableTests(unittest.TestCase):
                     "workspace-lib-inventory", "workspace-lib-build-linux", "rust-workspace-lib-parts-linux",
                     "workspace-lib-inventory-linux"):
             self.assertIn("needs.detect-changes.outputs.checks == 'all'", jobs[job]["if"])
-        for job in ("python-env-build", "python-tests"):
+        for job in ("python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"):
             self.assertIn("""contains(fromJSON('["all", "python"]'), needs.detect-changes.outputs.checks)""", jobs[job]["if"])
         for job in ("limited-build", "rust-limited-groups"):
             self.assertIn("""contains(fromJSON('["all", "rules-limited"]'), needs.detect-changes.outputs.checks)""", jobs[job]["if"])
@@ -239,7 +239,7 @@ RUST_SET = {"rust-quality", "rust-test-groups", "limited-build", "rust-limited-g
             "eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory",
             "workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory",
             "workspace-lib-build-linux", "rust-workspace-lib-parts-linux", "workspace-lib-inventory-linux"}
-PYTHON_SET = {"python-env-build", "python-tests"}
+PYTHON_SET = {"python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"}
 # The workspace library jobs (build once, parts, inventory): in the pull request set they run Linux and
 # Windows, which is all their rows, and the complement does not run them.
 LIBRARY_SET = {job for job in RUST_SET if "workspace-lib" in job}
@@ -288,9 +288,9 @@ def coverage(scheduled):
 
 
 class CoverageModelTests(unittest.TestCase):
-    def test_the_workspace_library_jobs_have_all_their_rows_in_the_pull_request_set(self):
+    def test_library_and_python_jobs_have_all_their_rows_in_the_pull_request_set(self):
         text = WORKFLOW.read_text(encoding="utf-8")
-        for job in sorted(LIBRARY_SET):
+        for job in sorted(LIBRARY_SET | PYTHON_SET):
             block = text[text.index(f"\n  {job}:\n"):]
             block = block[:block.index("\n    steps:")]
             with self.subTest(job=job):
@@ -301,16 +301,6 @@ class CoverageModelTests(unittest.TestCase):
                 else:
                     self.assertIn("os: [windows-2025]", block)
                     self.assertIn("needs.detect-changes.outputs.scope != 'windows-complement'", block)
-
-    def test_the_python_jobs_have_the_same_rows_in_the_pull_request_and_full_sets(self):
-        text = WORKFLOW.read_text(encoding="utf-8")
-        for job in sorted(PYTHON_SET):
-            block = text[text.index(f"\n  {job}:\n"):]
-            block = block[:block.index("\n    steps:\n")]
-            with self.subTest(job=job):
-                self.assertIn("""os: ${{ fromJSON(contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) """
-                              """&& '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}""", block)
-                self.assertNotIn("exclude: ${{", block)
 
 
 class Classifier:
@@ -561,7 +551,7 @@ class ViewerScopeTests(unittest.TestCase):
         self.assertEqual(new.scheduled("workflow_dispatch", pr_paths=WEBSITE), full)
         self.assertEqual(new.scheduled("workflow_dispatch", input_scope="viewer"), full)   # not a dispatch scope
         self.assertEqual(new.scheduled("workflow_dispatch", input_scope="python"),
-                         {("python-env-build", "full"), ("python-tests", "full")})
+                         {(job, "full") for job in PYTHON_SET})
         # The complement: no lint (Linux only) and no workspace library jobs (the pull request set ran all
         # their rows).
         self.assertEqual({job for job, _ in new.scheduled("workflow_dispatch", pr_paths=["mtg-kernel/src/engine.rs"])},
@@ -794,7 +784,7 @@ R = frozenset({"rust-quality", "rust-test-groups", "limited-build", "rust-limite
                "eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory",
                "workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory",
                "workspace-lib-build-linux", "rust-workspace-lib-parts-linux", "workspace-lib-inventory-linux"})
-P = frozenset({"python-env-build", "python-tests"})
+P = frozenset({"python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"})
 NONE = frozenset()
 WEBSITE_SCHEDULES = [
     # (name, other files, jobs now, base jobs for website plus the other files)

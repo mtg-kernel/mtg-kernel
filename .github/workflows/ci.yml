@@ -2725,14 +2725,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Windows is in every set that runs Python, so this include always
-        # matches a combination instead of adding one.
-        os: ${{ fromJSON(contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) && '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}
-        include:
-          - {os: windows-2025, suffix: .exe}
+        os: [windows-2025]
+        suffix: [.exe]
     # Hosted runners only: the shards on any runner download the result.
     runs-on: ${{ matrix.os }}
-    steps:
+    steps: &python-build
       - name: Use Git Bash for bash steps on Windows
         if: runner.os == 'Windows'
         shell: cmd
@@ -2822,26 +2819,17 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Windows runs the suite about twice as slowly, so it gets one more
-        # shard to finish alongside the Ubuntu shards. Windows-only group
-        # sets run no Linux shard.
-        os: ${{ fromJSON(contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) && '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}
-        shard: [0, 1, 2]
-        exclude:
-          - {os: ubuntu-24.04, shard: 2}
-        # Group names for MTG_CI_MAC_GROUPS, as in the Rust jobs.
-        include:
-          - {shard: 0, group: python-shard-0}
-          - {shard: 1, group: python-shard-1}
-          - {shard: 2, group: python-shard-2}
+        os: [windows-2025]
+        shard: [0, 1, 2, 3, 4]
+        count: [5]
     # Fork pull requests stay hosted; trusted Windows jobs follow the same
     # routing variable as the Rust groups, hosted by default.
-    runs-on: ${{ matrix.os == 'windows-2025' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, '[') && endsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, ']') && format('["{0}"]', join(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), '", "')) == vars.MTG_CI_SELF_HOSTED_ACTORS && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.actor) && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.triggering_actor) && fromJSON(inputs.windows_runner || vars.MTG_CI_WINDOWS_RUNNER || '"windows-2025"') || matrix.os == 'ubuntu-24.04' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, '[') && endsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, ']') && format('["{0}"]', join(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), '", "')) == vars.MTG_CI_SELF_HOSTED_ACTORS && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.actor) && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.triggering_actor) && contains(fromJSON(needs.detect-changes.outputs.mac_groups || '[]'), matrix.group) && contains(fromJSON(vars.MTG_CI_MAC_GROUPS || '[]'), matrix.group) && fromJSON('["self-hosted", "Linux", "ARM64", "fleet-mac-linux"]') || matrix.os }}
-    env:
+    runs-on: ${{ matrix.os == 'windows-2025' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, '[') && endsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, ']') && format('["{0}"]', join(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), '", "')) == vars.MTG_CI_SELF_HOSTED_ACTORS && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.actor) && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.triggering_actor) && fromJSON(inputs.windows_runner || vars.MTG_CI_WINDOWS_RUNNER || '"windows-2025"') || matrix.os }}
+    env: &python-binaries
       MTG_KERNEL_RL_ENV_BIN: ${{ github.workspace }}/target/release/kernel_rl_env${{ matrix.os == 'windows-2025' && '.exe' || '' }}
       MTG_KERNEL_AGENT_BRIDGE_V1_BIN: ${{ github.workspace }}/target/release/agent_bridge_v1${{ matrix.os == 'windows-2025' && '.exe' || '' }}
       MTG_KERNEL_PAPER_TRAINER_BIN: ${{ github.workspace }}/target/release/native_expanded_training_run_v1${{ matrix.os == 'windows-2025' && '.exe' || '' }}
-    steps:
+    steps: &python-shards
       - name: Use Git Bash for bash steps on Windows
         if: runner.os == 'Windows'
         shell: cmd
@@ -2921,8 +2909,7 @@ jobs:
         if: matrix.shard == 0
         run: uv run --no-sync python python/tools/generate_pauper_manifests.py --check --repo-root .
 
-      # Shard 0 keeps the W5 suite, the longest of these. The others run on the
-      # shard with the least work: 2 on Windows, 1 on Linux, which has two shards.
+      # Keep these placements in sync with --windows-tools in the shard runner.
       # Offline RunPod lease tools: bounded fakes, no provider, network or subprocess call.
       - name: Lease guard tests
         if: matrix.shard == 1 && runner.os == 'Linux'
@@ -3007,7 +2994,45 @@ jobs:
         run: uv run --no-sync python python/tools/generate_agent_bridge_goldens.py --check --repo-root .
 
       - name: Run Python test shard against the real Rust environment
-        run: uv run --no-sync python python/tools/run_python_test_shard.py --shard-index ${{ matrix.shard }} --shard-count ${{ matrix.os == 'windows-2025' && 3 || 2 }}
+        run: uv run --no-sync python python/tools/run_python_test_shard.py --shard-index ${{ matrix.shard }} --shard-count ${{ matrix.count }} ${{ matrix.os == 'windows-2025' && '--windows-tools' || '' }}
+
+  # The Linux shards can start as soon as their own binaries are ready.
+  python-env-build-linux:
+    name: Build Python test binaries (${{ matrix.os }})
+    needs: detect-changes
+    if: needs.detect-changes.outputs.python_relevant == 'true' && contains(fromJSON('["pr", "full"]'), needs.detect-changes.outputs.scope) && contains(fromJSON('["all", "python"]'), needs.detect-changes.outputs.checks)
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        suffix: ['']
+    runs-on: ${{ matrix.os }}
+    steps: *python-build
+
+  python-tests-linux:
+    name: Python tests (${{ matrix.os }}, shard ${{ matrix.shard }})
+    needs: [detect-changes, python-env-build-linux]
+    if: needs.detect-changes.outputs.python_relevant == 'true' && contains(fromJSON('["pr", "full"]'), needs.detect-changes.outputs.scope) && contains(fromJSON('["all", "python"]'), needs.detect-changes.outputs.checks)
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04]
+        shard: [0, 1]
+        count: [2]
+        include:
+          - {shard: 0, group: python-shard-0}
+          - {shard: 1, group: python-shard-1}
+    runs-on: ${{ matrix.os == 'ubuntu-24.04' && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) && startsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, '[') && endsWith(vars.MTG_CI_SELF_HOSTED_ACTORS, ']') && format('["{0}"]', join(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), '", "')) == vars.MTG_CI_SELF_HOSTED_ACTORS && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.actor) && contains(fromJSON(vars.MTG_CI_SELF_HOSTED_ACTORS), github.triggering_actor) && contains(fromJSON(needs.detect-changes.outputs.mac_groups || '[]'), matrix.group) && contains(fromJSON(vars.MTG_CI_MAC_GROUPS || '[]'), matrix.group) && fromJSON('["self-hosted", "Linux", "ARM64", "fleet-mac-linux"]') || matrix.os }}
+    env: *python-binaries
+    steps: *python-shards
 
   # The trainer scope's tests (tools/ci/ci_scope.py TRAINER_FILTERS): the
   # library tests of the trainer and learner modules and of what feeds a
@@ -3164,7 +3189,7 @@ jobs:
   # line run that branch's own ci.yml, which carries its own copy.
   post-merge-report:
     name: Report a red post-merge run
-    needs: [detect-changes, rust-quality, rust-test-groups, limited-build, rust-limited-groups, eternal-integration-build, rust-eternal-integration-parts, eternal-integration-inventory, workspace-lib-build, rust-workspace-lib-parts, workspace-lib-inventory, workspace-lib-build-linux, rust-workspace-lib-parts-linux, workspace-lib-inventory-linux, rust-tests, python-env-build, python-tests]
+    needs: [detect-changes, rust-quality, rust-test-groups, limited-build, rust-limited-groups, eternal-integration-build, rust-eternal-integration-parts, eternal-integration-inventory, workspace-lib-build, rust-workspace-lib-parts, workspace-lib-inventory, workspace-lib-build-linux, rust-workspace-lib-parts-linux, workspace-lib-inventory-linux, rust-tests, python-env-build, python-tests, python-env-build-linux, python-tests-linux]
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) && needs.detect-changes.outputs.scope != 'draft' && (github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.windows_runner == '' && inputs.scope == '')) && (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/heads/release/'))
     runs-on: ubuntu-24.04
     timeout-minutes: 10
