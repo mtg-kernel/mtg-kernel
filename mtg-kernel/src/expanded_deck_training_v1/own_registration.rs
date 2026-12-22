@@ -124,6 +124,7 @@ const OWN_REGISTRATION_DECK_SIZE_REFUSAL_V1: &str =
 
 fn collect(
     policy: &mut OwnRegistrationPlayPolicyV1,
+    opponents: &mut OpponentCacheV1,
     episode: &ExpandedEpisodeV1,
     config_sha256: &str,
     optimizer_sha256: &str,
@@ -140,8 +141,9 @@ fn collect(
     let mut opponent = episode
         .opponent
         .as_ref()
-        .map(|source| load_expanded_inference_bound_v1(source, policy.training_math_v1()))
-        .transpose()?;
+        .map(|source| opponents.load(source))
+        .transpose()?
+        .map(|loaded| (&mut loaded.policy, &loaded.behavior.identity));
     if let Some((net, _)) = &opponent {
         ensure(
             net.feature_identity_v1() == policy.feature_identity_v1()
@@ -178,7 +180,7 @@ fn collect(
                     mode,
                     projection_enabled,
                     episode: episode.clone(),
-                    opponent: opponent.map(|(_, identity)| identity),
+                    opponent: opponent.map(|(_, identity)| identity.clone()),
                     configuration_sha256: configs.each_ref().map(|c| hex(&c.mainboard_sha256_v1())),
                     decisions,
                     auxiliary,
@@ -289,6 +291,12 @@ pub(super) fn learner_groups(
 
 /// Indexed deterministic collection from private model/RNG forks. A failure
 /// cancels new dispatch and every started worker is joined before returning.
+///
+/// `verified_opponents` are the sources whose files the caller checked at its
+/// collection boundary (`verify_collection_opponent_sources_v1`). The process
+/// opponent cache loads each from disk once and, while it holds it, serves it
+/// from memory to later games of this call and of later calls. Any other
+/// opponent loads from its files, with every check, in each call.
 #[allow(
     clippy::too_many_arguments,
     reason = "explicit collection identity and placement contract"
@@ -296,6 +304,7 @@ pub(super) fn learner_groups(
 pub(super) fn collect_parallel(
     policy: &OwnRegistrationPlayPolicyV1,
     episodes: &[ExpandedEpisodeV1],
+    verified_opponents: &[ExpandedModelSourceV1],
     config_sha256: &str,
     optimizer_sha256: &str,
     mode: RegistrationModeV1,
@@ -336,14 +345,16 @@ pub(super) fn collect_parallel(
                 .name(format!("registration-collector-{worker}"))
                 .stack_size(16 * 1024 * 1024)
                 .spawn_scoped(scope, move || {
+                    let mut opponents = OpponentCacheV1::for_collection(verified_opponents.to_vec())
+                        .with_training_math_v1(policy.training_math_v1());
                     let mut results = Vec::new();
                     while !cancelled.load(Ordering::Acquire) {
                         let index = next.fetch_add(1, Ordering::Relaxed);
                         let Some(episode) = episodes.get(index) else { break; };
                         if cancelled.load(Ordering::Acquire) { break; }
                         match catch_unwind(AssertUnwindSafe(|| collect(
-                            &mut policy, episode, config_sha256, optimizer_sha256, mode,
-                            projection_enabled,
+                            &mut policy, &mut opponents, episode, config_sha256, optimizer_sha256,
+                            mode, projection_enabled,
                         ))) {
                             Ok(Ok(trajectory)) => results.push((index, trajectory)),
                             outcome => {
@@ -405,6 +416,10 @@ pub(super) fn collect_parallel(
 mod tests {
     use super::*;
     use crate::native_policy_value_net_v1::own_registration::RegistrationInputWeightsV1;
+    use crate::sideboard_play_policy_v1::{
+        FreshFeatureIdentityV1, FRESH_FEATURE_IDENTITY_V3, FRESH_FEATURE_IDENTITY_V4,
+    };
+    use crate::test_temp_dir_v1::TempTestDir;
 
     fn deck(name: &str) -> ExpandedDeckListV1 {
         let registered =
@@ -767,6 +782,7 @@ mod tests {
         let error = match collect_parallel(
             &policy,
             &[invalid],
+            &[],
             "config",
             "optimizer",
             RegistrationModeV1::Own,
@@ -777,6 +793,205 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.contains("search opponent"));
+    }
+
+    fn learner(math: TrainingMathV1) -> OwnRegistrationPlayPolicyV1 {
+        let mut base = FrozenPlayPolicyV1::training_fixture_v4();
+        base.set_training_math_v1(math);
+        OwnRegistrationPlayPolicyV1::new(
+            base,
+            RegistrationInputWeightsV1::zero(),
+            RegistrationModeV1::Own,
+        )
+        .unwrap()
+    }
+
+    /// A generated source under `root`, without a checkpoint.
+    fn generated_import(root: &Path, identity: FreshFeatureIdentityV1) -> ExpandedModelSourceV1 {
+        let source = fresh_initialization_source::write_synthetic_fresh_source_v1(
+            &root.join("source"),
+            identity,
+        );
+        ExpandedModelSourceV1 {
+            play_import: publish_json(root, "descriptor.json", &source).unwrap(),
+            feature_transfer: FrozenPlayObservationTransferV3 {
+                expected_feature_contract_digest: identity.feature_contract_digest.into(),
+                expected_feature_encoding_digest: identity.feature_encoding_digest.into(),
+            },
+            checkpoint: None,
+            s_learner: None,
+            w_learner: None,
+        }
+    }
+
+    /// Two V4 opponents under `root`, each with its own weights and
+    /// checkpoint file.
+    fn generated_opponents(root: &Path) -> Vec<ExpandedModelSourceV1> {
+        let import = generated_import(root, FRESH_FEATURE_IDENTITY_V4);
+        pool_fixture_v1::write_members_v1(&root.join("pool"), &import, 2)
+            .unwrap()
+            .into_iter()
+            .map(|member| member.source)
+            .collect()
+    }
+
+    fn game(id: &str, learner_seat: u8, opponent: &ExpandedModelSourceV1) -> ExpandedEpisodeV1 {
+        ExpandedEpisodeV1 {
+            opponent: Some(opponent.clone()),
+            ..episode(id, learner_seat)
+        }
+    }
+
+    /// The serialized trajectories of `episodes`, in order, collected as the
+    /// evaluator does: `wave` games per call, on up to `workers` threads.
+    fn collected(
+        policy: &OwnRegistrationPlayPolicyV1,
+        episodes: &[ExpandedEpisodeV1],
+        verified_opponents: &[ExpandedModelSourceV1],
+        wave: usize,
+        workers: usize,
+    ) -> Result<Vec<Vec<u8>>, String> {
+        let mut rows = Vec::new();
+        for batch in episodes.chunks(wave) {
+            let trajectories = collect_parallel(
+                policy,
+                batch,
+                verified_opponents,
+                "config",
+                "optimizer",
+                RegistrationModeV1::Own,
+                true,
+                workers,
+            )?;
+            for trajectory in &trajectories {
+                rows.push(serde_json::to_vec(trajectory).map_err(err)?);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Runs `body` on a 64 MiB thread, whose load counters are its own:
+    /// unoptimized loaders keep several policies in a frame.
+    fn on_large_stack(body: fn()) {
+        let run = std::thread::Builder::new()
+            .stack_size(64 << 20)
+            .spawn(body)
+            .unwrap();
+        if let Err(payload) = run.join() {
+            std::panic::resume_unwind(payload);
+        }
+    }
+
+    /// Four games alternate between two opponents, each in both seats. Each
+    /// opponent is loaded once, no later game reads its files, and every
+    /// trajectory has the bytes of a game with a freshly loaded opponent.
+    #[test]
+    fn alternating_opponents_load_once_and_play_as_freshly_loaded() {
+        on_large_stack(|| {
+            let dir = TempTestDir::new_v1("registration-opponent-reuse");
+            let opponents = generated_opponents(&dir);
+            let policy = learner(TrainingMathV1::PlatformLibm);
+            let episodes = [(0, 0), (0, 1), (1, 0), (1, 1)].map(|(seat, opponent)| {
+                game(
+                    &format!("seat-{seat}-opponent-{opponent}"),
+                    seat,
+                    &opponents[opponent],
+                )
+            });
+            // Opponents the caller did not verify load in full for every call.
+            let fresh = collected(&policy, &episodes, &[], 1, 1).unwrap();
+
+            // Waves of one game, on this thread so that its counters see every
+            // load. The loaded-source cache would serve a repeated decode.
+            let verified = verify_collection_opponent_sources_v1(&episodes).unwrap();
+            assert_eq!(verified, opponents);
+            let decodes = &opponent_cache_diagnostics_v1::counters_v1()
+                .checkpoint_decodes
+                .decodes;
+            let before = decodes.get();
+            loaded_source_cache_v1::bypassed_for_test_v1(|| {
+                for (episode, fresh) in episodes.iter().zip(&fresh) {
+                    let trajectory = collect(
+                        &mut policy.fork_for_collection().unwrap(),
+                        &mut OpponentCacheV1::for_collection(verified.clone()),
+                        episode,
+                        "config",
+                        "optimizer",
+                        RegistrationModeV1::Own,
+                        true,
+                    )
+                    .unwrap();
+                    assert!(serde_json::to_vec(&trajectory).unwrap() == *fresh);
+                }
+            });
+            assert_eq!(decodes.get() - before, 2, "one load for each opponent");
+
+            // One game per call, one worker reusing its policies, two workers.
+            fs::remove_dir_all(dir.path()).unwrap();
+            for (wave, workers) in [(1, 1), (4, 1), (4, 2)] {
+                let reused = collected(&policy, &episodes, &verified, wave, workers).unwrap();
+                assert!(reused == fresh, "{wave} games per call, {workers} workers");
+            }
+        });
+    }
+
+    /// The boundary check refuses a file that changed after its opponent was
+    /// loaded, and a caller without that check never gets the held policy.
+    #[test]
+    fn a_changed_opponent_file_is_refused_at_the_next_collection_boundary() {
+        on_large_stack(|| {
+            let dir = TempTestDir::new_v1("registration-opponent-change");
+            let opponent = &generated_opponents(&dir)[0];
+            let policy = learner(TrainingMathV1::PlatformLibm);
+            let episodes = [game("changed", 0, opponent)];
+            let verified = verify_collection_opponent_sources_v1(&episodes).unwrap();
+            collected(&policy, &episodes, &verified, 1, 1).unwrap();
+
+            let checkpoint = &opponent.checkpoint.as_ref().unwrap().path;
+            let mut bytes = fs::read(checkpoint).unwrap();
+            *bytes.last_mut().unwrap() ^= 1;
+            fs::write(checkpoint, bytes).unwrap();
+            assert_eq!(
+                verify_collection_opponent_sources_v1(&episodes).unwrap_err(),
+                "input file SHA differs"
+            );
+            assert_eq!(
+                collected(&policy, &episodes, &[], 1, 1).unwrap_err(),
+                "registration collector 0, episode 0 changed: input file SHA differs"
+            );
+        });
+    }
+
+    /// The training math is bound and the feature identity checked for an
+    /// opponent the process cache already holds, as for a full load.
+    #[test]
+    fn a_reused_opponent_keeps_the_math_and_feature_identity_refusals() {
+        on_large_stack(|| {
+            let dir = TempTestDir::new_v1("registration-opponent-refusals");
+            let v4 = &generated_opponents(&dir)[0];
+            let v3 = &generated_import(&dir.join("v3"), FRESH_FEATURE_IDENTITY_V3);
+            let platform = learner(TrainingMathV1::PlatformLibm);
+            let portable = learner(TrainingMathV1::PortableV1);
+            let math = [game("math", 0, v4)];
+            let verified = verify_collection_opponent_sources_v1(&math).unwrap();
+            collected(&platform, &math, &verified, 1, 1).unwrap();
+            let error = collected(&portable, &math, &verified, 1, 1).unwrap_err();
+            assert!(
+                error.ends_with("opponent checkpoint training math differs from the command's"),
+                "{error}"
+            );
+            let features = [game("features", 0, v3)];
+            let verified = verify_collection_opponent_sources_v1(&features).unwrap();
+            for _ in 0..2 {
+                let error = collected(&platform, &features, &verified, 1, 1).unwrap_err();
+                assert!(
+                    error.ends_with(
+                        "registration collection requires the same exact V4 opponent feature identity"
+                    ),
+                    "{error}"
+                );
+            }
+        });
     }
 
     #[test]
@@ -794,6 +1009,7 @@ mod tests {
         let error = match collect_parallel(
             &policy,
             &[bounded],
+            &[],
             "config",
             "optimizer",
             RegistrationModeV1::Own,
@@ -831,6 +1047,7 @@ mod tests {
         let serial = collect_parallel(
             &policy,
             &episodes,
+            &[],
             "config",
             "optimizer",
             RegistrationModeV1::Own,
@@ -841,6 +1058,7 @@ mod tests {
         let parallel = collect_parallel(
             &policy,
             &episodes,
+            &[],
             "config",
             "optimizer",
             RegistrationModeV1::Own,

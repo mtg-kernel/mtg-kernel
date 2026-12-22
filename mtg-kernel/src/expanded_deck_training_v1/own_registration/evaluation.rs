@@ -64,18 +64,25 @@ pub fn run(command: Command) -> Result<Value, String> {
     let started = std::time::Instant::now();
     let mut games = Vec::with_capacity(episodes.len());
     let mut totals = [0usize; 3];
+    // The panel is one collection: each distinct opponent's files are checked
+    // once here, and every wave reuses the opponents loaded from them.
+    let opponents = verify_collection_opponent_sources_v1(&episodes);
     // Bound retained tensor memory to one worker-sized wave. Every wave uses
     // the same frozen weights, and publication follows the input schedule.
     for (wave, batch) in episodes.chunks(command.collector_workers).enumerate() {
-        let trajectories = match collect_parallel(
-            &policy,
-            batch,
-            &evaluation_sha256,
-            optimizer_sha256,
-            mode,
-            projection_enabled,
-            command.collector_workers,
-        ) {
+        let collected = opponents.clone().and_then(|opponents| {
+            collect_parallel(
+                &policy,
+                batch,
+                &opponents,
+                &evaluation_sha256,
+                optimizer_sha256,
+                mode,
+                projection_enabled,
+                command.collector_workers,
+            )
+        });
+        let trajectories = match collected {
             Ok(rows) => rows,
             Err(error) => {
                 publish_json(
