@@ -395,3 +395,101 @@ fn issue1413_voidwalker_reaches_two_single_growths_past_many_double_ones() {
         }
     }
 }
+
+#[test]
+fn issue1415_academy_pays_the_last_two_blue_of_128_replicates() {
+    for actor in [P0, P1] {
+        // The lands besides the floating mana, the artifacts, and how many
+        // replicates the player can pay.
+        for (lands, artifacts, most) in [
+            (&["Tolarian Academy"][..], 2, 128),
+            (&["Tolarian Academy"][..], 1, 127),
+            (&["Island", "Island"][..], 0, 128),
+        ] {
+            let mut state = game(actor);
+            let lands = lands
+                .iter()
+                .map(|name| put(&mut state, actor, name, Zone::Battlefield))
+                .collect::<Vec<_>>();
+            for _ in 0..artifacts {
+                put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+            }
+            let stream = put(&mut state, actor, "Stream of Thought", Zone::Hand);
+            let printed = &CARD_DEFS[usize::from(state.objects.get(stream).card_def)].cost;
+            let replicate =
+                mtg_kernel::eternal_cards_v1::replicate_cost("Stream of Thought").unwrap();
+            let floating = [0, 255, 255, 0, 0, 1];
+            state.players[actor.index()].mana_pool = floating;
+            from_priority(state, actor, |game, start| {
+                let quote = |count| {
+                    let mut costs = vec![printed];
+                    costs.extend(std::iter::repeat_n(&replicate, count));
+                    mana::can_pay_combined_spell(&costs, 0, actor, game, false)
+                };
+                // 128 replicates cost 257 blue and 256 generic mana. The
+                // pool covers all but two blue.
+                let whole_pool = (most == 128).then(|| mana::PaymentPlan {
+                    taps: lands.iter().map(|&land| (land, U)).collect(),
+                    extra_spent: if artifacts == 2 {
+                        vec![(lands[0], 1)]
+                    } else {
+                        vec![]
+                    },
+                    pool_used: floating,
+                    ..Default::default()
+                });
+                assert_eq!(quote(128), whole_pool);
+                assert_eq!(quote(129), None);
+                assert_eq!(
+                    quote(127),
+                    Some(mana::PaymentPlan {
+                        pool_used: [0, 255, 253, 0, 0, 1],
+                        ..Default::default()
+                    })
+                );
+
+                cast(game, stream, &[Target::Player(actor.opponent())]);
+                assert_eq!(
+                    next(game),
+                    Decision::ChooseEffectOption {
+                        player: actor,
+                        source: stream,
+                        option_count: most + 1,
+                    }
+                );
+                reject_tap(game, Action::ChooseEffectOption(most + 1));
+                for (count, spent, left) in [(127, 509, 2), (128, 513, 0)] {
+                    if count > most {
+                        continue;
+                    }
+                    let mut played = game.clone();
+                    let mut loaded = reload_mana_game(game);
+                    for branch in [&mut played, &mut loaded] {
+                        act(branch, Action::ChooseEffectOption(count));
+                        check_cast(branch, stream, spent);
+                        let mut events = Vec::new();
+                        if count == 128 {
+                            for &land in &lands {
+                                events.extend([
+                                    CommittedEvent::Tap { object: land },
+                                    CommittedEvent::ManaAdded {
+                                        player: actor,
+                                        colors: vec![U; 2 / lands.len()],
+                                    },
+                                ]);
+                            }
+                        }
+                        assert_eq!(payment_events(branch, start), events);
+                        for &land in &lands {
+                            assert_eq!(branch.objects.get(land).tapped, count == 128);
+                        }
+                        let paid = &branch.players[actor.index()];
+                        assert_eq!(paid.mana_pool, [0, 0, left, 0, 0, 0]);
+                        assert!(paid.restricted_mana_pool.0.is_empty());
+                    }
+                    assert_eq!(played, loaded);
+                }
+            });
+        }
+    }
+}
