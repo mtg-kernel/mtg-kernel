@@ -1218,3 +1218,49 @@ fn issue1411_companion_never_counts_a_treasure_that_already_left() {
         }
     }
 }
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1413_known_limitation_march_never_skips_a_land_that_fills_the_pool() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let march = put(&mut state, actor, "March of Otherworldly Light", Zone::Hand);
+        let library = put(
+            &mut state,
+            actor.opponent(),
+            "Sylvan Library",
+            Zone::Battlefield,
+        );
+        let plains = [128, 64, 64, 64].map(|growths| {
+            let land = put(&mut state, actor, "Plains", Zone::Battlefield);
+            for _ in 0..growths {
+                let growth = put(&mut state, actor, "Wild Growth", Zone::Battlefield);
+                state.objects.get_mut(growth).v4.attached_to =
+                    Some(mtg_kernel::state::ObjectLinkV4 {
+                        object: land,
+                        zone_change_count: 0,
+                    });
+                state.objects.get_mut(land).attachments.push(growth);
+            }
+            land
+        });
+        let offers_library = |game: &mut GameState| {
+            act(game, Action::CastSpell(march));
+            match next(game) {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    legal_targets.contains(&Target::Object(library))
+                }
+                other => panic!("expected March's targets, got {other:?}"),
+            }
+        };
+        // Library needs X to be two, so three mana. The first Plains and any
+        // two others add 256 green. The last three would fit, but a spell
+        // with so many values of X never tries that.
+        from_priority(state.clone(), actor, |game, _| {
+            assert!(!offers_library(game));
+        });
+        // The usual search finds those three once the first one is tapped.
+        state.objects.get_mut(plains[0]).tapped = true;
+        from_priority(state, actor, |game, _| assert!(offers_library(game)));
+    }
+}

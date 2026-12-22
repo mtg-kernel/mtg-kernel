@@ -495,6 +495,32 @@ mod last_resort {
         static WORK: Cell<Option<Work>> = const { Cell::new(None) };
     }
 
+    #[cfg(test)]
+    thread_local! {
+        /// All work of this thread, whatever limit it was under: symbol steps
+        /// of the usual search, payer sets, symbol steps of the last tries.
+        static DONE: Cell<[u32; 3]> = const { Cell::new([0; 3]) };
+    }
+
+    /// What `quote` finds, and the work it did, as `DONE` lists it.
+    #[cfg(test)]
+    pub(crate) fn count_work<T>(quote: impl FnOnce() -> T) -> (T, [u32; 3]) {
+        let before = DONE.get();
+        let found = quote();
+        let after = DONE.get();
+        (found, std::array::from_fn(|i| after[i] - before[i]))
+    }
+
+    /// Counts one piece of work for the tests.
+    fn note(_kind: usize) {
+        #[cfg(test)]
+        {
+            let mut done = DONE.get();
+            done[_kind] += 1;
+            DONE.set(done);
+        }
+    }
+
     /// Goes back to the attempt before this one.
     struct EndAttempt(Option<Attempt>);
 
@@ -569,18 +595,23 @@ mod last_resort {
 
     /// Whether the symbol search may go on. Only the last try is limited.
     pub(super) fn take_symbol_step() -> bool {
-        !trying() || take(|work| &mut work.symbol_steps, MAX_SYMBOL_STEPS)
+        if !trying() {
+            note(0);
+            return true;
+        }
+        let allowed = take(|work| &mut work.symbol_steps, MAX_SYMBOL_STEPS);
+        if allowed {
+            note(2);
+        }
+        allowed
     }
 
     pub(super) fn take_payer_set() -> bool {
-        take(|work| &mut work.payer_sets, MAX_PAYER_SETS)
-    }
-
-    /// Payer sets and symbol steps used so far under a shared limit.
-    #[cfg(test)]
-    pub(super) fn used() -> (u32, u32) {
-        WORK.get()
-            .map_or((0, 0), |work| (work.payer_sets, work.symbol_steps))
+        let allowed = take(|work| &mut work.payer_sets, MAX_PAYER_SETS);
+        if allowed {
+            note(1);
+        }
+        allowed
     }
 
     fn take(count: fn(&mut Work) -> &mut u32, limit: u32) -> bool {
@@ -626,6 +657,8 @@ mod last_resort {
     }
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(crate) use last_resort::count_work;
 pub(crate) use last_resort::{or_last_resort, share_limit, without_last_resort};
 
 /// Whether tapping everything could give `player` more mana than one color
@@ -3834,9 +3867,8 @@ mod tests {
     /// last resort used.
     #[cfg(feature = "eternal-fixtures")]
     fn with_extra_work<T>(quote: impl FnOnce() -> T) -> (T, (u32, u32)) {
-        let _limit = share_limit();
-        let found = quote();
-        (found, last_resort::used())
+        let (found, [_, payer_sets, symbol_steps]) = count_work(quote);
+        (found, (payer_sets, symbol_steps))
     }
 
     #[cfg(feature = "eternal-fixtures")]
@@ -4035,6 +4067,97 @@ mod tests {
                 let whole = || can_pay_combined_spell(&[&cost], 0, player, &state, false);
                 assert_eq!(count(&whole), (taps, 1, (0, 0)), "whole with {generic}");
             }
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1413_an_impossible_total_or_color_is_refused_at_once() {
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::state::{ObjectLinkV4, Zone};
+        use ManaColor::{G, U};
+        const BLUE: &[Pip] = &[Pip::Colored(U); 21];
+        for player in [PlayerId::P0, PlayerId::P1] {
+            for islands in [6u8, 18] {
+                let count = usize::from(islands);
+                let steps = u32::from(islands);
+                // Academy makes three blue and one green for each Wild Growth.
+                // With 254 Growths there is room for one more green, and with
+                // 256 there is never room.
+                for (growths, blue, generic, paid, expected) in [
+                    // All mana is needed, so the green is spent.
+                    (254, count + 3, 20, true, steps + 4),
+                    // Two green stay in the pool. The usual search finds that
+                    // payment, tries to spend more green, and then sees that
+                    // the Islands alone are one blue short.
+                    (254, count + 1, 18, false, 2 * (steps + 2) + 1),
+                    // The Islands and the pool are one mana short.
+                    (256, count, 21, false, steps + 2),
+                ] {
+                    let mut state = ready_state_for(player);
+                    let mut taps = (0..islands)
+                        .map(|_| (put(&mut state, player, "Island", Zone::Battlefield), U))
+                        .collect::<Vec<_>>();
+                    let academy = put(&mut state, player, "Tolarian Academy", Zone::Battlefield);
+                    taps.push((academy, U));
+                    for _ in 0..3 {
+                        put(&mut state, player, "Myr Enforcer", Zone::Battlefield);
+                    }
+                    for _ in 0..growths {
+                        let growth = put(&mut state, player, "Wild Growth", Zone::Battlefield);
+                        state.objects.get_mut(growth).v4.attached_to = Some(ObjectLinkV4 {
+                            object: academy,
+                            zone_change_count: 0,
+                        });
+                        state.objects.get_mut(academy).attachments.push(growth);
+                    }
+                    state.players[player.index()].mana_pool[G.pool_index()] = 20;
+                    let cost = Cost {
+                        pips: &BLUE[..blue],
+                        generic,
+                        x_count: 0,
+                    };
+                    let (plan, [usual, ..]) =
+                        count_work(|| can_pay_combined_spell(&[&cost], 0, player, &state, false));
+                    assert_eq!(plan.map(|plan| plan.taps), paid.then_some(taps));
+                    assert_eq!(
+                        usual, expected,
+                        "{islands} Islands, {blue} blue, {generic} generic"
+                    );
+                }
+            }
+        }
+    }
+
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1413_equal_lands_are_tried_once_for_each_symbol() {
+        use ManaColor::{G, U};
+        const BLUE: &[Pip] = &[Pip::Colored(U); 19];
+        for islands in [6u32, 18] {
+            // The last land makes five green or one blue. Every symbol needs
+            // its blue, and then the generic mana is three short.
+            let mut sources = (0..islands).map(|id| src(id, &[U])).collect::<Vec<_>>();
+            let mut cradle = src(islands, &[G, U]);
+            cradle.yield_per_tap = 5;
+            cradle.granted_colors = 1 << U.pool_index();
+            sources.push(cradle);
+            let (paid, [usual, ..]) = count_work(|| {
+                solve_pips_with_life_budget_v1(
+                    &BLUE[..sources.len()],
+                    0,
+                    &sources,
+                    &mut vec![false; sources.len()],
+                    &mut [0, 0, 0, 0, 15, 0],
+                    &mut PaymentPlan::default(),
+                    0,
+                    Some(18),
+                    None,
+                )
+            });
+            assert!(!paid);
+            // For each symbol, the last land or one of the equal Islands.
+            assert_eq!(usual, 2 + islands * (islands + 1) / 2 + 2 * islands);
         }
     }
 

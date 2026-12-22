@@ -203,15 +203,14 @@ fn activation_mana_x_matches_each_fiend_artisan_payment() {
     }
 }
 
-/// The menus with a nearly full pool, where a larger X can be payable
+/// Menus and quotes with a nearly full pool, where a larger X can be payable
 /// although a smaller one is not.
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod full_pool_tests {
     use super::*;
-    use crate::mana::Pip;
     use crate::policy_observation_v6::tests::{put, ready_state_for};
     use crate::rl::{ActionSemanticV1, PlayerSeatV1};
-    use ManaColor::{G, U};
+    use ManaColor::G;
 
     fn enchant(state: &mut GameState, land: ObjectId, name: &str) {
         let controller = state.objects.get(land).controller;
@@ -235,9 +234,13 @@ mod full_pool_tests {
     }
 
     /// `player` chooses how often to replicate a Stream of Thought, with
-    /// `green` floating. In payment order, tapping an Island adds two green,
-    /// the next Island one, the last Island none, and Academy three.
-    fn replicating_stream(player: PlayerId, green: u8) -> (GameState, ObjectId) {
+    /// `green` floating. Each of the `lands` has some copies of an Aura that
+    /// adds green, and Academy makes three blue.
+    fn replicating_stream(
+        player: PlayerId,
+        green: u8,
+        lands: &[(&str, &str, usize)],
+    ) -> (GameState, ObjectId) {
         let mut state = ready_state_for(player);
         let opponent = player.opponent();
         put(
@@ -246,12 +249,7 @@ mod full_pool_tests {
             "Yavimaya, Cradle of Growth",
             Zone::Battlefield,
         );
-        for (name, aura, count) in [
-            ("Island", "Utopia Sprawl", 2),
-            ("Island", "Wild Growth", 1),
-            ("Island", "Wild Growth", 0),
-            ("Tolarian Academy", "Wild Growth", 3),
-        ] {
+        for &(name, aura, count) in lands {
             let land = put(&mut state, player, name, Zone::Battlefield);
             for _ in 0..count {
                 enchant(&mut state, land, aura);
@@ -270,11 +268,17 @@ mod full_pool_tests {
 
     #[test]
     fn issue1413_replicate_menu_holds_only_the_counts_that_can_be_paid() {
+        let lands = [
+            ("Island", "Utopia Sprawl", 2),
+            ("Island", "Wild Growth", 1),
+            ("Island", "Wild Growth", 0),
+            ("Tolarian Academy", "Wild Growth", 3),
+        ];
         for player in [PlayerId::P0, PlayerId::P1] {
             // With 100 green there is room for every trigger, and the menu
             // checks from the top down to the first count that can be paid.
             for (green, counts, checks) in [(255, &[0, 2][..], 256), (100, &[0, 1, 2][..], 254)] {
-                let (mut state, stream) = replicating_stream(player, green);
+                let (mut state, stream) = replicating_stream(player, green, &lands);
                 let option_count = u16::try_from(counts.len()).unwrap();
                 assert_eq!(
                     advance_until_decision(&mut state),
@@ -321,55 +325,88 @@ mod full_pool_tests {
         }
     }
 
-    /// No card in this catalog has an activated ability with a mana X menu,
-    /// so this checks the menu alone, with an ability that costs {X}{U}.
+    /// Nine replicates need Academy's blue and leave no room for its green.
     #[test]
-    fn issue1413_activation_x_menu_holds_only_the_values_that_can_be_paid() {
-        const COST: &[CostComponent] = &[CostComponent::Mana(Cost {
-            pips: &[Pip::Colored(U)],
-            generic: 0,
-            x_count: 1,
-        })];
+    fn issue1413_replicate_menu_skips_nine_without_a_long_search() {
         for player in [PlayerId::P0, PlayerId::P1] {
-            let mut state = ready_state_for(player);
-            let source = put(&mut state, player, "Myr Enforcer", Zone::Battlefield);
-            let island = put(&mut state, player, "Island", Zone::Battlefield);
-            enchant(&mut state, island, "Wild Growth");
-            let ability = ActivatedAbilityDef {
-                cost: COST,
-                target_spec: TargetSpec::None,
-                effect: crate::eternal_cube_c9b_v1::figure_of_fable_tier_1,
-                activation_zone: Zone::Battlefield,
-                sorcery_speed_only: false,
-                activation_target_filter: ActivationTargetFilter::TargetSpecOnly,
-                max_activations_per_turn: None,
-                face: None,
-            };
-            let pending = PendingActivation {
-                source,
-                source_zone_change_count: 0,
-                controller: player,
-                ability_index: 0,
-                target_spec: TargetSpec::None,
-                targets_chosen: vec![],
-                target_contracts: vec![],
-                cost_discard_paid: Some(vec![]),
-                object_cost_chosen: vec![],
-                crew_finished: false,
-                loyalty_x: None,
-                mana_x_v1: None,
-                chandra_damage_v74: None,
-                cauldron_grant: Default::default(),
-                full_text_activation_v1: Default::default(),
-            };
-            // With 255 green, only generic mana makes room for the trigger.
-            for (green, values, checks) in [(255, 1..=255, 256), (3, 0..=3, 253)] {
-                state.players[player.index()].mana_pool[G.pool_index()] = green;
-                assert_eq!(
-                    offered(|| staged_x_options_v1(Stage::Mana(&state, &pending, &ability))),
-                    (values.collect::<Vec<_>>(), checks)
-                );
+            let mut lands = vec![("Island", "Wild Growth", 0); 18];
+            lands.push(("Tolarian Academy", "Wild Growth", 254));
+            let (mut state, stream) = replicating_stream(player, 20, &lands);
+            assert_eq!(
+                advance_until_decision(&mut state),
+                Decision::ChooseEffectOption {
+                    player,
+                    source: stream,
+                    option_count: 10,
+                }
+            );
+            let pending = state.engine.pending_cast.as_ref().unwrap();
+            let def = &card_def::CARD_DEFS[usize::from(pending.source_contract.card_def)];
+            let ((counts, checks), [usual, ..]) = crate::mana::count_work(|| {
+                offered(|| staged_x_options_v1(Stage::Cast(&state, def, pending)))
+            });
+            assert_eq!(counts, [0, 1, 2, 3, 4, 5, 6, 7, 8, 10]);
+            assert_eq!(checks, 256);
+            assert!(usual < 1_000, "{usual}");
+        }
+    }
+
+    /// Deprive returns a land, and any of the eight can be the one. All those
+    /// choices together stay within the limits of a single quote.
+    #[test]
+    fn issue1413_deprive_shares_one_limit_over_all_lands_it_can_return() {
+        for player in [PlayerId::P0, PlayerId::P1] {
+            let opponent = player.opponent();
+            let mut state = ready_state_for(opponent);
+            let bolt = put(&mut state, opponent, "Lightning Bolt", Zone::Hand);
+            let deprive = put(&mut state, player, "Deprive", Zone::Hand);
+            // There is room for the triggers of any one land, but not of two.
+            let mut lands = Vec::new();
+            for growths in 8..=15 {
+                let land = put(&mut state, player, "Island", Zone::Battlefield);
+                for _ in 0..growths {
+                    enchant(&mut state, land, "Wild Growth");
+                }
+                lands.push(land);
             }
+            state.players[player.index()].mana_pool[G.pool_index()] = 240;
+            state.players[opponent.index()].mana_pool[ManaColor::R.pool_index()] = 1;
+            for action in [
+                Action::CastSpell(bolt),
+                Action::ChooseTarget(Target::Player(player)),
+                Action::Pass,
+            ] {
+                issue_and_step_for_test(&mut state, action).unwrap();
+            }
+            let def = &card_def::CARD_DEFS[usize::from(state.objects.get(deprive).card_def)];
+            let quote = |returned: &[ObjectId]| {
+                crate::mana::count_work(|| {
+                    spell_costs_v1::selected_spell_offer_with_grant_v1(
+                        def,
+                        deprive,
+                        Zone::Hand,
+                        CastMethodV4::Normal,
+                        false,
+                        0,
+                        0,
+                        &[Target::Object(bolt)],
+                        returned,
+                        player,
+                        &state,
+                        &[],
+                        None,
+                        &crate::step_bound_v1::PreviewMeterV1::detached(),
+                    )
+                    .is_some()
+                })
+            };
+            let (paid, [_, payer_sets, _]) = quote(&lands[..1]);
+            assert!(!paid);
+            assert!((17..128).contains(&payer_sets), "{payer_sets}");
+            let (paid, [_, payer_sets, symbol_steps]) = quote(&[]);
+            assert!(!paid);
+            assert_eq!(payer_sets, 128);
+            assert!(symbol_steps <= 16_384, "{symbol_steps}");
         }
     }
 }
