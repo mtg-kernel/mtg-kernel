@@ -242,7 +242,9 @@ impl WalkerV1<'_> {
                 let numbers = items.iter().filter(|x| x.is_u64() || x.is_i64()).count();
                 let mut generation = None;
                 if tagged > 0 && numbers > 0 {
-                    generation = tuple_generation(parent, items);
+                    if !super::projection::off1560::off(2) {
+                        generation = tuple_generation(parent, items);
+                    }
                     if generation.is_none() {
                         return Err(r2(format!(
                             "an unregistered tuple holds an object and numbers under `{parent}`"
@@ -284,6 +286,7 @@ impl WalkerV1<'_> {
                         self.walk(item, class, parent)?;
                     }
                 }
+                let new_generation = new_generation.filter(|_| !super::projection::off1560::off(3));
                 if let Some(generation) = new_generation {
                     items[1] = Value::from(generation);
                 }

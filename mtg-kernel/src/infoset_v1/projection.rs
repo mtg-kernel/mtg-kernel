@@ -39,6 +39,37 @@ pub(super) fn own_card_v1(state: &GameState, id: ObjectId) -> u16 {
     known_own_card_v1(state, id).unwrap_or(state.objects.get(id).card_def)
 }
 
+/// For hosted runs only, not for a pull request: turns single lines of the
+/// #1560 repair off in the current thread.
+#[allow(dead_code)]
+pub(crate) mod off1560 {
+    use super::own_card_v1;
+    use crate::ids::ObjectId;
+    use crate::state::GameState;
+    use std::cell::Cell;
+
+    thread_local! {
+        static OFF: Cell<u32> = const { Cell::new(0) };
+    }
+
+    pub(crate) fn set(mask: u32) {
+        OFF.with(|off| off.set(mask));
+    }
+
+    pub(crate) fn off(line: u32) -> bool {
+        OFF.with(|off| off.get() & (1 << line) != 0)
+    }
+
+    /// The card that `id` is, or what it shows if `line` is off.
+    pub(crate) fn own(line: u32, state: &GameState, id: ObjectId) -> u16 {
+        if off(line) {
+            state.objects.get(id).card_def
+        } else {
+            own_card_v1(state, id)
+        }
+    }
+}
+
 /// One maximal interval in which an object stays tracked (6.1). Items are
 /// positions in the merged event and note stream.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -857,7 +888,7 @@ impl WalkV1<'_> {
             .expect("arena objects have owners")
     }
     fn card_def(&self, id: ObjectId) -> u16 {
-        own_card_v1(self.state, id)
+        off1560::own(8, self.state, id)
     }
 
     fn is_tracked_now(&self, id: ObjectId) -> bool {

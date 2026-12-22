@@ -2721,6 +2721,1186 @@ mod copied_permanent {
             assert_eq!(walked, Ok(serde_json::json!([1, 5])), "{parent}");
         }
     }
+
+    /// For hosted runs only, not for a pull request: which line of the repair
+    /// each test needs.
+    mod matrix {
+        use super::*;
+        use crate::infoset_v1::projection::off1560;
+        use std::panic::catch_unwind;
+
+        const LINES: [&str; 16] = [
+            "own card in the count of observed cards",
+            "own card in the pool for hidden cards",
+            "tuples known by name",
+            "incarnation follows its object",
+            "copied_card_defs is history",
+            "stage_hosts is history",
+            "live link of a copy record",
+            "own card of a named placeholder",
+            "own card in the projection",
+            "own card in the reveal rule",
+            "own card in the seam rule",
+            "own card in R1b",
+            "own card in the batch rule, the card itself",
+            "own card in the batch rule, the other card",
+            "refusal of several copies",
+            "colors_spent is history",
+        ];
+
+        const TESTS: [(&str, fn()); 17] = [
+            (
+                "woodland",
+                issue1560_shifting_woodland_as_baleful_strix_exports_and_resumes,
+            ),
+            (
+                "stage",
+                issue1560_a_copy_by_thespians_stage_exports_and_resumes,
+            ),
+            ("curie", issue1560_a_copy_by_curie_exports_and_resumes),
+            ("saheeli", issue1560_a_copy_by_saheeli_exports_and_resumes),
+            ("man", issue1560_a_copy_by_absorbing_man_exports_and_resumes),
+            (
+                "aegis",
+                issue1560_a_copy_by_assimilation_aegis_exports_and_resumes,
+            ),
+            (
+                "image",
+                issue1560_a_copy_by_phantasmal_image_exports_and_resumes,
+            ),
+            (
+                "metamorph",
+                issue1560_a_copy_by_phyrexian_metamorph_exports_and_resumes,
+            ),
+            (
+                "ended_copy",
+                issue1560_a_trigger_of_an_ended_copy_exports_and_resolves,
+            ),
+            (
+                "departed_copy",
+                issue1560_a_trigger_of_a_departed_copy_exports_and_resolves,
+            ),
+            (
+                "departed_stage",
+                issue1560_the_kept_ability_of_a_departed_stage_exports_and_resolves,
+            ),
+            (
+                "pays_for_itself",
+                issue1560_a_copy_that_pays_for_its_own_ability_exports_and_resolves,
+            ),
+            (
+                "hidden_card",
+                issue1560_a_copy_shows_neither_player_a_hidden_card,
+            ),
+            (
+                "which_card",
+                issue1560_a_waiting_ability_does_not_tell_which_card_is_the_copy,
+            ),
+            (
+                "old_records",
+                issue1560_old_copy_records_do_not_follow_their_card,
+            ),
+            (
+                "decklist",
+                issue1560_a_copy_needs_its_own_card_in_the_decklist,
+            ),
+            (
+                "named_tuples",
+                issue1560_only_the_named_copy_records_hold_tuples,
+            ),
+        ];
+
+        /// Always fails, to print its rows.
+        fn report(part: usize) {
+            let mut rows = Vec::new();
+            for line in (part..18).step_by(4) {
+                let (name, mask): (&str, u32) = match line {
+                    16 => ("every line", (1 << 16) - 1),
+                    17 => ("nothing", 0),
+                    line => (LINES[line], 1 << line),
+                };
+                let mut failed = 0;
+                for (test, run) in TESTS {
+                    off1560::set(mask);
+                    let result = catch_unwind(run);
+                    off1560::set(0);
+                    let Err(message) = result else { continue };
+                    failed += 1;
+                    let text = match message.downcast_ref::<String>() {
+                        Some(text) => text.as_str(),
+                        None => message.downcast_ref::<&str>().copied().unwrap_or("?"),
+                    };
+                    let text: String = text.chars().take(420).collect();
+                    let text = text.replace('\n', " | ");
+                    rows.push(format!("ROW without [{name}] {test} fails: {text}"));
+                }
+                rows.push(format!("ROW without [{name}] {failed} of 17 fail"));
+            }
+            panic!("\n{}", rows.join("\n"));
+        }
+
+        #[test]
+        fn matrix1560_part_0() {
+            report(0);
+        }
+
+        #[test]
+        fn matrix1560_part_1() {
+            report(1);
+        }
+
+        #[test]
+        fn matrix1560_part_2() {
+            report(2);
+        }
+
+        #[test]
+        fn matrix1560_part_3() {
+            report(3);
+        }
+    }
+
+    /// For hosted runs only, not for a pull request: does one row of each
+    /// other record with an object and a number stop the export?
+    #[test]
+    fn rows1560_of_other_records() {
+        use serde_json::json;
+        let me = PlayerId::P0;
+        let (mut state, lists) = deal(me, &["Sol Ring"], &["Lightning Bolt"]);
+        let ring = in_hand(&state, me, "Sol Ring");
+        put(&mut state, ring, Zone::Battlefield);
+        settle(&mut state, &[]);
+        let id = ring.0;
+        let incarnation = state.objects.get(ring).zone_change_count;
+        let pair = json!([id, incarnation]);
+        let contract = crate::state::AbilitySourceContractV4::capture(&state, ring);
+        let turn = crate::eternal_legacy_e9a_v1::TurnV1::now(&state);
+        let binding = crate::effect::EffectObjectBinding {
+            object: ring,
+            expected_zone: Zone::Battlefield,
+            expected_zone_change_count: incarnation,
+        };
+        let records = [
+            ("standard_v1", "", "solved_cases", json!([pair])),
+            (
+                "standard_v1",
+                "",
+                "class_levels",
+                json!([[id, incarnation, 2]]),
+            ),
+            (
+                "standard_v1",
+                "",
+                "graveyard_casts",
+                json!([[id, incarnation, 0, state.turn]]),
+            ),
+            ("standard_v1", "", "phyrexians", json!([pair])),
+            ("standard_v1", "", "hasty_copies", json!([pair])),
+            (
+                "standard_v1",
+                "",
+                "end_step_sacrifices",
+                json!([[id, incarnation, contract]]),
+            ),
+            ("standard_v1", "", "everflames", json!([pair])),
+            ("standard_v1", "", "net_locks", json!([pair])),
+            (
+                "standard_v1",
+                "",
+                "exile_cast_groups",
+                json!([[[pair], false]]),
+            ),
+            ("standard_v1", "", "crewed_creatures", json!([pair])),
+            (
+                "standard_v1",
+                "",
+                "crew_members",
+                json!([[pair, [binding]]]),
+            ),
+            (
+                "standard_v1",
+                "",
+                "last_charge",
+                json!([[id, incarnation, 3]]),
+            ),
+            (
+                "eternal_v1",
+                "c6b",
+                "graveyard_entries",
+                json!([[id, incarnation, turn]]),
+            ),
+            (
+                "eternal_v1",
+                "c6b",
+                "six_casts",
+                json!([[id, incarnation, 0]]),
+            ),
+            ("eternal_v1", "p1a", "cycled", json!([[id, 0]])),
+            (
+                "eternal_v1",
+                "s1b",
+                "resolution_effect_discards",
+                json!([[0, 0, id]]),
+            ),
+            // Two controls: no row at all, and the same number in a link.
+            ("standard_v1", "", "", json!(null)),
+            (
+                "standard_v1",
+                "",
+                "last_mana_sources",
+                json!([{"object": id, "zone_change_count": incarnation}]),
+            ),
+        ];
+        let saved = serde_json::to_value(&state).unwrap();
+        let mut rows = Vec::new();
+        for (part, module, field, value) in records {
+            let name = format!("{part} {module} {field}");
+            let mut changed = saved.clone();
+            if !field.is_empty() {
+                let mut at = &mut changed[part];
+                if !module.is_empty() {
+                    if at.is_null() {
+                        *at = json!({});
+                    }
+                    at = &mut at[module];
+                }
+                if at.is_null() {
+                    *at = json!({});
+                }
+                at[field] = value;
+            }
+            let mut game: GameState = match serde_json::from_value(changed) {
+                Ok(game) => game,
+                Err(error) => {
+                    rows.push(format!("ROW {name}: does not load: {error}"));
+                    continue;
+                }
+            };
+            game.observation_journal = state.observation_journal.clone();
+            game.reveal_meaning_v3 = state.reveal_meaning_v3.clone();
+            let mut results = std::collections::BTreeSet::new();
+            for (mode, export) in EXPORT_MODES {
+                for viewer in BOTH {
+                    results.insert(match export(&token_input(&game, viewer, &lists)) {
+                        Ok(_) => "exports".to_string(),
+                        Err(ExportErrorV1::Refused { detail, .. }) => detail,
+                        Err(error) => format!("{mode}: {error:?}"),
+                    });
+                }
+            }
+            rows.push(format!("ROW {name}: {results:?}"));
+        }
+        panic!("\n{}", rows.join("\n"));
+    }
+
+    /// For hosted runs only, not for a pull request: which cards keep a
+    /// record that names them in a hand, so that the opponent's exports
+    /// refuse? In some rows the card was a copy.
+    #[test]
+    fn rows1560_of_cards_back_in_a_hand() {
+        let me = PlayerId::P0;
+        let inspector = "Thraben Inspector";
+        let metamorph = "Phyrexian Metamorph";
+        let [explosives, prism] = ["Engineered Explosives", "Pentad Prism"];
+        let white: &[(ManaColor, u8)] = &[(ManaColor::W, 1)];
+        let two_colors: &[(ManaColor, u8)] = &[(ManaColor::W, 1), (ManaColor::R, 1)];
+        let four: &[(ManaColor, u8)] = &[(ManaColor::U, 1), (ManaColor::C, 3)];
+        let mut rows = Vec::new();
+        for (name, mana, donor) in [
+            (inspector, white, None),
+            (prism, two_colors, None),
+            (metamorph, four, None),
+            (metamorph, four, Some("Sol Ring")),
+            (metamorph, four, Some(explosives)),
+            (metamorph, four, Some(prism)),
+        ] {
+            let theirs = ["Lightning Bolt", donor.unwrap_or("Island")];
+            let (mut state, lists) = deal(me, &[name, "Lotus Petal"], &theirs);
+            let mut picks = Vec::new();
+            if let Some(donor) = donor {
+                let donor = in_hand(&state, me.opponent(), donor);
+                put(&mut state, donor, Zone::Battlefield);
+                picks.push(donor);
+            }
+            let spell = in_hand(&state, me, name);
+            cast(&mut state, me, spell, mana, &picks);
+            put(&mut state, spell, Zone::Hand);
+            settle(&mut state, &[]);
+            cast_free(&mut state, me, "Lotus Petal");
+            float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+            for viewer in BOTH {
+                let input = token_input(&state, viewer, &lists);
+                let mut results = std::collections::BTreeSet::new();
+                for (_, export) in EXPORT_MODES {
+                    results.insert(match export(&input) {
+                        Ok(_) => "exports".to_string(),
+                        Err(error) => random::refusal(&error, &input),
+                    });
+                }
+                let label = donor.map_or(String::new(), |donor| format!(" as {donor}"));
+                rows.push(format!("ROW {name}{label}, {viewer:?}: {results:?}"));
+            }
+        }
+        panic!("\n{}", rows.join("\n"));
+    }
+
+    /// For hosted runs only, not for a pull request: a copy phases out, as
+    /// Talon Gates of Madara makes it do, and phases in again.
+    #[test]
+    fn rows1560_of_phased_out_copies() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        let mut rows = Vec::new();
+        for by in [
+            By::Woodland,
+            By::Stage,
+            By::Curie,
+            By::Saheeli,
+            By::AbsorbingMan,
+            By::Aegis,
+            By::Image,
+            By::Metamorph,
+        ] {
+            for me in BOTH {
+                let Positions { games, lists, copy } = copy_positions(by, me, 1);
+                let mut state = games[0].1.clone();
+                crate::eternal_e5a_v1::phasing::phase_out(&mut state, copy);
+                settle(&mut state, &[]);
+                float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                let now = state.objects.get(copy);
+                let mut results = std::collections::BTreeSet::new();
+                for viewer in BOTH {
+                    let input = token_input(&state, viewer, &lists);
+                    for (_, export) in EXPORT_MODES {
+                        results.insert(match export(&input) {
+                            Ok(out) => {
+                                let new = number(&out, copy).map(|id| out.state.objects.get(id));
+                                let same = new.map(|new| (new.zone, new.card_def == now.card_def));
+                                format!("exports, zone and card: {same:?}")
+                            }
+                            Err(error) => random::refusal(&error, &input),
+                        });
+                    }
+                }
+                let turns = if by == By::AbsorbingMan { 1 } else { 2 };
+                let played = catch_unwind(AssertUnwindSafe(|| {
+                    check(&state, &lists, "phased out", Next::Turns(turns));
+                }));
+                let played = match &played {
+                    Ok(()) => "plays on",
+                    Err(message) => message
+                        .downcast_ref::<String>()
+                        .map_or("fails", |text| text.as_str()),
+                };
+                let played: String = played.chars().take(600).collect();
+                rows.push(format!(
+                    "ROW {by:?}, {me:?}, {} in {:?}: {results:?}, {}",
+                    shown(&state, copy),
+                    now.zone,
+                    played.replace('\n', " | "),
+                ));
+            }
+        }
+        panic!("\n{}", rows.join("\n"));
+    }
+
+    /// For hosted runs only, not for a pull request: random games in which
+    /// permanents become copies. Cards that the viewer can't see change
+    /// places, and the viewer's exports have to stay the same. The tests
+    /// always fail, to print what they counted.
+    mod random {
+        use super::*;
+        use crate::ids::OBJECT_ID_TAG_PREFIX_V1;
+        use crate::infoset_v1::export::{contract_pins, refusal_diagnostics_v1};
+        use crate::infoset_v1::harness::{
+            ac3_check, local_menu, move_objects, outcome, seat, swap_objects, view,
+        };
+        use crate::infoset_v1::projection::{own_card_v1, project_v1};
+        use crate::rl_session::{FastActorResponseV1, FastActorSessionV1};
+        use crate::state::SplitMix64;
+        use std::collections::{BTreeMap, BTreeSet};
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        use std::time::{Duration, Instant};
+
+        const BUDGET: Duration = Duration::from_secs(75);
+        const DECISIONS: usize = 350;
+
+        /// Copies, cards worth a copy, cheap mana, and cards that put
+        /// permanents back into a hand or a library.
+        const COPIES: &[(&str, usize)] = &[
+            ("Thespian's Stage", 4),
+            ("Shifting Woodland", 3),
+            ("Phantasmal Image", 4),
+            ("Phyrexian Metamorph", 4),
+            ("Curie, Emergent Intelligence", 2),
+            ("Saheeli, Sublime Artificer", 2),
+            ("Assimilation Aegis", 2),
+            ("Black Lotus", 2),
+            ("Mox Sapphire", 3),
+            ("Mox Emerald", 1),
+            ("Mox Pearl", 2),
+            ("Sol Ring", 2),
+            ("Mana Crypt", 2),
+            ("Lotus Petal", 2),
+            ("City of Brass", 3),
+            ("Mana Confluence", 3),
+            ("Tropical Island", 2),
+            ("Tundra", 2),
+            ("Llanowar Elves", 2),
+            ("Baleful Strix", 2),
+            ("Thraben Inspector", 2),
+            ("Myr Enforcer", 1),
+            ("Snap", 3),
+            ("Chain of Vapor", 3),
+            ("Kor Skyfisher", 3),
+            ("Glint Hawk", 2),
+            ("Timetwister", 3),
+            ("Time Spiral", 1),
+            ("Memory Lapse", 1),
+            ("Engineered Explosives", 2),
+            ("Pentad Prism", 1),
+            ("Mishra's Factory", 1),
+            ("Urza's Saga", 1),
+        ];
+
+        /// Cards whose saved records hold an object and a number.
+        const RECORDS: &[(&str, usize)] = &[
+            ("Stormchaser's Talent", 2),
+            ("Innkeeper's Talent", 3),
+            ("Case of the Gateway Express", 3),
+            ("Case of the Uneaten Feast", 3),
+            ("Breach the Multiverse", 2),
+            ("Fable of the Mirror-Breaker", 3),
+            ("The Irencrag", 3),
+            ("Thalia, Guardian of Thraben", 2),
+            ("Braided Net", 3),
+            ("Chandra, Hope's Beacon", 2),
+            ("Smuggler's Copter", 3),
+            ("Esika's Chariot", 2),
+            ("Subterranean Schooner", 2),
+            ("Reckoner Bankbuster", 3),
+            ("Six", 3),
+            ("Gempalm Incinerator", 2),
+            ("Faithless Looting", 3),
+            ("Force of Will", 2),
+            ("Mosswood Dreadknight", 3),
+            ("Night Nurse, Healer of Heroes", 1),
+            ("Black Lotus", 3),
+            ("Mox Ruby", 2),
+            ("Mox Emerald", 2),
+            ("Mox Sapphire", 1),
+            ("Mox Pearl", 2),
+            ("Mox Jet", 1),
+            ("Sol Ring", 2),
+            ("Mana Crypt", 2),
+            ("Lotus Petal", 2),
+            ("City of Brass", 4),
+            ("Mana Confluence", 4),
+            ("Taiga", 4),
+        ];
+
+        const FIELDS: [(&str, &str, &str); 16] = [
+            ("standard_v1", "", "solved_cases"),
+            ("standard_v1", "", "class_levels"),
+            ("standard_v1", "", "graveyard_casts"),
+            ("standard_v1", "", "phyrexians"),
+            ("standard_v1", "", "hasty_copies"),
+            ("standard_v1", "", "end_step_sacrifices"),
+            ("standard_v1", "", "everflames"),
+            ("standard_v1", "", "net_locks"),
+            ("standard_v1", "", "exile_cast_groups"),
+            ("standard_v1", "", "crewed_creatures"),
+            ("standard_v1", "", "crew_members"),
+            ("standard_v1", "", "last_charge"),
+            ("eternal_v1", "c6b", "graveyard_entries"),
+            ("eternal_v1", "c6b", "six_casts"),
+            ("eternal_v1", "p1a", "cycled"),
+            ("eternal_v1", "s1b", "resolution_effect_discards"),
+        ];
+
+        #[derive(Default)]
+        struct Tally {
+            counts: BTreeMap<String, u64>,
+            notes: Vec<String>,
+        }
+
+        impl Tally {
+            fn add(&mut self, row: impl Into<String>) {
+                *self.counts.entry(row.into()).or_default() += 1;
+            }
+
+            fn note(&mut self, text: String) {
+                self.add("notes");
+                if self.notes.len() < 14 {
+                    self.notes.push(text.chars().take(1_600).collect());
+                }
+            }
+
+            fn print(&self) -> ! {
+                let mut text = String::from("\n");
+                for (row, count) in self.counts.iter().take(260) {
+                    text += &format!("ROW {count:>7}  {row}\n");
+                }
+                for note in &self.notes {
+                    text += &format!("NOTE {}\n", note.replace('\n', " | "));
+                }
+                panic!("{text}");
+            }
+        }
+
+        fn short(error: &ExportErrorV1) -> String {
+            let text = match error {
+                ExportErrorV1::Refused { detail, .. } => format!("refused: {detail}"),
+                other => format!("{other:?}"),
+            };
+            text.chars().take(130).collect()
+        }
+
+        /// As [`short`]. If live records name objects that the viewer can't
+        /// see, also where the saved game does that.
+        pub(super) fn refusal(error: &ExportErrorV1, input: &ExportInputV1<'_>) -> String {
+            fn places(value: &serde_json::Value, tag: &str, at: &str, out: &mut BTreeSet<String>) {
+                const SKIPPED: [&str; 7] = [
+                    "/objects",
+                    "/players",
+                    "/library_knowledge",
+                    "/hand_knowledge",
+                    "/engine/event_history",
+                    "/engine/event_log",
+                    "/standard_v1/copied_card_defs",
+                ];
+                if SKIPPED.contains(&at) {
+                    return;
+                }
+                match value {
+                    serde_json::Value::String(text) if text == tag => {
+                        out.insert(at.to_string());
+                    }
+                    serde_json::Value::Array(items) => {
+                        for item in items {
+                            places(item, tag, at, out);
+                        }
+                    }
+                    serde_json::Value::Object(map) => {
+                        for (key, item) in map {
+                            places(item, tag, &format!("{at}/{key}"), out);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            let text = short(error);
+            if !matches!(error.code_name(), "R1" | "R7") {
+                return text;
+            }
+            let saved = tagged_value(input.state);
+            let found = refusal_diagnostics_v1(input);
+            let mut at = BTreeSet::new();
+            for row in found["untracked_live_refs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+            {
+                let tag = format!("{OBJECT_ID_TAG_PREFIX_V1}{}", row["object"]);
+                places(&saved, &tag, "", &mut at);
+            }
+            format!("{text} {at:?}")
+        }
+
+        /// A game at its first decision, from two shuffled decks.
+        fn begin(deck: &[(&str, usize)], seed: u64) -> (FastActorSessionV1, [Vec<u16>; 2]) {
+            let mut rng = SplitMix64::seed(seed ^ 0x1560);
+            let lists = [(); 2].map(|()| {
+                let mut list: Vec<u16> = deck
+                    .iter()
+                    .flat_map(|&(name, n)| vec![def(name); n])
+                    .collect();
+                for i in (1..list.len()).rev() {
+                    list.swap(i, (rng.next_u64() % (i as u64 + 1)) as usize);
+                }
+                list
+            });
+            let mut state = GameState::new_from_libraries_with_starting_player_v1(
+                &lists[0],
+                &lists[1],
+                |id| CARD_DEFS[usize::from(id)].name.to_string(),
+                seed,
+                BOTH[(seed % 2) as usize],
+            );
+            state.reveal_meaning_v3.enable();
+            for _ in 0..7 {
+                for player in BOTH {
+                    propose_and_commit(&mut state, ProposedEvent::draw(player));
+                }
+            }
+            let template = import_template();
+            let session =
+                FastActorSessionV1::import_infoset_with_surface_v1(&template, state, 0, None);
+            (session, lists)
+        }
+
+        /// Any row, and rarely a pass if there is another one.
+        fn choose(rows: &[Semantic], rng: &mut SplitMix64) -> usize {
+            let other: Vec<usize> = (0..rows.len())
+                .filter(|&i| !matches!(rows[i], Semantic::Pass { .. }))
+                .collect();
+            let roll = rng.next_u64();
+            let pick = (rng.next_u64() >> 8) as usize;
+            if other.is_empty() || roll.is_multiple_of(8) {
+                pick % rows.len()
+            } else {
+                other[pick % other.len()]
+            }
+        }
+
+        /// Permanents that show another card than their own.
+        fn live_copies(state: &GameState) -> usize {
+            BOTH.iter()
+                .flat_map(|player| &state.players[player.index()].battlefield)
+                .filter(|&&id| own_card_v1(state, id) != state.objects.get(id).card_def)
+                .count()
+        }
+
+        /// Every object that was a copy in this game.
+        fn copied(state: &GameState) -> BTreeSet<ObjectId> {
+            let saved = serde_json::to_value(&state.standard_v1).unwrap();
+            let rows: Vec<(ObjectId, u32, u16)> =
+                serde_json::from_value(saved["copied_card_defs"].clone()).unwrap_or_default();
+            rows.into_iter().map(|(id, ..)| id).collect()
+        }
+
+        /// Cards of `owner` in a hand or library that `viewer` can't follow.
+        fn hidden(state: &GameState, viewer: PlayerId, owner: PlayerId) -> Vec<ObjectId> {
+            let seen = project_v1(state, state.observation_journal.notes(), viewer);
+            let pinned = contract_pins(state);
+            let player = &state.players[owner.index()];
+            player
+                .hand
+                .iter()
+                .chain(&player.library)
+                .copied()
+                .filter(|id| !seen.tracked(*id) && !pinned.contains(id))
+                .collect()
+        }
+
+        fn export_now(
+            game: &FastActorSessionV1,
+            viewer: PlayerId,
+            lists: &[Vec<u16>; 2],
+            export: ExportModeV1,
+        ) -> Result<InfosetV1, ExportErrorV1> {
+            let marks = game.infoset_marks_v1(viewer);
+            export(&ExportInputV1 {
+                marks: Some(&marks),
+                ..token_input(game.game_state(), viewer, lists)
+            })
+        }
+
+        /// What an export gives, in words.
+        fn told(
+            result: &Result<InfosetV1, ExportErrorV1>,
+            game: &FastActorSessionV1,
+            viewer: PlayerId,
+            lists: &[Vec<u16>; 2],
+        ) -> String {
+            match result {
+                Ok(_) => "exports".to_string(),
+                Err(error) => refusal(error, &token_input(game.game_state(), viewer, lists)),
+            }
+        }
+
+        /// The menu without incarnation numbers. With `swap`, those two
+        /// objects change places.
+        fn plain_menu(
+            game: &FastActorSessionV1,
+            swap: Option<[ObjectId; 2]>,
+        ) -> Vec<serde_json::Value> {
+            fn plain(value: &mut serde_json::Value, swap: Option<[ObjectId; 2]>) {
+                match value {
+                    serde_json::Value::Object(map) => {
+                        map.remove("zone_change_count");
+                        if let (Some([a, b]), Some(id)) =
+                            (swap, map.get("arena_id").and_then(|id| id.as_u64()))
+                        {
+                            let other = if id == u64::from(a.0) {
+                                b
+                            } else if id == u64::from(b.0) {
+                                a
+                            } else {
+                                ObjectId(id as u32)
+                            };
+                            map.insert("arena_id".into(), serde_json::json!(other.0));
+                        }
+                        map.values_mut().for_each(|value| plain(value, swap));
+                    }
+                    serde_json::Value::Array(values) => {
+                        values.iter_mut().for_each(|value| plain(value, swap));
+                    }
+                    _ => {}
+                }
+            }
+            game.diagnostic_current_action_semantics()
+                .unwrap_or_default()
+                .iter()
+                .map(|row| {
+                    let mut row = serde_json::to_value(row).unwrap();
+                    plain(&mut row, swap);
+                    row
+                })
+                .collect()
+        }
+
+        /// Two hidden cards at one decision of the viewer, one of them a
+        /// former copy.
+        struct Slot {
+            at: usize,
+            game: FastActorSessionV1,
+            cards: [ObjectId; 2],
+        }
+
+        /// Two cards of one name in the opponent's hand, one of them a former
+        /// copy, of which the opponent plays the first.
+        struct Cast {
+            at: usize,
+            game: FastActorSessionV1,
+            cards: [ObjectId; 2],
+            rows: [usize; 2],
+        }
+
+        struct Game {
+            start: FastActorSessionV1,
+            end: FastActorSessionV1,
+            rows: Vec<Vec<u8>>,
+            slots: Vec<Slot>,
+            casts: Vec<Cast>,
+        }
+
+        /// The card that a row plays from `player`'s hand.
+        fn from_hand(row: &Semantic, state: &GameState, player: PlayerId) -> Option<ObjectId> {
+            let (Semantic::CastSpell { source, .. } | Semantic::PlayLand { source, .. }) = row
+            else {
+                return None;
+            };
+            let id = ObjectId(source.arena_id);
+            state.players[player.index()]
+                .hand
+                .contains(&id)
+                .then_some(id)
+        }
+
+        /// Plays one random game, and loads and plays on some of its exports.
+        fn play(
+            tally: &mut Tally,
+            start: &FastActorSessionV1,
+            lists: &[Vec<u16>; 2],
+            viewer: PlayerId,
+            seed: u64,
+        ) -> Game {
+            let mut rng = SplitMix64::seed(seed ^ 0x51ed);
+            let mut game = start.clone();
+            let mut played = Game {
+                start: start.clone(),
+                end: start.clone(),
+                rows: Vec::new(),
+                slots: Vec::new(),
+                casts: Vec::new(),
+            };
+            let mut loaded = 0;
+            for at in 0..DECISIONS {
+                let decision = match game.current_response() {
+                    FastActorResponseV1::Decision(decision) => decision,
+                    FastActorResponseV1::Terminal(end) => {
+                        tally.add(format!("game ends: {:?}", end.terminal_classification));
+                        break;
+                    }
+                };
+                let rows = game
+                    .diagnostic_current_action_semantics()
+                    .unwrap_or_default();
+                let row = choose(&rows, &mut rng);
+                let state = game.game_state();
+                let actor = seat(decision.acting_player);
+                if actor == viewer && rows.len() >= 2 {
+                    let old = copied(state);
+                    let owner = BOTH[(rng.next_u64() % 2) as usize];
+                    let cards = hidden(state, viewer, owner);
+                    let pick = |rng: &mut SplitMix64, from: &[ObjectId]| {
+                        (!from.is_empty())
+                            .then(|| from[(rng.next_u64() >> 8) as usize % from.len()])
+                    };
+                    let former: Vec<ObjectId> = cards
+                        .iter()
+                        .copied()
+                        .filter(|id| old.contains(id))
+                        .collect();
+                    if let Some(a) = pick(&mut rng, &former) {
+                        let others: Vec<ObjectId> =
+                            cards.iter().copied().filter(|&id| id != a).collect();
+                        if let Some(b) = pick(&mut rng, &others) {
+                            let slot = Slot {
+                                at,
+                                game: game.clone(),
+                                cards: [a, b],
+                            };
+                            tally.add("a former copy is hidden at a decision");
+                            if played.slots.len() < 4 {
+                                played.slots.push(slot);
+                            } else if rng.next_u64().is_multiple_of(8) {
+                                let n = (rng.next_u64() % 4) as usize;
+                                played.slots[n] = slot;
+                            }
+                        }
+                    }
+                    if live_copies(state) > 0 && loaded < 3 && rng.next_u64().is_multiple_of(5) {
+                        loaded += 1;
+                        for (mode, export) in [EXPORT_MODES[0], EXPORT_MODES[3]] {
+                            let Ok(out) = export_now(&game, viewer, lists, export) else {
+                                tally.add(format!("loaded with a copy, {mode}: not exported"));
+                                continue;
+                            };
+                            match ac3_check(&game, &out, seed ^ at as u64) {
+                                Ok(()) => {
+                                    tally.add(format!("loaded with a copy, {mode}: plays on"));
+                                }
+                                Err(error) => tally.note(format!(
+                                    "seed {seed}, decision {at}, {viewer:?}, {mode}, loaded: {error}"
+                                )),
+                            }
+                        }
+                    }
+                }
+                if actor != viewer {
+                    if let Some(a) = from_hand(&rows[row], state, actor) {
+                        let old = copied(state);
+                        let twin = (0..rows.len()).find_map(|other| {
+                            let b = from_hand(&rows[other], state, actor)?;
+                            let same =
+                                state.objects.get(a).card_def == state.objects.get(b).card_def;
+                            (b != a && same && old.contains(&a) != old.contains(&b))
+                                .then_some((b, other))
+                        });
+                        if let Some((b, other)) = twin {
+                            tally.add("the opponent plays one of two cards, one a former copy");
+                            played.casts.push(Cast {
+                                at,
+                                game: game.clone(),
+                                cards: [a, b],
+                                rows: [row, other],
+                            });
+                        }
+                    }
+                }
+                played.rows.push(local_menu(&game)[row].clone());
+                if let Err(error) = game.step(decision.episode_id, decision.step, row as u32) {
+                    tally.note(format!("seed {seed}, decision {at}: {error:?}"));
+                    break;
+                }
+            }
+            played.end = game;
+            played
+        }
+
+        /// Plays two games on with the same choices, and compares what the
+        /// viewer gets while the viewer sees the same in both.
+        #[allow(clippy::too_many_arguments)]
+        fn compare(
+            tally: &mut Tally,
+            family: &str,
+            label: &str,
+            games: [FastActorSessionV1; 2],
+            rows: &[Vec<u8>],
+            swap: Option<[ObjectId; 2]>,
+            viewer: PlayerId,
+            lists: &[Vec<u16>; 2],
+        ) {
+            tally.add(format!("{family}: pairs of games"));
+            let [mut one, mut two] = games;
+            let mut compared = 0;
+            let mut end = "end of the game";
+            for (at, chosen) in rows.iter().enumerate() {
+                let (FastActorResponseV1::Decision(d), FastActorResponseV1::Decision(e)) =
+                    (one.current_response(), two.current_response())
+                else {
+                    break;
+                };
+                if seat(d.acting_player) == viewer && d.legal_action_count >= 2 {
+                    let views = [&one, &two].map(view);
+                    if views[0].is_none() {
+                        end = "no view";
+                        break;
+                    }
+                    if views[0] != views[1] {
+                        end = "the viewer sees a difference";
+                        break;
+                    }
+                    let copies = live_copies(one.game_state());
+                    let old = !copied(one.game_state()).is_empty();
+                    if copies > 0 || old || at.is_multiple_of(8) {
+                        compared += 1;
+                        tally.add(format!("{family}: decisions compared"));
+                        if copies > 0 {
+                            tally.add(format!("{family}: decisions compared with a copy in play"));
+                        }
+                        for (mode, export) in EXPORT_MODES {
+                            let [x, y] =
+                                [&one, &two].map(|game| export_now(game, viewer, lists, export));
+                            let words = told(&x, &one, viewer, lists);
+                            tally.add(format!("{family}, {mode}: {words}"));
+                            if outcome(&x) != outcome(&y) {
+                                tally.add(format!("DIFFERENT, {family}, {mode}"));
+                                let values = [&x, &y].map(|out| match out {
+                                    Ok(out) => {
+                                        serde_json::from_slice(&out.bytes).unwrap_or_default()
+                                    }
+                                    Err(error) => serde_json::json!(short(error)),
+                                });
+                                let paths = diffs(&values[0], &values[1], String::new(), 5);
+                                tally.note(format!(
+                                    "DIFFERENT {family} {label}, {viewer:?}, {mode}, {at} later, \
+                                     {copies} copies: {paths:?}"
+                                ));
+                            }
+                        }
+                    }
+                }
+                let Some(a) = local_menu(&one).iter().position(|row| row == chosen) else {
+                    end = "no such choice in the first game";
+                    break;
+                };
+                let b = match swap {
+                    None => local_menu(&two).iter().position(|row| row == chosen),
+                    Some(_) => {
+                        let row = &plain_menu(&one, swap)[a];
+                        plain_menu(&two, None).iter().position(|other| other == row)
+                    }
+                };
+                let Some(b) = b else {
+                    end = "no such choice in the second game";
+                    break;
+                };
+                if one.step(d.episode_id, d.step, a as u32).is_err()
+                    || two.step(e.episode_id, e.step, b as u32).is_err()
+                {
+                    end = "a step fails";
+                    break;
+                }
+            }
+            tally.add(format!("{family} stops: {end}"));
+            if compared == 0 {
+                tally.add(format!("{family}: nothing compared"));
+            }
+        }
+
+        /// The three ways to change what the viewer can't see.
+        fn pairs(tally: &mut Tally, seed: u64) {
+            let viewer = BOTH[(seed / 2 % 2) as usize];
+            let (start, lists) = begin(COPIES, seed);
+            let game = play(tally, &start, &lists, viewer, seed);
+            tally.add("games");
+            if !copied(game.end.game_state()).is_empty() {
+                tally.add("games with a copy");
+            }
+
+            // Two cards that the viewer never saw change places in the deal.
+            let end = game.end.game_state();
+            let seen = project_v1(end, end.observation_journal.notes(), viewer);
+            let unseen: Vec<ObjectId> = hidden(end, viewer, viewer.opponent())
+                .into_iter()
+                .filter(|id| seen.objects[id.0 as usize].spans.is_empty())
+                .collect();
+            let first = game.start.game_state();
+            let differ = |a: ObjectId, b: ObjectId| {
+                first.objects.get(a).card_def != first.objects.get(b).card_def
+            };
+            let pair = unseen
+                .iter()
+                .flat_map(|&a| unseen.iter().map(move |&b| (a, b)))
+                .find(|&(a, b)| differ(a, b));
+            if let Some((a, b)) = pair {
+                let mut other = first.clone();
+                swap_objects(&mut other, a, b);
+                let two = FastActorSessionV1::import_infoset_v1(&game.start, other, 0);
+                let games = [game.start.clone(), two];
+                let label = format!("seed {seed}, {a:?} and {b:?}");
+                compare(
+                    tally, "deal", &label, games, &game.rows, None, viewer, &lists,
+                );
+            }
+
+            // A former copy and another hidden card change places.
+            for Slot {
+                at,
+                game: now,
+                cards,
+            } in &game.slots
+            {
+                let [a, b] = *cards;
+                let state = now.game_state();
+                let name = |id| CARD_DEFS[usize::from(state.objects.get(id).card_def)].name;
+                let family = if name(a) == name(b) {
+                    "slot, one name"
+                } else {
+                    "slot, two names"
+                };
+                let mut other = state.clone();
+                move_objects(&mut other, a, b);
+                let games = [state.clone(), other]
+                    .map(|state| FastActorSessionV1::import_infoset_v1(now, state, 0));
+                let label = format!("seed {seed}, decision {at}, {} and {}", name(a), name(b));
+                compare(
+                    tally,
+                    family,
+                    &label,
+                    games,
+                    &game.rows[*at..],
+                    None,
+                    viewer,
+                    &lists,
+                );
+            }
+
+            // The opponent plays the other card of the same name.
+            for Cast {
+                at,
+                game: now,
+                cards,
+                rows,
+            } in game.casts.iter().take(4)
+            {
+                let mut games = [now.clone(), now.clone()];
+                let mut failed = false;
+                for (game, row) in games.iter_mut().zip(rows) {
+                    let FastActorResponseV1::Decision(d) = game.current_response() else {
+                        unreachable!()
+                    };
+                    failed |= game.step(d.episode_id, d.step, *row as u32).is_err();
+                }
+                if failed {
+                    tally.add("cast: a step fails");
+                    continue;
+                }
+                let label = format!("seed {seed}, decision {at}, {cards:?}");
+                let rest = &game.rows[*at + 1..];
+                compare(
+                    tally,
+                    "cast",
+                    &label,
+                    games,
+                    rest,
+                    Some(*cards),
+                    viewer,
+                    &lists,
+                );
+            }
+        }
+
+        /// Which records a legal game holds, and what the player to act gets.
+        fn records(tally: &mut Tally, seed: u64) {
+            let (mut game, lists) = begin(RECORDS, seed);
+            let mut rng = SplitMix64::seed(seed ^ 0x51ed);
+            tally.add("games");
+            for _ in 0..DECISIONS {
+                let decision = match game.current_response() {
+                    FastActorResponseV1::Decision(decision) => decision,
+                    FastActorResponseV1::Terminal(end) => {
+                        tally.add(format!("game ends: {:?}", end.terminal_classification));
+                        break;
+                    }
+                };
+                let state = game.game_state();
+                let actor = seat(decision.acting_player);
+                let saved = [
+                    (
+                        "standard_v1",
+                        serde_json::to_value(&state.standard_v1).unwrap(),
+                    ),
+                    (
+                        "eternal_v1",
+                        serde_json::to_value(&state.eternal_v1).unwrap(),
+                    ),
+                ];
+                let held: Vec<&str> = FIELDS
+                    .iter()
+                    .filter(|(part, module, field)| {
+                        let (_, saved) = saved.iter().find(|(name, _)| name == part).unwrap();
+                        let at = if module.is_empty() {
+                            saved
+                        } else {
+                            &saved[*module]
+                        };
+                        at[*field].as_array().is_some_and(|rows| !rows.is_empty())
+                    })
+                    .map(|(_, _, field)| *field)
+                    .collect();
+                tally.add("decisions");
+                if held.is_empty() {
+                    tally.add("decisions without such a record");
+                }
+                if !held.is_empty() || rng.next_u64().is_multiple_of(8) {
+                    for (mode, export) in [EXPORT_MODES[0], EXPORT_MODES[3]] {
+                        let result = export_now(&game, actor, &lists, export);
+                        let result = told(&result, &game, actor, &lists);
+                        let held = if held.is_empty() {
+                            "none".into()
+                        } else {
+                            held.join(" ")
+                        };
+                        tally.add(format!("{mode}, held: {held}: {result}"));
+                    }
+                }
+                let rows = game
+                    .diagnostic_current_action_semantics()
+                    .unwrap_or_default();
+                let row = choose(&rows, &mut rng);
+                if let Err(error) = game.step(decision.episode_id, decision.step, row as u32) {
+                    tally.note(format!("seed {seed}: {error:?}"));
+                    break;
+                }
+            }
+        }
+
+        fn run(part: u64, one: fn(&mut Tally, u64)) -> ! {
+            let begun = Instant::now();
+            let mut tally = Tally::default();
+            let mut seed = part * 10_000;
+            while begun.elapsed() < BUDGET {
+                let result = catch_unwind(AssertUnwindSafe(|| one(&mut tally, seed)));
+                if let Err(message) = result {
+                    let text = match message.downcast_ref::<String>() {
+                        Some(text) => text.as_str(),
+                        None => message.downcast_ref::<&str>().copied().unwrap_or("?"),
+                    };
+                    tally.note(format!("seed {seed} panics: {text}"));
+                }
+                seed += 1;
+            }
+            tally.print()
+        }
+
+        #[test]
+        fn random1560_copies_part_0() {
+            run(0, pairs);
+        }
+
+        #[test]
+        fn random1560_copies_part_1() {
+            run(1, pairs);
+        }
+
+        #[test]
+        fn random1560_copies_part_2() {
+            run(2, pairs);
+        }
+
+        #[test]
+        fn random1560_records_part_0() {
+            run(4, records);
+        }
+
+        #[test]
+        fn random1560_records_part_1() {
+            run(5, records);
+        }
+    }
 }
 
 /// For one hosted run only, not for a pull request: does a legal game reach
