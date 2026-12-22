@@ -578,6 +578,46 @@ fn issue1442_an_old_save_with_a_new_host_for_an_aura_stops() {
     }
 }
 
+const CAULDRON: &str = "Agatha's Soul Cauldron";
+const BALLISTA: &str = "Walking Ballista";
+
+/// `actor`'s Council of Reeds as a Vehicle. It keeps its ability under Dress
+/// Down, so two Cauldrons may stay if one of them is a creature.
+fn council_vehicle(state: &mut GameState, actor: PlayerId) {
+    let council = put(state, actor, "Council of Reeds", Zone::Battlefield);
+    let targets = [Target::Object(council)];
+    cast_from_pool(state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+}
+
+/// Zoetic Glyph makes `actor`'s `artifact` a creature.
+fn animate_with_glyph(state: &mut GameState, actor: PlayerId, artifact: ObjectId) {
+    let targets = [Target::Object(artifact)];
+    cast_from_pool(state, actor, "Zoetic Glyph", &[ManaColor::U], 2, &targets);
+}
+
+/// `actor`'s `cauldron` exiles a `name` and puts its counter on `host`, which
+/// isn't the only creature. Returns the exiled card.
+fn borrow_for(
+    state: &mut GameState,
+    actor: PlayerId,
+    cauldron: ObjectId,
+    host: ObjectId,
+    name: &str,
+) -> ObjectId {
+    let donor = put(state, opponent_of(actor), name, Zone::Graveyard);
+    act(state, Action::ActivateAbility(cauldron, 0));
+    act(state, Action::ChooseTarget(Target::Object(donor)));
+    match settle(state) {
+        Some(Decision::ChooseTargets { legal_targets, .. }) => {
+            assert!(legal_targets.contains(&Target::Object(host)));
+            act(state, Action::ChooseTarget(Target::Object(host)));
+        }
+        other => panic!("expected the counter's target, got {other:?}"),
+    }
+    settled(state);
+    donor
+}
+
 /// Seat of the Synod, which Zoetic Glyph made a creature, borrows abilities from
 /// two of Agatha's Soul Cauldrons with Dress Down between them. Before #1540
 /// Dress Down overlooked the Seat, so an older save still counts the first
@@ -588,9 +628,7 @@ fn issue1442_an_old_save_with_a_new_host_for_an_aura_stops() {
 /// first Cauldron, a creature too, may stay beside the second.
 #[test]
 fn issue1540_an_old_save_with_a_borrowed_shot_keeps_that_shot() {
-    const CAULDRON: &str = "Agatha's Soul Cauldron";
     const ELVES: &str = "Llanowar Elves";
-    const BALLISTA: &str = "Walking Ballista";
     const FANATIC: &str = "Mogg Fanatic";
     for actor in [P0, P1] {
         let opponent = opponent_of(actor);
@@ -600,20 +638,14 @@ fn issue1540_an_old_save_with_a_borrowed_shot_keeps_that_shot() {
             } else {
                 (BALLISTA, [ELVES, FANATIC])
             };
-            let animate = |state: &mut GameState, artifact: ObjectId| {
-                let targets = [Target::Object(artifact)];
-                cast_from_pool(state, actor, "Zoetic Glyph", &[ManaColor::U], 2, &targets);
-            };
             let mut state = game(actor);
-            let council = put(&mut state, actor, "Council of Reeds", Zone::Battlefield);
-            let targets = [Target::Object(council)];
-            cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            council_vehicle(&mut state, actor);
             let seat = put(&mut state, actor, SEAT, Zone::Battlefield);
-            animate(&mut state, seat);
+            animate_with_glyph(&mut state, actor, seat);
             let key = put(&mut state, actor, "Voltaic Key", Zone::Battlefield);
             let early = cast_from_pool(&mut state, actor, CAULDRON, &[], 2, &[]);
             let mut ballista = borrow_from_cauldron(&mut state, actor, early, seat, first);
-            animate(&mut state, early);
+            animate_with_glyph(&mut state, actor, early);
             cast_dress_down(&mut state, actor);
             let late = cast_from_pool(&mut state, actor, CAULDRON, &[], 2, &[]);
             assert_eq!(state.objects.get(early).zone, Zone::Battlefield);
@@ -624,18 +656,7 @@ fn issue1540_an_old_save_with_a_borrowed_shot_keeps_that_shot() {
                     act(&mut state, Action::ChooseTarget(Target::Object(late)));
                     settled(&mut state);
                 }
-                let donor = put(&mut state, opponent, name, Zone::Graveyard);
-                act(&mut state, Action::ActivateAbility(late, 0));
-                act(&mut state, Action::ChooseTarget(Target::Object(donor)));
-                // The counter can go on the Seat or on the first Cauldron.
-                match settle(&mut state) {
-                    Some(Decision::ChooseTargets { legal_targets, .. }) => {
-                        assert!(legal_targets.contains(&Target::Object(seat)));
-                        act(&mut state, Action::ChooseTarget(Target::Object(seat)));
-                    }
-                    other => panic!("expected the counter's target, got {other:?}"),
-                }
-                settled(&mut state);
+                let donor = borrow_for(&mut state, actor, late, seat, name);
                 if name == BALLISTA {
                     ballista = donor;
                 }
@@ -680,6 +701,79 @@ fn issue1540_an_old_save_with_a_borrowed_shot_keeps_that_shot() {
             assert_eq!(resolved.players[opponent.index()].life, 19);
             assert_eq!(resolved.objects.get(seat).zone, Zone::Battlefield);
             assert_eq!(resolved.objects.get(seat).counters.plus1_plus1, 2);
+        }
+    }
+}
+
+/// Two Cauldrons with Dress Down between them each exile a Walking Ballista. The
+/// menu shows their equal shots as one, that of the first Cauldron if the host
+/// has both. An older save knows which Ballista its shot came from.
+///
+/// Dress Down is Oko's Elk now and takes nothing from Dryad Arbor (613.8a). Before
+/// #1540 it still did, so an older save has the second Ballista's shot. That one
+/// is still there and goes on, although the menu shows the first one's now. A
+/// Seat of the Synod that Zoetic Glyph made a creature does lose the first
+/// Ballista's shot to Dress Down, which overlooked it before. The second one's
+/// doesn't take its place: the game stops.
+#[test]
+fn issue1540_an_old_save_keeps_to_its_own_one_of_two_equal_shots() {
+    for actor in [P0, P1] {
+        let opponent = opponent_of(actor);
+        for (arbor, new) in CASES {
+            let mut state = game(actor);
+            council_vehicle(&mut state, actor);
+            let name = if arbor { ARBOR } else { SEAT };
+            let host = put(&mut state, actor, name, Zone::Battlefield);
+            if !arbor {
+                animate_with_glyph(&mut state, actor, host);
+            }
+            let early = cast_from_pool(&mut state, actor, CAULDRON, &[], 2, &[]);
+            let first = borrow_from_cauldron(&mut state, actor, early, host, BALLISTA);
+            animate_with_glyph(&mut state, actor, early);
+            let dress = cast_dress_down(&mut state, actor);
+            if arbor {
+                coat_and_make_elk(&mut state, actor, dress);
+            }
+            let late = cast_from_pool(&mut state, actor, CAULDRON, &[], 2, &[]);
+            let second = borrow_for(&mut state, actor, late, host, BALLISTA);
+            for cauldron in [early, late] {
+                assert_eq!(state.objects.get(cauldron).zone, Zone::Battlefield);
+            }
+            assert_eq!(state.objects.get(host).counters.plus1_plus1, 2);
+
+            // One shot, with the same index before and now.
+            let shoot = |state: &mut GameState| {
+                assert_eq!(saga_slots(state, host), [2]);
+                act(state, Action::ActivateAbility(host, 2));
+                assert!(matches!(next(state), Decision::ChooseTargets { .. }));
+            };
+            if arbor {
+                play_with_elk(&mut state, new, shoot);
+            } else {
+                let record = std::mem::take(dress_downs(&mut state));
+                assert_eq!(record.len(), 1);
+                shoot(&mut state);
+                *dress_downs(&mut state) = record;
+            }
+            let pending = state.engine.pending_activation.as_ref().unwrap();
+            let grant = pending.cauldron_grant.0.unwrap();
+            let donor = if arbor && !new { second } else { first };
+            assert_eq!((grant.donor.source, grant.local_index), (donor, 1));
+
+            let answer = Action::ChooseTarget(Target::Player(opponent));
+            if !arbor {
+                stops(&state, host, answer);
+                continue;
+            }
+            let mut chosen = reload_mana_game(&state);
+            act(&mut chosen, answer);
+            next(&mut chosen);
+            assert_eq!(chosen.stack.len(), 1);
+            assert_eq!(chosen.stack[0].v4.cauldron_grant.0, Some(grant));
+            assert_eq!(chosen.objects.get(host).counters.plus1_plus1, 1);
+            let mut resolved = reload_mana_game(&chosen);
+            settled(&mut resolved);
+            assert_eq!(resolved.players[opponent.index()].life, 19);
         }
     }
 }

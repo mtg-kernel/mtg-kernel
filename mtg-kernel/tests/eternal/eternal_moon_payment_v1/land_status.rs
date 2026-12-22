@@ -1255,30 +1255,84 @@ fn issue1540_an_old_save_with_longbows_ability_on_the_stack_plays_on() {
     }
 }
 
+/// Uses Longbow's shot from `forest` on the other player, live and with a save
+/// loaded at the target choice and with the shot on the stack.
+fn check_longbow_shot(state: &GameState, actor: PlayerId, forest: ObjectId, what: &str) {
+    let opponent = opponent_of(actor);
+    for reload in [false, true] {
+        let mut state = state.clone();
+        assert_eq!(saga_slots(&mut state, forest), [0], "{what}");
+        act(&mut state, Action::ActivateAbility(forest, 0));
+        assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+        if reload {
+            state = reload_mana_game(&state);
+        }
+        act(&mut state, Action::ChooseTarget(Target::Player(opponent)));
+        next(&mut state);
+        assert_eq!(state.stack.len(), 1, "{what}");
+        if reload {
+            state = reload_mana_game(&state);
+        }
+        settled(&mut state);
+        assert!(state.objects.get(forest).tapped, "{what}");
+        assert_eq!(state.players[opponent.index()].life, 19, "{what}");
+    }
+}
+
 /// Longbow attached after Dress Down came in is the newer effect, so the
 /// Forest keeps the ability (613.7). A save plays on at the target choice and
 /// with the ability on the stack.
 #[test]
 fn issue1540_longbow_attached_after_dress_down_still_works() {
     for actor in [P0, P1] {
-        let shot = Action::ChooseTarget(Target::Player(actor.opponent()));
         let mut state = game(actor);
         let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
         cast_life(&mut state, actor);
         cast_dress_down(&mut state, actor);
         equip_longbow(&mut state, actor, forest);
-        assert_eq!(saga_slots(&mut state, forest), [0]);
-        act(&mut state, Action::ActivateAbility(forest, 0));
-        assert!(matches!(next(&mut state), Decision::ChooseTargets { .. }));
+        check_longbow_shot(&state, actor, forest, "one Dress Down");
+    }
+}
 
-        let mut chosen = reload_mana_game(&state);
-        act(&mut chosen, shot);
-        next(&mut chosen);
-        assert_eq!(chosen.stack.len(), 1);
-        let mut resolved = reload_mana_game(&chosen);
-        settled(&mut resolved);
-        assert!(resolved.objects.get(forest).tapped);
-        assert_eq!(resolved.players[actor.opponent().index()].life, 19);
+/// A Forest that Life made a creature gets Longbow between two Dress Downs
+/// under Opalescence. If both are creatures, each takes the other's ability.
+/// That is a loop, so the older one applies first and the newer one takes
+/// nothing (613.8b): the Forest keeps Longbow's shot. If Swift Reconfiguration
+/// made one of them a Vehicle, only that one applies. The older one leaves the
+/// shot, the newer one takes it.
+#[test]
+fn issue1540_two_dress_downs_that_are_creatures_leave_a_later_longbow() {
+    use ManaColor::W;
+    for actor in [P0, P1] {
+        for vehicle in [None, Some(0), Some(1)] {
+            let what = format!("the Dress Down that is a Vehicle: {vehicle:?}");
+            let mut state = game(actor);
+            let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+            cast_from_pool(&mut state, actor, "Opalescence", &[W, W], 2, &[]);
+            cast_life(&mut state, actor);
+            let older = cast_dress_down(&mut state, actor);
+            equip_longbow(&mut state, actor, forest);
+            let dress = [older, cast_dress_down(&mut state, actor)];
+            if let Some(vehicle) = vehicle {
+                let targets = [Target::Object(dress[vehicle])];
+                cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
+            }
+            for (index, object) in dress.into_iter().enumerate() {
+                assert_eq!(
+                    engine::object_has_type(&state, object, CardType::Creature),
+                    vehicle != Some(index),
+                    "{what}"
+                );
+            }
+            if vehicle == Some(1) {
+                for mut branch in [state.clone(), reload_mana_game(&state)] {
+                    assert!(saga_slots(&mut branch, forest).is_empty(), "{what}");
+                    reject_tap(&branch, Action::ActivateAbility(forest, 0));
+                }
+                remove_setter(&mut state, actor, dress[1]);
+            }
+            check_longbow_shot(&state, actor, forest, &what);
+        }
     }
 }
 

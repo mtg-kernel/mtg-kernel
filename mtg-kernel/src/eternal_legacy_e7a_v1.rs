@@ -3012,15 +3012,29 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
         });
     // A Dress Down that lost its own ability, for example as Oko's Elk, takes
     // none (613.8a). Everything but such a land still loses them here (#1603).
+    // One that is a creature loses its ability to one that isn't. If all are
+    // creatures, that is a loop, so the oldest applies first and the others
+    // lose theirs to it (613.8b). Asking for a Dress Down's types never asks
+    // about a land's abilities, so it doesn't come back here.
     if settled_land {
-        dress_down = dress_downs(state, Some(object))
+        let able: Vec<(bool, u64)> = dress_downs(state, Some(object))
             .filter(|&(dress, _)| {
                 !crate::continuous_characteristics_v1::loses_abilities_without_dress_down(
                     state, dress,
                 )
             })
-            .map(|(_, timestamp)| timestamp)
-            .max()?;
+            .map(|(dress, timestamp)| {
+                let creature = crate::engine::object_has_type(state, dress, CardType::Creature);
+                (creature, timestamp)
+            })
+            .collect();
+        let latest_noncreature = able
+            .iter()
+            .filter(|(creature, _)| !creature)
+            .map(|&(_, timestamp)| timestamp)
+            .max();
+        dress_down =
+            latest_noncreature.or_else(|| able.iter().map(|&(_, timestamp)| timestamp).min())?;
     }
     let is_creature = match crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
         state,
