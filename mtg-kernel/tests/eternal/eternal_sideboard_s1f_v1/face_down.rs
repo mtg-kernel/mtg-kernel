@@ -96,7 +96,7 @@ fn check_same_view(games: &[GameState; 2], what: &str) {
 /// Dress Down applies to every face-up land that is a creature. It must not
 /// treat a face-down Forest differently from a face-down Brainstorm: whether
 /// Lightning Bolt can target it depends on the shroud of Lightning Greaves. The
-/// same goes for a Dress Down that is Oko's Elk, which leaves face-up lands alone.
+/// same goes for a Dress Down that is Oko's Elk.
 #[test]
 fn issue1540_dress_down_does_not_tell_a_face_down_land_from_another_card() {
     for player in [P0, P1] {

@@ -2991,77 +2991,91 @@ pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u
     // its abilities either (wave S1m), nor does an Invasion Submersible's
     // after its exhaust ability (wave S1q), nor an animated land's or
     // artifact's, which a resolved ability gave it (Celestial Colonnade).
-    // For a printed land, ask what it is now: Life, Zoetic Glyph and others
-    // make lands creatures too. That query never asks about a land's own
-    // abilities, so it doesn't come back here. It could for other permanents
-    // (two Opalescences, Volrath's Shapeshifter). A face-down land is left out,
-    // or the opponent could tell it from another noncreature card (#1506).
-    // So is an enchantment land under Opalescence: if both entered together,
-    // Valgavoth's Lair still chooses a color (614.12). A Lair that still owes
-    // that choice is left out whatever animates it.
     if live.zone != Zone::Battlefield {
         return None;
     }
-    let mut dress_down = active_dress_down_timestamp(state, Some(object))?;
-    let settled_land = live.v4.face_down_v1.is_none()
-        && CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
-            def.types_for_face(live.v4.face_index)
-                .contains(&CardType::Land)
-                && (def.name != crate::eternal_legacy_e8a_v1::VALGAVOTHS_LAIR
-                    || live.v4.chosen_color.is_some())
-        });
-    // A Dress Down that lost its own ability, for example as Oko's Elk, takes
-    // none (613.8a). Everything but such a land still loses them here (#1603).
-    // One that is a creature loses its ability to one that isn't. If all are
-    // creatures, that is a loop, so the oldest applies first and the others
-    // lose theirs to it (613.8b). Asking for a Dress Down's types never asks
-    // about a land's abilities, so it doesn't come back here.
-    if settled_land {
-        let able: Vec<(bool, u64)> = dress_downs(state, Some(object))
-            .filter(|&(dress, _)| {
-                !crate::continuous_characteristics_v1::loses_abilities_without_dress_down(
-                    state, dress,
-                )
-            })
-            .map(|(dress, timestamp)| {
-                let creature = crate::engine::object_has_type(state, dress, CardType::Creature);
-                (creature, timestamp)
-            })
-            .collect();
-        let latest_noncreature = able
-            .iter()
-            .filter(|(creature, _)| !creature)
-            .map(|&(_, timestamp)| timestamp)
-            .max();
-        dress_down =
-            latest_noncreature.or_else(|| able.iter().map(|&(_, timestamp)| timestamp).min())?;
-    }
-    let is_creature = match crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
+    let vehicle = crate::eternal_cube_c9b_v1::swift_reconfiguration_type_override(
         state,
         object,
         CardType::Creature,
-    ) {
+    );
+    let is_creature = match vehicle {
         Some(answer) => answer,
         None => {
             CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
-                let types = def.types_for_face(live.v4.face_index);
-                types.contains(&CardType::Creature)
+                def.types_for_face(live.v4.face_index)
+                    .contains(&CardType::Creature)
                     || (live.v4.animation_timestamp.is_some() && def.animation.is_some())
-                    || (settled_land
-                        && crate::engine::object_has_type(state, object, CardType::Creature)
-                        && crate::eternal_premodern_p1b_v1::statics::has_type_override(
-                            state,
-                            object,
-                            CardType::Creature,
-                        )
-                        .is_none())
             }) || crate::eternal_sideboard_s1m_v1::stationed(state, object)
                 || crate::eternal_sideboard_s1q_v1::animated(state, object)
                 || crate::eternal_cube_c9a_v1::is_earthbent(state, object)
                 || crate::eternal_cube_c9c_v1::nissa_animated_timestamp(state, object).is_some()
         }
     };
-    is_creature.then_some(dress_down)
+    // These lose them even to a Dress Down without its own ability (#1603).
+    if is_creature {
+        return active_dress_down_timestamp(state, Some(object));
+    }
+    // Life, Zoetic Glyph and others make lands creatures too. For a printed
+    // land, ask what it is now. That query never asks about a land's own
+    // abilities, so it doesn't come back here. It could for other permanents
+    // (two Opalescences, Volrath's Shapeshifter). A face-down land is left out,
+    // or the opponent could tell it from another noncreature card (#1506).
+    // So is an enchantment land under Opalescence: if both entered together,
+    // Valgavoth's Lair still chooses a color (614.12). A Lair that still owes
+    // that choice is left out whatever animates it.
+    let printed_land = live.v4.face_down_v1.is_none()
+        && CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
+            def.types_for_face(live.v4.face_index)
+                .contains(&CardType::Land)
+                && (def.name != crate::eternal_legacy_e8a_v1::VALGAVOTHS_LAIR
+                    || live.v4.chosen_color.is_some())
+        });
+    if !printed_land || vehicle.is_some() {
+        return None;
+    }
+    only_dress_down_timestamp(state).filter(|_| {
+        crate::engine::object_has_type(state, object, CardType::Creature)
+            && crate::eternal_premodern_p1b_v1::statics::has_type_override(
+                state,
+                object,
+                CardType::Creature,
+            )
+            .is_none()
+    })
+}
+
+/// The timestamp of the only Dress Down on the battlefield, if it still has its
+/// ability. Beside a second one, a copy without a record included, which of them
+/// applies can depend on their types and order (613.8). One without its ability
+/// takes none (613.8a). In both cases there is no answer here, and lands keep
+/// what they had before #1540.
+pub(crate) fn only_dress_down_timestamp(state: &GameState) -> Option<u64> {
+    let records = &read_state(state)?.dress_downs;
+    if records.is_empty() {
+        return None;
+    }
+    let mut named = [PlayerId::P0, PlayerId::P1]
+        .into_iter()
+        .flat_map(|player| state.players[player.index()].battlefield.iter().copied())
+        .filter(|&object| {
+            let live = state.objects.get(object);
+            live.v4.face_down_v1.is_none()
+                && CARD_DEFS
+                    .get(live.card_def as usize)
+                    .is_some_and(|def| def.name == DRESS_DOWN)
+        });
+    let dress = named.next()?;
+    if named.next().is_some()
+        || crate::continuous_characteristics_v1::loses_abilities_without_dress_down(state, dress)
+    {
+        return None;
+    }
+    let link = live_link(state, dress);
+    records
+        .iter()
+        .find(|(recorded, _)| *recorded == link)
+        .map(|&(_, timestamp)| timestamp)
 }
 
 /// Existing Dress Down effects also apply to a prospective creature entry
@@ -3070,21 +3084,10 @@ pub(crate) fn active_dress_down_timestamp(
     state: &GameState,
     except: Option<ObjectId>,
 ) -> Option<u64> {
-    dress_downs(state, except)
-        .map(|(_, timestamp)| timestamp)
-        .max()
-}
-
-/// The recorded Dress Downs on the battlefield other than `except`, with their
-/// timestamps. One of them can have lost its own ability.
-fn dress_downs(
-    state: &GameState,
-    except: Option<ObjectId>,
-) -> impl Iterator<Item = (ObjectId, u64)> + '_ {
-    read_state(state)
-        .into_iter()
-        .flat_map(|e7a| e7a.dress_downs.iter())
-        .filter(move |(link, _)| {
+    read_state(state)?
+        .dress_downs
+        .iter()
+        .filter(|(link, _)| {
             Some(link.object) != except
                 && state.objects.try_get(link.object).is_some_and(|dress| {
                     dress.zone == Zone::Battlefield
@@ -3095,7 +3098,8 @@ fn dress_downs(
                             .is_some_and(|def| def.name == DRESS_DOWN)
                 })
         })
-        .map(|(link, timestamp)| (link.object, *timestamp))
+        .map(|(_, timestamp)| *timestamp)
+        .max()
 }
 
 /// Yavimaya, Cradle of Growth: "Each land is a Forest in addition to its

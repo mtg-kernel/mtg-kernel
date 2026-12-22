@@ -6436,12 +6436,14 @@ fn cauldron_colorless() -> EffectOp {
     }
 }
 
-/// Every ability the Cauldrons grant `host` now, equal ones included: the
-/// donor, its local index and the ability.
-fn surviving_cauldron_grants(
+/// Dense actions include every local ability instead of reserving eight
+/// slots per exiled card. Equivalent choices without a limit on activations
+/// need only one action. Limited ones keep one for each donor, except Captain
+/// Marvel's power-up, whose limit isn't checked here.
+pub(crate) fn cauldron_granted_abilities(
     state: &GameState,
     host: ObjectId,
-) -> Vec<(ObjectId, u16, crate::card_def::ActivatedAbilityDef)> {
+) -> Vec<(u8, ObjectId, u16, crate::card_def::ActivatedAbilityDef)> {
     let live = state.objects.get(host);
     if live.zone != Zone::Battlefield
         || live.counters.plus1_plus1 <= 0
@@ -6449,7 +6451,9 @@ fn surviving_cauldron_grants(
     {
         return Vec::new();
     }
-    let mut grants = Vec::new();
+    let printed = CARD_DEFS[live.card_def as usize].activated_abilities.len();
+    let first = crate::engine::cauldron_activation_start(state, host, printed);
+    let mut granted: Vec<(u8, ObjectId, u16, crate::card_def::ActivatedAbilityDef)> = Vec::new();
     for card in cauldron_exiled_creature_cards(state, live.controller) {
         let donor = state.objects.get(card);
         let cauldron = donor.v4.exiled_by.expect("exiled with a live Cauldron");
@@ -6470,53 +6474,31 @@ fn surviving_cauldron_grants(
         let def = &CARD_DEFS[donor.card_def as usize];
         for local in 0..def.activated_abilities.len() + def.mana_ability_choices.len() {
             let local = u16::try_from(local).expect("catalog ability count fits u16");
-            if let Some(ability) = cauldron_ability_of(donor.card_def, local) {
-                grants.push((card, local, ability));
+            let Some(ability) = cauldron_ability_of(donor.card_def, local) else {
+                continue;
+            };
+            let once = def.name == "Surge Engine" && local == 2;
+            if !once
+                && ability.max_activations_per_turn.is_none()
+                && granted.iter().any(|(_, _, _, earlier)| {
+                    earlier.max_activations_per_turn.is_none()
+                        && earlier.cost == ability.cost
+                        && earlier.target_spec == ability.target_spec
+                        && earlier.sorcery_speed_only == ability.sorcery_speed_only
+                        && earlier.activation_target_filter == ability.activation_target_filter
+                        && (earlier.effect)() == (ability.effect)()
+                })
+            {
+                continue;
             }
+            let index = u8::try_from(first + granted.len())
+                .expect("distinct Cauldron actions exceed the engine action index capacity");
+            assert_ne!(
+                index, 255,
+                "Cauldron action collides with turn-face-up action"
+            );
+            granted.push((index, card, local, ability));
         }
-    }
-    grants
-}
-
-/// Dense actions include every local ability instead of reserving eight
-/// slots per exiled card. Equivalent unrestricted choices need only one
-/// action; restricted abilities retain their separate granting identities.
-pub(crate) fn cauldron_granted_abilities(
-    state: &GameState,
-    host: ObjectId,
-) -> Vec<(u8, ObjectId, u16, crate::card_def::ActivatedAbilityDef)> {
-    let grants = surviving_cauldron_grants(state, host);
-    if grants.is_empty() {
-        return Vec::new();
-    }
-    let printed = CARD_DEFS[state.objects.get(host).card_def as usize]
-        .activated_abilities
-        .len();
-    let first = crate::engine::cauldron_activation_start(state, host, printed);
-    let mut granted: Vec<(u8, ObjectId, u16, crate::card_def::ActivatedAbilityDef)> = Vec::new();
-    for (card, local, ability) in grants {
-        let def = &CARD_DEFS[state.objects.get(card).card_def as usize];
-        let once = def.name == "Surge Engine" && local == 2;
-        if !once
-            && ability.max_activations_per_turn.is_none()
-            && granted.iter().any(|(_, _, _, earlier)| {
-                earlier.max_activations_per_turn.is_none()
-                    && earlier.cost == ability.cost
-                    && earlier.target_spec == ability.target_spec
-                    && earlier.sorcery_speed_only == ability.sorcery_speed_only
-                    && earlier.activation_target_filter == ability.activation_target_filter
-                    && (earlier.effect)() == (ability.effect)()
-            })
-        {
-            continue;
-        }
-        let index = u8::try_from(first + granted.len())
-            .expect("distinct Cauldron actions exceed the engine action index capacity");
-        assert_ne!(
-            index, 255,
-            "Cauldron action collides with turn-face-up action"
-        );
-        granted.push((index, card, local, ability));
     }
     granted
 }
@@ -6541,8 +6523,7 @@ pub(crate) fn capture_cauldron_grant(
 }
 
 /// The ability of `grant` while `host` still has it, whatever its index is
-/// now. That index moves when an earlier Cauldron's grant is lost, and an
-/// equal ability that comes back from an earlier one takes its menu entry.
+/// now. That index moves when an earlier Cauldron's grant is lost.
 pub(crate) fn cauldron_grant_ability(
     state: &GameState,
     host: ObjectId,
@@ -6552,13 +6533,13 @@ pub(crate) fn cauldron_grant_ability(
     if AbilitySourceContractV4::capture(state, host) != grant.host {
         return None;
     }
-    surviving_cauldron_grants(state, host)
+    cauldron_granted_abilities(state, host)
         .into_iter()
-        .find(|&(card, local, _)| {
+        .find(|&(_, card, local, _)| {
             local == grant.local_index
                 && AbilitySourceContractV4::capture(state, card) == grant.donor
         })
-        .map(|(_, _, ability)| ability)
+        .map(|(_, _, _, ability)| ability)
 }
 
 pub(crate) fn cauldron_activation_allowed(

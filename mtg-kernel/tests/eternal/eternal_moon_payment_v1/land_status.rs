@@ -1,6 +1,7 @@
 //! A permanent that stops being a land has no land types (205.1a, 205.3d).
-//! Dress Down takes the abilities of every land that is a creature, but not
-//! the land types that effects set or add in layer 4 (613.1, 613.6).
+//! Dress Down takes the abilities of a land that is a creature, but not the
+//! land types that effects set or add in layer 4 (613.1, 613.6). Beside a second
+//! Dress Down, or once it lost its own ability, it does what it did before #1540.
 use super::*;
 use mtg_kernel::card_def::{CardType, Subtype};
 use mtg_kernel::engine::UnsupportedMechanic;
@@ -375,8 +376,9 @@ fn coat_and_make_elk(state: &mut GameState, player: PlayerId, target: ObjectId) 
 }
 
 /// A Dress Down that is Oko's Elk has lost the ability its effect comes from,
-/// so it takes nothing from a land (613.8a), whichever came first: Life or the
-/// +1. A second Dress Down that still has its ability does.
+/// so it takes nothing from a land that Life made a creature (613.8a), whichever
+/// came first: Life or the +1. A Dryad Arbor keeps the mana of the type that
+/// Spreading Seas set.
 #[test]
 fn issue1540_a_dress_down_without_its_ability_leaves_lands_alone() {
     use ManaColor::{G, U};
@@ -400,8 +402,6 @@ fn issue1540_a_dress_down_without_its_ability_leaves_lands_alone() {
                 assert!(engine::object_has_type(&branch, land, CardType::Creature));
                 check_land(&mut branch, land, &dual, &[U, G], &what);
                 check_payment(&branch, land, U, true, &what);
-                let second = cast_dress_down(&mut branch, actor);
-                check_dressed_down(&branch, actor, (land, second), (&dual, &[U, G]), &what);
             }
 
             let what = format!("Spreading Seas, the Elk first: {elk_first}");
@@ -425,35 +425,11 @@ fn issue1540_a_dress_down_without_its_ability_leaves_lands_alone() {
     }
 }
 
-/// Dryad Arbor is a creature by itself. Beside a Dress Down that is an Elk and
-/// one that isn't, it has no mana, whichever of them is older. Once the other
-/// one is gone it has its mana beside the Elk.
+/// A Dress Down that is an Elk still takes the abilities of creatures that it
+/// already reached before #1540 (#1603): Llanowar Elves and Dryad Arbor have no
+/// mana beside it, and have it again once the Elk is gone.
 #[test]
-fn issue1540_a_second_dress_down_beside_an_elk_takes_an_arbors_mana() {
-    for actor in [P0, P1] {
-        for older in [true, false] {
-            let what = format!("the older Dress Down is the Elk: {older}");
-            let mut state = game(actor);
-            let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
-            let first = cast_dress_down(&mut state, actor);
-            let second = cast_dress_down(&mut state, actor);
-            let (elk, able) = if older {
-                (first, second)
-            } else {
-                (second, first)
-            };
-            coat_and_make_elk(&mut state, actor, elk);
-            let dryad = (&[Subtype::Dryad, Subtype::Forest][..], &[ManaColor::G][..]);
-            check_dressed_down(&state, actor, (arbor, able), dryad, &what);
-        }
-    }
-}
-
-/// Only lands are left alone by a Dress Down that is an Elk. Llanowar Elves
-/// still have no mana beside it, as before (#1603), and have it again once
-/// the Elk is gone.
-#[test]
-fn issue1540_an_elk_dress_down_still_takes_the_mana_of_llanowar_elves() {
+fn issue1540_an_elk_dress_down_still_takes_the_mana_of_elves_and_arbor() {
     use ManaColor::{G, R};
     for actor in [P0, P1] {
         let mut state = game(actor);
@@ -463,8 +439,9 @@ fn issue1540_an_elk_dress_down_still_takes_the_mana_of_llanowar_elves() {
         let dress = cast_dress_down(&mut state, actor);
         coat_and_make_elk(&mut state, actor, dress);
         for mut branch in [state.clone(), reload_mana_game(&state)] {
-            assert_offers(&mut branch, elves, &[], "beside the Elk");
-            assert_offers(&mut branch, arbor, &[G], "beside the Elk");
+            for source in [elves, arbor] {
+                assert_offers(&mut branch, source, &[], "beside the Elk");
+            }
             let bolt = put(&mut branch, actor, "Lightning Bolt", Zone::Hand);
             pool(&mut branch, actor, &[R], 0);
             cast(&mut branch, bolt, &[Target::Object(dress)]);
@@ -477,30 +454,49 @@ fn issue1540_an_elk_dress_down_still_takes_the_mana_of_llanowar_elves() {
     }
 }
 
-/// Opalescence makes two Dress Downs creatures. Neither counts as one that
-/// lost its ability: an animated land still has no mana.
+/// A Dress Down that Opalescence made a creature still has its ability: a land
+/// that Life made a creature has no mana. Beside a second Dress Down that land
+/// keeps its mana as before #1540, with or without Opalescence, although it
+/// should have none. So does a Dryad Arbor the mana of Spreading Seas.
 #[test]
-fn issue1540_dress_downs_that_are_creatures_still_take_a_lands_mana() {
+fn issue1540_only_a_single_dress_down_takes_the_mana_of_an_animated_land() {
     use ManaColor::{G, U, W};
     let dual = [Subtype::Forest, Subtype::Island];
+    let arbor_island = [Subtype::Dryad, Subtype::Island];
     for actor in [P0, P1] {
-        for second in [false, true] {
-            let what = format!("Opalescence, two Dress Downs: {second}");
+        for opalescence in [false, true] {
             let mut state = game(actor);
             let land = put(&mut state, actor, "Tropical Island", Zone::Battlefield);
-            cast_from_pool(&mut state, actor, "Opalescence", &[W, W], 2, &[]);
-            let dress = cast_dress_down(&mut state, actor);
-            if second {
-                cast_dress_down(&mut state, actor);
+            let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
+            let targets = [Target::Object(arbor)];
+            cast_from_pool(&mut state, actor, "Spreading Seas", &[U], 1, &targets);
+            if opalescence {
+                cast_from_pool(&mut state, actor, "Opalescence", &[W, W], 2, &[]);
             }
+            let dress = cast_dress_down(&mut state, actor);
             cast_life(&mut state, actor);
-            assert!(engine::object_has_type(&state, dress, CardType::Creature));
-            for mut branch in [state.clone(), reload_mana_game(&state)] {
-                check_land(&mut branch, land, &dual, &[], &what);
-                for color in [U, G] {
-                    reject_tap(&branch, Action::ActivateManaAbilityChoice(land, color));
+            assert_eq!(
+                engine::object_has_type(&state, dress, CardType::Creature),
+                opalescence
+            );
+            let mut both = state.clone();
+            cast_dress_down(&mut both, actor);
+            let games: [(GameState, &[ManaColor], &[ManaColor]); 2] =
+                [(state, &[], &[]), (both, &[U, G], &[U])];
+            for (game, colors, seas) in games {
+                let one = colors.is_empty();
+                let what = format!("Opalescence: {opalescence}, one Dress Down: {one}");
+                for mut branch in [game.clone(), reload_mana_game(&game)] {
+                    assert!(engine::object_has_type(&branch, land, CardType::Creature));
+                    check_land(&mut branch, land, &dual, colors, &what);
+                    check_payment(&branch, land, G, !one, &what);
+                    check_land(&mut branch, arbor, &arbor_island, seas, &what);
+                    if one {
+                        for color in [U, G] {
+                            reject_tap(&branch, Action::ActivateManaAbilityChoice(land, color));
+                        }
+                    }
                 }
-                check_payment(&branch, land, U, false, &what);
             }
         }
     }
@@ -1156,7 +1152,8 @@ fn issue1540_a_lair_that_enters_with_opalescence_still_chooses_under_dress_down(
 /// its color (614.12). It is asked once Blood Moon is gone. Life and Dress Down
 /// don't take that question away, also when Dress Down is Oko's Elk. On its
 /// player's next turn the Lair pays with that color as a creature, but not
-/// under a new Dress Down.
+/// under a new Dress Down. If the Elk is still there, that is the second one, and
+/// the Lair keeps its mana as before #1540.
 #[test]
 fn issue1540_a_lair_that_returned_with_blood_moon_still_chooses_under_dress_down() {
     use ManaColor::B;
@@ -1211,8 +1208,9 @@ fn issue1540_a_lair_that_returned_with_blood_moon_still_chooses_under_dress_down
             assert_offers(&mut state, lair, &[B], &what);
             check_payment(&state, lair, B, true, &what);
             cast_dress_down(&mut state, actor);
-            assert_offers(&mut state, lair, &[], &what);
-            check_payment(&state, lair, B, false, &what);
+            let colors: &[ManaColor] = if elk { &[B] } else { &[] };
+            assert_offers(&mut state, lair, colors, &what);
+            check_payment(&state, lair, B, elk, &what);
         }
     }
 }
@@ -1364,42 +1362,81 @@ fn issue1540_longbow_attached_after_dress_down_still_works() {
     }
 }
 
-/// A Forest that Life made a creature gets Longbow between two Dress Downs
-/// under Opalescence. If both are creatures, each takes the other's ability.
-/// That is a loop, so the older one applies first and the newer one takes
-/// nothing (613.8b): the Forest keeps Longbow's shot. If Swift Reconfiguration
-/// made one of them a Vehicle, only that one applies. The older one leaves the
-/// shot, the newer one takes it.
+/// Two Dress Downs, both creatures through Opalescence, except as named.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pair {
+    Creatures,
+    OlderIsVehicle,
+    NewerIsVehicle,
+    /// Shifting Woodland became a copy of Dress Down, which leaves no record.
+    OlderIsWoodland,
+}
+
+/// `actor`'s Shifting Woodland becomes a copy of Dress Down until end of turn.
+fn woodland_as_dress_down(state: &mut GameState, actor: PlayerId) -> ObjectId {
+    let woodland = put(state, actor, "Shifting Woodland", Zone::Battlefield);
+    for name in ["Lightning Bolt", "Mind Stone", "Island"] {
+        put(state, actor, name, Zone::Graveyard);
+    }
+    let card = put(state, actor, "Dress Down", Zone::Graveyard);
+    pool(state, actor, &[ManaColor::G; 2], 2);
+    act(state, Action::ActivateAbility(woodland, 0));
+    act(state, Action::ChooseTarget(Target::Object(card)));
+    settled(state);
+    assert_eq!(
+        state.objects.get(woodland).card_def,
+        state.objects.get(card).card_def
+    );
+    assert!(!engine::object_has_type(state, woodland, CardType::Land));
+    woodland
+}
+
+/// A Forest that Life made a creature gets Longbow between two Dress Downs. If
+/// Opalescence made both creatures, each takes the other's ability. That is a
+/// loop, so the older one applies first and the newer one takes nothing
+/// (613.8b): the Forest keeps Longbow's shot. The game doesn't work out which of
+/// two Dress Downs applies to such a land. The Forest keeps the shot in every
+/// case, as before #1540, also where the newer one should take it because only
+/// that one is a Vehicle.
 #[test]
-fn issue1540_two_dress_downs_that_are_creatures_leave_a_later_longbow() {
+fn issue1540_two_dress_downs_leave_the_longbow_between_them() {
     use ManaColor::W;
     for actor in [P0, P1] {
-        for vehicle in [None, Some(0), Some(1)] {
-            let what = format!("the Dress Down that is a Vehicle: {vehicle:?}");
+        for pair in [
+            Pair::Creatures,
+            Pair::OlderIsVehicle,
+            Pair::NewerIsVehicle,
+            Pair::OlderIsWoodland,
+        ] {
+            let what = format!("{pair:?}");
             let mut state = game(actor);
             let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
             cast_from_pool(&mut state, actor, "Opalescence", &[W, W], 2, &[]);
+            let older = if pair == Pair::OlderIsWoodland {
+                woodland_as_dress_down(&mut state, actor)
+            } else {
+                cast_dress_down(&mut state, actor)
+            };
             cast_life(&mut state, actor);
-            let older = cast_dress_down(&mut state, actor);
             equip_longbow(&mut state, actor, forest);
-            let dress = [older, cast_dress_down(&mut state, actor)];
+            let newer = cast_dress_down(&mut state, actor);
+            let recorded = if pair == Pair::OlderIsWoodland { 1 } else { 2 };
+            assert_eq!(dress_downs(&mut state).len(), recorded, "{what}");
+            let vehicle = match pair {
+                Pair::OlderIsVehicle => Some(older),
+                Pair::NewerIsVehicle => Some(newer),
+                Pair::Creatures | Pair::OlderIsWoodland => None,
+            };
             if let Some(vehicle) = vehicle {
-                let targets = [Target::Object(dress[vehicle])];
+                let targets = [Target::Object(vehicle)];
                 cast_from_pool(&mut state, actor, SWIFT, &[W], 0, &targets);
             }
-            for (index, object) in dress.into_iter().enumerate() {
+            for dress in [older, newer] {
                 assert_eq!(
-                    engine::object_has_type(&state, object, CardType::Creature),
-                    vehicle != Some(index),
+                    engine::object_has_type(&state, dress, CardType::Creature),
+                    vehicle != Some(dress),
                     "{what}"
                 );
-            }
-            if vehicle == Some(1) {
-                for mut branch in [state.clone(), reload_mana_game(&state)] {
-                    assert!(saga_slots(&mut branch, forest).is_empty(), "{what}");
-                    reject_tap(&branch, Action::ActivateAbility(forest, 0));
-                }
-                remove_setter(&mut state, actor, dress[1]);
             }
             check_longbow_shot(&state, actor, forest, &what);
         }
@@ -1761,9 +1798,10 @@ fn issue1519_a_crewed_tar_pit_attacks_under_dress_down() {
     }
 }
 
-/// A Dress Down that is Oko's Elk takes nothing from an Urborg or Yavimaya that
-/// Nissa or Badgermole Cub made a creature. So that one makes a Tundra a Swamp
-/// or Forest, but not a Celestial Colonnade that became a Vehicle.
+/// An Urborg or Yavimaya that Nissa or Badgermole Cub made a creature loses its
+/// ability even to a Dress Down that is Oko's Elk (#1603), but still adds its
+/// type. It makes a Tundra a Swamp or Forest, but not a Celestial Colonnade that
+/// became a Vehicle.
 #[test]
 fn issue1519_type_sources_beside_an_elk_dress_down_add_nothing_to_a_vehicle() {
     use ManaColor::{B, G, U, W};

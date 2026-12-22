@@ -260,8 +260,12 @@ pub(crate) fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<Ma
     }
     if let Some((_, _, color)) = land_type_setter(state, object) {
         // The mana ability comes with the land type, whichever effect set it.
-        // Dress Down takes it from a creature in layer 6 (305.6, 613.1).
-        return if crate::eternal_legacy_e7a_v1::removal_timestamp(state, object).is_none() {
+        // Dress Down takes it from a creature in layer 6 (305.6, 613.1). Beside
+        // a second Dress Down, or if the only one lost its ability, the land
+        // keeps it, as it did before #1540.
+        return if crate::eternal_legacy_e7a_v1::removal_timestamp(state, object).is_none()
+            || crate::eternal_legacy_e7a_v1::only_dress_down_timestamp(state).is_none()
+        {
             vec![color]
         } else {
             Vec::new()

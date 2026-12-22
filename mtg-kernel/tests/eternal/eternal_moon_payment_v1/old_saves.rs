@@ -709,17 +709,16 @@ fn issue1540_an_old_save_with_a_borrowed_shot_keeps_that_shot() {
 /// menu shows their equal shots as one, that of the first Cauldron if the host
 /// has both. An older save knows which Ballista its shot came from.
 ///
-/// Dress Down is Oko's Elk now and takes nothing from Dryad Arbor (613.8a). Before
-/// #1540 it still did, so an older save has the second Ballista's shot. That one
-/// is still there and goes on, although the menu shows the first one's now. A
-/// Seat of the Synod that Zoetic Glyph made a creature does lose the first
-/// Ballista's shot to Dress Down, which overlooked it before. The second one's
-/// doesn't take its place: the game stops.
+/// A Seat of the Synod that Zoetic Glyph made a creature loses the first
+/// Ballista's shot to Dress Down, which overlooked it before #1540. The second
+/// one's doesn't take its place: the game stops. Dryad Arbor loses the first
+/// Ballista's shot even to a Dress Down that is Oko's Elk, as before (#1603). It
+/// has the second one's, and that goes on.
 #[test]
 fn issue1540_an_old_save_keeps_to_its_own_one_of_two_equal_shots() {
     for actor in [P0, P1] {
         let opponent = opponent_of(actor);
-        for (arbor, new) in CASES {
+        for arbor in [false, true] {
             let mut state = game(actor);
             council_vehicle(&mut state, actor);
             let name = if arbor { ARBOR } else { SEAT };
@@ -748,7 +747,7 @@ fn issue1540_an_old_save_keeps_to_its_own_one_of_two_equal_shots() {
                 assert!(matches!(next(state), Decision::ChooseTargets { .. }));
             };
             if arbor {
-                play_with_elk(&mut state, new, shoot);
+                shoot(&mut state);
             } else {
                 let record = std::mem::take(dress_downs(&mut state));
                 assert_eq!(record.len(), 1);
@@ -757,7 +756,7 @@ fn issue1540_an_old_save_keeps_to_its_own_one_of_two_equal_shots() {
             }
             let pending = state.engine.pending_activation.as_ref().unwrap();
             let grant = pending.cauldron_grant.0.unwrap();
-            let donor = if arbor && !new { second } else { first };
+            let donor = if arbor { second } else { first };
             assert_eq!((grant.donor.source, grant.local_index), (donor, 1));
 
             let answer = Action::ChooseTarget(Target::Player(opponent));
