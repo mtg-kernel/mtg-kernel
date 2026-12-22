@@ -4058,6 +4058,9 @@ fn cube_copies_absorbing_man_copies_a_reflection_tokens_haste() {
         let copy = copies[0].as_object_mut().unwrap();
         assert_eq!(copy.remove("copied_haste"), Some(Value::Bool(true)));
         let old: GameState = serde_json::from_value(save).unwrap();
+        // The state hash counts it.
+        assert_eq!(reload(&state).state_hash(), state.state_hash());
+        assert_ne!(old.state_hash(), state.state_hash());
         live_and_reloaded(old, actor, |state| {
             next(state);
             assert_eq!(state.objects.get(man).card_def, id("Myr Enforcer"));

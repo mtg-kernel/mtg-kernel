@@ -6291,6 +6291,30 @@ fn cube_copies_chariots_copy_of_a_reflection_token_has_haste() {
     }
 }
 
+/// A returned Metamorph copies Reflection's token, and then Saheeli makes the token
+/// Llanowar Elves. Her copy hides the haste that the Metamorph has. The save loads.
+#[test]
+fn cube_copies_load_accepts_a_copied_reflection_token_under_saheelis_copy() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let token = reflection_copies(&mut state, actor, enforcer, 1)[0];
+        let metamorph = metamorph_returns_as(&mut state, actor, token);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, token, elves);
+        live_and_reloaded(state, |state| {
+            next(state);
+            shows_card(state, token, id("Llanowar Elves"));
+            assert!(!hasty(state, token));
+            shows_card(state, metamorph, id("Myr Enforcer"));
+            assert!(hasty(state, metamorph));
+            to_main_of(state, actor.opponent());
+            assert!(hasty(state, metamorph));
+            next(&mut reload(state));
+        });
+    }
+}
+
 /// A save from before copies had the haste loads, and its copies go on without
 /// it. A new copy of the token in that game has it.
 #[test]
