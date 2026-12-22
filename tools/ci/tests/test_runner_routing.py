@@ -781,7 +781,8 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("        if: matrix.group == 'eternal-examples'\n", step)
         prefix = "cargo test --release --locked -p mtg-kernel --features eternal-fixtures,m5-driver-fixtures --example "
         command = prefix + "cube_training_launcher_v1"
-        census = prefix + "cube_b_census_v1 issue1342_"
+        census = ("python python/tools/run_rust_lib_filters.py --features eternal-fixtures,m5-driver-fixtures "
+                  "--example cube_b_census_v1 issue1342_")
         # Both commands must run outside the Linux-only limit, including on Windows.
         script = step.split("        run: |\n", 1)[1].splitlines()
         self.assertEqual([line.strip() for line in script if line.strip()],
