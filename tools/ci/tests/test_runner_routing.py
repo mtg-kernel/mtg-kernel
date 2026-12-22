@@ -402,6 +402,7 @@ class RoutingTests(unittest.TestCase):
         for trusted in (event(), event("push"), event("workflow_dispatch")):
             with self.subTest(event=trusted["github.event_name"]):
                 self.assertEqual(route("ubuntu-24.04", "limited-only-3", **trusted, **settings), LINUX_POOL)
+                self.assertEqual(route("ubuntu-24.04", "limited-only-2", **trusted, **settings), "ubuntu-24.04")
                 self.assertEqual(route("ubuntu-24.04", "limited", **trusted, **settings), LINUX_POOL)
                 self.assertEqual(route("ubuntu-24.04", "limited-only", **trusted, **settings), "ubuntu-24.04")
                 self.assertEqual(route("ubuntu-24.04", "limited-model", **trusted, **settings), "ubuntu-24.04")
@@ -410,7 +411,8 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(route("ubuntu-24.04", "limited", **event()), "ubuntu-24.04")
         # Linux settings never move a Windows Limited group, which keeps its own variable.
         self.assertEqual(route("windows-2025", "limited", **event("push"), **settings), "windows-2025")
-        self.assertEqual(route("windows-2025", "limited", **event("push"), **EVERY_POOL), WINDOWS_POOL)
+        for group in ("limited", "limited-only-3"):
+            self.assertEqual(route("windows-2025", group, **event("push"), **EVERY_POOL), WINDOWS_POOL)
 
     def test_windows_routing_is_unchanged(self):
         self.assertEqual(self.route("windows-2025", "workspace-targets", **event(), **EVERY_POOL), PR_POOL)
