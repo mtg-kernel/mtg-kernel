@@ -1508,7 +1508,7 @@ fn export_versioned(
         Vec::new()
     };
     if !crate::standard_cards_v1::off1560::off(0) {
-        drop_departed_explosives_v1(state, &projection, &mut tagged)?;
+        drop_departed_entries_v1(state, &projection, &mut tagged)?;
     }
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
@@ -3129,16 +3129,37 @@ const HISTORY_RECORDS_V1: &[&str] = &[
 
 /// Records of what a permanent was on the battlefield, inside state that is
 /// otherwise live. They stay when it leaves, so they are history-like too.
-/// So do the last two, the colors of mana spent on a Phyrexian Metamorph (it
-/// may copy a sunburst artifact) and on Engineered Explosives or a copy of
-/// it. A game without a copy keeps those two live. Version 1 refuses a game
-/// with a copy.
-const COPY_RECORDS_V1: [(&str, &str); 4] = [
+/// So do the colors of mana spent on a Phyrexian Metamorph (it may copy a
+/// sunburst artifact) and the [`ENTRY_RECORDS_V1`]. A game without a copy
+/// keeps those live. Version 1 refuses a game with a copy.
+const COPY_RECORDS_V1: &[(&str, &str)] = &[
     ("/standard_v1/copied_card_defs", "copied_card_defs"),
     ("/eternal_v1/e7a/stage_hosts", "stage_hosts"),
     ("/eternal_v1/lurrus/colors_spent", "colors_spent"),
-    ("/eternal_v1/s1b/explosives", "explosives"),
 ];
+
+/// Pairs of a permanent and what the game saved as it entered: how many colors
+/// were spent on Engineered Explosives or a copy of it, or the name or type
+/// that was chosen. The engine drops a pair only when the same card enters
+/// again (Alpine Moon's also as a turn begins), not when the permanent leaves.
+const ENTRY_RECORDS_V1: &[(&str, &str)] = &[
+    ("/eternal_v1/s1b/explosives", "explosives"),
+    ("/eternal_v1/lurrus/needle_names", "needle_names"),
+    ("/eternal_v1/e7b/revoker_names", "revoker_names"),
+    ("/eternal_v1/e5a/emissary_types", "emissary_types"),
+    ("/eternal_v1/e3/cavern_types", "cavern_types"),
+    ("/eternal_v1/e5b/hamlet_names", "hamlet_names"),
+    ("/eternal_v1/s1g/alpine_names", "alpine_names"),
+];
+
+/// For hosted runs only: the lists, or without the wider rule the first one.
+fn entry_records_v1() -> &'static [(&'static str, &'static str)] {
+    if crate::standard_cards_v1::off1560::off(8) {
+        &ENTRY_RECORDS_V1[..1]
+    } else {
+        ENTRY_RECORDS_V1
+    }
+}
 
 /// The field that holds the first copy on a permanent, if the game has one.
 fn copy_record_field_v1(state: &GameState) -> Option<&'static str> {
@@ -3151,38 +3172,52 @@ fn copy_record_field_v1(state: &GameState) -> Option<&'static str> {
     })
 }
 
-/// Leaves out the color counts of Engineered Explosives that have left the
-/// battlefield, in a game with a copy. The engine drops such a count only when
-/// the same card enters again, so their number would tell which of two equal
-/// cards was played. A count stays while something live names that permanent,
-/// other than as a cost that was paid: its own ability still needs it.
-fn drop_departed_explosives_v1(
+/// Leaves out the [`ENTRY_RECORDS_V1`] of permanents that have left the
+/// battlefield, in a game with a copy. The engine drops one only when the same
+/// card enters again, so their number would tell which of two equal cards was
+/// played. One stays while something live names that permanent, other than as a
+/// cost that was paid: an ability of Engineered Explosives or mana from Cavern
+/// of Souls still needs it.
+fn drop_departed_entries_v1(
     state: &GameState,
     projection: &ProjectionV1,
     tagged: &mut Value,
 ) -> Result<(), ExportErrorV1> {
-    let counts = match &state.eternal_v1 {
-        Some(eternal) if copy_record_field_v1(state).is_some() => &eternal.s1b.explosives[..],
-        _ => return Ok(()),
+    if copy_record_field_v1(state).is_none() {
+        return Ok(());
+    }
+    let host = |row: &Value| {
+        let generation = u32::try_from(row[0]["zone_change_count"].as_u64()?).ok()?;
+        Some((super::rewrite::parse_tag(&row[0]["object"])?, generation))
     };
-    let mut kept: Vec<bool> = counts
+    let mut departed: BTreeSet<(ObjectId, u32)> = entry_records_v1()
         .iter()
-        .map(|(host, _)| crate::state::battlefield_incarnation_holds(state, *host))
+        .filter_map(|(path, _)| tagged.pointer(path)?.as_array())
+        .flatten()
+        .filter_map(host)
+        .filter(|&(object, zone_change_count)| {
+            let link = crate::state::ObjectLinkV4 {
+                object,
+                zone_change_count,
+            };
+            !crate::state::battlefield_incarnation_holds(state, link)
+        })
         .collect();
-    if kept.iter().all(|&kept| kept) {
+    if departed.is_empty() {
         return Ok(());
     }
     use crate::standard_cards_v1::off1560::off;
     collect_refs(state, projection, tagged, &mut |r, region| {
         if region == "live" && (!r.paid_cost || off(2)) && !off(1) {
-            for ((host, _), kept) in counts.iter().zip(&mut kept) {
-                *kept |= r.object == host.object && r.generations.contains(&host.zone_change_count);
+            for &generation in &r.generations {
+                departed.remove(&(r.object, generation));
             }
         }
     })?;
-    if let Some(Value::Array(rows)) = tagged.pointer_mut("/eternal_v1/s1b/explosives") {
-        let mut kept = kept.into_iter();
-        rows.retain(|_| kept.next() == Some(true));
+    for (path, _) in entry_records_v1() {
+        if let Some(Value::Array(rows)) = tagged.pointer_mut(path) {
+            rows.retain(|row| host(row).is_none_or(|host| !departed.contains(&host)));
+        }
     }
     Ok(())
 }
@@ -3219,8 +3254,10 @@ fn rewrite_state(
 ) -> Result<(), ExportErrorV1> {
     let copy_record = ClassV1::Record(copy_record_v1(tagged));
     let copied = copy_record_field_v1(state).is_some();
-    let copies = COPY_RECORDS_V1
-        .map(|(path, _)| tagged.pointer_mut(path).filter(|_| copied).map(Value::take));
+    let records = || COPY_RECORDS_V1.iter().chain(entry_records_v1());
+    let copies: Vec<_> = records()
+        .map(|(path, _)| tagged.pointer_mut(path).filter(|_| copied).map(Value::take))
+        .collect();
     // Both players see such a permanent, so the entry names it as it is now.
     // A game without a copy keeps the placeholder there.
     let entries = if copied {
@@ -3334,7 +3371,7 @@ fn rewrite_state(
         walked?;
     }
     walker.slot = 0;
-    for ((path, name), rows) in COPY_RECORDS_V1.into_iter().zip(copies) {
+    for (&(path, name), rows) in records().zip(copies) {
         if let (Some(at), Some(mut rows)) = (tagged.pointer_mut(path), rows) {
             walker.walk(&mut rows, copy_record, name)?;
             *at = rows;

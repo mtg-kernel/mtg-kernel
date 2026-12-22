@@ -2614,7 +2614,7 @@ mod life_payment {
                 issue1532_a_paid_life_shows_no_face_down_creature,
             ),
         ];
-        panic!("\n{}", matrix1560(&tests, &[5, 6, 7, 8]).join("\n"));
+        panic!("\n{}", matrix1560(&tests, &[5, 6, 7, 9]).join("\n"));
     }
 }
 
@@ -3570,6 +3570,96 @@ mod copied_permanent {
         }
     }
 
+    /// The same for a name or a type that is chosen for a permanent. One of
+    /// two equal cards goes back to the hand, and then one of the two is
+    /// played. A land comes a turn later each time.
+    #[test]
+    fn issue1560_old_choices_do_not_tell_which_card_was_played() {
+        let [stage, furnace] = By::Stage.cards();
+        let one = [(ManaColor::C, 1)];
+        let seven = [(ManaColor::W, 3), (ManaColor::C, 4)];
+        let cards: [(&str, &[(ManaColor, u8)], &str); 6] = [
+            ("Pithing Needle", &one, "lurrus/needle_names"),
+            ("Phyrexian Revoker", &TWO, "e7b/revoker_names"),
+            ("Serra's Emissary", &seven, "e5a/emissary_types"),
+            ("Alpine Moon", &[(ManaColor::R, 1)], "s1g/alpine_names"),
+            ("Cavern of Souls", &[], "e3/cavern_types"),
+            ("Petrified Hamlet", &[], "e5b/hamlet_names"),
+        ];
+        for (own, mana, choices) in cards {
+            for me in BOTH {
+                let mine = [stage, own, own, "Llanowar Elves", "Lotus Petal"];
+                let theirs = ["Lightning Bolt", furnace];
+                let lists = deal(me, &mine, &theirs).1;
+                let world = |first: usize, second: usize| {
+                    let (mut state, _) = deal(me, &mine, &theirs);
+                    let mut equal = state.players[me.index()].hand.clone();
+                    equal.retain(|&id| shown(&state, id) == own);
+                    let stage = in_hand(&state, me, stage);
+                    let furnace = in_hand(&state, me.opponent(), furnace);
+                    put(&mut state, furnace, Zone::Battlefield);
+                    play_copy(&mut state, me, stage, furnace);
+                    let enter = |state: &mut GameState, card: ObjectId| {
+                        if mana.is_empty() {
+                            pass_turns(state, 2, &[]);
+                            act(state, Action::PlayLand(card)).unwrap();
+                            settle(state, &[]);
+                        } else {
+                            cast(state, me, card, mana, &[]);
+                        }
+                    };
+                    enter(&mut state, equal[first]);
+                    put(&mut state, equal[first], Zone::Hand);
+                    settle(&mut state, &[]);
+                    enter(&mut state, equal[second]);
+                    cast_free(&mut state, me, "Lotus Petal");
+                    float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                    let saved = serde_json::to_value(&state).unwrap();
+                    let saved = saved.pointer(&format!("/eternal_v1/{choices}"));
+                    let count = if first == second { 1 } else { 2 };
+                    assert_eq!(saved.unwrap().as_array().unwrap().len(), count, "{own}");
+                    state
+                };
+                let games = [world(0, 0), world(0, 1), world(1, 0), world(1, 1)];
+                let label = format!("{own}, owner {me:?}");
+                check_alike(&games.each_ref(), &lists, me.opponent(), &label);
+                for state in &games[..2] {
+                    check(state, &lists, &label, Next::Turns(2));
+                }
+            }
+        }
+    }
+
+    /// Cavern of Souls made mana for a creature of the chosen type and then
+    /// left. The mana still needs that choice, so every export has it.
+    #[test]
+    fn issue1560_a_chosen_type_stays_while_its_mana_does() {
+        for me in BOTH {
+            let [stage, furnace] = By::Stage.cards();
+            let cavern = "Cavern of Souls";
+            let theirs = ["Lightning Bolt", furnace];
+            let (mut state, lists) = deal(me, &[stage, cavern, "Llanowar Elves"], &theirs);
+            let [stage, cavern] = [stage, cavern].map(|name| in_hand(&state, me, name));
+            let furnace = in_hand(&state, me.opponent(), furnace);
+            put(&mut state, furnace, Zone::Battlefield);
+            play_copy(&mut state, me, stage, furnace);
+            pass_turns(&mut state, 2, &[]);
+            act(&mut state, Action::PlayLand(cavern)).unwrap();
+            settle(&mut state, &[]);
+            let green = Action::ActivateManaAbilityChoice(cavern, ManaColor::G);
+            act(&mut state, green).unwrap();
+            put(&mut state, cavern, Zone::Graveyard);
+            advance_until_decision(&mut state);
+            for (at, game, _) in with_loaded_games(&state, &lists, "the mana floats", [cavern]) {
+                let mana = &game.players[me.index()].restricted_mana_pool.0;
+                assert_eq!(mana.len(), 1, "{at}");
+                let chosen =
+                    crate::eternal_cards_v1::e3::cavern_type_at_entry(&game, mana[0].source);
+                assert!(chosen.is_some(), "{at}");
+            }
+        }
+    }
+
     /// Engineered Explosives was sacrificed for its ability, which waits, or
     /// it is phased out. Both still need its color count, so every export has
     /// it, but not the count of a Phyrexian Metamorph that was a copy of
@@ -4029,7 +4119,7 @@ mod copied_permanent {
     mod matrix {
         use super::*;
 
-        const TESTS: [(&str, fn()); 26] = [
+        const TESTS: [(&str, fn()); 28] = [
             (
                 "issue1560_shifting_woodland_as_baleful_strix_exports_and_resumes",
                 issue1560_shifting_woodland_as_baleful_strix_exports_and_resumes,
@@ -4099,6 +4189,14 @@ mod copied_permanent {
                 issue1560_color_counts_do_not_tell_which_card_was_cast,
             ),
             (
+                "issue1560_old_choices_do_not_tell_which_card_was_played",
+                issue1560_old_choices_do_not_tell_which_card_was_played,
+            ),
+            (
+                "issue1560_a_chosen_type_stays_while_its_mana_does",
+                issue1560_a_chosen_type_stays_while_its_mana_does,
+            ),
+            (
                 "issue1560_a_color_count_stays_while_something_needs_it",
                 issue1560_a_color_count_stays_while_something_needs_it,
             ),
@@ -4157,86 +4255,101 @@ mod copied_permanent {
 
         #[test]
         fn matrix1560_of_copies_part_3() {
-            report(&[5]);
+            report(&[5, 9]);
         }
     }
 
     /// For hosted runs only, not for a pull request: one of two equal cards
-    /// goes back to the hand, and then one of the two is cast. Which exports
+    /// goes back to the hand, and then one of the two is played. Which exports
     /// refuse? Always fails, to print its rows.
     #[test]
     fn rows1560_of_two_equal_cards() {
+        use crate::standard_cards_v1::off1560;
         use std::panic::{catch_unwind, AssertUnwindSafe};
         let [stage, furnace] = By::Stage.cards();
         let [explosives, chain, petal] = ["Engineered Explosives", "Chain of Vapor", "Lotus Petal"];
+        let one = [(ManaColor::C, 1)];
+        let seven = [(ManaColor::W, 3), (ManaColor::C, 4)];
+        let cards: [(&str, &[(ManaColor, u8)]); 7] = [
+            (explosives, &one),
+            ("Pithing Needle", &one),
+            ("Phyrexian Revoker", &TWO),
+            ("Serra's Emissary", &seven),
+            ("Alpine Moon", &[(ManaColor::R, 1)]),
+            ("Cavern of Souls", &[]),
+            ("Petrified Hamlet", &[]),
+        ];
+        let kinds = [
+            ("no copy", false, 0),
+            ("a copy, old entries stay", true, 1),
+            ("a copy, only Explosives left out", true, 1 << 8),
+            ("a copy, all left out", true, 0),
+        ];
         let mut rows = Vec::new();
-        for own in [explosives, "Pithing Needle"] {
-            for copied in [false, true] {
+        for (own, mana) in cards {
+            for (kind, copied, mask) in kinds {
                 for me in BOTH {
                     for second in [0, 1] {
-                        let label = format!(
-                            "ROW {own}, owner {me:?}, {}, {} is cast again",
-                            if copied {
-                                "a copy in the game"
-                            } else {
-                                "no copy"
-                            },
-                            if second == 0 {
-                                "the same card"
-                            } else {
-                                "the other card"
-                            },
-                        );
+                        let which = ["the same card", "the other card"][second];
+                        let label = format!("ROW {own}, {kind}, owner {me:?}, {which}");
                         let run = || {
-                            let mine = [stage, own, own, chain, petal];
+                            let land = mana.is_empty();
+                            let fifth = if land { "Llanowar Elves" } else { chain };
+                            let mine = [stage, own, own, petal, fifth];
                             let (mut state, lists) = deal(me, &mine, &["Lightning Bolt", furnace]);
                             let mut equal = state.players[me.index()].hand.clone();
                             equal.retain(|&id| shown(&state, id) == own);
-                            let [stage, chain] =
-                                [stage, chain].map(|name| in_hand(&state, me, name));
-                            let furnace = in_hand(&state, me.opponent(), furnace);
                             if copied {
+                                let stage = in_hand(&state, me, stage);
+                                let furnace = in_hand(&state, me.opponent(), furnace);
                                 put(&mut state, furnace, Zone::Battlefield);
                                 play_copy(&mut state, me, stage, furnace);
                             }
                             let enter = |state: &mut GameState, card: ObjectId| {
                                 if own == explosives {
                                     cast_explosives(state, me, card, &[ManaColor::U]);
+                                } else if land {
+                                    pass_turns(state, 2, &[]);
+                                    act(state, Action::PlayLand(card)).unwrap();
+                                    settle(state, &[]);
                                 } else {
-                                    cast(state, me, card, &[(ManaColor::C, 1)], &[]);
+                                    cast(state, me, card, mana, &[]);
                                 }
                                 assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
                             };
                             enter(&mut state, equal[0]);
-                            cast(&mut state, me, chain, &[(ManaColor::U, 1)], &[equal[0]]);
+                            if land {
+                                put(&mut state, equal[0], Zone::Hand);
+                                settle(&mut state, &[]);
+                            } else {
+                                let chain = in_hand(&state, me, chain);
+                                cast(&mut state, me, chain, &[(ManaColor::U, 1)], &[equal[0]]);
+                            }
                             assert_eq!(state.objects.get(equal[0]).zone, Zone::Hand);
                             enter(&mut state, equal[second]);
                             cast_free(&mut state, me, petal);
                             float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
-                            let mut rows = Vec::new();
-                            for viewer in [me.opponent(), me] {
+                            [me.opponent(), me].map(|viewer| {
                                 let input = token_input(&state, viewer, &lists);
-                                let results =
-                                    EXPORT_MODES.map(|(mode, export)| match export(&input) {
+                                let results = EXPORT_MODES.map(|(mode, export)| {
+                                    off1560::set(mask);
+                                    let result = export(&input);
+                                    off1560::set(0);
+                                    match result {
                                         Ok(out) => {
                                             use sha2::Digest;
                                             let digest = sha2::Sha256::digest(&out.bytes);
-                                            format!(
-                                                "{mode}: exports {:02x}{:02x}",
-                                                digest[0], digest[1]
-                                            )
+                                            format!("{mode} {:02x}{:02x}", digest[0], digest[1])
                                         }
-                                        Err(error) => format!("{mode}: {error:?}"),
-                                    });
+                                        Err(error) => format!("{mode} {error:?}"),
+                                    }
+                                });
                                 let who = if viewer == me { "owner" } else { "opponent" };
-                                rows.push(format!("{who}'s view: {}", results.join("; ")));
-                            }
-                            rows
+                                format!("{who}: {}", results.join("; "))
+                            })
                         };
                         match catch_unwind(AssertUnwindSafe(run)) {
-                            Ok(found) => {
-                                rows.extend(found.into_iter().map(|row| format!("{label}, {row}")))
-                            }
+                            Ok(found) => rows.extend(found.map(|row| format!("{label}, {row}"))),
                             Err(message) => rows.push(format!(
                                 "{label}, setup fails: {:?}",
                                 message.downcast_ref::<String>()
@@ -4255,20 +4368,21 @@ mod copied_permanent {
 /// one line of the repair.
 fn matrix1560(tests: &[(&str, fn())], lines: &[u32]) -> Vec<String> {
     use crate::standard_cards_v1::off1560;
-    const LINES: [&str; 8] = [
-        "old counts of Explosives are left out",
-        "a count stays while something live needs it",
-        "a paid cost does not keep a count",
+    const LINES: [&str; 9] = [
+        "old entries are left out",
+        "an entry stays while something live needs it",
+        "a paid cost does not keep an entry",
         "a created token is an unread entry",
         "the main phase trigger works on the battlefield only",
         "version 1 refuses a copy at once",
         "version 1 links no waiting life payment",
         "version 1 refuses an unseen life payment",
+        "the wider rule for old entries",
     ];
     let mut rows = Vec::new();
     for &line in lines {
         let (name, mask) = match line {
-            8 => ("nothing", 0),
+            9 => ("nothing", 0),
             line => (LINES[line as usize], 1 << line),
         };
         let mut failed = 0;
