@@ -7,7 +7,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[3]
 WORKFLOWS = ROOT / ".github" / "workflows"
 ACTION = ROOT / ".github" / "actions" / "windows-compiler-heap" / "action.yml"
-HEAP = re.compile(r"^        uses: \./\.github/actions/windows-compiler-heap$", re.MULTILINE)
+HEAP = re.compile(r"^(?:        )?uses: \./\.github/actions/windows-compiler-heap$", re.MULTILINE)
 # Installing the compiler, or any call of it that does more than show its version, format or read the manifest.
 # A job that compiles only through our runner scripts installs it too.
 COMPILES = re.compile(r"\brustup toolchain install\b|(?<![\w.-])(?:cargo|rustc)(?:\.exe)?[\"']?\s+(?:\+\S+\s+)?"
@@ -65,7 +65,8 @@ class WindowsCompilerHeapTests(unittest.TestCase):
                "{heap}      - name: Get the compiler\n        run: rustup toolchain install 1.0\n{late}"
                "      - name: Compile\n        run: cargo build --release\n")
         step = "      - name: Faster heap\n        uses: ./.github/actions/windows-compiler-heap\n"
-        for heap, late, right in ((step, "", True), ("", "", False), ("", step, False),
+        unnamed = "      - uses: ./.github/actions/windows-compiler-heap\n"
+        for heap, late, right in ((step, "", True), (unnamed, "", True), ("", "", False), ("", step, False),
                                   (step + "        if: github.event_name == 'push'\n", "", False)):
             with self.subTest(heap=heap, late=late):
                 (steps,) = windows_jobs(job.format(heap=heap, late=late)).values()
