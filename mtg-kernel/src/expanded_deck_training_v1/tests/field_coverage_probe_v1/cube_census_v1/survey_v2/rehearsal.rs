@@ -1,7 +1,5 @@
 //! The made-up Cube of the tests, and whole rehearsals on it.
 
-mod proof;
-
 use super::inputs::{measured_policy, own_files};
 use super::*;
 use crate::test_temp_dir_v1::TempTestDir;
