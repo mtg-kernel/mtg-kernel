@@ -3652,17 +3652,21 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
     }
 }
 pub(crate) fn needs_event_owner(state: &GameState) -> bool {
+    // Only the catalog fallback is independent of the current game.
+    static CATALOG_OWNER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !locally_owned(state)
         && (has_pending(state)
             || potential_operation(state)
-            || crate::card_def::CARD_DEFS
-                .iter()
-                .enumerate()
-                .any(|(id, _)| {
-                    crate::heraldic_banner_v1::owns_definition(id as u16)
-                        || crate::banner_of_kinship_v1::entry::owns_entry_definition(id as u16)
-                        || mage_entry::owns_definition(id as u16)
-                }))
+            || *CATALOG_OWNER.get_or_init(|| {
+                crate::card_def::CARD_DEFS
+                    .iter()
+                    .enumerate()
+                    .any(|(id, _)| {
+                        crate::heraldic_banner_v1::owns_definition(id as u16)
+                            || crate::banner_of_kinship_v1::entry::owns_entry_definition(id as u16)
+                            || mage_entry::owns_definition(id as u16)
+                    })
+            }))
 }
 
 /// Whole-resolution ownership follows the same actual selection as outer
@@ -6251,6 +6255,34 @@ mod runner_serde_tests {
     use super::*;
 
     #[test]
+    fn catalog_check_owner_matches_plain_walk_across_threads() {
+        let state = GameState::new_from_libraries(&[], &[], |_| String::new(), 1);
+        assert!(!locally_owned(&state) && !has_pending(&state) && !potential_operation(&state));
+        let start = std::sync::Barrier::new(4);
+        let results = std::thread::scope(|scope| {
+            let handles = [(); 4].map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    needs_event_owner(&state)
+                })
+            });
+            handles.map(|handle| handle.join().unwrap())
+        });
+        let expected = crate::card_def::CARD_DEFS
+            .iter()
+            .enumerate()
+            .any(|(id, _)| {
+                crate::heraldic_banner_v1::owns_definition(id as u16)
+                    || crate::banner_of_kinship_v1::entry::owns_entry_definition(id as u16)
+                    || mage_entry::owns_definition(id as u16)
+            });
+        assert_eq!(results, [expected; 4]);
+        assert_eq!(needs_event_owner(&state), expected);
+        #[cfg(not(feature = "limited-fdn-fixtures"))]
+        assert!(!expected);
+    }
+
+    #[test]
     fn row_departure_binds_to_the_row_and_history_range() {
         use crate::ids::{ObjectId, StackItemId};
         use crate::state::{CastMethodV4, StackItem, StackItemKind, StackStateV4};
@@ -6435,6 +6467,10 @@ mod runner_serde_tests {
                 choice: Box::new(choice),
                 used_banner: false,
             }));
+        assert!(needs_event_owner(&state));
+        state.engine.linked_aura_operation_v1.runtime = Some(Box::new(runner(true)));
+        assert!(!needs_event_owner(&state));
+        state.engine.linked_aura_operation_v1.runtime = None;
         let restored: GameState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         // Restored, the padded checkpoint is a legacy checkpoint: the answer

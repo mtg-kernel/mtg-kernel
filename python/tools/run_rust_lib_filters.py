@@ -1,4 +1,4 @@
-"""Build one release library and run its existing test filters through Cargo."""
+"""Run checked test filters on one release library, example or integration test target through Cargo."""
 
 from __future__ import annotations
 
@@ -18,6 +18,7 @@ import threading
 import time
 
 
+FEATURES_ENV = "MTG_CI_RUST_LIB_FEATURES"
 FILTERS_ENV = "MTG_CI_RUST_LIB_FILTERS"
 FILTER_TIMEOUT_ENV = "MTG_CI_RUST_LIB_FILTER_TIMEOUT_SECONDS"
 SHARD_ENV = "MTG_CI_RUST_LIB_SHARD"
@@ -104,6 +105,10 @@ def workflow_limited_filters(path: Path) -> list[str]:
             continue
         if "run_rust_lib_filters.py" in line:
             words = shlex.split(line.split("run_rust_lib_filters.py", 1)[1])
+            if any(word.split("=", 1)[0] in ("--example", "--test") for word in words):
+                continue
+            if "--windows-only" in words and sys.platform != "win32":
+                words = words[:words.index("--windows-only")]
             valued = {"--features", "--shard-index", "--shard-count", "--filter-timeout-seconds"}
         elif "cargo test" in line and "--lib" in line.split():
             words = shlex.split(line.split("--lib", 1)[1].split(" -- ", 1)[0])
@@ -162,19 +167,17 @@ def limited_selection(names: list[str], selection: dict) -> tuple[list[str], dic
     return [name for name in names if name not in known["cases"]], known
 
 
-def compiled_names(executable: str, test_filter: str, timeout: int, *, ignored: bool) -> list[str]:
+def compiled_names(executable: str, timeout: int, *, ignored: bool) -> list[str]:
     # Pinned libtest's pretty listing includes a final count; terse does not.
-    # An empty filter lists the whole library.
-    command = [executable, *([test_filter] if test_filter else []), "--list", "--format", "pretty",
-               "--color", "never"]
+    command = [executable, "--list", "--format", "pretty", "--color", "never"]
     if ignored:
         command.append("--ignored")
-    result = subprocess.run(command, check=False, capture_output=True, text=True, timeout=timeout)
+    result = subprocess.run(command, check=False, capture_output=True, encoding="utf-8", timeout=timeout)
     if result.returncode:
         print(result.stdout, end="", flush=True)
         print(result.stderr, end="", file=sys.stderr, flush=True)
         result.check_returncode()
-    return listed_names(result.stdout, test_filter)
+    return listed_names(result.stdout)
 
 
 def default_library_names() -> list[str]:
@@ -187,7 +190,7 @@ def default_library_names() -> list[str]:
     if result.returncode:
         print(result.stdout, end="", flush=True)
         result.check_returncode()
-    return listed_names(result.stdout, "")
+    return listed_names(result.stdout)
 
 
 DEFAULT_LIST_SCHEMA = "mtg-ci-default-library-cases/v2"
@@ -259,8 +262,8 @@ def read_default_library_list(path: Path) -> list[str]:
     return names
 
 
-def listed_names(listing: str, test_filter: str) -> list[str]:
-    names = []
+def listed_names(listing: str) -> list[str]:
+    names = set()
     summary_count = None
     for line in listing.splitlines():
         if not line.strip():
@@ -271,14 +274,14 @@ def listed_names(listing: str, test_filter: str) -> list[str]:
         if summary:
             summary_count = int(summary[1])
             if int(summary[2]) != 0:
-                raise ValueError("Sharded library inventory contains benchmarks")
+                raise ValueError("Compiled test inventory contains benchmarks")
             continue
         if not line.endswith(": test"):
             raise ValueError(f"Unexpected compiled test inventory line: {line!r}")
         name = line.removesuffix(": test")
-        if not name or test_filter not in name or name in names:
+        if not name or name in names:
             raise ValueError(f"Invalid or duplicate compiled test name: {name!r}")
-        names.append(name)
+        names.add(name)
     if summary_count is None or summary_count != len(names):
         raise ValueError("Compiled test inventory count is missing or inconsistent")
     return sorted(names)
@@ -433,14 +436,14 @@ def run_isolated_cases(executable: str, selected: list[str], timeout: int | None
 def main() -> int:
     if len(sys.argv) > 1 and sys.argv[1] == "--run":
         if len(sys.argv) != 3:
-            raise ValueError("Cargo runner expects exactly one library test executable")
+            raise ValueError("Cargo runner expects exactly one test executable")
         limited_only = os.environ.get(LIMITED_ONLY_ENV, "")
         filters = [] if limited_only else valid_filters(json.loads(os.environ[FILTERS_ENV]))
         raw_timeout = os.environ.get(FILTER_TIMEOUT_ENV)
         explicit_timeout = int(raw_timeout) if raw_timeout is not None else None
         filter_timeout = DEFAULT_FILTER_TIMEOUT_SECONDS if explicit_timeout is None else explicit_timeout
         if filter_timeout <= 0:
-            raise ValueError("Library filter timeout must be positive")
+            raise ValueError("Filter timeout must be positive")
         nocapture = os.environ.get(NOCAPTURE_ENV, "0") == "1"
         skip_ignored = os.environ.get(SKIP_IGNORED_ENV, "0") == "1"
         isolated_cases = os.environ.get(ISOLATED_CASES_ENV, "0") == "1"
@@ -449,21 +452,42 @@ def main() -> int:
             raise ValueError("Isolated cases require compiled-name sharding")
         if limited_only and not isolated_cases:
             raise ValueError("Limited-only cases require isolated cases")
+        if shard is not None and (
+            not isinstance(shard, list) or len(shard) != 2
+            or any(type(value) is not int for value in shard)
+            or not 0 <= shard[0] < shard[1]
+        ):
+            raise ValueError("Expected a valid shard index/count")
+
+        # The full listing includes ignored tests without marking them. List that
+        # subset once too, so a filter cannot pass without running a test body.
+        names = compiled_names(sys.argv[2], filter_timeout, ignored=False)
+        ignored = compiled_names(sys.argv[2], filter_timeout, ignored=True)
+        if filters:
+            ignored_names = set(ignored)
+            selected_names = set()
+            missing, skipped = [], []
+            for test_filter in filters:
+                matches = {name for name in names if test_filter in name}
+                if not matches:
+                    missing.append(test_filter)
+                elif matches <= ignored_names:
+                    skipped.append(test_filter)
+                selected_names.update(matches)
+            if not ignored_names <= set(names):
+                raise ValueError("Ignored tests missing from compiled inventory")
+            if missing or skipped:
+                features = os.environ[FEATURES_ENV] or "default"
+                print(f"Empty test filters (features '{features}'): no compiled test: {missing}, "
+                      f"only ignored tests: {skipped}", flush=True)
+                return 1
+
         commands = [(test_filter, [sys.argv[2], test_filter]) for test_filter in filters]
         if shard is not None:
-            if (
-                not isinstance(shard, list) or len(shard) != 2
-                or any(type(value) is not int for value in shard)
-                or not 0 <= shard[0] < shard[1]
-            ):
-                raise ValueError("Expected a valid shard index/count")
             # Several filters share one balanced partition of their union.
-            # Limited-only cases start from the whole library.
-            listed = filters or [""]
-            names = sorted({name for test_filter in listed for name in compiled_names(
-                sys.argv[2], test_filter, filter_timeout, ignored=False)})
-            ignored = sorted({name for test_filter in listed for name in compiled_names(
-                sys.argv[2], test_filter, filter_timeout, ignored=True)})
+            if filters:
+                names = sorted(selected_names)
+                ignored = sorted(ignored_names & selected_names)
             if limited_only:
                 # Cases only the Limited build compiles: the workspace suite
                 # never runs them, so run each one no Limited step selects.
@@ -501,23 +525,28 @@ def main() -> int:
         for test_filter, command in commands:
             if nocapture:
                 command.append("--nocapture")
-            print(f"Running compiled library filter: {test_filter}", flush=True)
+            print(f"Running compiled test filter: {test_filter}", flush=True)
             try:
                 result = subprocess.run(command, check=False, timeout=filter_timeout)
                 returncode = result.returncode
             except subprocess.TimeoutExpired:
-                print(f"Compiled library filter timed out after {filter_timeout}s: {test_filter}", flush=True)
+                print(f"Compiled test filter timed out after {filter_timeout}s: {test_filter}", flush=True)
                 returncode = 124
             if returncode:
                 failed_filters.append(test_filter)
                 if not first_failure:
                     first_failure = returncode
         if failed_filters:
-            print("Failed compiled library filters: " + json.dumps(failed_filters), flush=True)
+            print("Failed compiled test filters: " + json.dumps(failed_filters), flush=True)
         return first_failure
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--features")
+    target = parser.add_mutually_exclusive_group()
+    target.add_argument("--lib", action="store_true", help="Test the library (default)")
+    target.add_argument("--example", help="Test this example instead of the library")
+    target.add_argument("--test", help="Test this integration suite instead of the library")
+    parser.add_argument("--windows-only", nargs="+", default=[], help="Additional filters for Windows builds")
     parser.add_argument("--filter-timeout-seconds", type=int,
                         help="Seconds per filter or case (default 1800, or the named isolated case limit)")
     parser.add_argument("--shard-index", type=int)
@@ -540,9 +569,21 @@ def main() -> int:
                         help="Only build the default-feature library test binary and write its case names here")
     parser.add_argument("filters", nargs="*")
     args = parser.parse_args()
+    if args.windows_only:
+        if not args.filters:
+            parser.error("--windows-only requires common filters")
+        if sys.platform == "win32":
+            args.filters.extend(args.windows_only)
+    cargo_target = None
+    if args.example is not None:
+        cargo_target = ["--example", args.example]
+    elif args.test is not None:
+        cargo_target = ["--test", args.test]
+    if cargo_target is not None and (args.limited_only_workflow or args.limited_shared_workflow):
+        parser.error("Limited library selection requires the library target")
     if args.write_default_library_list is not None:
-        if (args.features is not None or args.filters or args.limited_only_workflow is not None
-                or args.limited_shared_workflow is not None
+        if (args.lib or cargo_target is not None or args.features is not None or args.filters
+                or args.limited_only_workflow is not None or args.limited_shared_workflow is not None
                 or args.default_library_list is not None or args.shard_index is not None
                 or args.shard_count is not None or args.filter_timeout_seconds is not None
                 or args.nocapture or args.skip_ignored or args.isolated_cases):
@@ -584,6 +625,7 @@ def main() -> int:
     if args.isolated_cases and shard is None:
         parser.error("--isolated-cases requires sharding")
     environment = os.environ.copy()
+    environment[FEATURES_ENV] = args.features
     environment[FILTERS_ENV] = json.dumps(filters)
     if args.filter_timeout_seconds is None:
         environment.pop(FILTER_TIMEOUT_ENV, None)
@@ -598,7 +640,8 @@ def main() -> int:
     configuration = "target.'cfg(all())'.runner=" + json.dumps(runner)
     command = [
         "cargo", "test", "--release", "--locked", "--config", configuration,
-        "-p", "mtg-kernel", "--features", args.features, "--lib",
+        "-p", "mtg-kernel", "--features", args.features,
+        *(cargo_target or ["--lib"]),
     ]
     # Cargo supplies its normal package cwd and runtime environment to the
     # runner. Each filter still gets a fresh test process and its exit code.

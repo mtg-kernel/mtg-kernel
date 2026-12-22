@@ -12173,11 +12173,13 @@ fn validate_pending_effect_choice_inner(state: &GameState) -> Result<(), String>
                 EffectTargetSelectionPurpose::CopyTarget { choice } => {
                     let view = standard_copy::staging_view(state, pending)?;
                     standard_copy::validate(&view, pending, choice)?;
-                    let mut all = selected.clone();
-                    all.extend(legal.iter().cloned());
                     let expected = standard_copy::candidates(&view, pending, choice)?;
-                    if all.len() != expected.len()
-                        || !all.iter().all(|x| expected.contains(x))
+                    // `stage` asks only while a target is missing, and the
+                    // first answer completes the prompt, so a waiting one has
+                    // a target to fill and nothing selected.
+                    if choice.targets.len() >= choice.spell.targets.len()
+                        || !selected.is_empty()
+                        || !standard_copy::same_candidates(legal, &expected)
                         || *chooser != pending.ctx.controller
                         || *path != choice.path
                         || *ordered
@@ -23960,7 +23962,10 @@ fn execute_in_departure_scope_v1(
                 return Ok(());
             }
             let attached = link.object;
-            event::try_propose_and_commit(state, event::ProposedEvent::tap(attached))?;
+            // As in `TapObject`, a tapped creature can't become tapped again.
+            if !(cfg!(feature = "eternal-fixtures") && state.objects.get(attached).tapped) {
+                event::try_propose_and_commit(state, event::ProposedEvent::tap(attached))?;
+            }
             #[cfg(test)]
             crate::step_bound_v1::late_writes_v1::note_if_crossed(state, "Bind the Monster power");
             let amount = crate::engine::effective_power(state, attached).max(0);
@@ -25303,8 +25308,17 @@ fn execute_in_departure_scope_v1(
             {
                 return Ok(());
             }
+            // A target that is already tapped can't become tapped again. Any
+            // later part of the effect, such as a stun counter, still happens.
+            // This applies to every card in an `eternal-fixtures` build,
+            // including the Standard, Pauper and Limited cards it contains.
+            // Builds without that feature keep the extra tap event.
+            let targeted = matches!(object, ObjectRef::Target(_));
             let object = ctx.resolve_object(*object);
-            event::propose_and_commit(state, event::ProposedEvent::tap(object));
+            if !(cfg!(feature = "eternal-fixtures") && targeted && state.objects.get(object).tapped)
+            {
+                event::propose_and_commit(state, event::ProposedEvent::tap(object));
+            }
         }
         EffectOp::GainControlOfTargetCreatureUntilEndOfTurn { target_index } => {
             let Ok(()) = temporary_control_v1::gain_control(ctx, usize::from(*target_index), state)

@@ -157,6 +157,8 @@ fn sanitized_git_command(git_program: &OsStr) -> Command {
     command.env_clear();
     command
         .envs(std::env::vars_os().filter(|(name, _)| !is_git_environment_name(name.as_os_str())));
+    // Keep git status from refreshing the index watched by Cargo.
+    command.env("GIT_OPTIONAL_LOCKS", "0");
     command
 }
 
@@ -845,6 +847,50 @@ mod tests {
         assert!(!is_git_environment_name(OsStr::new("GIT")));
         assert!(!is_git_environment_name(OsStr::new("GITX_DIR")));
         assert!(!is_git_environment_name(OsStr::new("MTG_GIT_DIR")));
+    }
+
+    #[test]
+    fn capture_preserves_stale_index_bytes_and_mtime() {
+        use std::time::{Duration, SystemTime};
+
+        let repo = TestRepoV1::new("tracked.txt", b"committed\n");
+        let clean = repo.capture();
+        assert!(clean.worktree_clean());
+
+        // Backdate both files so even a same-tick index rewrite is observable.
+        let index = repo.root.join(".git/index");
+        let tracked = repo.root.join("tracked.txt");
+        let now = SystemTime::now();
+        for (path, age) in [(&tracked, 120), (&index, 60)] {
+            fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_modified(now - Duration::from_secs(age))
+                .unwrap();
+        }
+        let bytes = fs::read(&index).unwrap();
+        let modified = fs::metadata(&index).unwrap().modified().unwrap();
+
+        // Plain status must refresh an identical copy of the stale index.
+        let control = repo.root.join(".git/control-index");
+        fs::copy(&index, &control).unwrap();
+        let status = sanitized_git_command(OsStr::new("git"))
+            .env_remove("GIT_OPTIONAL_LOCKS")
+            .env("GIT_INDEX_FILE", &control)
+            .current_dir(&repo.root)
+            .args(["status", "--porcelain=v1", "--untracked-files=all"])
+            .output()
+            .unwrap();
+        assert!(status.status.success());
+        assert!(status.stdout.is_empty());
+        assert_ne!(fs::read(control).unwrap(), bytes);
+
+        let capture = repo.capture();
+        assert!(capture.worktree_clean());
+        assert_eq!(capture.source_tree_sha256(), clean.source_tree_sha256());
+        assert_eq!(fs::read(&index).unwrap(), bytes);
+        assert_eq!(fs::metadata(index).unwrap().modified().unwrap(), modified);
     }
 
     #[test]
