@@ -488,15 +488,18 @@ mod last_resort {
     /// Each set leaves out some of the lands and other payers.
     const MAX_PAYER_SETS: u32 = 128;
     /// Each step tries to pay one mana symbol, or the generic mana. This is
-    /// the limit of the last try, and of the usual one in `limited_search`.
+    /// the limit of the last try. After a usual search with more steps there
+    /// is no last try, and `limited_search` stops the usual one here too.
     const MAX_SYMBOL_STEPS: u32 = 16_384;
 
     thread_local! {
         static ATTEMPT: Cell<Option<Attempt>> = const { Cell::new(None) };
         static WORK: Cell<Option<Work>> = const { Cell::new(None) };
-        /// The symbol steps that a `limited_search` has asked for. One more
-        /// than the limit means that it ran out.
-        static LIMITED_STEPS: Cell<Option<u32>> = const { Cell::new(None) };
+        /// The symbol steps of the usual search, counted up to one more than
+        /// the limit.
+        static USUAL_STEPS: Cell<u32> = const { Cell::new(0) };
+        /// Whether the usual search stops at the limit.
+        static LIMITED: Cell<bool> = const { Cell::new(false) };
     }
 
     #[cfg(test)]
@@ -536,7 +539,8 @@ mod last_resort {
 
     /// Runs `quote`, which must not change anything. If it finds no payment
     /// because the pool was too full, runs it once more with the last
-    /// resorts allowed. A quote inside another one leaves that to it.
+    /// resorts allowed, unless it already searched for long. A quote inside
+    /// another one leaves that to it.
     pub(crate) fn or_last_resort<T>(quote: impl Fn() -> T, paid: impl Fn(&T) -> bool) -> T {
         if ATTEMPT.get().is_some() {
             return quote();
@@ -544,8 +548,11 @@ mod last_resort {
         let _limit = share_limit();
         let _end = EndAttempt(None);
         ATTEMPT.set(Some(Attempt::Usual));
+        if !LIMITED.get() {
+            USUAL_STEPS.set(0);
+        }
         let usual = quote();
-        if paid(&usual) || ATTEMPT.get() != Some(Attempt::Missed) || ran_out() {
+        if paid(&usual) || ATTEMPT.get() != Some(Attempt::Missed) || usual_was_long() {
             return usual;
         }
         ATTEMPT.set(Some(Attempt::Last));
@@ -566,27 +573,26 @@ mod last_resort {
         quote()
     }
 
-    /// Goes back to the limit before this one.
-    struct EndLimit(Option<u32>);
+    struct EndLimit;
 
     impl Drop for EndLimit {
         fn drop(&mut self) {
-            LIMITED_STEPS.set(self.0);
+            LIMITED.set(false);
         }
     }
 
     /// Whether `payable` finds a payment with a limit on its usual search
-    /// too. If that runs out, the answer is no and there is no last try,
-    /// because the payment itself would repeat the search without a limit.
+    /// too. If that runs out, the answer is no, because the payment itself
+    /// would repeat the search without a limit.
     pub(crate) fn limited_search(payable: impl FnOnce() -> bool) -> bool {
-        let _end = EndLimit(LIMITED_STEPS.replace(Some(0)));
-        payable() && !ran_out()
+        let _end = EndLimit;
+        LIMITED.set(true);
+        USUAL_STEPS.set(0);
+        payable() && !usual_was_long()
     }
 
-    fn ran_out() -> bool {
-        LIMITED_STEPS
-            .get()
-            .is_some_and(|steps| steps > MAX_SYMBOL_STEPS)
+    fn usual_was_long() -> bool {
+        USUAL_STEPS.get() > MAX_SYMBOL_STEPS
     }
 
     #[must_use]
@@ -625,11 +631,9 @@ mod last_resort {
     /// in `limited_search`.
     pub(super) fn take_symbol_step() -> bool {
         if !trying() {
-            if let Some(steps) = LIMITED_STEPS.get() {
-                LIMITED_STEPS.set(Some((steps + 1).min(MAX_SYMBOL_STEPS + 1)));
-                if ran_out() {
-                    return false;
-                }
+            USUAL_STEPS.set((USUAL_STEPS.get() + 1).min(MAX_SYMBOL_STEPS + 1));
+            if LIMITED.get() && usual_was_long() {
+                return false;
             }
             note(0);
             return true;
