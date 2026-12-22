@@ -53,6 +53,15 @@ pub struct StageV1 {
     end_step: u64,
     phase: PhaseV1,
 }
+impl StageV1 {
+    /// Whether the "until end of turn" effects have ended before this stage.
+    pub(super) fn follows_expiration(&self) -> bool {
+        matches!(
+            self.phase,
+            PhaseV1::Priority | PhaseV1::Finished | PhaseV1::GameOver
+        )
+    }
+}
 fn terminal(phase: PhaseV1) -> bool {
     matches!(
         phase,
@@ -299,16 +308,16 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
             && (has_expiring_toughness_bonus(state)
                 || crate::standard_cards_v1::has_expiring_crew(state)
                 || battlefield_objects(state)
-                    .filter_map(|id| Some((id, state.objects.try_get(id)?)))
+                    .filter_map(|id| state.objects.try_get(id))
                     // Vinestalk's 3/3 effect can outlast the attacking land.
-                    .any(|(id, object)| {
+                    .any(|object| {
                         object.v4.temporary_base_pt_v1.is_some()
-                            || animation_expires_at_cleanup(state, id)
                             // Tough Cookie stores its animation on the target artifact.
                             || object.v4.creature_upgrade.as_ref().is_some_and(|upgrade| {
                                 upgrade.temporary_creature.is_some()
                             })
-                    }));
+                    })
+                || !expiring_animations_v1(state, battlefield_objects(state)).is_empty());
     }
     // Standard and its successors also keep temporary effects and
     // discard observers in catalog-specific records (Crew, Woodland).

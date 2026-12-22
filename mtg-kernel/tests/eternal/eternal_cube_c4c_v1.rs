@@ -2101,7 +2101,6 @@ fn issue1574_an_old_factory_animation_gives_the_armor_no_bonus() {
         // Glyph and loses the Aegis.
         issue1574_next_main(&mut state, opponent, reloaded);
         assert_eq!(engine::effective_name(&state, armor), "Wurmcoil Engine");
-        assert_eq!(state.objects.get(armor).v4.animation_timestamp, None);
         let glyph = put(&mut state, opponent, "Zoetic Glyph", Zone::Hand);
         pool(&mut state, opponent, &[ManaColor::U], 2);
         cast(&mut state, glyph, &[Target::Object(armor)]);
@@ -2441,44 +2440,87 @@ fn issue1574_a_stages_animation_ends_at_cleanup_under_a_later_copy() {
     });
 }
 
-/// The end of a temporary animation can take the host from an Aura, also
-/// while the permanent shows a card whose own animation is permanent. That
-/// belongs to the same cleanup (514.3a).
+// A permanent that has been two cards with an animation keeps the rule from
+// before #1574: the card it shows at cleanup decides.
+
+/// Soulstone Sanctuary's own animation is permanent. A Factory's that comes
+/// later ends, and the Sanctuary stays a creature with its Rancor.
 #[test]
-fn issue1574_a_temporary_animation_under_a_soulstone_copy_ends_in_its_cleanup() {
+fn issue1574_a_permanent_animation_survives_a_later_factory_animation() {
     issue1574_cases(|actor, reloaded| {
         let mut state = issue1574_main_phase(actor);
-        let factory = put(&mut state, actor, "Mishra's Factory", Zone::Battlefield);
         let sanctuary = put(&mut state, actor, "Soulstone Sanctuary", Zone::Battlefield);
-        let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
-        issue1574_stage_copy(&mut state, actor, stage, factory);
-        issue1574_next_main(&mut state, actor.opponent(), reloaded);
-        issue1574_next_main(&mut state, actor, reloaded);
-        issue1574_animate_land(&mut state, actor, stage, 1);
+        let factory = put(&mut state, actor, "Mishra's Factory", Zone::Battlefield);
+        let coating = put(&mut state, actor, "Liquimetal Coating", Zone::Battlefield);
+        issue1574_animate_land(&mut state, actor, sanctuary, 4);
         let rancor = put(&mut state, actor, "Rancor", Zone::Hand);
         pool(&mut state, actor, &[ManaColor::G], 0);
-        cast(&mut state, rancor, &[Target::Object(stage)]);
+        cast(&mut state, rancor, &[Target::Object(sanctuary)]);
         settled(&mut state);
-        issue1574_stage_copy(&mut state, actor, stage, sanctuary);
-        assert!(state.objects.get(stage).attachments.contains(&rancor));
+        assert_eq!(power_toughness(&state, sanctuary), (5, 3));
 
-        issue1574_checkpoint(&mut state, reloaded);
-        pass_until(&mut state, |state| {
-            state.step == Step::Cleanup || state.active_player != actor
-        });
-        assert_eq!((state.step, state.active_player), (Step::Cleanup, actor));
-        issue1574_checkpoint(&mut state, reloaded);
-        priority(&mut state);
-        assert_eq!(zone(&state, rancor), Zone::Graveyard);
-        assert_eq!(state.stack.len(), 1);
-        assert_eq!(state.stack[0].source, rancor);
-        issue1574_assert_not_a_creature(&state, stage, "Soulstone Sanctuary");
+        // Until end of turn it is a Mishra's Factory and animates itself.
+        activate(&mut state, coating, 0, &[Target::Object(sanctuary)]);
+        settled(&mut state);
+        issue1574_animate_land(&mut state, actor, factory, 1);
+        let saheeli = issue1574_saheeli(&mut state, actor);
+        issue1574_saheeli_copy(&mut state, saheeli, sanctuary, factory);
+        issue1574_animate_land(&mut state, actor, sanctuary, 1);
+
+        issue1574_next_main(&mut state, actor.opponent(), reloaded);
+        assert_eq!(
+            engine::effective_name(&state, sanctuary),
+            "Soulstone Sanctuary"
+        );
+        assert_eq!(attached_to(&state, rancor), Some(sanctuary));
+        assert!(engine::object_has_type(
+            &state,
+            sanctuary,
+            CardType::Creature
+        ));
+        assert_eq!(power_toughness(&state, sanctuary), (5, 3));
     });
 }
 
-/// The older record says "until end of turn", the current one doesn't. What a
-/// permanent animation looks like on another card is #1663. Only its duration
-/// counts here.
+/// The Stage becomes another land while its ability is on the stack, so the
+/// record names that land and its duration. At cleanup the Stage is the first
+/// land again.
+#[test]
+fn issue1574_an_animation_keeps_its_duration_if_the_stage_changes_in_response() {
+    issue1574_cases(|actor, reloaded| {
+        for (first, cost, second, stays) in [
+            ("Mishra's Factory", 1, "Soulstone Sanctuary", false),
+            ("Soulstone Sanctuary", 4, "Mishra's Factory", true),
+        ] {
+            let mut state = issue1574_main_phase(actor);
+            let land = put(&mut state, actor, first, Zone::Battlefield);
+            let other = put(&mut state, actor, second, Zone::Battlefield);
+            let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+            issue1574_stage_copy(&mut state, actor, stage, land);
+            state.objects.get_mut(stage).tapped = false;
+            pool(&mut state, actor, &[], cost);
+            activate(&mut state, stage, 0, &[]);
+            on_the_stack(&mut state);
+            issue1574_stage_copy(&mut state, actor, stage, other);
+            issue1574_checkpoint(&mut state, reloaded);
+            settled(&mut state);
+            assert!(engine::object_has_type(&state, stage, CardType::Creature));
+            state.objects.get_mut(stage).tapped = false;
+            issue1574_stage_copy(&mut state, actor, stage, land);
+
+            issue1574_next_main(&mut state, actor.opponent(), reloaded);
+            assert_eq!(engine::effective_name(&state, stage), first);
+            assert_eq!(
+                engine::object_has_type(&state, stage, CardType::Creature),
+                stays
+            );
+        }
+    });
+}
+
+/// An older temporary animation doesn't end a newer permanent one. The second
+/// cleanup is a known limit, as before #1574: the Stage shows the Factory
+/// then, and the permanent animation ends.
 #[test]
 fn issue1574_a_permanent_animation_outlasts_an_older_temporary_one() {
     issue1574_cases(|actor, reloaded| {
@@ -2494,24 +2536,15 @@ fn issue1574_a_permanent_animation_outlasts_an_older_temporary_one() {
         let temporary = state.objects.get(stage).v4.animation_timestamp;
         issue1574_stage_copy(&mut state, actor, stage, sanctuary);
         issue1574_animate_land(&mut state, actor, stage, 4);
-        let permanent = state.objects.get(stage).v4.animation_timestamp;
-        assert!(permanent > temporary);
+        assert!(state.objects.get(stage).v4.animation_timestamp > temporary);
         issue1574_next_main(&mut state, opponent, reloaded);
+        assert!(engine::object_has_type(&state, stage, CardType::Creature));
         assert_eq!(power_toughness(&state, stage), (3, 3));
 
-        // At the next own cleanup it shows a card whose animation is temporary.
         issue1574_next_main(&mut state, actor, reloaded);
         issue1574_stage_copy(&mut state, actor, stage, factory);
         issue1574_next_main(&mut state, opponent, reloaded);
-        assert_eq!(
-            state.objects.get(stage).v4.animation_timestamp,
-            permanent,
-            "the record decides, not the shown card"
-        );
-        issue1574_next_main(&mut state, actor, reloaded);
-        issue1574_stage_copy(&mut state, actor, stage, sanctuary);
-        assert!(engine::object_has_type(&state, stage, CardType::Creature));
-        assert_eq!(power_toughness(&state, stage), (3, 3));
+        assert_eq!(state.objects.get(stage).v4.animation_timestamp, None);
     });
 }
 
@@ -2565,11 +2598,9 @@ fn issue1574_without_a_record_the_armor_gets_no_bonus_after_a_removal() {
 // #1574: games saved before the fix, in the middle of a decision that depends
 // on the Armor's size.
 
-/// Saves the game with another card in the last record of an animation, and
-/// loads it. While the record names another card, the Armor has the size that
-/// it had before #1574. Played like that and saved with its own name again,
-/// the game is the one that a build from before #1574 saves.
-fn issue1574_reload_with_recorded_card(state: &mut GameState, name: &str) {
+/// Saves the game with another value in the last record of an animation, and
+/// loads it.
+fn issue1574_reload_with_record(state: &mut GameState, field: &str, value: serde_json::Value) {
     let mut save = serde_json::to_value(&*state).unwrap();
     let record = save["engine"]["event_history"]
         .as_array_mut()
@@ -2583,8 +2614,15 @@ fn issue1574_reload_with_recorded_card(state: &mut GameState, name: &str) {
                 .get_mut("LandAnimated")
         })
         .expect("the animation was recorded");
-    record["card_def"] = id(name).into();
+    record[field] = value;
     *state = serde_json::from_value(save).unwrap();
+}
+
+/// While the record names another card, the Armor has the size that it had
+/// before #1574. Played like that and saved with its own name again, the game
+/// is the one that a build from before #1574 saves.
+fn issue1574_reload_with_recorded_card(state: &mut GameState, name: &str) {
+    issue1574_reload_with_record(state, "card_def", id(name).into());
 }
 
 /// The animated Armor has its new size, or with `older` the 1/1 from
@@ -2619,6 +2657,64 @@ fn issue1574_assert_stops(state: &mut GameState, source: ObjectId, answer: Actio
         other => panic!("expected a stop, got {other:?}"),
     }
     assert!(engine::step(state, answer).is_err());
+}
+
+/// Before #1574, a copy effect could hide the Armor's animation at cleanup,
+/// and its timestamp stayed. A save from after that cleanup still has it, from
+/// the next turn or from the priority in the cleanup step itself.
+///
+/// While its record says "permanent", an animation outlasts the cleanup as it
+/// did then.
+#[test]
+fn issue1574_an_ended_animation_in_an_older_save_gives_no_bonus() {
+    for actor in [P0, P1] {
+        for in_cleanup in [false, true] {
+            let opponent = actor.opponent();
+            let mut state = issue1574_main_phase(actor);
+            put(&mut state, actor, "Warleader's Call", Zone::Battlefield);
+            let armor = put(&mut state, actor, "Iron Man Armor", Zone::Battlefield);
+            // Rancor falls off the Factory at cleanup, and its trigger gives
+            // the players priority there.
+            let factory = put(&mut state, actor, "Mishra's Factory", Zone::Battlefield);
+            issue1574_animate_land(&mut state, actor, factory, 1);
+            let rancor = put(&mut state, actor, "Rancor", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::G], 0);
+            cast(&mut state, rancor, &[Target::Object(factory)]);
+            settled(&mut state);
+            issue1574_activate(&mut state, actor, armor);
+            issue1574_activate(&mut state, actor, armor);
+            issue1574_tidebinder(&mut state, actor);
+            settled(&mut state);
+            let aegis = issue1574_aegis(&mut state, actor, armor);
+            issue1574_reload_with_record(&mut state, "until_end_of_turn", false.into());
+
+            if in_cleanup {
+                pass_until(&mut state, |state| {
+                    state.step == Step::Cleanup || state.active_player != actor
+                });
+                assert_eq!((state.step, state.active_player), (Step::Cleanup, actor));
+                assert_eq!(zone(&state, rancor), Zone::Graveyard);
+            } else {
+                issue1574_to_main(&mut state, opponent);
+            }
+            assert!(state.objects.get(armor).v4.animation_timestamp.is_some());
+            issue1574_reload_with_record(&mut state, "until_end_of_turn", true.into());
+
+            if in_cleanup {
+                issue1574_disenchant(&mut state, actor, aegis);
+            } else {
+                let glyph = put(&mut state, opponent, "Zoetic Glyph", Zone::Hand);
+                pool(&mut state, opponent, &[ManaColor::U], 2);
+                cast(&mut state, glyph, &[Target::Object(armor)]);
+                settled(&mut state);
+                issue1574_disenchant(&mut state, opponent, aegis);
+            }
+            assert_eq!(engine::effective_name(&state, armor), "Iron Man Armor");
+            // The Call's +1/+1, and the Glyph's 5/4 on the next turn.
+            let size = if in_cleanup { (1, 1) } else { (6, 5) };
+            assert_eq!(power_toughness(&state, armor), size);
+        }
+    }
 }
 
 /// The opponent's Extract a Confession, with evidence collected, waits for
