@@ -361,10 +361,10 @@ enum WardGrantStart {
 /// abilities, gives it. A later effect that removes all abilities of `host`
 /// takes the ward (613.7).
 ///
-/// Only a removal that surely applies and is surely later counts. The game
-/// still keeps some removals that have ended (#1502, #1603) and doesn't know
-/// every timestamp (#1541). Such a removal takes no ward, but any other one
-/// on the same creature still does.
+/// Only the plain removals of [`sure_removal_timestamp`] count, and only if
+/// they are surely later. The game still keeps some removals that have ended
+/// (#1502, #1603) and doesn't know every timestamp (#1541). Any other removal
+/// takes no ward, and never changes what a plain one does.
 pub(crate) fn granted_ward_survives(state: &GameState, host: ObjectId, source: ObjectId) -> bool {
     let Some(removed_at) = sure_removal_timestamp(state, host) else {
         return true;
@@ -376,13 +376,15 @@ pub(crate) fn granted_ward_survives(state: &GameState, host: ObjectId, source: O
     }
 }
 
-/// The latest effect that surely removes the abilities other effects gave
-/// `host` before.
+/// The latest plain removal that surely takes the abilities of `host`: Unable
+/// to Scream, Witness Protection, Dress Down, or the effect of Tishana's
+/// Tidebinder, Azure Beastbinder, The Wondrous Wasp or Oko. A face-down `host`
+/// has none here, so that nothing depends on the card it hides.
 fn sure_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
     let live = state
         .objects
         .try_get(host)
-        .filter(|live| live.zone == Zone::Battlefield)?;
+        .filter(|live| live.zone == Zone::Battlefield && live.v4.face_down_v1.is_none())?;
     let link = ObjectLinkV4 {
         object: host,
         zone_change_count: live.zone_change_count,
@@ -413,27 +415,29 @@ fn sure_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
         .iter()
         .filter(|sting| sting.target == link && wasp_surely_stayed(state, sting.wasp))
         .map(|sting| sting.timestamp);
-    let latest = beastbinders
+    let is_creature =
+        crate::engine::object_has_type(state, host, crate::card_def::CardType::Creature);
+    let dress_downs = eternal
+        .e7a
+        .dress_downs
+        .iter()
+        .filter(|(dress, _)| is_creature && dress_down_applies(state, *dress))
+        .filter_map(|(dress, _)| state.objects.get(dress.object).v4.layer_timestamp);
+    beastbinders
         .chain(wasps)
+        .chain(dress_downs)
         .chain(latest)
         .chain(crate::eternal_e5a_v1::statics::removal_timestamp(
             state, host,
         ))
-        .chain(crate::eternal_sideboard_s1g_v1::alpine_timestamp(
-            state, host,
-        ))
-        .chain(sure_dress_down_timestamp(state, host))
-        .max();
-    #[cfg(feature = "popular-202612-fixtures")]
-    let latest = latest.max(crate::popular_w07_v1::removal_timestamp(state, host));
-    latest
+        .max()
 }
 
-/// Whether `aura` is attached to `host`, removes its abilities and surely
-/// still does. One that is a creature or lost its own abilities can't enchant
-/// anything (303.4), but the game leaves it attached.
+/// Whether `aura` is Unable to Scream or Witness Protection, is attached to
+/// `host`, and surely has been a working Aura since it was cast. One that was
+/// a creature should have gone to the graveyard (303.4d), but the game leaves
+/// it attached.
 fn removal_aura_applies(state: &GameState, aura: ObjectId, host: ObjectLinkV4) -> bool {
-    use crate::card_def::CardType;
     let Some(live) = state.objects.try_get(aura) else {
         return false;
     };
@@ -444,7 +448,6 @@ fn removal_aura_applies(state: &GameState, aura: ObjectId, host: ObjectLinkV4) -
         Some(AttachmentDef::AuraCreatureOverride(characteristics)) => {
             characteristics.loses_abilities
         }
-        Some(AttachmentDef::AuraLandOverride) => true,
         _ => {
             cfg!(feature = "eternal-fixtures")
                 && definition.name == crate::eternal_sideboard_s1e_v1::UNABLE_TO_SCREAM
@@ -454,13 +457,68 @@ fn removal_aura_applies(state: &GameState, aura: ObjectId, host: ObjectLinkV4) -
         && definition.is_executable()
         && live.zone == Zone::Battlefield
         && live.v4.attached_to == Some(host)
-        && printed_abilities_active(state, aura)
-        && !crate::engine::object_has_type(state, aura, CardType::Creature)
+        && works_untouched_since_cast(state, aura)
+}
+
+/// Whether `dress` is a Dress Down that surely takes the abilities of all
+/// creatures. One that is a creature itself can lose its ability to another
+/// (613.8b), so it isn't counted.
+fn dress_down_applies(state: &GameState, dress: ObjectLinkV4) -> bool {
+    on_battlefield(state, dress)
+        && CARD_DEFS
+            .get(usize::from(state.objects.get(dress.object).card_def))
+            .is_some_and(|definition| definition.name == "Dress Down")
+        && works_untouched_since_cast(state, dress.object)
+}
+
+/// Whether the enchantment `object` is face up, no creature and has its
+/// abilities, was cast, and has never been a target since it resolved.
+///
+/// Nothing enters together with a spell that resolves, so its timestamp has a
+/// sure place in the order (613.7m). And it was the same all that time: only
+/// effects with a target make an Aura a creature or take an enchantment's
+/// abilities, unless it is a creature.
+fn works_untouched_since_cast(state: &GameState, object: ObjectId) -> bool {
+    use crate::event::CommittedEvent as E;
+    use crate::event_history_v1::EventKindV1 as K;
+    let Some(live) = state.objects.try_get(object) else {
+        return false;
+    };
+    if !printed_abilities_active(state, object)
+        || crate::engine::object_has_type(state, object, crate::card_def::CardType::Creature)
+    {
+        return false;
+    }
+    let mut untouched = false;
+    let kinds = [K::ZoneChange, K::CreateToken, K::Targeted];
+    for (_, event) in state.engine.event_history.of_kinds_v2(&kinds) {
+        match event {
+            E::ZoneChange {
+                object: entered,
+                from,
+                to: Zone::Battlefield,
+                ..
+            } if *entered == object => untouched = *from == Zone::Stack,
+            E::CreateToken {
+                object: entered, ..
+            } if *entered == object => untouched = false,
+            E::Targeted {
+                target,
+                target_zone_change_count,
+                ..
+            } if *target == object && *target_zone_change_count == live.zone_change_count => {
+                untouched = false;
+            }
+            _ => {}
+        }
+    }
+    untouched
 }
 
 /// Whether The Wondrous Wasp `wasp` is on the battlefield and surely hasn't
 /// phased out since it entered, which ends its effect for good (702.26f,
-/// #1502). A creature phases out only as a target, and phases in only as a
+/// #1502). In this card pool a permanent phases out only as a target or
+/// attached to one, and the Wasp is never attached. It phases in only as a
 /// turn begins.
 fn wasp_surely_stayed(state: &GameState, wasp: ObjectLinkV4) -> bool {
     use crate::event::CommittedEvent as E;
@@ -496,42 +554,9 @@ fn wasp_surely_stayed(state: &GameState, wasp: ObjectLinkV4) -> bool {
     entered
 }
 
-/// The latest Dress Down that surely takes the abilities of the creature
-/// `host`. One that lost its own ability takes none (#1603). One that is a
-/// creature loses its ability to any that isn't, and of several that all are,
-/// only the oldest applies (613.8b).
-fn sure_dress_down_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
-    use crate::card_def::CardType;
-    crate::eternal_legacy_e7a_v1::removal_timestamp(state, host)?;
-    let entered = |dress: ObjectId| state.objects.get(dress).v4.layer_timestamp;
-    let (working, disabled): (Vec<ObjectId>, Vec<ObjectId>) = state
-        .eternal_v1
-        .as_ref()?
-        .e7a
-        .dress_downs
-        .iter()
-        .filter(|(link, _)| {
-            on_battlefield(state, *link)
-                && CARD_DEFS
-                    .get(usize::from(state.objects.get(link.object).card_def))
-                    .is_some_and(|definition| definition.name == "Dress Down")
-        })
-        .map(|(link, _)| link.object)
-        .partition(|&dress| printed_abilities_active(state, dress));
-    let apart = working
-        .iter()
-        .filter(|&&dress| !crate::engine::object_has_type(state, dress, CardType::Creature))
-        .filter_map(|&dress| entered(dress))
-        .max();
-    if apart.is_some() || !disabled.is_empty() {
-        return apart;
-    }
-    working.into_iter().filter_map(entered).min()
-}
-
 /// When `source` surely got the abilities it has now. `None` if the game
-/// doesn't know: it has no record of when an Assimilation Aegis or a Shifting
-/// Woodland made its copy.
+/// doesn't know: it has no record of when an Assimilation Aegis, a Shifting
+/// Woodland or Curie made its copy.
 fn ward_grant_start(state: &GameState, source: ObjectId) -> Option<WardGrantStart> {
     use crate::copy_entry_v1::ProvenanceV1 as P;
     use crate::event::CommittedEvent as E;

@@ -3,6 +3,7 @@
 //! ward of a source older than the removal and has that of a newer one (613.7).
 
 use super::*;
+use mtg_kernel::eternal_sideboard_s1g_v1::{alpine_name_options, alpine_option_name};
 
 const SEATS: [PlayerId; 2] = [P0, P1];
 
@@ -85,6 +86,29 @@ fn scream(state: &mut GameState, player: PlayerId, host: ObjectId) -> ObjectId {
     let aura = enter(state, player, "Unable to Scream", &[ManaColor::U], 0, &host);
     assert_eq!(zone(state, aura), Zone::Battlefield);
     aura
+}
+
+/// `me` manifests `name` with Abhorrent Oculus in the opponent's upkeep, and
+/// the game plays on to `me`'s next main phase.
+fn manifest(state: &mut GameState, me: PlayerId, name: &str) -> ObjectId {
+    put(state, me, "Abhorrent Oculus", Zone::Battlefield);
+    // Both cards manifest dread looks at have that name.
+    for _ in 0..2 {
+        let card = put(state, me, name, Zone::Hand);
+        state.players[me.index()].hand.retain(|&held| held != card);
+        state.objects.get_mut(card).zone = Zone::Library;
+        state.players[me.index()].library.insert(0, card);
+    }
+    play_to(state, me.opponent(), Step::Main1, me.opponent());
+    play_to(state, me, Step::Main1, me);
+    let hidden = state.players[me.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .find(|&object| state.objects.get(object).v4.face_down_v1.is_some())
+        .expect("Abhorrent Oculus manifested one");
+    assert_eq!(state.objects.get(hidden).card_def, id(name));
+    hidden
 }
 
 fn is_creature(state: &GameState, object: ObjectId) -> bool {
@@ -426,7 +450,7 @@ fn issue1600_a_dress_down_without_its_ability_leaves_the_granted_ward() {
 /// and takes the ability of the newer one, so a source between them still
 /// gives ward (613.7, 613.8b).
 #[test]
-fn issue1600_of_two_animated_dress_downs_only_the_older_takes_ward() {
+fn issue1600_two_animated_dress_downs_leave_the_ward_of_a_source_between_them() {
     for me in SEATS {
         for grant in GRANTS {
             let mut state = main_phase(me);
@@ -463,6 +487,11 @@ fn issue1600_unable_to_scream_as_a_creature_leaves_the_granted_ward() {
             // It should be in the graveyard, but today it stays attached.
             assert!(zone(&state, aura) == Zone::Graveyard || is_creature(&state, aura));
             assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
+            // Karn's effect ends, which doesn't bring the Aura back.
+            play_to(&mut state, me.opponent(), Step::Main1, me.opponent());
+            play_to(&mut state, me, Step::Main1, me);
+            assert!(!is_creature(&state, aura));
+            assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
         }
     }
 }
@@ -485,6 +514,11 @@ fn issue1600_witness_protection_without_its_ability_leaves_the_granted_ward() {
         activate(&mut state, coating, 0, &[Target::Object(aura)]);
         settled(&mut state);
         bind(&mut state, them, aura);
+        assert_eq!(bolt(&state, elves), one_ward(SQUELCHER), "{me:?}");
+        // Without "enchant creature" it can't stay attached either, so the
+        // end of that effect changes nothing.
+        play_to(&mut state, me, Step::Main1, me);
+        play_to(&mut state, them, Step::Main1, them);
         assert_eq!(bolt(&state, elves), one_ward(SQUELCHER), "{me:?}");
     }
 }
@@ -523,23 +557,7 @@ fn issue1600_a_source_turned_face_up_gives_ward_only_after_the_removal() {
         for grant in GRANTS {
             let mut state = main_phase(me);
             let creature = put(&mut state, me, grant.creature, Zone::Battlefield);
-            put(&mut state, me, "Abhorrent Oculus", Zone::Battlefield);
-            // Both cards manifest dread looks at are the source.
-            for _ in 0..2 {
-                let card = put(&mut state, me, grant.source, Zone::Hand);
-                state.players[me.index()].hand.retain(|&held| held != card);
-                state.objects.get_mut(card).zone = Zone::Library;
-                state.players[me.index()].library.insert(0, card);
-            }
-            play_to(&mut state, me.opponent(), Step::Main1, me.opponent());
-            play_to(&mut state, me, Step::Main1, me);
-            let source = state.players[me.index()]
-                .battlefield
-                .iter()
-                .copied()
-                .find(|&object| state.objects.get(object).v4.face_down_v1.is_some())
-                .expect("Abhorrent Oculus manifested one");
-            assert_eq!(state.objects.get(source).card_def, id(grant.source));
+            let source = manifest(&mut state, me, grant.source);
             let turn_up = |state: &mut GameState| {
                 pool(state, me, &[grant.color], 1);
                 assert!(activatable(state, source, 255));
@@ -751,6 +769,182 @@ fn issue1600_the_wasp_takes_the_granted_ward_until_it_phases_out() {
             assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
             play_to(&mut state, them, Step::Main1, them);
             assert!(in_play(&state, wasp), "phased in");
+            assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
+        }
+    }
+}
+
+/// Oko's Elk has lost all abilities, so it only has the ward of a newer source.
+#[test]
+fn issue1600_okos_elk_has_only_the_ward_of_a_newer_source() {
+    for me in SEATS {
+        let mut state = main_phase(me);
+        let elves = put(&mut state, me, SQUELCHER.creature, Zone::Battlefield);
+        enter_source(&mut state, me, SQUELCHER);
+        elk(&mut state, me, elves);
+        assert_eq!(bolt(&state, elves), NO_WARD, "{me:?}");
+        enter_source(&mut state, me, SQUELCHER);
+        assert_eq!(bolt(&state, elves), one_ward(SQUELCHER), "{me:?}");
+    }
+}
+
+/// `me` casts Oko, who turns `target` into an Elk without abilities.
+fn elk(state: &mut GameState, me: PlayerId, target: ObjectId) {
+    let colors = [ManaColor::G, ManaColor::U];
+    let oko = enter(state, me, "Oko, Thief of Crowns", &colors, 1, &[]);
+    activate(state, oko, 1, &[Target::Object(target)]);
+    settled(state);
+    assert!(engine::has_effective_subtype(state, target, Subtype::Elk));
+}
+
+// ---- Removals that don't count ----------------------------------------------------------
+
+/// The opponent sees the same face-down creature, so both games must ask for
+/// the same.
+#[test]
+fn issue1600_dress_down_tells_nothing_about_a_face_down_creature() {
+    for me in SEATS {
+        for hidden in ["Llanowar Elves", "Island"] {
+            let mut state = main_phase(me);
+            reconfigured_source(&mut state, me, SQUELCHER);
+            let creature = manifest(&mut state, me, hidden);
+            assert_eq!(bolt(&state, creature), one_ward(SQUELCHER), "{hidden}");
+            dress_down(&mut state, me);
+            assert_eq!(bolt(&state, creature), one_ward(SQUELCHER), "{hidden}");
+        }
+    }
+}
+
+/// The hidden card changes nothing, neither while the face-up Dress Down takes
+/// the ward nor when it is a creature and no longer counts.
+#[test]
+fn issue1600_a_face_down_dress_down_tells_nothing_about_itself() {
+    for me in SEATS {
+        for grant in GRANTS {
+            for hidden in ["Dress Down", "Island"] {
+                let mut state = main_phase(me);
+                let creature = put(&mut state, me, grant.creature, Zone::Battlefield);
+                reconfigured_source(&mut state, me, grant);
+                manifest(&mut state, me, hidden);
+                assert_eq!(
+                    bolt(&state, creature),
+                    one_ward(grant),
+                    "{hidden} {grant:?}"
+                );
+                let dress = dress_down(&mut state, me);
+                assert_eq!(bolt(&state, creature), NO_WARD, "{hidden} {grant:?}");
+                let white = [ManaColor::W, ManaColor::W];
+                enter(&mut state, me, "Opalescence", &white, 2, &[]);
+                assert!(is_creature(&state, dress));
+                assert_eq!(
+                    bolt(&state, creature),
+                    one_ward(grant),
+                    "{hidden} {grant:?}"
+                );
+            }
+        }
+    }
+}
+
+/// Oko's Elk is no land any more, so an Alpine Moon that names it takes
+/// nothing from it.
+#[test]
+fn issue1600_alpine_moon_leaves_the_ward_of_a_land_that_became_an_elk() {
+    for me in SEATS {
+        let them = me.opponent();
+        let mut state = main_phase(me);
+        let arbor = put(&mut state, me, "Dryad Arbor", Zone::Battlefield);
+        elk(&mut state, me, arbor);
+        enter_source(&mut state, me, SQUELCHER);
+        play_to(&mut state, them, Step::Main1, them);
+        let moon = put(&mut state, them, "Alpine Moon", Zone::Hand);
+        pool(&mut state, them, &[ManaColor::R], 0);
+        cast(&mut state, moon, &[]);
+        let named = (0..alpine_name_options().len())
+            .map(|option| u16::try_from(option).unwrap())
+            .find(|&option| alpine_option_name(option) == Some("Dryad Arbor"))
+            .unwrap();
+        settle_with(&mut state, |_, decision| match decision {
+            Decision::ChooseEffectOption { source, .. } if source == moon => {
+                Action::ChooseEffectOption(named)
+            }
+            other => panic!("unexpected choice: {other:?}"),
+        });
+        assert_eq!(zone(&state, moon), Zone::Battlefield);
+        assert!(!engine::object_has_type(&state, arbor, CardType::Land));
+        assert_eq!(bolt(&state, arbor), one_ward(SQUELCHER), "{me:?}");
+    }
+}
+
+/// Parallax Wave returns a source and a Dress Down together. The opponent's
+/// Dress Down is older, because it is the opponent's turn (613.7m), but the
+/// game puts them in the order of their exile.
+#[test]
+fn issue1600_a_dress_down_that_returned_with_the_source_leaves_its_ward() {
+    for me in SEATS {
+        for grant in GRANTS {
+            let them = me.opponent();
+            let mut state = main_phase(them);
+            let creature = put(&mut state, me, grant.creature, Zone::Battlefield);
+            let source = put(&mut state, me, grant.source, Zone::Battlefield);
+            let coating = put(&mut state, them, "Liquimetal Coating", Zone::Battlefield);
+            let white = [ManaColor::W, ManaColor::W];
+            let wave = enter(&mut state, them, "Parallax Wave", &white, 2, &[]);
+            let karn = enter(&mut state, them, "Karn, the Great Creator", &[], 4, &[]);
+            activate(&mut state, wave, 0, &[Target::Object(source)]);
+            settle_onto(&mut state, Target::Object(source));
+            assert_eq!(zone(&state, source), Zone::Exile);
+            let dress = dress_down(&mut state, them);
+            for (permanent, target) in [(coating, dress), (karn, dress), (wave, dress)] {
+                activate(&mut state, permanent, 0, &[Target::Object(target)]);
+                settled(&mut state);
+            }
+            assert_eq!(zone(&state, dress), Zone::Exile);
+            let wave = [Target::Object(wave)];
+            enter(&mut state, them, "Disenchant", &[ManaColor::W], 1, &wave);
+            for card in [source, dress] {
+                assert_eq!(zone(&state, card), Zone::Battlefield, "returned");
+            }
+            assert_eq!(
+                bolt(&state, creature),
+                NO_WARD,
+                "the source lost its ability"
+            );
+            play_to(&mut state, them, Step::Main1, me);
+            let host = [Target::Object(source)];
+            let white = [ManaColor::W];
+            enter(&mut state, me, "Swift Reconfiguration", &white, 0, &host);
+            assert!(!is_creature(&state, source));
+            assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
+        }
+    }
+}
+
+/// Day of Black Sun lasts until end of turn. In the first turn of a round, its
+/// record still matches in the second. `popular_` in the name selects this
+/// test in the CI job that has the card.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1600_popular_day_of_black_sun_leaves_the_ward_on_the_next_turn() {
+    for me in SEATS {
+        for grant in GRANTS {
+            let them = me.opponent();
+            let mut state = main_phase(me);
+            let creature = put(&mut state, me, grant.creature, Zone::Battlefield);
+            let hollow = put(&mut state, me, "Yavimaya Hollow", Zone::Battlefield);
+            enter_source(&mut state, me, grant);
+            pool(&mut state, me, &[ManaColor::G], 0);
+            activate(&mut state, hollow, 0, &[Target::Object(creature)]);
+            settled(&mut state);
+            let sun = put(&mut state, me, "Day of Black Sun", Zone::Hand);
+            pool(&mut state, me, &[ManaColor::B, ManaColor::B], 1);
+            cast(&mut state, sun, &[]);
+            act(&mut state, Action::ChooseEffectOption(1));
+            settled(&mut state);
+            assert_eq!(zone(&state, sun), Zone::Graveyard);
+            assert_eq!(zone(&state, creature), Zone::Battlefield, "regenerated");
+            assert!(state.objects.get(creature).tapped);
+            play_to(&mut state, them, Step::Main1, them);
             assert_eq!(bolt(&state, creature), one_ward(grant), "{me:?} {grant:?}");
         }
     }
