@@ -855,6 +855,80 @@ fn issue1479_rishadan_port_taps_the_city_again_after_it_untaps() {
     check_city_after_untapping(TapEffect::RishadanPort);
 }
 
+/// Gigadrowse is replicated once and the copy keeps the City as its target.
+/// The copy taps the City, so the original finds it tapped.
+#[test]
+fn issue1479_gigadrowse_copy_and_original_tap_the_same_city_once() {
+    for defender in [P0, P1] {
+        let caster = defender.opponent();
+        let mut scene = TapScene::new(TapEffect::Gigadrowse, defender);
+        let target = Target::Object(scene.city);
+        act_and_reload(&mut scene.state, Action::Pass);
+        assert!(castable(&mut scene.state, scene.source));
+        let mut decision = act_and_reload(&mut scene.state, Action::CastSpell(scene.source));
+        let mut copies = Vec::new();
+        let mut kept = 0;
+        // Each City trigger, with whether the original spell was still
+        // waiting to resolve when the trigger went on the stack.
+        let mut triggers = Vec::new();
+        let mut waiting = Vec::new();
+        for _ in 0..32 {
+            let original_waits = scene
+                .state
+                .stack
+                .iter()
+                .any(|item| item.source == scene.source && item.kind == StackItemKind::Spell);
+            for item in &scene.state.stack {
+                let id = item.v4.stack_item_id;
+                if item.is_copy && !copies.contains(&id) {
+                    assert_eq!(item.controller, caster);
+                    assert_eq!(item.targets, [target]);
+                    assert!(original_waits, "the copy resolves first");
+                    copies.push(id);
+                }
+                if item.source == scene.city && !triggers.contains(&id) {
+                    assert_eq!(item.kind, StackItemKind::TriggeredAbility);
+                    assert_eq!(item.controller, defender);
+                    triggers.push(id);
+                    waiting.push(original_waits);
+                }
+            }
+            let answer = match decision {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&target), "{legal_targets:?}");
+                    Action::ChooseTarget(target)
+                }
+                Decision::ChooseEffectOption { option_count, .. } => {
+                    assert_eq!(option_count, 2, "replicate it zero times or once");
+                    Action::ChooseEffectOption(1)
+                }
+                Decision::ChooseEffectTargets {
+                    player, can_finish, ..
+                } => {
+                    assert_eq!(player, caster);
+                    assert!(can_finish, "the copy may keep its target");
+                    kept += 1;
+                    Action::FinishEffectSelection
+                }
+                Decision::CastSpellOrPass { .. } if scene.state.stack.is_empty() => break,
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                other => panic!("unexpected choice: {other:?}"),
+            };
+            decision = act_and_reload(&mut scene.state, answer);
+        }
+        assert!(scene.state.stack.is_empty());
+        assert!(scene.state.engine.pending_triggers.is_empty());
+        assert_eq!((copies.len(), kept), (1, 1));
+        assert_eq!(waiting, [true], "only the copy tapped the City");
+        for &island in &scene.islands {
+            assert!(scene.state.objects.get(island).tapped, "both {{U}} paid");
+        }
+        assert_eq!(scene.state.players[caster.index()].mana_pool, [0; 6]);
+        assert_eq!(zone(&scene.state, scene.source), Zone::Graveyard);
+        scene.check(vec![scene.city_tap(), scene.city_damage()], 19, 0);
+    }
+}
+
 #[test]
 fn issue1479_harrier_strix_does_not_tap_a_tapped_city_again() {
     for player in [P0, P1] {

@@ -255,12 +255,17 @@ fn issue1479_kaito_stuns_a_tapped_creature_without_tapping_it_again() {
                 }
                 other => panic!("expected Kaito's target, got {other:?}"),
             }
+            // `state` is never reloaded. The other game is reloaded here and
+            // again before the ability resolves.
             let mut reloaded = restored(&state);
             for game in [&mut state, &mut reloaded] {
                 act(game, Action::ChooseTarget(Target::Object(victim)));
                 assert!(matches!(next(game), Decision::CastSpellOrPass { .. }));
                 assert_eq!(game.stack.len(), 1);
-                *game = restored(game);
+            }
+            assert_eq!(state, reloaded);
+            reloaded = restored(&reloaded);
+            for game in [&mut state, &mut reloaded] {
                 settled(game);
                 let taps: Vec<ObjectId> = game
                     .engine
