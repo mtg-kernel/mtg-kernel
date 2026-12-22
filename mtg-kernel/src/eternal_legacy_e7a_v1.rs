@@ -1865,6 +1865,7 @@ pub(crate) fn become_copy(state: &mut GameState, host: ObjectId, copied: u16, fa
     live.v4.effective_color_mask = base.effective_color_mask;
     live.v4.effective_subtype_ids = base.effective_subtype_ids;
     live.v4.face_index = face;
+    crate::eternal_cube_c8b_v1::show_copied_ward(live);
     crate::standard_cards_v1::note_copied_definitions(
         state,
         host,
@@ -1903,6 +1904,7 @@ pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId)
     live.v4.effective_color_mask = record.color_mask;
     live.v4.effective_subtype_ids = record.subtype_ids;
     live.v4.face_index = record.face_index;
+    crate::eternal_cube_c8b_v1::show_copied_ward(live);
 }
 
 /// Agatha's Soul Cauldron marks the cards it exiles without a linked-exile

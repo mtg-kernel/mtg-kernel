@@ -1280,6 +1280,7 @@ pub(crate) fn enter_as_copy(
     live.name = CARD_DEFS[copied_def as usize].object_name.into();
     live.v4.effective_color_mask = base.effective_color_mask;
     live.v4.effective_subtype_ids = base.effective_subtype_ids;
+    crate::eternal_cube_c8b_v1::show_copied_ward(live);
     let own_def = record.card_def;
     vintage_state(state).copies.push(record);
     #[cfg(feature = "popular-202612-fixtures")]
@@ -1364,6 +1365,7 @@ pub(crate) fn apply_metamorph_entry_copy(state: &mut GameState, host: ObjectId, 
     live.name = CARD_DEFS[copied_def as usize].object_name.into();
     live.v4.effective_color_mask = base.effective_color_mask;
     live.v4.effective_subtype_ids = base.effective_subtype_ids;
+    crate::eternal_cube_c8b_v1::show_copied_ward(live);
     let own_def = record.card_def;
     vintage_state(state).copies.push(record);
     crate::standard_cards_v1::note_copied_definitions(

@@ -2601,3 +2601,151 @@ fn tidehollow_sculler_leaving_as_a_copy_has_no_return_trigger() {
         );
     }
 }
+
+// ---- The ward players see on a copy ----------------------------------------------------
+
+/// The same game after a save and a load.
+fn reload(state: &GameState) -> GameState {
+    serde_json::from_slice(&serde_json::to_vec(state).unwrap()).unwrap()
+}
+
+/// The generic ward both players see on battlefield permanent `object`. The
+/// game and its reloaded save must agree.
+fn shown_ward(state: &GameState, object: ObjectId) -> u16 {
+    use mtg_kernel::rl::observe_v2;
+    use mtg_kernel::surface_v2::HarnessSurfaceV2;
+    let loaded = reload(state);
+    let mut shown = Vec::new();
+    for state in [state, &loaded] {
+        for viewer in [P0, P1] {
+            let seen = observe_v2(state, &HarnessSurfaceV2::new(), viewer, 0).unwrap();
+            let card = seen
+                .projection
+                .battlefield
+                .iter()
+                .flatten()
+                .find(|card| card.stable.arena_id == object.0)
+                .expect("on the battlefield");
+            shown.push(card.characteristics.effective_keywords.ward_generic);
+        }
+    }
+    assert!(shown.iter().all(|&ward| ward == shown[0]), "{shown:?}");
+    shown[0]
+}
+
+fn main_phase_of(actor: PlayerId) -> GameState {
+    let mut state = plains();
+    state.active_player = actor;
+    state.priority_player = actor;
+    state
+}
+
+/// Saheeli's copy shows the ward of the card it copies, and at cleanup the
+/// permanent shows its own again.
+#[test]
+fn cube_copies_saheeli_copy_shows_the_ward_of_its_card() {
+    for actor in [P0, P1] {
+        for (host, model, copied, own) in [
+            ("Mind Stone", "Kappa Cannoneer", 4, 0),
+            ("Kappa Cannoneer", "Llanowar Elves", 0, 4),
+        ] {
+            let mut state = main_phase_of(actor);
+            let saheeli = put(&mut state, actor, "Saheeli, Sublime Artificer", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::U, ManaColor::R], 1);
+            cast(&mut state, saheeli, &[]);
+            settled(&mut state);
+            let host_id = put(&mut state, actor, host, Zone::Battlefield);
+            let model_id = put(&mut state, actor, model, Zone::Battlefield);
+            assert_eq!(shown_ward(&state, host_id), own, "{actor:?} {host}");
+            saheeli_copies(&mut state, saheeli, host_id, model_id);
+            assert_eq!(shown_ward(&state, host_id), copied, "{actor:?} {host}");
+            pass_until(&mut state, |s| s.active_player != actor);
+            assert_eq!(state.objects.get(host_id).card_def, id(host));
+            assert_eq!(shown_ward(&state, host_id), own, "{actor:?} {host}");
+        }
+    }
+}
+
+/// Shifting Woodland shows Kappa Cannoneer's ward until end of turn.
+#[test]
+fn cube_copies_woodland_copy_shows_the_ward_of_its_card() {
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+        let kappa = put(&mut state, actor, "Kappa Cannoneer", Zone::Graveyard);
+        put(&mut state, actor, "Lightning Bolt", Zone::Graveyard);
+        put(&mut state, actor, "Island", Zone::Graveyard);
+        assert_eq!(shown_ward(&state, woodland), 0);
+        pool(&mut state, actor, &[ManaColor::G, ManaColor::G], 2);
+        activate(&mut state, woodland, 0, &[Target::Object(kappa)]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(woodland).card_def, id("Kappa Cannoneer"));
+        assert_eq!(shown_ward(&state, woodland), 4, "{actor:?}");
+        pass_until(&mut state, |s| s.active_player != actor);
+        assert_eq!(
+            state.objects.get(woodland).card_def,
+            id("Shifting Woodland")
+        );
+        assert_eq!(shown_ward(&state, woodland), 0, "{actor:?}");
+    }
+}
+
+/// Phantasmal Image and Phyrexian Metamorph, cast or returned from the
+/// graveyard by Metamorphosis Fanatic, show the ward of the opponent's Kappa
+/// Cannoneer. Back in hand, the card has none.
+#[test]
+fn cube_copies_entering_copy_shows_the_ward_of_its_card() {
+    for actor in [P0, P1] {
+        for (name, spell, color, colorless) in [
+            ("Phantasmal Image", "Phantasmal Image", ManaColor::U, 0),
+            (
+                "Phyrexian Metamorph",
+                "Phyrexian Metamorph",
+                ManaColor::U,
+                2,
+            ),
+            (
+                "Phyrexian Metamorph",
+                "Metamorphosis Fanatic",
+                ManaColor::B,
+                4,
+            ),
+        ] {
+            let mut state = main_phase_of(actor);
+            let kappa = put(
+                &mut state,
+                actor.opponent(),
+                "Kappa Cannoneer",
+                Zone::Battlefield,
+            );
+            let cast_card = put(&mut state, actor, spell, Zone::Hand);
+            let copy = if spell == name {
+                cast_card
+            } else {
+                put(&mut state, actor, name, Zone::Graveyard)
+            };
+            pool(&mut state, actor, &[color; 2], colorless);
+            cast(&mut state, cast_card, &[]);
+            settle_with(&mut state, |_, decision| match decision {
+                // Option 0 of Phantasmal Image declines.
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseEffectTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&Target::Object(kappa)));
+                    Action::ChooseEffectTarget(Target::Object(kappa))
+                }
+                other => first_answer(other),
+            });
+            assert_eq!(
+                zone(&state, copy),
+                Zone::Battlefield,
+                "{actor:?} {name} by {spell}"
+            );
+            assert_eq!(state.objects.get(copy).card_def, id("Kappa Cannoneer"));
+            assert_eq!(shown_ward(&state, copy), 4, "{actor:?} {name} by {spell}");
+            event::propose_and_commit(&mut state, ProposedEvent::zone_change(copy, Zone::Hand));
+            assert_eq!(zone(&state, copy), Zone::Hand);
+            assert_eq!(state.objects.get(copy).card_def, id(name));
+            assert_eq!(state.objects.get(copy).v4.ward_generic, 0);
+        }
+    }
+}

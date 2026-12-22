@@ -584,6 +584,15 @@ pub(crate) fn current_copy_mods(state: &GameState, link: ObjectLinkV4) -> Option
 
 use crate::copy_entry_v1::{capture_battlefield_copiable_values, CopiableValuesV1};
 
+/// The generic ward players see follows the card `live` now shows, as when a
+/// permanent enters. A face-down permanent keeps showing its own.
+pub(crate) fn show_copied_ward(live: &mut crate::state::GameObject) {
+    if live.v4.face_down_v1.is_none() {
+        live.v4.ward_generic =
+            crate::state::ObjectStateV4::from_card_def(live.card_def).ward_generic;
+    }
+}
+
 /// Installs `(card_def, face_index, mods)` onto battlefield permanent `host`
 /// without changing its zone, counters, damage, attachments, or summoning
 /// sickness.
@@ -630,6 +639,7 @@ pub(crate) fn apply_copied_characteristics(
     live.v4.face_index = face_index;
     live.v4.effective_color_mask = colors;
     live.v4.effective_subtype_ids = subtypes;
+    show_copied_ward(live);
 
     let copy_mods = &mut c8b_state(state).copy_mods;
     copy_mods.retain(|(existing, _)| *existing != link);
@@ -1297,6 +1307,7 @@ pub(crate) fn begin_cleanup(state: &mut GameState) {
         obj.v4.effective_color_mask = saved.color_mask;
         obj.v4.effective_subtype_ids = saved.subtype_ids;
         obj.v4.face_index = saved.face_index;
+        show_copied_ward(obj);
         let copy_mods = &mut c8b_state(state).copy_mods;
         copy_mods.retain(|(host, _)| *host != saved.host);
         if let Some(prev) = saved.prev_mods {
