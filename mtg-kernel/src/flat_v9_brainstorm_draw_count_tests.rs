@@ -385,22 +385,36 @@ fn items_named(game: &Game) -> usize {
 /// save at each of those three choices. Returns the renumberings that ran at
 /// the first.
 fn check_brainstorm(actor: PlayerId, riddler: bool, response: Response) -> usize {
-    let mut game = brainstorm_choice(actor, riddler, response);
-    let (treasures, drawn, life): (usize, u32, i32) = match response {
+    let game = brainstorm_choice(actor, riddler, response);
+    let result = match response {
         Response::Recall => (3, 0, 20),
         Response::MindStone | Response::OneRing => (1, 0, 20),
         Response::RecallThenHullbreacher => (0, 3, 20),
         Response::Bolt => (0, 0, 17),
         Response::Nothing => (0, 0, 20),
     };
+    let name = format!("{actor:?} {response:?} Riddler {riddler}");
+    check_draws(&name, game, result, 1)
+}
+
+/// `check_brainstorm` on a game at Brainstorm's first choice. The response
+/// left `treasures`, `drawn` cards and `life`, and each draw Brainstorm
+/// declines makes `each` more Treasures.
+fn check_draws(
+    name: &str,
+    mut game: Game,
+    (treasures, drawn, life): (usize, u32, i32),
+    each: usize,
+) -> usize {
+    let actor = game.actor;
     let mut at_first = 0;
     for made in 0..3 {
-        let label = format!("{actor:?} {response:?} Riddler {riddler}, {made} declined");
-        assert_eq!(game.treasures(), treasures + made, "{label}");
+        let label = format!("{name}, {made} declined");
+        assert_eq!(game.treasures(), treasures + made * each, "{label}");
         let (stops, count) = continues_alike(&label, &game, |label, game| {
             let state = &game.state;
             let seat = &state.players[game.actor.index()];
-            assert_eq!(game.treasures(), treasures + 3, "{label}");
+            assert_eq!(game.treasures(), treasures + 3 * each, "{label}");
             assert_eq!(seat.draws_this_turn, drawn, "{label}");
             assert_eq!(seat.life, life, "{label}");
             assert_eq!(seat.hand.len(), drawn as usize, "{label}");
@@ -412,11 +426,17 @@ fn check_brainstorm(actor: PlayerId, riddler: bool, response: Response) -> usize
             assert_eq!(spell.zone, Zone::Graveyard, "{label}");
             for (_, object) in state.objects.iter() {
                 let zone = match object.name.as_str() {
-                    "Ancestral Recall" | "Lightning Bolt" | "Mind Stone" => Zone::Graveyard,
+                    "Ancestral Recall" | "Lightning Bolt" | "Mind Stone" | "Mogg Fanatic"
+                    | "Aang's Iceberg" => Zone::Graveyard,
+                    // She doubles Brainstorm's Treasures only while she is there.
+                    "Elspeth, Storm Slayer" if each == 1 => Zone::Graveyard,
                     "Jace, Wielder of Mysteries"
                     | "Hullbreacher"
                     | "The One Ring"
-                    | "Quantum Riddler" => Zone::Battlefield,
+                    | "Quantum Riddler"
+                    | "Griselbrand"
+                    | "Karakas"
+                    | "Elspeth, Storm Slayer" => Zone::Battlefield,
                     "Forest" => Zone::Hand,
                     _ => continue,
                 };
@@ -664,6 +684,256 @@ fn issue1177_a_dredged_response_leaves_brainstorm_its_miracle_stop() {
                 can_finish: false,
             }
         );
+    }
+}
+
+// ---- Elspeth, Storm Slayer doubles Hullbreacher's Treasures --------------------
+
+/// What happens above Brainstorm while the opponent controls Elspeth, Storm
+/// Slayer as well as Hullbreacher: one replaced draw makes two Treasures.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Doubled {
+    Recall,
+    MindStone,
+    OneRing,
+    /// Seven draws of one ability, each with its own recorded attempt.
+    Griselbrand,
+    /// Quantum Riddler adds a draw to The One Ring's, made with one card in
+    /// hand. Karakas then returns a second card, so Brainstorm draws three.
+    RiddlerRing,
+    /// Mogg Fanatic kills Elspeth between Mind Stone's draw and Brainstorm's.
+    ElspethDies,
+    /// Elspeth returns from exile between Mind Stone's draw and Brainstorm's.
+    ElspethReturns,
+}
+
+/// Plays until Brainstorm's first replacement choice, as `brainstorm_choice`
+/// does. Only Recall is a cast. After an ability, Brainstorm's draws are
+/// counted from its own cast, over the response's Treasures.
+fn doubled_choice(actor: PlayerId, response: Doubled) -> Game {
+    let opponent = actor.opponent();
+    let mut state = ready_state_for(actor);
+    put(&mut state, opponent, "Island", Zone::Library);
+    let jace = put(
+        &mut state,
+        actor,
+        "Jace, Wielder of Mysteries",
+        Zone::Battlefield,
+    );
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, jace, 4);
+    put(&mut state, actor, "Quantum Riddler", Zone::Battlefield);
+    put(&mut state, opponent, "Hullbreacher", Zone::Battlefield);
+    let elspeth = put(
+        &mut state,
+        opponent,
+        "Elspeth, Storm Slayer",
+        Zone::Battlefield,
+    );
+    let dies = response == Doubled::ElspethDies;
+    let loyalty = if dies { 1 } else { 5 };
+    crate::planeswalker_v1::add_loyalty_counters(&mut state, elspeth, loyalty);
+    let mut plays = Vec::new();
+    match response {
+        Doubled::Recall => {
+            let recall = put(&mut state, opponent, "Ancestral Recall", Zone::Hand);
+            add_mana_v1(&mut state, opponent, &[(ManaColor::U, 1)]);
+            plays.push((opponent, recall, Some(Target::Player(actor))));
+        }
+        Doubled::Griselbrand => {
+            let demon = put(&mut state, actor, "Griselbrand", Zone::Battlefield);
+            plays.push((actor, demon, None));
+        }
+        Doubled::OneRing | Doubled::RiddlerRing => {
+            let ring = put(&mut state, actor, "The One Ring", Zone::Battlefield);
+            plays.push((actor, ring, None));
+        }
+        Doubled::MindStone | Doubled::ElspethDies | Doubled::ElspethReturns => {
+            let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+            plays.push((actor, stone, None));
+        }
+    }
+    let island = put(&mut state, actor, "Island", Zone::Hand);
+    let other = if response == Doubled::RiddlerRing {
+        let ragavan = put(
+            &mut state,
+            actor,
+            "Ragavan, Nimble Pilferer",
+            Zone::Battlefield,
+        );
+        let karakas = put(&mut state, actor, "Karakas", Zone::Battlefield);
+        plays.push((actor, karakas, Some(Target::Object(ragavan))));
+        ragavan
+    } else {
+        put(&mut state, actor, "Island", Zone::Hand)
+    };
+    if dies {
+        let fanatic = put(&mut state, actor, "Mogg Fanatic", Zone::Battlefield);
+        plays.push((actor, fanatic, Some(Target::Object(elspeth))));
+    }
+    if response == Doubled::ElspethReturns {
+        let iceberg = exile_under_iceberg(&mut state, actor, elspeth);
+        plays.push((actor, iceberg, None));
+    }
+    let brainstorm = put(&mut state, actor, "Brainstorm", Zone::Hand);
+    // One for Mind Stone and three for the Iceberg's ability, if they are here.
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 4)]);
+    let original = (0..u32::try_from(state.objects.len()).unwrap()).collect();
+    let mut game = Game {
+        state,
+        actor,
+        brainstorm,
+        islands: [island, other],
+        original,
+    };
+    respond(&mut game, plays, None);
+    let zone = if dies {
+        Zone::Graveyard
+    } else {
+        Zone::Battlefield
+    };
+    assert_eq!(game.state.objects.get(elspeth).zone, zone);
+    game
+}
+
+/// Casts Aang's Iceberg, which exiles `target` until its own sacrifice.
+fn exile_under_iceberg(state: &mut GameState, actor: PlayerId, target: ObjectId) -> ObjectId {
+    let iceberg = put(state, actor, "Aang's Iceberg", Zone::Hand);
+    add_mana_v1(state, actor, &[(ManaColor::W, 1), (ManaColor::C, 2)]);
+    engine::issue_and_step_for_test(state, Action::CastSpell(iceberg)).unwrap();
+    for _ in 0..8 {
+        let action = match engine::advance_until_decision(state) {
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(target)),
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => {
+                assert_eq!(state.objects.get(target).zone, Zone::Exile);
+                return iceberg;
+            }
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            other => panic!("unexpected decision for the Iceberg: {other:?}"),
+        };
+        engine::issue_and_step_for_test(state, action).unwrap();
+    }
+    panic!("the Iceberg never resolved");
+}
+
+/// `check_draws` after `response`, for both seats. It left `treasures` and
+/// `life`, and each of Brainstorm's draws makes `each` more Treasures.
+fn check_doubled(response: Doubled, treasures: usize, life: i32, each: usize) {
+    for actor in SEATS {
+        let name = format!("{actor:?} doubled {response:?}");
+        let game = doubled_choice(actor, response);
+        assert_eq!(check_draws(&name, game, (treasures, 0, life), each), 5);
+    }
+}
+
+#[test]
+fn issue1177_a_doubled_recall_keeps_all_its_treasures_when_renumbered() {
+    check_doubled(Doubled::Recall, 6, 20, 2);
+}
+
+#[test]
+fn issue1177_a_doubled_mind_stone_keeps_both_treasures_when_renumbered() {
+    check_doubled(Doubled::MindStone, 2, 20, 2);
+}
+
+#[test]
+fn issue1177_a_doubled_one_ring_keeps_both_treasures_when_renumbered() {
+    check_doubled(Doubled::OneRing, 2, 20, 2);
+}
+
+/// One response makes several draws, and each one is doubled.
+#[test]
+fn issue1177_each_doubled_draw_of_a_response_keeps_both_treasures() {
+    check_doubled(Doubled::Griselbrand, 14, 13, 2);
+    check_doubled(Doubled::RiddlerRing, 4, 20, 2);
+}
+
+/// Mind Stone's draw was doubled although Elspeth is gone when the save is
+/// made. Brainstorm's own draws are not.
+#[test]
+fn issue1177_doubled_treasures_outlast_the_elspeth_that_made_them() {
+    check_doubled(Doubled::ElspethDies, 2, 20, 1);
+}
+
+/// Mind Stone's draw was not doubled although Elspeth is back when the save
+/// is made. Brainstorm's own draws are.
+#[test]
+fn issue1177_an_elspeth_that_returns_doubles_only_later_draws() {
+    check_doubled(Doubled::ElspethReturns, 1, 20, 2);
+}
+
+/// Only the tokens of one doubled creation share an attempt. A Treasure
+/// beyond them, one that repeats a token, one from another creation and one
+/// made while no Elspeth was there still count against Brainstorm.
+#[test]
+fn issue1177_only_one_doubled_creation_shares_an_attempt() {
+    // Brainstorm's first draw is over, so its own last Treasure is a real
+    // token that Mind Stone did not make.
+    let after_one_draw = |mut game: Game| {
+        game.act(Action::FinishEffectSelection);
+        engine::advance_until_decision(&mut game.state);
+        with_highest_identity(&game)
+    };
+    let made = |rows: &[serde_json::Value]| -> Vec<usize> {
+        (0..rows.len())
+            .filter(|&at| rows[at].get("CreateToken").is_some())
+            .collect()
+    };
+    let with_one_more = |game: &Game, responses: usize| {
+        game.edited(|rows| {
+            let all = made(rows);
+            let extra = rows[*all.last().unwrap()].clone();
+            rows.insert(all[responses - 1] + 1, extra);
+        })
+    };
+    for actor in SEATS {
+        let [doubled, riddler, dies, returns] = [
+            Doubled::MindStone,
+            Doubled::RiddlerRing,
+            Doubled::ElspethDies,
+            Doubled::ElspethReturns,
+        ]
+        .map(|response| after_one_draw(doubled_choice(actor, response)));
+        let alone = after_one_draw(brainstorm_choice(actor, true, Response::MindStone));
+        for game in [&doubled, &riddler, &dies, &returns, &alone] {
+            assert_eq!(validate_pending_effect_choice(&game.state), Ok(()));
+        }
+        let repeated = doubled.edited(|rows| {
+            let all = made(rows);
+            rows[all[1]] = rows[all[0]].clone();
+        });
+        let apart = doubled.edited(|rows| {
+            let second = made(rows)[1];
+            let between = rows
+                .iter()
+                .find(|row| row["ZoneChange"]["from"] == "Battlefield")
+                .unwrap()
+                .clone();
+            rows.insert(second, between);
+        });
+        for (name, game) in [
+            ("a third Treasure", with_one_more(&doubled, 2)),
+            (
+                "a third Treasure beside Riddler",
+                with_one_more(&riddler, 2),
+            ),
+            (
+                "a third Treasure, Elspeth now gone",
+                with_one_more(&dies, 2),
+            ),
+            ("a repeated Treasure", repeated),
+            ("two separate Treasures", apart),
+            (
+                "a second Treasure before Elspeth",
+                with_one_more(&returns, 1),
+            ),
+            (
+                "a second Treasure without Elspeth",
+                with_one_more(&alone, 1),
+            ),
+        ] {
+            let error = validate_pending_effect_choice(&game.state).unwrap_err();
+            assert!(error.contains(OMITTED), "{actor:?}: {name}: {error}");
+        }
     }
 }
 
