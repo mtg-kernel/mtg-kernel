@@ -23866,6 +23866,19 @@ fn collect_and_queue_triggers(state: &mut GameState) {
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return;
     }
+    // Nothing is put on the stack in an untap step (502.4). What a permanent
+    // causes by turning over there waits in the event log, and is collected
+    // with the upkeep's own triggers.
+    if state.step == Step::Untap
+        && state.stack.is_empty()
+        && state
+            .engine
+            .event_log
+            .iter()
+            .any(|event| matches!(event, CommittedEvent::Transformed { .. }))
+    {
+        return;
+    }
     if resolution_cast_v1::defer_triggers(state) {
         return;
     }
@@ -34216,6 +34229,8 @@ fn advance_step(state: &mut GameState) {
         .position(|&s| s == state.step)
         .expect("state.step is always a STEP_ORDER member");
     let mut next_idx = cur_idx + 1;
+    // Whose turn it still is. Turns that are skipped below never happen.
+    let last_active = state.active_player;
 
     if next_idx >= STEP_ORDER.len() {
         loop {
@@ -34319,7 +34334,7 @@ fn advance_step(state: &mut GameState) {
     state.players[1].restricted_mana_pool.0.clear();
     #[cfg(feature = "popular-202612-fixtures")]
     crate::popular_w03_v1::after_pool_clear(state, next);
-    run_step_entry_action(state, next);
+    run_step_entry_action_after(state, next, last_active);
     reset_priority(state);
 }
 
@@ -34373,7 +34388,20 @@ fn attachment_prevents_untap(state: &GameState, host: ObjectId) -> bool {
     })
 }
 
+/// `run_step_entry_action_after` where no new turn begins.
 fn run_step_entry_action(state: &mut GameState, step: Step) {
+    let last_active = state.active_player.opponent();
+    run_step_entry_action_after(state, step, last_active);
+}
+
+/// Enters `step`. If a turn begins with it, `last_active` is the player whose
+/// turn was the last one that was not skipped.
+fn run_step_entry_action_after(
+    state: &mut GameState,
+    step: Step,
+    #[cfg_attr(not(feature = "standard-magezero-fixtures"), allow(unused_variables))]
+    last_active: PlayerId,
+) {
     // A crossed interval enters no step: no turn bookkeeping, marker,
     // trigger, draw or sweep runs; the advance loop's next pass returns the
     // terminal (`step_bound_v1`).
@@ -34403,6 +34431,9 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             #[cfg(feature = "eternal-fixtures")]
             if !untap_step_skipped {
                 crate::eternal_e5a_v1::phasing::phase_in(state, p);
+                if crate::step_bound_v1::work_exceeded_v1(state) {
+                    return;
+                }
             }
             // Battlefield zone vectors are ownership-oriented. Untap is
             // controller-oriented, so inspect live objects to cover control
@@ -34488,16 +34519,11 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                     };
                 }
             }
-            #[cfg(feature = "standard-magezero-fixtures")]
-            let previous_active = state
-                .extra_turn_v1
-                .as_ref()
-                .map_or(p.opponent(), |turn| turn.previous_player);
             // Day and night are checked in the untap step (502.2), so not in one
             // that is skipped.
             #[cfg(feature = "standard-magezero-fixtures")]
             if !untap_step_skipped {
-                crate::standard_keywords_v1::advance_day_night(state, previous_active);
+                crate::standard_keywords_v1::advance_day_night(state, last_active);
             }
             // Each turn receipt may be the crossing: the step entry stops
             // there, with no later receipt, counter reset or object sweep.
@@ -34559,6 +34585,15 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                         *holder_turn_started = true;
                     }
                 }
+            }
+            // Winter Orb or Winter Moon asks for a land before the upkeep, and
+            // daybound permanents turn over at once when day or night changes
+            // (702.145c, 702.145f). They must show the right face at that
+            // choice. Without a choice nobody can act before the upkeep's
+            // state check, which turns them over.
+            #[cfg(feature = "eternal-fixtures")]
+            if crate::eternal_cards_v1::e3::entry_choice_pending(state) {
+                crate::standard_keywords_v1::sync_day_night(state);
             }
         }
         Step::Upkeep => {

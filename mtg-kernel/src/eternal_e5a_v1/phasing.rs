@@ -536,6 +536,11 @@ pub(crate) fn phase_in(state: &mut GameState, player: PlayerId) {
         state,
         crate::full_text_v1::DonorCheckSiteV1::PhaseIn,
     );
+    // Day or night may have changed while a daybound permanent was away. It
+    // turns over at once (702.145c, 702.145f), before this step looks at day
+    // and night again.
+    #[cfg(feature = "standard-magezero-fixtures")]
+    crate::standard_keywords_v1::sync_day_night(state);
 }
 
 /// Returns `phased` to `controller`'s battlefield if it still holds its
