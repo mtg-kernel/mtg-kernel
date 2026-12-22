@@ -377,8 +377,8 @@ mod positions {
     use mtg_kernel::mana::ManaColor;
     use mtg_kernel::policy_surface_v5::{PolicyDecisionV5, PolicySurfaceV5};
     use mtg_kernel::state::{
-        GameObject, GameState, ObjectStateV4, StackItem, StackItemKind, StackTargetContractV4,
-        Step, Target, Zone,
+        DayNightV1, GameObject, GameState, ObjectStateV4, StackItem, StackItemKind,
+        StackTargetContractV4, Step, Target, Zone,
     };
     use serde_json::{json, Value};
 
@@ -1119,7 +1119,7 @@ mod positions {
     fn check_answers_hide_the_creature(mut ward: SquelcherWard, name: &str) {
         let shown = card_stable(&ward.state, ward.elves);
         assert_eq!(shown["zone"], "battlefield");
-        for public_shroud in [false, true] {
+        for public_shroud in [true, false] {
             let at = format!("{name}, {:?}, public shroud {public_shroud}", ward.payer);
             ward.state.public_shroud_v1 = public_shroud;
             let [put_back, kept] = [true, false].map(|creature_put_back| {
@@ -1335,28 +1335,64 @@ mod positions {
         }
     }
 
-    /// The same for printed wards that cost mana, life, a discarded card or
-    /// evidence.
-    #[test]
-    fn issue1604_every_ward_payment_hides_where_the_creature_went() {
-        for name in [
-            "Kappa Cannoneer",
-            "Sedgemoor Witch",
-            "Graveyard Trespasser",
-            "Axebane Ferox",
-        ] {
-            for payer in [P0, P1] {
-                let mut state = game();
-                state.active_player = payer;
-                state.priority_player = payer;
-                let creature = put(&mut state, payer.opponent(), name, Zone::Battlefield);
-                pool(&mut state, payer, &[], 4);
-                put(&mut state, payer, "Island", Zone::Hand);
-                put(&mut state, payer, "Myr Enforcer", Zone::Graveyard);
-                let ward = SquelcherWard::bolt_elves(state, payer, creature, creature, 1);
-                check_answers_hide_the_creature(ward, name);
+    /// The same for the ward `name` prints. `night` turns a daybound creature
+    /// to its back face. The payer can pay every cost.
+    fn check_printed_ward(name: &str, night: bool, is_cost: fn(&EffectOp) -> bool) {
+        for payer in [P0, P1] {
+            let mut state = game();
+            state.active_player = payer;
+            state.priority_player = payer;
+            if night {
+                state.day_night_v1 = Some(DayNightV1::Night);
             }
+            let creature = put(&mut state, payer.opponent(), name, Zone::Battlefield);
+            pool(&mut state, payer, &[], 4);
+            put(&mut state, payer, "Island", Zone::Hand);
+            put(&mut state, payer, "Myr Enforcer", Zone::Graveyard);
+            mtg_kernel::trigger::sba_fixed_point(&mut state);
+            let ward = SquelcherWard::bolt_elves(state, payer, creature, creature, 1);
+            let face = ward.state.objects.get(creature).v4.face_index;
+            assert_eq!(face, u8::from(night), "{name}");
+            let effect = ward.triggers[0].inline_effect.as_ref();
+            assert!(effect.is_some_and(is_cost), "{name}: {effect:?}");
+            check_answers_hide_the_creature(ward, name);
         }
+    }
+
+    #[test]
+    fn issue1604_a_mana_ward_payment_hides_where_the_creature_went() {
+        check_printed_ward("Kappa Cannoneer", false, |effect| {
+            matches!(effect, EffectOp::CounterUnlessPaysGeneric { .. })
+        });
+    }
+
+    #[test]
+    fn issue1604_a_life_ward_payment_hides_where_the_creature_went() {
+        check_printed_ward("Sedgemoor Witch", false, |effect| {
+            matches!(effect, EffectOp::CounterUnlessPaysLifeWithChoice { .. })
+        });
+    }
+
+    #[test]
+    fn issue1604_a_discard_ward_payment_hides_where_the_creature_went() {
+        check_printed_ward("Graveyard Trespasser", false, |effect| {
+            matches!(effect, EffectOp::CounterUnlessDiscardsCard { .. })
+        });
+    }
+
+    #[test]
+    fn issue1604_an_evidence_ward_payment_hides_where_the_creature_went() {
+        check_printed_ward("Axebane Ferox", false, |effect| {
+            matches!(effect, EffectOp::CounterUnlessCollectsEvidence { .. })
+        });
+    }
+
+    /// Only Brutal Cathar's back face, Moonrage Brute, has ward.
+    #[test]
+    fn issue1604_a_back_face_ward_payment_hides_where_the_creature_went() {
+        check_printed_ward("Brutal Cathar", true, |effect| {
+            matches!(effect, EffectOp::CounterUnlessPaysLife { .. })
+        });
     }
 
     /// Only the ward that Hexing Squelcher gives is accepted. The game stops
