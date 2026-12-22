@@ -23691,7 +23691,7 @@ pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision 
         // performed... or if any triggered abilities are waiting to be put
         // onto the stack... those actions are taken, then... players
         // receive priority." Untap does not hit this: what triggers there
-        // waits for the upkeep (502.4, `collect_and_queue_triggers`), so the
+        // waits for the upkeep (502.4, `collect_unless_untapping`), so the
         // stack stays empty. Only a save from before that rule can have
         // something on the stack in an untap step, and it plays on from
         // there. Cleanup does hit it --
@@ -23856,6 +23856,7 @@ fn mid_resolution_discard_or_optional_cost(state: &GameState) -> bool {
         || state.engine.pending_optional_cost_sacrifice.is_some()
 }
 
+#[cfg(feature = "eternal-fixtures")]
 pub(crate) fn mid_resolution_deferring(state: &GameState) -> bool {
     resolution_cast_v1::active(state)
         || state.engine.pending_effect.is_some()
@@ -23863,23 +23864,29 @@ pub(crate) fn mid_resolution_deferring(state: &GameState) -> bool {
         || mid_resolution_discard_or_optional_cost(state)
 }
 
+/// Collects triggers where no resolution is ending. No player gets priority in
+/// an untap step, so nothing is put on the stack there (502.4). What happened
+/// in the step waits in the event log, and is collected with the upkeep's own
+/// triggers, so that each player orders all of theirs together (503.1a,
+/// 603.3b). State-based actions wait as well. Daybound permanents turn over in
+/// the untap step itself, and the state check that would see to it doesn't run
+/// here, so it is done first.
+///
+/// A save from before this rule can have an ability on the stack in an untap
+/// step. That game plays on as it did: triggers are collected while anything is
+/// on the stack, and by `collect_and_queue_triggers` as the last one finishes.
+fn collect_unless_untapping(state: &mut GameState) {
+    if state.step == Step::Untap && state.stack.is_empty() {
+        #[cfg(feature = "standard-magezero-fixtures")]
+        crate::standard_keywords_v1::sync_day_night(state);
+        return;
+    }
+    collect_and_queue_triggers(state);
+}
+
 fn collect_and_queue_triggers(state: &mut GameState) {
     // A crossed interval collects nothing: no capture, sweep or placement.
     if crate::step_bound_v1::work_exceeded_v1(state) {
-        return;
-    }
-    // No player gets priority in an untap step, so nothing is put on the stack
-    // there (502.4). What happened in the step waits in the event log, and is
-    // collected with the upkeep's own triggers, so that each player orders all
-    // of theirs together (503.1a, 603.3b). State-based actions wait as well.
-    // Daybound permanents turn over in the untap step itself, and the state
-    // check that would see to it no longer runs here, so it is done first.
-    //
-    // A save from before this rule can have an ability on the stack, or one
-    // still resolving, in an untap step. Those play on as they did.
-    if state.step == Step::Untap && state.stack.is_empty() && !mid_resolution_deferring(state) {
-        #[cfg(feature = "standard-magezero-fixtures")]
-        crate::standard_keywords_v1::sync_day_night(state);
         return;
     }
     if resolution_cast_v1::defer_triggers(state) {
@@ -28666,7 +28673,7 @@ fn drain_pending_triggers_or_decide(state: &mut GameState) -> Option<Decision> {
             }
             let waiting = state.engine.waiting_placement_triggers.take();
             if waiting.is_empty() {
-                collect_and_queue_triggers(state);
+                collect_unless_untapping(state);
             } else {
                 let triggers = trigger::collect_and_process_with_waiting(state, waiting);
                 if !crate::step_bound_v1::work_exceeded_v1(state) {
@@ -39771,12 +39778,20 @@ pub(crate) fn step_without_linked_aura_v1(
                     .flatten()
             {
                 step_bound_v1::with_processing_object_v1(state, source, |state| {
+                    // Winter Orb's or Winter Moon's land, chosen during the
+                    // untap step.
+                    let untapping = crate::eternal_premodern_p3e_v1::read_state(state)
+                        .is_some_and(|p3e| p3e.orb_untap.is_some());
                     let answer = crate::eternal_cards_v1::e3::answer_entry_choice(state, option_index);
                     if stop_crossed_at_v1(state, source) {
                         return Ok(());
                     }
                     answer?;
-                    collect_and_queue_triggers(state);
+                    if untapping {
+                        collect_unless_untapping(state);
+                    } else {
+                        collect_and_queue_triggers(state);
+                    }
                     stop_crossed_at_v1(state, source);
                     Ok(())
                 })
@@ -40865,9 +40880,27 @@ fn apply_choose_optional_cost(
         .pending_optional_cost
         .take()
         .ok_or("no optional cost is pending")?;
-    step_bound_v1::with_resolving_source_v1(state, poc.source, |state| {
+    let source = poc.source;
+    let finished = matches!(
+        choice,
+        OptionalCostChoice::Decline | OptionalCostChoice::ReturnPermanent
+    );
+    step_bound_v1::with_resolving_source_v1(state, source, |state| {
         apply_owned_optional_cost_choice(state, poc, choice)
-    })
+    })?;
+    // These answers end the resolution, and the advance loop collects what
+    // they caused. In an untap step it leaves that to the upkeep. Only a save
+    // from before that rule can be answered there, so it is collected here.
+    if finished
+        && state.step == Step::Untap
+        && state.stack.is_empty()
+        && state.engine.pending_triggers.is_empty()
+        && !stop_crossed_at_v1(state, source)
+    {
+        step_bound_v1::with_processing_object_v1(state, source, collect_and_queue_triggers);
+        stop_crossed_at_v1(state, source);
+    }
+    Ok(())
 }
 
 fn apply_owned_optional_cost_choice(
@@ -48838,7 +48871,6 @@ mod tests {
     #[test]
     fn order_triggers_decision_exists_and_is_reachable() {
         let mut state = empty_game();
-        state.step = Step::Main1;
         let first = put_in_hand(&mut state, PlayerId::P0, "Voldaren Epicure");
         let second = put_in_hand(&mut state, PlayerId::P0, "Voldaren Epicure");
         event::propose_and_commit_batch(
@@ -48870,8 +48902,8 @@ mod tests {
     }
 
     /// What happens in an untap step waits for the upkeep, also across a save
-    /// (502.4, 503.1a). Without the fix the trigger is queued at once, and the
-    /// active player has priority in the untap step.
+    /// (502.4, 503.1a). Without the fix the active player has priority in the
+    /// untap step, with the trigger on the stack.
     #[test]
     fn an_event_in_the_untap_step_waits_for_the_upkeep() {
         for player in [PlayerId::P0, PlayerId::P1] {
@@ -48882,12 +48914,7 @@ mod tests {
                 ProposedEvent::zone_change(epicure, Zone::Battlefield),
             );
             assert_eq!(state.step, Step::Untap);
-            let before = state.clone();
-            collect_and_queue_triggers(&mut state);
-            assert_eq!(state, before);
-
-            let mut restored: GameState =
-                serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+            let mut restored = serde_round_trip(&state);
             for branch in [&mut state, &mut restored] {
                 assert!(matches!(
                     advance_until_decision(branch),
@@ -48902,36 +48929,60 @@ mod tests {
         }
     }
 
-    /// A save from before that rule can have an ability on the stack in an
-    /// untap step, or a cost still being paid for one. Triggers are then
-    /// collected at once, as they were when the save was made.
+    /// A save from before that rule can have something on the stack in an untap
+    /// step. As the last of it finishes, what it caused is collected in that
+    /// step, as when the save was made. Here Glint Hawk enters, and then its
+    /// own trigger ends with its sacrifice.
     #[test]
-    fn an_old_save_inside_an_untap_step_plays_on_as_before() {
-        for resolving in [false, true] {
-            let mut state = empty_game();
-            let (ninja, item) = push_ninja_of_the_deep_hours_choice_trigger(&mut state);
-            if resolving {
-                assert_eq!(state.stack.pop(), Some(item));
-                state.engine.pending_optional_cost_sacrifice = Some(PendingOptionalCostSacrifice {
-                    player: PlayerId::P0,
-                    source: ninja,
-                    remaining: 1,
-                    chosen: Vec::new(),
-                    then: EffectOp::Sequence(vec![]),
-                    spell_resume: None,
-                });
+    fn an_old_save_finishes_its_stack_inside_the_untap_step() {
+        let mut state = ready_game_in_main1(0);
+        let hawk = put_in_hand(&mut state, PlayerId::P0, "Glint Hawk");
+        put_on_battlefield(&mut state, PlayerId::P0, "Ichor Wellspring");
+        state.players[0].mana_pool[ManaColor::W.pool_index()] = 1;
+        issue_and_step_for_test(&mut state, Action::CastSpell(hawk)).unwrap();
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ));
+        state.step = Step::Untap;
+        let mut restored = serde_round_trip(&state);
+        for branch in [&mut state, &mut restored] {
+            assert_eq!(branch.stack.len(), 1);
+            for _ in 0..2 {
+                assert!(matches!(
+                    advance_until_decision(branch),
+                    Decision::CastSpellOrPass { .. }
+                ));
+                issue_and_step_for_test(branch, Action::Pass).unwrap();
             }
-            let epicure = put_in_hand(&mut state, PlayerId::P0, "Voldaren Epicure");
-            event::propose_and_commit(
-                &mut state,
-                ProposedEvent::zone_change(epicure, Zone::Battlefield),
+            advance_until_decision(branch);
+            assert_eq!(branch.objects.get(hawk).zone, Zone::Battlefield);
+            assert_eq!(branch.step, Step::Untap);
+            assert_eq!(branch.stack.len(), 1);
+            assert_eq!(branch.stack[0].kind, StackItemKind::TriggeredAbility);
+            assert_eq!(branch.stack[0].source, hawk);
+
+            assert!(matches!(
+                pass_until_stack_resolves(branch),
+                Decision::ChooseOptionalCost { .. }
+            ));
+            assert_eq!(branch.step, Step::Untap);
+            assert!(branch.stack.is_empty());
+            issue_and_step_for_test(
+                branch,
+                Action::ChooseOptionalCost(OptionalCostChoice::Decline),
+            )
+            .unwrap();
+            assert_eq!(branch.objects.get(hawk).zone, Zone::Graveyard);
+            assert_eq!(branch.step, Step::Untap);
+            assert!(
+                branch.engine.event_log.is_empty(),
+                "its sacrifice is collected"
             );
-            assert_eq!(state.step, Step::Untap);
-            collect_and_queue_triggers(&mut state);
-            assert!(state.engine.event_log.is_empty());
-            assert_eq!(state.engine.pending_triggers.len(), 1, "{resolving}");
-            assert_eq!(state.engine.pending_triggers[0].source, epicure);
+            advance_until_decision(branch);
+            assert_eq!(branch.step, Step::Upkeep);
         }
+        assert_eq!(state, restored);
     }
 
     /// Root-cause regression for the campaign-002 lineage-c block-1
@@ -49069,7 +49120,6 @@ mod tests {
     #[test]
     fn order_triggers_records_engine_halt_instead_of_step_error_on_placement_failure() {
         let mut state = empty_game();
-        state.step = Step::Main1;
         let valid_source = put_in_hand(&mut state, PlayerId::P0, "Voldaren Epicure");
         let forged_source = put_on_battlefield(&mut state, PlayerId::P0, "Voldaren Epicure");
         event::propose_and_commit(
@@ -58005,7 +58055,6 @@ mod tests {
     #[test]
     fn combat_lethal_damage_queues_clockwork_percussionist_dies_trigger_immediately() {
         let mut state = empty_game();
-        state.step = Step::CombatDamage;
         let percussionist = put_on_battlefield(&mut state, PlayerId::P0, "Clockwork Percussionist");
         let blocker = put_on_battlefield(&mut state, PlayerId::P1, "Human Soldier Token");
         state.engine.combat.attackers = vec![percussionist];
@@ -58025,7 +58074,6 @@ mod tests {
     #[test]
     fn trigger_collection_preserves_pre_sba_etb_and_collects_sba_created_death_together() {
         let mut state = empty_game();
-        state.step = Step::Main1;
         let epicure = put_in_hand(&mut state, PlayerId::P1, "Voldaren Epicure");
         event::propose_and_commit(
             &mut state,

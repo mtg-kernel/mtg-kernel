@@ -516,9 +516,9 @@ fn genuine_natural_untap_and_stun_replacement_mandatory_trigger_both_seats() {
     }
 }
 
-/// #1582. The trigger from the untap step goes on the stack in the upkeep,
-/// where the active player orders it with Delver of Secrets's. Nobody has
-/// priority before that. The Fish is made once.
+/// #1582. The trigger from the untap step goes on the stack in the upkeep.
+/// Nobody has priority before that. Alone it makes one Fish. With Delver of
+/// Secrets's trigger, the active player puts the two in either order.
 #[test]
 #[cfg(all(
     feature = "limited-fdn-fixtures",
@@ -526,23 +526,13 @@ fn genuine_natural_untap_and_stun_replacement_mandatory_trigger_both_seats() {
 ))]
 fn an_untap_step_trigger_waits_for_the_upkeep_both_seats() {
     for actor in [PlayerId::P0, PlayerId::P1] {
-        for with_delver in [false, true] {
+        for order in [None, Some([0, 1]), Some([1, 0])] {
             let (mut state, host, pole) = fixture(actor);
             add(&mut state, actor, host, pole);
             finish(&mut state);
-            if with_delver {
-                put(&mut state, actor, "Delver of Secrets", Zone::Battlefield);
-            }
-            for _ in 0..100 {
-                if state.active_player != actor && state.step == Step::End {
-                    break;
-                }
-                pass(&mut state);
-            }
-            assert_eq!(
-                (state.active_player, state.step),
-                (actor.opponent(), Step::End)
-            );
+            let delver =
+                order.map(|_| put(&mut state, actor, "Delver of Secrets", Zone::Battlefield));
+            to_the_opponents_end_step(&mut state, actor);
             let mut restored = snapshot(&state);
             for branch in [&mut state, &mut restored] {
                 let mut decision = next(branch);
@@ -556,13 +546,23 @@ fn an_untap_step_trigger_waits_for_the_upkeep_both_seats() {
                 // Without the fix this is the untap step.
                 assert_eq!((branch.active_player, branch.step), (actor, Step::Upkeep));
                 assert!(!branch.objects.get(host).tapped);
-                if with_delver {
-                    assert!(
-                        matches!(decision, Decision::OrderTriggers { player, ref pending }
-                            if player == actor && pending.len() == 2),
-                        "{decision:?}"
-                    );
+                if let (Some(order), Some(delver)) = (order, delver) {
+                    let Decision::OrderTriggers { player, pending } = decision else {
+                        panic!("the triggers are not ordered: {decision:?}");
+                    };
+                    assert_eq!(player, actor);
+                    assert_eq!(pending.len(), 2);
+                    assert!(pending.iter().any(|trigger| trigger.source == pole));
+                    assert!(pending.iter().any(|trigger| trigger.source == delver));
                     assert!(branch.stack.is_empty());
+                    engine::issue_and_step_for_test(branch, Action::OrderTriggers(order.to_vec()))
+                        .unwrap();
+                    let stack = branch
+                        .stack
+                        .iter()
+                        .map(|item| item.source)
+                        .collect::<Vec<_>>();
+                    assert_eq!(stack, order.map(|index| pending[index].source));
                 } else {
                     assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
                     assert_eq!(branch.stack.len(), 1);
@@ -577,6 +577,78 @@ fn an_untap_step_trigger_waits_for_the_upkeep_both_seats() {
             assert_eq!(state, restored);
         }
     }
+}
+/// #1582. In a save from before that rule the Pole's trigger can be on the
+/// stack in the untap step. When it resolves there, Dazzling Angel sees the
+/// Fish enter and its trigger goes on the stack in the same step, as when the
+/// save was made. So the life is gained before Phyrexian Arena takes one in
+/// the upkeep, and a player at one life survives.
+#[test]
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn an_old_save_resolves_its_untap_step_trigger_before_the_upkeep_both_seats() {
+    for actor in [PlayerId::P0, PlayerId::P1] {
+        let (mut state, host, pole) = fixture(actor);
+        add(&mut state, actor, host, pole);
+        finish(&mut state);
+        let angel = put(&mut state, actor, "Dazzling Angel", Zone::Battlefield);
+        to_the_opponents_end_step(&mut state, actor);
+        for _ in 0..20 {
+            next(&mut state);
+            if state.active_player == actor {
+                break;
+            }
+            pass(&mut state);
+        }
+        // The old position: this trigger alone on the stack, in the untap step.
+        assert_eq!((state.active_player, state.step), (actor, Step::Upkeep));
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].source, pole);
+        state.step = Step::Untap;
+        let arena = put(&mut state, actor, "Phyrexian Arena", Zone::Battlefield);
+        state.players[actor.index()].life = 1;
+        let hand = state.players[actor.index()].hand.len();
+
+        let mut restored = snapshot(&state);
+        for branch in [&mut state, &mut restored] {
+            pass(branch);
+            pass(branch);
+            assert!(matches!(next(branch), Decision::CastSpellOrPass { .. }));
+            assert_eq!(fish(branch, actor), 1);
+            assert_eq!((branch.active_player, branch.step), (actor, Step::Untap));
+            assert_eq!(branch.stack.len(), 1);
+            assert_eq!(branch.stack[0].source, angel);
+
+            pass(branch);
+            pass(branch);
+            assert!(matches!(next(branch), Decision::CastSpellOrPass { .. }));
+            assert_eq!(branch.players[actor.index()].life, 2);
+            assert_eq!((branch.active_player, branch.step), (actor, Step::Upkeep));
+            assert_eq!(branch.stack.len(), 1);
+            assert_eq!(branch.stack[0].source, arena);
+
+            finish(branch);
+            assert_eq!(branch.step, Step::Upkeep);
+            assert_eq!(branch.players[actor.index()].life, 1);
+            assert_eq!(branch.players[actor.index()].hand.len(), hand + 1);
+        }
+        assert_eq!(state, restored);
+    }
+}
+#[cfg(all(
+    feature = "limited-fdn-fixtures",
+    not(feature = "standard-magezero-fixtures")
+))]
+fn to_the_opponents_end_step(state: &mut GameState, actor: PlayerId) {
+    for _ in 0..100 {
+        if state.active_player != actor && state.step == Step::End {
+            return;
+        }
+        pass(state);
+    }
+    panic!("the opponent's end step never came");
 }
 /// Answers one decision, without attacking or blocking.
 #[cfg(all(

@@ -3152,44 +3152,6 @@ mod triggers_from_the_untap_step {
     use super::skipped_untap_steps::{in_step, to_end_step, turn_of, upkeep_of, SEATS};
     use super::*;
 
-    /// In their main phase `player` equips Thraben Inspector with Fishing Pole
-    /// and taps both for a bait counter. "Whenever equipped creature becomes
-    /// untapped, remove a bait counter from Fishing Pole. If you do, create a
-    /// 1/1 blue Fish creature token."
-    fn tapped_angler(state: &mut GameState, player: PlayerId) -> [ObjectId; 2] {
-        let angler = put(state, player, "Thraben Inspector", Zone::Battlefield);
-        let pole = put(state, player, "Fishing Pole", Zone::Hand);
-        run_until(state, priority_for(player));
-        assert_eq!((state.active_player, state.step), (player, Step::Main1));
-        pool(state, player, &[], 1);
-        act(state, Action::CastSpell(pole));
-        settle(state);
-        pool(state, player, &[], 2);
-        act(state, Action::ActivateAbility(pole, 0));
-        assert!(matches!(next(state), Decision::ChooseTargets { .. }));
-        act(state, Action::ChooseTarget(Target::Object(angler)));
-        settle(state);
-        pool(state, player, &[], 1);
-        act(state, Action::ActivateAbility(angler, 0));
-        assert!(matches!(next(state), Decision::ChooseCostTargets { .. }));
-        act(state, Action::ChooseCostTarget(pole));
-        settle(state);
-        for object in [angler, pole] {
-            assert!(state.objects.get(object).tapped);
-        }
-        assert_eq!(state.objects.get(pole).counters.bait, 1);
-        [angler, pole]
-    }
-
-    fn fish(state: &GameState) -> usize {
-        let token = id("Fish Token");
-        state
-            .objects
-            .iter()
-            .filter(|(_, object)| object.zone == Zone::Battlefield && object.card_def == token)
-            .count()
-    }
-
     /// `player` taps an Undiscovered Paradise for mana, so that it returns to
     /// their hand in their next untap step.
     fn tapped_paradise(state: &mut GameState, player: PlayerId) -> ObjectId {
@@ -3222,7 +3184,8 @@ mod triggers_from_the_untap_step {
     }
 
     /// `player` is asked to order the triggers of exactly these `sources`.
-    fn orders(decision: Decision, player: PlayerId, sources: &[ObjectId]) {
+    /// Returns them as they are listed.
+    fn orders(decision: Decision, player: PlayerId, sources: &[ObjectId]) -> Vec<ObjectId> {
         let Decision::OrderTriggers {
             player: asked,
             pending,
@@ -3231,14 +3194,16 @@ mod triggers_from_the_untap_step {
             panic!("expected {sources:?} to be ordered, got {decision:?}");
         };
         assert_eq!(asked, player);
-        let mut found = pending
+        let listed = pending
             .iter()
             .map(|trigger| trigger.source)
             .collect::<Vec<_>>();
+        let mut found = listed.clone();
         let mut expected = sources.to_vec();
         found.sort_unstable();
         expected.sort_unstable();
         assert_eq!(found, expected);
+        listed
     }
 
     /// Goes on to `player`'s first main phase. By then every trigger has
@@ -3252,99 +3217,45 @@ mod triggers_from_the_untap_step {
         });
     }
 
-    /// Alone, Fishing Pole's trigger is on the stack when the upkeep's first
-    /// priority comes. It makes one Fish.
-    #[test]
-    fn fishing_pole_waits_for_the_upkeep() {
-        for player in SEATS {
-            let other = player.opponent();
-            let mut state = turn_of(player);
-            let [angler, pole] = tapped_angler(&mut state, player);
-            to_main_of(&mut state, other);
-            to_end_step(&mut state, other);
-            assert!(state.objects.get(angler).tapped);
-
-            in_step(&mut state, |game| {
-                let decision = first_in_the_upkeep(game, player);
-                assert!(priority_for(player)(game, &decision), "{decision:?}");
-                assert_eq!(on_the_stack(game), [pole]);
-                assert!(!game.objects.get(angler).tapped);
-                assert_eq!(fish(game), 0);
-            });
-            in_step(&mut state, |game| {
-                to_the_main_phase(game, player);
-                assert_eq!(fish(game), 1);
-                assert_eq!(game.objects.get(pole).counters.bait, 0);
-            });
-        }
-    }
-
-    /// `player` puts Fishing Pole's trigger and Delver of Secrets's in either
-    /// order.
-    #[test]
-    fn fishing_pole_is_ordered_with_an_upkeep_trigger() {
-        for player in SEATS {
-            for order in [vec![0, 1], vec![1, 0]] {
-                let other = player.opponent();
-                let mut state = turn_of(player);
-                let [_, pole] = tapped_angler(&mut state, player);
-                let delver = put(&mut state, player, "Delver of Secrets", Zone::Battlefield);
-                to_main_of(&mut state, other);
-                to_end_step(&mut state, other);
-
-                in_step(&mut state, |game| {
-                    let decision = first_in_the_upkeep(game, player);
-                    orders(decision, player, &[pole, delver]);
-                    assert!(game.stack.is_empty());
-                });
-                in_step(&mut state, |game| {
-                    act(game, Action::OrderTriggers(order.clone()));
-                    let decision = next(game);
-                    assert!(priority_for(player)(game, &decision), "{decision:?}");
-                    assert_eq!(on_the_stack(game).len(), 2);
-                    to_the_main_phase(game, player);
-                    assert_eq!(fish(game), 1);
-                });
-            }
-        }
-    }
-
     /// Both players have Super Shredder ("Whenever another permanent leaves
     /// the battlefield, put a +1/+1 counter on Super Shredder"), and `player`
     /// has Delver of Secrets as well. When `player`'s Undiscovered Paradise
-    /// returns to hand, they order their own two triggers, and the opponent's
-    /// goes on the stack above them. Each Shredder gets one counter.
+    /// returns to hand, they put their own two triggers in either order, and
+    /// the opponent's goes on the stack above them. Each Shredder gets one
+    /// counter.
     #[test]
     fn super_shredders_of_both_players_wait_for_the_upkeep() {
         for player in SEATS {
-            let other = player.opponent();
-            let mut state = turn_of(other);
-            let [mine, theirs] = [player, other]
-                .map(|seat| put(&mut state, seat, "Super Shredder", Zone::Battlefield));
-            let delver = put(&mut state, player, "Delver of Secrets", Zone::Battlefield);
-            let paradise = tapped_paradise(&mut state, player);
-            to_end_step(&mut state, other);
-            let counters = |state: &GameState| {
-                [mine, theirs].map(|object| state.objects.get(object).counters.plus1_plus1)
-            };
-            assert_eq!(counters(&state), [0, 0]);
+            for order in [[0, 1], [1, 0]] {
+                let other = player.opponent();
+                let mut state = turn_of(other);
+                let [mine, theirs] = [player, other]
+                    .map(|seat| put(&mut state, seat, "Super Shredder", Zone::Battlefield));
+                let delver = put(&mut state, player, "Delver of Secrets", Zone::Battlefield);
+                let paradise = tapped_paradise(&mut state, player);
+                to_end_step(&mut state, other);
+                let counters = |state: &GameState| {
+                    [mine, theirs].map(|object| state.objects.get(object).counters.plus1_plus1)
+                };
+                assert_eq!(counters(&state), [0, 0]);
 
-            in_step(&mut state, |game| {
-                let decision = first_in_the_upkeep(game, player);
-                assert_eq!(game.objects.get(paradise).zone, Zone::Hand);
-                orders(decision, player, &[mine, delver]);
-                assert!(game.stack.is_empty());
-            });
-            in_step(&mut state, |game| {
-                act(game, Action::OrderTriggers(vec![1, 0]));
-                let decision = next(game);
-                assert!(priority_for(player)(game, &decision), "{decision:?}");
-                let stack = on_the_stack(game);
-                assert_eq!(stack.len(), 3, "{stack:?}");
-                assert_eq!(stack[2], theirs);
-                to_the_main_phase(game, player);
-                assert_eq!(counters(game), [1, 1]);
-            });
+                in_step(&mut state, |game| {
+                    let decision = first_in_the_upkeep(game, player);
+                    assert_eq!(game.objects.get(paradise).zone, Zone::Hand);
+                    orders(decision, player, &[mine, delver]);
+                    assert!(game.stack.is_empty());
+                });
+                in_step(&mut state, |game| {
+                    let listed = orders(next(game), player, &[mine, delver]);
+                    act(game, Action::OrderTriggers(order.to_vec()));
+                    let decision = next(game);
+                    assert!(priority_for(player)(game, &decision), "{decision:?}");
+                    let [first, second] = order.map(|index| listed[index]);
+                    assert_eq!(on_the_stack(game), [first, second, theirs]);
+                    to_the_main_phase(game, player);
+                    assert_eq!(counters(game), [1, 1]);
+                });
+            }
         }
     }
 
@@ -3403,38 +3314,40 @@ mod triggers_from_the_untap_step {
         }
     }
 
-    /// Stasis skips the untap step, so the creature stays tapped and nothing
+    /// Stasis skips the untap step, so Undiscovered Paradise stays and nothing
     /// triggers. The opponent can't pay for Stasis in their own upkeep. In the
-    /// untap step after that the creature untaps, and Fishing Pole triggers
-    /// once.
+    /// untap step after that Paradise returns, and Super Shredder triggers once
+    /// for it.
     #[test]
     fn nothing_triggers_from_a_skipped_untap_step() {
         for player in SEATS {
             let other = player.opponent();
-            let mut state = turn_of(player);
-            let [angler, pole] = tapped_angler(&mut state, player);
-            to_main_of(&mut state, other);
+            let mut state = turn_of(other);
             let stasis = put(&mut state, other, "Stasis", Zone::Battlefield);
+            let shredder = put(&mut state, player, "Super Shredder", Zone::Battlefield);
+            let paradise = tapped_paradise(&mut state, player);
             to_end_step(&mut state, other);
 
             in_step(&mut state, |game| {
-                run_until(game, |state, _| state.active_player == player);
-                let decision = next(game);
+                let decision = run_until(game, |state, _| state.active_player == player);
                 assert!(upkeep_of(player)(game, &decision), "{decision:?}");
-                assert!(game.objects.get(angler).tapped);
+                assert_eq!(game.objects.get(paradise).zone, Zone::Battlefield);
+                assert!(game.objects.get(paradise).tapped);
                 to_the_main_phase(game, player);
-                assert_eq!(fish(game), 0);
-                assert_eq!(game.objects.get(pole).counters.bait, 1);
+                assert_eq!(game.objects.get(shredder).counters.plus1_plus1, 0);
             });
+            // Stasis leaves in the opponent's upkeep, and Shredder sees that.
             to_main_of(&mut state, other);
             assert_eq!(state.objects.get(stasis).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(shredder).counters.plus1_plus1, 1);
             to_end_step(&mut state, other);
             in_step(&mut state, |game| {
                 let decision = first_in_the_upkeep(game, player);
                 assert!(priority_for(player)(game, &decision), "{decision:?}");
-                assert_eq!(on_the_stack(game), [pole]);
+                assert_eq!(game.objects.get(paradise).zone, Zone::Hand);
+                assert_eq!(on_the_stack(game), [shredder]);
                 to_the_main_phase(game, player);
-                assert_eq!(fish(game), 1);
+                assert_eq!(game.objects.get(shredder).counters.plus1_plus1, 2);
             });
         }
     }
