@@ -841,6 +841,40 @@ mod positions {
         panic!("never reached the expected position");
     }
 
+    /// `player` casts `name` at their next priority, and it resolves with
+    /// `picks` as its targets and choices, in order.
+    fn resolve(
+        state: &mut GameState,
+        player: PlayerId,
+        name: &str,
+        colorless: u8,
+        picks: &[ObjectId],
+    ) {
+        run_until(state, priority_for(player));
+        let spell = put(state, player, name, Zone::Hand);
+        pool(state, player, &[ManaColor::U], colorless);
+        act_and_reload(state, Action::CastSpell(spell));
+        let mut picks = picks.iter().map(|&pick| Target::Object(pick));
+        for _ in 0..20 {
+            let decision = next(state);
+            let resolved = state.objects.get(spell).zone != Zone::Stack;
+            let action = match decision {
+                Decision::CastSpellOrPass { .. } if resolved => {
+                    assert_eq!(picks.next(), None, "{name} never asked");
+                    return;
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseTargets { .. } => Action::ChooseTarget(picks.next().unwrap()),
+                Decision::ChooseEffectTargets { .. } => {
+                    Action::ChooseEffectTarget(picks.next().unwrap())
+                }
+                other => panic!("{name}: {other:?}"),
+            };
+            act_and_reload(state, action);
+        }
+        panic!("{name} never resolved");
+    }
+
     impl SquelcherWard {
         fn new(payer: PlayerId, squelchers: usize) -> Self {
             let mut state = game();
@@ -932,34 +966,6 @@ mod positions {
             ward
         }
 
-        /// `player` casts `name` at their next priority, and it resolves with
-        /// `picks` as its targets and choices, in order.
-        fn resolve(&mut self, player: PlayerId, name: &str, colorless: u8, picks: &[ObjectId]) {
-            run_until(&mut self.state, priority_for(player));
-            let spell = put(&mut self.state, player, name, Zone::Hand);
-            pool(&mut self.state, player, &[ManaColor::U], colorless);
-            act_and_reload(&mut self.state, Action::CastSpell(spell));
-            let mut picks = picks.iter().map(|&pick| Target::Object(pick));
-            for _ in 0..20 {
-                let decision = next(&mut self.state);
-                let resolved = self.state.objects.get(spell).zone != Zone::Stack;
-                let action = match decision {
-                    Decision::CastSpellOrPass { .. } if resolved => {
-                        assert_eq!(picks.next(), None, "{name} never asked");
-                        return;
-                    }
-                    Decision::CastSpellOrPass { .. } => Action::Pass,
-                    Decision::ChooseTargets { .. } => Action::ChooseTarget(picks.next().unwrap()),
-                    Decision::ChooseEffectTargets { .. } => {
-                        Action::ChooseEffectTarget(picks.next().unwrap())
-                    }
-                    other => panic!("{name}: {other:?}"),
-                };
-                act_and_reload(&mut self.state, action);
-            }
-            panic!("{name} never resolved");
-        }
-
         /// The ward payment, after the creature's owner answered with Snap on
         /// it and then Brainstorm. They put back an Island and, as only they
         /// know, either the creature or another Island.
@@ -967,7 +973,7 @@ mod positions {
             let mut ward = self.clone();
             let owner = ward.payer.opponent();
             let zone = |ward: &Self| ward.state.objects.get(ward.elves).zone;
-            ward.resolve(owner, "Snap", 1, &[self.elves]);
+            resolve(&mut ward.state, owner, "Snap", 1, &[self.elves]);
             assert_eq!(zone(&ward), Zone::Hand);
             let library = &ward.state.players[owner.index()].library;
             let (first, second) = (library[0], library[1]);
@@ -976,7 +982,7 @@ mod positions {
             } else {
                 (second, Zone::Hand)
             };
-            ward.resolve(owner, "Brainstorm", 0, &[first, last]);
+            resolve(&mut ward.state, owner, "Brainstorm", 0, &[first, last]);
             assert_eq!(zone(&ward), expected);
             run_until(&mut ward.state, |_, decision| {
                 matches!(
@@ -1595,6 +1601,227 @@ mod positions {
                         matches!(decision, Decision::Halted { .. }),
                         "{what}: {decision:?}"
                     );
+                }
+            }
+        }
+    }
+
+    // ---- Other choices an ability asks for (#1687) ------------------------------------
+
+    /// What the source's owner does after they returned it to their hand and
+    /// cast Brainstorm. They put back an Island and, as only they know, either
+    /// the source or another Island.
+    #[derive(Clone, Copy, Debug)]
+    enum Then {
+        Nothing,
+        /// They exile their hand face down and draw seven cards.
+        MemoryJar,
+    }
+
+    /// An ability of `source` waits on the stack, and `chooser` will answer
+    /// its choice. Another player owns `source`.
+    struct Waiting {
+        state: GameState,
+        source: ObjectId,
+        chooser: PlayerId,
+    }
+
+    impl Waiting {
+        /// Plays on until an ability of `source` waits and a player has
+        /// priority. Any target asked for is `target`.
+        fn new(mut state: GameState, source: ObjectId, chooser: PlayerId, target: Target) -> Self {
+            for _ in 0..60 {
+                let decision = next(&mut state);
+                let waits = state.stack.last().is_some_and(|item| {
+                    item.source == source && item.kind == StackItemKind::TriggeredAbility
+                });
+                let action = match decision {
+                    Decision::CastSpellOrPass { .. } if waits => {
+                        return Self {
+                            state,
+                            source,
+                            chooser,
+                        }
+                    }
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::ChooseTargets { .. } => Action::ChooseTarget(target),
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                    other => panic!("unexpected decision: {other:?}"),
+                };
+                act(&mut state, action);
+            }
+            panic!("the ability never triggered");
+        }
+
+        /// `chooser`'s choice, after the source's owner answered with `bounce`.
+        fn choice(&self, bounce: &str, then: Then, put_back: bool) -> GameState {
+            let mut state = self.state.clone();
+            let source = self.source;
+            let owner = state.objects.get(source).owner;
+            assert_ne!(owner, self.chooser);
+            let jar = put(&mut state, owner, "Memory Jar", Zone::Battlefield);
+            resolve(&mut state, owner, bounce, 1, &[source]);
+            assert_eq!(state.objects.get(source).zone, Zone::Hand);
+            let library = &state.players[owner.index()].library;
+            let (first, second) = (library[0], library[1]);
+            let last = if put_back { source } else { second };
+            resolve(&mut state, owner, "Brainstorm", 0, &[first, last]);
+            let mut zones = [Zone::Library, Zone::Hand];
+            if let Then::MemoryJar = then {
+                run_until(&mut state, priority_for(owner));
+                act(&mut state, Action::ActivateAbility(jar, 0));
+                run_until(&mut state, |state, decision| {
+                    matches!(decision, Decision::CastSpellOrPass { .. })
+                        && state.stack.iter().all(|item| item.source != jar)
+                });
+                // The source is drawn again, or it is face down in exile.
+                zones = [Zone::Hand, Zone::Exile];
+            }
+            let zone = if put_back { zones[0] } else { zones[1] };
+            assert_eq!(state.objects.get(source).zone, zone);
+            self.play_to_choice(state)
+        }
+
+        /// Plays on to `chooser`'s choice. The other player's own choices,
+        /// such as a scry, take the first answer.
+        fn play_to_choice(&self, mut state: GameState) -> GameState {
+            for _ in 0..60 {
+                let action = match next(&mut state) {
+                    Decision::ChooseEffectOption { player, .. }
+                    | Decision::ChooseEffectTargets { player, .. }
+                        if player == self.chooser =>
+                    {
+                        return state;
+                    }
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::ChooseEffectTargets {
+                        can_finish: true, ..
+                    } => Action::FinishEffectSelection,
+                    Decision::ChooseEffectTargets { legal_targets, .. } => {
+                        Action::ChooseEffectTarget(legal_targets[0])
+                    }
+                    other => panic!("unexpected decision: {other:?}"),
+                };
+                act(&mut state, action);
+            }
+            panic!("{:?} was never asked", self.chooser);
+        }
+
+        /// The answers don't show where the source is. Each names it as it was
+        /// when its ability triggered.
+        fn check_answers_hide_the_source(mut self, bounce: &str) {
+            let shown = card_stable(&self.state, self.source);
+            assert_eq!(shown["zone"], "battlefield");
+            for public_shroud in [true, false] {
+                self.state.public_shroud_v1 = public_shroud;
+                for then in [Then::Nothing, Then::MemoryJar] {
+                    let at = format!("{:?}, {then:?}, {public_shroud}", self.chooser);
+                    let [put_back, kept] = [true, false].map(|put_back| {
+                        let state = self.choice(bounce, then, put_back);
+                        let reloaded: GameState =
+                            serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+                        let records = payment_records(&state, self.chooser);
+                        assert_eq!(payment_records(&reloaded, self.chooser), records, "{at}");
+                        records
+                    });
+                    assert_eq!(put_back, kept, "{at}");
+                    // Two answers or more, from each of the three functions.
+                    assert!(put_back.len() >= 6, "{at}: {put_back:?}");
+                    for record in &put_back {
+                        assert_eq!(record["semantic"]["source"], shown, "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// `active`'s first main phase. `chooser` has two creatures to choose from.
+    fn two_creatures(active: PlayerId, chooser: PlayerId) -> GameState {
+        let mut state = game();
+        state.active_player = active;
+        state.priority_player = active;
+        for _ in 0..2 {
+            put(&mut state, chooser, "Llanowar Elves", Zone::Battlefield);
+        }
+        state
+    }
+
+    /// `chooser`'s opponent casts `name`, whose trigger makes `chooser`
+    /// sacrifice a creature.
+    fn enters_and_asks(chooser: PlayerId, name: &str, black: usize, colorless: u8) -> Waiting {
+        let owner = chooser.opponent();
+        let mut state = two_creatures(owner, chooser);
+        let source = put(&mut state, owner, name, Zone::Hand);
+        pool(&mut state, owner, &vec![ManaColor::B; black], colorless);
+        act(&mut state, Action::CastSpell(source));
+        Waiting::new(state, source, chooser, Target::Player(chooser))
+    }
+
+    #[test]
+    fn issue1687_a_sacrifice_choice_hides_where_accursed_marauder_went() {
+        for chooser in [P0, P1] {
+            enters_and_asks(chooser, "Accursed Marauder", 1, 1)
+                .check_answers_hide_the_source("Snap");
+        }
+    }
+
+    #[test]
+    fn issue1687_a_sacrifice_choice_hides_where_archon_of_cruelty_went() {
+        for chooser in [P0, P1] {
+            enters_and_asks(chooser, "Archon of Cruelty", 2, 6)
+                .check_answers_hide_the_source("Snap");
+        }
+    }
+
+    /// `chooser` controls the ability here, but their opponent owns the card:
+    /// `chooser` put it onto the battlefield with Reanimate.
+    #[test]
+    fn issue1687_a_reanimated_marauders_own_controller_cant_see_where_it_went() {
+        for chooser in [P0, P1] {
+            let mut state = two_creatures(chooser, chooser);
+            let source = put(
+                &mut state,
+                chooser.opponent(),
+                "Accursed Marauder",
+                Zone::Graveyard,
+            );
+            let reanimate = put(&mut state, chooser, "Reanimate", Zone::Hand);
+            pool(&mut state, chooser, &[ManaColor::B], 0);
+            act(&mut state, Action::CastSpell(reanimate));
+            let waiting = Waiting::new(state, source, chooser, Target::Object(source));
+            assert_eq!(waiting.state.objects.get(source).controller, chooser);
+            waiting.check_answers_hide_the_source("Snap");
+        }
+    }
+
+    /// Palantir asks whether its controller may draw, an option menu.
+    #[test]
+    fn issue1687_an_option_choice_hides_where_palantir_of_orthanc_went() {
+        for chooser in [P0, P1] {
+            let owner = chooser.opponent();
+            let mut state = game();
+            state.active_player = owner;
+            state.priority_player = owner;
+            let source = put(&mut state, owner, "Palantir of Orthanc", Zone::Battlefield);
+            Waiting::new(state, source, chooser, Target::Player(chooser))
+                .check_answers_hide_the_source("Echoing Truth");
+        }
+    }
+
+    /// Everyone sees where the source is, so its answers name it there.
+    #[test]
+    fn issue1687_a_source_in_a_public_zone_is_named_where_it_is() {
+        for chooser in [P0, P1] {
+            for zone in [Zone::Graveyard, Zone::Exile] {
+                let mut waiting = enters_and_asks(chooser, "Accursed Marauder", 1, 1);
+                let source = waiting.source;
+                propose_and_commit(&mut waiting.state, ProposedEvent::zone_change(source, zone));
+                let state = waiting.play_to_choice(waiting.state.clone());
+                let shown = card_stable(&state, source);
+                let records = payment_records(&state, chooser);
+                assert!(records.len() >= 6, "{zone:?}: {records:?}");
+                for record in &records {
+                    assert_eq!(record["semantic"]["source"], shown, "{zone:?}");
                 }
             }
         }
