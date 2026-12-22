@@ -197,6 +197,37 @@ impl Game {
         card
     }
 
+    /// Casts The Wondrous Wasp, which takes the abilities of `target` for as
+    /// long as it stays on the battlefield.
+    fn sting(&mut self, target: ObjectId) -> ObjectId {
+        let wasp = self.put("The Wondrous Wasp", Zone::Hand);
+        self.set_mana(self.player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
+        self.act(Action::CastSpell(wasp));
+        let decision = self.play_until(|_, decision| {
+            matches!(
+                decision,
+                Decision::ChooseTargets { .. } | Decision::ChooseEffectTargets { .. }
+            )
+        });
+        let target = Target::Object(target);
+        self.act(match decision {
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(target),
+            _ => Action::ChooseEffectTarget(target),
+        });
+        self.settle();
+        wasp
+    }
+
+    /// Plays on until the player may act in `step` of a turn of theirs.
+    fn play_until_own(&mut self, step: Step) {
+        let player = self.player;
+        self.play_until(|state, decision| {
+            state.active_player == player
+                && state.step == step
+                && matches!(decision, Decision::CastSpellOrPass { player: asked, .. } if *asked == player)
+        });
+    }
+
     fn is_creature(&self, object: ObjectId) -> bool {
         engine::object_has_type(&self.state, object, CardType::Creature)
     }
@@ -227,6 +258,17 @@ impl Game {
         assert_eq!(self.state.step, Step::BeginCombat);
         assert!(self.is_creature(artifact), "{}", self.label());
         assert_eq!(self.mana(), [0; 6]);
+    }
+
+    /// The Moxen from `animate` untap each turn. This taps them again.
+    fn tap_moxen(&mut self) {
+        let moxen = ["Mox Pearl", "Mox Jet", "Mox Ruby"].map(id);
+        for permanent in self.state.players[self.player.index()].battlefield.clone() {
+            let object = self.state.objects.get_mut(permanent);
+            if moxen.contains(&object.card_def) {
+                object.tapped = true;
+            }
+        }
     }
 
     /// The mana actions the priority menu offers from `source`, in order.
@@ -505,21 +547,7 @@ fn issue1619_a_cub_without_abilities_adds_no_green() {
         let stung = game.put(CUB, Zone::Battlefield);
         game.put(CUB, Zone::Battlefield);
         let treasure = game.put(TREASURE, Zone::Battlefield);
-        let wasp = game.put("The Wondrous Wasp", Zone::Hand);
-        game.set_mana(game.player, &[(ManaColor::U, 1), (ManaColor::C, 1)]);
-        game.act(Action::CastSpell(wasp));
-        let decision = game.play_until(|_, decision| {
-            matches!(
-                decision,
-                Decision::ChooseTargets { .. } | Decision::ChooseEffectTargets { .. }
-            )
-        });
-        let target = Target::Object(stung);
-        game.act(match decision {
-            Decision::ChooseTargets { .. } => Action::ChooseTarget(target),
-            _ => Action::ChooseEffectTarget(target),
-        });
-        game.settle();
+        game.sting(stung);
         game.animate(treasure);
         game.act(Action::ActivateManaAbilityChoice(treasure, ManaColor::W));
         assert_eq!(
@@ -633,44 +661,94 @@ fn issue1619_the_cubs_green_needs_room_beside_an_animated_lands_mana() {
     }
 }
 
-/// The Star's {1} is paid with whatever leaves enough room. Its owner usually
-/// spends the colorless mana first. Where that leaves no room for the new
-/// mana, green pays instead, and the colorless mana stays.
+/// Tries the creature `star` with different floating mana. Its {1} is paid
+/// with whatever leaves enough room. Its owner usually spends the colorless
+/// mana first. Where that leaves no room for the new mana, green pays
+/// instead, and the colorless mana stays.
+fn check_star(game: &mut Game, star: ObjectId) {
+    let (green, colorless) = (ManaColor::G, ManaColor::C);
+    for (floating, color, left) in [
+        (100, ManaColor::W, Some((101, 0))),
+        (100, green, Some((102, 0))),
+        (253, green, Some((255, 0))),
+        (254, ManaColor::W, Some((255, 0))),
+        (254, green, Some((255, 1))),
+        (255, ManaColor::W, Some((255, 1))),
+        (255, ManaColor::R, Some((255, 1))),
+        (255, green, None),
+    ] {
+        game.set_mana(game.player, &[(green, floating), (colorless, 1)]);
+        let label = format!("{floating} green, {color:?}, {}", game.label());
+        let action = Action::ActivateManaAbilityChoice(star, color);
+        assert_eq!(game.taps(star).contains(&action), left.is_some(), "{label}");
+        let Some((green_left, colorless_left)) = left else {
+            game.refuse(action);
+            continue;
+        };
+        let mut copy = game.copy();
+        copy.act(action);
+        let mut expected = pool(&[(green, green_left), (colorless, colorless_left)]);
+        if color != green {
+            expected[color.pool_index()] = 1;
+        }
+        assert_eq!(copy.mana(), expected, "{label}");
+        assert!(!copy.on_battlefield(star), "{label}");
+        copy.next();
+    }
+}
+
 #[test]
 fn issue1619_a_stars_own_cost_makes_room_for_the_cubs_green() {
-    let (green, colorless) = (ManaColor::G, ManaColor::C);
     for mut game in games() {
         game.put(CUB, Zone::Battlefield);
         let star = game.put("Chromatic Star", Zone::Battlefield);
         game.animate(star);
-        for (floating, color, left) in [
-            (100, ManaColor::W, Some((101, 0))),
-            (100, green, Some((102, 0))),
-            (253, green, Some((255, 0))),
-            (254, ManaColor::W, Some((255, 0))),
-            (254, green, Some((255, 1))),
-            (255, ManaColor::W, Some((255, 1))),
-            (255, ManaColor::R, Some((255, 1))),
-            (255, green, None),
-        ] {
-            game.set_mana(game.player, &[(green, floating), (colorless, 1)]);
-            let label = format!("{floating} green, {color:?}, {}", game.label());
-            let action = Action::ActivateManaAbilityChoice(star, color);
-            assert_eq!(game.taps(star).contains(&action), left.is_some(), "{label}");
-            let Some((green_left, colorless_left)) = left else {
-                game.refuse(action);
-                continue;
-            };
-            let mut copy = game.copy();
-            copy.act(action);
-            let mut expected = pool(&[(green, green_left), (colorless, colorless_left)]);
-            if color != green {
-                expected[color.pool_index()] = 1;
-            }
-            assert_eq!(copy.mana(), expected, "{label}");
-            assert!(!copy.on_battlefield(star), "{label}");
-            copy.next();
-        }
+        check_star(&mut game, star);
+    }
+}
+
+/// The Wondrous Wasp stings the player's Cub. In the player's next turn it
+/// becomes a copy of `name` and a creature. The copied permanent came to the
+/// battlefield after it and is a creature too. Returns both, the Wasp first.
+fn wasp_copy_of(game: &mut Game, name: &str) -> [ObjectId; 2] {
+    let cub = game.put(CUB, Zone::Battlefield);
+    let wasp = game.sting(cub);
+    let original = game.put(name, Zone::Battlefield);
+    let coating = game.put("Liquimetal Coating", Zone::Battlefield);
+    game.animate(original);
+    game.play_until_own(Step::Main1);
+    game.set_mana(
+        game.player,
+        &[(ManaColor::U, 1), (ManaColor::R, 1), (ManaColor::C, 1)],
+    );
+    let saheeli = game.cast("Saheeli, Sublime Artificer");
+    game.act(Action::ActivateAbility(coating, 0));
+    game.act(Action::ChooseTarget(Target::Object(wasp)));
+    game.settle();
+    game.act(Action::ActivateAbility(saheeli, 0));
+    game.act(Action::ChooseTarget(Target::Object(wasp)));
+    game.act(Action::ChooseTarget(Target::Object(original)));
+    game.settle();
+    // Tezzeret's emblem.
+    game.play_until(|_, decision| matches!(decision, Decision::ChooseTargets { .. }));
+    assert_eq!(game.state.active_player, game.player);
+    game.act(Action::ChooseTarget(Target::Object(wasp)));
+    game.settle();
+    let label = format!("{name}, {}", game.label());
+    assert_eq!(game.state.objects.get(wasp).card_def, id(name), "{label}");
+    assert!(game.is_creature(wasp), "{label}");
+    assert!(game.is_creature(original), "{label}");
+    [wasp, original]
+}
+
+/// The stinging Wasp is a copy of the Star here. Its sacrifice ends the
+/// sting, so the Cub has its ability back in time to add {G}. That {G} needs
+/// room like any other.
+#[test]
+fn issue1619_a_sacrifice_that_restores_a_cub_makes_room_for_its_green() {
+    for mut game in games() {
+        let [wasp, _] = wasp_copy_of(&mut game, "Chromatic Star");
+        check_star(&mut game, wasp);
     }
 }
 
@@ -776,13 +854,7 @@ fn await_guides_echo(game: &mut Game) -> (ObjectId, [ObjectId; 2]) {
     });
     assert_eq!(game.state.stack.last().unwrap().source, guide);
     assert!(treasures.iter().all(|&treasure| game.is_creature(treasure)));
-    let moxen = ["Mox Pearl", "Mox Jet", "Mox Ruby"].map(id);
-    for permanent in game.state.players[player.index()].battlefield.clone() {
-        let object = game.state.objects.get_mut(permanent);
-        if moxen.contains(&object.card_def) {
-            object.tapped = true;
-        }
-    }
+    game.tap_moxen();
     (guide, treasures)
 }
 
@@ -806,6 +878,47 @@ fn issue1619_an_echo_payment_spends_floating_green_to_make_room() {
             }
             let left = pool(&[(ManaColor::G, floating - 1)]);
             assert_eq!(copy.mana(), left, "{label}");
+        }
+    }
+}
+
+/// Zoraline asks for {W}{B} and 2 life as she enters. The stinging Wasp and
+/// the Treasure it copied pay, both creatures. The Wasp usually goes first.
+/// That brings the Cub back, which adds {G} for each of the two. With 254
+/// green only one {G} has room, so the Wasp goes last.
+#[test]
+fn issue1619_a_payment_that_restores_a_cub_keeps_room_for_its_green() {
+    for mut game in games() {
+        let treasures = wasp_copy_of(&mut game, TREASURE);
+        game.play_until_own(Step::Main2);
+        game.tap_moxen();
+        let player = game.player;
+        let zoraline = game.put("Zoraline, Cosmos Caller", Zone::Hand);
+        game.set_mana(
+            player,
+            &[(ManaColor::W, 1), (ManaColor::B, 1), (ManaColor::C, 2)],
+        );
+        game.act(Action::CastSpell(zoraline));
+        game.play_until(|state, _| {
+            state.players[player.index()]
+                .battlefield
+                .contains(&zoraline)
+        });
+        for (floating, left) in [(100, 102), (253, 255), (254, 255)] {
+            let mut copy = game.copy();
+            copy.set_mana(player, &[(ManaColor::G, floating)]);
+            let label = format!("{floating} green, {}", copy.label());
+            copy.play_until(|_, decision| matches!(decision, Decision::ChooseEffectOption { .. }));
+            let life = copy.state.players[player.index()].life;
+            copy.act(Action::ChooseEffectOption(1));
+            for treasure in treasures {
+                assert!(!copy.on_battlefield(treasure), "{label}: it paid");
+            }
+            let paid = life - copy.state.players[player.index()].life;
+            assert_eq!(paid, 2, "{label}");
+            assert_eq!(copy.mana(), pool(&[(ManaColor::G, left)]), "{label}");
+            // `next` fails the test if the game stopped.
+            copy.next();
         }
     }
 }
