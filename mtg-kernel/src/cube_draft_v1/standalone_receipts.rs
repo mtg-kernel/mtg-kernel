@@ -1,4 +1,5 @@
 //! Only the test pilot records its reset. Both paths can yield the same opening record.
+//! A by-name attempt therefore returns what its own reset selected.
 
 use super::*;
 use crate::cube_pod_runner_v1::{
@@ -6,7 +7,8 @@ use crate::cube_pod_runner_v1::{
     PodPilotSample, PodRecordVersion, SeatRule,
 };
 use crate::cube_seat_v1::{
-    AttemptOutcome, AttemptSpec, GamePilot, PilotSampleCounts, TypedUniformPilot, UniformPilot,
+    attempt_outcome, AttemptOutcome, AttemptSpec, ByNamePilot, ByNameReset, GamePilot,
+    PilotSampleCounts, TypedUniformPilot, UniformPilot,
 };
 use std::sync::Mutex;
 
@@ -241,5 +243,215 @@ fn issue1342_standalone_short_second_deck_never_confirms() {
                 message: "seat 1: Limited mainboard must contain at least 40 cards".into(),
             }
         );
+    }
+}
+
+const STATUSES: [ByNameReset; 3] = [
+    ByNameReset::ConfirmedByNameV2,
+    ByNameReset::OpeningWorkBound,
+    ByNameReset::Unconfirmed,
+];
+
+/// The statuses that an attempt at seats 2 and 6 may claim with `outcome`.
+fn fitting(outcome: &AttemptOutcome) -> Vec<ByNameReset> {
+    let fits = |status: &ByNameReset| status.check(outcome, [2, 6]).is_ok();
+    STATUSES.into_iter().filter(fits).collect()
+}
+
+fn opening(decks: &[Deck; 2]) -> GameSetup<'_> {
+    GameSetup {
+        decks: decks.each_ref(),
+        seats: [2, 6],
+        episode: 47,
+        env_seed: derive_seed(SEED, SeedStream::GameEnv, 0),
+        action_seed: derive_seed(SEED, SeedStream::GameActions, 0),
+    }
+}
+
+/// One attempt by name, whose outcome must be that of legacy play.
+fn by_name<P: GamePilot + ByNamePilot>(
+    pilot: P,
+    decks: &[Deck; 2],
+    caps: &GameCaps,
+    sampled: bool,
+) -> (AttemptOutcome, ByNameReset) {
+    let setup = opening(decks);
+    let spec = AttemptSpec {
+        decks: setup.decks,
+        seats: setup.seats,
+        episode: setup.episode,
+        env_seed: setup.env_seed,
+        action_seed: setup.action_seed,
+    };
+    let legacy = if sampled {
+        pilot.play_sampled(&spec, caps)
+    } else {
+        pilot.play(&spec, caps)
+    };
+    let (outcome, reset) = pilot.play_by_name(&spec, caps, sampled);
+    assert_eq!(outcome, legacy, "sampled={sampled}");
+    assert_eq!(outcome.pilot_sample.is_some(), sampled);
+    (outcome, reset)
+}
+
+/// Both transports, ordinary and sampled.
+fn by_name_attempts(decks: &[Deck; 2], caps: &GameCaps) -> [(AttemptOutcome, ByNameReset); 4] {
+    [
+        by_name(UniformPilot, decks, caps, false),
+        by_name(UniformPilot, decks, caps, true),
+        by_name(TypedUniformPilot, decks, caps, false),
+        by_name(TypedUniformPilot, decks, caps, true),
+    ]
+}
+
+#[test]
+fn issue1342_by_name_attempts_confirm_and_match_legacy_play() {
+    let capped = CAPS.game_caps();
+    let undecided = GameCaps {
+        max_decisions: 0,
+        ..capped
+    };
+    for caps in [capped, undecided, GameCaps::default()] {
+        for (outcome, reset) in by_name_attempts(&basics(), &caps) {
+            assert_eq!(outcome.decisions == 0, caps == undecided, "{outcome:?}");
+            assert_eq!(reset, ByNameReset::ConfirmedByNameV2);
+            assert_eq!(fitting(&outcome), [reset], "{outcome:?}");
+        }
+    }
+}
+
+#[test]
+fn issue1342_only_the_by_name_server_confirms_a_reset() {
+    let line = reset_request(&opening(&basics()), &CAPS.game_caps());
+    let request: LimitedRequestV1 = serde_json::from_str(&line).unwrap();
+    for (by_name, expected) in [
+        (false, ByNameReset::Unconfirmed),
+        (true, ByNameReset::ConfirmedByNameV2),
+    ] {
+        let mut jsonl = uniform_server(by_name);
+        jsonl.handle_line(&line);
+        let mut typed = uniform_server(by_name);
+        typed.handle_request(&request);
+        for server in [jsonl, typed] {
+            assert_eq!(ByNameReset::from(server.cube_dealt_reset_v2()), expected);
+        }
+    }
+}
+
+#[test]
+fn issue1342_a_short_deck_by_name_stays_unconfirmed() {
+    let mut decks = basics();
+    decks[1].entries[0].count = 39;
+    for (outcome, reset) in by_name_attempts(&decks, &CAPS.game_caps()) {
+        assert!(
+            matches!(&outcome.end, GameEnd::SessionError { code, .. } if code == "unsupported_deck"),
+            "{outcome:?}"
+        );
+        assert_eq!(reset, ByNameReset::Unconfirmed);
+        assert_eq!(fitting(&outcome), [reset], "{outcome:?}");
+    }
+}
+
+#[test]
+fn issue1342_an_opening_work_bound_by_name_is_not_a_confirmation() {
+    let attempts = crate::step_bound_v1::with_bound_v1(0, || {
+        by_name_attempts(&basics(), &GameCaps::default())
+    });
+    for (outcome, reset) in attempts {
+        assert_eq!(reset, ByNameReset::OpeningWorkBound);
+        // A confirmed game can cross the bound before its first decision too,
+        // so the outcome alone does not show which of the two happened.
+        assert_eq!(
+            fitting(&outcome),
+            [ByNameReset::ConfirmedByNameV2, reset],
+            "{outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn issue1342_a_panic_by_name_keeps_only_a_completed_reset() {
+    let decks = basics();
+    let caps = GameCaps {
+        max_decisions: 0,
+        ..CAPS.game_caps()
+    };
+    for typed in [false, true] {
+        for (after_reset, expected) in [
+            (false, ByNameReset::Unconfirmed),
+            (true, ByNameReset::ConfirmedByNameV2),
+        ] {
+            let mut reset = CubeDealtResetV2::Unconfirmed;
+            let mut tally = GameTally::default();
+            let (decisions, end) = catch_game_panic(|decisions| {
+                if after_reset {
+                    // Stops at the first real decision without taking it.
+                    let drive = if typed { drive_game_typed } else { drive_game };
+                    let setup = opening(&decks);
+                    let end = drive(&setup, &caps, decisions, &mut tally, Some(&mut reset));
+                    assert_eq!(end, GameEnd::DecisionCap);
+                }
+                panic!("fixture panic");
+            });
+            let outcome = attempt_outcome((decisions, end, tally));
+            assert!(
+                matches!(&outcome.end, GameEnd::Panic { message } if message == "fixture panic"),
+                "{outcome:?}"
+            );
+            assert_eq!(ByNameReset::from(reset), expected);
+            assert_eq!(fitting(&outcome), [expected], "{outcome:?}");
+        }
+    }
+}
+
+#[test]
+fn issue1342_a_reset_status_fits_only_its_own_outcomes() {
+    use ByNameReset::{ConfirmedByNameV2 as Confirmed, OpeningWorkBound as Bound, Unconfirmed};
+    let halt = |code: &str, classification: &str, reason: &str| GameEnd::Terminal {
+        code: code.into(),
+        classification: classification.into(),
+        reason: reason.into(),
+    };
+    let reason = "engine_halted:StepBoundExceeded:source:fixture";
+    let bound = halt("fail_closed", "halted", reason);
+    let other_code = halt("decision_cap", "halted", reason);
+    let other_class = halt("fail_closed", "truncated", reason);
+    let other_reason = halt("fail_closed", "halted", "engine_halted:Other");
+    let error = GameEnd::SessionError {
+        code: "fixture".into(),
+        message: "fixture".into(),
+    };
+    let panic = GameEnd::Panic {
+        message: "fixture".into(),
+    };
+    let rows = [
+        (0, Some(2), None, &bound, vec![Confirmed, Bound]),
+        (1, Some(2), Some(2), &bound, vec![Confirmed]),
+        (0, Some(6), None, &bound, vec![]),
+        (0, None, None, &bound, vec![]),
+        (0, Some(2), None, &other_code, vec![Confirmed]),
+        (0, Some(2), None, &other_class, vec![Confirmed]),
+        (0, Some(2), None, &other_reason, vec![Confirmed]),
+        (0, None, None, &other_reason, vec![]),
+        (0, Some(2), None, &error, vec![Confirmed]),
+        (0, Some(6), None, &error, vec![]),
+        (0, None, None, &error, vec![Unconfirmed]),
+        (0, None, None, &panic, vec![Unconfirmed]),
+        (1, None, None, &error, vec![]),
+        (0, None, Some(6), &error, vec![]),
+        (0, None, None, &GameEnd::DecisionCap, vec![]),
+    ];
+    for (decisions, first_player_seat, last_acting_seat, end, expected) in rows {
+        let outcome = AttemptOutcome {
+            decisions,
+            physical_decisions: None,
+            policy_steps: None,
+            end: end.clone(),
+            last_action_source: None,
+            first_player_seat,
+            last_acting_seat,
+            pilot_sample: None,
+        };
+        assert_eq!(fitting(&outcome), expected, "{outcome:?}");
     }
 }
