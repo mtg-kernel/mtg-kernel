@@ -421,7 +421,7 @@ fn a_cube_score_builds_its_observation_once() {
         let cube = FastActorSessionV1::from_cube_v1_engine_windows_fixture_state(state.clone());
         let plain = FastActorSessionV1::from_v3_fixture_state(state);
         built();
-        // The V9 encoder's own observation is not counted here.
+        // Not counted: the V9 encoder's own observation and its search probe's.
         v9_tensors_v1(&cube).unwrap();
         assert_eq!(built(), 0);
         v8_tensors_v1(&cube).unwrap();

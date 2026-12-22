@@ -121,14 +121,14 @@ pub(crate) struct FlatDecisionEncoderV4 {
     pub(crate) common: FlatDecisionEncoderV2,
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "eternal-fixtures"))]
 thread_local! {
     static OBSERVATIONS_BUILT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// How many observations V4 scores on this thread have built themselves since
 /// the last call.
-#[cfg(test)]
+#[cfg(all(test, feature = "eternal-fixtures"))]
 pub(crate) fn take_observations_built_v1() -> usize {
     OBSERVATIONS_BUILT.with(|count| count.replace(0))
 }
@@ -166,7 +166,7 @@ impl FastActorSessionV1 {
 
     /// The observation the V4 scorer family encodes: the caller's, or a new
     /// one. Building it describes every visible card, the largest part of a
-    /// score, so one score builds it once.
+    /// score, so a caller that already has it hands it on.
     pub(crate) fn scorer_observation_v4(
         &self,
         expected: FastActorDecisionV1,
@@ -175,7 +175,7 @@ impl FastActorSessionV1 {
         match observation {
             Some(observation) => Ok(observation),
             None => {
-                #[cfg(test)]
+                #[cfg(all(test, feature = "eternal-fixtures"))]
                 OBSERVATIONS_BUILT.with(|count| count.set(count.get() + 1));
                 self.flat_policy_observation_v4(expected)
             }
