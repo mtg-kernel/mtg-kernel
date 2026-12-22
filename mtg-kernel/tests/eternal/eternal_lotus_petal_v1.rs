@@ -11,9 +11,13 @@ use mtg_kernel::card_def::{card_id_by_name, CardType, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, CastMode, Decision};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
+use mtg_kernel::priority_action_windows_v1::SeatPriorityWindowsV1;
 use mtg_kernel::rl::{legal_action_candidates_v1, ActionSemanticV1};
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
-use mtg_kernel::surface_v2::{SurfaceAction, SurfaceDecision};
+use mtg_kernel::surface_v2::{
+    HarnessSurfaceV2, PriorityModeV1, SuppressionAuditMode, SuppressionReason, SurfaceAction,
+    SurfaceDecision,
+};
 
 const PETAL: &str = "Lotus Petal";
 const FIVE_COLORS: [ManaColor; 5] = [
@@ -503,6 +507,268 @@ fn issue1618_tinder_wall_and_eldrazi_spawn_make_mana_untapped_and_tapped() {
                 mana[color.pool_index()] = amount;
                 assert_eq!(game.mana(), mana, "{name}, tapped {tapped}");
                 assert!(!game.controls(source), "{name}, tapped {tapped}");
+            }
+        }
+    }
+}
+
+/// The rules for a player's priority windows that these tests compare.
+const RULES: [SeatPriorityWindowsV1; 4] = [
+    SeatPriorityWindowsV1::HarnessV2,
+    SeatPriorityWindowsV1::ActionWindowsEndStepV1,
+    SeatPriorityWindowsV1::ActionWindowsV1,
+    SeatPriorityWindowsV1::EngineWindowsV1,
+];
+
+/// A surface on which both seats play by `rule`.
+fn surface(rule: SeatPriorityWindowsV1) -> HarnessSurfaceV2 {
+    if rule == SeatPriorityWindowsV1::EngineWindowsV1 {
+        return HarnessSurfaceV2::new_with_priority_mode_v1(
+            PriorityModeV1::EngineWindowsV1,
+            SuppressionAuditMode::Full,
+        );
+    }
+    let mut surface = HarnessSurfaceV2::new();
+    surface.set_action_window_seats_v1([rule; 2]).unwrap();
+    surface
+}
+
+/// A game played through a surface. A reloaded game gets a new surface too.
+struct Table {
+    game: Game,
+    rule: SeatPriorityWindowsV1,
+    surface: HarnessSurfaceV2,
+}
+
+impl Table {
+    fn new(game: &Game, rule: SeatPriorityWindowsV1) -> Table {
+        Table {
+            game: Game {
+                state: game.state.clone(),
+                ..*game
+            },
+            rule,
+            surface: surface(rule),
+        }
+    }
+
+    fn next(&mut self) -> Decision {
+        if self.game.reload {
+            let saved = serde_json::to_vec(&self.game.state).unwrap();
+            self.game.state = serde_json::from_slice(&saved).unwrap();
+            self.surface = surface(self.rule);
+        }
+        match self.surface.next_decision(&mut self.game.state) {
+            SurfaceDecision::Decision(Decision::Halted { mechanic, .. }) => {
+                panic!("{:?}: {mechanic:?}", self.rule)
+            }
+            SurfaceDecision::Decision(decision) => decision,
+            other => panic!("{:?}: {other:?}", self.rule),
+        }
+    }
+
+    fn act(&mut self, action: SurfaceAction) {
+        self.surface
+            .apply(&mut self.game.state, action.clone())
+            .unwrap_or_else(|error| panic!("{:?}, {action:?}: {error}", self.rule));
+    }
+
+    /// Passes and attacks with nothing until `stop` holds for a decision.
+    fn pass_until(&mut self, stop: impl Fn(&GameState, &Decision) -> bool) {
+        for _ in 0..500 {
+            let decision = self.next();
+            if stop(&self.game.state, &decision) {
+                return;
+            }
+            let action = match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                other => panic!("{:?}: unexpected choice: {other:?}", self.rule),
+            };
+            self.act(SurfaceAction::Action(action));
+        }
+        panic!("{:?}: the game never got there", self.rule);
+    }
+}
+
+/// `player` has {U} floating and three untapped Forests, with Spinewoods
+/// Paladin ({4}{G}, plot {3}{G}) in hand. The {U} comes from a Petal that Urza
+/// tapped, or it is there without any Petal. The rest is the same.
+fn before_the_plot(mut game: Game, petal: bool) -> (Game, [ObjectId; 3], ObjectId) {
+    let urza = game.put("Urza, Lord High Artificer", Zone::Battlefield);
+    let forests = [(); 3].map(|()| game.put("Forest", Zone::Battlefield));
+    let paladin = game.put("Spinewoods Paladin", Zone::Hand);
+    let blue = ManaColor::U;
+    if petal {
+        let petal = game.put(PETAL, Zone::Battlefield);
+        game.act(Action::ActivateManaAbilityWithCostTarget(urza, blue, petal));
+        game.check_unusable(petal);
+    } else {
+        game.add_mana(blue, 1);
+    }
+    (game, forests, paladin)
+}
+
+/// Plotting `paladin` is all that `player` can do besides passing.
+#[track_caller]
+fn check_only_the_plot(decision: &Decision, player: PlayerId, paladin: ObjectId) {
+    assert_eq!(
+        *decision,
+        Decision::CastSpellOrPass {
+            player,
+            castable_spells: Vec::new(),
+            mana_abilities: Vec::new(),
+            land_drops: Vec::new(),
+            activatable_abilities: Vec::new(),
+            plot_actions: vec![paladin],
+        }
+    );
+}
+
+/// Once the last Forest is tapped by hand, a plot is all that is left to do.
+/// The engine offers it with the tapped Petal and without any Petal. Two rules
+/// for priority windows pass over it here, in both positions alike (#1708).
+/// The other two ask.
+#[test]
+fn issue1618_a_window_with_only_a_plot_is_the_same_without_a_petal() {
+    for rule in RULES {
+        let asks = matches!(
+            rule,
+            SeatPriorityWindowsV1::ActionWindowsV1 | SeatPriorityWindowsV1::EngineWindowsV1
+        );
+        let play = |petal: bool| {
+            let mut results = Vec::new();
+            for start in games() {
+                let label = format!(
+                    "{rule:?}, {:?}, reload {}, petal {petal}",
+                    start.player, start.reload
+                );
+                let (game, forests, paladin) = before_the_plot(start, petal);
+                let player = game.player;
+                let mut table = Table::new(&game, rule);
+                for forest in forests {
+                    let decision = table.next();
+                    let Decision::CastSpellOrPass {
+                        player: asked,
+                        mana_abilities,
+                        plot_actions,
+                        ..
+                    } = &decision
+                    else {
+                        panic!("{label}: {decision:?}");
+                    };
+                    assert_eq!(*asked, player, "{label}");
+                    assert!(mana_abilities.contains(&forest), "{label}");
+                    assert_eq!(*plot_actions, [paladin], "{label}");
+                    table.act(SurfaceAction::Action(Action::ActivateManaAbility(forest)));
+                }
+                let mut mana = [0; 6];
+                mana[ManaColor::U.pool_index()] = 1;
+                mana[ManaColor::G.pool_index()] = 3;
+                assert_eq!(table.game.mana(), mana, "{label}");
+
+                // What the engine itself offers.
+                let mut raw = Game {
+                    state: table.game.state.clone(),
+                    ..table.game
+                };
+                check_only_the_plot(&raw.next(), player, paladin);
+
+                let decision = table.next();
+                if asks {
+                    check_only_the_plot(&decision, player, paladin);
+                    assert_eq!(table.game.mana(), mana, "{label}");
+                } else {
+                    let passed = &table.surface.suppressions()[0];
+                    assert_eq!(passed.reason, SuppressionReason::NoRealOption, "{label}");
+                    assert_ne!(table.game.state.step, Step::Main1, "{label}");
+                    assert_eq!(table.game.mana(), [0; 6], "{label}");
+                }
+                let card = table.game.state.objects.get(paladin);
+                assert_eq!(card.zone, Zone::Hand, "{label}");
+                results.push((decision, table.game.state.step));
+            }
+            results
+        };
+        assert_eq!(play(true), play(false), "{rule:?}");
+    }
+}
+
+/// The plot can really be taken in that window, in the engine and from the
+/// menu of the two rules that ask. It costs the four mana, and on the player's
+/// next turn the Paladin is cast for nothing.
+#[test]
+fn issue1618_the_only_plot_beside_a_tapped_petal_can_be_taken() {
+    for petal in [true, false] {
+        for start in games() {
+            let (mut game, forests, paladin) = before_the_plot(start, petal);
+            let player = game.player;
+            for forest in forests {
+                game.act(Action::ActivateManaAbility(forest));
+            }
+            let turn = game.state.turn;
+            let check_plotted = |game: &Game| {
+                let card = game.state.objects.get(paladin);
+                assert_eq!(card.zone, Zone::Exile);
+                assert!(card.plotted_turn.is_some());
+                assert_eq!(game.mana(), [0; 6]);
+                assert!(game.state.players[player.index()].hand.is_empty());
+            };
+
+            let mut raw = Game {
+                state: game.state.clone(),
+                ..game
+            };
+            raw.act(Action::PlotSpell(paladin));
+            check_plotted(&raw);
+            raw.next();
+
+            for rule in [
+                SeatPriorityWindowsV1::ActionWindowsV1,
+                SeatPriorityWindowsV1::EngineWindowsV1,
+            ] {
+                let mut table = Table::new(&game, rule);
+                let decision = table.next();
+                check_only_the_plot(&decision, player, paladin);
+                let menu = SurfaceDecision::Decision(decision);
+                let plots: Vec<SurfaceAction> =
+                    legal_action_candidates_v1(&menu, &table.game.state)
+                        .unwrap()
+                        .into_iter()
+                        .filter(|row| {
+                            matches!(row.record.semantic, ActionSemanticV1::PlotSpell { .. })
+                        })
+                        .map(|row| row.surface_action)
+                        .collect();
+                let plot = SurfaceAction::Action(Action::PlotSpell(paladin));
+                assert_eq!(plots, [plot.clone()], "{rule:?}");
+                table.act(plot);
+                check_plotted(&table.game);
+
+                table.pass_until(|state, decision| {
+                    let Decision::CastSpellOrPass {
+                        player: asked,
+                        castable_spells,
+                        ..
+                    } = decision
+                    else {
+                        return false;
+                    };
+                    *asked == player && state.turn > turn && castable_spells.contains(&paladin)
+                });
+                let state = &table.game.state;
+                assert_eq!((state.active_player, state.step), (player, Step::Main1));
+                let life = state.players[player.index()].life;
+                table.act(SurfaceAction::Action(Action::CastSpell(paladin)));
+                table.pass_until(|state, _| {
+                    state.stack.is_empty() && state.engine.pending_triggers.is_empty()
+                });
+                assert!(table.game.controls(paladin));
+                let state = &table.game.state;
+                assert_eq!(state.players[player.index()].life, life + 3);
+                for forest in forests {
+                    assert!(!state.objects.get(forest).tapped, "it cost no mana");
+                }
             }
         }
     }
