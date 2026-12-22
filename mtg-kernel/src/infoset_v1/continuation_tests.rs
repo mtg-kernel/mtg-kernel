@@ -1520,6 +1520,7 @@ mod life_payment {
     /// another cast.
     #[test]
     fn issue1532_an_altered_life_payment_is_refused() {
+        type Change = fn(&mut GameState);
         fn payment(state: &mut GameState) -> &mut CommittedEvent {
             let mut events = state.engine.event_history.iter_mut();
             events
@@ -1527,7 +1528,7 @@ mod life_payment {
                 .unwrap()
         }
         let wrong = "spell X disagrees with its additional life payment";
-        let changes: [(fn(&mut GameState), &str); 4] = [
+        let changes: [(Change, &str); 4] = [
             (
                 |state| {
                     let owner = state.objects.get(state.stack[0].source).owner;
