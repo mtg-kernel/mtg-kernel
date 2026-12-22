@@ -1,0 +1,66 @@
+# Running the Cube survey program
+
+The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY_FORMATS.md) fixes every file and what each tool checks.
+
+**Real runs:** a survey or a confirmation needs a signed permit and a custody record first. This page does not cover them.
+
+**A rehearsal** has a made-up card list and low game numbers. Its verdict can be `clean`, but never `eligible`. Run the commands below in one Bash shell at the root of the repository, with Python 3.11 or newer. On Windows use Git Bash. Stop at the first command that fails.
+
+1. Build the test binary. Cargo prints its path. `R` is a new folder, and its path has no spaces.
+
+   ```bash
+   cargo test --release --locked -p mtg-kernel --lib --features eternal-fixtures --no-run
+   BINARY=target/release/deps/mtg_kernel-0123456789abcdef
+   R=/tmp/cube-rehearsal
+   ```
+
+2. Write the files. `$R/screen` gets the deal for the screens and the repeats, and `$R/final` gets another deal for the final run. Each folder also has the inputs, the pool, the decks, the draft rules and its permits. `w4` is a run with 4 workers, and `r1` is the first repeat.
+
+   ```bash
+   CUBE_SURVEY_V2_REHEARSAL_DIR=$R "$BINARY" --exact --ignored \
+     expanded_deck_training_v1::tests::field_coverage_probe_v1::cube_census_v1::survey_v2::rehearsal::cube_survey_v2_rehearsal_files
+   ```
+
+3. Record the digests before anything uses the files.
+
+   ```bash
+   (cd "$R" && sha256sum */deal.json */*.permit.json > recorded.sha256)
+   recorded() { echo "$R/$1 $(grep " [ *]$1\$" "$R/recorded.sha256" | cut -d ' ' -f 1)"; }
+   ```
+
+4. Make the pools and decks again with the separate rebuild. They must be the same files.
+
+   ```bash
+   python -I -B tools/cube_v1/survey_rebuild.py $(recorded screen/deal.json) "$R/screen-rebuild"
+   python -I -B tools/cube_v1/survey_rebuild.py $(recorded final/deal.json) "$R/final-rebuild" \
+     --earlier $R/screen-rebuild/rebuild.json $(sha256sum < "$R/screen-rebuild/rebuild.json" | cut -d ' ' -f 1)
+   for deal in screen final; do
+     cmp "$R/$deal/pool.json" "$R/$deal-rebuild/pool.json" && cmp "$R/$deal/decks.jsonl" "$R/$deal-rebuild/decks.jsonl"
+   done
+   ```
+
+5. Run the screens and the repeats, one after another. The screens are compared by time, so nothing else should run on the machine.
+
+   ```bash
+   for run in w1 w2 w4 w8 r1 r2; do
+     python -I -B tools/cube_v1/survey_launch.py "$BINARY" $(recorded screen/$run.permit.json) || break
+   done
+   ```
+
+6. Judge them. The verdict names the fastest worker count.
+
+   ```bash
+   runs=$(for run in w1 w2 w4 w8 r1 r2; do echo "--run $(recorded screen/$run.permit.json)"; done)
+   python -I -B tools/cube_v1/survey_reader.py screen --out "$R/screen-verdict.json" $runs
+   width=$(python -c 'import json, sys; print(json.load(open(sys.argv[1]))["width"])' "$R/screen-verdict.json")
+   ```
+
+7. Make the final run with that worker count, and judge everything.
+
+   ```bash
+   final=$(recorded final/w$width.permit.json)
+   python -I -B tools/cube_v1/survey_launch.py "$BINARY" $final
+   python -I -B tools/cube_v1/survey_reader.py survey --out "$R/verdict.json" $runs --run $final
+   ```
+
+**If a run fails:** the launcher exits with 1, and `<run>.log` beside the run folder says why. Exit code 2 means that it started nothing. No tool repeats a run or overwrites a file. Keep the folder, and start again from step 1 with a new `R`.

@@ -1,8 +1,13 @@
-//! The made-up Cube of the tests, and the files of a rehearsal on it.
+//! The made-up Cube of the tests, and whole rehearsals on it.
 
 use super::inputs::{measured_policy, own_files};
 use super::*;
 use crate::test_temp_dir_v1::TempTestDir;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use std::io::Write;
 
 /// No build knows this card. Its accent checks that names stay as they are.
 const UNKNOWN: &str = "S\u{e9}ance of the Unwritten";
@@ -153,6 +158,24 @@ const PERMIT_FILES: [(&str, &str); 3] = [
     ("rules", "rules.json"),
 ];
 
+const DRAFT_RULES: &str = "tools/cube_v1/survey_rules_draft.json";
+
+/// The most physical decisions and policy steps of a game in the whole chain.
+/// Some of its random games must end before that.
+const CHAIN_LIMITS: [u64; 2] = [800, 4000];
+
+/// One committed run, for tests that cannot play.
+const SAMPLE_RUN: &str = "tools/cube_v1/tests/fixtures/survey_run_v1";
+const SAMPLE_LIMITS: [u64; 2] = [40, 400];
+
+/// The files of a run folder that depend only on the inputs.
+const INPUT_ONLY: [&str; 4] = [
+    "start_checks.json",
+    "games.jsonl",
+    "stops.jsonl",
+    "ledger.jsonl",
+];
+
 /// One permit and all its files, before they are written.
 pub(super) struct Kit {
     /// The files of the two tables above.
@@ -174,10 +197,7 @@ pub(super) struct Case {
 impl Kit {
     fn new(base: &FrozenPlayPolicyV1, deal: Value) -> Self {
         Self {
-            files: BTreeMap::from([(
-                "rules.json",
-                repo_file("tools/cube_v1/survey_rules_draft.json"),
-            )]),
+            files: BTreeMap::from([("rules.json", repo_file(DRAFT_RULES))]),
             deal,
             permit: json!({
                 "schema": "cube_survey_permit/v1",
@@ -214,9 +234,19 @@ impl Kit {
         kit
     }
 
-    /// A rehearsal on the made-up Cube, with the pool and decks that the
-    /// program itself would write.
+    /// A rehearsal on the made-up Cube, for tests that play no real game.
     pub(super) fn made_up(base: &FrozenPlayPolicyV1, first: u64, count: u64) -> Self {
+        Self::playable(base, first, count, [100, 200])
+    }
+
+    /// The same with limits on the physical decisions and the policy steps. The
+    /// pool and the decks are the ones that the program itself would write.
+    fn playable(
+        base: &FrozenPlayPolicyV1,
+        first: u64,
+        count: u64,
+        [physical, steps]: [u64; 2],
+    ) -> Self {
         let mut kit = Self::new(
             base,
             json!({
@@ -224,8 +254,8 @@ impl Kit {
                 "purpose": "rehearsal",
                 "first": first,
                 "count": count,
-                "max_physical_decisions": 100,
-                "max_policy_steps": 200,
+                "max_physical_decisions": physical,
+                "max_policy_steps": steps,
                 "reference_card_ids": null,
                 "approvals": [],
             }),
@@ -290,18 +320,18 @@ impl Kit {
         }
         kit.files.insert("pool.json", Vec::new());
         kit.files.insert("decks.jsonl", Vec::new());
-        let case = kit.write(&|_, _| {});
+        let case = kit.write(&unchanged);
         let (pool, decks) = own_files(&case.folder.join("deal.json"));
         kit.files.insert("pool.json", pool);
         kit.files.insert("decks.jsonl", decks);
         kit
     }
 
-    /// Writes every file into a new folder. `edit` gets each one by name before
-    /// its digest is taken, and a file is written after those that it names. So
-    /// every digest fits, whatever was edited.
-    pub(super) fn write(&self, edit: &dyn Fn(&str, &mut Vec<u8>)) -> Case {
-        let folder = TempTestDir::new_v1("cube-survey");
+    /// Writes every file but the permit into `folder`, and returns the permit,
+    /// which names them. `edit` gets each file by name before its digest is
+    /// taken, and a file is written after those that it names. So every digest
+    /// fits, whatever was edited.
+    fn write_files(&self, folder: &Path, edit: &dyn Fn(&str, &mut Vec<u8>)) -> Value {
         let put = |name: &str, mut bytes: Vec<u8>| {
             edit(name, &mut bytes);
             fs::write(folder.join(name), &bytes).unwrap();
@@ -316,15 +346,26 @@ impl Kit {
         for (key, name) in PERMIT_FILES {
             permit[key] = put(name, self.files[name].clone());
         }
-        let own = put("permit.json", canonical(&permit));
+        permit
+    }
+
+    /// Writes everything into a new folder, the permit last.
+    pub(super) fn write(&self, edit: &dyn Fn(&str, &mut Vec<u8>)) -> Case {
+        let folder = TempTestDir::new_v1("cube-survey");
+        let mut permit = canonical(&self.write_files(&folder, edit));
+        edit("permit.json", &mut permit);
+        fs::write(folder.join("permit.json"), &permit).unwrap();
         Case {
             permit: folder.join("permit.json"),
-            sha256: own["sha256"].as_str().unwrap().to_owned(),
+            sha256: sha(&permit),
             run: folder.join("run"),
             folder,
         }
     }
 }
+
+/// The edit that changes nothing.
+pub(super) fn unchanged(_: &str, _: &mut Vec<u8>) {}
 
 /// The real program with `play` in place of the play loop, as in a hosted job.
 /// A small committed file stands in for the executable, because only its digest
@@ -333,7 +374,8 @@ pub(super) fn program<'a>(base: &'a FrozenPlayPolicyV1, play: &'a Play<'a>) -> P
     Program {
         hosted: true,
         executable: Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("../tools/cube_v1/survey_rules_draft.json"),
+            .join("..")
+            .join(DRAFT_RULES),
         play,
         ..Program::real(base).unwrap()
     }
@@ -366,5 +408,288 @@ fn issue1342_survey_rehearsal_cube_is_made_up_and_playable() {
             assert_eq!(build_lookup(name).is_none(), *name == UNKNOWN, "{name}");
         }
         assert!(group_colours(group).is_ok(), "{group}");
+    }
+}
+
+fn draft_rules() -> Value {
+    serde_json::from_slice(&repo_file(DRAFT_RULES)).unwrap()
+}
+
+fn widths(rules: &Value) -> Vec<u64> {
+    serde_json::from_value(rules["screen_workers"].clone()).unwrap()
+}
+
+/// Writes the files of a whole rehearsal, as the draft rules ask for it. The
+/// folder `screen` has one deal and a permit for every screen and repeat. The
+/// folder `final` has another deal and a permit for every width that the screens
+/// can choose. The run `w4` belongs to `w4.permit.json`.
+fn write_chain(base: &FrozenPlayPolicyV1, folder: &Path) {
+    let rules = draft_rules();
+    for (phase, first) in [("screen", 2000), ("final", 3000)] {
+        let folder = folder.join(phase);
+        fs::create_dir(&folder).unwrap();
+        let count = rules[format!("{phase}_count")].as_u64().unwrap();
+        let kit = Kit::playable(base, first, count, CHAIN_LIMITS);
+        let mut permit = kit.write_files(&folder, &unchanged);
+        let mut runs: Vec<(String, &str, u64)> = widths(&rules)
+            .into_iter()
+            .map(|workers| (format!("w{workers}"), phase, workers))
+            .collect();
+        if phase == "screen" {
+            let repeats = 1..=rules["repeats"].as_u64().unwrap();
+            runs.extend(repeats.map(|repeat| (format!("r{repeat}"), "repeat", 1)));
+        }
+        for (out_dir, phase, workers) in runs {
+            permit["out_dir"] = json!(out_dir);
+            permit["phase"] = json!(phase);
+            permit["workers"] = json!(workers);
+            let name = format!("{out_dir}.permit.json");
+            fs::write(folder.join(name), canonical(&permit)).unwrap();
+        }
+    }
+}
+
+/// Writes the files for the rehearsal in `tools/cube_v1/SURVEY_RUNBOOK.md`. It
+/// is no test, and it plays nothing.
+#[test]
+#[ignore = "writes into the new folder CUBE_SURVEY_V2_REHEARSAL_DIR"]
+fn cube_survey_v2_rehearsal_files() {
+    let folder = std::env::var_os("CUBE_SURVEY_V2_REHEARSAL_DIR")
+        .expect("the variable CUBE_SURVEY_V2_REHEARSAL_DIR is not set");
+    fs::create_dir(&folder).unwrap();
+    write_chain(&flat_v9_policy(), Path::new(&folder));
+}
+
+/// The rows of a JSON Lines file.
+fn rows(bytes: &[u8]) -> Vec<Value> {
+    bytes
+        .split(|byte| *byte == b'\n')
+        .filter(|row| !row.is_empty())
+        .map(|row| serde_json::from_slice(row).unwrap())
+        .collect()
+}
+
+/// Everything that a survey runs, with the real program: the screens, the
+/// repeats, and one final run on the width of the fastest screen.
+#[test]
+fn issue1342_survey_rehearsal_plays_the_whole_chain() {
+    let base = flat_v9_policy();
+    let program = Program::real(&base).unwrap();
+    let folder = TempTestDir::new_v1("cube-survey-chain");
+    write_chain(&base, &folder);
+    let run = |name: &str| {
+        let permit = folder.join(format!("{name}.permit.json"));
+        let sha256 = sha(&fs::read(&permit).unwrap());
+        execute(&program, &permit, &sha256).unwrap_or_else(|error| panic!("{name}: {error}"));
+        folder.join(name)
+    };
+    let read = |run: &Path, name: &str| fs::read(run.join(name)).unwrap();
+
+    let rules = draft_rules();
+    let widths = widths(&rules);
+    let screens: Vec<PathBuf> = widths
+        .iter()
+        .map(|workers| run(&format!("screen/w{workers}")))
+        .collect();
+    let first = &screens[0];
+    for name in INPUT_ONLY {
+        let bytes = read(first, name);
+        for screen in &screens[1..] {
+            assert!(read(screen, name) == bytes, "{name}: {}", screen.display());
+        }
+    }
+    for repeat in 1..=rules["repeats"].as_u64().unwrap() {
+        let repeat = run(&format!("screen/r{repeat}"));
+        for name in INPUT_ONLY {
+            let mut due = read(first, name);
+            // The rows of index 0. `start_checks.json` is the same as a whole.
+            if name.ends_with(".jsonl") {
+                let mut rows = rows(&due);
+                rows.retain(|row| row["index"] == 0);
+                let rows: Vec<Vec<u8>> = rows.iter().map(canonical).collect();
+                due = rows.join(&b'\n');
+            }
+            assert!(read(&repeat, name) == due, "{name}: {}", repeat.display());
+        }
+    }
+    // Section 8.2: the lower width, if two screens took equally long.
+    let elapsed = |run: &Path| read_json(&run.join("timing.json"))["elapsed_ns"].as_u64();
+    let fastest = widths
+        .iter()
+        .zip(&screens)
+        .min_by_key(|(_, screen)| elapsed(screen))
+        .unwrap();
+    let last = run(&format!("final/w{}", fastest.0));
+
+    let mut games = rows(&read(first, "games.jsonl"));
+    games.extend(rows(&read(&last, "games.jsonl")));
+    let classes: Vec<String> = games
+        .iter()
+        .map(|game| format!("{} {} {}", game["seed"], game["class"], game["counters"]))
+        .collect();
+    let count = |class: &str| games.iter().filter(|game| game["class"] == class).count();
+    assert_eq!(count("broken_check"), 0, "{classes:#?}");
+    // Some games reach a limit, and some end before it.
+    let limit = count("terminal_limit");
+    assert!((1..games.len()).contains(&limit), "{classes:#?}");
+}
+
+/// The files of one run by their paths: its inputs, its folder and what the
+/// launcher adds.
+fn files_of_run(folder: &Path) -> BTreeMap<String, Vec<u8>> {
+    let mut files = BTreeMap::new();
+    for place in ["", "run/"] {
+        // A folder that is not there has no files.
+        for entry in fs::read_dir(folder.join(place)).into_iter().flatten() {
+            let path = entry.unwrap().path();
+            if path.is_file() {
+                let name = path.file_name().unwrap().to_str().unwrap();
+                files.insert(format!("{place}{name}"), fs::read(&path).unwrap());
+            }
+        }
+    }
+    files
+}
+
+/// Changes every row of one file. A row that is not canonical stays as it is.
+fn edit_rows(files: &mut BTreeMap<String, Vec<u8>>, name: &str, edit: impl Fn(&mut Value)) {
+    let Some(bytes) = files.get_mut(&format!("run/{name}")) else {
+        return;
+    };
+    let rows: Vec<Vec<u8>> = bytes
+        .split(|byte| *byte == b'\n')
+        .map(|row| {
+            let mut value: Value = serde_json::from_slice(row).unwrap_or_default();
+            if canonical(&value) != row {
+                return row.to_vec();
+            }
+            edit(&mut value);
+            canonical(&value)
+        })
+        .collect();
+    *bytes = rows.join(&b'\n');
+}
+
+/// The files without what two runs may differ in: the time, the digest of the
+/// executable, and what `finished.json` says about files that hold one of them.
+/// The scores use the system's own `tanh`, and the sample is from Linux. So
+/// other systems leave out the scores too.
+fn settled(mut files: BTreeMap<String, Vec<u8>>) -> BTreeMap<String, Vec<u8>> {
+    let mut free = vec![
+        ("started.json", vec!["executable_sha256"]),
+        ("timing.json", vec!["elapsed_ns"]),
+    ];
+    if !cfg!(target_os = "linux") {
+        let scores = vec!["logit_bits", "value_bits", "policy_choice"];
+        free.push(("ledger.jsonl", scores));
+        free.push(("games.jsonl", vec!["ledger_sha256"]));
+    }
+    let clear = |row: &mut Value, keys: &[&str]| {
+        for key in keys {
+            if let Some(value) = row.get_mut(key) {
+                *value = Value::Null;
+            }
+        }
+    };
+    for (name, keys) in &free {
+        edit_rows(&mut files, name, |row| clear(row, keys));
+    }
+    edit_rows(&mut files, "finished.json", |finished| {
+        for row in finished["files"].as_array_mut().into_iter().flatten() {
+            if free.iter().any(|(name, _)| row["name"] == *name) {
+                clear(row, &["bytes", "sha256"]);
+            }
+        }
+    });
+    files
+}
+
+/// Prints files so that they can be taken from the log of a hosted job. What
+/// follows the marks is one base64 text: the gzip of a JSON object with the
+/// content of every path.
+fn print_files(files: &BTreeMap<String, Vec<u8>>) {
+    let texts: BTreeMap<&String, &str> = files
+        .iter()
+        .map(|(name, bytes)| (name, std::str::from_utf8(bytes).unwrap()))
+        .collect();
+    let mut gzip = GzEncoder::new(Vec::new(), Compression::best());
+    gzip.write_all(&canonical(&json!(texts))).unwrap();
+    let text = STANDARD.encode(gzip.finish().unwrap());
+    for line in text.as_bytes().chunks(1000) {
+        println!("survey_run_v1:{}", std::str::from_utf8(line).unwrap());
+    }
+}
+
+/// The committed run is a final one, which the reader can judge alone. Its small
+/// limits keep it small.
+#[test]
+fn issue1342_survey_rehearsal_remakes_the_committed_run() {
+    let base = flat_v9_policy();
+    let count = draft_rules()["final_count"].as_u64().unwrap();
+    let mut kit = Kit::playable(&base, 4000, count, SAMPLE_LIMITS);
+    kit.permit["phase"] = json!("final");
+    kit.permit["workers"] = json!(2);
+    let case = kit.write(&unchanged);
+    let program = Program::real(&base).unwrap();
+    execute(&program, &case.permit, &case.sha256).unwrap();
+    // The launcher's own log would hold times. This one has no line break, which
+    // a checkout could change.
+    let log = b"Made by a test, without the launcher.";
+    let exit = json!({
+        "schema": "cube_survey_exit/v1",
+        "permit_sha256": case.sha256,
+        "exit_code": 0,
+        "log_sha256": sha(log),
+    });
+    fs::write(case.folder.join("run.log"), log).unwrap();
+    fs::write(case.folder.join("run.exit.json"), canonical(&exit)).unwrap();
+
+    let own = files_of_run(&case.folder);
+    let sizes: Vec<(&String, usize)> = own.iter().map(|(name, file)| (name, file.len())).collect();
+    let size: usize = sizes.iter().map(|(_, size)| size).sum();
+    assert!(size <= 1_000_000, "{size} bytes: {sizes:#?}");
+    let committed = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join(SAMPLE_RUN);
+    let given = settled(files_of_run(&committed));
+    let due = settled(own.clone());
+    let names: BTreeSet<&String> = given.keys().chain(due.keys()).collect();
+    let differ: Vec<&String> = names
+        .into_iter()
+        .filter(|name| given.get(*name) != due.get(*name))
+        .collect();
+    if !differ.is_empty() {
+        print_files(&own);
+        panic!(
+            "{SAMPLE_RUN} differs in {differ:?}. If that is meant, replace the whole folder \
+             by the files that a Linux job printed above (see `print_files`)"
+        );
+    }
+}
+
+/// The launcher and the runbook name the two ignored entries. If one of them had
+/// another name, no test would match and the program would still pass.
+#[test]
+fn issue1342_survey_rehearsal_tools_name_the_real_entries() {
+    let here = module_path!().split_once("::").unwrap().1;
+    let parent = here.strip_suffix("rehearsal").unwrap();
+    let launcher = [
+        format!("\"{parent}run::cube_survey_v2_run\""),
+        "\"CUBE_SURVEY_V2_PERMIT\"".to_owned(),
+        "\"CUBE_SURVEY_V2_PERMIT_SHA256\"".to_owned(),
+    ];
+    let runbook = [
+        format!("{here}::cube_survey_v2_rehearsal_files"),
+        "CUBE_SURVEY_V2_REHEARSAL_DIR".to_owned(),
+        "tools/cube_v1/survey_launch.py".to_owned(),
+    ];
+    for (file, names) in [
+        ("survey_launch.py", launcher),
+        ("SURVEY_RUNBOOK.md", runbook),
+    ] {
+        let text = String::from_utf8(repo_file(&format!("tools/cube_v1/{file}"))).unwrap();
+        for name in names {
+            assert!(text.contains(&name), "{file} does not name {name}");
+        }
     }
 }

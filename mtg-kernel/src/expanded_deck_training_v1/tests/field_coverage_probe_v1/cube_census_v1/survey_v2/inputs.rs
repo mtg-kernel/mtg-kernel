@@ -12,7 +12,6 @@
 
 use super::run::{measure, Folder};
 use super::*;
-use crate::cube_seed_guard_v1::AdmittedSeed;
 use serde::de::DeserializeOwned;
 
 const REAL_LIST: &[u8] = include_bytes!(concat!(
@@ -911,7 +910,7 @@ pub(super) fn own_files(path: &Path) -> (Vec<u8>, Vec<u8>) {
 }
 
 mod tests {
-    use super::super::rehearsal::{names_in, program, read_json, Case, Kit};
+    use super::super::rehearsal::{names_in, program, read_json, unchanged, Case, Kit};
     use super::*;
 
     const SAMPLE: &str = "tools/cube_v1/tests/fixtures/survey_deal_v1";
@@ -924,8 +923,6 @@ mod tests {
     ) -> Result<Played, String> {
         panic!("game {} was played", game.index)
     }
-
-    fn untouched(_: &str, _: &mut Vec<u8>) {}
 
     /// What the program says when it refuses this case. It made no deck, no run
     /// folder and so no game.
@@ -1048,10 +1045,10 @@ mod tests {
         let base = flat_v9_policy();
         let program = program(&base, &no_game);
         let kit = Kit::sample(&base);
-        let names = names_in(&kit.write(&untouched).folder);
+        let names = names_in(&kit.write(&unchanged).folder);
         assert_eq!(names.len(), 9);
         for name in names {
-            let case = kit.write(&untouched);
+            let case = kit.write(&unchanged);
             let path = case.folder.join(&name);
             let mut bytes = fs::read(&path).unwrap();
             *bytes.last_mut().unwrap() ^= 1;
@@ -1068,7 +1065,7 @@ mod tests {
         let kit = Kit::sample(&base);
         // Untouched, the sample passes every format. The first thing that this
         // build cannot accept is its invented card database.
-        let sample = kit.write(&untouched);
+        let sample = kit.write(&unchanged);
         assert!(refusal(&program, &sample).starts_with("the card database "));
 
         for (file, holder) in [
@@ -1305,7 +1302,7 @@ mod tests {
         ] {
             let digest = sha(&kit.files[name]);
             kit.deal["reference_card_ids"] = json!({"path": name, "sha256": digest});
-            let refusal = refusal(&program, &kit.write(&untouched));
+            let refusal = refusal(&program, &kit.write(&unchanged));
             assert!(refusal.starts_with(says), "{refusal}");
         }
     }
@@ -1376,9 +1373,9 @@ mod tests {
         let mut program = program(&base, &no_game);
         let mut kit = Kit::made_up(&base, 1000, 4);
         program.lock = CubeSeedLockV1::for_test(1004, &[]);
-        assert_eq!(accepted(&program, &kit.write(&untouched)).len(), 4);
+        assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 4);
         program.lock = CubeSeedLockV1::for_test(1003, &[]);
-        refusal(&program, &kit.write(&untouched));
+        refusal(&program, &kit.write(&unchanged));
         // The lock comes before the first row of the deck file.
         let edit = at("decks.jsonl", "/0/index", None);
         let refused = refusal(&program, &kit.write(&*edit));
@@ -1392,7 +1389,7 @@ mod tests {
         kit.permit["approvals"] = json!([approval("made up")]);
         kit.permit["source_commit"] = json!("0".repeat(40));
         kit.permit["executable_sha256"] = json!(measure(&program.executable).unwrap().1);
-        assert_eq!(accepted(&program, &kit.write(&untouched)).len(), 4);
+        assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 4);
         for (file, place, new) in [
             ("deal.json", "/approvals", json!([])),
             ("permit.json", "/approvals", json!([])),
@@ -1406,23 +1403,23 @@ mod tests {
             );
         }
         program.hosted = true;
-        let refused = refusal(&program, &kit.write(&untouched));
+        let refused = refusal(&program, &kit.write(&unchanged));
         assert!(refused.contains("GITHUB_ACTIONS"), "{refused}");
         program.hosted = false;
         program.lock = CubeSeedLockV1::for_test(1001, &[]);
-        refusal(&program, &kit.write(&untouched));
+        refusal(&program, &kit.write(&unchanged));
         program.lock = CubeSeedLockV1::for_test(1000, &[(1003, 1003)]);
-        refusal(&program, &kit.write(&untouched));
+        refusal(&program, &kit.write(&unchanged));
 
         program.lock = CubeSeedLockV1::for_test(1000, &[]);
         kit.deal["purpose"] = json!("confirmation");
         for phase in ["screen", "repeat"] {
             kit.permit["phase"] = json!(phase);
-            let refusal = refusal(&program, &kit.write(&untouched));
+            let refusal = refusal(&program, &kit.write(&unchanged));
             assert_eq!(refusal, "a confirmation is always final");
         }
         kit.permit["phase"] = json!("final");
-        assert_eq!(accepted(&program, &kit.write(&untouched)).len(), 4);
+        assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 4);
     }
 
     #[test]
@@ -1439,9 +1436,9 @@ mod tests {
             let other = (name.clone(), "another group".to_owned());
             program.real_rows.insert(other);
         }
-        assert_eq!(accepted(&program, &kit.write(&untouched)).len(), 1);
+        assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 1);
         program.real_rows.insert(rows[half].clone());
-        let refused = refusal(&program, &kit.write(&untouched));
+        let refused = refusal(&program, &kit.write(&unchanged));
         assert!(refused.starts_with("a rehearsal never uses "), "{refused}");
     }
 
@@ -1486,7 +1483,7 @@ mod tests {
         let refused = refusal(&program, &kit.write(&*two_workers));
         assert_eq!(refused, "a repeat has exactly one worker");
 
-        let case = kit.write(&untouched);
+        let case = kit.write(&unchanged);
         fs::create_dir(&case.run).unwrap();
         fs::write(case.run.join("kept"), b"old").unwrap();
         let refused = execute(&program, &case.permit, &case.sha256).unwrap_err();
@@ -1545,7 +1542,7 @@ mod tests {
             .map(|(card, _)| &card["name"])
             .collect();
         kit.files.insert("removals.json", canonical(&json!(lands)));
-        let case = kit.write(&untouched);
+        let case = kit.write(&unchanged);
         let refused = execute(&program, &case.permit, &case.sha256).unwrap_err();
         assert!(refused.contains("no colour pair has enough"), "{refused}");
         assert_eq!(names_in(&case.run), ["started.json"]);
@@ -1646,7 +1643,7 @@ mod tests {
         kit.permit["executable_sha256"] = json!(executable);
         let ids = sha(&kit.files["ids.json"]);
         kit.deal["reference_card_ids"] = json!({"path": "ids.json", "sha256": ids});
-        let case = kit.write(&untouched);
+        let case = kit.write(&unchanged);
         let games = accepted(&program, &case);
         assert_eq!(program.dealt.get(), 4);
 
@@ -1694,7 +1691,7 @@ mod tests {
 
         // A repeat checks the same deal and gets only its first game.
         kit.permit["phase"] = json!("repeat");
-        let case = kit.write(&untouched);
+        let case = kit.write(&unchanged);
         let games = accepted(&program, &case);
         assert_eq!(games.len(), 1);
         assert_eq!(games[0].index, 0);

@@ -12,7 +12,7 @@ mod stop_row;
 
 use super::super::super::uniform_selector_tests::flat_v9_policy;
 use super::*;
-use crate::cube_seed_guard_v1::{CubeSeedLockV1, CUBE_SEED_LOCK_V1};
+use crate::cube_seed_guard_v1::CubeSeedLockV1;
 use std::cell::Cell;
 
 /// A game that passed every start check.

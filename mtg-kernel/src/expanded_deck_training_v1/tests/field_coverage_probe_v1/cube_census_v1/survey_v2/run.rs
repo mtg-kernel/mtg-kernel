@@ -445,7 +445,7 @@ fn cube_survey_v2_run() {
 }
 
 mod tests {
-    use super::super::rehearsal::{names_in, program, read_json, Case, Kit};
+    use super::super::rehearsal::{names_in, program, read_json, unchanged, Case, Kit};
     use super::*;
     use crate::test_temp_dir_v1::TempTestDir;
     use std::time::Duration;
@@ -508,7 +508,7 @@ mod tests {
     fn case_with(base: &FrozenPlayPolicyV1, workers: u64) -> Case {
         let mut kit = Kit::made_up(base, 1000, GAMES);
         kit.permit["workers"] = json!(workers);
-        kit.write(&|_, _| {})
+        kit.write(&unchanged)
     }
 
     fn run(base: &FrozenPlayPolicyV1, case: &Case, play: &Play<'_>) -> Result<(), String> {
@@ -582,7 +582,7 @@ mod tests {
         let base = flat_v9_policy();
         let mut kit = Kit::made_up(&base, 1000, GAMES);
         kit.permit["phase"] = json!("repeat");
-        let case = kit.write(&|_, _| {});
+        let case = kit.write(&unchanged);
         run(&base, &case, &stand_in).unwrap();
         assert_eq!(names_in(&case.run), FINISHED);
         for (name, rows) in [
