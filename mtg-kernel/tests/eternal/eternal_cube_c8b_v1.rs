@@ -3509,3 +3509,49 @@ fn cube_copies_prototyped_golem_phases_in_prototyped() {
         }
     }
 }
+
+/// Myr Enforcer is the opponent's Curie through Assimilation Aegis and has hit
+/// the opponent. While her draw waits, Disenchant destroys the Aegis and the
+/// Enforcer returns to its owner's hand, in either order. The draw counts the
+/// base power it left with: 4 as the Enforcer, 1 as Curie.
+#[test]
+fn cube_copies_curies_waiting_draw_counts_the_power_her_creature_left_with() {
+    for actor in [P0, P1] {
+        for aegis_first in [true, false] {
+            let mut state = main_phase_of(actor);
+            let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+            let curie = "Curie, Emergent Intelligence";
+            let curie = put(&mut state, actor.opponent(), curie, Zone::Battlefield);
+            let aegis = aegis_exiling(&mut state, actor, curie);
+            equip_aegis(&mut state, actor, aegis, enforcer, curie);
+            pass_until(&mut state, |s| s.step == Step::DeclareAttackers);
+            act(&mut state, Action::DeclareAttackers(vec![enforcer]));
+            pass_until(&mut state, |s| {
+                s.stack.last().is_some_and(|item| item.source == enforcer)
+            });
+            assert_eq!(state.priority_player, actor);
+            live_and_reloaded(state, |state| {
+                let leave = |state: &mut GameState, object: ObjectId, spell: &str| {
+                    let spell = put(state, actor, spell, Zone::Hand);
+                    pool(state, actor, &[ManaColor::W, ManaColor::U], 1);
+                    cast(state, spell, &[Target::Object(object)]);
+                    pass_until(state, |s| zone(s, object) != Zone::Battlefield);
+                    assert_eq!(state.stack.len(), 1, "Curie's draw still waits");
+                };
+                if aegis_first {
+                    leave(state, aegis, "Disenchant");
+                    assert_eq!(state.objects.get(enforcer).card_def, id("Myr Enforcer"));
+                    leave(state, enforcer, "Echoing Truth");
+                } else {
+                    leave(state, enforcer, "Echoing Truth");
+                    leave(state, aegis, "Disenchant");
+                }
+                assert_eq!(zone(state, enforcer), Zone::Hand);
+                let hand = state.players[actor.index()].hand.len();
+                settled(state);
+                let drawn = state.players[actor.index()].hand.len() - hand;
+                assert_eq!(drawn, if aegis_first { 4 } else { 1 }, "{actor:?}");
+            });
+        }
+    }
+}

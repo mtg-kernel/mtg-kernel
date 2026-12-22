@@ -124,21 +124,38 @@ pub(crate) struct DepartureV1 {
     pub(crate) power: u32,
 }
 
+/// Whether the draw from the combat damage at `combat_at` has counted its
+/// cards.
+fn counted(state: &GameState, combat_at: usize) -> bool {
+    state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::EternalOwnedDrawV1])
+        .any(|(_, event)| {
+            matches!(event, CommittedEvent::EternalOwnedDrawV1 { journal }
+                if matches!(**journal, JournalV1::CurieDrawCount { combat_at: counted, .. }
+                    if counted == combat_at))
+        })
+}
+
+/// The base power `object` leaves the battlefield with, for its draw from
+/// combat damage. A draw that has not counted yet needs it even if `object` is
+/// no longer Curie, because a copy effect ended or a newer one covers her.
 pub(crate) fn departure(state: &GameState, object: ObjectId) -> Option<DepartureV1> {
     let live = state.objects.try_get(object)?;
-    if live.zone != Zone::Battlefield || !curie(state, object) {
+    if live.zone != Zone::Battlefield {
         return None;
     }
     let original_combat = state
         .engine
         .event_history
-        .scan_for_v1(&[EventKindV1::EternalOwnedDrawV1])
-        .iter()
-        .any(|event| {
+        .of_kinds_v2(&[EventKindV1::EternalOwnedDrawV1])
+        .any(|(_, event)| {
             matches!(event, CommittedEvent::EternalOwnedDrawV1 { journal }
                 if matches!(**journal, JournalV1::CurieCombat { combat_at, source }
                     if source.source == object && source.zone_change_count == live.zone_change_count
-                        && combat_source(state, combat_at) == Some(source)))
+                        && combat_source(state, combat_at) == Some(source)
+                        && (curie(state, object) || !counted(state, combat_at))))
         });
     original_combat.then(|| DepartureV1 {
         source: AbilitySourceContractV4::capture(state, object),
