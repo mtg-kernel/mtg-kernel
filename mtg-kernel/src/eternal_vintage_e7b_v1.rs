@@ -45,6 +45,7 @@ use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, ExecCtx, LibraryCardFilter,
     LibrarySearchDestinationV1, ObjectRef, PlayerRef, TargetRef,
 };
+use crate::engine::SpellSlotMenuV1;
 use crate::eternal_cards_v1::e3::{E3ChoiceKindV1, E3ChoiceV1};
 use crate::eternal_cards_v1::EternalOpV1;
 use crate::event::{self, CommittedEvent, ProposedEvent};
@@ -2219,7 +2220,9 @@ fn empower(state: &mut GameState, token: ObjectId, amount: u8) {
 
 /// Commandeer: offers a new target for slot `slot` of the spell
 /// `spell`, after `chosen` for the earlier slots. The current target stays
-/// a candidate while it is still legal, so keeping it is a choice too.
+/// a candidate while it is still legal, so keeping it is a choice too. If it
+/// is illegal or has come back as a new object, the player may finish instead,
+/// which keeps this target and the later ones.
 fn stage_retarget_slot(
     state: &mut GameState,
     continuation: &mut EffectContinuation,
@@ -2228,13 +2231,14 @@ fn stage_retarget_slot(
     chosen: Vec<Target>,
     path: Vec<u16>,
 ) -> Result<bool, String> {
-    let Some(candidates) = crate::engine::spell_slot_retarget_candidates_v1(state, spell, &chosen)
-    else {
-        // The spell left the stack or has no more slots.
-        if !chosen.is_empty() {
-            crate::engine::retarget_spell_targets_v1(state, spell, &chosen)?;
+    let (candidates, min) = match crate::engine::spell_slot_menu_v1(state, spell, &chosen) {
+        Some(SpellSlotMenuV1::Keep(current)) => (vec![current], 1),
+        Some(SpellSlotMenuV1::Choose { legal, may_finish }) => (legal, u16::from(!may_finish)),
+        None => {
+            // The spell left the stack or has no more slots.
+            retarget_answered_slots(state, spell, &chosen)?;
+            return Ok(false);
         }
-        return Ok(false);
     };
     let bindings = candidates
         .iter()
@@ -2255,7 +2259,7 @@ fn stage_retarget_slot(
             player: continuation.ctx.controller,
             candidates,
             bindings,
-            min: 1,
+            min,
             max: 1,
             ordered: false,
             path,
@@ -2263,6 +2267,29 @@ fn stage_retarget_slot(
         },
     );
     Ok(true)
+}
+
+/// Commandeer: applies the answers `chosen` for the first slots of `spell`.
+/// The other slots keep their targets. A save has only the target of an earlier
+/// answer, so its menu, which can't change in between, tells whether the player
+/// chose it or it stayed because no target was legal.
+fn retarget_answered_slots(
+    state: &mut GameState,
+    spell: StackItemId,
+    chosen: &[Target],
+) -> Result<(), String> {
+    if chosen.is_empty() {
+        return Ok(());
+    }
+    let choices = chosen
+        .iter()
+        .enumerate()
+        .map(|(slot, &target)| {
+            let menu = crate::engine::spell_slot_menu_v1(state, spell, &chosen[..slot]);
+            matches!(menu, Some(SpellSlotMenuV1::Choose { .. })).then_some(target)
+        })
+        .collect::<Vec<_>>();
+    crate::engine::retarget_spell_targets_v1(state, spell, &choices)
 }
 
 /// Applies an answered choice of this module.
@@ -2381,7 +2408,8 @@ pub(crate) fn finish_selection(
             chosen: earlier,
         } => {
             let Some(&target) = selected.first() else {
-                return Err("Commandeer's new target is missing".into());
+                retarget_answered_slots(state, *spell, earlier)?;
+                return Ok(false);
             };
             let mut so_far = earlier.clone();
             so_far.push(target);
