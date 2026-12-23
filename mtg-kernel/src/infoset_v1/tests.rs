@@ -8,6 +8,9 @@ use crate::rl_session::{FastActorDecisionV1, FastActorResponseV1, FastActorSessi
 use crate::runtime_decks::runtime_deck_by_id;
 use crate::state::SplitMix64;
 
+#[cfg(feature = "eternal-fixtures")]
+mod row_order_probe;
+
 /// Writes `value` to `W1_DUMP_DIR/<name>.json` when that variable is set
 /// (diagnostics for failing harness cases).
 pub(crate) fn dump(name: &str, value: &impl serde::Serialize) {
