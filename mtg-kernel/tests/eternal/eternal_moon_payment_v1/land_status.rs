@@ -318,6 +318,18 @@ fn animated_passage(actor: PlayerId) -> (GameState, ObjectId) {
 fn animated_passage_with(
     actor: PlayerId,
     option: u16,
+    chosen: (Subtype, ManaColor),
+) -> (GameState, ObjectId) {
+    let (mut state, passage) = played_passage(actor, option, chosen);
+    animate_with_cub(&mut state, actor, passage);
+    to_next_own_main(&mut state, actor);
+    (state, passage)
+}
+
+/// `actor` just played that Passage and paid 2 life.
+fn played_passage(
+    actor: PlayerId,
+    option: u16,
     (chosen, color): (Subtype, ManaColor),
 ) -> (GameState, ObjectId) {
     let mut state = game(actor);
@@ -337,8 +349,6 @@ fn animated_passage_with(
     }
     settled(&mut state);
     check_land(&mut state, passage, &[chosen], &[color], "as it entered");
-    animate_with_cub(&mut state, actor, passage);
-    to_next_own_main(&mut state, actor);
     (state, passage)
 }
 
@@ -3772,9 +3782,11 @@ fn issue1519_eternal_and_popular_vehicles_that_drop_a_set_type_leave_as_before()
             }
         }
 
-        // Its own choice sets the type, with or without Blood Moon.
+        // Its own choice sets the type, with or without Blood Moon. Life animates it,
+        // because a land that Badgermole Cub animated comes back when it dies.
         for moon in [false, true] {
-            let (mut state, passage) = animated_passage(actor);
+            let (mut state, passage) = played_passage(actor, 1, (Subtype::Island, ManaColor::U));
+            cast_life(&mut state, actor);
             if moon {
                 cast_setter(&mut state, actor, MOON);
             }
