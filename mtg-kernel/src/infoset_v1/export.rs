@@ -947,17 +947,10 @@ fn live_ornament_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, O
 
 /// A waiting Arcane Denial is checked against its last history row, and both
 /// name its target. The target may have left since. The waiting spell already
-/// shows everything these links show. If the viewer didn't follow the card when
-/// the row was written, there is no link. It was back in a hidden hand, and a
-/// link would show whether that card or an equal one was cast from there.
-fn live_denial_markers_v1<'a>(
-    state: &'a GameState,
-    projection: &'a ProjectionV1,
-) -> impl Iterator<Item = (usize, ObjectId)> + 'a {
+/// shows everything these links show.
+fn live_denial_markers_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
     use crate::eternal_cards_v1::owned_draws_v1::denial::target_rows;
-    waiting_rows_v1(state)
-        .flat_map(|row| target_rows(state, row))
-        .filter(|&(at, id)| projection.tracked_across(id, at))
+    waiting_rows_v1(state).flat_map(|row| target_rows(state, row))
 }
 
 /// A waiting trigger of the monarch or the initiative names both its source and
@@ -2597,7 +2590,7 @@ fn export_versioned(
     let mut waiting_markers = live_storm_markers_v1(state, &projection)?;
     waiting_markers.extend(live_designation_markers_v1(state));
     waiting_markers.extend(live_ornament_markers_v1(state));
-    waiting_markers.extend(live_denial_markers_v1(state, &projection));
+    waiting_markers.extend(live_denial_markers_v1(state));
     waiting_markers.extend(trigger_sources);
     let life_payments = if visibility_v2 {
         live_life_payments_v1(state, &projection)
