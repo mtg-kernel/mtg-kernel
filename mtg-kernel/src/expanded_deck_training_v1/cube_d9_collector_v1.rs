@@ -42,7 +42,7 @@
 
 use super::{
     check_net8_learner_source_v1, collect_episode_hooked_with_options_v1, ensure,
-    flat_v9_requested_v1, load_flat_v9_uncached_v1, read_pinned_shared_v1, seat,
+    flat_v9_requested_v1, load_flat_v9_uncached_v1, read_pinned_shared_v1, seat, CacheRememberV1,
     CollectEpisodeErrorV1, CollectionEpisodeOptionsV1, CollectionPlayHookV1, ExpandedDeckListV1,
     ExpandedEpisodeV1, ExpandedModelSourceV1, ExpandedSeatBehaviorV1, ExpandedTrajectoryV1,
     PauperMulliganModeV1, PauperOpeningV1,
@@ -151,7 +151,8 @@ impl M2FastSessionCollectorV1 {
             "D9 export checkpoint sha256 must be a lowercase sha256",
         )?;
         let import = read_pinned_shared_v1(&source.play_import)?;
-        let loaded = load_flat_v9_uncached_v1(source, checkpoint, &import, None)?;
+        let remember = CacheRememberV1::PolicyOnly;
+        let loaded = load_flat_v9_uncached_v1(source, checkpoint, &import, None, remember)?;
         ensure(
             loaded.transfer.is_none(),
             "a D9 export resumes only an ordinary source",

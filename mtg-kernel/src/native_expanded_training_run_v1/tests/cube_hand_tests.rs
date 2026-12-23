@@ -350,3 +350,87 @@ fn issue1342_completed_profile_verifies_and_regenerates() {
     assert!(regenerate_trajectories_v1(dir, 0, 0, &root.join("stripped"), true).is_err());
     assert!(run_native_expanded_training_v1(&run, None).is_err());
 }
+
+/// A FlatV9 run hands each committed learner on in memory: the next games and
+/// the next update load nothing, the validation of an update is a cache hit,
+/// and the readback of each published checkpoint is a full load. A run that
+/// stops and resumes after the first update writes the same checkpoints.
+#[test]
+fn flat_v9_run_loads_each_learner_once_and_reads_every_checkpoint_back() {
+    use crate::expanded_deck_training_v1::flat_v9_conversion_v1::{
+        write_flat_v9_portable_genesis_v1, FlatV9PortableGenesisRequestV1,
+        V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1,
+    };
+    use crate::expanded_deck_training_v1::loaded_source_profile_v1::{
+        counts_v1, reset_for_test_v1, LoadRoleV1,
+    };
+    use crate::native_flat_tensorizer_v9::{
+        FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9,
+    };
+    let gae = ExpandedLossSelectionV1::GaeAdvantageValueV1 {
+        gamma: 1.0,
+        lambda: 0.9,
+        entropy_coefficient: 0.0,
+        pregame_advantage: crate::expanded_deck_training_v1::PregameAdvantageV1::default(),
+    };
+    let (root, mut run) =
+        real_two_iteration_config_v1("flat-v9-once", gae, ExpandedUpdateBackendV1::Cpu);
+    let genesis = write_flat_v9_portable_genesis_v1(&FlatV9PortableGenesisRequestV1 {
+        schema: V9_PORTABLE_GENESIS_REQUEST_SCHEMA_V1.into(),
+        source: run.initial_source.clone(),
+        output_checkpoint: root.join("v9-start.json"),
+    })
+    .unwrap();
+    run.initial_source.feature_transfer =
+        crate::sideboard_play_policy_v1::FrozenPlayObservationTransferV3 {
+            expected_feature_contract_digest: FEATURE_CONTRACT_DIGEST_V9.into(),
+            expected_feature_encoding_digest: FEATURE_ENCODING_DIGEST_V9.into(),
+        };
+    run.initial_source.checkpoint =
+        Some(serde_json::from_value(genesis["checkpoint"].clone()).unwrap());
+    run.training_math = TrainingMathV1::PortableV1;
+    for iteration in &mut run.iterations {
+        for planned in &mut iteration.episodes {
+            planned.episode.flat_v9 = true;
+        }
+    }
+    run.validate_v1().unwrap();
+    let mut resumed = run.clone();
+    resumed.output_directory = run.output_directory.with_extension("resumed");
+
+    reset_for_test_v1();
+    let straight = run_native_expanded_training_v1(&run, None).unwrap();
+    let collect = counts_v1(LoadRoleV1::CollectLearner);
+    assert_eq!(
+        (collect.carried_policy_views, collect.cache_lookups),
+        (2, 0)
+    );
+    let learner = counts_v1(LoadRoleV1::UpdateLearner);
+    assert_eq!(
+        (learner.carried_state_handoffs, learner.cache_lookups),
+        (2, 0)
+    );
+    let readback = counts_v1(LoadRoleV1::UpdateReadback);
+    // Its one lookup per update is the import's; the checkpoint has none.
+    assert_eq!((readback.cache_lookups, readback.cache_kept), (2, 2));
+    assert_eq!((readback.state_served, readback.identity_served), (0, 0));
+    let validation = counts_v1(LoadRoleV1::UpdateValidation);
+    assert!(validation.identity_served >= 2);
+    assert_eq!(validation.cache_misses, 0);
+
+    run_native_expanded_training_v1(&resumed, Some(1)).unwrap();
+    let paused = run_native_expanded_training_v1(&resumed, None).unwrap();
+    for index in 0..2 {
+        let [a, b] = [&straight, &paused]
+            .map(|result| checkpoint_document_v1(&iteration_checkpoint_v1(result, index)));
+        for member in [
+            "state_sha256",
+            "adam_step",
+            "parameters",
+            "first_moments",
+            "second_moments",
+        ] {
+            assert_eq!(a[member], b[member], "iteration {index}: {member}");
+        }
+    }
+}
