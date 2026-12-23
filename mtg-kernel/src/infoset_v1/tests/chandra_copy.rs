@@ -2,9 +2,7 @@
 //! stolen, redirected or countered (#1331). Once that spell leaves the stack,
 //! an export replaces the historical references to it, and to a target that
 //! moved, with placeholders. The payload must still load and make the copy.
-//!
-//! Chandra has left too. The exporter refuses any game with a planeswalker's
-//! loyalty on the battlefield (#1552).
+//! That holds after Chandra has left and while she is still in play.
 use super::{
     copy_game, create_token, hand_card, pass_until_stack_empty, token_input, FastActorSessionV1,
     PayloadV1, EXPORT_MODES,
@@ -15,10 +13,12 @@ use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Dec
 use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
+use crate::planeswalker_v1::loyalty;
 use crate::state::{GameState, StackItem, StackTargetContractV4, Target, Zone};
 
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
+const CHANDRA: &str = "Chandra, Hope's Beacon";
 
 /// What P1 does with P0's Lightning Bolt, which targets P1.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -41,6 +41,20 @@ impl Theft {
             Theft::None | Theft::KeepsTarget | Theft::TargetsCaster => None,
         }
     }
+}
+
+/// What else has happened when the game is exported.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Since {
+    /// P0 has destroyed Chandra in response.
+    ChandraDied,
+    /// That was right after the theft, and the Blue Elemental Blast has been
+    /// exiled since.
+    BlastMoved,
+    /// P0 has destroyed her, and the countered Bolt has been exiled since.
+    BoltMoved,
+    /// Chandra is still in play.
+    ChandraStayed,
 }
 
 fn id(name: &str) -> u16 {
@@ -105,10 +119,8 @@ fn destroy_chandra(state: &mut GameState, chandra: ObjectId) -> ObjectId {
     blast
 }
 
-/// P0 has priority with Chandra's trigger on top of the stack. P0 has
-/// destroyed Chandra in response. If `blast_first`, that was right after the
-/// theft, and the Blue Elemental Blast has been exiled since.
-fn waiting(theft: Theft, countered: bool, blast_first: bool) -> (GameState, [Vec<u16>; 2]) {
+/// P0 has priority with Chandra's trigger on top of the stack.
+fn waiting(theft: Theft, countered: bool, since: Since) -> (GameState, [Vec<u16>; 2]) {
     let mut lists = [
         [
             "Chandra, Hope's Beacon",
@@ -175,7 +187,7 @@ fn waiting(theft: Theft, countered: bool, blast_first: bool) -> (GameState, [Vec
         ));
         issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(last)).unwrap();
     }
-    if blast_first {
+    if since == Since::BlastMoved {
         assert!(matches!(
             advance_until_decision(&mut state),
             Decision::CastSpellOrPass { player: P0, .. }
@@ -215,14 +227,22 @@ fn waiting(theft: Theft, countered: bool, blast_first: bool) -> (GameState, [Vec
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { player: P0, .. }
     ));
-    if !blast_first {
+    if matches!(since, Since::ChandraDied | Since::BoltMoved) {
         destroy_chandra(&mut state, chandra);
+    }
+    if since == Since::BoltMoved {
+        propose_and_commit(&mut state, ProposedEvent::zone_change(bolt, Zone::Exile));
     }
     assert!(matches!(
         advance_until_decision(&mut state),
         Decision::CastSpellOrPass { player: P0, .. }
     ));
-    assert_eq!(state.objects.get(chandra).zone, Zone::Graveyard);
+    if since == Since::ChandraStayed {
+        assert_eq!(state.objects.get(chandra).zone, Zone::Battlefield);
+        assert_eq!(loyalty(&state, chandra), Some(5));
+    } else {
+        assert_eq!(state.objects.get(chandra).zone, Zone::Graveyard);
+    }
     let exiled = theft.departed_creature().is_some();
     assert_eq!(state.objects.get(creature).zone == Zone::Exile, exiled);
     // The token has ceased to exist.
@@ -236,7 +256,12 @@ fn waiting(theft: Theft, countered: bool, blast_first: bool) -> (GameState, [Vec
     assert_eq!(saved.targets, [last]);
     assert_eq!(saved.controller, if theft == Theft::None { P0 } else { P1 });
     if countered {
-        assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+        let zone = if since == Since::BoltMoved {
+            Zone::Exile
+        } else {
+            Zone::Graveyard
+        };
+        assert_eq!(state.objects.get(bolt).zone, zone);
     } else {
         assert_eq!(saved, &state.stack[0]);
     }
@@ -340,18 +365,24 @@ fn check_copy(restored: &GameState, theft: Theft, at: &str) {
     }
 }
 
+const CASES: [(Theft, bool); 7] = [
+    (Theft::None, true),
+    (Theft::KeepsTarget, false),
+    (Theft::KeepsTarget, true),
+    (Theft::TargetsCaster, false),
+    (Theft::TargetsCaster, true),
+    (Theft::TargetsDepartedElves, true),
+    (Theft::TargetsDepartedToken, true),
+];
+
 #[test]
 fn issue1331_exports_of_a_waiting_chandra_trigger_load_and_make_the_copy() {
-    let cases = [
-        (Theft::None, true),
-        (Theft::KeepsTarget, false),
-        (Theft::KeepsTarget, true),
-        (Theft::TargetsCaster, false),
-        (Theft::TargetsCaster, true),
-        (Theft::TargetsDepartedElves, true),
-        (Theft::TargetsDepartedToken, true),
-    ];
-    check_exports(&cases, false);
+    check_exports(&CASES, Since::ChandraDied);
+}
+
+#[test]
+fn issue1331_exports_with_chandra_still_in_play_load_and_make_the_copy() {
+    check_exports(&CASES, Since::ChandraStayed);
 }
 
 /// Another spell of the same owner left the stack between the cast of the
@@ -359,17 +390,30 @@ fn issue1331_exports_of_a_waiting_chandra_trigger_load_and_make_the_copy() {
 /// placeholder too. Only its controller shows that it isn't the Bolt's.
 #[test]
 fn issue1331_an_export_tells_the_stolen_spell_from_one_that_left_first() {
-    check_exports(&[(Theft::KeepsTarget, true)], true);
+    check_exports(&[(Theft::KeepsTarget, true)], Since::BlastMoved);
 }
 
-fn check_exports(cases: &[(Theft, bool)], blast_first: bool) {
+/// The stolen Bolt has moved again since it left the stack, so its departure
+/// names a placeholder. Its controller there still shows whose spell the copy
+/// was made from.
+#[test]
+fn issue1331_an_export_finds_the_departure_of_a_stolen_spell_that_moved_again() {
+    let cases = [
+        (Theft::KeepsTarget, true),
+        (Theft::TargetsCaster, true),
+        (Theft::TargetsDepartedElves, true),
+    ];
+    check_exports(&cases, Since::BoltMoved);
+}
+
+fn check_exports(cases: &[(Theft, bool)], since: Since) {
     for &(theft, countered) in cases {
-        let (state, lists) = waiting(theft, countered, blast_first);
+        let (state, lists) = waiting(theft, countered, since);
         check_copy(&state, theft, "the original game");
         let live = FastActorSessionV1::from_v3_fixture_state(state.clone());
         for (mode, export) in EXPORT_MODES {
             for viewer in [P0, P1] {
-                let at = format!("{mode}, {viewer:?}, {theft:?}, countered {countered}");
+                let at = format!("{mode}, {viewer:?}, {theft:?}, countered {countered}, {since:?}");
                 let exported = export(&token_input(&state, viewer, &lists))
                     .unwrap_or_else(|error| panic!("{at}: {error:?}"));
                 let payload = PayloadV1::new(&exported, &live, viewer, 0)
@@ -394,7 +438,16 @@ fn check_exports(cases: &[(Theft, bool)], blast_first: bool) {
                         "{at}"
                     );
                 }
-                if blast_first {
+                if since == Since::ChandraStayed {
+                    let in_play = &restored.players[P0.index()].battlefield;
+                    let chandra = in_play
+                        .iter()
+                        .copied()
+                        .find(|&card| restored.objects.get(card).card_def == id(CHANDRA))
+                        .unwrap_or_else(|| panic!("{at}: Chandra is in play"));
+                    assert_eq!(loyalty(restored, chandra), Some(5), "{at}");
+                }
+                if matches!(since, Since::BlastMoved | Since::BoltMoved) {
                     let history = &restored.engine.event_history;
                     let cast_at = history
                         .iter()
@@ -422,9 +475,18 @@ fn check_exports(cases: &[(Theft, bool)], blast_first: bool) {
                             _ => None,
                         })
                         .unzip();
-                    // Commandeer, Blue Elemental Blast, the Bolt and
-                    // Counterspell left in this order.
-                    assert_eq!(controllers, [P1, P0, P1, P0], "{at}");
+                    // The one that has moved since is the second.
+                    let left = match (since, theft.departed_creature()) {
+                        // Commandeer, Blue Elemental Blast, the Bolt and
+                        // Counterspell.
+                        (Since::BlastMoved, _) => vec![P1, P0, P1, P0],
+                        // Commandeer, the Bolt, Counterspell and Blue
+                        // Elemental Blast.
+                        (_, None) => vec![P1, P1, P0, P0],
+                        // The same with Swords to Plowshares before the Blast.
+                        (_, Some(_)) => vec![P1, P1, P0, P0, P0],
+                    };
+                    assert_eq!(controllers, left, "{at}");
                     assert!(placeholders[1], "{at}");
                 }
                 if theft.departed_creature().is_some() {
