@@ -702,6 +702,14 @@ class ReaderTests(unittest.TestCase):
             run.permit["approvals"] = [row | dict(sha256="b" * 64)]
             self.check_runs([run], ["format"])
 
+    def test_crash_checks(self):
+        for purpose in ("crash_check", "crash_check_rehearsal"):
+            runs = self.batch(purpose=purpose)
+            for mode, some in (("screen", runs[:3]), ("survey", runs), ("confirmation", runs[3:])):
+                with self.subTest(purpose=purpose, mode=mode):
+                    obj = self.check_runs(some, ["mismatch"] * len(some), mode)
+                    self.assertEqual({r["detail"] for r in obj["reasons"]}, {"purpose of a crash check"})
+
     def test_terminal_source_names(self):
         for kind in ("terminal_limit", "terminal_halted"):
             run = synth.Run(self.root, kind, kinds=(kind,), steps=3)

@@ -28,8 +28,11 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+from typing import BinaryIO
 
 ENTRY = "expanded_deck_training_v1::tests::field_coverage_probe_v1::cube_census_v1::survey_v2::run::cube_survey_v2_run"
+# What the test binary gets, so that it starts the entry and nothing else.
+ARGUMENTS = (ENTRY, "--exact", "--ignored", "--nocapture")
 
 
 class Refused(Exception):
@@ -77,11 +80,11 @@ def check(binary: Path, permit_path: Path, sha256: str) -> Path:
     return permit_path.parent / out_dir
 
 
-def launch(program: list[str], permit_path: Path, sha256: str) -> tuple[int, Path]:
-    """Run `program` on one permit. Returns its exit code and the run folder."""
+def open_run(binary: Path, permit_path: Path, sha256: str) -> tuple[Path, BinaryIO, dict[str, str]]:
+    """The run folder, the new log and the environment of a run that may start."""
     permit_path = permit_path.absolute()
     try:
-        folder = check(Path(program[0]), permit_path, sha256)
+        folder = check(binary, permit_path, sha256)
         log_path, exit_path = Path(f"{folder}.log"), Path(f"{folder}.exit.json")
         for path in (folder, log_path, exit_path):
             if os.path.lexists(path):
@@ -93,10 +96,32 @@ def launch(program: list[str], permit_path: Path, sha256: str) -> tuple[int, Pat
     environment = {name: value for name, value in os.environ.items() if not name.startswith("MTG_")}
     environment["CUBE_SURVEY_V2_PERMIT"] = str(permit_path)
     environment["CUBE_SURVEY_V2_PERMIT_SHA256"] = sha256
+    return folder, log, environment
+
+
+def write_exit(folder: Path, sha256: str, code: int) -> int:
+    """Record how the program ended. The log is complete. Returns the recorded exit code."""
+    if code < 0:
+        # Killed by the signal -code. This is the code that a shell gives.
+        code = 128 - code
+    record = {
+        "schema": "cube_survey_exit/v1",
+        "permit_sha256": sha256,
+        "exit_code": code,
+        "log_sha256": file_sha256(Path(f"{folder}.log")),
+    }
+    with Path(f"{folder}.exit.json").open("xb") as file:
+        file.write(canonical(record))
+    return code
+
+
+def launch(program: list[str], permit_path: Path, sha256: str) -> tuple[int, Path]:
+    """Run `program` on one permit. Returns its exit code and the run folder."""
+    folder, log, environment = open_run(Path(program[0]), permit_path, sha256)
     with log:
         try:
             code = subprocess.run(
-                [*program, ENTRY, "--exact", "--ignored", "--nocapture"],
+                [*program, *ARGUMENTS],
                 stdin=subprocess.DEVNULL,
                 stdout=log,
                 stderr=subprocess.STDOUT,
@@ -105,20 +130,9 @@ def launch(program: list[str], permit_path: Path, sha256: str) -> tuple[int, Pat
             ).returncode
         except OSError as error:
             log.close()
-            log_path.unlink()
+            Path(log.name).unlink()
             raise Refused(f"the program did not start: {error}") from error
-    if code < 0:
-        # Killed by the signal -code. This is the code that a shell gives.
-        code = 128 - code
-    record = {
-        "schema": "cube_survey_exit/v1",
-        "permit_sha256": sha256,
-        "exit_code": code,
-        "log_sha256": file_sha256(log_path),
-    }
-    with exit_path.open("xb") as file:
-        file.write(canonical(record))
-    return code, folder
+    return write_exit(folder, sha256, code), folder
 
 
 def is_finished(folder: Path) -> bool:
