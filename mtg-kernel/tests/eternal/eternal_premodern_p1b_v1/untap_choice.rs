@@ -3,7 +3,8 @@
 
 use super::*;
 use mtg_kernel::effect::{
-    EffectObjectBinding, EffectTargetCandidate, EffectTargetSelectionPurpose, PendingEffectChoice,
+    EffectFrame, EffectObjectBinding, EffectTargetCandidate, EffectTargetSelectionPurpose,
+    PendingEffectChoice,
 };
 use mtg_kernel::engine::UnsupportedMechanic;
 
@@ -397,17 +398,21 @@ fn issue1827_the_choice_can_be_saved_and_answered_at_each_pick() {
     }
 }
 
-/// Models a save of an older version: the open choice of `state`, but with
-/// `lands` as the list it was asked with. What is picked already stays picked.
-fn older_save(state: &GameState, lands: &[ObjectId]) -> GameState {
-    let bindings: Vec<EffectObjectBinding> = lands
+fn bindings(state: &GameState, permanents: &[ObjectId]) -> Vec<EffectObjectBinding> {
+    permanents
         .iter()
         .map(|&object| EffectObjectBinding {
             object,
             expected_zone: Zone::Battlefield,
             expected_zone_change_count: state.objects.get(object).zone_change_count,
         })
-        .collect();
+        .collect()
+}
+
+/// Models a save of an older version: the open choice of `state`, but with
+/// `lands` as the list it was asked with. What is picked already stays picked.
+fn older_save(state: &GameState, lands: &[ObjectId]) -> GameState {
+    let bindings = bindings(state, lands);
     let mut older = state.clone();
     let pending = older.engine.pending_effect.as_mut().unwrap();
     let Some(PendingEffectChoice::SelectTargets {
@@ -497,6 +502,150 @@ fn issue1827_an_older_save_plays_on_only_with_the_same_lands() {
                 );
                 assert!(all_tapped(&asked));
             }
+        }
+    }
+}
+
+/// Chandra taps a Dryad Arbor of `player` and puts a stun counter on it.
+fn stunned_arbor(state: &mut GameState, player: PlayerId) -> ObjectId {
+    let arbor = put(state, player, "Dryad Arbor", Zone::Battlefield);
+    let chandra = put(state, player, "Chandra, Chill of Compliance", Zone::Hand);
+    pool(state, player, &[ManaColor::U, ManaColor::U], 1);
+    cast(state, chandra, &[]);
+    settled(state);
+    assert!(activatable(state, chandra, 2));
+    act(state, Action::ActivateAbility(chandra, 2));
+    settle_with(state, |_, decision| match decision {
+        // X is 1.
+        Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+        Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(arbor)),
+        other => panic!("unexpected choice: {other:?}"),
+    });
+    assert!(is_land(state, arbor) && state.objects.get(arbor).tapped);
+    assert_eq!(state.objects.get(arbor).counters.stun, 1);
+    arbor
+}
+
+/// Picks `picks` and ends the choice. The game notes the answer. The lands
+/// untap only on the way to the next decision, so a game can be saved here.
+fn answer(state: &mut GameState, picks: &[ObjectId]) {
+    for &land in picks {
+        act(state, Action::ChooseEffectTarget(Target::Object(land)));
+    }
+    act(state, Action::FinishEffectSelection);
+    // The model of an older save changes nothing but the noted lands.
+    assert_eq!(older_answer(state, picks), *state);
+}
+
+/// Models a save of an older version: the noted answer of `state`, but with
+/// `lands` as the picked lands.
+fn older_answer(state: &GameState, lands: &[ObjectId]) -> GameState {
+    let mut older = state.clone();
+    let pending = older.engine.pending_effect.as_mut().unwrap();
+    let Some(EffectFrame::UntapObjectsBatch { objects, .. }) = pending.frames.last_mut() else {
+        panic!("no noted answer");
+    };
+    *objects = bindings(state, lands);
+    reload(&older)
+}
+
+/// An older answer can hold a former land beside a real one. The game stops
+/// with the existing error and changes nothing else, whichever was picked
+/// first. A stun counter on the real land stays too. These saves are modeled.
+/// The same answer without the Elk is a real save: it untaps the land, or
+/// removes its stun counter.
+#[test]
+fn issue1827_an_older_answer_with_a_former_land_changes_nothing() {
+    for caster in [P0, P1] {
+        for stunned in [false, true] {
+            let mut state = turn_of(caster);
+            let elk = tapped_elk(&mut state, caster);
+            let arbor = stunned.then(|| stunned_arbor(&mut state, caster));
+            let (search, [a, b, c]) = search_and_islands(&mut state, caster);
+            cast_search(&mut state, search, &[a, b, c]);
+            let lands: Vec<ObjectId> = arbor.into_iter().chain([a, b, c]).collect();
+            assert_eq!(offered(&mut state, caster, search), lands);
+            let land = lands[0];
+            let stun = |state: &GameState| state.objects.get(land).counters.stun;
+            answer(&mut state, &[land]);
+
+            let halt = (UnsupportedMechanic::InvalidEffectContinuation, search);
+            for picks in [[land, elk], [elk, land]] {
+                let older = older_answer(&state, &picks);
+                let stopped = replay(&older, |state| {
+                    assert_eq!(
+                        engine::advance_until_decision(state),
+                        Decision::Halted {
+                            mechanic: halt.0,
+                            source: halt.1,
+                        }
+                    );
+                });
+                assert_eq!(tapped(&stopped, [elk, land, a, b, c]), [true; 5]);
+                assert_eq!(stun(&stopped), i16::from(stunned));
+                // The halt takes the place of the noted answer.
+                let mut expected = older;
+                expected.engine.pending_effect = None;
+                expected.engine.halted = Some(halt);
+                assert_eq!(stopped, expected);
+            }
+
+            let done = replay(&state, |state| untap(state, &[]));
+            assert_eq!(
+                tapped(&done, [elk, land, b, c]),
+                [true, stunned, true, true]
+            );
+            assert_eq!(stun(&done), 0);
+            assert_eq!(zone(&done, search), Zone::Graveyard);
+        }
+    }
+}
+
+/// Two picked Islands untap and nothing else changes, compared with the same
+/// game without a pick (modeled). No event tells in which order they untap.
+#[test]
+fn issue1827_an_ordinary_answer_untaps_just_the_picked_lands() {
+    for caster in [P0, P1] {
+        for picks in [[0, 2], [2, 0]] {
+            let mut state = turn_of(caster);
+            let (search, islands) = search_and_islands(&mut state, caster);
+            cast_search(&mut state, search, &islands);
+            assert_eq!(offered(&mut state, caster, search), islands);
+            let picks = picks.map(|pick| islands[pick]);
+            answer(&mut state, &picks);
+            assert_eq!(tapped(&state, islands), [true; 3]);
+
+            let mut expected = older_answer(&state, &[]);
+            untap(&mut expected, &[]);
+            assert_eq!(tapped(&expected, islands), [true; 3]);
+            assert_eq!(zone(&expected, search), Zone::Graveyard);
+            for land in picks {
+                expected.objects.get_mut(land).tapped = false;
+            }
+            let done = replay(&state, |state| untap(state, &[]));
+            assert_eq!(done, expected);
+        }
+    }
+}
+
+/// Only the picked lands are noted, not what else was offered. So this is also
+/// the save of an older version that had offered the Elk too, and it plays on.
+/// It does so too if an Island that wasn't picked is no longer tapped, which
+/// is set by hand.
+#[test]
+fn issue1827_an_answer_plays_on_when_the_unpicked_options_differ() {
+    for caster in [P0, P1] {
+        let mut state = turn_of(caster);
+        let elk = tapped_elk(&mut state, caster);
+        let (search, [a, b, c]) = search_and_islands(&mut state, caster);
+        cast_search(&mut state, search, &[a, b, c]);
+        assert_eq!(offered(&mut state, caster, search), [a, b, c]);
+        answer(&mut state, &[a]);
+        for b_tapped in [true, false] {
+            state.objects.get_mut(b).tapped = b_tapped;
+            let done = replay(&state, |state| untap(state, &[]));
+            assert_eq!(tapped(&done, [elk, a, b, c]), [true, false, b_tapped, true]);
+            assert_eq!(zone(&done, search), Zone::Graveyard);
         }
     }
 }
