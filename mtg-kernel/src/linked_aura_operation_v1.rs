@@ -2704,6 +2704,35 @@ pub fn validate(state: &GameState) -> Result<(), String> {
         .map(|_| ())
 }
 
+/// [`validate`] on a budget of its own that is kept, so that a replay that
+/// reached the step limit is told apart from one that ends in another game
+/// (#1837). [`validate`] refuses both alike.
+pub(crate) fn check_question_v1(state: &GameState) -> crate::graveyard_order_v1::QuestionCheckV1 {
+    use crate::graveyard_order_v1::QuestionCheckV1;
+
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return QuestionCheckV1::StepLimit;
+    }
+    if !has_pending(state) {
+        return QuestionCheckV1::Different;
+    }
+    if PREFLIGHT_CHECKPOINT.with(|current| current.get() == Some(std::ptr::from_ref(state))) {
+        return QuestionCheckV1::Genuine;
+    }
+    let mut replay = ValidationReplayV1(Some(Default::default()));
+    let marker = state.engine.linked_aura_operation_v1.damage_order;
+    let validation = marker
+        .unwrap_or(hallow_replay::Order::Expanded)
+        .with(marker, || validate_in_order(state, &mut replay));
+    if replay.exhausted() {
+        QuestionCheckV1::StepLimit
+    } else if validation.is_ok() {
+        QuestionCheckV1::Genuine
+    } else {
+        QuestionCheckV1::Different
+    }
+}
+
 fn validate_for_driver(state: &mut GameState) -> Result<Option<hallow_replay::Order>, String> {
     let mut replay = ValidationReplayV1(Some(state.engine.event_history.step_budget_v1()));
     let result = validate_in_order(state, &mut replay);

@@ -502,6 +502,51 @@ pub(crate) fn linked_placeholder(state: &GameState, item: &StackItem) -> Result<
             && item.v4.source_contract == Some(pending.source_contract)
     }))
 }
+/// A spell whose payment stopped at a question (#1837).
+pub(super) enum CastInPaymentV1<'a> {
+    /// The replay ended in exactly this game. This is the cast it pays for.
+    Genuine(&'a PendingCast),
+    /// The replay reached the step limit, so nothing was compared.
+    StepLimit,
+}
+/// The cast that `item` belongs to, if an open question interrupts its payment.
+/// The cast has left `pending_cast` then, and its receipt is not written yet.
+/// The question's original world has to hold this exact row and still have this
+/// cast pending. Last, the replay of that world has to lead to this very game.
+/// It runs on a budget of its own, so it is no charge to the driver.
+pub(super) fn cast_in_payment<'a>(
+    state: &'a GameState,
+    item: &StackItem,
+) -> Result<Option<CastInPaymentV1<'a>>, String> {
+    use crate::graveyard_order_v1::QuestionCheckV1;
+
+    let Some((original, row)) = replay_owned_spell_row_v1(state, item.source) else {
+        return Ok(None);
+    };
+    let Some(cast) = original.engine.pending_cast.as_ref().filter(|cast| {
+        row == item
+            && cast.spell == item.source
+            && item.v4.source_contract == Some(cast.source_contract)
+    }) else {
+        return Ok(None);
+    };
+    if authenticated_spell_cast_receipt(state, item)?.is_some()
+        || current_spell_cast_marker(state, item.source).is_some()
+    {
+        return Ok(None);
+    }
+    // The same order of owners as in `replay_owned_spell_row_v1`.
+    let check = if crate::graveyard_order_v1::has_saved_choice_v1(state) {
+        crate::graveyard_order_v1::check_question_v1(state)
+    } else {
+        crate::linked_aura_operation_v1::check_question_v1(state)
+    };
+    Ok(match check {
+        QuestionCheckV1::Genuine => Some(CastInPaymentV1::Genuine(cast)),
+        QuestionCheckV1::Different => None,
+        QuestionCheckV1::StepLimit => Some(CastInPaymentV1::StepLimit),
+    })
+}
 pub(crate) fn validate_state(state: &GameState) -> Result<(), String> {
     if linked_payment_input(state)?.is_some() {
         return Ok(());

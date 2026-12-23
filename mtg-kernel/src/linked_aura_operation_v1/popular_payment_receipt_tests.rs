@@ -206,9 +206,9 @@ fn issue1837_a_bargain_goes_on_from_a_save_at_each_question() {
     }
 }
 
-/// The loaded game halts, and the answer is refused, with `reason` if it is known.
-/// The refused game stays as it was.
-fn check_refused(state: &GameState, reason: Option<&str>, what: &str) {
+/// The loaded game halts, and the answer is refused because the receipt is
+/// missing. The refused game stays as it was.
+fn check_refused(state: &GameState, what: &str) {
     let decision = advance_until_decision(&mut reload(state));
     assert!(
         matches!(
@@ -222,10 +222,7 @@ fn check_refused(state: &GameState, reason: Option<&str>, what: &str) {
     );
     let mut loaded = reload(state);
     let error = step(&mut loaded, Action::ChooseEffectOption(0)).unwrap_err();
-    assert!(
-        reason.is_none_or(|reason| error.contains(reason)),
-        "{what}: {error}"
-    );
+    assert!(error.contains(LOST), "{what}: {error}");
     assert_eq!(text(&loaded), text(state), "{what}");
 }
 
@@ -235,19 +232,19 @@ fn check_refused(state: &GameState, reason: Option<&str>, what: &str) {
 #[test]
 fn issue1837_a_changed_save_of_a_bargain_is_still_refused() {
     type Edit = fn(&mut GameState, &mut GameState);
-    let edits: [(&str, Option<&str>, Edit); 4] = [
-        ("a kicked row", Some(LOST), |game, _| {
+    let edits: [(&str, Edit); 4] = [
+        ("a kicked row", |game, _| {
             game.stack.last_mut().unwrap().kicked = true;
         }),
-        ("another contract pending", Some(LOST), |_, original| {
+        ("another contract pending", |_, original| {
             let cast = original.engine.pending_cast.as_mut().unwrap();
             cast.source_contract.controller = cast.controller.opponent();
         }),
-        ("nothing pending", Some(LOST), |_, original| {
+        ("nothing pending", |_, original| {
             original.engine.pending_cast = None;
         }),
         // The row is the pending cast's row. The operation's digest decides.
-        ("another original world", None, |_, original| {
+        ("another original world", |_, original| {
             original.players[0].life += 1;
         }),
     ];
@@ -256,7 +253,7 @@ fn issue1837_a_changed_save_of_a_bargain_is_still_refused() {
         let mut game = paid.ready.clone();
         let asked = ask(&mut game, &paid, 0);
         assert_eq!(ask(&mut reload(&game), &paid, 0), asked);
-        for (what, reason, edit) in edits {
+        for (what, edit) in edits {
             let mut changed = game.clone();
             let owner = &mut changed.engine.linked_aura_operation_v1;
             let mut pending = owner.pending_meddling_mage_v1.take().unwrap();
@@ -264,7 +261,7 @@ fn issue1837_a_changed_save_of_a_bargain_is_still_refused() {
             let owner = &mut changed.engine.linked_aura_operation_v1;
             owner.pending_meddling_mage_v1 = Some(pending);
             assert_ne!(text(&changed), text(&game), "{what}");
-            check_refused(&changed, reason, what);
+            check_refused(&changed, what);
         }
 
         let mut game = reload(&game);
@@ -275,6 +272,6 @@ fn issue1837_a_changed_save_of_a_bargain_is_still_refused() {
         step(&mut clean, Action::ChooseEffectOption(0)).unwrap();
         let at = receipt_at(&game, paid.bargain).unwrap();
         game.engine.event_history.remove(at);
-        check_refused(&game, Some(LOST), "the second question without the receipt");
+        check_refused(&game, "the second question without the receipt");
     }
 }

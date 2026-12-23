@@ -5305,7 +5305,16 @@ fn validate_physical_spell_cast_origin(
         .pending_cast
         .as_ref()
         .is_some_and(|pending| pending.spell == item.source)
-        || mandatory_cast_cost_v1::linked_placeholder(state, item)?;
+        || mandatory_cast_cost_v1::linked_placeholder(state, item)?
+        || match mandatory_cast_cost_v1::cast_in_payment(state, item)? {
+            Some(mandatory_cast_cost_v1::CastInPaymentV1::Genuine(_)) => true,
+            // Only the first check of a loaded game goes on. The driver replays
+            // the same operation next, counts it and stops at the same limit.
+            Some(mandatory_cast_cost_v1::CastInPaymentV1::StepLimit) => {
+                state.restored_cast_receipts_v1.0
+            }
+            None => false,
+        };
     if is_pending_placeholder {
         if publication.is_some() {
             return Err("pending spell already has a cast identity receipt".into());
@@ -30764,6 +30773,13 @@ fn validated_stack_item_target_metadata_with_denial(
         item.kind == StackItemKind::Spell
             && item.v4.source_contract == Some(pending.source_contract)
     }) || mandatory_cast_cost_v1::linked_placeholder(state, item)?
+        // The row gets its targets after the payment. A spell that has chosen
+        // some is refused below, so that no view shows it without targets.
+        || matches!(
+            mandatory_cast_cost_v1::cast_in_payment(state, item)?,
+            Some(mandatory_cast_cost_v1::CastInPaymentV1::Genuine(cast))
+                if cast.targets_chosen.is_empty()
+        )
     {
         if item.kind != StackItemKind::Spell
             || item.inline_effect.is_some()

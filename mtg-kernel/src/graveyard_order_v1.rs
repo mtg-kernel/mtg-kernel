@@ -405,6 +405,39 @@ fn validate_pending_replay(
     Ok(())
 }
 
+/// What the replay of an open question's operation shows (#1837).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuestionCheckV1 {
+    /// It ends in exactly this game.
+    Genuine,
+    /// It is refused or ends in another game.
+    Different,
+    /// It reached the step limit, or the interval had crossed it before. Nothing
+    /// was compared, so this never says that the question is genuine.
+    StepLimit,
+}
+
+/// Replays the open question's operation for a check that only reads, on a
+/// budget of its own. `validate_pending_replay` also returns `Ok` when it
+/// crosses the bound, so the budget is asked first.
+pub(crate) fn check_question_v1(state: &GameState) -> QuestionCheckV1 {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return QuestionCheckV1::StepLimit;
+    }
+    let Some(pending) = state.engine.graveyard_order_v1.pending.as_ref() else {
+        return QuestionCheckV1::Different;
+    };
+    let mut meter = Default::default();
+    let validation = validate_pending_replay(state, pending, &mut meter);
+    if crate::step_bound_v1::budget_crossed_v1(meter).is_err() {
+        QuestionCheckV1::StepLimit
+    } else if validation.is_ok() {
+        QuestionCheckV1::Genuine
+    } else {
+        QuestionCheckV1::Different
+    }
+}
+
 fn carry_replay_budget(
     state: &mut GameState,
     budget: crate::event_history_v1::StepBudgetV1,
@@ -2357,17 +2390,17 @@ mod tests {
 
         type Edit = fn(&mut GameState, &mut GameState, [ObjectId; 2]);
         const LOST: &str = "published spell lost its cast identity receipt";
-        const REPLAY: &str = "the world is not at the decision its driver issues";
 
-        // The present world, the original one, and Foil and the Bolt.
-        let edits: [(&str, Option<usize>, Edit); 10] = [
-            ("another mode in the row", Some(0), |game, _, _| {
+        // The spell the check stops at: Foil (0) or the Bolt (1). An edit gets the
+        // present world, the original one, and both spells.
+        let edits: [(&str, usize, Edit); 10] = [
+            ("another mode in the row", 0, |game, _, _| {
                 game.stack.last_mut().unwrap().mode_chosen = 1;
             }),
-            ("a kicked row", Some(0), |game, _, _| {
+            ("a kicked row", 0, |game, _, _| {
                 game.stack.last_mut().unwrap().kicked = true;
             }),
-            ("a cast occurrence", Some(0), |game, _, [foil, _]| {
+            ("a cast occurrence", 0, |game, _, [foil, _]| {
                 let controller = game.stack.last().unwrap().controller;
                 let history = &mut game.engine.event_history;
                 let event = CommittedEvent::SpellCast {
@@ -2376,46 +2409,34 @@ mod tests {
                 };
                 history.insert(history.len(), event).unwrap();
             }),
-            (
-                "another mode in the original's row",
-                Some(0),
-                |_, original, _| {
-                    original.stack.last_mut().unwrap().mode_chosen = 1;
-                },
-            ),
-            (
-                "another spell pending",
-                Some(0),
-                |_, original, [_, bolt]| {
-                    original.engine.pending_cast.as_mut().unwrap().spell = bolt;
-                },
-            ),
-            ("another contract pending", Some(0), |_, original, _| {
+            ("another mode in the original's row", 0, |_, original, _| {
+                original.stack.last_mut().unwrap().mode_chosen = 1;
+            }),
+            ("another spell pending", 0, |_, original, [_, bolt]| {
+                original.engine.pending_cast.as_mut().unwrap().spell = bolt;
+            }),
+            ("another contract pending", 0, |_, original, _| {
                 let cast = original.engine.pending_cast.as_mut().unwrap();
                 cast.source_contract.controller = cast.controller.opponent();
             }),
-            ("nothing pending", Some(0), |_, original, _| {
+            ("nothing pending", 0, |_, original, _| {
                 original.engine.pending_cast = None;
             }),
-            (
-                "the Bolt without its receipt",
-                Some(1),
-                |game, _, [_, bolt]| {
-                    let at = receipt_at(game, bolt).unwrap();
-                    game.engine.event_history.remove(at);
-                },
-            ),
+            ("the Bolt without its receipt", 1, |game, _, [_, bolt]| {
+                let at = receipt_at(game, bolt).unwrap();
+                game.engine.event_history.remove(at);
+            }),
             // The row is the pending cast's row in these two. The replay of the
             // original world decides.
             (
                 "the original's Bolt without its receipt",
-                None,
+                0,
                 |_, original, [_, bolt]| {
                     let at = receipt_at(original, bolt).unwrap();
                     original.engine.event_history.remove(at);
                 },
             ),
-            ("another payment pending", None, |_, original, _| {
+            ("another payment pending", 0, |_, original, _| {
                 let cast = original.engine.pending_cast.as_mut().unwrap();
                 cast.cast_mode = Some(CastMode::Normal);
             }),
@@ -2428,17 +2449,13 @@ mod tests {
             assert_eq!(advance_until_decision(&mut clean), question.asked);
             step(&mut clean, answer.clone()).unwrap();
 
-            for (what, source, edit) in edits {
+            for (what, spell, edit) in edits {
                 let mut game = question.game.clone();
                 let mut pending = game.engine.graveyard_order_v1.pending.take().unwrap();
                 edit(&mut game, &mut pending.original, [foil, bolt]);
                 game.engine.graveyard_order_v1.pending = Some(pending);
                 assert_ne!(text(&game), text(&question.game), "{what}");
-                let (source, reason) = match source {
-                    Some(spell) => ([foil, bolt][spell], LOST),
-                    None => (ObjectId(0), REPLAY),
-                };
-                check_refused(&game, &answer, source, reason, what);
+                check_refused(&game, &answer, [foil, bolt][spell], LOST, what);
             }
 
             // The same world without the operation that explains it.
