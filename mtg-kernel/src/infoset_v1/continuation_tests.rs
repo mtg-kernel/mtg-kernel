@@ -552,7 +552,8 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 /// card of the given name. `PassTurn` passes until the other player's first main
 /// phase. `Aim` chooses the card of the given name wherever a spell can be aimed
 /// at it, and otherwise passes until the first main phase of the given player.
-/// Only Eternal builds have the cards for the last eight.
+/// `Room` stops where a player chooses the next room of a dungeon. Only Eternal
+/// builds have the cards for the last nine.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -568,6 +569,7 @@ pub(super) enum Next {
     Through(Option<&'static str>),
     PassTurn,
     Aim(&'static str, PlayerId),
+    Room,
 }
 
 /// Counts the turns of both players. `turn` counts rounds.
@@ -748,6 +750,20 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 resume_with(session, index).unwrap_or_else(|error| panic!("{at}: {error}"));
             }
             panic!("{at}: the next turn never came");
+        }
+        Next::Room => {
+            for _ in 0..16 {
+                let menu = session
+                    .diagnostic_current_action_semantics()
+                    .unwrap_or_else(|| panic!("{at}: {:?}", session.current_response()));
+                if matches!(menu[0], Semantic::ChooseEffectOption { .. }) {
+                    return;
+                }
+                let pass = menu.iter().position(|a| matches!(a, Semantic::Pass { .. }));
+                let index = pass.unwrap_or(menu.len() - 1) as u32;
+                resume_with(session, index).unwrap_or_else(|error| panic!("{at}: {error}"));
+            }
+            panic!("{at}: no room was offered");
         }
         Next::Aim(name, player) => {
             let id = card_id_by_name(name).unwrap();
@@ -3942,9 +3958,11 @@ mod row_hashes {
     /// Ragavan phases in while a Phantasmal Image is a copy of the other
     /// player's Ragavan. The choice between the two comes before the trigger of
     /// the same upkeep is put on the stack. That trigger is the initiative's,
-    /// and the Hunter that gave it has died.
+    /// and the Hunter that gave it has died. It resolves, and its player chooses
+    /// the next room. The game doesn't go on from there: an export doesn't keep
+    /// the source in the records of the rooms entered before.
     #[test]
-    fn issue1713_a_trigger_behind_the_legend_rule_plays_on() {
+    fn issue1713_a_trigger_behind_the_legend_rule_resolves() {
         const RAGAVAN: &str = "Ragavan, Nimble Pilferer";
         const HUNTER: &str = "Avenging Hunter";
         const GATES: &str = "Talon Gates of Madara";
@@ -4012,7 +4030,7 @@ mod row_hashes {
             float(&mut state, opponent, &RED);
             let at = format!("{me:?}");
             let known = modes(&state, &lists, &at);
-            check_exports(&state, &lists, &at, Next::Through(None), |mode, _| {
+            check_exports(&state, &lists, &at, Next::Room, |mode, _| {
                 known.iter().any(|(name, _)| *name == mode)
             });
         }
