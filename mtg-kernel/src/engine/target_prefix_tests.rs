@@ -31,7 +31,15 @@ fn a_legal_prefix_completes_like_a_fully_checked_one() {
     ] {
         let mut state = ready_state();
         put(&mut state, PlayerId::P1, "Island", Zone::Battlefield);
-        let mut targets = vec![Target::Player(PlayerId::P1)];
+        let artifact = put(
+            &mut state,
+            PlayerId::P1,
+            "Blood Fountain",
+            Zone::Battlefield,
+        );
+        let artifact = Target::Object(artifact);
+        let player = Target::Player(PlayerId::P1);
+        let mut targets = vec![player, artifact];
         for &owner in owners {
             let creature = put(&mut state, owner, "Llanowar Elves", Zone::Battlefield);
             targets.push(Target::Object(creature));
@@ -40,6 +48,22 @@ fn a_legal_prefix_completes_like_a_fully_checked_one() {
         prefixes.extend(targets.iter().map(|&first| vec![first]));
         for &first in &targets {
             prefixes.extend(targets.iter().map(|&second| vec![first, second]));
+        }
+        for (prefix, completes) in [
+            (&[][..], true),
+            (&[artifact][..], true),
+            (&[artifact, player][..], true),
+            (&[player][..], false),
+            (&[artifact, artifact][..], false),
+        ] {
+            let answer = target_prefix_can_complete_for_controller_and_source(
+                TargetSpec::ArtifactOrEnchantmentThenPlayer,
+                prefix,
+                PlayerId::P0,
+                None,
+                &state,
+            );
+            assert_eq!(answer, completes, "after {prefix:?}");
         }
         for spec in specs {
             for prefix in &prefixes {
