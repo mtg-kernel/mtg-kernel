@@ -44,6 +44,7 @@ use crate::event::{self, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
 use crate::state::{GameState, ObjectLinkV4, Target, Zone};
+use crate::step_bound_v1::DeferCrossingV1 as _;
 use crate::trigger::{TriggerCondition, TriggeredAbilityDef};
 use serde::{Deserialize, Serialize};
 use std::hash::{Hash, Hasher};
@@ -413,10 +414,8 @@ fn stage_gambit(
     Ok(false)
 }
 
-/// Whether the hand card `object` would enter as Phyrexian Metamorph with a
-/// copy menu to offer. Its owner may then choose a copy as it enters, which
-/// this noncast route does not model (the native pre-entry copy owner
-/// serves only paid Show and Tell, Reanimate and Aether Vial).
+/// Whether the hand card `object` is a Phyrexian Metamorph whose owner has
+/// something to copy.
 fn metamorph_copy_offered(state: &GameState, object: ObjectId) -> Result<bool, String> {
     if !crate::eternal_sideboard_s1b_v1::meddling_mage_entry::vial::is_physical_metamorph_in_hand(
         state, object,
@@ -430,8 +429,9 @@ fn metamorph_copy_offered(state: &GameState, object: ObjectId) -> Result<bool, S
 
 /// Reveals every chosen card, then puts the creature cards with the lowest
 /// mana value among them onto the battlefield under their owners' control,
-/// all at once. Their destinations are decided from the battlefield before
-/// any of them moves.
+/// all at once. The owner of a Phyrexian Metamorph first chooses what it
+/// copies, the active player before the other one. Then the destinations are
+/// decided from the battlefield before any of the cards moves.
 fn finish_gambit(
     state: &mut GameState,
     ctx: &ExecCtx,
@@ -461,39 +461,53 @@ fn finish_gambit(
         .map(|binding| binding.object)
         .filter(|&object| creature(state, object) && Some(mana_value(state, object)) == lowest)
         .collect::<Vec<_>>();
-    // Every destination is decided from the battlefield as it is now, before
-    // any entrant moves (Containment Priest already there exiles them).
+    // A Meddling Mage that waited in hand for its name leaves the record of its Gambit behind.
     set_gambit_entries(state, Vec::new());
-    let mut proposals = Vec::with_capacity(entrants.len());
-    let mut prepared = Vec::new();
-    for &object in &entrants {
-        let ProposedEvent::ZoneChange(mut proposal) =
-            ProposedEvent::zone_change(object, Zone::Battlefield)
-        else {
-            unreachable!("Stronghold Gambit moves chosen hand cards");
-        };
-        crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut proposal);
-        if proposal.to_zone == Zone::Battlefield {
-            // A Metamorph that would enter with something to copy needs its
-            // owner's as-enters copy choice, which this route does not model.
+    // A copy of this spell can't ask what a Metamorph copies, so the game stops.
+    if !crate::linked_aura_operation_v1::asks_copy_questions(state, ctx) {
+        for &object in &entrants {
             if metamorph_copy_offered(state, object)? {
                 halt(state, ctx.source);
                 return Ok(());
             }
-            prepared.push(live_link(state, object));
         }
-        proposals.push(ProposedEvent::ZoneChange(proposal));
     }
     for binding in &chosen {
         let owner = state.objects.get(binding.object).owner;
         // spellbench-public-reveal: Stronghold Gambit reveals every chosen card once both players have chosen.
         state.reveal_hand_card(owner.opponent(), owner, binding.object)?;
     }
-    if proposals.is_empty() {
+    if entrants.is_empty() {
         return Ok(());
     }
-    set_gambit_entries(state, prepared.clone());
-    event::propose_and_commit_batch(state, proposals);
+    let proposals = entrants
+        .iter()
+        .map(|&object| ProposedEvent::zone_change(object, Zone::Battlefield))
+        .collect();
+    let mut prepared = Vec::new();
+    event::try_propose_and_commit_decided_batch(state, proposals, |state, events| {
+        // Every destination is decided from the battlefield as it is now, before any entrant
+        // moves (Containment Priest already there exiles the creatures). The copies are chosen
+        // by then, so a Metamorph counts as what it would enter as (616.1c, 614.12).
+        for event in events {
+            let ProposedEvent::ZoneChange(change) = event else {
+                unreachable!("Stronghold Gambit moves chosen hand cards");
+            };
+            // Without its discard, a copy of Mox Diamond goes to the graveyard.
+            if change.to_zone != Zone::Battlefield {
+                continue;
+            }
+            crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, change);
+            if change.to_zone == Zone::Battlefield {
+                prepared.push(live_link(state, change.object));
+            }
+        }
+        set_gambit_entries(state, prepared.clone());
+    })
+    .defer_crossing_v1();
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return Ok(());
+    }
     // Entrants that moved leave the record; an entry still waiting in hand
     // for an as-enters choice keeps it.
     set_gambit_entries(state, prepared);
