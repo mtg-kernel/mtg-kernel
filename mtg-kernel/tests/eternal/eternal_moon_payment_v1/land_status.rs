@@ -5,6 +5,8 @@ use mtg_kernel::engine::UnsupportedMechanic;
 
 #[path = "old_saves.rs"]
 mod old_saves;
+#[path = "skipped_windows.rs"]
+mod skipped_windows;
 
 const OKO: &str = "Oko, Thief of Crowns";
 const SEAT: &str = "Seat of the Synod";
