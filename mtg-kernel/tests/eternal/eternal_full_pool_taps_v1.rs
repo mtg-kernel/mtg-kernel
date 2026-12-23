@@ -2051,6 +2051,122 @@ fn issue1683_an_island_without_room_opens_no_window_to_play_a_sacrificed_land() 
     }
 }
 
+/// The opponent's end step, with both players at 3 life. The opponent's
+/// Lightning Bolt at the player is on the stack, and they have passed. The
+/// player has tapped Gaea's Cradle. They have a Bolt too, a plain Forest and
+/// one with Utopia Sprawl for {R}. If the player taps that one, their own Bolt
+/// resolves first and wins.
+///
+/// The mana test takes the two Forests for the same: one card, one color and
+/// no cost target. It tries only the one with the lower object number. If that
+/// is the plain one and its {G} fills the pool, the other one has no room
+/// after it, and the test finds nothing (#1708).
+///
+/// Before #1683 `ActionWindowsV1` and `ActionWindowsEndStepV1` asked here, only
+/// because the first Forest had Wild Growth. It was offered without room for
+/// Wild Growth's {G}, and it was the one Forest that the test tried. That
+/// stopped the simulated game, and the mana test takes that for something to
+/// do. It never saw the {R}. Now they pass, and the player loses. Without that
+/// Forest they always passed. `HarnessV2` never asks in an end step. The engine
+/// and `EngineWindowsV1` ask, now as before. What happened before #1683 comes
+/// from reading that code, not from a run.
+#[test]
+fn issue1683_a_forest_without_room_opens_no_window_for_a_second_forests_red() {
+    for game in games() {
+        for (with_growth, sprawl_first, goblins, kept, enables, tries) in [
+            // Only the plain Forest is tried.
+            (true, false, 254, ENGINE_ONLY, false, 1),
+            (false, false, 254, ENGINE_ONLY, false, 1),
+            // The Forest with Sprawl is the one that is tried.
+            (true, true, 254, [false, true, true, true], true, 1),
+            // The plain Forest leaves room for the other one after it.
+            (false, false, 253, [false, true, true, true], true, 2),
+        ] {
+            let mut game = game.copy();
+            let player = game.player;
+            let opponent = player.opponent();
+            game.state.active_player = opponent;
+            game.state.priority_player = opponent;
+            // `pass_until` waits for the priority of `game.player`.
+            game.player = opponent;
+            game.pass_until(opponent, Step::End);
+            game.player = player;
+
+            for seat in &mut game.state.players {
+                seat.life = 3;
+            }
+            let with_growth = with_growth.then(|| {
+                let forest = game.put("Forest");
+                game.enchant(GROWTH, forest);
+                forest
+            });
+            let forests = [0; 2].map(|_| game.put("Forest"));
+            let red = forests[usize::from(!sprawl_first)];
+            let plain = forests[usize::from(sprawl_first)];
+            game.sprawl(red, R);
+            let cradle = game.put("Gaea's Cradle");
+            for _ in 0..goblins {
+                game.put("Goblin Token");
+            }
+            let bolt = game.put_for(player, "Lightning Bolt", Zone::Hand);
+            game.put_for(opponent, "Mountain", Zone::Battlefield);
+            let their_bolt = game.put_for(opponent, "Lightning Bolt", Zone::Hand);
+            game.act(Action::CastSpell(their_bolt));
+            game.act(Action::ChooseTarget(Target::Player(player)));
+            game.act(Action::Pass);
+            game.act(Action::ActivateManaAbility(cradle));
+            game.next();
+            assert_eq!(game.state.stack.len(), 1);
+            let floating = [(G, goblins)];
+            assert_eq!(game.mana(), pool(&floating));
+
+            // The same card in the same form, but not the same mana.
+            let objects = &game.state.objects;
+            assert_eq!(objects.get(plain).card_def, objects.get(red).card_def);
+            assert_eq!(plain < red, !sprawl_first);
+            check_single(&game, plain, &floating, Some(vec![(G, 1)]));
+            check_single(&game, red, &floating, Some(vec![(G, 1), (R, 1)]));
+            if let Some(forest) = with_growth {
+                assert!(forest < plain && forest < red);
+                check_single(&game, forest, &floating, None);
+            }
+            // After the plain one, the other one fits only with 253 Goblins.
+            let mut after = game.copy();
+            after.act(Action::ActivateManaAbility(plain));
+            assert_eq!(after.mana(), pool(&[(G, goblins + 1)]));
+            assert_eq!(after.taps(red).is_empty(), goblins == 254);
+
+            game.check_mana_test(enables, tries);
+            let (asked, passed) = game.windows(kept);
+            if enables {
+                continue;
+            }
+            for mut table in asked {
+                let label = table.label.clone();
+                let decision = table.act(Action::ActivateManaAbility(red));
+                let floating = pool(&[(R, 1), (G, 255)]);
+                assert_eq!(table.mana(player), floating, "{label}");
+                assert!(table.asks(&game, &decision), "{label}: {decision:?}");
+                table.act(Action::CastSpell(bolt));
+                let decision = table.act(Action::ChooseTarget(Target::Player(opponent)));
+                assert_eq!(table.mana(player), pool(&[(G, 255)]), "{label}");
+                let decision = table.pass_on(decision);
+                let winner = Some(player);
+                assert_eq!(decision, Decision::GameOver { winner }, "{label}");
+                assert_eq!(table.zone(their_bolt), Zone::Stack, "{label}");
+                assert_eq!(table.state.players[player.index()].life, 3, "{label}");
+            }
+            for (table, decision) in passed {
+                let label = &table.label;
+                let winner = Some(opponent);
+                assert_eq!(decision, Decision::GameOver { winner }, "{label}");
+                assert_eq!(table.zone(bolt), Zone::Hand, "{label}");
+                assert_eq!(table.state.players[opponent.index()].life, 3, "{label}");
+            }
+        }
+    }
+}
+
 /// What the player has beside Karmic Guide's echo.
 struct GuidesUpkeep {
     guide: ObjectId,
