@@ -6,11 +6,16 @@ use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::event::CommittedEvent;
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::{self, ManaColor};
+use mtg_kernel::priority_action_windows_v1::{mana_enables_action_v1, SeatPriorityWindowsV1};
 use mtg_kernel::rl::{legal_action_candidates_v1, ActionSemanticV1, LegalActionCandidateV1};
 use mtg_kernel::state::{
-    AbilityKindV4, AbilityUseV4, Counters, GameObject, GameState, ObjectStateV4, Step, Zone,
+    AbilityKindV4, AbilityUseV4, Counters, GameObject, GameState, ObjectStateV4, Step, Target, Zone,
 };
-use mtg_kernel::surface_v2::SurfaceDecision;
+use mtg_kernel::surface::HarnessSurfaceV1;
+use mtg_kernel::surface_v2::{
+    HarnessSurfaceV2, PriorityModeV1, SuppressionAuditMode, SuppressionReason, SurfaceAction,
+    SurfaceDecision,
+};
 
 fn ready_main1() -> GameState {
     let mut state = GameState::new_from_libraries(&[], &[], |_| String::new(), 53);
@@ -643,4 +648,362 @@ fn tinder_wall_mana_ability_sacrifices_for_exactly_two_red() {
     crate::issue_v1::step(&mut state, Action::ActivateManaAbility(tinder)).unwrap();
     assert_eq!(state.objects.get(tinder).zone, Zone::Graveyard);
     assert_eq!(state.players[0].mana_pool[ManaColor::R.pool_index()], 2);
+}
+
+/// The rules for a player's priority windows, in the order of the columns in
+/// the tests below.
+const WINDOW_RULES: [SeatPriorityWindowsV1; 4] = [
+    SeatPriorityWindowsV1::HarnessV2,
+    SeatPriorityWindowsV1::ActionWindowsEndStepV1,
+    SeatPriorityWindowsV1::ActionWindowsV1,
+    SeatPriorityWindowsV1::EngineWindowsV1,
+];
+
+/// The player's first main phase, in the engine or on a surface where both
+/// seats play by the same rule. With `reload`, the game is saved and loaded
+/// before each decision.
+struct PlotTable {
+    state: GameState,
+    surface: Option<HarnessSurfaceV2>,
+    player: PlayerId,
+    reload: bool,
+    label: String,
+}
+
+impl PlotTable {
+    /// Every seat, live and reloaded, in the engine. Each library has twenty
+    /// Islands.
+    fn all() -> impl Iterator<Item = PlotTable> {
+        [PlayerId::P0, PlayerId::P1]
+            .into_iter()
+            .flat_map(|player| [false, true].map(|reload| (player, reload)))
+            .map(|(player, reload)| {
+                let ids = vec![card_id_by_name("Island").unwrap(); 20];
+                let name = |id: u16| CARD_DEFS[usize::from(id)].name.to_string();
+                let mut state = GameState::new_from_libraries(&ids, &ids, name, 0x1618);
+                state.step = Step::Main1;
+                state.active_player = player;
+                state.priority_player = player;
+                PlotTable {
+                    state,
+                    surface: None,
+                    player,
+                    reload,
+                    label: format!("engine, {player:?}, reload {reload}"),
+                }
+            })
+    }
+
+    /// The same position under `rule`.
+    fn under(&self, rule: SeatPriorityWindowsV1) -> PlotTable {
+        let surface = if rule == SeatPriorityWindowsV1::EngineWindowsV1 {
+            HarnessSurfaceV2::new_with_priority_mode_v1(
+                PriorityModeV1::EngineWindowsV1,
+                SuppressionAuditMode::Full,
+            )
+        } else {
+            let mut surface = HarnessSurfaceV2::new();
+            surface.set_action_window_seats_v1([rule; 2]).unwrap();
+            surface
+        };
+        PlotTable {
+            surface: Some(surface),
+            label: format!("{rule:?}, {:?}, reload {}", self.player, self.reload),
+            ..self.copy()
+        }
+    }
+
+    /// The same position in the engine.
+    fn copy(&self) -> PlotTable {
+        PlotTable {
+            state: self.state.clone(),
+            surface: None,
+            player: self.player,
+            reload: self.reload,
+            label: format!("engine, {:?}, reload {}", self.player, self.reload),
+        }
+    }
+
+    fn put(&mut self, name: &str, zone: Zone) -> ObjectId {
+        put_object_for(&mut self.state, self.player, name, zone, false, false)
+    }
+
+    fn set_mana(&mut self, color: ManaColor, amount: u8) {
+        let mut pool = [0; 6];
+        pool[color.pool_index()] = amount;
+        self.state.players[self.player.index()].mana_pool = pool;
+    }
+
+    fn mana(&self) -> [u8; 6] {
+        self.state.players[self.player.index()].mana_pool
+    }
+
+    fn next(&mut self) -> Decision {
+        if self.reload {
+            let saved = serde_json::to_vec(&self.state).unwrap();
+            self.state = serde_json::from_slice(&saved).unwrap();
+        }
+        let decision = match &mut self.surface {
+            None => engine::advance_until_decision(&mut self.state),
+            Some(surface) => match surface.next_decision(&mut self.state) {
+                SurfaceDecision::Decision(decision) => decision,
+                other => panic!("{}: {other:?}", self.label),
+            },
+        };
+        assert!(
+            !matches!(decision, Decision::Halted { .. }),
+            "{}: {decision:?}",
+            self.label
+        );
+        decision
+    }
+
+    /// Answers the open decision and returns the next one.
+    fn act(&mut self, action: Action) -> Decision {
+        let result = match &mut self.surface {
+            None => crate::issue_v1::step(&mut self.state, action.clone()),
+            Some(surface) => surface.apply(&mut self.state, SurfaceAction::Action(action.clone())),
+        };
+        result.unwrap_or_else(|error| panic!("{}: {action:?}: {error}", self.label));
+        self.next()
+    }
+
+    /// Whether `decision` gives the player priority in this main phase.
+    fn asks(&self, decision: &Decision) -> bool {
+        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == self.player)
+            && self.state.active_player == self.player
+            && self.state.step == Step::Main1
+    }
+
+    /// Casts Harrier Strix for {U}. When it enters, it taps `target`, or
+    /// itself without one.
+    fn cast_strix(&mut self, target: Option<ObjectId>) {
+        let strix = self.put("Harrier Strix", Zone::Hand);
+        let target = target.unwrap_or(strix);
+        self.set_mana(ManaColor::U, 1);
+        let mut decision = self.act(Action::CastSpell(strix));
+        for _ in 0..10 {
+            let action = match &decision {
+                Decision::CastSpellOrPass { .. } if self.state.stack.is_empty() => {
+                    assert!(self.asks(&decision), "{}: {decision:?}", self.label);
+                    assert_eq!(self.state.objects.get(strix).zone, Zone::Battlefield);
+                    assert!(self.state.objects.get(target).tapped, "{}", self.label);
+                    assert_eq!(self.mana(), [0; 6], "{}", self.label);
+                    return;
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseTargets { player, .. } => {
+                    assert_eq!(*player, self.player, "{}", self.label);
+                    Action::ChooseTarget(Target::Object(target))
+                }
+                other => panic!("{}: {other:?}", self.label),
+            };
+            decision = self.act(action);
+        }
+        panic!("{}: Harrier Strix never resolved", self.label);
+    }
+
+    /// The mana test takes exactly `tries` activations and doesn't reach its
+    /// limit of 64.
+    #[track_caller]
+    fn check_mana_test(&self, enables: bool, tries: u32) {
+        let mut table = self.copy();
+        let Decision::CastSpellOrPass { mana_abilities, .. } = table.next() else {
+            panic!("nobody has priority");
+        };
+        let test = mana_enables_action_v1(&table.state, self.player, &mana_abilities, false);
+        assert_eq!(
+            (test.enables, test.activations, test.cap_reached),
+            (enables, tries, false),
+            "{}",
+            self.label
+        );
+    }
+
+    /// Opens this window in the engine, which always asks, and under each of
+    /// `WINDOW_RULES`. `kept` says which of them ask. Returns the games where
+    /// the player is asked now, and the others.
+    #[track_caller]
+    fn windows(&self, kept: [bool; 4]) -> (Vec<PlotTable>, Vec<PlotTable>) {
+        let mut asked = Vec::new();
+        let mut passed = Vec::new();
+        let rules = WINDOW_RULES.map(|rule| self.under(rule));
+        let expected = [true].into_iter().chain(kept);
+        for (mut table, kept) in [self.copy()].into_iter().chain(rules).zip(expected) {
+            let decision = table.next();
+            assert_eq!(table.asks(&decision), kept, "{}: {decision:?}", table.label);
+            if kept {
+                asked.push(table);
+            } else {
+                passed.push(table);
+            }
+        }
+        (asked, passed)
+    }
+
+    /// The plot of `paladin` is all that `decision` offers. It is taken with
+    /// the last four mana.
+    fn check_plot(&mut self, decision: &Decision, paladin: ObjectId) {
+        let only_the_plot = Decision::CastSpellOrPass {
+            player: self.player,
+            castable_spells: Vec::new(),
+            mana_abilities: Vec::new(),
+            land_drops: Vec::new(),
+            activatable_abilities: Vec::new(),
+            plot_actions: vec![paladin],
+        };
+        assert_eq!(*decision, only_the_plot, "{}", self.label);
+        self.act(Action::PlotSpell(paladin));
+        let card = self.state.objects.get(paladin);
+        assert_eq!(card.zone, Zone::Exile, "{}", self.label);
+        assert!(card.plotted_turn.is_some(), "{}", self.label);
+        assert_eq!(self.mana(), [0; 6], "{}", self.label);
+    }
+
+    /// The turn is over, with `paladin` still in hand.
+    fn check_plot_is_lost(&self, paladin: ObjectId) {
+        let label = &self.label;
+        assert_eq!(self.state.active_player, self.player.opponent(), "{label}");
+        let zone = self.state.objects.get(paladin).zone;
+        assert_eq!(zone, Zone::Hand, "{label}");
+        assert_eq!(self.mana(), [0; 6], "{label}");
+    }
+}
+
+/// What Harrier Strix does as it enters in the two tests below.
+#[derive(Clone, Copy, PartialEq)]
+enum StrixTaps {
+    /// The player's own Lotus Petal.
+    Petal,
+    /// Itself. There is no Petal.
+    ItselfAlone,
+    /// Itself. The Petal stays untapped and can really make mana.
+    ItselfBesideThePetal,
+}
+
+impl StrixTaps {
+    /// Casts the Strix, beside a Petal or without one.
+    fn play(self, table: &mut PlotTable) {
+        let petal =
+            (self != StrixTaps::ItselfAlone).then(|| table.put("Lotus Petal", Zone::Battlefield));
+        table.cast_strix(petal.filter(|_| self == StrixTaps::Petal));
+    }
+}
+
+/// {G}{G}{G}{G} is floating and Spinewoods Paladin is in hand (plot {3}{G}).
+/// Harrier Strix has tapped the player's own Lotus Petal, so the plot is all that
+/// is left. It can be taken in the engine and under the two rules that ask. With
+/// blue mana the Strix' own {2}{U} ability would keep each window open.
+///
+/// `HarnessV2`, `ActionWindowsEndStepV1` and the older surface
+/// `HarnessSurfaceV1` pass over a window with only a plot (#1708), and the plot
+/// is lost for this turn. Before #1618 they asked here, only because the tapped
+/// Petal was offered. Without a Petal they always passed. What happened before
+/// #1618 comes from reading that code, not from a run.
+#[test]
+fn issue1618_a_petal_tapped_by_harrier_strix_keeps_no_window_open_for_a_plot() {
+    for strix in [
+        StrixTaps::Petal,
+        StrixTaps::ItselfAlone,
+        StrixTaps::ItselfBesideThePetal,
+    ] {
+        for mut table in PlotTable::all() {
+            strix.play(&mut table);
+            let paladin = table.put("Spinewoods Paladin", Zone::Hand);
+            table.set_mana(ManaColor::G, 4);
+            let real_source = strix == StrixTaps::ItselfBesideThePetal;
+            // The untapped Petal's first color pays for the Paladin. Without it
+            // there is nothing to try.
+            table.check_mana_test(real_source, u32::from(real_source));
+
+            let mut state = table.state.clone();
+            if table.reload {
+                let saved = serde_json::to_vec(&state).unwrap();
+                state = serde_json::from_slice(&saved).unwrap();
+            }
+            let mut older = PlotTable {
+                state,
+                ..table.copy()
+            };
+            let mut surface = HarnessSurfaceV1::new();
+            let decision = surface.next_decision(&mut older.state);
+            if real_source {
+                assert!(
+                    matches!(&decision, SurfaceDecision::Decision(decision) if older.asks(decision)),
+                    "{decision:?}"
+                );
+                table.windows([true; 4]);
+                continue;
+            }
+            let reason = surface.suppressions()[0].reason;
+            assert_eq!(reason, SuppressionReason::NoRealOption);
+            older.check_plot_is_lost(paladin);
+
+            let (asked, passed) = table.windows([false, false, true, true]);
+            for mut table in asked {
+                let decision = table.next();
+                table.check_plot(&decision, paladin);
+            }
+            for table in passed {
+                let surface = table.surface.as_ref().unwrap();
+                let reason = surface.suppressions()[0].reason;
+                assert_eq!(reason, SuppressionReason::NoRealOption, "{}", table.label);
+                table.check_plot_is_lost(paladin);
+            }
+        }
+    }
+}
+
+/// The same with {G}{G} floating and Tinder Wall, whose {R}{R} opens the plot.
+/// The mana test tries that, but it doesn't look at a plot (#1708).
+///
+/// So `ActionWindowsV1` passes, and the plot is lost for this turn. Before #1618
+/// it asked here, only because the mana test counted the tapped Petal as the
+/// fifth mana and found the Paladin's {4}{G}. Without a Petal it always passed.
+/// The other three rules and the engine ask, now as before.
+///
+/// Once the Wall is sacrificed, only the plot is left. `HarnessV2` and
+/// `ActionWindowsEndStepV1` pass it then, as they always did without a Petal.
+/// Before #1618 the tapped Petal kept that window open too. What happened before
+/// #1618 comes from reading that code, not from a run.
+#[test]
+fn issue1618_a_petal_tapped_by_harrier_strix_opens_no_window_to_plot_with_tinder_wall() {
+    for strix in [
+        StrixTaps::Petal,
+        StrixTaps::ItselfAlone,
+        StrixTaps::ItselfBesideThePetal,
+    ] {
+        for mut table in PlotTable::all() {
+            strix.play(&mut table);
+            let wall = table.put("Tinder Wall", Zone::Battlefield);
+            let paladin = table.put("Spinewoods Paladin", Zone::Hand);
+            table.set_mana(ManaColor::G, 2);
+            if strix == StrixTaps::ItselfBesideThePetal {
+                // The Petal's {W} and then the Wall make five mana.
+                table.check_mana_test(true, 2);
+                table.windows([true; 4]);
+                continue;
+            }
+            // Only the Wall is tried.
+            table.check_mana_test(false, 1);
+            let (asked, passed) = table.windows([true, true, false, true]);
+            // The engine, `HarnessV2`, `ActionWindowsEndStepV1` and
+            // `EngineWindowsV1`.
+            for (mut table, offers_a_plot) in asked.into_iter().zip([true, false, false, true]) {
+                let decision = table.act(Action::ActivateManaAbility(wall));
+                let asks = table.asks(&decision);
+                assert_eq!(asks, offers_a_plot, "{}: {decision:?}", table.label);
+                if asks {
+                    table.check_plot(&decision, paladin);
+                } else {
+                    table.check_plot_is_lost(paladin);
+                }
+            }
+            for table in passed {
+                table.check_plot_is_lost(paladin);
+                let zone = table.state.objects.get(wall).zone;
+                assert_eq!(zone, Zone::Battlefield, "{}", table.label);
+            }
+        }
+    }
 }
