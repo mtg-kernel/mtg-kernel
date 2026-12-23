@@ -552,8 +552,8 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 /// card of the given name. `PassTurn` passes until the other player's first main
 /// phase. `Aim` chooses the card of the given name wherever a spell can be aimed
 /// at it, and otherwise passes until the first main phase of the given player.
-/// `Room` stops where a player chooses the next room of a dungeon. Only Eternal
-/// builds have the cards for the last nine.
+/// `Room` keeps the legend that is no copy, and stops where a player chooses the
+/// next room of a dungeon. Only Eternal builds have the cards for the last nine.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -760,7 +760,17 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                     return;
                 }
                 let pass = menu.iter().position(|a| matches!(a, Semantic::Pass { .. }));
-                let index = pass.unwrap_or(menu.len() - 1) as u32;
+                let state = session.game_state();
+                let original = |a: &Semantic| {
+                    let Semantic::ChooseLegendPermanent { keep, .. } = a else {
+                        return false;
+                    };
+                    let id = ObjectId(keep.arena_id);
+                    let own = crate::infoset_v1::projection::own_card_v1(state, id);
+                    own == state.objects.get(id).card_def
+                };
+                let index = menu.iter().position(original).or(pass);
+                let index = index.unwrap_or(menu.len() - 1) as u32;
                 resume_with(session, index).unwrap_or_else(|error| panic!("{at}: {error}"));
             }
             panic!("{at}: no room was offered");
