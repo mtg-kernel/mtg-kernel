@@ -19,6 +19,9 @@ use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone
 use mtg_kernel::surface_v2::HarnessSurfaceV2;
 use serde_json::Value;
 
+#[path = "eternal_cube_c7a_v1/fanatic_face_down.rs"]
+mod fanatic_face_down;
+
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 

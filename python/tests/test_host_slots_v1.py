@@ -5,6 +5,7 @@ discovers. Test bodies keep spellbench's plain asserts so the two files compare 
 usable_cpus() test is left out because it imports spellbench. Every test uses its own temporary root."""
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -2506,7 +2507,8 @@ class SharedProcessTests(unittest.TestCase):
             release.write_text("go")
             if borrower is not None:
                 borrower.wait(timeout=60)
-            assert build.wait(timeout=60) == 0
+            _, errors = build.communicate(timeout=60)
+            assert build.returncode == 0, errors
 
     @needs_two
     def test_timed_work_proceeds_once_a_shared_claim_narrows_off_its_cores(self):
@@ -3101,6 +3103,54 @@ class PublishFailureTests(unittest.TestCase):
         assert slots._update_claim_locked(claim, cores=[1]) is True and slots.read_json(claim)["cores"] == [1]
         with patch.object(slots, "write_json", side_effect=OSError("denied")):
             assert slots._update_claim_locked(claim, cores=[2]) is False
+
+
+class BusyFileTests(unittest.TestCase):
+    """On Windows a file that another process has open can be neither replaced nor read."""
+    setUp = HostSlotsTests.setUp
+
+    def held_open(self, busy):
+        """A file whose other user has it open whenever busy(milliseconds) says so. Time passes only in sleep(),
+        and the pauses are the same in every run."""
+        path, clock, replace, read = self.tmp_path / "held.json", [0.0], os.replace, slots.read_shared
+
+        def guarded(call):
+            def tried(*args):
+                if busy(round(clock[0] * 1000)):
+                    raise PermissionError("open elsewhere")
+                return call(*args)
+            return tried
+
+        def sleep(seconds):
+            clock[0] += seconds
+        for patcher in (patch.object(slots, "_PAUSES", random.Random(1)), patch.object(slots.time, "sleep", sleep),
+                        patch.object(slots.os, "replace", guarded(replace)),
+                        patch.object(slots, "read_shared", guarded(read))):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        return path, clock
+
+    def test_a_file_gets_through_while_another_process_polls_it_every_50_ms(self):
+        # Tries exactly 50 ms apart would always meet the other process.
+        path, clock = self.held_open(lambda now: now % 50 < 20)
+        numbers = random.getstate()
+        slots.write_json(path, {"cores": [1]})
+        self.assertGreater(clock[0], 0)
+        clock[0] = 10.0
+        self.assertEqual(slots.read_json(path), {"cores": [1]})
+        self.assertGreater(clock[0], 10.0)
+        self.assertEqual(random.getstate(), numbers)  # a program that imports the tool keeps its random numbers
+
+    def test_a_file_that_stays_open_elsewhere_ends_the_tries_after_a_second(self):
+        path, clock = self.held_open(lambda now: True)
+        with self.assertRaises(PermissionError):
+            slots.write_json(path, {"cores": [1]})
+        self.assertEqual(list(self.tmp_path.glob("*held.json*")), [])
+        written = clock[0]
+        self.assertIsNone(slots.read_json(path))
+        for waited in (written, clock[0] - written):
+            self.assertGreater(waited, 0.99)
+            self.assertLess(waited, 1.06)
 
 
 class SmallFixTests(unittest.TestCase):

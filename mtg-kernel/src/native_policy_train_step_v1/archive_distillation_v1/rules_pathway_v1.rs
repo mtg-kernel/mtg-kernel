@@ -12,12 +12,45 @@
 //! product is never added, so at W = 0 the effective table is E bit for bit.
 
 use super::*;
+use std::sync::Arc;
+
+/// The rows' entries that are not zero, in card and then column order. A sum
+/// over them adds the terms a sum over whole rows adds, in the same order,
+/// because a zero entry (of either sign) adds nothing there either.
+#[derive(Debug, PartialEq)]
+struct NonzeroRowsV1 {
+    /// Each card's end in `entries`.
+    ends: Vec<usize>,
+    /// Column and value.
+    entries: Vec<(usize, f32)>,
+}
+
+impl NonzeroRowsV1 {
+    fn new_v1(rows: &[f32], width: usize) -> Self {
+        let mut entries = Vec::new();
+        let ends = rows
+            .chunks_exact(width)
+            .map(|row| {
+                entries.extend(row.iter().copied().enumerate().filter(|&(_, x)| x != 0.0));
+                entries.len()
+            })
+            .collect();
+        Self { ends, entries }
+    }
+
+    /// The entries of token `token`, from 1 to the number of cards.
+    fn token_v1(&self, token: usize) -> &[(usize, f32)] {
+        let start = if token == 1 { 0 } else { self.ends[token - 2] };
+        &self.entries[start..self.ends[token - 1]]
+    }
+}
 
 /// The pathway's fixed rows and trainable weight with its Adam moments.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct RulesPathwayV1 {
-    /// Row t - 1 is token t's input, `cards * width` values.
-    rows: Vec<f32>,
+    /// Row t - 1 is token t's input. Clones share the rows, which never
+    /// change.
+    rows: Arc<NonzeroRowsV1>,
     cards: usize,
     width: usize,
     /// Row-major `[CARD_EMBEDDING_DIM_V1][width]`.
@@ -67,7 +100,7 @@ impl RulesPathwayV1 {
         }
         let size = CARD_EMBEDDING_DIM_V1 * width;
         Ok(Self {
-            rows,
+            rows: Arc::new(NonzeroRowsV1::new_v1(&rows, width)),
             cards,
             width,
             weight: vec![0.0; size],
@@ -143,14 +176,12 @@ impl RulesPathwayV1 {
         if token == 0 || token > self.cards {
             return delta;
         }
-        let x = &self.rows[(token - 1) * self.width..token * self.width];
+        let x = self.rows.token_v1(token);
         for (k, out) in delta.iter_mut().enumerate() {
             let w = &self.weight[k * self.width..(k + 1) * self.width];
             let mut sum = 0.0f32;
-            for (&wf, &xf) in w.iter().zip(x) {
-                if xf != 0.0 {
-                    sum += wf * xf;
-                }
+            for &(column, xf) in x {
+                sum += w[column] * xf;
             }
             *out = sum;
         }
@@ -193,16 +224,14 @@ impl RulesPathwayV1 {
         for token in 1..=self.cards {
             let g =
                 &table_gradient[token * CARD_EMBEDDING_DIM_V1..(token + 1) * CARD_EMBEDDING_DIM_V1];
-            let x = &self.rows[(token - 1) * self.width..token * self.width];
+            let x = self.rows.token_v1(token);
             for (k, &gk) in g.iter().enumerate() {
                 if gk == 0.0 {
                     continue;
                 }
                 let out = &mut gradient[k * self.width..(k + 1) * self.width];
-                for (o, &xf) in out.iter_mut().zip(x) {
-                    if xf != 0.0 {
-                        *o += gk * xf;
-                    }
+                for &(column, xf) in x {
+                    out[column] += gk * xf;
                 }
             }
         }

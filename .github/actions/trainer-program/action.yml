@@ -1,0 +1,71 @@
+name: Build a trainer program
+description: Build the Cube trainer and its input writer with tools/trainer-profile, always with the same Cargo command
+inputs:
+  name:
+    description: Name of the program, for its artifact
+    required: true
+  kind:
+    description: plain, recording or guided
+    required: true
+  target-cpu:
+    description: Processor type for the compiler, or empty for every x86-64 processor
+    required: false
+    default: ""
+  profile:
+    description: Folder of the recorded profile, for a guided build
+    required: false
+    default: ""
+runs:
+  using: composite
+  steps:
+    - name: Add swap space for the heavy build
+      uses: ./.github/actions/zram-swap
+
+    - name: Guard the hosted Linux runner's memory
+      uses: ./.github/actions/memory-guard
+
+    - name: Install pinned Rust
+      shell: bash
+      run: |
+        channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+        test -n "$channel"
+        rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --no-self-update
+
+    - name: Restore the cargo registry
+      uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: |
+          ~/.cargo/registry/index
+          ~/.cargo/registry/cache
+          ~/.cargo/git/db
+        key: cargo-registry-tests-ubuntu-24.04-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+        restore-keys: |
+          cargo-registry-tests-ubuntu-24.04-
+
+    # A guided build fails here if its profile does not fit.
+    - name: Build the program
+      shell: bash
+      env:
+        KIND: ${{ inputs.kind }}
+        TARGET_CPU: ${{ inputs.target-cpu }}
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        python3 tools/trainer-profile/trainer_profile.py build --kind "$KIND" --target-cpu "$TARGET_CPU" \
+          ${PROFILE:+--profile "$PROFILE"} --target-dir "$RUNNER_TEMP/target" --output "$RUNNER_TEMP/program"
+        gzip "$RUNNER_TEMP/program/build-log.txt"
+        df -h "$RUNNER_TEMP"
+
+    - name: Keep the program
+      uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+      with:
+        name: trainer-${{ inputs.name }}
+        path: ${{ runner.temp }}/program/
+        if-no-files-found: error
+        retention-days: 7
+        overwrite: true
+
+    - name: Report the hosted Linux runner's memory use
+      if: always()
+      uses: ./.github/actions/memory-guard
+      with:
+        mode: report

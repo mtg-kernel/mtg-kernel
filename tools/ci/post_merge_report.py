@@ -20,6 +20,8 @@ import sys
 import urllib.request
 from typing import Callable
 
+import job_pages
+
 # The aggregate checks only repeat the groups' results.
 AGGREGATES = ("Rust tests (ubuntu-24.04)", "Rust tests (windows-2025)", "Report a red post-merge run",
               "Hosted fallback for self-hosted admission timeouts")
@@ -37,30 +39,25 @@ def request(method: str, path: str, body: dict | None = None):
         return json.loads(response.read() or b"null")
 
 
+def attempt(run: dict) -> str:
+    """The attempt a run is in or finished with, for job_pages.jobs. A later rerun has its own list of jobs, and one
+    that starts between two pages would mix both."""
+    number = run.get("run_attempt")
+    return f"{run['id']}/attempts/{number}" if number else str(run["id"])
+
+
 def failed_jobs(get: Get, repo: str, run_id) -> list[str]:
-    names, page = [], 1
-    while True:
-        rows = get(f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&page={page}")["jobs"]
-        # A shard stopped at its job timeout concludes cancelled (or timed_out).
-        names += [job["name"] for job in rows if job.get("conclusion") in ("failure", "cancelled", "timed_out")
-                  and job["name"] not in AGGREGATES]
-        if len(rows) < 100:
-            return sorted(set(names))
-        page += 1
+    # A shard stopped at its job timeout concludes cancelled (or timed_out).
+    return sorted({job["name"] for job in job_pages.jobs(get, repo, run_id)
+                   if job.get("conclusion") in ("failure", "cancelled", "timed_out") and job["name"] not in AGGREGATES})
 
 
 def ran(get: Get, repo: str, run: dict, before: str = "") -> bool:
     """Whether a run actually ran its checks (a run replaced while waiting started no job), judged only by jobs
     of any attempt that started before `before` (an ISO time), so a later rerun never changes an old report."""
-    page = 1
-    while True:
-        jobs = get(f"/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100&filter=all&page={page}")["jobs"]
-        if any(job.get("conclusion") in ("success", "failure", "timed_out")
-               and (not before or (job.get("started_at") or "9") < before) for job in jobs):
-            return True
-        if len(jobs) < 100:
-            return False
-        page += 1
+    return any(job.get("conclusion") in ("success", "failure", "timed_out")
+               and (not before or (job.get("started_at") or "9") < before)
+               for job in job_pages.jobs(get, repo, run["id"], "filter=all&"))
 
 
 def first_attempt_start(get: Get, repo: str, run: dict) -> str:
@@ -141,9 +138,10 @@ def merged_pull_request(get: Get, repo: str, branch: str, sha: str) -> dict:
 def is_monitor(get: Get, repo: str, run: dict) -> bool:
     """Whether a completed run is a red monitor: its post-merge-report job executed (the workflow starts it only
     for a push run, or a full dispatch, on main or a release line with a failed or cancelled job)."""
-    jobs = get(f"/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
+    # It is the last job of the list, and a run of main has more than 100.
     return any(job["name"] == "Report a red post-merge run" and job.get("started_at")
-               and job.get("conclusion") in ("success", "failure", "cancelled", "timed_out") for job in jobs)
+               and job.get("conclusion") in ("success", "failure", "cancelled", "timed_out")
+               for job in job_pages.jobs(get, repo, attempt(run)))
 
 
 # Failed-job name prefixes and the dispatch scope that reruns them alone; any other job reruns with a full dispatch.
@@ -203,8 +201,9 @@ def append_command(line: str) -> str:
 
 
 def report(get: Get, repo: str, run: dict) -> tuple[str, str, list[dict]]:
-    """Comment body, handoff line and covered merges of a red run (run: id, head_sha, head_branch, event, url)."""
-    failed = failed_jobs(get, repo, run["id"]) or ["(no failed job identified; see the run)"]
+    """Comment body, handoff line and covered merges of a red run (run: id, run_attempt, head_sha, head_branch, event,
+    html_url)."""
+    failed = failed_jobs(get, repo, attempt(run)) or ["(no failed job identified; see the run)"]
     merges, complete = covered_merges(get, repo, run["head_branch"], run["id"], run["head_sha"])
     body, line = compose(run["html_url"], run["head_branch"], run["event"], failed, merges, complete)
     return body, line, merges
