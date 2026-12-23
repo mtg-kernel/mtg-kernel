@@ -756,4 +756,54 @@ mod tests {
             assert_eq!(serde_json::to_vec(&state).unwrap(), before);
         }
     }
+
+    /// Both kickers of Thornscape Battlemage, and a card that may be cast face
+    /// down. No known payment of these two stops at a question, so this looks at
+    /// the announced casts themselves (#1837).
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn issue1837_a_row_needs_every_kicker_and_the_right_face_to_be_shown() {
+        fn shown(state: &GameState) -> bool {
+            let item = state.stack.last().unwrap();
+            let cast = state.engine.pending_cast.as_ref().unwrap();
+            unpaid_row_shows_announcement(state, item, cast)
+        }
+        fn cast(actor: PlayerId, name: &str, mana: &[(ManaColor, u8)]) -> GameState {
+            let mut state = ready_state_for(actor);
+            let spell = put(&mut state, actor, name, Zone::Hand);
+            for (color, amount) in mana {
+                state.players[actor.index()].mana_pool[color.pool_index()] = *amount;
+            }
+            issue_and_step_for_test(&mut state, Action::CastSpell(spell)).unwrap();
+            state
+        }
+
+        for actor in [PlayerId::P0, PlayerId::P1] {
+            for (red, white) in [(false, false), (true, false), (false, true), (true, true)] {
+                let mut state = cast(
+                    actor,
+                    "Thornscape Battlemage",
+                    &[
+                        (ManaColor::G, 1),
+                        (ManaColor::R, 1),
+                        (ManaColor::W, 1),
+                        (ManaColor::C, 2),
+                    ],
+                );
+                issue_and_step_for_test(&mut state, Action::ChooseKicker(red)).unwrap();
+                assert!(!shown(&state), "{actor:?} {red}, the other kicker is open");
+                let white_answer = Action::ChooseEffectOption(u16::from(white));
+                issue_and_step_for_test(&mut state, white_answer).unwrap();
+                assert_eq!(shown(&state), !red && !white, "{actor:?} {red} {white}");
+            }
+            // The row is face down from the start and names no method yet.
+            for mode in [CastMode::Normal, CastMode::Alternative] {
+                let mana = [(ManaColor::W, 2), (ManaColor::C, 4)];
+                let mut state = cast(actor, "Exalted Angel", &mana);
+                assert!(!shown(&state), "{actor:?}, the way to cast it is open");
+                issue_and_step_for_test(&mut state, Action::ChooseCastMode(mode)).unwrap();
+                assert!(!shown(&state), "{actor:?} {mode:?}");
+            }
+        }
+    }
 }

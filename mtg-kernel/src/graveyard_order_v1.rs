@@ -2391,16 +2391,17 @@ mod tests {
         type Edit = fn(&mut GameState, &mut GameState, [ObjectId; 2]);
         const LOST: &str = "published spell lost its cast identity receipt";
 
-        // The spell the check stops at: Foil (0) or the Bolt (1). An edit gets the
-        // present world, the original one, and both spells.
-        let edits: [(&str, usize, Edit); 10] = [
-            ("another mode in the row", 0, |game, _, _| {
+        // An edit gets the present world, the original one, and both spells. After
+        // each one nothing excuses Foil any longer. The check starts at the top of
+        // the stack, so it stops at Foil, even if the Bolt lacks its receipt.
+        let edits: [(&str, Edit); 10] = [
+            ("another mode in the row", |game, _, _| {
                 game.stack.last_mut().unwrap().mode_chosen = 1;
             }),
-            ("a kicked row", 0, |game, _, _| {
+            ("a kicked row", |game, _, _| {
                 game.stack.last_mut().unwrap().kicked = true;
             }),
-            ("a cast occurrence", 0, |game, _, [foil, _]| {
+            ("a cast occurrence", |game, _, [foil, _]| {
                 let controller = game.stack.last().unwrap().controller;
                 let history = &mut game.engine.event_history;
                 let event = CommittedEvent::SpellCast {
@@ -2409,20 +2410,20 @@ mod tests {
                 };
                 history.insert(history.len(), event).unwrap();
             }),
-            ("another mode in the original's row", 0, |_, original, _| {
+            ("another mode in the original's row", |_, original, _| {
                 original.stack.last_mut().unwrap().mode_chosen = 1;
             }),
-            ("another spell pending", 0, |_, original, [_, bolt]| {
+            ("another spell pending", |_, original, [_, bolt]| {
                 original.engine.pending_cast.as_mut().unwrap().spell = bolt;
             }),
-            ("another contract pending", 0, |_, original, _| {
+            ("another contract pending", |_, original, _| {
                 let cast = original.engine.pending_cast.as_mut().unwrap();
                 cast.source_contract.controller = cast.controller.opponent();
             }),
-            ("nothing pending", 0, |_, original, _| {
+            ("nothing pending", |_, original, _| {
                 original.engine.pending_cast = None;
             }),
-            ("the Bolt without its receipt", 1, |game, _, [_, bolt]| {
+            ("the Bolt without its receipt", |game, _, [_, bolt]| {
                 let at = receipt_at(game, bolt).unwrap();
                 game.engine.event_history.remove(at);
             }),
@@ -2430,13 +2431,12 @@ mod tests {
             // original world decides.
             (
                 "the original's Bolt without its receipt",
-                0,
                 |_, original, [_, bolt]| {
                     let at = receipt_at(original, bolt).unwrap();
                     original.engine.event_history.remove(at);
                 },
             ),
-            ("another payment pending", 0, |_, original, _| {
+            ("another payment pending", |_, original, _| {
                 let cast = original.engine.pending_cast.as_mut().unwrap();
                 cast.cast_mode = Some(CastMode::Normal);
             }),
@@ -2449,13 +2449,13 @@ mod tests {
             assert_eq!(advance_until_decision(&mut clean), question.asked);
             step(&mut clean, answer.clone()).unwrap();
 
-            for (what, spell, edit) in edits {
+            for (what, edit) in edits {
                 let mut game = question.game.clone();
                 let mut pending = game.engine.graveyard_order_v1.pending.take().unwrap();
                 edit(&mut game, &mut pending.original, [foil, bolt]);
                 game.engine.graveyard_order_v1.pending = Some(pending);
                 assert_ne!(text(&game), text(&question.game), "{what}");
-                check_refused(&game, &answer, [foil, bolt][spell], LOST, what);
+                check_refused(&game, &answer, foil, LOST, what);
             }
 
             // The same world without the operation that explains it.

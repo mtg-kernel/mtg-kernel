@@ -363,6 +363,8 @@ fn therapy(player: PlayerId) -> Therapy {
     let opponent = player.opponent();
     let target = Target::Player(opponent);
     let mut game = ready_state_for(player);
+    // For the views. The replay compares it, so it is set before the cast.
+    crate::rl::enable_public_shroud_v1(&mut game);
     let elves = put(&mut game, player, "Llanowar Elves", Zone::Battlefield);
     // A second creature, so the player has to choose.
     put(&mut game, player, "Birds of Paradise", Zone::Battlefield);
@@ -455,33 +457,37 @@ fn issue1837_cabal_therapy_goes_on_from_a_save_during_its_payment() {
     }
 }
 
+fn view(state: &GameState, viewer: PlayerId) -> Result<ObservationV5, String> {
+    let mut state = state.clone();
+    let mut surface = crate::policy_surface_v5::PolicySurfaceV5::new_with_engine_priority_v1();
+    surface.next_decision(&mut state)?;
+    crate::rl::observe_policy_v5(&state, &surface, viewer, 0, 0, 0, 1).map_err(|error| error.0)
+}
+
+/// [`reload`] with the two parts that the saved game leaves out.
+fn reload_for_view(state: &GameState) -> GameState {
+    let mut loaded = reload(state);
+    loaded.observation_journal = state.observation_journal.clone();
+    loaded.reveal_meaning_v3 = state.reveal_meaning_v3.clone();
+    loaded
+}
+
+/// Why no view shows a row that lacks something its cast announced.
+const HIDDEN: &str = "stack target specification does not match its definition";
+
 /// The row has no targets yet, and no view may say that the spell has none. So
 /// both players' views still stop at this question, with another error than
 /// before. Once the payment is over they show the target.
 #[test]
 fn issue1837_no_view_shows_a_spell_in_payment_without_its_target() {
-    fn view(state: &GameState, viewer: PlayerId) -> Result<ObservationV5, String> {
-        let mut state = state.clone();
-        let mut surface = crate::policy_surface_v5::PolicySurfaceV5::new_with_engine_priority_v1();
-        surface.next_decision(&mut state)?;
-        crate::rl::observe_policy_v5(&state, &surface, viewer, 0, 0, 0, 1).map_err(|error| error.0)
-    }
-
     for player in SEATS {
-        let mut paid = therapy(player);
-        crate::rl::enable_public_shroud_v1(&mut paid.game);
-        let mut loaded = reload(&paid.game);
-        // The saved game leaves these two out.
-        loaded.observation_journal = paid.game.observation_journal.clone();
-        loaded.reveal_meaning_v3 = paid.game.reveal_meaning_v3.clone();
+        let paid = therapy(player);
+        let loaded = reload_for_view(&paid.game);
         for (what, game) in [("running", &paid.game), ("loaded", &loaded)] {
             for viewer in SEATS {
                 let what = format!("{player:?} seen by {viewer:?}, {what}");
                 let error = view(game, viewer).unwrap_err();
-                assert!(
-                    error.contains("stack target specification does not match its definition"),
-                    "{what}: {error}"
-                );
+                assert!(error.contains(HIDDEN), "{what}: {error}");
             }
         }
 
@@ -502,6 +508,322 @@ fn issue1837_no_view_shows_a_spell_in_payment_without_its_target() {
                     player: PlayerSeatV1::from(paid.opponent)
                 }]
             );
+        }
+    }
+}
+
+/// A spell without targets. Its payment asks which effect exiles the card that
+/// pays for it.
+struct Announcement {
+    what: &'static str,
+    spell: &'static str,
+    mana: &'static [(ManaColor, u8)],
+    /// The answer to the choice after the cast. Without one there is a single
+    /// possibility, and the engine takes it in the advance that pays.
+    choice: Option<Action>,
+    pays: (&'static str, Zone),
+    /// What pays for the other choice.
+    other: Option<(&'static str, Zone)>,
+    /// The mana that stays in the pool.
+    left: u8,
+    /// The finished row.
+    row: Row,
+    /// The row in payment is the same, so the views show it.
+    shown: bool,
+}
+
+/// Mode, X, kicked, and with its optional cost paid.
+type Row = (u8, u16, bool, bool);
+
+fn announcements() -> Vec<Announcement> {
+    const BOLT: (&str, Zone) = ("Lightning Bolt", Zone::Hand);
+    const ENFORCER: (&str, Zone) = ("Myr Enforcer", Zone::Battlefield);
+
+    let demand = |what, mode: Option<u8>, pays, other, row, shown| Announcement {
+        what,
+        spell: "Demand Answers",
+        mana: &[(ManaColor::R, 1), (ManaColor::C, 1)],
+        choice: mode.map(Action::ChooseSpellMode),
+        pays,
+        other,
+        left: 0,
+        row,
+        shown,
+    };
+    // Kicked or not, it is cast from the graveyard with retrace.
+    let consult = |what, kicked, left| Announcement {
+        what,
+        spell: "Consult the Star Charts",
+        mana: &[(ManaColor::U, 2), (ManaColor::C, 2)],
+        choice: Some(Action::ChooseKicker(kicked)),
+        pays: ("Island", Zone::Hand),
+        other: None,
+        left,
+        row: (0, 0, kicked, false),
+        shown: !kicked,
+    };
+    vec![
+        demand(
+            "the second mode",
+            Some(1),
+            BOLT,
+            Some(ENFORCER),
+            (1, 0, false, false),
+            false,
+        ),
+        demand(
+            "the second mode, the only one possible",
+            None,
+            BOLT,
+            None,
+            (1, 0, false, false),
+            false,
+        ),
+        demand(
+            "the first mode",
+            Some(0),
+            ENFORCER,
+            Some(BOLT),
+            (0, 0, false, false),
+            true,
+        ),
+        Announcement {
+            what: "X = 1",
+            spell: "Sickening Dreams",
+            mana: &[(ManaColor::B, 1), (ManaColor::C, 1)],
+            choice: Some(Action::ChooseEffectOption(1)),
+            pays: BOLT,
+            other: None,
+            left: 0,
+            row: (0, 1, false, false),
+            shown: false,
+        },
+        consult("kicked", true, 0),
+        consult("not kicked", false, 2),
+        Announcement {
+            what: "bargained",
+            spell: "Beseech the Mirror",
+            mana: &[(ManaColor::B, 3), (ManaColor::C, 1)],
+            choice: Some(Action::ChooseEffectOption(1)),
+            pays: ENFORCER,
+            other: None,
+            left: 0,
+            row: (0, 0, false, true),
+            shown: false,
+        },
+    ]
+}
+
+/// `player` announced the spell, and its payment asks.
+struct Announced {
+    game: GameState,
+    spell: ObjectId,
+    paid_with: ObjectId,
+}
+
+fn row_of(state: &GameState, spell: ObjectId) -> Row {
+    let item = state.stack.iter().find(|item| item.source == spell);
+    let item = item.unwrap();
+    (
+        item.mode_chosen,
+        item.v4.x_value,
+        item.kicked,
+        item.v4.optional_additional_cost_paid.is_some(),
+    )
+}
+
+fn announced(cast: &Announcement, player: PlayerId) -> Announced {
+    let what = format!("{player:?}, {}, {}", cast.spell, cast.what);
+    let opponent = player.opponent();
+    let mut game = ready_state_for(player);
+    crate::rl::enable_public_shroud_v1(&mut game);
+    for _ in 0..3 {
+        put(&mut game, player, "Island", Zone::Library);
+    }
+    // Both want the creature that dies, or both the discarded card.
+    let exilers = if cast.pays.1 == Zone::Battlefield {
+        ["Head of the Hunt"; 2]
+    } else {
+        ["Dauthi Voidwalker", "Sanctifier en-Vec"]
+    };
+    for name in exilers {
+        put(&mut game, opponent, name, Zone::Battlefield);
+    }
+    let from = if cast.spell == "Consult the Star Charts" {
+        // Wrenn and Six's emblem gives it retrace. Painter's Servant makes the
+        // land black, so that Sanctifier en-Vec wants it too.
+        crate::eternal_vintage_e7b_v1::e7b_state(&mut game).wrenn_emblems[player.index()] = 1;
+        let painter = put(&mut game, opponent, "Painter's Servant", Zone::Battlefield);
+        let painter = &mut game.objects.get_mut(painter).v4;
+        painter.chosen_color = Some(ManaColor::B);
+        painter.layer_timestamp = Some(1);
+        Zone::Graveyard
+    } else {
+        Zone::Hand
+    };
+    let paid_with = put(&mut game, player, cast.pays.0, cast.pays.1);
+    if let Some((name, zone)) = cast.other {
+        put(&mut game, player, name, zone);
+    }
+    let spell = put(&mut game, player, cast.spell, from);
+    float(&mut game, player, cast.mana);
+
+    act(&mut game, Action::CastSpell(spell));
+    if let Some(choice) = &cast.choice {
+        act(&mut game, choice.clone());
+    }
+    let decision = advance_until_decision(&mut game);
+    assert!(
+        matches!(
+            decision,
+            Decision::ChooseEffectOption { player: asked, option_count: 2, .. } if asked == player
+        ),
+        "{what}: {decision:?}"
+    );
+    let (original, _) = pending_original_operation(&game).unwrap();
+    let pending = original.engine.pending_cast.as_ref().unwrap();
+    assert_eq!(pending.spell, spell, "{what}");
+    assert!(pending.targets_chosen.is_empty(), "{what}");
+    // A choice that the engine made is not in the original world.
+    assert_eq!(
+        pending.mode_chosen.is_none(),
+        cast.choice.is_none(),
+        "{what}"
+    );
+    assert!(game.engine.pending_cast.is_none(), "{what}");
+    assert_eq!(receipt_at(&game, spell), None, "{what}");
+    let row = row_of(&game, spell);
+    assert_eq!(row, (0, 0, false, false), "{what}");
+    assert_eq!(row == cast.row, cast.shown, "{what}");
+    Announced {
+        game,
+        spell,
+        paid_with,
+    }
+}
+
+/// The row gets the mode, X and the kicker after the payment, also in a loaded
+/// game. Every answer pays the same way in the running and in the loaded game.
+#[test]
+fn issue1837_an_announced_choice_goes_on_from_a_save_during_its_payment() {
+    for (player, cast) in SEATS
+        .into_iter()
+        .flat_map(|seat| announcements().into_iter().map(move |cast| (seat, cast)))
+    {
+        let paid = announced(&cast, player);
+        for index in [0u16, 1] {
+            let mut ends = Vec::new();
+            for route in ["running", "loaded", "loaded and asked again"] {
+                let what = format!("{player:?}, {}, {}, {index} {route}", cast.spell, cast.what);
+                let mut game = if route == "running" {
+                    paid.game.clone()
+                } else {
+                    reload(&paid.game)
+                };
+                if route == "loaded and asked again" {
+                    let decision = advance_until_decision(&mut game);
+                    let asked = advance_until_decision(&mut paid.game.clone());
+                    assert_eq!(decision, asked, "{what}");
+                    assert_eq!(text(&game), text(&paid.game), "{what}");
+                }
+                step(&mut game, Action::ChooseEffectOption(index))
+                    .unwrap_or_else(|error| panic!("{what}: {error}"));
+                let decision = advance_until_decision(&mut game);
+                assert!(
+                    matches!(decision, Decision::CastSpellOrPass { .. }),
+                    "{what}: {decision:?}"
+                );
+                assert_eq!(row_of(&game, paid.spell), cast.row, "{what}");
+                assert!(receipt_at(&game, paid.spell).is_some(), "{what}");
+                let own = &game.players[player.index()];
+                assert_eq!(own.mana_pool.iter().sum::<u8>(), cast.left, "{what}");
+                assert_eq!(game.objects.get(paid.paid_with).zone, Zone::Exile, "{what}");
+                assert_eq!(
+                    crate::eternal_e9b_v1::has_void_counter(&game, paid.paid_with),
+                    cast.pays.1 == Zone::Hand && index == 1,
+                    "{what}"
+                );
+                let paid_for = text(&game);
+                match cast.spell {
+                    "Demand Answers" => {
+                        settle(&mut game);
+                        let kept = usize::from(cast.pays.1 == Zone::Battlefield);
+                        let own = &game.players[player.index()];
+                        assert_eq!(own.hand.len(), kept + 2, "{what}");
+                    }
+                    "Sickening Dreams" => {
+                        settle(&mut game);
+                        assert_eq!(SEATS.map(|seat| game.players[seat.index()].life), [19, 19]);
+                    }
+                    // These two ask more questions when they resolve.
+                    _ => {}
+                }
+                ends.push((paid_for, text(&game)));
+            }
+            assert!(
+                ends.iter().all(|end| *end == ends[0]),
+                "{player:?}, {}, {}, {index}",
+                cast.spell,
+                cast.what
+            );
+        }
+    }
+}
+
+/// No view shows the first mode, X = 0 or an unkicked spell when the player
+/// announced something else (107.3a, 601.2b). Both players' views stop at such a
+/// question instead. A row that already shows everything is shown.
+#[test]
+fn issue1837_no_view_shows_a_spell_in_payment_with_a_wrong_choice() {
+    for (player, cast) in SEATS
+        .into_iter()
+        .flat_map(|seat| announcements().into_iter().map(move |cast| (seat, cast)))
+    {
+        let paid = announced(&cast, player);
+        let shown = |game: &GameState, viewer: PlayerId, what: &str| {
+            let seen = view(game, viewer).unwrap_or_else(|error| panic!("{what}: {error}"));
+            let [row] = seen.projection.surface.stack.as_slice() else {
+                panic!("{what}: {:?}", seen.projection.surface.stack);
+            };
+            assert_eq!(row.source.arena_id, paid.spell.0, "{what}");
+            let (mode, x, kicked, _) = cast.row;
+            assert_eq!(
+                (row.mode_chosen, row.x_value, row.kicked),
+                (mode, x, kicked),
+                "{what}"
+            );
+            row.paid_cost_refs.len()
+        };
+
+        let loaded = reload_for_view(&paid.game);
+        for (route, game) in [("running", &paid.game), ("loaded", &loaded)] {
+            for viewer in SEATS {
+                let what = format!(
+                    "{player:?}, {}, {}, {route}, seen by {viewer:?}",
+                    cast.spell, cast.what
+                );
+                if cast.shown {
+                    assert_eq!(shown(game, viewer, &what), 0, "{what}");
+                } else {
+                    let error = view(game, viewer).unwrap_err();
+                    assert!(error.contains(HIDDEN), "{what}: {error}");
+                }
+            }
+        }
+
+        let mut game = loaded;
+        act(&mut game, Action::ChooseEffectOption(0));
+        if cast.pays.1 == Zone::Battlefield {
+            // The Wolf comes first.
+            act(&mut game, Action::Pass);
+            act(&mut game, Action::Pass);
+        }
+        for viewer in SEATS {
+            let what = format!(
+                "{player:?}, {}, {}, paid, seen by {viewer:?}",
+                cast.spell, cast.what
+            );
+            assert_eq!(shown(&game, viewer, &what), 1, "{what}");
         }
     }
 }
