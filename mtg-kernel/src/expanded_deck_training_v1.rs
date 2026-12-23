@@ -3136,7 +3136,7 @@ fn load_update_identity_from_source_bytes_v1(
 /// parameters, moments and step restored over it. The result is kept for the
 /// flat lookups, as FlatV8's is: both depend on the same files, which a hit
 /// checks again, and an entry is kept only under the feature identity its own
-/// network has (`classify_flat_checkpoint_v1`).
+/// network has and without resident reads (`classify_flat_checkpoint_v1`).
 #[inline(never)]
 fn load_flat_v9_uncached_v1(
     source: &ExpandedModelSourceV1,

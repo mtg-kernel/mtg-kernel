@@ -1215,3 +1215,83 @@ fn fresh_flat_v9_portable_genesis_restores_with_zero_adam_state() {
     assert!(!request.output_checkpoint.exists());
     let _ = fs::remove_dir_all(root);
 }
+
+const RESIDENT_FLAT_V9_CHILD_ENV_V1: &str = "MTG_KERNEL_RESIDENT_FLAT_V9_CHILD_V1";
+
+/// With resident reads on, a damaged parameter file fails a repeated FlatV9
+/// load exactly as it does without this cache. Resident reads only turn on
+/// and the byte budget is read once, so the case runs in its own process.
+#[test]
+fn a_resident_flat_v9_load_still_finds_a_damaged_parameter_file() {
+    let root = temp_root("resident-flat-v9-size");
+    let (source, _) = flat_sources_v1(&root).remove(2);
+    let (checkpoint, parameters) = resident_flat_v9_files_v1(&source);
+    let length = |pin: &PinnedFileV1| fs::metadata(&pin.path).unwrap().len();
+    // Room for the checkpoint and its entry, not for the parameters as well.
+    let budget_mib = (length(&checkpoint) + (64 << 10)).div_ceil(1 << 20);
+    assert!(budget_mib << 20 < length(&checkpoint) + length(&parameters));
+    fs::remove_dir_all(root).unwrap();
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "expanded_deck_training_v1::loaded_source_cache_v1::tests::resident_flat_v9_child_v1",
+            "--exact",
+            "--ignored",
+            "--nocapture",
+            "--test-threads=1",
+        ])
+        .env(RESIDENT_FLAT_V9_CHILD_ENV_V1, "1")
+        .env(
+            "MTG_KERNEL_VERIFIED_BYTES_CACHE_MIB",
+            budget_mib.to_string(),
+        )
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        output.status.success() && stdout.contains("1 passed"),
+        "child failed:\n{stdout}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The checkpoint and the parameter file of a flat source.
+fn resident_flat_v9_files_v1(source: &ExpandedModelSourceV1) -> (PinnedFileV1, PinnedFileV1) {
+    let descriptor: ExpandedFreshInitializationSourceV1 =
+        serde_json::from_slice(&fs::read(&source.play_import.path).unwrap()).unwrap();
+    (source.checkpoint.clone().unwrap(), descriptor.parameters)
+}
+
+#[test]
+#[ignore = "run by a_resident_flat_v9_load_still_finds_a_damaged_parameter_file"]
+fn resident_flat_v9_child_v1() {
+    if std::env::var(RESIDENT_FLAT_V9_CHILD_ENV_V1).as_deref() != Ok("1") {
+        return;
+    }
+    use crate::expanded_deck_training_v1::load_expanded_inference_v1;
+    let root = temp_root("resident-flat-v9");
+    let (source, _) = flat_sources_v1(&root).remove(2);
+    let (checkpoint, parameters) = resident_flat_v9_files_v1(&source);
+    let cache = verified_bytes_cache_v1::global_v1();
+    let held = |pin: &PinnedFileV1| cache.peek_held_v1(&pin.path, &pin.sha256).is_some();
+    cache.enable_resident_for_test_v1();
+    clear_for_test_v1();
+
+    load_expanded_inference_v1(&source).unwrap();
+    assert!(held(&checkpoint) && !held(&parameters));
+    let length = fs::metadata(&parameters.path).unwrap().len();
+    fresh_initialization_source::read_actual_in_v1(cache, &parameters, length as usize).unwrap();
+    assert!(held(&parameters) && !held(&checkpoint));
+
+    let mut damaged = fs::read(&parameters.path).unwrap();
+    let middle = damaged.len() / 2;
+    damaged[middle] ^= 1;
+    fs::write(&parameters.path, &damaged).unwrap();
+    assert_eq!(fs::metadata(&parameters.path).unwrap().len(), length);
+    // The full load reads and holds the checkpoint again, which drops the
+    // parameters' held bytes, so the damaged file itself is read.
+    assert_eq!(
+        load_expanded_inference_v1(&source).err().as_deref(),
+        Some("fresh input bytes differ from their size bound or SHA256 pin")
+    );
+    fs::remove_dir_all(root).unwrap();
+}

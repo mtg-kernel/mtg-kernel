@@ -48,6 +48,10 @@
 //! requested source, feature digests included, and an entry is kept only if
 //! the network it holds has the requested feature identity. The update's
 //! readback of a FlatV9 checkpoint it just published does no lookup.
+//! With resident reads on (`verified_bytes_cache_v1`) FlatV9 always loads in
+//! full and keeps no entry: a full read adds the file's bytes to those the
+//! process holds and a hit's check does not, so a hit would change which files
+//! later reads take from memory.
 //! Duplicates come from `FrozenPlayPolicyV1::duplicate_loaded_v1`, which only
 //! accepts a policy in its as-loaded state, and (for state-serving hits only)
 //! from cloning the train state.
@@ -58,9 +62,10 @@
 use super::fresh_initialization_source::{self, ExpandedFreshInitializationSourceV1};
 use super::loaded_source_profile_v1 as profile;
 use super::{
-    check_pinned_v1, ensure, inference_identity_v1, no_state_digest_v1, CardSemanticsSectionV1,
-    CheckpointInputExpectationV1, ExpandedCheckpointV1, ExpandedInferenceIdentityV1,
-    ExpandedModelSourceV1, FrozenPlayPolicyV1, NativePolicyValueTrainStateV1, PinnedFileV1,
+    check_pinned_v1, ensure, flat_v9_requested_v1, inference_identity_v1, no_state_digest_v1,
+    verified_bytes_cache_v1, CardSemanticsSectionV1, CheckpointInputExpectationV1,
+    ExpandedCheckpointV1, ExpandedInferenceIdentityV1, ExpandedModelSourceV1, FrozenPlayPolicyV1,
+    NativePolicyValueTrainStateV1, PinnedFileV1,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -198,6 +203,14 @@ pub(super) fn classify_converted_v1(
     ))
 }
 
+/// Whether `source` is a FlatV9 source in a process with resident reads on,
+/// which always loads in full (module docs). Strict-read guards do not
+/// matter: a full read adds its bytes under one as well.
+fn resident_flat_v9_v1(source: &ExpandedModelSourceV1) -> bool {
+    verified_bytes_cache_v1::global_v1().resident_v1()
+        && matches!(flat_v9_requested_v1(source), Ok(true))
+}
+
 pub(super) fn classify_flat_checkpoint_v1<T>(
     source: &ExpandedModelSourceV1,
     descriptor_bytes: &[u8],
@@ -206,6 +219,7 @@ pub(super) fn classify_flat_checkpoint_v1<T>(
 ) -> Option<(VerifiableSourceKindV1, Option<RecordedInputsV1>)> {
     let identity = policy.feature_identity_v1();
     if source.checkpoint.is_none()
+        || resident_flat_v9_v1(source)
         || source.feature_transfer.expected_feature_contract_digest
             != identity.feature_contract_digest
         || source.feature_transfer.expected_feature_encoding_digest
@@ -364,7 +378,7 @@ fn find_verified_flat_entry_v1(
     if BYPASS_FOR_TEST_V1.with(std::cell::Cell::get) {
         return Ok(None);
     }
-    if source.checkpoint.is_none() {
+    if source.checkpoint.is_none() || resident_flat_v9_v1(source) {
         return Ok(None);
     }
     profile::record_lookup_v1();
