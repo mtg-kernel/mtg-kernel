@@ -3965,6 +3965,161 @@ mod row_hashes {
         }
     }
 
+    fn in_a_hidden_row(_: &str) -> (RefusalCodeV1, &'static str) {
+        let detail = "a EternalOwnedDrawV1 event names a hidden object";
+        (RefusalCodeV1::R2, detail)
+    }
+
+    /// Remand returns the first of two Weather the Storm. Its Storm trigger
+    /// still makes a copy, and Arcane Denial is cast at that copy. Then the
+    /// opponent casts the other card (0) or the returned one (1).
+    fn denied_storm_copy(me: PlayerId, which: usize) -> (GameState, [Vec<u16>; 2]) {
+        const WEATHER: &str = "Weather the Storm";
+        let mine = [DENIAL, "Remand", "Island", "Mountain", "Island", "Mountain"];
+        let theirs = [BOLT, WEATHER, WEATHER, "Island", "Mountain", "Island"];
+        let opponent = me.opponent();
+        let green = [(ManaColor::G, 1), (ManaColor::C, 1)];
+        let (mut state, lists) = game(me, &mine, &theirs);
+        pass(&mut state, 1);
+        let aim = Some(Target::Player(me));
+        cast(&mut state, opponent, (BOLT, 0), &RED, aim);
+        let first = cast(&mut state, opponent, (WEATHER, 0), &green, None);
+        pass(&mut state, 1);
+        let aim = Some(Target::Object(first));
+        cast(&mut state, me, ("Remand", 0), &BLUE_AND_ONE, aim);
+        pass(&mut state, 2);
+        assert_eq!(state.objects.get(first).zone, Zone::Hand);
+        pass(&mut state, 2);
+        let [_, copy] = state.stack.as_slice() else {
+            panic!("{:?}", state.stack);
+        };
+        assert!(copy.is_copy);
+        let aim = Some(Target::Object(copy.source));
+        cast(&mut state, me, (DENIAL, 0), &BLUE_AND_ONE, aim);
+        pass(&mut state, 1);
+        let again = cast(&mut state, opponent, (WEATHER, which), &green, None);
+        assert_eq!(again == first, which == 1);
+        (state, lists)
+    }
+
+    /// Arcane Denial's history row names the original of the copy too. That
+    /// card was back in the hand when the row was written.
+    #[test]
+    fn issue1691_a_waiting_denial_on_a_storm_copy_does_not_say_which_card_was_cast() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let games = [0, 1].map(|which| denied_storm_copy(me, which));
+            check_same_refusal(games, me, &format!("{me:?}"), in_a_hidden_row);
+        }
+    }
+
+    /// Arcane Denial waits above the first of two Lightning Bolts, or above a
+    /// copy of it. `removal` takes its target from the stack, and Counterspell
+    /// the copied Bolt. Then the opponent gains control of the Denial with
+    /// Commandeer. No other spell is left, so it keeps its target, and its last
+    /// history row is younger than the target's departure. Returns the Bolt too.
+    fn stolen_denial(
+        me: PlayerId,
+        removal: &str,
+        copied: bool,
+    ) -> (GameState, [Vec<u16>; 2], ObjectId) {
+        use crate::eternal_cards_v1::owned_draws_v1::denial::JournalV1::Rebound;
+        const COMMANDEER: &str = "Commandeer";
+        let mine = [
+            DENIAL,
+            removal,
+            "Counterspell",
+            "Island",
+            "Mountain",
+            "Island",
+            "Mountain",
+        ];
+        let theirs = [
+            BOLT, BOLT, COMMANDEER, "Island", "Mountain", "Island", "Mountain", "Island",
+        ];
+        let opponent = me.opponent();
+        let (mut state, lists) = game(me, &mine, &theirs);
+        pass(&mut state, 1);
+        let aim = Some(Target::Player(me));
+        let bolt = cast(&mut state, opponent, (BOLT, 0), &RED, aim);
+        let mut target = bolt;
+        if copied {
+            let (copy, row) = engine::copy_spell_for(&mut state, bolt, opponent).unwrap();
+            engine::finish_spell_copy_targets(&mut state, row, None).unwrap();
+            target = copy;
+        }
+        pass(&mut state, 1);
+        let gone = Some(Target::Object(target));
+        let denial = cast(&mut state, me, (DENIAL, 0), &BLUE_AND_ONE, gone);
+        let blue = [(ManaColor::U, 2)];
+        cast(&mut state, me, (removal, 0), &blue, gone);
+        pass(&mut state, 2);
+        if copied {
+            let aim = Some(Target::Object(bolt));
+            cast(&mut state, me, ("Counterspell", 0), &blue, aim);
+            pass(&mut state, 2);
+        }
+        assert_eq!(state.stack.len(), 1);
+        pass(&mut state, 1);
+        let aim = Some(Target::Object(denial));
+        let seven = [(ManaColor::U, 2), (ManaColor::C, 5)];
+        cast(&mut state, opponent, (COMMANDEER, 0), &seven, aim);
+        pass(&mut state, 2);
+        if let Decision::ChooseEffectTargets { .. } = advance_until_decision(&mut state) {
+            let keep = Action::ChooseEffectTarget(Target::Object(target));
+            act(&mut state, keep).unwrap();
+            advance_until_decision(&mut state);
+        }
+        let row = state.stack.last().unwrap();
+        assert_eq!((row.source, row.controller), (denial, opponent));
+        assert_eq!(row.targets, [Target::Object(target)]);
+        let last = state.engine.event_history.iter().rev().find_map(|event| {
+            let CommittedEvent::EternalOwnedDrawV1 { journal } = event else {
+                return None;
+            };
+            Some(&**journal)
+        });
+        assert!(matches!(last, Some(JournalV1::DenialV1(Rebound { .. }))));
+        (state, lists, bolt)
+    }
+
+    /// Remand returned the Bolt before the row was written. Then the opponent
+    /// casts the other Bolt (0) or the returned one (1).
+    #[test]
+    fn issue1691_a_stolen_denial_does_not_say_which_card_was_cast() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let games = [0, 1].map(|which| {
+                let (mut state, lists, first) = stolen_denial(me, "Remand", false);
+                assert_eq!(state.objects.get(first).zone, Zone::Hand);
+                pass(&mut state, 1);
+                let aim = Some(Target::Player(me));
+                let again = cast(&mut state, me.opponent(), (BOLT, which), &RED, aim);
+                assert_eq!(again == first, which == 1);
+                (state, lists)
+            });
+            check_same_refusal(games, me, &format!("{me:?}"), in_a_hidden_row);
+        }
+    }
+
+    /// The row keeps what the viewer followed: a countered Bolt, a countered
+    /// copy and its countered original, and a Bolt that is back in the viewer's
+    /// own hand.
+    #[test]
+    fn issue1691_a_stolen_denial_whose_target_left_before_plays_on() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let both = [me, me.opponent()];
+            for (removal, copied, viewers) in [
+                ("Counterspell", false, &both[..]),
+                ("Counterspell", true, &both[..]),
+                ("Remand", false, &both[1..]),
+            ] {
+                let (mut state, lists, _) = stolen_denial(me, removal, copied);
+                float(&mut state, me.opponent(), &RED);
+                let at = format!("{me:?}, {removal}, copied {copied}");
+                check_views(&state, &lists, &at, Next::Through(None), viewers);
+            }
+        }
+    }
+
     /// Ragavan phases in while a Phantasmal Image is a copy of the other
     /// player's Ragavan. The choice between the two comes before the trigger of
     /// the same upkeep is put on the stack. That trigger is the initiative's,
