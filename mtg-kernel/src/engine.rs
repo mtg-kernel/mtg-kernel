@@ -24093,6 +24093,97 @@ fn remaining_cast_payment_is_payable(
         .is_some()
 }
 
+/// What a cast announces and its stack row shows once the cast is paid for
+/// (601.2b). `begin_cast` leaves these values empty in the row. Targets have
+/// their own fields.
+struct AnnouncedRowV1 {
+    cast_method: CastMethodV4,
+    mode_chosen: u8,
+    kicked: bool,
+    battlemage_kickers: u8,
+    x_value: u16,
+    optional_additional_cost_paid: Option<card_def::OptionalAdditionalCostDef>,
+}
+
+impl AnnouncedRowV1 {
+    fn of(pending: &PendingCast, cast_method: CastMethodV4, def: &card_def::CardDef) -> Self {
+        let first_kicker = pending.kicked == Some(true);
+        let mut kicked = first_kicker;
+        let mut battlemage_kickers = 0;
+        if crate::eternal_premodern_p2b_v1::is_thornscape(def) {
+            let white = pending.thornscape_white_kicker_v1 == Some(true);
+            kicked |= white;
+            battlemage_kickers = u8::from(first_kicker) | (u8::from(white) << 1);
+        }
+        Self {
+            cast_method,
+            // The Omen/Adventure selection is canonicalized into `cast_method`;
+            // the spell's own modal index remains zero because the front-face
+            // mode2 program is unrelated to the alternative characteristics.
+            mode_chosen: if matches!(cast_method, CastMethodV4::Omen | CastMethodV4::Bestow) {
+                0
+            } else {
+                pending.mode_chosen.unwrap_or(0)
+            },
+            kicked,
+            battlemage_kickers,
+            x_value: pending.selected_x_v59().unwrap_or(0),
+            optional_additional_cost_paid: def
+                .optional_additional_cost
+                .filter(|_| pending.optional_additional_cost_paid == Some(true)),
+        }
+    }
+
+    fn is_shown_by(&self, item: &StackItem) -> bool {
+        item.v4.cast_method == Some(self.cast_method)
+            && item.mode_chosen == self.mode_chosen
+            && item.kicked == self.kicked
+            && item.v4.battlemage_kickers_v1.0 == self.battlemage_kickers
+            && item.v4.x_value == self.x_value
+            && item.v4.optional_additional_cost_paid == self.optional_additional_cost_paid
+    }
+}
+
+fn casts_face_down_from_hand(def: &card_def::CardDef) -> bool {
+    def.alt_cost
+        .is_some_and(|alt| alt.condition == card_def::AltCostCondition::DisguiseFromHand)
+}
+
+/// Whether the row of a cast in payment already shows all that `cast` announced
+/// (#1837). `cast` is the pending cast of the question's original world. The
+/// engine picks an only possible mode, kicker or X itself and pays in the same
+/// advance, so a choice that is still open there may be made by now.
+fn unpaid_row_shows_announcement(state: &GameState, item: &StackItem, cast: &PendingCast) -> bool {
+    let object = state.objects.get(item.source);
+    let def = &card_def::CARD_DEFS[object.card_def as usize];
+    let Some(staged_method) = item.v4.cast_method else {
+        return false;
+    };
+    let (Some(mode), Some(kicked)) = (cast.mode_chosen, cast.kicked) else {
+        return false;
+    };
+    if cast.cast_mode.is_none()
+        || cast.selected_x_v59().is_none()
+        || cast.optional_additional_cost_paid.is_none()
+        || (crate::eternal_premodern_p2b_v1::is_thornscape(def)
+            && cast.thornscape_white_kicker_v1.is_none())
+    {
+        return false;
+    }
+    let cast_method = finalized_cast_method(cast, staged_method, def);
+    // A Disguise card is face down from the start. A normal cast turns it up.
+    let face_is_right = !casts_face_down_from_hand(def)
+        || object.v4.face_down_v1.is_some() == (cast_method == CastMethodV4::Alternative);
+    // These two have targets or characteristics of their own.
+    let own_form = matches!(cast_method, CastMethodV4::Omen | CastMethodV4::Bestow);
+    face_is_right
+        && !own_form
+        && cast.targets_chosen.is_empty()
+        && selected_spell_target_spec(def, mode, kicked)
+            .is_some_and(|spec| pending_cast_targeting_is_complete(cast, spec))
+        && AnnouncedRowV1::of(cast, cast_method, def).is_shown_by(item)
+}
+
 pub(crate) fn finalized_cast_method(
     pending: &PendingCast,
     staged_method: CastMethodV4,
@@ -30773,12 +30864,13 @@ fn validated_stack_item_target_metadata_with_denial(
         item.kind == StackItemKind::Spell
             && item.v4.source_contract == Some(pending.source_contract)
     }) || mandatory_cast_cost_v1::linked_placeholder(state, item)?
-        // The row gets its targets after the payment. A spell that has chosen
-        // some is refused below, so that no view shows it without targets.
+        // The row gets its targets, mode, X and kicker after the payment. A
+        // spell that announced more than the row shows is refused below, so
+        // that no view shows it with a wrong value.
         || matches!(
             mandatory_cast_cost_v1::cast_in_payment(state, item)?,
             Some(mandatory_cast_cost_v1::CastInPaymentV1::Genuine(cast))
-                if cast.targets_chosen.is_empty()
+                if unpaid_row_shows_announcement(state, item, cast)
         )
     {
         if item.kind != StackItemKind::Spell
@@ -44317,21 +44409,20 @@ fn finalize_owned_cast_in_scope(
         pending.controller,
         cast_method,
     )?;
-    let x_value = pending.selected_x_v59().unwrap_or(0);
+    let announced = AnnouncedRowV1::of(&pending, cast_method, def);
+    let x_value = announced.x_value;
     // The complete local plan was prepared before any real discard or mana
     // payment. Capture provenance inputs before consuming it exactly once.
     let object_cost_chosen = payment.ordered_objects.clone();
     let optional_cost_objects = payment.optional_objects.clone();
     let chosen_creature_cost = payment.chosen_creature;
     let was_kicked = pending.kicked == Some(true);
-    let paid_optional_additional_cost = if pending.optional_additional_cost_paid == Some(true) {
-        Some(
-            def.optional_additional_cost
-                .expect("prepared optional cost remains definition-owned"),
-        )
-    } else {
-        None
-    };
+    let paid_optional_additional_cost = announced.optional_additional_cost_paid;
+    assert_eq!(
+        paid_optional_additional_cost.is_some(),
+        pending.optional_additional_cost_paid == Some(true),
+        "prepared optional cost remains definition-owned"
+    );
     crate::standard_cards_v1::clear_payment_sources(state);
     let mandatory_payment_input = mandatory_cast_cost_v1::record_input(state, &pending)?;
     let greatwurm_payment_input = greatwurm_cast_v1::record_input(state, &pending)?;
@@ -44630,24 +44721,10 @@ fn finalize_owned_cast_in_scope(
     item.v4.target_contracts = pending.target_contracts;
     item.discarded = discarded;
     item.discarded.extend(compound_printed_discards);
-    // The Omen/Adventure selection is canonicalized into `cast_method`; the
-    // spell's own modal index remains zero because the front-face mode2
-    // program is unrelated to the alternative characteristics.
-    item.mode_chosen = if matches!(cast_method, CastMethodV4::Omen | CastMethodV4::Bestow) {
-        0
-    } else {
-        pending.mode_chosen.unwrap_or(0)
-    };
-    item.kicked = was_kicked;
-    if crate::eternal_premodern_p2b_v1::is_thornscape(def) {
-        let white = pending.thornscape_white_kicker_v1 == Some(true);
-        item.kicked |= white;
-        item.v4.battlemage_kickers_v1.0 = u8::from(was_kicked) | (u8::from(white) << 1);
-    }
-    if def
-        .alt_cost
-        .is_some_and(|alt| alt.condition == card_def::AltCostCondition::DisguiseFromHand)
-    {
+    item.mode_chosen = announced.mode_chosen;
+    item.kicked = announced.kicked;
+    item.v4.battlemage_kickers_v1.0 = announced.battlemage_kickers;
+    if casts_face_down_from_hand(def) {
         state.objects.get_mut(pending.spell).v4.face_down_v1 =
             (cast_method == CastMethodV4::Alternative).then_some(crate::state::FaceDownV1 {
                 disguised: true,
