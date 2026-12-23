@@ -664,10 +664,13 @@ impl MetamorphCopyV1 {
                 _ => None,
             }
         });
-        let is_exhume = self.reanimated_by.is_some_and(|src| {
-            CARD_DEFS
-                .get(usize::from(src.card_def))
-                .is_some_and(|def| def.name == "Exhume")
+        // The zone that the other player's card leaves in the same batch.
+        let sibling_from = self.reanimated_by.and_then(|src| {
+            match CARD_DEFS.get(usize::from(src.card_def))?.name {
+                "Exhume" => Some(Zone::Graveyard),
+                "Stronghold Gambit" => Some(Zone::Hand),
+                _ => None,
+            }
         });
         // CR 614.12: positively bind the Mox Diamond land discard to this exact
         // producer's resolution rather than an earlier unrelated discard while
@@ -736,8 +739,8 @@ impl MetamorphCopyV1 {
         // discard between the land move and `paid_at`. For non-batch routes and
         // Show and Tell, `paid_at` appears immediately before `receipt_at`. For
         // simultaneous multi-event batches (Goblin Welder's sacrificed artifact
-        // or Exhume's other-player simultaneous return), the sibling member may
-        // commit between `paid_at` and `receipt_at`.
+        // or the other player's card with Exhume or Stronghold Gambit), the
+        // sibling member may commit between `paid_at` and `receipt_at`.
         let is_matching_paid = |ev: &CommittedEvent| {
             matches!(
                 ev,
@@ -756,7 +759,7 @@ impl MetamorphCopyV1 {
                     )
             )
         };
-        let paid_at = if welder_sacrificed.is_some() || is_exhume {
+        let paid_at = if welder_sacrificed.is_some() || sibling_from.is_some() {
             let Some(offset) = history[at + 1..receipt_at]
                 .iter()
                 .position(is_matching_paid)
@@ -780,27 +783,45 @@ impl MetamorphCopyV1 {
                 to: Zone::Graveyard | Zone::Exile,
                 ..
             } if welder_sacrificed == Some(*object) => true,
+            // The other player's card, which Containment Priest may exile instead (CR 614.6).
             CommittedEvent::ZoneChange {
-                from: Zone::Graveyard,
-                to: Zone::Battlefield,
+                from,
+                to: Zone::Battlefield | Zone::Exile,
                 controller_before,
                 ..
-            }
-            | CommittedEvent::ZoneChange {
+            } if sibling_from == Some(*from) && *controller_before != controller => true,
+            CommittedEvent::ZoneChange {
                 from: Zone::Hand,
                 to: Zone::Graveyard | Zone::Exile,
                 controller_before,
                 ..
-            } if is_exhume && *controller_before != controller => true,
-            CommittedEvent::MeddlingMageEntryV1 { .. } if is_exhume => true,
-            CommittedEvent::CopyEntryProvenanceV1 { journal } if is_exhume => matches!(
-                journal.as_ref(),
-                crate::copy_entry_v1::ProvenanceV1::CopyDiscardPaid {
-                    stack_item,
-                    land: sibling_land,
-                    ..
-                } if *stack_item == self.stack_item && sibling_land.controller != controller
-            ),
+            } if sibling_from.is_some() && *controller_before != controller => true,
+            CommittedEvent::MeddlingMageEntryV1 { .. } if sibling_from.is_some() => true,
+            // The other player's Mockingbird, which chose what it copies before the cards moved.
+            #[cfg(feature = "popular-202612-fixtures")]
+            CommittedEvent::CopyEntryProvenanceV1 { journal }
+                if sibling_from.is_some()
+                    && matches!(
+                        journal.as_ref(),
+                        crate::copy_entry_v1::ProvenanceV1::EntryCopyApplied { host, .. }
+                            if state
+                                .objects
+                                .try_get(host.object)
+                                .is_some_and(|live| live.owner != controller)
+                    ) =>
+            {
+                true
+            }
+            CommittedEvent::CopyEntryProvenanceV1 { journal } if sibling_from.is_some() => {
+                matches!(
+                    journal.as_ref(),
+                    crate::copy_entry_v1::ProvenanceV1::CopyDiscardPaid {
+                        stack_item,
+                        land: sibling_land,
+                        ..
+                    } if *stack_item == self.stack_item && sibling_land.controller != controller
+                )
+            }
             CommittedEvent::ZoneChange { .. }
             | CommittedEvent::SpellCast { .. }
             | CommittedEvent::Tap { .. }
@@ -1519,6 +1540,32 @@ fn entry_matches(
     }
 }
 
+/// Whether the spell or ability `row` can still ask `choice` after a copy of Mox Diamond discarded
+/// its land and before the cards move. Exhume and Stronghold Gambit can ask for a name for the
+/// other player's Meddling Mage. The December cards add what the other player's Mockingbird
+/// copies and, for every batch, how a card is exiled (CR 616.1).
+fn asked_beside_a_paid_copy(row: &crate::state::StackItem, choice: &GeneralChoiceV36) -> bool {
+    let two_players = row.v4.source_contract.is_some_and(|src| {
+        CARD_DEFS
+            .get(usize::from(src.card_def))
+            .is_some_and(|def| matches!(def.name, "Exhume" | "Stronghold Gambit"))
+    });
+    match choice {
+        GeneralChoiceV36::MeddlingMageV1 { .. } => two_players,
+        #[cfg(feature = "popular-202612-fixtures")]
+        GeneralChoiceV36::CopyEntryOptionV1 { choice, .. } => {
+            two_players
+                && matches!(
+                    choice.options.first(),
+                    Some(crate::copy_entry_v1::EntryAnswer::CreatureCopy(_))
+                )
+        }
+        #[cfg(feature = "popular-202612-fixtures")]
+        GeneralChoiceV36::ExileOrderV1 { .. } => true,
+        _ => false,
+    }
+}
+
 pub(crate) fn validate_retained(state: &GameState) -> Result<(), String> {
     vial::validate_live_paid(state)?;
     crate::copy_entry_v1::validate_retained_abilities(state)?;
@@ -1791,16 +1838,13 @@ pub(crate) fn validate_retained(state: &GameState) -> Result<(), String> {
                     .last()
                     .is_some_and(|row| show_and_tell::printed(row) && row.v4.stack_item_id == item)
             });
-        let pending_exhume =
-            matches!(
-                state
-                    .engine
-                    .linked_aura_operation_v1
-                    .pending_meddling_mage_v1
-                    .as_ref()
-                    .map(|p| &p.choice),
-                Some(GeneralChoiceV36::MeddlingMageV1 { .. })
-            ) && owner::pending_original_operation(state).is_some_and(|(original, _)| {
+        let pending_sibling = state
+            .engine
+            .linked_aura_operation_v1
+            .pending_meddling_mage_v1
+            .as_ref()
+            .is_some_and(|pending| {
+                let original = &pending.original;
                 original
                     .stack
                     .last()
@@ -1813,14 +1857,10 @@ pub(crate) fn validate_retained(state: &GameState) -> Result<(), String> {
                     })
                     .is_some_and(|row| {
                         row.v4.stack_item_id == item
-                            && row.v4.source_contract.is_some_and(|src| {
-                                CARD_DEFS
-                                    .get(usize::from(src.card_def))
-                                    .is_some_and(|def| def.name == "Exhume")
-                            })
+                            && asked_beside_a_paid_copy(row, &pending.choice)
                     })
             });
-        if !pending_show && !pending_exhume {
+        if !pending_show && !pending_sibling {
             return Err("copy-entry discard receipt has no matching copy entry".into());
         }
     }

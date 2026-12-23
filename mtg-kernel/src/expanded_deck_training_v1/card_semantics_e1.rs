@@ -1496,6 +1496,71 @@ mod tests {
         fs::remove_dir_all(root).unwrap();
     }
 
+    /// A FlatV9 hit gives back the checkpoint's whole section, by the
+    /// identity-only lookup and in the served train state, and keeps every
+    /// check of it. The full loads run with the cache switched off.
+    #[test]
+    fn a_flat_v9_cache_hit_keeps_the_card_semantics_section() {
+        let (root, initial, config, _) = fixture_files_v1("v9-hit");
+        let [_, _, v9] = v9_genesis_v1(&root, &initial);
+        let projection = config.load_v1().unwrap();
+        let mut section = projection.section_v1();
+        section.p_step = 1;
+        for (index, bits) in section.weight.iter_mut().enumerate() {
+            *bits = (index as f32 * 0.125 - 1.0).to_bits();
+        }
+        for (index, bits) in section.first_moments.iter_mut().enumerate() {
+            *bits = (0.5 - index as f32 * 0.0625).to_bits();
+        }
+        for (index, bits) in section.second_moments.iter_mut().enumerate() {
+            *bits = (index as f32 * 0.25).to_bits();
+        }
+        let mut saved = read_checkpoint_v1(v9.checkpoint.as_ref().unwrap()).unwrap();
+        saved.card_semantics = Some(section.clone());
+        let enabled = write_saved(&root, "enabled-v9.json", &v9, &mut saved);
+        let validate = |before: Option<&CardSemanticsV1>| {
+            load_expanded_update_bound_projection_v1(
+                &enabled,
+                &saved.trajectories,
+                f32::from_bits(saved.learning_rate_bits),
+                f32::from_bits(saved.value_coefficient_bits),
+                before,
+            )
+        };
+        let state = || {
+            let bytes = read_pinned_shared_v1(&enabled.play_import).unwrap();
+            let remember = CacheRememberV1::WithState;
+            load_learner_from_source_bytes_v1(&enabled, &bytes, None, remember).unwrap()
+        };
+        let full = loaded_source_cache_v1::bypassed_for_test_v1(|| validate(Some(&projection)));
+        let (full_identity, full_projection) = full.unwrap();
+        let full_state = loaded_source_cache_v1::bypassed_for_test_v1(state);
+        state();
+        let hits = loaded_source_cache_v1::flat_matches_for_test_v1();
+        let (identity, restored) = validate(Some(&projection)).unwrap();
+        let served = state();
+        assert_eq!(
+            loaded_source_cache_v1::flat_matches_for_test_v1(),
+            hits + 2,
+            "both loads are hits"
+        );
+        assert_eq!(identity, full_identity);
+        assert_eq!(restored.unwrap().section_v1(), section);
+        assert_eq!(full_projection.unwrap().section_v1(), section);
+        for loaded in [&full_state, &served] {
+            assert_eq!(loaded.state.loaded_card_semantics.as_ref(), Some(&section));
+            assert_eq!(loaded.identity, full_identity);
+        }
+        let other = CardSemanticsV1::fixture_v1();
+        for before in [None, Some(&other)] {
+            let full = loaded_source_cache_v1::bypassed_for_test_v1(|| validate(before));
+            let full = full.err().unwrap();
+            assert!(full.contains("card semantics binding"));
+            assert_eq!(validate(before).err().unwrap(), full);
+        }
+        fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn checkpoint_and_probe_refuse_explicit_null() {
         let (_, _, saved) = super::super::tests::checkpoint_fixture_v1();
