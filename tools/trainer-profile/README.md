@@ -69,6 +69,6 @@ The proof after a guided build: with `-pgo-warn-missing-function` the compiler n
 
 If the trainer refuses a game, the tool leaves it out together with the second game of its pair and starts again without them. The manifest names both. A refusal means that the encoder has no words for something in the game, or that the game did not end by the rules. More than 24 games left out are an error, and so is every other end of a training: an error of the network, a full disk, a panic, or a game that never ends. The message then names the open games, and the card of an endless one belongs in `cannot_play_yet`.
 
-No game uses a card of the real Cube list. The training with the card table reads the Cube's own table (`data/card_semantics_v1/cube_table_v1_full.json`), because the trainer accepts no other.
+No game uses a card of the real Cube list. The training with the card table reads the Cube's own table, because the trainer accepts no other.
 
 The tests are in `tools/ci/tests/test_trainer_profile.py`.
