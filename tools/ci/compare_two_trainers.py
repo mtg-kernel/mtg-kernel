@@ -114,7 +114,7 @@ def timing_table(name, updates):
 # Fields that name the program which wrote a file, not a result.
 PROGRAM = {"executable_sha256", "git_commit", "implementation_sha256", "tracked_tree_sha256"}
 # A is the first program, B the second. Neighbours form a pair.
-ORDER = {"plain": "ABBAAB", "table": "ABBA"}
+ORDER = {"plain": "ABBAAB", "table": "ABBAAB"}
 RATIOS = {"whole update": list(GROUPS), "games": ["collect"], "learning step": ["learning step"]}
 
 

@@ -23,7 +23,7 @@ env:
 jobs:
   plan:
     name: Read the list of programs
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'speed-lead/two-trainers-probe-20261223'
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'speed-lead/small-parts-probe-20261223'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     outputs:
