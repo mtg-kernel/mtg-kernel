@@ -5,8 +5,9 @@
 //! ability costs {1}, paying it can make the room (#1661).
 //!
 //! Some priority windows opened only because of mana that such a tap can't
-//! add. The last tests here show what a player can still do in them, under
-//! each rule for priority windows.
+//! add, or that a tapped Lotus Petal can't make (#1618). The last tests here
+//! show what a player can still do in them, under each rule for priority
+//! windows.
 //!
 //! Every position is played for both seats, live and with a reload before
 //! each decision.
@@ -1688,19 +1689,14 @@ impl Growth {
 }
 
 /// The opponent's end step. The player's Ancestral Recall is on the stack, and
-/// the opponent's Spell Pierce on it. The player has an untapped Tomb and
-/// Cradle, and Veil of Summer in hand. Returns the Recall and the Tomb.
-fn await_spell_pierce(game: &mut Game, growth: Growth) -> (ObjectId, ObjectId) {
+/// the opponent's Spell Pierce on it. The player may act. Returns the Recall.
+fn await_spell_pierce_on_recall(game: &mut Game) -> ObjectId {
     let player = game.player;
     let opponent = player.opponent();
     game.state.active_player = opponent;
     game.state.priority_player = opponent;
-    let tomb = game.put("Ancient Tomb");
-    let cradle = game.put("Gaea's Cradle");
-    growth.enchant(game, cradle, tomb);
     game.put("Island");
     let recall = game.put_for(player, "Ancestral Recall", Zone::Hand);
-    game.put_for(player, "Veil of Summer", Zone::Hand);
     game.put_for(opponent, "Island", Zone::Battlefield);
     let pierce = game.put_for(opponent, "Spell Pierce", Zone::Hand);
 
@@ -1714,7 +1710,17 @@ fn await_spell_pierce(game: &mut Game, growth: Growth) -> (ObjectId, ObjectId) {
     game.next();
     assert_eq!(game.state.stack.len(), 2);
     assert_eq!(game.mana(), [0; 6]);
-    (recall, tomb)
+    recall
+}
+
+/// The same with an untapped Tomb and Cradle, and Veil of Summer in hand.
+/// Returns the Recall and the Tomb.
+fn await_spell_pierce(game: &mut Game, growth: Growth) -> (ObjectId, ObjectId) {
+    let tomb = game.put("Ancient Tomb");
+    let cradle = game.put("Gaea's Cradle");
+    growth.enchant(game, cradle, tomb);
+    game.put_for(game.player, "Veil of Summer", Zone::Hand);
+    (await_spell_pierce_on_recall(game), tomb)
 }
 
 /// The Tomb's mana can pay for Spell Pierce if the player taps it before Spell
@@ -2011,6 +2017,278 @@ fn issue1619_a_treasure_used_before_the_cradle_keeps_the_window_for_echo() {
         assert_eq!(table.zone(upkeep.guide), Zone::Graveyard, "{label}");
         for unused in [upkeep.treasure, upkeep.diamond] {
             assert_eq!(table.zone(unused), Zone::Battlefield, "{label}");
+        }
+    }
+}
+
+const PETAL: &str = "Lotus Petal";
+const CONSTRUCT: &str = "Karn Construct Token";
+
+/// Artifacts beside Urza, Lord High Artificer, who can tap each for {U}.
+struct UrzasArtifacts {
+    /// "Tap `source`": it could make {R} itself while it was untapped.
+    tap_source: Action,
+    /// "Tap `helper`": it makes no mana without Urza.
+    tap_helper: Action,
+    source: ObjectId,
+}
+
+/// Puts Urza, `helper` and `source` onto the battlefield, and a second Petal if
+/// `spare`. Lightning Bolt is in hand.
+fn put_urza(game: &mut Game, source: &str, helper: &str, spare: bool) -> UrzasArtifacts {
+    let urza = game.put("Urza, Lord High Artificer");
+    let helper = game.put(helper);
+    let source = game.put(source);
+    if spare {
+        game.put(PETAL);
+    }
+    game.put_for(game.player, "Lightning Bolt", Zone::Hand);
+    let tap = |artifact| Action::ActivateManaAbilityWithCostTarget(urza, U, artifact);
+    UrzasArtifacts {
+        tap_source: tap(source),
+        tap_helper: tap(helper),
+        source,
+    }
+}
+
+/// The artifacts in the two tests below: the one that Urza taps first, the one
+/// that is left for him, and whether there is a second Petal.
+///
+/// A tapped Mox Ruby was never offered. So with it nothing changes, and it
+/// shows what the rules for priority windows do without the Petal's fault.
+/// Winter Orb can take the Construct's place. A second, untapped Petal is a
+/// real source of {R} for the Bolt.
+const BESIDE_URZA: [(&str, &str, bool); 4] = [
+    (PETAL, CONSTRUCT, false),
+    (PETAL, "Winter Orb", false),
+    ("Mox Ruby", CONSTRUCT, false),
+    (PETAL, CONSTRUCT, true),
+];
+
+impl Table {
+    /// Spell Pierce resolves and asks for {2}. The player pays with {U}{U}, and
+    /// `recall` resolves.
+    fn check_pierce_is_paid(&mut self, player: PlayerId, decision: Decision, recall: ObjectId) {
+        let decision = self.pass_on(decision);
+        assert!(
+            matches!(&decision, Decision::ChooseEffectBoolean { player: payer, .. }
+                if *payer == player),
+            "{}: {decision:?}",
+            self.label
+        );
+        assert_eq!(self.mana(player), pool(&[(U, 2)]), "{}", self.label);
+        self.act(Action::ChooseEffectBoolean(true));
+        for _ in 0..2 {
+            if self.zone(recall) == Zone::Stack {
+                self.act(Action::Pass);
+            }
+        }
+        assert_eq!(self.zone(recall), Zone::Graveyard, "{}", self.label);
+        // Three cards for the Recall, and maybe one for the turn.
+        let library = self.state.players[player.index()].library.len();
+        assert!(library <= 17, "{}: {library}", self.label);
+    }
+
+    /// Spell Pierce countered `recall`. The player drew at most the card for
+    /// the turn.
+    fn check_recall_is_countered(&self, player: PlayerId, recall: ObjectId) {
+        assert_eq!(self.zone(recall), Zone::Graveyard, "{}", self.label);
+        let library = self.state.players[player.index()].library.len();
+        assert!(library >= 19, "{}: {library}", self.label);
+    }
+
+    /// `paladin` can be plotted in the window that `decision` opens, but
+    /// nothing can be cast. The player plots it with their last four mana.
+    fn check_plot(&mut self, player: PlayerId, decision: &Decision, paladin: ObjectId) {
+        let Decision::CastSpellOrPass {
+            castable_spells,
+            plot_actions,
+            ..
+        } = decision
+        else {
+            panic!("{}: {decision:?}", self.label);
+        };
+        assert!(castable_spells.is_empty(), "{}", self.label);
+        assert_eq!(*plot_actions, [paladin], "{}", self.label);
+        self.act(Action::PlotSpell(paladin));
+        assert_eq!(self.zone(paladin), Zone::Exile, "{}", self.label);
+        let plotted = self.state.objects.get(paladin).plotted_turn;
+        assert!(plotted.is_some(), "{}", self.label);
+        assert_eq!(self.mana(player), [0; 6], "{}", self.label);
+    }
+
+    /// The main phase is over. `paladin` is still in hand, and the mana is gone.
+    fn check_plot_is_lost(&self, player: PlayerId, paladin: ObjectId) {
+        assert_ne!(self.state.step, Step::Main1, "{}", self.label);
+        assert_eq!(self.zone(paladin), Zone::Hand, "{}", self.label);
+        assert_eq!(self.mana(player), [0; 6], "{}", self.label);
+    }
+}
+
+/// The opponent's end step, with Spell Pierce on the player's Ancestral Recall.
+/// Urza can make {U}{U} for it with two artifacts. The first window opens for
+/// the Bolt, because the Petal can make {R}. After Urza taps the Petal, the
+/// mana test finds nothing to cast, and it doesn't look at the payment.
+///
+/// `ActionWindowsV1` and `ActionWindowsEndStepV1` asked there before #1618, only
+/// because the test counted {R} from the tapped Petal. Now they pass, and Spell
+/// Pierce counters the Recall. With Mox Ruby they always passed. `HarnessV2`
+/// never asks in an end step. The engine and `EngineWindowsV1` ask, now as
+/// before. If Urza taps the other artifact first, all of them but `HarnessV2`
+/// let the player pay. No card can be plotted in an end step, so an open plot
+/// can't keep this window. What happened before #1618 comes from reading that
+/// code, not from a run.
+#[test]
+fn issue1618_a_petal_tapped_for_urza_opens_no_window_to_pay_for_spell_pierce() {
+    // `HarnessV2` never asks here.
+    let all_others = [false, true, true, true];
+    let engine_only = [false, false, false, true];
+    for game in games() {
+        for (source, helper, spare) in BESIDE_URZA {
+            let mut game = game.copy();
+            let urza = put_urza(&mut game, source, helper, spare);
+            let recall = await_spell_pierce_on_recall(&mut game);
+            let player = game.player;
+
+            let (before, _) = game.windows(all_others);
+            if !spare {
+                // The engine, the two rules in the order of `WINDOW_RULES`, and
+                // `EngineWindowsV1`.
+                for (mut table, still_asks) in before.into_iter().zip([true, false, false, true]) {
+                    let decision = table.act(urza.tap_source.clone());
+                    let asks = table.asks(&game, &decision);
+                    assert_eq!(asks, still_asks, "{}: {decision:?}", table.label);
+                    if !asks {
+                        table.check_recall_is_countered(player, recall);
+                    }
+                }
+                // The other order.
+                for mut table in game.windows(all_others).0 {
+                    let decision = table.act(urza.tap_helper.clone());
+                    let asks = table.asks(&game, &decision);
+                    assert!(asks, "{}: {decision:?}", table.label);
+                    let decision = table.act(urza.tap_source.clone());
+                    table.check_pierce_is_paid(player, decision, recall);
+                }
+            }
+
+            game.act(urza.tap_source);
+            assert!(game.taps(urza.source).is_empty(), "{source}");
+            assert_eq!(game.mana(), pool(&[(U, 1)]));
+            // Without the second Petal, only Urza's other tap is tried. With
+            // it, a few tries find its {R}.
+            game.check_mana_test(spare, if spare { 11 } else { 1 });
+            let (asked, passed) = game.windows(if spare { all_others } else { engine_only });
+            if spare {
+                continue;
+            }
+            for mut table in asked {
+                let decision = table.act(urza.tap_helper.clone());
+                table.check_pierce_is_paid(player, decision, recall);
+            }
+            for (table, _) in passed {
+                table.check_recall_is_countered(player, recall);
+            }
+        }
+    }
+}
+
+/// The player's first main phase, with {G}{G} floating and Spinewoods Paladin
+/// in hand (plot {3}{G}). Urza can make the other two mana with two artifacts.
+/// The first window opens for the Bolt, because the Petal can make {R}. After
+/// Urza taps the Petal, the mana test finds nothing to cast, and it doesn't
+/// look at the plot (#1708).
+///
+/// `ActionWindowsV1` asked there before #1618, only because the test counted {R}
+/// from the tapped Petal. Now it passes, and the plot is lost for this turn.
+/// With Mox Ruby it always passed. The other three rules and the engine ask,
+/// now as before. With a third {G} the plot is open right after the Petal is
+/// tapped. Then all of them ask.
+///
+/// Once Urza has tapped both artifacts, in either order, the plot is all that is
+/// left. The engine, `ActionWindowsV1` and `EngineWindowsV1` ask. `HarnessV2`
+/// and `ActionWindowsEndStepV1` pass, as they always do with only a plot
+/// (#1708). Before #1618 the tapped Petal kept that window open for them too.
+/// What happened before #1618 comes from reading that code, not from a run.
+#[test]
+fn issue1618_a_petal_tapped_for_urza_opens_no_window_to_plot_with_his_construct() {
+    // The engine, and then the order of `WINDOW_RULES`.
+    let after_source = [true, true, true, false, true];
+    let after_both = [true, false, false, true, true];
+    for game in games() {
+        for (source, helper, spare) in BESIDE_URZA {
+            let mut game = game.copy();
+            let urza = put_urza(&mut game, source, helper, spare);
+            let player = game.player;
+            let paladin = game.put_for(player, "Spinewoods Paladin", Zone::Hand);
+            for forest in [0; 2].map(|_| game.put("Forest")) {
+                game.act(Action::ActivateManaAbility(forest));
+            }
+            game.next();
+            assert_eq!(game.mana(), pool(&[(G, 2)]));
+
+            let (before, _) = game.windows([true; 4]);
+            if !spare {
+                for (mut table, still_asks) in before.into_iter().zip(after_source) {
+                    let decision = table.act(urza.tap_source.clone());
+                    let asks = table.asks(&game, &decision);
+                    assert_eq!(asks, still_asks, "{}: {decision:?}", table.label);
+                    if !asks {
+                        table.check_plot_is_lost(player, paladin);
+                    }
+                }
+                // The other order.
+                for (mut table, still_asks) in game.windows([true; 4]).0.into_iter().zip(after_both)
+                {
+                    let decision = table.act(urza.tap_helper.clone());
+                    let asks = table.asks(&game, &decision);
+                    assert!(asks, "{}: {decision:?}", table.label);
+                    let decision = table.act(urza.tap_source.clone());
+                    let asks = table.asks(&game, &decision);
+                    assert_eq!(asks, still_asks, "{}: {decision:?}", table.label);
+                    if asks {
+                        table.check_plot(player, &decision, paladin);
+                    } else {
+                        table.check_plot_is_lost(player, paladin);
+                    }
+                }
+                // The plot is open with a third {G}, and Urza can still tap
+                // the other artifact.
+                let mut open = game.copy();
+                let forest = open.put("Forest");
+                open.act(Action::ActivateManaAbility(forest));
+                open.act(urza.tap_source.clone());
+                let decision = open.next();
+                assert!(open.taps(urza.source).is_empty(), "{source}");
+                for mut table in open.windows([true; 4]).0 {
+                    table.check_plot(player, &decision, paladin);
+                }
+            }
+
+            game.act(urza.tap_source);
+            assert!(game.taps(urza.source).is_empty(), "{source}");
+            assert_eq!(game.mana(), pool(&[(G, 2), (U, 1)]));
+            // Without the second Petal, only Urza's other tap is tried. With
+            // it, two more of his taps make five mana for the Paladin.
+            game.check_mana_test(spare, if spare { 2 } else { 1 });
+            let (asked, passed) = game.windows([true, true, spare, true]);
+            if spare {
+                continue;
+            }
+            // `ActionWindowsV1` isn't among them.
+            for (mut table, still_asks) in asked.into_iter().zip([true, false, false, true]) {
+                let decision = table.act(urza.tap_helper.clone());
+                let asks = table.asks(&game, &decision);
+                assert_eq!(asks, still_asks, "{}: {decision:?}", table.label);
+                if asks {
+                    table.check_plot(player, &decision, paladin);
+                } else {
+                    table.check_plot_is_lost(player, paladin);
+                }
+            }
+            for (table, _) in passed {
+                table.check_plot_is_lost(player, paladin);
+            }
         }
     }
 }
