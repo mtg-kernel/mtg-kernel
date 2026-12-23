@@ -1,6 +1,6 @@
 //! A permanent that stops being a land has no land types (205.1a, 205.3d).
 use super::*;
-use mtg_kernel::card_def::{CardType, Subtype};
+use mtg_kernel::card_def::{CardType, Subtype, Supertype};
 use mtg_kernel::engine::UnsupportedMechanic;
 
 #[path = "old_saves.rs"]
@@ -3638,5 +3638,151 @@ fn issue1519_every_eternal_and_popular_land_with_a_basic_type_was_read() {
             .iter()
             .any(|ability| ability.activation_zone == Zone::Battlefield);
         assert_eq!(on_the_battlefield, name == SANCTUM, "{name}");
+    }
+}
+
+/// Whether `object` left the battlefield with the record that its own abilities were
+/// gone. That record stands right before its only departure and nowhere else.
+fn left_without_abilities(state: &GameState, object: ObjectId) -> bool {
+    let stay = state.objects.get(object).zone_change_count - 1;
+    let is_mark = |event: &CommittedEvent| {
+        matches!(
+            event,
+            CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+                object: marked,
+                zone_change_count,
+            } if (*marked, *zone_change_count) == (object, stay)
+        )
+    };
+    let events: Vec<&CommittedEvent> = state.engine.event_history.iter().collect();
+    let departures: Vec<usize> = (0..events.len())
+        .filter(|&at| {
+            matches!(
+                events[at],
+                CommittedEvent::ZoneChange { object: moved, from: Zone::Battlefield, .. }
+                    if *moved == object
+            )
+        })
+        .collect();
+    let [departure] = departures[..] else {
+        panic!("expected one departure, got {departures:?}");
+    };
+    let marked = departure > 0 && is_mark(events[departure - 1]);
+    let marks = events.iter().filter(|event| is_mark(event)).count();
+    assert_eq!(marks, usize::from(marked), "marks of {object:?}");
+    marked
+}
+
+/// `name` as `actor`'s Vehicle. Blood Moon is there before the land, and Vision
+/// Charm changes the first basic land type it has before it becomes a creature.
+fn vehicle_with_set_type(
+    actor: PlayerId,
+    name: &str,
+    setter: Option<&str>,
+) -> (GameState, ObjectId) {
+    let mut state = game(actor);
+    if setter == Some(MOON) {
+        cast_setter(&mut state, actor, MOON);
+    }
+    let land = put(&mut state, actor, name, Zone::Battlefield);
+    if setter == Some(CHARM) {
+        let own = basic_types(&state, land)[0];
+        let first = [
+            Subtype::Plains,
+            Subtype::Island,
+            Subtype::Swamp,
+            Subtype::Mountain,
+            Subtype::Forest,
+        ]
+        .into_iter()
+        .zip(0..)
+        .find_map(|(subtype, place)| (subtype == own).then_some(place))
+        .unwrap();
+        charm_lands(&mut state, actor, [first, (first + 1) % 5]);
+    }
+    cast_life(&mut state, actor);
+    let targets = [Target::Object(land)];
+    cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+    (state, land)
+}
+
+/// Disenchant destroys `vehicle` alone, Akroma's Vengeance together with every
+/// other artifact, creature and enchantment. Either way it leaves with the record
+/// of its lost abilities if `marked`, and without it otherwise.
+fn check_departures(
+    state: &GameState,
+    actor: PlayerId,
+    vehicle: ObjectId,
+    marked: bool,
+    what: &str,
+) {
+    assert!(!engine::object_has_type(state, vehicle, CardType::Land));
+    assert!(engine::object_has_type(state, vehicle, CardType::Artifact));
+    for (spell, mana, colorless, targets) in [
+        (
+            "Disenchant",
+            vec![ManaColor::W],
+            1,
+            vec![Target::Object(vehicle)],
+        ),
+        ("Akroma's Vengeance", vec![ManaColor::W; 2], 4, Vec::new()),
+    ] {
+        for mut branch in [state.clone(), reload_mana_game(state)] {
+            let card = put(&mut branch, actor, spell, Zone::Hand);
+            pool(&mut branch, actor, &mana, colorless);
+            cast(&mut branch, card, &targets);
+            settled(&mut branch);
+            assert_eq!(branch.objects.get(vehicle).zone, Zone::Graveyard);
+            let found = left_without_abilities(&branch, vehicle);
+            assert_eq!(found, marked, "{what}, {spell}");
+        }
+    }
+}
+
+/// A land that became a Vehicle drops a set land type if it has no other ability on
+/// the battlefield than the mana of its own types. As it leaves, the game still
+/// records that none of its abilities was there, exactly as before #1519. Without
+/// that, Ultima would not come out the same when an older game checks it again.
+///
+/// Creeping Tar Pit and Theorist's Sanctum do have such an ability. They keep the
+/// set type and leave with the record too, and without a set type they have their
+/// ability and leave without it. The name has "popular_" in it so that the Popular
+/// run, which has the Sanctum, selects the test too.
+#[test]
+fn issue1519_eternal_and_popular_vehicles_that_drop_a_set_type_leave_as_before() {
+    let mut lands: Vec<&str> = LANDS_WITH_BASIC_TYPES
+        .iter()
+        .flat_map(|(_, names)| names.iter().copied())
+        .chain([TAR_PIT])
+        .collect();
+    if cfg!(feature = "popular-202612-fixtures") {
+        lands.push("Theorist's Sanctum");
+    }
+    for actor in [P0, P1] {
+        for &name in &lands {
+            let def = &CARD_DEFS[usize::from(card_id_by_name(name).unwrap())];
+            // The moon sets only nonbasic lands.
+            let basic = def.supertypes.contains(&Supertype::Basic);
+            for (setter, marked) in [(None, false), (Some(MOON), !basic), (Some(CHARM), true)] {
+                if name == TAR_PIT && setter == Some(CHARM) {
+                    continue; // It has no land type that the Charm could change.
+                }
+                let what = format!("{name}, {setter:?}");
+                let (state, vehicle) = vehicle_with_set_type(actor, name, setter);
+                check_departures(&state, actor, vehicle, marked, &what);
+            }
+        }
+
+        // Its own choice sets the type, with or without Blood Moon.
+        for moon in [false, true] {
+            let (mut state, passage) = animated_passage(actor);
+            if moon {
+                cast_setter(&mut state, actor, MOON);
+            }
+            let targets = [Target::Object(passage)];
+            cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            let what = format!("Multiversal Passage, Blood Moon: {moon}");
+            check_departures(&state, actor, passage, true, &what);
+        }
     }
 }

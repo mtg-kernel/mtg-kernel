@@ -752,3 +752,154 @@ fn issue1496_an_old_save_asks_for_the_splice_again_or_keeps_the_chosen_one() {
         }
     }
 }
+
+// ---- After an Ultima (#1519) ----------------------------------------------------------
+//
+// The game keeps the whole Ultima and compares it with a new run at every later
+// decision. A game that was saved after it stops if the run comes out differently.
+
+/// `actor` casts Ultima, which ends the turn. The game is at the opponent's upkeep.
+#[cfg(feature = "popular-202612-fixtures")]
+fn cast_ultima(state: &mut GameState, actor: PlayerId) {
+    let ultima = put(state, actor, "Ultima", Zone::Hand);
+    pool(state, actor, &[ManaColor::W; 2], 3);
+    cast(state, ultima, &[]);
+    settled(state);
+    assert_eq!(state.objects.get(ultima).zone, Zone::Exile);
+    let at = (state.active_player, state.step);
+    assert_eq!(at, (opponent_of(actor), Step::Upkeep));
+}
+
+/// The game after `actor`'s Ultima goes on for a whole round, also from a save.
+#[cfg(feature = "popular-202612-fixtures")]
+fn check_goes_on(state: &GameState, actor: PlayerId) {
+    for mut branch in [state.clone(), reload_mana_game(state)] {
+        to_next_own_main(&mut branch, actor);
+        assert_eq!(branch.active_player, actor);
+    }
+}
+
+/// Dryad Arbor dies to Ultima under a moon, as a Vehicle or as the creature land it
+/// is. Either way the game records first that its own abilities were gone, as it did
+/// before the Vehicle had no set type. The Magus dies at the same time.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1519_popular_ultima_records_an_arbor_under_a_moon_as_before() {
+    for actor in [P0, P1] {
+        for moon in [MOON, MAGUS] {
+            for vehicle in [true, false] {
+                let mut state = game(actor);
+                let moon = cast_setter(&mut state, actor, moon);
+                let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
+                if vehicle {
+                    let targets = [Target::Object(arbor)];
+                    cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+                }
+                let land = engine::object_has_type(&state, arbor, CardType::Land);
+                assert_eq!(land, !vehicle);
+                let magus = engine::object_has_type(&state, moon, CardType::Creature);
+                for mut branch in [state.clone(), reload_mana_game(&state)] {
+                    cast_ultima(&mut branch, actor);
+                    assert_eq!(branch.objects.get(arbor).zone, Zone::Graveyard);
+                    assert!(left_without_abilities(&branch, arbor));
+                    let died = branch.objects.get(moon).zone == Zone::Graveyard;
+                    assert_eq!(died, magus);
+                    check_goes_on(&branch, actor);
+                }
+            }
+        }
+    }
+}
+
+/// Tamiyo's Safekeeping gives the Vehicle indestructible while Blood Moon waits.
+/// The moon doesn't take that away anymore, because the Vehicle is no land, and so
+/// it survives the Ultima. Before #1519 it died.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1519_popular_ultima_spares_a_vehicle_that_safekeeping_protects() {
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
+        let target = [Target::Object(arbor)];
+        let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &target);
+        let moon = put(&mut state, actor, MOON, Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::R], 2);
+        cast(&mut state, moon, &[]);
+        let safekeeping = put(&mut state, actor, "Tamiyo's Safekeeping", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::G], 0);
+        cast(&mut state, safekeeping, &target);
+        next(&mut state);
+        assert_eq!(state.stack.len(), 2);
+        settled(&mut state);
+        assert_eq!(state.objects.get(moon).zone, Zone::Battlefield);
+        assert_eq!(state.players[actor.index()].life, 22);
+
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            assert!(engine::has_effective_keyword(
+                &branch,
+                arbor,
+                Keywords::INDESTRUCTIBLE
+            ));
+            cast_ultima(&mut branch, actor);
+            for permanent in [arbor, swift, moon] {
+                assert_eq!(branch.objects.get(permanent).zone, Zone::Battlefield);
+            }
+            let mut events = branch.engine.event_history.iter();
+            assert!(!events.any(|event| matches!(
+                event,
+                CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange { .. }
+            )));
+            check_goes_on(&branch, actor);
+        }
+    }
+}
+
+/// Flourishing Bloom-Kin is as big as the number of Forests. Yavimaya makes itself
+/// and an animated Plains Forests, but not a Plains that became a Vehicle. The game
+/// records the size with which Ultima destroys the Bloom-Kin: 1/1 beside the
+/// Vehicle, where it was 2/2 before #1519, and 2/2 beside the creature land.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1519_popular_ultima_records_a_bloom_kin_with_the_real_forests() {
+    for actor in [P0, P1] {
+        for (vehicle, size) in [(true, 1), (false, 2)] {
+            let mut state = game(actor);
+            let yavimaya = put(&mut state, actor, YAVIMAYA, Zone::Battlefield);
+            let plains = put(&mut state, actor, "Plains", Zone::Battlefield);
+            let bloom_kin = put(
+                &mut state,
+                actor,
+                "Flourishing Bloom-Kin",
+                Zone::Battlefield,
+            );
+            animate_with_nissa(&mut state, actor, plains);
+            if vehicle {
+                let targets = [Target::Object(plains)];
+                cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+            }
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                for (land, forest) in [(yavimaya, true), (plains, !vehicle)] {
+                    let found = engine::has_effective_subtype(&branch, land, Subtype::Forest);
+                    assert_eq!(found, forest);
+                }
+                assert!(branch
+                    .creature_stats_lki_v1
+                    .iter()
+                    .flatten()
+                    .next()
+                    .is_none());
+                cast_ultima(&mut branch, actor);
+                for permanent in [plains, bloom_kin] {
+                    assert_eq!(branch.objects.get(permanent).zone, Zone::Graveyard);
+                    assert!(!left_without_abilities(&branch, permanent));
+                }
+                let mut sizes = branch.creature_stats_lki_v1.iter().flatten();
+                let recorded = sizes
+                    .find(|row| row.source.object == bloom_kin)
+                    .map(|row| (row.power, row.toughness));
+                assert_eq!(recorded, Some((size, size)), "Vehicle: {vehicle}");
+                check_goes_on(&branch, actor);
+            }
+        }
+    }
+}
