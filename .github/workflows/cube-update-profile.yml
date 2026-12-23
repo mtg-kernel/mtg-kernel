@@ -1,0 +1,123 @@
+name: Cube update profile
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/cube-update-profile.yml
+      - tools/ci/cube_update_profile.py
+      - mtg-kernel/examples/cube_update_profile_inputs_v1.rs
+      - mtg-kernel/src/expanded_deck_training_v1/probe_phase_clock_v1.rs
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  profile:
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'speed-lead/search-probe-20261223'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        copy: [1]
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_PROFILE_RELEASE_DEBUG: line-tables-only
+      RUSTFLAGS: "-C force-frame-pointers=yes"
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Add swap space for the heavy builds
+        uses: ./.github/actions/zram-swap
+
+      - name: Guard the hosted Linux runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Install pinned Rust in a fresh toolchain directory
+        env:
+          RUSTUP_HOME: ${{ runner.temp }}/fdn-rustup
+        run: |
+          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          fdn_rust_channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          test -n "$fdn_rust_channel"
+          rustup toolchain install "$fdn_rust_channel" --profile minimal --component clippy --component rustfmt --no-self-update
+
+      - name: Set up pinned Python for the probe
+        uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version-file: .python-version
+
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-tests-ubuntu-24.04-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-registry-tests-ubuntu-24.04-
+
+      - name: Install and verify perf for this kernel
+        run: |
+          kernel=$(uname -r)
+          if ! sudo apt-get update -qq || ! sudo apt-get install -y --no-install-recommends "linux-tools-$kernel" time || ! perf version; then
+            echo "::error::No working perf for the running kernel $kernel (linux-tools-$kernel)"
+            exit 1
+          fi
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+
+      - name: Build the trainer and the input writer
+        run: |
+          cargo build --locked --release -p mtg-kernel --features eternal-fixtures \
+            --bin native_expanded_training_run_v1 --example cube_update_profile_inputs_v1
+
+      - name: Write the made-up inputs and settle the activation proof
+        run: |
+          mkdir results "$RUNNER_TEMP/probe" "$RUNNER_TEMP/tanh"
+          printf 'MTG_KERNEL_VECTOR_TANH_DIR=%s\n' "$RUNNER_TEMP/tanh" >> "$GITHUB_ENV"
+          export MTG_KERNEL_VECTOR_TANH_DIR="$RUNNER_TEMP/tanh"
+          trainer=target/release/native_expanded_training_run_v1
+          { git rev-parse HEAD; uname -r; perf version; nproc; lscpu; free -m; df -h "$RUNNER_TEMP"; sha256sum "$trainer"; } | tee results/host.txt
+          time "$trainer" --settle-vector-tanh
+          ls -l "$RUNNER_TEMP/tanh" | tee -a results/host.txt
+          time target/release/examples/cube_update_profile_inputs_v1 "$PWD" "$RUNNER_TEMP/probe/inputs" 2026122200001
+          for case in plain table; do
+            "$trainer" --validate-config "$RUNNER_TEMP/probe/inputs/$case.json" > "$RUNNER_TEMP/probe/$case-validated.txt"
+          done
+
+      - name: Time and sample the training runs and compare their results
+        timeout-minutes: 95
+        run: |
+          python tools/ci/cube_update_profile.py --results results --work "$RUNNER_TEMP/probe" \
+            --trainer target/release/native_expanded_training_run_v1 --inputs "$RUNNER_TEMP/probe/inputs"
+
+      - name: Save only text reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cube-update-profile-${{ matrix.copy }}-${{ github.run_attempt }}
+          path: |
+            results/*.txt
+            results/*.jsonl
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Report the hosted Linux runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report
