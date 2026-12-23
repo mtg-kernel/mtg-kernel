@@ -707,6 +707,184 @@ fn issue1442_a_later_tidebinder_takes_deathtouch_from_a_reef_over_witness_protec
     }
 }
 
+/// Passes and declares no attackers until `active`'s first main phase.
+fn pass_to_main(game: &mut Replay, active: PlayerId) {
+    while game.live.active_player != active || game.live.step != Step::Main1 {
+        let action = match &game.decision {
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        game.act(action);
+    }
+}
+
+/// Assimilation Aegis made a Restless Reef Llanowar Elves over the end of the turn.
+/// The Reef's animation was over then. On the next turn the Aegis moves on, and the
+/// Reef has no deathtouch and is no Shark. Gurmag Angler survives the block.
+///
+/// The size and the colors are still those of the old animation, as before #1442: at
+/// the end of the turn the game looked at Llanowar Elves, which has none.
+#[test]
+fn issue1442_a_reef_back_from_an_aegis_copy_has_no_expired_deathtouch() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let opponent = player.opponent();
+        let mut state = ready_at(player, Step::Main1);
+        let angler = put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
+        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let aegis = put(&mut state, player, "Assimilation Aegis", Zone::Hand);
+        let PendingLand {
+            mut game,
+            land: reef,
+            aura,
+            ..
+        } = reef_pending_under_witness(state, player, 1);
+        let check = |game: &Replay, card: &str, size: i32, colors: &[ManaColor]| {
+            for state in [&game.live, &game.restored] {
+                let object = state.objects.get(reef);
+                assert_eq!(object.name, card);
+                assert!(object.attachments.contains(&aura));
+                assert!(!engine::has_effective_keyword(
+                    state,
+                    reef,
+                    Keywords::DEATHTOUCH
+                ));
+                assert!(
+                    !engine::effective_keywords(state, reef, Keywords::DEATHTOUCH)
+                        .has(Keywords::DEATHTOUCH)
+                );
+                assert_eq!(
+                    engine::effective_subtype_ids(state, reef),
+                    [Subtype::Citizen.stable_id()]
+                );
+                assert_eq!(engine::effective_power(state, reef), size);
+                assert_eq!(engine::effective_toughness(state, reef), size);
+                assert!(engine::object_has_type(state, reef, CardType::Creature));
+                assert!(!engine::object_has_type(state, reef, CardType::Land));
+            }
+            game.colors(reef, colors);
+        };
+        game.pass_both();
+        assert!(game.live.stack.is_empty());
+
+        game.float(player, &[C, W, U]);
+        game.act(Action::CastSpell(aegis));
+        game.pass_both();
+        game.target(aegis, elves);
+        if matches!(game.decision, Decision::ChooseTargets { .. }) {
+            game.act(Action::FinishEffectSelection);
+        }
+        game.pass_both();
+        assert_eq!(game.live.objects.get(elves).zone, Zone::Exile);
+        let equip = |game: &mut Replay, creature: ObjectId| {
+            game.activate(aegis, 0, &[C, C], Some(creature));
+            // The equip ability, then the copy.
+            while !game.live.stack.is_empty() {
+                game.pass_both();
+            }
+            assert_eq!(game.live.objects.get(creature).name, "Llanowar Elves");
+        };
+        equip(&mut game, reef);
+        check(&game, "Llanowar Elves", 1, &[G, W]);
+
+        pass_to_main(&mut game, opponent);
+        pass_to_main(&mut game, player);
+        check(&game, "Llanowar Elves", 1, &[G, W]);
+        let brute = *game.live.players[player.index()]
+            .battlefield
+            .iter()
+            .find(|&&id| game.live.objects.get(id).name == "Gingerbrute")
+            .unwrap();
+        equip(&mut game, brute);
+        check(&game, "Restless Reef", 4, &[U, B]);
+
+        game.pass_both(); // Beginning of combat.
+        game.pass_both(); // Declare attackers.
+        game.act(Action::DeclareAttackers(vec![reef]));
+        assert!(game.live.stack.is_empty());
+        game.pass_both();
+        game.act(Action::DeclareBlockers(vec![(angler, reef)]));
+        game.pass_both();
+        for state in [&game.live, &game.restored] {
+            assert_eq!(state.objects.get(reef).zone, Zone::Graveyard);
+            assert_eq!(state.objects.get(angler).zone, Zone::Battlefield);
+            assert_eq!(state.objects.get(angler).damage, 4);
+        }
+    }
+}
+
+/// Restless Reef has its deathtouch over Witness Protection and kills Gurmag Angler.
+/// The Angler is then the top card of the graveyard of an opponent with Volrath's
+/// Shapeshifter. The game doesn't support it as that card's text and stops, as it
+/// always did for a Reef without the Aura. The Reef dies in the same combat. With
+/// Eternal Dragon, which is supported, the game goes on.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn issue1442_a_reef_over_witness_protection_can_reach_the_shapeshifter_stop() {
+    use mtg_kernel::engine::UnsupportedMechanic;
+
+    for player in [PlayerId::P0, PlayerId::P1] {
+        for (name, supported) in [("Gurmag Angler", false), ("Eternal Dragon", true)] {
+            let opponent = player.opponent();
+            let mut state = ready_at(player, Step::Main1);
+            let blocker = put(&mut state, opponent, name, Zone::Battlefield);
+            let shapeshifter = put(
+                &mut state,
+                opponent,
+                "Volrath's Shapeshifter",
+                Zone::Battlefield,
+            );
+            let PendingLand {
+                mut game,
+                land: reef,
+                ..
+            } = reef_pending_under_witness(state, player, 1);
+            game.pass_both();
+            assert!(game.live.stack.is_empty());
+            game.pass_both(); // Beginning of combat.
+            game.pass_both(); // Declare attackers.
+            game.act(Action::DeclareAttackers(vec![reef]));
+            game.pass_both();
+            game.act(Action::DeclareBlockers(vec![(blocker, reef)]));
+            game.act(Action::Pass);
+
+            // The last pass can end in the stop, which `Replay` doesn't allow.
+            let ends = [&game.live, &game.restored].map(|state| {
+                let mut state = state.clone();
+                engine::step(&mut state, Action::Pass).unwrap();
+                let decision = engine::advance_until_decision(&mut state);
+                (decision, state)
+            });
+            assert!(ends[0] == ends[1], "{name}: live and restored differ");
+            for (decision, state) in ends {
+                assert_eq!(state.objects.get(reef).zone, Zone::Graveyard, "{name}");
+                assert_eq!(state.players[opponent.index()].graveyard, [blocker]);
+                let stop = Decision::Halted {
+                    mechanic: UnsupportedMechanic::FullTextDonorOutsideSetV1,
+                    source: shapeshifter,
+                };
+                if supported {
+                    assert!(
+                        matches!(decision, Decision::CastSpellOrPass { .. }),
+                        "{name}: {decision:?}"
+                    );
+                    assert_eq!(engine::effective_power(&state, shapeshifter), 5);
+                    assert_eq!(engine::effective_toughness(&state, shapeshifter), 5);
+                    assert!(engine::has_effective_keyword(
+                        &state,
+                        shapeshifter,
+                        Keywords::FLYING
+                    ));
+                } else {
+                    assert_eq!(decision, stop, "{name}");
+                    let mut again = reload(&state);
+                    assert_eq!(engine::advance_until_decision(&mut again), stop);
+                }
+            }
+        }
+    }
+}
+
 /// Soulstone Sanctuary's later animation gives it every creature type over
 /// Witness Protection. Kellan's ability, borrowed later still, replaces them
 /// all (CR 613.7), so Kaito's emblem no longer counts it as a Ninja and four

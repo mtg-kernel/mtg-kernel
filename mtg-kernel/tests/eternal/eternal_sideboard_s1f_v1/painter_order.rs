@@ -318,6 +318,417 @@ fn issue1442_later_land_animations_apply_over_witness_protection() {
     }
 }
 
+const REEF: &str = "Restless Reef";
+const COTTAGE: &str = "Restless Cottage";
+
+/// What a creature land under Witness Protection is once an activation resolved
+/// after the Aura.
+struct Shown {
+    card: &'static str,
+    subtypes: &'static [Subtype],
+    size: (i32, i32),
+    colors: &'static [ManaColor],
+    deathtouch: bool,
+    unblockable: bool,
+    artifact: bool,
+}
+
+/// A Restless Reef after its own activation: a Shark with deathtouch.
+const REAL_REEF: Shown = Shown {
+    card: REEF,
+    subtypes: &[Subtype::Citizen, Subtype::Shark],
+    size: (4, 4),
+    colors: &[U, B],
+    deathtouch: true,
+    unblockable: false,
+    artifact: false,
+};
+
+/// A permanent that is or was a copy and shows a Restless Reef: the Aura alone,
+/// with that card's size and colors.
+const COPIED_REEF: Shown = Shown {
+    subtypes: &[Subtype::Citizen],
+    deathtouch: false,
+    ..REAL_REEF
+};
+
+fn check_shown(state: &GameState, land: ObjectId, shown: &Shown, what: &str) {
+    let copy = restored(state);
+    for game in [state, &copy] {
+        assert_eq!(zone(game, land), Zone::Battlefield, "{what}");
+        assert_eq!(game.objects.get(land).card_def, id(shown.card), "{what}");
+        for (card_type, expected) in [
+            (CardType::Creature, true),
+            (CardType::Land, false),
+            (CardType::Artifact, shown.artifact),
+        ] {
+            assert_eq!(
+                has_type(game, land, card_type),
+                expected,
+                "{what}: {card_type:?}"
+            );
+        }
+        let mut subtypes: Vec<u16> = shown.subtypes.iter().map(|ty| ty.stable_id()).collect();
+        subtypes.sort_unstable();
+        assert_eq!(
+            engine::effective_subtype_ids(game, land),
+            subtypes,
+            "{what}"
+        );
+        for (keyword, expected) in [
+            (Keywords::DEATHTOUCH, shown.deathtouch),
+            (Keywords::CANT_BE_BLOCKED, shown.unblockable),
+        ] {
+            assert_eq!(
+                engine::has_effective_keyword(game, land, keyword),
+                expected,
+                "{what}: {keyword:?}"
+            );
+            assert_eq!(
+                engine::effective_keywords(game, land, keyword).has(keyword),
+                expected,
+                "{what}: {keyword:?}"
+            );
+        }
+        let size = (
+            engine::effective_power(game, land),
+            engine::effective_toughness(game, land),
+        );
+        assert_eq!(size, shown.size, "{what}");
+    }
+    assert_colors(state, land, shown.colors);
+}
+
+/// `land` attacks alone, and the opponent's Gurmag Angler blocks it if it can. The
+/// Angler has 5 toughness, so it dies only to deathtouch.
+fn check_attack(state: &GameState, land: ObjectId, angler: ObjectId, shown: &Shown, what: &str) {
+    let opponent = state.active_player.opponent();
+    let hashes = [state.clone(), restored(state)].map(|mut game| {
+        run_until(
+            &mut game,
+            |s| s.step == Step::Main2,
+            |_, decision| match decision {
+                Decision::DeclareAttackers { .. } => Some(Action::DeclareAttackers(vec![land])),
+                Decision::DeclareBlockers { legal_blockers, .. } => {
+                    let can_block = legal_blockers.iter().any(|(attacker, blockers)| {
+                        *attacker == land && blockers.contains(&angler)
+                    });
+                    assert_eq!(can_block, !shown.unblockable, "{what}");
+                    let blocks = can_block.then_some((angler, land));
+                    Some(Action::DeclareBlockers(blocks.into_iter().collect()))
+                }
+                _ => None,
+            },
+        );
+        let life = game.players[opponent.index()].life;
+        if shown.unblockable {
+            assert_eq!(life, 20 - shown.size.0, "{what}");
+            assert_eq!(zone(&game, land), Zone::Battlefield, "{what}");
+        } else {
+            assert_eq!(life, 20, "{what}: blocked");
+            assert_eq!(zone(&game, land), Zone::Graveyard, "{what}");
+        }
+        if shown.deathtouch {
+            assert_eq!(zone(&game, angler), Zone::Graveyard, "{what}");
+        } else {
+            assert_eq!(zone(&game, angler), Zone::Battlefield, "{what}");
+            let damage = if shown.unblockable { 0 } else { 4 };
+            assert_eq!(game.objects.get(angler).damage, damage, "{what}");
+        }
+        game.state_hash()
+    });
+    assert_eq!(hashes[0], hashes[1], "{what}");
+}
+
+/// Teferi's +1 lets the active player cast Replenish at any time this turn.
+fn cast_teferi(state: &mut GameState) {
+    let player = state.active_player;
+    let teferi = put(state, player, "Teferi, Time Raveler", Zone::Hand);
+    pool(state, player, &[W, U], 1);
+    cast(state, teferi, &[]);
+    settled(state);
+    activate(state, teferi, 0, &[]);
+    settled(state);
+}
+
+/// Activates the creature land and leaves the ability on the stack.
+fn start_animation(state: &mut GameState, land: ObjectId, colored: &[ManaColor]) {
+    let player = state.active_player;
+    pool(state, player, colored, 2);
+    activate(state, land, 0, &[]);
+}
+
+/// Replenish puts Witness Protection on `land`, while everything that was already on
+/// the stack waits.
+fn witness_in_response(state: &mut GameState, land: ObjectId) {
+    let player = state.active_player;
+    let waiting = state.stack.len();
+    let aura = put(state, player, "Witness Protection", Zone::Graveyard);
+    let spell = put(state, player, "Replenish", Zone::Hand);
+    pool(state, player, &[W], 3);
+    cast(state, spell, &[]);
+    assert!(matches!(
+        settle(state),
+        Some(Decision::ChooseEffectTargets { legal_targets, .. })
+            if legal_targets.contains(&Target::Object(land))
+    ));
+    replay(state, |game| {
+        act(game, Action::ChooseEffectTarget(Target::Object(land)));
+        pass_until(game, |s| zone(s, spell) == Zone::Graveyard);
+        assert_eq!(game.stack.len(), waiting);
+        assert_eq!(game.objects.get(land).attachments, [aura]);
+    });
+}
+
+/// `land` is a creature, gets Witness Protection in response to one more activation,
+/// and that activation resolves last.
+fn animate_over_witness(state: &mut GameState, land: ObjectId, colored: &[ManaColor]) {
+    cast_teferi(state);
+    start_animation(state, land, colored);
+    replay(state, settled);
+    assert!(has_type(state, land, CardType::Creature));
+    start_animation(state, land, colored);
+    witness_in_response(state, land);
+    assert_eq!(state.stack.len(), 1);
+    replay(state, settled);
+}
+
+/// Liquimetal Coating makes `target` an artifact this turn.
+fn coat(state: &mut GameState, target: ObjectId) {
+    let player = state.active_player;
+    let coating = put(state, player, "Liquimetal Coating", Zone::Battlefield);
+    activate(state, coating, 0, &[Target::Object(target)]);
+    settled(state);
+    assert!(has_type(state, target, CardType::Artifact));
+}
+
+/// Saheeli makes the artifact `host` a copy of `model` until the end of the turn.
+fn saheeli_copies(state: &mut GameState, host: ObjectId, model: ObjectId) {
+    let player = state.active_player;
+    let saheeli = put(state, player, "Saheeli, Sublime Artificer", Zone::Hand);
+    pool(state, player, &[U, R], 1);
+    cast(state, saheeli, &[]);
+    settled(state);
+    let copied = state.objects.get(model).card_def;
+    replay(state, |game| {
+        let targets = [Target::Object(host), Target::Object(model)];
+        activate(game, saheeli, 0, &targets);
+        settled(game);
+        assert_eq!(game.objects.get(host).card_def, copied);
+    });
+}
+
+fn next_own_main(state: &mut GameState, player: PlayerId) {
+    for active in [player.opponent(), player] {
+        pass_until(state, |s| {
+            s.active_player == active && s.step == Step::Main1
+        });
+    }
+}
+
+/// Restless Cottage was animated after Witness Protection. Then Saheeli makes it a
+/// Restless Reef. Nobody activated that Reef's ability, so it has no deathtouch
+/// (707.2, 707.4), and Gurmag Angler survives the block. The other direction gives no
+/// new creature type either. Creeping Tar Pit still can't be blocked, as before #1442.
+///
+/// By the rules the land would also keep what its own activation gave it (611.2a),
+/// for example the Horror and its colors. It doesn't, also as before #1442.
+#[test]
+fn issue1442_a_copy_after_the_activation_brings_no_animation() {
+    for player in [P0, P1] {
+        for (own, colored, shown) in [
+            (
+                COTTAGE,
+                &[B, G],
+                Shown {
+                    artifact: true,
+                    ..COPIED_REEF
+                },
+            ),
+            (
+                REEF,
+                &[U, B],
+                Shown {
+                    card: COTTAGE,
+                    colors: &[B, G],
+                    artifact: true,
+                    ..COPIED_REEF
+                },
+            ),
+            (
+                COTTAGE,
+                &[B, G],
+                Shown {
+                    card: "Creeping Tar Pit",
+                    size: (3, 2),
+                    unblockable: true,
+                    artifact: true,
+                    ..COPIED_REEF
+                },
+            ),
+        ] {
+            let what = format!("{own} as {}", shown.card);
+            let mut state = main_phase(player);
+            let opponent = player.opponent();
+            let angler = put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
+            let land = put(&mut state, player, own, Zone::Battlefield);
+            let model = put(&mut state, player, shown.card, Zone::Battlefield);
+            animate_over_witness(&mut state, land, colored);
+            coat(&mut state, land);
+            coat(&mut state, model);
+            saheeli_copies(&mut state, land, model);
+            check_shown(&state, land, &shown, &what);
+            check_attack(&state, land, angler, &shown, &what);
+        }
+    }
+}
+
+/// The same position without a copy. Restless Reef has its deathtouch from an
+/// activation after Witness Protection, so Gurmag Angler dies. Restless Cottage has
+/// none.
+#[test]
+fn issue1442_a_real_activation_after_witness_protection_counts_in_combat() {
+    for player in [P0, P1] {
+        for (colored, shown) in [
+            (&[U, B], REAL_REEF),
+            (
+                &[B, G],
+                Shown {
+                    card: COTTAGE,
+                    subtypes: &[Subtype::Citizen, Subtype::Horror],
+                    colors: &[B, G],
+                    deathtouch: false,
+                    ..REAL_REEF
+                },
+            ),
+        ] {
+            let mut state = main_phase(player);
+            let opponent = player.opponent();
+            let angler = put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
+            let land = put(&mut state, player, shown.card, Zone::Battlefield);
+            animate_over_witness(&mut state, land, colored);
+            check_shown(&state, land, &shown, shown.card);
+            check_attack(&state, land, angler, &shown, shown.card);
+        }
+    }
+}
+
+/// Thespian's Stage is a Restless Cottage. Its activation waits, and its own copy
+/// ability resolves first and makes it a Restless Reef. The Cottage's ability gives no
+/// deathtouch. The Stage is tapped for its copy ability, so it can't attack.
+#[test]
+fn issue1442_a_source_that_changes_while_its_activation_waits_gets_no_deathtouch() {
+    for player in [P0, P1] {
+        let mut state = main_phase(player);
+        let opponent = player.opponent();
+        put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
+        let stage = put(&mut state, player, "Thespian's Stage", Zone::Battlefield);
+        let cottage = put(&mut state, player, COTTAGE, Zone::Battlefield);
+        let reef = put(&mut state, player, REEF, Zone::Battlefield);
+        pool(&mut state, player, &[], 2);
+        activate(&mut state, stage, 0, &[Target::Object(cottage)]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(stage).card_def, id(COTTAGE));
+        next_own_main(&mut state, player);
+
+        cast_teferi(&mut state);
+        start_animation(&mut state, stage, &[B, G]);
+        settled(&mut state);
+        assert!(has_type(&state, stage, CardType::Creature));
+        start_animation(&mut state, stage, &[B, G]);
+        // The ability that the Stage keeps comes after those of the card it copies.
+        let copy_again = def(COTTAGE).activated_abilities.len() as u8;
+        pool(&mut state, player, &[], 2);
+        activate(&mut state, stage, copy_again, &[Target::Object(reef)]);
+        witness_in_response(&mut state, stage);
+        assert_eq!(state.stack.len(), 2);
+
+        replay(&mut state, |game| {
+            pass_until(game, |s| s.stack.len() == 1);
+            assert_eq!(game.objects.get(stage).card_def, id(REEF));
+        });
+        replay(&mut state, settled);
+        assert!(state.objects.get(stage).tapped);
+        check_shown(&state, stage, &COPIED_REEF, "the Stage");
+    }
+}
+
+/// How a permanent came to be a Restless Reef.
+#[derive(Clone, Copy, Debug)]
+enum Past {
+    /// Thespian's Stage copied one, and still does.
+    StageCopy,
+    /// Saheeli made it Llanowar Elves, and that ended with the turn.
+    SaheeliEnded,
+    /// It left while Saheeli's copy ran, and was played again.
+    PlayedAgain,
+}
+
+/// The first main phase of `player`'s next turn, with that Reef and the opponent's
+/// Gurmag Angler.
+fn reef_with(player: PlayerId, past: Past) -> (GameState, ObjectId, ObjectId) {
+    let mut state = main_phase(player);
+    let opponent = player.opponent();
+    let angler = put(&mut state, opponent, "Gurmag Angler", Zone::Battlefield);
+    let reef = put(&mut state, player, REEF, Zone::Battlefield);
+    let mut land = reef;
+    if matches!(past, Past::StageCopy) {
+        land = put(&mut state, player, "Thespian's Stage", Zone::Battlefield);
+        pool(&mut state, player, &[], 2);
+        activate(&mut state, land, 0, &[Target::Object(reef)]);
+        settled(&mut state);
+    } else {
+        let elves = put(&mut state, player, "Llanowar Elves", Zone::Battlefield);
+        coat(&mut state, reef);
+        saheeli_copies(&mut state, reef, elves);
+    }
+    if matches!(past, Past::PlayedAgain) {
+        // As Llanowar Elves it is no land, so Echoing Truth can return it.
+        let bounce = put(&mut state, player, "Echoing Truth", Zone::Hand);
+        pool(&mut state, player, &[U], 1);
+        cast(&mut state, bounce, &[Target::Object(reef)]);
+        settled(&mut state);
+        assert_eq!(zone(&state, reef), Zone::Hand);
+        act(&mut state, Action::PlayLand(reef));
+        settled(&mut state);
+    }
+    next_own_main(&mut state, player);
+    assert_eq!(state.objects.get(land).card_def, id(REEF));
+    assert!(has_type(&state, land, CardType::Land));
+    assert!(!state.objects.get(land).tapped);
+    (state, land, angler)
+}
+
+/// #1442 isn't repaired for a permanent that is a copy, or was one since it entered.
+/// By the rules an activation after Witness Protection gives this Restless Reef
+/// deathtouch. The game reads the activation from the card that the permanent shows
+/// now, and can't tell whether that was the card then (#1211). So the Aura stays
+/// alone, as before #1442.
+#[test]
+fn issue1442_a_later_activation_of_a_copy_still_misses_deathtouch() {
+    for player in [P0, P1] {
+        for past in [Past::StageCopy, Past::SaheeliEnded] {
+            let what = format!("{past:?}");
+            let (mut state, land, angler) = reef_with(player, past);
+            animate_over_witness(&mut state, land, &[U, B]);
+            check_shown(&state, land, &COPIED_REEF, &what);
+            check_attack(&state, land, angler, &COPIED_REEF, &what);
+        }
+    }
+}
+
+/// A Restless Reef that was a copy and came back as itself is a new permanent. An
+/// activation after Witness Protection counts for it.
+#[test]
+fn issue1442_a_former_copy_that_came_back_has_its_own_activation() {
+    for player in [P0, P1] {
+        let (mut state, land, angler) = reef_with(player, Past::PlayedAgain);
+        animate_over_witness(&mut state, land, &[U, B]);
+        check_shown(&state, land, &REAL_REEF, "played again");
+        check_attack(&state, land, angler, &REAL_REEF, "played again");
+    }
+}
+
 #[test]
 fn zoetic_glyph_sets_stats_and_type_without_replacing_tar_pits_colors() {
     for player in [P0, P1] {
