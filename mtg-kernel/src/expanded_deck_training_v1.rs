@@ -4355,12 +4355,19 @@ fn collect_episode_hooked_with_options_v1(
     let fixture = crate::spellbench_scorer_v1::fixture_transport_v1::begin_episode_v1()?;
     // T15 keeps its own copy for a subsequent typed refusal.
     let mut last_action: Option<(Option<u16>, u8)> = None;
+    // Below the rows, so that it is dropped before them.
+    #[cfg(feature = "eternal-fixtures")]
+    let leaving = physical_progress
+        .as_deref()
+        .map(m3_progress_v1::ActiveAttempt::leaving);
     loop {
         match session.current_response() {
             FastActorResponseV1::Terminal(terminal) => {
                 #[cfg(feature = "eternal-fixtures")]
-                if let Some(attempt) = physical_progress.as_deref() {
-                    attempt.game_over();
+                if let Some(leaving) = &leaving {
+                    let natural =
+                        terminal.terminal_classification == TerminalClassificationV1::Natural;
+                    leaving.game_over(natural);
                 }
                 if terminal.terminal_classification != TerminalClassificationV1::Natural {
                     return Err(CollectEpisodeErrorV1::NonNatural(Box::new(terminal)));
@@ -4396,10 +4403,24 @@ fn collect_episode_hooked_with_options_v1(
                 // D9 deals from the episode seed but samples from the attempt's
                 // two physical-seat streams. Replay the pair used at reset.
                 let play_seeds = play.is_some().then_some(seeds);
+                #[cfg(not(feature = "eternal-fixtures"))]
                 validate_trajectory_with_play_seeds_v1(&result, play_seeds)?;
+                #[cfg(feature = "eternal-fixtures")]
+                {
+                    let checked = validate_trajectory_with_play_seeds_v1(&result, play_seeds);
+                    if let (Err(_), Some(leaving)) = (&checked, &leaving) {
+                        // Before the rows in `result` are dropped.
+                        leaving.game_over(false);
+                    }
+                    checked?;
+                }
                 #[cfg(feature = "fixture-flat-v4-json")]
                 if let Some(fixture) = fixture {
                     fixture.finish_v1(result.decisions.len())?;
+                }
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(leaving) = leaving {
+                    leaving.naturally();
                 }
                 return Ok(result);
             }

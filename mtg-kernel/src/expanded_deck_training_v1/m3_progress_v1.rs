@@ -10,6 +10,13 @@ use super::m3_supervision_v1::Batch;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 use super::m3_supervision_v1::Moment;
 use super::{encoder_refusal_voids_v1::card_name_v1, CollectEpisodeErrorV1, ExpandedEpisodeV1};
+#[cfg(feature = "eternal-fixtures")]
+use serde_json::{json, Value};
+#[cfg(feature = "eternal-fixtures")]
+use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    OnceLock,
+};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -66,6 +73,13 @@ pub(super) struct Attempt {
     pub(super) started_at: Instant,
     learner_seat: u8,
     state: Mutex<Sample>,
+    /// The game's own thread has read the time of a change that is not in
+    /// `state` yet.
+    #[cfg(feature = "eternal-fixtures")]
+    changing: AtomicBool,
+    /// What the attempt failed with, typed. It is there before the `end`.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) failure: OnceLock<Value>,
 }
 
 /// The collector's outcome, before any retry, refork or publication decision.
@@ -97,9 +111,12 @@ pub(super) struct Sample {
     pub(super) first_expiry: Option<Expiry>,
     last_action: Option<(Option<u16>, u8)>,
     pub(super) expired: bool,
-    /// When the game itself was over. The collector's check of it comes later.
+    /// When the game itself was over, in whatever way. Its `end` comes later.
     #[cfg(feature = "eternal-fixtures")]
     pub(super) terminal_at: Option<Instant>,
+    /// It ended naturally, and the collector only checks it.
+    #[cfg(feature = "eternal-fixtures")]
+    checking: bool,
     /// `last_action` at the first expiry.
     #[cfg(feature = "eternal-fixtures")]
     pub(super) expiry_action: Option<(Option<u16>, u8)>,
@@ -119,6 +136,20 @@ impl Sample {
     #[cfg(feature = "eternal-fixtures")]
     pub(super) fn last_action(&self) -> Option<(Option<u16>, u8)> {
         self.last_action
+    }
+
+    /// Whether the game itself still goes on. The collector's check of a
+    /// finished one is something else.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) fn playing(&self) -> bool {
+        self.end.is_none() && self.terminal_at.is_none()
+    }
+
+    /// The game is over without a natural end, and the batch doesn't know yet
+    /// what follows from that. It can be fatal, so nothing starts meanwhile.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) fn unclassified(&self) -> bool {
+        self.end.is_none() && self.terminal_at.is_some() && !self.checking
     }
 
     // Check the previous gap before accepting progress or an end. A late
@@ -173,18 +204,84 @@ impl Attempt {
     pub(super) fn sample(&self, now: Instant) -> Sample {
         self.state().at(now)
     }
+
+    /// One change by the game's own thread. A look can hold the lock, so the
+    /// time is read before it is asked for, and `changing` tells the look.
+    #[cfg(feature = "eternal-fixtures")]
+    fn change(&self, change: impl FnOnce(&mut Sample, Instant)) {
+        self.changing.store(true, Ordering::SeqCst);
+        let now = Instant::now();
+        let mut state = self.state();
+        change(&mut state, now);
+        self.changing.store(false, Ordering::SeqCst);
+    }
+
+    /// The game is over, and its clock ends here. The first call dates it.
+    /// `checking`: it ended naturally, and only the check of it is left.
+    #[cfg(feature = "eternal-fixtures")]
+    fn game_over(&self, checking: bool) {
+        self.change(|state, now| {
+            if state.end.is_none() {
+                *state = state.at(now);
+                state.terminal_at.get_or_insert(now);
+                state.checking = checking;
+            }
+        });
+    }
 }
 
 /// One look at many attempts, all at the same time: it holds every lock while
-/// it reads the clock, so no step can come in between.
+/// it reads the clock, so no step can come in between. A change that has read
+/// its time already and waits for one of these locks comes first.
 #[cfg(feature = "eternal-fixtures")]
-pub(super) fn look(
-    attempts: &[Arc<Attempt>],
-    now: impl FnOnce() -> Instant,
-) -> (Instant, Vec<Sample>) {
-    let states: Vec<_> = attempts.iter().map(|attempt| attempt.state()).collect();
-    let now = now();
-    (now, states.iter().map(|state| state.at(now)).collect())
+pub(super) fn look(attempts: &[Arc<Attempt>], now: impl Fn() -> Instant) -> (Instant, Vec<Sample>) {
+    loop {
+        let states: Vec<_> = attempts.iter().map(|attempt| attempt.state()).collect();
+        let now = now();
+        let mut changing = attempts.iter().map(|attempt| &attempt.changing);
+        if !changing.any(|changing| changing.load(Ordering::SeqCst)) {
+            return (now, states.iter().map(|state| state.at(now)).collect());
+        }
+        drop(states);
+        std::thread::yield_now();
+    }
+}
+
+/// The collector holds it in the loop of a game, above everything that takes
+/// time to drop. However the loop is left, by a refusal, an error or a panic,
+/// the game is over from then on, before any row of it is dropped.
+#[cfg(feature = "eternal-fixtures")]
+pub(super) struct Leaving {
+    handle: Arc<Attempt>,
+    natural: bool,
+    #[cfg(test)]
+    batch: Option<Arc<Batch>>,
+}
+
+#[cfg(feature = "eternal-fixtures")]
+impl Leaving {
+    /// The session is at its end. `natural`: the collector checks it now.
+    pub(super) fn game_over(&self, natural: bool) {
+        self.handle.game_over(natural);
+        #[cfg(test)]
+        if let Some(batch) = &self.batch {
+            batch.reached(Moment::GameOver(self.handle.game.slot));
+        }
+    }
+
+    /// The check has passed.
+    pub(super) fn naturally(mut self) {
+        self.natural = true;
+    }
+}
+
+#[cfg(feature = "eternal-fixtures")]
+impl Drop for Leaving {
+    fn drop(&mut self) {
+        if !self.natural {
+            self.game_over(false);
+        }
+    }
 }
 
 /// Only the attempt's stack frame owns a writer. No lookup by worker,
@@ -200,6 +297,9 @@ pub(super) struct ActiveAttempt {
     /// Set before the end of an attempt that is fatal for its slot.
     #[cfg(feature = "eternal-fixtures")]
     pub(super) failure: Option<SlotFailureV1>,
+    /// What `Attempt::failure` shows from the end on.
+    #[cfg(feature = "eternal-fixtures")]
+    failed_with: Option<Value>,
 }
 
 pub(super) fn begin(
@@ -212,15 +312,8 @@ pub(super) fn begin(
     // A supervised game that can't be recorded must not play unwatched.
     #[cfg(feature = "eternal-fixtures")]
     if let Some(batch) = observer.and_then(Observer::batch) {
-        return batch.begin(slot, || {
-            begin_at(
-                observer?,
-                slot,
-                scheduled,
-                attempt,
-                attempt_seed,
-                Instant::now(),
-            )
+        return batch.begin(slot, |now| {
+            begin_at(observer?, slot, scheduled, attempt, attempt_seed, now)
         });
     }
     begin_at(
@@ -265,8 +358,14 @@ fn begin_at(
             #[cfg(feature = "eternal-fixtures")]
             terminal_at: None,
             #[cfg(feature = "eternal-fixtures")]
+            checking: false,
+            #[cfg(feature = "eternal-fixtures")]
             expiry_action: None,
         }),
+        #[cfg(feature = "eternal-fixtures")]
+        changing: AtomicBool::new(false),
+        #[cfg(feature = "eternal-fixtures")]
+        failure: OnceLock::new(),
     });
     observer.starts.send(Arc::clone(&handle)).ok()?;
     Some(ActiveAttempt {
@@ -279,6 +378,8 @@ fn begin_at(
         cancelled: false,
         #[cfg(feature = "eternal-fixtures")]
         failure: None,
+        #[cfg(feature = "eternal-fixtures")]
+        failed_with: None,
     })
 }
 
@@ -290,29 +391,36 @@ impl ActiveAttempt {
         // Supervision has to name it while a step stands still.
         #[cfg(feature = "eternal-fixtures")]
         if self.batch.is_some() {
-            let mut state = self.handle.state();
-            *state = state.at(Instant::now());
-            state.last_action = Some(action);
+            self.handle.change(|state, now| {
+                *state = state.at(now);
+                state.last_action = Some(action);
+            });
         }
     }
 
     pub(super) fn after_step(&self, initial: u64, physical: u64) {
+        #[cfg(not(feature = "eternal-fixtures"))]
         self.handle
             .state()
             .advance(physical.saturating_sub(initial), Instant::now());
+        #[cfg(feature = "eternal-fixtures")]
+        self.handle
+            .change(|state, now| state.advance(physical.saturating_sub(initial), now));
         #[cfg(all(test, feature = "eternal-fixtures"))]
         if let Some(batch) = &self.batch {
             batch.reached(Moment::Counted(self.handle.game.slot));
         }
     }
 
-    /// The game is over. Its clock ends here, before the collector checks it.
+    /// For the loop of this attempt's game.
     #[cfg(feature = "eternal-fixtures")]
-    pub(super) fn game_over(&self) {
-        let mut state = self.handle.state();
-        let now = Instant::now();
-        *state = state.at(now);
-        state.terminal_at.get_or_insert(now);
+    pub(super) fn leaving(&self) -> Leaving {
+        Leaving {
+            handle: Arc::clone(&self.handle),
+            natural: false,
+            #[cfg(test)]
+            batch: self.batch.clone(),
+        }
     }
 
     /// Whether the batch has stopped, so that this game ends here.
@@ -328,6 +436,11 @@ impl ActiveAttempt {
     #[cfg(feature = "eternal-fixtures")]
     fn over(self) {
         if let Some(batch) = self.batch.clone() {
+            // An error before the first decision has told nobody so far, and
+            // the batch's lock can be taken for a while.
+            self.handle.game_over(self.end == End::Natural);
+            #[cfg(test)]
+            batch.reached(Moment::Returned(self.handle.game.slot));
             batch.over(self);
         }
     }
@@ -347,9 +460,29 @@ impl Drop for ActiveAttempt {
         } else {
             self.end
         };
+        #[cfg(not(feature = "eternal-fixtures"))]
         self.handle
             .state()
             .finish(end, self.last_action, Instant::now());
+        #[cfg(feature = "eternal-fixtures")]
+        {
+            if let Some(failure) = self.failed_with.take() {
+                let _ = self.handle.failure.set(failure);
+            }
+            self.handle
+                .change(|state, now| state.finish(end, self.last_action, now));
+        }
+    }
+}
+
+/// What an attempt failed with, as typed as the collector knows it. The two
+/// ledgers say it too, but only once every worker has ended.
+#[cfg(feature = "eternal-fixtures")]
+fn typed_failure(error: &CollectEpisodeErrorV1) -> Value {
+    match error {
+        CollectEpisodeErrorV1::NonNatural(terminal) => json!({"terminal": terminal}),
+        CollectEpisodeErrorV1::EncoderRefusal(refusal) => json!({"refusal": refusal}),
+        CollectEpisodeErrorV1::Other(text) => json!({"error": text}),
     }
 }
 
@@ -364,7 +497,12 @@ pub(super) fn finish<T>(active: Option<ActiveAttempt>, result: &Result<T, Collec
             Err(CollectEpisodeErrorV1::Other(_)) => End::Error,
         };
         #[cfg(feature = "eternal-fixtures")]
-        active.over();
+        {
+            if active.end != End::Cancelled {
+                active.failed_with = result.as_ref().err().map(typed_failure);
+            }
+            active.over();
+        }
     }
 }
 
@@ -373,7 +511,11 @@ pub(super) fn caught_panic(active: Option<ActiveAttempt>) {
     if let Some(mut active) = active {
         active.end = End::Panicked;
         #[cfg(feature = "eternal-fixtures")]
-        active.over();
+        {
+            let failure = active.failure.as_ref();
+            active.failed_with = failure.map(|failure| json!({"error": failure.text}));
+            active.over();
+        }
     }
 }
 
@@ -573,7 +715,7 @@ pub(super) mod timed {
         attempt_seed: u64,
         now: Instant,
     ) -> Option<ActiveAttempt> {
-        observer.batch()?.begin(slot, || {
+        observer.batch()?.begin(slot, |_| {
             begin_at(observer, slot, scheduled, attempt, attempt_seed, now)
         })
     }
@@ -591,8 +733,11 @@ pub(super) mod timed {
         active.handle.state().advance(count, now);
     }
 
-    pub(in super::super) fn game_over(active: &ActiveAttempt, now: Instant) {
-        active.handle.state().terminal_at = Some(now);
+    /// `checking`: the game ended naturally.
+    pub(in super::super) fn game_over(active: &ActiveAttempt, checking: bool, now: Instant) {
+        let mut state = active.handle.state();
+        state.terminal_at = Some(now);
+        state.checking = checking;
     }
 
     pub(in super::super) fn end(active: ActiveAttempt, end: End, now: Instant) {

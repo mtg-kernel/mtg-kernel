@@ -696,6 +696,15 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                     OpponentCacheV1::for_collection(verified_sources.to_vec())
                         .with_training_math_v1(training_math);
             }
+            // For the file of a failed slot, which must not wait for a ledger.
+            #[cfg(feature = "eternal-fixtures")]
+            let rows = batch
+                .map(|_| (slot.non_natural.clone(), slot.voids.clone()))
+                .unwrap_or_default();
+            #[cfg(all(test, feature = "eternal-fixtures"))]
+            if let Some(batch) = batch {
+                batch.reached(m3_supervision_v1::Moment::Ledgers(index));
+            }
             non_natural
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -704,6 +713,10 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .extend(slot.voids);
+            #[cfg(all(test, feature = "eternal-fixtures"))]
+            if let Some(batch) = batch {
+                batch.reached(m3_supervision_v1::Moment::Publication(index));
+            }
             // Every outcome, publication included, is a value: a job never
             // cancels its siblings, so the stop does not depend on scheduling.
             let published = slot.result.and_then(|trajectory| {
@@ -721,18 +734,12 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
             if let Some(batch) = batch {
                 match &published {
                     Ok(pin) => batch.published(index, &pin.sha256),
-                    // Another slot's outcome stands for this one.
-                    Err(_) if batch.cancelled(index) => return Ok(None),
-                    Err(failure) => batch.fatal(
-                        index,
-                        failure,
-                        &non_natural
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner),
-                        &void_entries
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner),
-                    ),
+                    Err(failure) => {
+                        // Another slot's outcome can stand for this one.
+                        if !batch.fatal(index, failure, &rows.0, &rows.1) {
+                            return Ok(None);
+                        }
+                    }
                 }
             }
             match published {
