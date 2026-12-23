@@ -131,10 +131,11 @@ def merged_pull_request(get: Get, repo: str, branch: str, sha: str) -> dict:
 def is_monitor(get: Get, repo: str, run: dict) -> bool:
     """Whether a completed run is a red monitor: its post-merge-report job executed (the workflow starts it only
     for a push run, or a full dispatch, on main or a release line with a failed or cancelled job)."""
-    # It is the last job of the list, and a run of main has more than 100.
+    # It is the last job of the list, and a run of main has more than 100. A rerun may start between two pages.
+    attempt = f"/attempts/{run['run_attempt']}" if run.get("run_attempt") else ""
     return any(job["name"] == "Report a red post-merge run" and job.get("started_at")
                and job.get("conclusion") in ("success", "failure", "cancelled", "timed_out")
-               for job in job_pages.jobs(get, repo, run["id"]))
+               for job in job_pages.jobs(get, repo, f"{run['id']}{attempt}"))
 
 
 # Failed-job name prefixes and the dispatch scope that reruns them alone; any other job reruns with a full dispatch.

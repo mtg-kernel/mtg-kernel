@@ -1293,10 +1293,16 @@ class MonitorTests(unittest.TestCase):
         jobs += [{"name": "late", "conclusion": "timed_out", "started_at": "t"},
                  {"name": "Report a red post-merge run", "conclusion": "success", "started_at": "t"}]
 
+        paths = []
+
         def get(path):
+            paths.append(path)
             query = dict(part.split("=") for part in path.split("?")[1].split("&"))
             size, page = int(query["per_page"]), int(query.get("page", 1))
             return {"jobs": jobs[size * (page - 1):size * page]}
+        # A rerun that starts between two pages must not mix the lists of two attempts.
+        self.assertTrue(report.is_monitor(get, "o/r", {"id": 8, "run_attempt": 2}))
+        self.assertEqual({path.split("?")[0] for path in paths}, {"/repos/o/r/actions/runs/8/attempts/2/jobs"})
         self.assertTrue(report.is_monitor(get, "o/r", {"id": 8}))
         self.assertEqual(report.failed_jobs(get, "o/r", 8), ["late"])
         jobs.pop()

@@ -1,4 +1,5 @@
 """The hosted fallback reruns only jobs that a self-hosted runner could not admit, once."""
+import http.client
 import io
 import json
 import os
@@ -197,8 +198,10 @@ class JobPagesTests(unittest.TestCase):
 
     ENV = {"GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "9", "FALLBACK_REF": "f", "GH_TOKEN": "t", "SCOPE": "pr"}
 
-    def run_main(self, jobs, answers=()):
-        """Runs the script against a GitHub with these jobs. The first requests get `answers`. Returns all requests."""
+    def run_main(self, jobs, answers=(), left=1000):
+        """Runs the script against a GitHub with these jobs. The first requests get `answers`. Returns all requests.
+
+        `left`: seconds until no read is tried again. Only the waits use them up."""
         calls, answers = [], iter(answers)
 
         def request(method, path, body=None):
@@ -211,7 +214,13 @@ class JobPagesTests(unittest.TestCase):
                 size, page = int(query["per_page"]), int(query["page"])
                 return json.dumps({"jobs": jobs[size * (page - 1):size * page]}).encode()
             return fb.ADMISSION_MARKER.encode() if path.endswith("/logs") else b""
-        with patch.dict(os.environ, self.ENV), patch.object(fb, "_request", side_effect=request),                 patch.object(job_pages.time, "sleep") as sleep, patch("sys.stdout"), patch("sys.stderr"):
+        clock = [0]
+
+        def wait(seconds):
+            clock[0] += seconds
+        with patch.dict(os.environ, self.ENV), patch.object(fb, "_request", side_effect=request), \
+                patch.object(job_pages, "LAST_TRY", left), patch.object(job_pages.time, "monotonic", lambda: clock[0]), \
+                patch.object(job_pages.time, "sleep", side_effect=wait) as sleep, patch("sys.stdout"), patch("sys.stderr"):
             os.environ.pop("GITHUB_STEP_SUMMARY", None)
             try:
                 fb.main()
@@ -234,7 +243,8 @@ class JobPagesTests(unittest.TestCase):
 
     def test_a_read_is_tried_again_while_github_fails(self):
         for answers, waits in (([failure(502)], [2]),
-                               ([failure(503), urllib.error.URLError("lost"), TimeoutError()], [2, 4, 8])):
+                               ([failure(503), urllib.error.URLError("lost"), TimeoutError()], [2, 4, 8]),
+                               ([http.client.IncompleteRead(b"{", 900)], [2])):
             with self.subTest(answers=answers):
                 calls, error, sleeps = self.run_main([job(7, "failure", ["self-hosted"])], answers)
                 self.assertIsNone(error)
@@ -246,6 +256,15 @@ class JobPagesTests(unittest.TestCase):
         self.assertEqual(error.code, 502)
         self.assertEqual((len(calls), sleeps), (4, [2, 4, 8]))
         self.assertEqual({method for method, _ in calls}, {"GET"})
+
+    def test_all_reads_share_one_time_limit_for_their_tries(self):
+        # The job has ten minutes, and the logs and the dispatch need some of them.
+        jobs = [job(number, "success", ["ubuntu-24.04"]) for number in range(45)]
+        for left, waits in ((5, [2, 2]), (4, [2, 2]), (3, [2])):
+            with self.subTest(left=left):
+                calls, error, sleeps = self.run_main(jobs, [failure(502), None, failure(502), failure(502)], left)
+                self.assertEqual((error.code, sleeps), (502, waits))
+        self.assertTrue(200 < job_pages.LAST_TRY - job_pages.STARTED < 300)
 
     def test_a_refusal_is_not_tried_again(self):
         for code in (401, 403, 404):

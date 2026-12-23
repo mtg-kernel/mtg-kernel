@@ -5,12 +5,16 @@ time (2026-12-23), a page of 30 took five seconds.
 """
 from __future__ import annotations
 
+import http.client
 import sys
 import time
 from typing import Callable, Iterator
 
 PAGE = 30
 ATTEMPTS = 4
+# The jobs that run these scripts have ten minutes. After four of them no read is tried again.
+STARTED = time.monotonic()
+LAST_TRY = STARTED + 240
 # GitHub's own failures. A refusal such as 403 or 404 would only come again.
 FAILURES = frozenset({500, 502, 503, 504})
 
@@ -20,15 +24,16 @@ def read(get: Callable[[str], object], path: str):
     for attempt in range(1, ATTEMPTS + 1):
         try:
             return get(path)
-        except OSError as error:  # an HTTP error, a lost connection or a timeout
-            if attempt == ATTEMPTS or getattr(error, "code", 502) not in FAILURES:
+        except (OSError, http.client.HTTPException) as error:  # an HTTP error, a lost connection or a timeout
+            if (attempt == ATTEMPTS or getattr(error, "code", 502) not in FAILURES
+                    or time.monotonic() + 2 ** attempt > LAST_TRY):
                 raise
             print(f"{path}: {error}. Trying again.", file=sys.stderr)
         time.sleep(2 ** attempt)
 
 
 def jobs(get: Callable[[str], object], repo: str, run_id, query: str = "") -> Iterator[dict]:
-    """Every job of the run. Whoever stops early saves the other pages."""
+    """Every job of the run, or of one attempt (`run_id` "8/attempts/2"). Whoever stops early saves the other pages."""
     page = 1
     while True:
         rows = read(get, f"/repos/{repo}/actions/runs/{run_id}/jobs?{query}per_page={PAGE}&page={page}")["jobs"]
