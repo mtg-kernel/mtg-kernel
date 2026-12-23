@@ -652,7 +652,7 @@ mod tests {
             "Jodah, the Unifier",
             "Kaito, Bane of Nightmares",
             "Warleader's Call",
-            "Elvish Archdruid",
+            "Coppercoat Vanguard",
             "Evolving Adaptive",
             "Razorkin Needlehead",
         ];
@@ -663,7 +663,7 @@ mod tests {
                 "Ancient Tomb",
                 "Llanowar Elves",
                 "Mox Pearl",
-                "Savannah Lions",
+                "Mother of Runes",
             ] {
                 put(&mut board, owner, name, Zone::Battlefield);
             }
@@ -709,6 +709,7 @@ mod tests {
             "Urborg, Tomb of Yawgmoth",
             "Mycosynth Lattice",
             "Samut, Hazoret's Champion",
+            "Coppercoat Vanguard",
             "Null Rod",
         ] {
             assert!(changing.contains(&name), "{name} changed nothing");
