@@ -314,7 +314,8 @@ impl VerifiedBytesCacheV1 {
     /// [`Self::digest_matches_v1`] for a caller that only needs the check:
     /// streams `reader` through a fixed 64 KiB stack buffer capped at `cap`
     /// bytes, comparing against held bytes when present and hashing otherwise,
-    /// without allocating a whole-file `Vec<u8>`.
+    /// without allocating a whole-file `Vec<u8>`. An interrupted read is tried
+    /// again, as a whole-file read does.
     pub(crate) fn stream_digest_matches_v1<R: std::io::Read>(
         &self,
         mut reader: R,
@@ -343,7 +344,11 @@ impl VerifiedBytesCacheV1 {
         let mut buffer = [0u8; 64 * 1024];
         loop {
             let read_started = Instant::now();
-            let count = reader.read(&mut buffer)?;
+            let count = match reader.read(&mut buffer) {
+                // Try again, as `fs::read` does.
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                read => read?,
+            };
             read_nanos = read_nanos.saturating_add(nanos_since_v1(read_started));
             if count == 0 {
                 break;

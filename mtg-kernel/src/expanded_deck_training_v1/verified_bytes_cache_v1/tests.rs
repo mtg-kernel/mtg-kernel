@@ -254,6 +254,52 @@ fn publication_records_its_bytes_only_after_success() {
     assert_eq!(cache.hashed_for_test_v1(), 1);
 }
 
+/// A streamed check tries an interrupted read again, with and without held
+/// bytes, and still returns every other read error.
+#[test]
+fn a_streamed_check_tries_an_interrupted_read_again() {
+    struct Interrupting<'a> {
+        bytes: &'a [u8],
+        next: Option<std::io::ErrorKind>,
+        after: std::io::ErrorKind,
+    }
+    impl std::io::Read for Interrupting<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            if let Some(kind) = self.next.take() {
+                return Err(kind.into());
+            }
+            self.next = Some(self.after);
+            let limit = buffer.len().min(3);
+            std::io::Read::read(&mut self.bytes, &mut buffer[..limit])
+        }
+    }
+    let path = Path::new("/memo/interrupted");
+    let bytes = b"interrupted between every two reads";
+    let pin = sha(bytes);
+    let cache = VerifiedBytesCacheV1::new_v1(1 << 20, 16);
+    let check = |bytes: &[u8], after| {
+        let reader = Interrupting {
+            bytes,
+            next: Some(std::io::ErrorKind::Interrupted),
+            after,
+        };
+        cache.stream_digest_matches_v1(reader, 1 << 10, 0, path, &pin)
+    };
+    for held in [false, true] {
+        if held {
+            cache.record_verified_v1(path, &pin, bytes);
+        }
+        assert!(check(bytes, std::io::ErrorKind::Interrupted).unwrap());
+        assert!(!check(b"other bytes", std::io::ErrorKind::Interrupted).unwrap());
+        assert_eq!(
+            check(bytes, std::io::ErrorKind::TimedOut)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
+    }
+}
+
 fn resident_cache_v1() -> VerifiedBytesCacheV1 {
     let cache = VerifiedBytesCacheV1::new_v1(1 << 20, 16);
     assert!(!cache.resident_v1());
