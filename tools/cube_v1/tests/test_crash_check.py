@@ -31,7 +31,10 @@ import survey_launch
 import survey_reader as reader
 
 INPUTS = dict(cube_list="list.json", gaps="gaps.json", removals="removals.json", card_ids="ids.json")
+VOID = [kind for kind in reader.STAGES if kind not in crash_check.STOPS]
 ALL_GAMES = "play_all(); finish()"
+FULL = OSError(errno.ENOSPC, "No space left on device")
+OWNER = "refused: owner: after this end of round {} only the owner can decide what is played\n"
 on_linux = unittest.skipUnless((sys.platform, platform.machine()) == ("linux", "x86_64"), "needs Linux on x86-64")
 
 
@@ -53,22 +56,23 @@ class CheckerTests(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
 
-    def check(self, permit, sha256, lines):
+    def check(self, permit, sha256, lines, cut=False):
         said = []
         crash_check.check_worker(Path(permit), sha256, lines, lambda *message: said.append(message))
-        self.assertEqual((said[0], said[-1]), (("ready",), ("done",)))
+        self.assertEqual((said[0], said[-1]), (("ready",), ("done", cut)))
         return said[1:-1]
 
     def compare(self, spec, lines=None):
         """Gives one game to both. Returns the reader's codes and the checker's error row."""
         reasons = [(reason["code"], reason["detail"].removeprefix("game 0: "))
                    for reason in reader.verdict("confirmation", [spec])["reasons"]]
-        begin, end = self.check(*spec, lines or lines_of(Path(spec[0]).parent / "run"))
+        begin, *errors, end = self.check(*spec, lines or lines_of(Path(spec[0]).parent / "run"))
         self.assertEqual((begin, end[:2]), (("begin", 0), ("end", 0)))
-        error = end[3]
         if not reasons:
-            self.assertIsNone(error)
+            self.assertEqual(errors, [])
             return [], None
+        [(kind, error)] = errors
+        self.assertEqual(kind, "error")
         found = [(reason["code"], reason["detail"]) for reason in error["reasons"]]
         if reasons[0] == ("format", "TypeError"):
             self.assertRegex(" ".join(found[0]), r"^check_failed TypeError at survey_reader\.py:\d+$")
@@ -87,21 +91,29 @@ class CheckerTests(unittest.TestCase):
         due = []
         for index, game in enumerate(games):
             rows = [synth.dump(row) for row in (game, stops.get(index)) if row]
-            due += [("begin", index), ("end", index, synth.sha(b"\n".join(rows)), None)]
+            due += [("begin", index), ("end", index, synth.sha(b"\n".join(rows)))]
         self.assertEqual(said, due)
 
     def test_every_class(self):
-        void = {"refusal_other", "refused_configuration", "refused_session", "step_error",
-                "terminal_before_menu", "panic", "broken_check"}
+        self.assertEqual(sorted(VOID), ["broken_check", "panic", "refusal_other", "refused_configuration",
+                                        "refused_session", "step_error", "terminal_before_menu"])
         for kind in ("natural", *synth.STAGES):
             with self.subTest(kind):
                 run = synth.Run(self.root, kind, kinds=(kind,))
-                codes, error = self.compare(run.write())
-                self.assertEqual("void_class" in codes, kind in void)
-                if kind in void:
+                spec = run.write()
+                codes, error = self.compare(spec)
+                self.assertEqual("void_class" in codes, kind in VOID)
+                if kind in VOID:
                     self.assertEqual(error["stop"], run.stops[0])
                 else:
                     self.assertIsNone(error)
+                # The program ends in this game. Its stop row is out, but the game row is cut.
+                *rows, last = lines_of(self.root / kind / "run")
+                begin, *errors = self.check(*spec, [*rows, last[:-1]], cut=True)
+                self.assertEqual((begin, errors), (("begin", 0), [("error", error)] if error else []))
+                # And now without its stop row.
+                rows = [row for row in rows if not row.startswith(b"stop ")]
+                self.assertEqual(self.check(*spec, rows), [("begin", 0)])
 
     def test_every_damaged_row(self):
         """The table of the reader's own tests."""
@@ -113,9 +125,9 @@ class CheckerTests(unittest.TestCase):
                 run = synth.damage_fixture(self.root, fixture)
                 codes, error = self.compare(run.damaged(target, change))
                 self.assertEqual(codes, [code])
-                kind = run.games[0]["class"]
-                self.assertTrue(error["stop"] is None or crash_check.reader.STAGES.get(kind, "") != ""
-                                and kind not in crash_check.STOPS)
+                stops = (run.folder / "stops.jsonl").read_bytes()
+                stop = json.loads(stops) if stops else {}
+                self.assertEqual(error["stop"], stop if stop.get("class") in VOID else None)
                 found += 1
         self.assertGreater(found, 70)
 
@@ -126,10 +138,18 @@ class CheckerTests(unittest.TestCase):
         def unknown_class(run):
             run.games[0]["class"] = run.stops[0]["class"] = "stopped"
 
+        def one_more(kind):
+            return lambda run: run.stops.extend(synth.Run(self.root, "other", kinds=(kind,)).stops)
+
+        def lines_for(run):
+            rows = [(b"ledger", run.ledger), (b"stop", run.stops), (b"game", run.games)]
+            return [b"begin 0\n", *(word + b" " + synth.dump(row) + b"\n" for word, held in rows for row in held)]
+
         for kind, change, due in (
             ("terminal_halted", wrong_index, ("row_order", "stop index 0")),
-            ("natural", lambda run: run.stops.extend(synth.Run(self.root, "other", kinds=("panic",)).stops),
-             ("row_order", "extra row")),
+            ("panic", wrong_index, ("row_order", "stop index 0")),
+            ("natural", one_more("panic"), ("row_order", "extra row")),
+            ("natural", one_more("terminal_halted"), ("row_order", "extra row")),
             ("terminal_halted", lambda run: run.stops.clear(), ("row_order", "missing stop 0")),
             ("terminal_halted", unknown_class, ("class", "unknown class")),
             ("panic", lambda run: run.stops[0].pop("class"),
@@ -138,16 +158,27 @@ class CheckerTests(unittest.TestCase):
             ("natural", lambda run: run.ledger.append(run.ledger[-1]), ("row_order", "extra ledger row")),
             ("natural", lambda run: run.ledger.pop(), ("row_order", "missing ledger 0")),
         ):
-            with self.subTest(due):
+            with self.subTest(due, kind=kind):
                 run = synth.Run(self.root, kinds=(kind,))
                 change(run)
-                spec = run.write()
-                rows = [(b"ledger", run.ledger), (b"stop", run.stops), (b"game", run.games)]
-                lines = [b"begin 0\n", *(word + b" " + synth.dump(row) + b"\n" for word, held in rows for row in held)]
-                codes, error = self.compare(spec, lines)
+                codes, error = self.compare(run.write(), lines_for(run))
                 self.assertEqual(codes, [due[0]])
+                # A stop row with a void class stays, whatever else is wrong with the game.
+                [stop] = run.stops or [{}]
                 self.assertEqual(error, dict(index=0, reasons=[dict(code=due[0], detail=due[1])],
-                                             stop=None, nameless=None))
+                                             stop=stop if stop.get("class") in VOID else None, nameless=None))
+        # But of two stop rows nobody can say which one is right.
+        run = synth.Run(self.root, kinds=("panic",))
+        one_more("panic")(run)
+        _, (_, error), _ = self.check(*run.write(), lines_for(run))
+        self.assertEqual((error["reasons"], error["stop"]), ([dict(code="row_order", detail="extra row")], None))
+        # Nobody has checked the rows of a game that was broken off. So its stop row stays even without its references.
+        run = synth.Run(self.root, kinds=("panic",))
+        run.stops[0].update(cards_complete=False, refs=None)
+        _, (_, error) = self.check(*run.write(), lines_for(run)[:-1])
+        self.assertEqual([reason["code"] for reason in error["reasons"]],
+                         ["void_class", "cards_incomplete", "last_unknown"])
+        self.assertEqual((error["stop"], error["nameless"]), (run.stops[0], None))
 
     def test_a_check_that_breaks_off(self):
         """Its text could name a card, so only its kind and its line are kept."""
@@ -157,9 +188,9 @@ class CheckerTests(unittest.TestCase):
         self.assertEqual(codes, ["format"])
         self.assertIsNotNone(error["stop"])
         with patch.object(reader, "check_game", side_effect=KeyError("the name of a card")):
-            _, end = self.check(*synth.Run(self.root, "raises").write(),
-                                lines_of(self.root / "raises/run"))
-        [reason] = end[3]["reasons"]
+            _, (_, error), _ = self.check(*synth.Run(self.root, "raises").write(),
+                                          lines_of(self.root / "raises/run"))
+        [reason] = error["reasons"]
         self.assertEqual(reason["code"], "check_failed")
         self.assertRegex(reason["detail"], r"^KeyError at crash_check\.py:\d+$")
 
@@ -193,15 +224,32 @@ class CheckerTests(unittest.TestCase):
         whole = lines_of(self.root / "r/run")
         second = whole.index(b"begin 1\n")
         # A program that dies can cut its last line. That is no error, but the game has no end.
-        for cut in (whole[:second] + [b"begi"], whole[:-1] + [whole[-1][:-1]]):
-            self.assertEqual([message[0] for message in self.check(*spec, cut)].count("end"), 1)
-        foreign = [b"begin 2\n", *whole[second + 1:]]
-        error = self.check(*spec, foreign)[-1][3]
-        self.assertEqual(error["reasons"], [dict(code="foreign", detail="not a game of this deal")])
-        for wrong in ([b"done\n"], [b"begin x\n"], whole[1:], whole[:second] + whole[second + 1:]):
-            said = []
-            crash_check.check_worker(Path(spec[0]), spec[1], wrong, lambda *message: said.append(message))
-            self.assertEqual(said[-1], ("unreadable",))
+        for cut, begun in ((whole[:second] + [b"begi"], 1), (whole[:-1] + [whole[-1][:-1]], 2)):
+            kinds = [message[0] for message in self.check(*spec, cut, cut=True)]
+            self.assertEqual(kinds, ["begin", "end", "begin"][:begun + 1])
+        # The first line that does not fit is an error at once. Nothing after it is read.
+        unreadable = ("unreadable", "an unknown line, or one in the wrong place")
+        for wrong, index, reason in (
+            ([b"begin 2\n"], 2, ("foreign", "not a game of this deal")),
+            ([b"done\n"], None, unreadable),
+            ([b"begin x\n"], None, unreadable),
+            (whole[1:2], None, unreadable),
+            (whole[:second] + whole[second + 1:second + 2], None, unreadable),
+            (whole[:2] + whole[:1], 0, unreadable),
+            (whole[:2] + whole[second:second + 1], 0, unreadable),
+        ):
+            with self.subTest(wrong[-1], index=index):
+                left = iter([*wrong, *whole])
+                *_, last = self.check(*spec, left)
+                self.assertEqual(last, ("error", crash_check.error_row(index, [reason])))
+                self.assertEqual([*left], whole)
+        # The stop row of the open game counts all the same.
+        run = synth.Run(self.root, "open", kinds=("step_error",))
+        spec = run.write()
+        *rows, _ = lines_of(self.root / "open/run")
+        _, (_, first), (_, second) = self.check(*spec, [*rows, b"begin 0\n"])
+        self.assertEqual(first, crash_check.error_row(0, [unreadable]))
+        self.assertEqual(second, crash_check.error_row(0, [("void_class", "step_error at index 0")], run.stops[0]))
 
 
 class Rounds(unittest.TestCase):
@@ -254,6 +302,14 @@ class Rounds(unittest.TestCase):
     def read(self, name):
         return json.loads((self.folder / name).read_bytes())
 
+    def judged(self, number, **receipt):
+        """Puts a receipt into a round, as if it had failed on another build."""
+        place = self.folder / f"round-{number}"
+        place.mkdir(exist_ok=True)
+        (place / f"RECEIPT-{number}.json").write_bytes(synth.dump(dict(
+            purpose="crash_check_rehearsal", round=number, result="failed", failed=[], due=[],
+            source_commit="d" * 40, executable_sha256="d" * 64) | receipt))
+
 
 class PrepareTests(Rounds):
     def test_the_files_of_a_round(self):
@@ -286,14 +342,82 @@ class PrepareTests(Rounds):
         self.assertEqual(self.try_plan(), (2, "refused: file_set: round-1 exists\n"))
         self.assertEqual([path.name for path in self.folder.iterdir()], ["round-1"])
 
+    def test_a_round_that_is_not_whole(self):
+        round_ = c.read(self.folder / "round-1/ROUND-1.json", self.prepare())
+        one, both, main = round_["runs"]
+        mains = [main | dict(name=f"main-{n:02}", deal=f"main-{n:02}") for n in range(39)]
+        deals = "refused: count: these are not the deals of a round"
+        runs = "refused: count: a run is missing, or it is there twice"
+        for number, held, says in (
+            (1, [], deals), (1, [one, both], deals), (1, [main], deals), (1, [main, one, both], deals),
+            (8, [one, both, *mains[:16]], None), (8, [one, both, *mains[:17]], deals),
+            (1, [one, main], runs), (1, [both, main], runs), (1, [both, one, main], runs),
+            (1, [one, both, main, main], runs), (1, [one, both, both, main], runs),
+            (1, [one | dict(workers=2), both, main], runs), (1, [one, both, main | dict(workers=1)], runs),
+            (1, [one, both, main | dict(phase="screen")], runs),
+            (9, [one, both, *mains[:38]], None), (9, [one, both, *mains[:37]], deals),
+            (10, [one, both, *mains], deals), (10, [one, both, *mains[1:]], deals),
+        ):
+            with self.subTest(number=number, runs=[run["name"] for run in held], says=says):
+                raw = synth.dump(round_ | dict(round=number, runs=held))
+                place = self.folder / f"round-{number}"
+                place.mkdir(exist_ok=True)
+                (place / f"ROUND-{number}.json").write_bytes(raw)
+                if says:
+                    with self.assertRaises(c.Refusal) as caught:
+                        crash_check.read_round(self.folder, number, synth.sha(raw))
+                    self.assertEqual(f"refused: {caught.exception.code}: {caught.exception}", says)
+                else:
+                    self.assertEqual(crash_check.read_round(self.folder, number, synth.sha(raw))[0], place)
+        raw = synth.dump(round_ | dict(round=2))
+        (self.folder / "round-1/ROUND-1.json").write_bytes(raw)
+        with self.assertRaisesRegex(c.Refusal, "^another round$"):
+            crash_check.read_round(self.folder, 1, synth.sha(raw))
+
+    def test_a_permit_that_does_not_fit_the_round(self):
+        round_ = c.read(self.folder / "round-1/ROUND-1.json", self.prepare())
+        place, run = self.folder / "round-1", round_["runs"][2]
+        crash_check.read_permit(place, round_, run)
+        for key, value in dict(purpose="crash_check", source_commit="d" * 40, executable_sha256="d" * 64).items():
+            with self.assertRaisesRegex(c.Refusal, f"^main-00 has another {key} in its permit$"):
+                crash_check.read_permit(place, round_ | {key: value}, run)
+        others = dict(phase="screen", first=run["first"] + 1, count=3, workers=1, deal_sha256="d" * 64)
+        for key, value in others.items():
+            with self.assertRaisesRegex(c.Refusal, f"^main-00 has another {key} in its permit$"):
+                crash_check.read_permit(place, round_, run | {key: value})
+
     def real(self, **changes):
-        approvals = [dict(name=name, sha256=synth.DUMMY) for name in
-                     ("crash-check-review", "crash-check-rules", "owner-answer")]
-        return dict(purpose="crash_check", approvals=approvals, approval_sha256="b" * 64, rehearsal=None) | changes
+        approvals = [dict(name=name, sha256=sha256) for name, sha256 in crash_check.APPROVALS.items()]
+        return dict(purpose="crash_check", approvals=approvals, approval_sha256=crash_check.SIGNATURE,
+                    rehearsal=None) | changes
+
+    def test_a_real_plan_with_made_up_values(self):
+        """The list, the numbers and the size of the pool are made up here. Only the approvals are the real ones."""
+        inputs = self.plan()["inputs"]
+        sizes = self.plan()["rehearsal"]
+        with patch.object(c, "PUBLIC_LIST", self.base / "cube_list.json"), \
+                patch.object(c, "CRASH_CHECK", range(1000, 1000 + (1 << 18))), \
+                patch.object(crash_check, "REAL", sizes), patch.object(crash_check, "CARDS", 109), \
+                patch.object(crash_check, "LISTS", {name: inputs[name]["sha256"] for name in crash_check.LISTS}):
+            for name in ("cube_list", "gaps", "removals"):
+                with self.subTest(name), patch.dict(crash_check.LISTS, {name: "d" * 64}):
+                    self.assertEqual(self.try_plan(**self.real()), (2, f"refused: digest: not the survey's {name}\n"))
+            with patch.object(crash_check, "CARDS", 110):
+                self.assertEqual(self.try_plan(**self.real()), (2, "refused: count: the pool has 109 cards, not 110\n"))
+            self.assertEqual([*self.folder.iterdir()], [])
+            self.prepare(**self.real())
+        rules, deal, permit = (self.read(f"round-1/{name}.json")
+                               for name in ("rules", "main-00.deal", "main-00.permit"))
+        self.assertEqual((rules["status"], rules["approval_sha256"]), ("signed", crash_check.SIGNATURE))
+        self.assertEqual((deal["purpose"], deal["approvals"]), ("crash_check", self.real()["approvals"]))
+        self.assertEqual([row["name"] for row in permit["approvals"]],
+                         ["crash-check-review", "crash-check-rules", "hand-option", "hand-profile",
+                          "hand-profile-signature", "owner-answer"])
 
     def test_plans_that_are_refused(self):
         sizes = self.plan()["rehearsal"]
         again = [dict(round=1, deal="main-00")]
+        *others, last = self.real()["approvals"]
         for changes, says in (
             (dict(purpose="survey"), "mismatch: purpose"),
             (dict(round=0), "format: integer out of range"),
@@ -315,10 +439,11 @@ class PrepareTests(Rounds):
             (dict(rehearsal=sizes | dict(first=c.CRASH_CHECK.stop - 1)), "lock: crash-check range"),
             (self.real(rehearsal=sizes), "format: a crash check has fixed sizes"),
             (self.real(approvals=[]), "format: approvals"),
-            (self.real(approvals=self.real()["approvals"][1:]), "format: approvals"),
-            (self.real(approval_sha256=None), "format: expected text"),
+            (self.real(approvals=others), "digest: approvals"),
+            (self.real(approvals=[*others, last | dict(sha256=synth.DUMMY)]), "digest: approvals"),
+            (self.real(approval_sha256=synth.DUMMY), "digest: approval_sha256"),
             # Everything else is right, so the list alone stops it, before the first deck.
-            (self.real(), "lock: not the public list"),
+            (self.real(), "digest: not the survey's cube_list"),
         ):
             with self.subTest(says=says, changes=changes):
                 self.assertEqual(self.try_plan(**changes), (2, f"refused: {says}\n"))
@@ -333,7 +458,7 @@ class PrepareTests(Rounds):
         seen = []
         for number in range(1, 11):
             mains = 38 if number > 8 else 16
-            deals = crash_check.deals_of(self.folder, dict(round=number, mains=mains, again=[]), crash_check.REAL)
+            deals = crash_check.deals_of(self.folder, dict(round=number, mains=mains, again=[]), crash_check.REAL, {})
             start = base + (number - 1) * 262_144
             self.assertEqual(deals, [("compare", "screen", start), *(
                 (f"main-{main:02}", "final", start + 131_072 + main * 2_500) for main in range(mains))])
@@ -342,14 +467,13 @@ class PrepareTests(Rounds):
         self.assertTrue(all(last <= first for (_, last), (first, _) in zip(seen, seen[1:])))
         self.assertLess(seen[-1][1], c.CRASH_CHECK.stop)
 
-    def judged(self, number, sha256, **receipt):
-        path = self.folder / f"round-{number}/RECEIPT-{number}.json"
-        path.write_bytes(synth.dump(dict(round_sha256=sha256, result="failed", failed=[]) | receipt))
-
     def test_deals_of_a_failed_round(self):
         first = self.prepare()
-        self.assertEqual(self.try_plan(round=2, again=[dict(round=1, deal="compare")])[0], 2)
-        self.judged(1, first, failed=["compare", "main-00"])
+        refused = (2, "refused: mismatch: compare did not fail in round 1\n")
+        self.assertEqual(self.try_plan(round=2, again=[dict(round=1, deal="compare")]), refused)
+        self.judged(1, purpose="crash_check", round_sha256=first, failed=["compare"])
+        self.assertEqual(self.try_plan(round=2, again=[dict(round=1, deal="compare")]), refused)
+        self.judged(1, round_sha256=first, failed=["compare", "main-00"])
         again = [dict(round=1, deal="compare"), dict(round=1, deal="main-00")]
         for changes, says in (
             (dict(again=[dict(round=1, deal="main-01")]), "mismatch: main-01 did not fail in round 1"),
@@ -367,34 +491,64 @@ class PrepareTests(Rounds):
                 self.assertEqual(before[key], after[key])
         self.assertEqual(new[0]["first"], old[0]["first"] + (1 << 18))
         # It fails once more, and keeps its name in a round that has a lower number.
-        self.judged(2, second, failed=["r1-main-00"])
+        self.judged(2, round_sha256=second, failed=["r1-main-00"])
         self.prepare(round=3, mains=0, again=[dict(round=2, deal="r1-main-00")])
         self.assertEqual(self.read("round-3/ROUND-3.json")["runs"][2]["name"], "r1-main-00")
 
     def test_round_10_needs_a_failed_round_9(self):
         tiny = self.plan()["rehearsal"] | dict(screen_count=1, final_count=1)
-        self.assertEqual(self.try_plan(round=10, mains=38, rehearsal=tiny)[0], 2)
+        ten = dict(round=10, mains=38, rehearsal=tiny)
+        refused = (2, "refused: mismatch: round 9 did not fail\n")
+        self.assertEqual(self.try_plan(**ten), refused)
         sha256 = self.prepare(round=9, mains=38, rehearsal=tiny)
-        for result, code in (("passed", 2), ("unfinished", 2), ("failed", 0)):
-            self.judged(9, sha256, result=result)
-            self.assertEqual(self.try_plan(round=10, mains=38, rehearsal=tiny)[0], code, result)
-        # A round before the final build may take in what failed in round 9.
-        self.judged(9, sha256, failed=["main-37"])
+        same = self.plan()
+        for receipt in (dict(result="passed"), dict(purpose="crash_check")):
+            self.judged(9, **receipt)
+            self.assertEqual(self.try_plan(**ten), refused)
+        for key in ("source_commit", "executable_sha256"):
+            self.judged(9, **{key: same[key]})
+            self.assertEqual(self.try_plan(**ten), (2, f"refused: mismatch: round 9 had the same {key}\n"))
+        # A round before the next build may take in what failed in round 9.
+        self.judged(9, round_sha256=sha256, failed=["main-37"])
         self.prepare(round=2, again=[dict(round=9, deal="main-37")], rehearsal=tiny)
+        self.prepare(**ten)
+
+    def test_ends_that_only_the_owner_can_change(self):
+        for number, receipt in ((9, dict(due=["main-00"])), (9, dict(due=["main-00"], result="unfinished")),
+                                (10, dict(due=["main-00"], result="unfinished")), (10, {})):
+            with self.subTest(number=number, receipt=receipt):
+                self.judged(number, **receipt)
+                self.assertEqual(self.try_plan(), (2, OWNER.format(number)))
+                # The other purpose goes on.
+                self.judged(number, purpose="crash_check", **receipt)
+                self.prepare()
+                shutil.rmtree(self.folder)
+                self.folder.mkdir()
+        self.judged(8, due=["main-00"])
+        self.prepare()
 
 
 class LogTests(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.own = Path(tmp.name) / "own"
+        crash_check.make_start(self.own)
+
     def test_only_known_lines(self):
         entry = survey_launch.ENTRY
         panic = "\nthread 'cube-survey-3' (77) panicked at mtg-kernel/src/a.rs:80:13:\na card's name\n"
         for text, kept, codes in (
-            (f"\nrunning 1 test\ntest {entry} ... ok\n", f"running 1 test\ntest {entry} ... ok\n", []),
-            (f"test {entry} ... a card's name\nok\n", "ok\n", []),
-            (f"test {entry} has been running for over 60 seconds\n", None, []),
+            (f"\nrunning 1 test\ntest {entry} ... ok\n", "running 1 test\n", []),
+            (f"\nrunning 1 test\ntest {entry} ... a card's name\nok\n", "running 1 test\n", []),
+            (f"test {entry} ... FAILED\n", "", []),
+            (f"test {entry} ... a card's name\nFAILED\n", "", []),
+            (f"test {entry} has been running for over 60 seconds\n", "", []),
             (f"\nfailures:\n\nfailures:\n    {entry}\n", f"failures:\nfailures:\n    {entry}\n", []),
             ("test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 4113 filtered out; finished in 9.10s\n",
              None, []),
             ("a card's name\n\n\nengine_halted: a card's name\nok a card's name\n\xe9\xff\n", "", []),
+            ("a card's name, running 1 test\nrunning 1 test, a card's name\n", "", []),
             (panic, "panicked at mtg-kernel/src/a.rs:80:13\n", ["panicked"]),
             ("a card's name" + panic[1:], "panicked at mtg-kernel/src/a.rs:80:13\n", ["panicked"]),
             (panic * 2, "panicked at mtg-kernel/src/a.rs:80:13\n" * 2, ["panicked"] * 2),
@@ -408,33 +562,36 @@ class LogTests(unittest.TestCase):
             ("cube-crash-check: worker 0: a panic outside a game\n", None, []),
             (f"test {entry} ... cube-crash-check: no disk", "cube-crash-check: no disk\n", []),
         ):
-            with self.subTest(text), tempfile.TemporaryDirectory() as tmp:
+            with self.subTest(text):
+                shutil.rmtree(self.own)
+                crash_check.make_start(self.own)
                 log = io.BytesIO()
-                watch = crash_check.Watch(Path(tmp), log)
+                watch = crash_check.Watch(self.own, log, {})
                 for line in text.encode("latin-1").split(b"\n"):
                     watch.hear_program(line)
                 self.assertEqual(log.getvalue().decode(), text if kept is None else kept)
-                self.assertEqual(crash_check.codes_of(Path(tmp)), codes)
-                for path in Path(tmp).iterdir():
+                self.assertEqual(crash_check.codes_of(self.own), codes)
+                for path in self.own.iterdir():
                     self.assertNotIn(b"card", path.read_bytes())
 
     def test_a_row_that_a_full_disk_cut(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            own = Path(tmp)
-            self.assertEqual(crash_check.codes_of(own), [])
-            crash_check.add_error(own, "first", "")
-            with (own / "errors.jsonl").open("ab") as file:
-                file.write(b'\n{"index":')
-            crash_check.add_error(own, "last", "")
-            self.assertEqual(crash_check.codes_of(own), ["first", "cut", "last"])
+        self.assertEqual(crash_check.codes_of(self.own), [])
+        crash_check.add_error(self.own, "first", "")
+        with (self.own / "errors.jsonl").open("ab") as file:
+            file.write(b'\n{"index":')
+        crash_check.add_error(self.own, "last", "")
+        self.assertEqual(crash_check.codes_of(self.own), ["first", "cut", "last"])
+        (self.own / "errors.complete").unlink()
+        self.assertEqual(crash_check.codes_of(self.own), ["first", "cut", "last", "not_written"])
 
-    def test_every_message_starts_the_time_again(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            watch = crash_check.Watch(Path(tmp), None)
-            for message in (b'["begin",0]', b'["end",0,"",null]'):
-                watch.last = None
-                watch.hear_checker(0, message)
-                self.assertIsNotNone(watch.last)
+    def test_only_a_begin_and_an_end_start_the_time_again(self):
+        watch = crash_check.Watch(self.own, None, {})
+        error = c.encode(["error", crash_check.error_row(0, [("code", "")])])
+        for message, again in ((b'["begin",0]', True), (error, False), (b'["end",0,""]', True),
+                               (b'["done",false]', False)):
+            watch.last = None
+            watch.hear_checker(0, message)
+            self.assertEqual(watch.last is not None, again, message)
 
 
 class FastClock:
@@ -480,11 +637,12 @@ class RunTests(Rounds):
         self.assertEqual(said, "".join(f"round 1, {name}: running\nround 1, {name}: finished\n" for name in names))
         for name in names:
             self.assertEqual(self.names(name), [
-                "digests.jsonl", "end.json", "errors.jsonl", "run.exit.json", "run.log", "run/finished.json",
-                "run/start_checks.json", "run/started.json", "run/timing.json"])
+                "digests.jsonl", "end.json", "errors.complete", "errors.jsonl", "run.exit.json", "run.log",
+                "run/finished.json", "run/start_checks.json", "run/started.json", "run/timing.json"])
             self.assertEqual(self.errors(name), [])
             end = self.read(f"round-1/{name}/end.json")
             self.assertEqual((end["end"], end["running"]), ("finished", []))
+            self.assertEqual(sorted([*end["files"], "end.json"]), self.names(name))
         one, both, main = (crash_check.rows_of(self.folder / f"round-1/{name}/digests.jsonl") for name in names[:3])
         self.assertEqual(one, both)
         self.assertEqual([(row["index"], row["games"]) for row in one], [(0, 1), (1, 1), (2, 1)])
@@ -495,20 +653,22 @@ class RunTests(Rounds):
 
         # Nothing is left to play.
         self.assertEqual(self.run_round(sha256), (0, ""))
+        for number, receipt in ((3, dict(result="passed")), (4, dict(purpose="crash_check")), (5, {}), (9, {})):
+            self.judged(number, **receipt)
         code, said = self.judge(sha256)
         self.assertEqual(code, 0, said)
         raw = (self.folder / "round-1/RECEIPT-1.json").read_bytes()
         self.assertEqual(said, f"round 1: passed, {synth.sha(raw)}\n")
         receipt = json.loads(raw)
         self.assertEqual(raw, synth.dump(receipt))
-        keys = ("result", "plays", "different_games", "errors", "failed", "due", "again")
-        self.assertEqual([receipt[key] for key in keys], ["passed", 14, 11, {}, [], [], []])
+        keys = ("result", "plays", "different_games", "errors", "failed", "due", "again", "failed_rounds")
+        self.assertEqual([receipt[key] for key in keys], ["passed", 14, 11, {}, [], [], [], [5, 9]])
         self.assertEqual(sorted(receipt["ends"]), sorted(names))
         for again in (self.judge(sha256), self.run_round(sha256)):
             self.assertEqual(again, (2, "refused: file_set: the round is judged already\n"))
 
     def test_normal_stops_leave_no_trace(self):
-        """Two runs differ only in their games. Then only the digests and the times differ."""
+        """Two runs differ only in their games, and the engine prints a line. Only the digests and the times differ."""
         stops = dict(enumerate(("terminal_halted", "refusal_encoding", "terminal_limit", "natural")))
         trees = []
         for kinds, line in (({}, ""), (stops, "say('engine_halted: ' + load(permit['pool'])['rows'][0]['name']); ")):
@@ -529,6 +689,8 @@ class RunTests(Rounds):
                     tree[name] = end
             receipt = tree["round-1/RECEIPT-1.json"] = json.loads(tree["round-1/RECEIPT-1.json"])
             del receipt["ends"], receipt["seconds"]
+            self.assertEqual(tree["round-1/main-00/run.log"], b"running 1 test\ntest result: ok. 1 passed; 0 failed; "
+                             b"0 ignored; 0 measured; 4113 filtered out; finished in 0.05s\n")
             plays = tree["PLAYS.jsonl"] = [json.loads(row) for row in tree["PLAYS.jsonl"].split(b"\n")]
             for row in plays:
                 del row["utc"]
@@ -537,6 +699,28 @@ class RunTests(Rounds):
         self.assertEqual(first, second)
         self.assertEqual(digests.keys(), others.keys())
         self.assertTrue(all(digests[name] != others[name] for name in digests))
+
+    def checker(self, hears="pass", ends="pass", says="True"):
+        """The true check at the end of each pipe, but with one fault: at a line, at its end, or in what it says."""
+        path = self.base / "checker.py"
+        path.write_text(f"""import os, sys, time
+from pathlib import Path
+sys.path.insert(0, {str(TOOLS)!r})
+import crash_check, survey_common
+
+def lines():
+    for line in sys.stdin.buffer:
+        {hears}
+        yield line
+
+def say(*message):
+    if {says}:
+        os.write(1, survey_common.encode(message) + b"\\n")
+
+crash_check.check_worker(Path(sys.argv[2]), sys.argv[3], lines(), say)
+{ends}
+""", encoding="utf-8")
+        return patch.object(crash_check, "HERE", path)
 
     def start(self, does, name="main-00", clock=None):
         """Starts the stand-in for one run in a new copy of the round. Returns that start's folder."""
@@ -558,7 +742,7 @@ class RunTests(Rounds):
             ("play_all({2: 'step_error'}); finish()", "finished", ["void_class"]),
             ("play_all({2: 'refused_session'}); finish()", "finished", ["void_class", "cards_incomplete"]),
             ("play_all(); play(1); finish()", "finished", ["twice"]),
-            ("play_all(); play(4); finish()", "finished", ["foreign"]),
+            ("play_all(); begin(4); finish()", "finished", ["foreign"]),
             ("begin_run(); play(0); play(2); finish()", "finished", ["missing"]),
             ("begin_run(); [play(index) for index in (0, 1, 2)]; begin(3); finish()", "finished", ["missing"]),
             ("play_all(); finish(workers=5)", "finished", ["damaged"]),
@@ -567,8 +751,12 @@ class RunTests(Rounds):
             ("play_all(); write('games.jsonl', 1); finish()", "finished", ["damaged"]),
             ("begin_run(); [play(index, edit=lambda game: game.ledger[0].update(uniform_word=index * 0 + 1)) "
              "for index in range(count)]; finish()", "finished", ["stream"] * 4),
+            ("play_all(); hand_over(0, b'done 4'); finish()", "finished", ["unreadable"]),
+            ("play_all(); pipes[0].write(b'begin 4'); finish()", "finished", ["unreadable"]),
             # It ends without saying so.
-            ("play_all(); hand_over(0, b'done 4'); finish()", "broken_off", ["unreadable"]),
+            ("begin_run(); begin(0); begin(2); sys.exit(1)", "broken_off", ["unreadable"]),
+            ("begin_run(); begin(1); [hand_over(1, line) for line in rows(1, 'step_error')[:-1]]; end_by('SIGKILL')",
+             "broken_off", ["void_class"]),
             ("begin_run('decks: a card'); say('cube-crash-check: another deck'); sys.exit(1)",
              "broken_off", ["difference"]),
             # Its last line has no line break.
@@ -591,9 +779,30 @@ class RunTests(Rounds):
                 for name in ("run.log", "end.json", "run.exit.json"):
                     self.assertNotIn(b"card", (own / name).read_bytes())
 
+    def test_a_check_that_dies(self):
+        """The program plays every game, but nobody has checked them all."""
+        self.sha256 = self.prepare()
+        # Game 1 is the last one in its pipe, so that the program does not notice.
+        does = "begin_run(); [play(index) for index in (0, 2, 3, 1)]; "
+        last_row = """if line.startswith(b'game {') and b'"index":1,' in line: os.kill(os.getpid(), 9)"""
+        for fault, does, end, errors in (
+            (dict(hears=last_row), does + "finish()", "finished", [("check_failed", 1), ("missing", 1)]),
+            (dict(hears=last_row), does + "stop_file.touch(); wait()", "stop", [("check_failed", 1)]),
+            (dict(ends="sys.exit(3)"), does + "finish()", "finished", [("check_failed", None)] * 2),
+            (dict(says="message[0] != 'done'"), does + "finish()", "finished", [("check_failed", None)] * 2),
+        ):
+            with self.subTest(fault=fault, end=end), self.checker(**fault):
+                own = self.start(does)
+                self.assertEqual([(row["reasons"][0]["code"], row["index"])
+                                  for row in crash_check.rows_of(own / "errors.jsonl")], errors)
+                self.assertEqual((crash_check.outcome(own), json.loads((own / "end.json").read_bytes())["end"]),
+                                 ("error", end))
+
     def test_a_start_without_an_error_that_does_not_finish(self):
         self.sha256 = self.prepare()
         for does, code, running in (
+            ("begin_run(); begin(1); [hand_over(1, line) for line in rows(1, 'terminal_halted')[:-1]]; "
+             "end_by('SIGKILL')", 137, [1]),
             ("begin_run(); play(0, 'terminal_limit'); begin(1); end_by('SIGKILL')", 137, [1]),
             ("begin_run(); begin(0); begin(1); say('cube-crash-check: no space left'); sys.exit(1)", 1, [0, 1]),
             ("play_all()", 0, []),
@@ -609,20 +818,67 @@ class RunTests(Rounds):
 
     def test_the_two_time_limits(self):
         self.sha256 = self.prepare()
-        later = f"open({str(self.base / 'later')!r}, 'x').close()"
-        for name, does, running in (
-            ("standstill", f"begin_run(); play(0); begin(1); begin(2); {later}; wait()", [1, 2]),
-            ("too_long", f"begin_run(); play(0); begin(3); {later}; wait()", [3]),
+        later = f"open({str(self.base / 'later')!r}, 'a').close()"
+        # Until then the script has heard all that was handed over.
+        soon = f"time.sleep(0.5); {later}"
+        for name, does, tick, ends, end in (
+            ("standstill", f"begin_run(); play(0); begin(1); begin(2); {soon}; wait()", 0.1, "pass",
+             ("broken_off", [1, 2])),
+            ("too_long", f"begin_run(); play(0); begin(3); {soon}; wait()", 0.1, "pass", ("broken_off", [3])),
+            # The program is over, but not the check of its games.
+            ("standstill", ALL_GAMES, 0.1, f"{later}; time.sleep(600)", ("finished", [])),
+            # It ends by itself before the script looks again.
+            ("too_long", f"play_all(); {later}; say(''); time.sleep(3); finish()", 1e6, "pass", ("finished", [])),
         ):
-            with self.subTest(name):
+            with self.subTest(name, end=end), self.checker(ends=ends):
                 (self.base / "later").unlink(missing_ok=True)
-                # The second program would stand still long before its time is over.
-                still = crash_check.STANDSTILL if name == "standstill" else crash_check.LONGEST * 2
-                with patch.object(crash_check, "STANDSTILL", still), patch.object(crash_check, "TICK", 0.1):
+                # A program that takes too long would stand still long before.
+                still = crash_check.STANDSTILL if name == "standstill" else crash_check.LONGEST * 9
+                with patch.object(crash_check, "STANDSTILL", still), patch.object(crash_check, "TICK", tick):
                     own = self.start(does, clock=FastClock(self.base))
                 self.assertEqual(crash_check.codes_of(own), [name])
-                end = json.loads((own / "end.json").read_bytes())
-                self.assertEqual((end["end"], end["running"]), (name, running))
+                found = json.loads((own / "end.json").read_bytes())
+                self.assertEqual((found["end"], found["running"]), end)
+
+    def test_a_time_limit_and_a_stop(self):
+        """At the first look both are there. The run has failed then, and nobody plays it again."""
+        self.sha256 = self.prepare()
+        with patch.object(crash_check, "STANDSTILL", -1), patch.object(crash_check, "TICK", 20):
+            own = self.start("stop_file.touch(); begin_run(); wait()")
+        self.assertEqual((crash_check.codes_of(own), crash_check.outcome(own)), (["standstill"], "error"))
+        self.assertFalse((own / "cause.json").exists())
+
+    def test_a_program_that_ends_right_before_a_stop(self):
+        """The script finds the STOP while it still thinks that the program is running."""
+        self.sha256 = self.prepare()
+
+        def poll(process):
+            process.wait()
+            (self.base / f"copy-{self.copies}/STOP").touch()
+
+        for does, state in (("begin_run(); play(0); sys.exit(1)", "broken_off"), (ALL_GAMES, "finished")):
+            with self.subTest(state), patch.object(subprocess.Popen, "poll", poll):
+                own = self.start(does)
+            self.assertEqual((crash_check.codes_of(own), crash_check.outcome(own)), ([], state))
+        # Somebody else has killed it, and the STOP comes while the script still hears the checks.
+        stop = "Path(sys.argv[2]).parents[1].joinpath('STOP').touch(); time.sleep(0.5)"
+        with self.checker(ends=stop), patch.object(crash_check, "TICK", 0.1):
+            own = self.start("begin_run(); play(0); end_by('SIGKILL')")
+        self.assertEqual((crash_check.codes_of(own), crash_check.outcome(own)), ([], "broken_off"))
+
+    def test_a_stop_before_the_start_is_counted(self):
+        sha256 = self.prepare()
+        check_limit = crash_check.check_limit
+
+        def stop(*arguments):
+            check_limit(*arguments)
+            (self.folder / "STOP").touch()
+
+        with patch.object(crash_check, "check_limit", stop):
+            self.assertEqual(self.run_round(sha256), (3, "round 1, compare-one: running\n"
+                                                         "round 1, compare-one: stopped by STOP\n"))
+        self.assertFalse((self.folder / "PLAYS.jsonl").exists())
+        self.assertFalse((self.folder / "round-1/compare-one").exists())
 
     def test_a_stop_and_the_second_start(self):
         sha256 = self.prepare()
@@ -654,8 +910,10 @@ class RunTests(Rounds):
         self.assertEqual(self.read("round-1/RECEIPT-1.json")["errors"], dict(panicked=1))
 
     def test_an_error_before_a_stop(self):
+        """The program is ended before the last row of a game, but the stop row is there."""
         sha256 = self.prepare()
-        code, said = self.run_round(sha256, does="begin_run(); play(0, 'step_error'); stop_file.touch(); wait()")
+        does = "begin_run(); begin(0); [hand_over(0, line) for line in rows(0, 'step_error')[:-1]]; "
+        code, said = self.run_round(sha256, does=does + "stop_file.touch(); wait()")
         self.assertEqual(code, 3)
         self.assertEqual(said, "round 1, compare-one: running\nround 1, compare-one: error\n"
                                "round 1, compare-all: waits for the end of the STOP\n")
@@ -668,6 +926,24 @@ class RunTests(Rounds):
         receipt = self.read("round-1/RECEIPT-1.json")
         self.assertEqual([receipt[key] for key in ("result", "errors", "failed", "again")],
                          ["failed", {"void_class": 1}, ["compare"], []])
+
+    def test_a_difference_before_a_stop(self):
+        """The digests of a start that was ended are gone, but not what the script saw in them."""
+        sha256 = self.prepare()
+        other = "begin_run(); play(1, 'terminal_limit'); play(0); stop_file.touch(); wait()"
+        code, said = self.run_round(sha256, does=f"exec({other!r} if permit['workers'] == 2 else {ALL_GAMES!r})")
+        self.assertEqual((code, said.split("\n")[2:-1]),
+                         (3, ["round 1, compare-all: running", "round 1, compare-all: error",
+                              "round 1, main-00: waits for the end of the STOP"]))
+        [error] = self.errors("compare-all")
+        self.assertEqual((error["index"], [reason["code"] for reason in error["reasons"]]), (1, ["digests_differ"]))
+        self.assertFalse((self.folder / "round-1/compare-all/digests.jsonl").exists())
+        (self.folder / "STOP").unlink()
+        self.assertEqual(self.run_round(sha256), (1, "round 1, main-00: running\nround 1, main-00: finished\n"))
+        self.assertEqual(self.judge(sha256)[0], 1)
+        receipt = self.read("round-1/RECEIPT-1.json")
+        self.assertEqual([receipt[key] for key in ("errors", "failed", "again")],
+                         [{"digests_differ": 1}, ["compare"], []])
 
     def test_a_script_that_dies(self):
         sha256 = self.prepare()
@@ -705,42 +981,128 @@ class RunTests(Rounds):
         self.assertEqual(self.read("round-1/RECEIPT-1.json")["again"],
                          [dict(run="compare-one.1", cause="a test killed it")])
 
-    def test_a_full_disk(self):
-        """The script itself breaks off. An error that it cannot write down is at least said."""
+    def test_a_script_that_ends_between_a_charge_and_its_folder(self):
         sha256 = self.prepare()
-        full = OSError(errno.ENOSPC, "No space left on device")
-        written, synced = crash_check.append, os.fsync
+        cause = ()
+        for before in (0, 1):
+            with patch.object(crash_check, "make_start", side_effect=FULL):
+                code, said = self.run_round(sha256, *cause)
+            self.assertEqual((code, said),
+                             (3, f"round 1, compare-one: running\nround 1, compare-one: broken off, {FULL}\n"))
+            says = f"refused: count: compare-one has {before} folders, but {before + 1} rows in PLAYS.jsonl\n"
+            self.assertEqual(self.judge(sha256, "--unfinished"), (2, says))
+            self.assertEqual(self.run_round(sha256), (3, "round 1, compare-one: waits for its cause\n"))
+            self.assertEqual(self.names("compare-one"), ["end.json", "errors.complete", "errors.jsonl"])
+            cause = ("--cause", "compare-one", "a full disk")
+        self.assertEqual(self.run_round(sha256, *cause)[0], 0)
+        self.assertEqual(self.judge(sha256)[0], 0)
+        receipt = self.read("round-1/RECEIPT-1.json")
+        self.assertEqual((receipt["plays"], [row["run"] for row in receipt["again"]]),
+                         (4 * 3 + 4, ["compare-one.1", "compare-one.2"]))
+
+    def test_charges_and_folders_that_do_not_fit(self):
+        sha256 = self.prepare()
+        self.assertEqual(self.run_round(sha256)[0], 0)
+        plays, own = self.folder / "PLAYS.jsonl", self.folder / "round-1/compare-one"
+        one, *others = plays.read_bytes().split(b"\n")
+
+        def refused(folders, charged):
+            plays.write_bytes(b"\n".join([one] * charged + others))
+            says = (2, f"refused: count: compare-one has {folders} folders, but {charged} rows in PLAYS.jsonl\n")
+            self.assertEqual((self.run_round(sha256), self.judge(sha256)), (says, says))
+
+        refused(1, 0)
+        refused(1, 2)
+        # The first of three starts is missing.
+        shutil.copytree(own, own.with_name("compare-one.2"))
+        refused(1, 3)
+        own.rename(self.base / "aside")
+        refused(0, 2)
+
+    def test_an_error_that_a_full_disk_keeps_out(self):
+        """The script removes a file instead, which needs no space. Then no cause makes up for the error."""
+        sha256 = self.prepare()
+        written = crash_check.append
 
         def append(path, row):
             if path.name == "errors.jsonl":
-                raise full
+                raise FULL
             written(path, row)
 
-        for does in ("play_all({1: 'panic'}); finish()", "begin_run('decks'); sys.exit(1)"):
+        for name, does in (("compare-one", "play_all({1: 'panic'}); finish()"),
+                           ("compare-all", "begin_run('decks'); sys.exit(1)")):
             with patch.object(crash_check, "append", append):
                 code, said = self.run_round(sha256, does=does)
-            self.assertEqual((code, said), (3, "round 1, compare-one: running\nround 1, compare-one: broken off, "
-                                               f"an error was found but not written down: {full}\n"))
-            shutil.rmtree(self.folder / "round-1/compare-one")
+            self.assertEqual((code, said), (3, f"round 1, {name}: running\nround 1, {name}: broken off, "
+                                               f"an error was found but not written down: {FULL}\n"))
+            self.assertNotIn("errors.complete", self.names(name))
+        for option in (("--cause", "compare-all", "a full disk"), ("--unclear", "compare-all")):
+            self.assertEqual(self.run_round(sha256, *option),
+                             (2, "refused: mismatch: compare-all did not break off\n"))
+        self.assertEqual(self.run_round(sha256), (1, "round 1, main-00: running\nround 1, main-00: finished\n"))
+        self.assertEqual(self.judge(sha256)[0], 1)
+        receipt = self.read("round-1/RECEIPT-1.json")
+        self.assertEqual([receipt[key] for key in ("errors", "failed", "again")],
+                         [{"difference": 1, "not_written": 2}, ["compare"], []])
+
+    def test_a_log_that_a_full_disk_keeps_out(self):
+        """The program is ended, but every game that it has handed over is still checked."""
+        sha256 = self.prepare()
+        open_run = survey_launch.open_run
+
+        class Log(io.FileIO):
+            """One line does not fit. Then somebody makes room."""
+
+            full = True
+
+            def write(self, data):
+                if self.full:
+                    self.full = False
+                    raise FULL
+                return super().write(data)
+
+        def open_log(*arguments):
+            folder, log, environment = open_run(*arguments)
+            log.close()
+            return folder, Log(log.name, "wb"), environment
+
+        with patch.object(survey_launch, "open_run", open_log):
+            slow = "time.sleep(line.startswith(b'game ') / 2)"
+            for name, does, hears in (("compare-one", "play(1, 'step_error'); begin_run(); wait()", slow),
+                                      ("compare-all", ALL_GAMES, "pass")):
+                with self.checker(hears=hears), patch.object(crash_check, "TICK", 0.1):
+                    code, said = self.run_round(sha256, does=does)
+                self.assertEqual((code, said),
+                                 (3, f"round 1, {name}: running\nround 1, {name}: broken off, {FULL}\n"))
+        self.assertEqual(self.run_round(sha256), (3, "round 1, compare-all: waits for its cause\n"))
+        self.assertEqual([[row["reasons"][0]["code"] for row in self.errors(name)]
+                          for name in ("compare-one", "compare-all")], [["void_class"], []])
+        # Nothing went wrong in a game that was still open, so no file names it.
+        self.assertEqual(self.read("round-1/compare-one/end.json")["running"], [])
+
+    def test_a_full_disk(self):
+        """The next call never finds half a file, whichever it is."""
+        sha256 = self.prepare()
+        synced = os.fsync
 
         def full_at(place, command, *options):
             """The disk is full as soon as the script writes this file."""
             def fsync(file):
                 if Path(os.readlink(f"/proc/self/fd/{file}")).match(place):
-                    raise full
+                    raise FULL
                 synced(file)
 
             with patch.object(os, "fsync", fsync):
                 return command(sha256, *options)
 
-        # The next call never finds half a file, whichever it is.
         code, said = full_at("compare-one/*end.json", self.run_round)
-        self.assertEqual((code, said.split("\n")[1:]), (3, [f"round 1, compare-one: broken off, {full}", ""]))
-        refused = (2, f"refused: {full}\n")
+        self.assertEqual((code, said.split("\n")[1:]), (3, [f"round 1, compare-one: broken off, {FULL}", ""]))
+        self.assertTrue((self.folder / "round-1/compare-one/digests.jsonl").exists())
+        refused = (2, f"refused: {FULL}\n")
         self.assertEqual(full_at("compare-one/*end.json", self.run_round), refused)
         self.assertEqual(self.run_round(sha256), (3, "round 1, compare-one: waits for its cause\n"))
-        # Its digests are there, but it did not finish.
-        self.assertTrue((self.folder / "round-1/compare-one/digests.jsonl").exists())
+        # Nobody can tell that it had finished, and a start that did not finish leaves no digests.
+        self.assertFalse((self.folder / "round-1/compare-one/digests.jsonl").exists())
         clean = self.base / "clean"
         shutil.copytree(self.folder, clean)
         self.assertEqual(self.judge(sha256, "--unfinished")[0], 3)
@@ -752,8 +1114,10 @@ class RunTests(Rounds):
         cause = ("--cause", "compare-one", "a full disk")
         self.assertEqual(full_at("compare-one/*cause.json", self.run_round, *cause), refused)
         code, said = full_at("compare-all/*digests.jsonl", self.run_round, *cause)
-        self.assertEqual((code, said.split("\n")[-2]), (3, f"round 1, compare-all: broken off, {full}"))
+        self.assertEqual((code, said.split("\n")[-2]), (3, f"round 1, compare-all: broken off, {FULL}"))
+        self.assertIn(".digests.jsonl", self.names("compare-all"))
         self.assertEqual(self.run_round(sha256, "--cause", "compare-all", "a full disk")[0], 0)
+        self.assertNotIn(".digests.jsonl", self.names("compare-all.1"))
         self.assertEqual(full_at("round-1/*RECEIPT-1.json", self.judge), refused)
         self.assertEqual(self.judge(sha256)[0], 0)
         self.assertEqual(self.read("round-1/RECEIPT-1.json")["again"],
@@ -788,29 +1152,48 @@ class RunTests(Rounds):
         receipt = self.read("round-1/RECEIPT-1.json")
         self.assertEqual([receipt[key] for key in ("result", "due", "plays", "different_games")],
                          ["unfinished", ["main-00"], 6, 3])
-        for number, allowed in ((9, 110_000), (10, 110_000)):
-            plays.write_bytes(synth.lines([row, row | dict(round=number, games=allowed - 4)]))
+        for number, other, allowed in ((1, 9, 90_000), (9, 10, 110_000), (10, 9, 110_000)):
             fixed = dict(purpose="crash_check_rehearsal", round=number)
-            crash_check.check_limit(self.folder, fixed, 4)
-            with self.assertRaises(c.Refusal):
-                crash_check.check_limit(self.folder, fixed, 5)
+            free = synth.dump(row | dict(round=other))
+            full = synth.dump(row | dict(round=number, games=allowed - 4))
+            less = synth.dump(row | dict(round=number, games=allowed - 2_504))
+            # Nobody can tell what a cut row stands for, so it counts as the largest run, in every limit.
+            for rows in ([full], [less, less[:-1]], [b"", less]):
+                plays.write_bytes(b"\n".join([*rows, free]))
+                crash_check.check_limit(self.folder, fixed, 4)
+                says = f"^{allowed - 4} of {allowed} games were started, this run has 5$"
+                with self.assertRaisesRegex(c.Refusal, says):
+                    crash_check.check_limit(self.folder, fixed, 5)
 
     def test_what_the_judge_finds(self):
         sha256 = self.prepare()
         # Two games end in another way if there are two workers.
         does = "play_all(dict.fromkeys((0, 2), 'terminal_halted') if permit['workers'] == 2 else {}); finish()"
-        self.assertEqual(self.run_round(sha256, does=does)[0], 0)
+        self.assertEqual(self.run_round(sha256, does=does)[0], 1)
+        self.assertEqual(sorted((row["index"], row["reasons"][0]["code"]) for row in self.errors("compare-all")),
+                         [(0, "digests_differ"), (2, "digests_differ")])
         clean = self.base / "clean"
         shutil.copytree(self.folder, clean)
-        self.assertEqual(self.judge(sha256)[0], 1)
-        receipt = self.read("round-1/RECEIPT-1.json")
-        self.assertEqual((receipt["errors"], receipt["failed"]), ({"digests_differ": 2}, ["compare"]))
 
-        def change(name, data):
+        def change(name=None, data=None, sha256=sha256):
             shutil.rmtree(self.folder)
             shutil.copytree(clean, self.folder)
-            (self.folder / name).write_bytes(data)
+            if name:
+                (self.folder / name).write_bytes(data)
             return self.judge(sha256)
+
+        def errors():
+            receipt = self.read("round-1/RECEIPT-1.json")
+            return receipt["errors"], receipt["failed"]
+
+        # `run` has written both down, and nobody counts them twice.
+        self.assertEqual((change()[0], errors()), (1, ({"digests_differ": 2}, ["compare"])))
+        # The judge looks at the digests too, even if no row names a difference.
+        own = clean / "round-1/compare-all"
+        (own / "errors.jsonl").write_bytes(b"")
+        end = json.loads((own / "end.json").read_bytes())
+        (own / "end.json").write_bytes(synth.dump(end | dict(files=crash_check.digests_of(own))))
+        self.assertEqual((change()[0], errors()), (1, ({"digests_differ": 2}, ["compare"])))
 
         for name, says in (
             ("round-1/ROUND-1.json", "digest: ROUND-1.json"),
@@ -820,10 +1203,19 @@ class RunTests(Rounds):
             ("round-1/main-00/run.log", "digest: files of main-00"),
             ("round-1/main-00/digests.jsonl", "digest: files of main-00"),
             ("round-1/main-00/run/timing.json", "digest: files of main-00"),
-            ("PLAYS.jsonl", "count: PLAYS.jsonl lacks a start of compare-one"),
+            ("PLAYS.jsonl", "count: compare-one has 1 folders, but 0 rows in PLAYS.jsonl"),
         ):
             with self.subTest(name):
                 self.assertEqual(change(name, b""), (2, f"refused: {says}\n"))
+        round_ = json.loads((clean / "round-1/ROUND-1.json").read_bytes())
+        *comparison, main = round_["runs"]
+        for runs, says in (
+            (comparison, "count: these are not the deals of a round"),
+            ([*comparison, main | dict(count=3)], "mismatch: main-00 has another count in its permit"),
+        ):
+            raw = synth.dump(round_ | dict(runs=runs))
+            with self.subTest(says):
+                self.assertEqual(change("round-1/ROUND-1.json", raw, synth.sha(raw)), (2, f"refused: {says}\n"))
 
     def test_what_a_start_needs(self):
         sha256 = self.prepare()
@@ -836,6 +1228,10 @@ class RunTests(Rounds):
             self.assertEqual(self.run_round(sha256), (2, "refused: dump: a crash leaves a memory dump here\n"))
         self.assertEqual(self.call("run", self.folder, 1, sha256, sys.executable, does=ALL_GAMES),
                          (2, "refused: digest: program\n"))
+        for number, receipt in ((9, dict(due=["main-00"])), (10, {})):
+            self.judged(number, **receipt)
+            self.assertEqual(self.run_round(sha256), (2, OWNER.format(number)))
+            shutil.rmtree(self.folder / f"round-{number}")
         # The name of the purpose is enough here. Nothing is started.
         place = self.folder / "round-1"
         round_ = self.read("round-1/ROUND-1.json") | dict(purpose="crash_check")
@@ -845,12 +1241,18 @@ class RunTests(Rounds):
             with patch.dict(os.environ, {name: "false"}):
                 self.assertEqual(self.run_round(synth.sha(synth.dump(round_))),
                                  (2, "refused: mismatch: never on a hosted machine\n"))
-        # A deal and a permit that are not the ones of the round's file.
+        # A round that is not whole, and one with another deal than its permit.
         round_ = json.loads(original)
-        round_["runs"][0]["deal_sha256"] = "b" * 64
-        (place / "ROUND-1.json").write_bytes(synth.dump(round_))
-        code, said = self.run_round(synth.sha(synth.dump(round_)))
-        self.assertEqual((code, said.split("\n")[1]), (2, "refused: mismatch: the permit has another deal"))
+        first, *others = round_["runs"]
+        for runs, says in (
+            (others, "count: a run is missing, or it is there twice"),
+            ([first | dict(deal_sha256="b" * 64), *others],
+             "mismatch: compare-one has another deal_sha256 in its permit"),
+        ):
+            raw = synth.dump(round_ | dict(runs=runs))
+            (place / "ROUND-1.json").write_bytes(raw)
+            code, said = self.run_round(synth.sha(raw))
+            self.assertEqual((code, said.split("\n")[-2]), (2, f"refused: {says}"))
         (place / "ROUND-1.json").write_bytes(original)
         permit = self.read("round-1/compare-one.permit.json")
         (place / "compare-one.permit.json").write_bytes(synth.dump(permit | dict(workers=2)))

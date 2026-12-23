@@ -42,8 +42,8 @@ def change(name, **changes):
 
 
 def begin_run(difference=None):
-    """The program's first two files."""
-    say("\nrunning 1 test")
+    """The program's first two files. The test harness leaves its line open while the games are played."""
+    say(f"\nrunning 1 test\ntest {ENTRY} ... ", end="")
     run.mkdir()
     write("started.json", dict(
         schema="cube_survey_started/v1", permit_sha256=os.environ["CUBE_SURVEY_V2_PERMIT_SHA256"],
@@ -61,8 +61,7 @@ def finish(**changes):
     files = [dict(name=path.name, bytes=path.stat().st_size, sha256=synth.sha(path.read_bytes()))
              for path in sorted(run.iterdir())]
     write("finished.json", dict(schema="cube_survey_finished/v1", files=files))
-    say(f"test {ENTRY} ... ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
-        "4113 filtered out; finished in 0.05s\n")
+    say("ok\n\ntest result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 4113 filtered out; finished in 0.05s\n")
 
 
 def hand_over(index, line):

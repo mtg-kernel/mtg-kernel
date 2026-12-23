@@ -49,12 +49,27 @@ else:
 
 # The program takes the paths of its pipes from here.
 PIPES = "MTG_CUBE_CRASH_CHECK"
-# What the permit of a crash check names besides the hand profile.
-APPROVALS = ["crash-check-review", "crash-check-rules", "owner-answer"]
 # What the program writes, besides `finished.json`.
 PAYLOAD = ["start_checks.json", "started.json", "timing.json"]
 # What a stopped game may be without an error. Every other class is void.
 STOPS = ("refusal_encoding", "terminal_halted", "terminal_limit")
+# An empty file in the folder of each start. A start without it has an error that could not be written.
+COMPLETE = "errors.complete"
+
+# What a real crash check has to name: its approvals besides the hand profile, the signature of its rules, and the
+# survey's own lists. These leave a pool of so many cards.
+APPROVALS = {
+    "crash-check-review": "d614b8717ffef385f8c7afee9a9b03f91fb89dd508431847f7a4cb15d321145c",
+    "crash-check-rules": "56c9a6d5bd212bc8aeb72acbd3985f6d8f4eef2f8a9163cad388b918a7c5cfb6",
+    "owner-answer": "847db86a44d5f703c2422be8aedcad1938da75feb006602d58b4b0849f5f794d",
+}
+SIGNATURE = "ee3c40733f6dd7b5733eb6f948776fd52c51f1faf11a0545d4e0974f6ade9e2c"
+LISTS = {
+    "cube_list": "e647de154da68a25caf5c97f022a9466311b2bf9d604143f35ceef9ac6aaf02d",
+    "gaps": "e42a19ef89a0cb984655d7ba25426371a664f345d3e074390a97f477dc5debee",
+    "removals": "e06f93641da21e6cacd3cf90be852932dd48a50b3cbe2bc83b2244517da152b3",
+}
+CARDS = 506
 
 # The numbers of one round. The first half is for the comparison, the second for the main deals.
 ROUND_NUMBERS = 1 << 18
@@ -74,6 +89,16 @@ LONGEST = 3 * 60 * 60
 TICK = 1.0
 
 
+def sync(path):
+    """Waits until the disk has a file, or the names in a folder. Not on Windows, where no game is played."""
+    if os.name == "posix":
+        file = os.open(path, os.O_RDONLY)
+        try:
+            os.fsync(file)
+        finally:
+            os.close(file)
+
+
 def save(path, data):
     """Writes a new file. It has its name only when the disk has all of it, so the next call never finds half a file."""
     part = path.with_name(f".{path.name}")
@@ -83,6 +108,7 @@ def save(path, data):
         file.flush()
         os.fsync(file.fileno())
     part.rename(path)
+    sync(path.parent)
 
 
 def append(path, row):
@@ -91,6 +117,7 @@ def append(path, row):
         file.write((b"\n" if file.tell() else b"") + c.encode(row))
         file.flush()
         os.fsync(file.fileno())
+    sync(path.parent)
 
 
 def rows_of(path):
@@ -118,17 +145,46 @@ def place_of(error):
 # ---- Before a round ----
 
 
+def crews(deal, workers):
+    """The name, the phase and the workers of each run of a deal. Only a comparison is played twice."""
+    if deal.endswith("compare"):
+        return [(f"{deal}-one", "screen", 1), (f"{deal}-all", "screen", workers)]
+    return [(deal, "final", workers)]
+
+
 def read_round(folder, number, sha256):
+    """The folder and the file of a round. Refuses a file that does not have all the deals and runs of a round."""
     place = folder / f"round-{number}"
     obj = c.read(place / f"ROUND-{number}.json", sha256)
     c.keys(obj, "purpose round machine workers source_commit executable_sha256 approvals rules_sha256 runs",
            "crash_round")
     c.check(obj["round"] == number, "mismatch", "another round")
+    for run in c.array(obj["runs"]):
+        c.keys(run, "name deal phase first count workers deal_sha256 permit_sha256")
+    deals = [*dict.fromkeys(run["deal"] for run in obj["runs"])]
+    if number < 9:
+        whole = 2 <= len(deals) <= 17
+    else:
+        whole = deals[1:] == [f"main-{main:02}" for main in range(38)]
+    c.check(deals[:1] == ["compare"] and whole, "count", "these are not the deals of a round")
+    c.check([(run["deal"], run["name"], run["phase"], run["workers"]) for run in obj["runs"]]
+            == [(deal, *crew) for deal in deals for crew in crews(deal, obj["workers"])],
+            "count", "a run is missing, or it is there twice")
     return place, obj
 
 
-def read_receipt(folder, number):
-    return c.read(folder / f"round-{number}" / f"RECEIPT-{number}.json")
+def receipts(folder, purpose):
+    """The receipts of all rounds of this purpose that are judged, by the round's number."""
+    paths = [folder / f"round-{number}/RECEIPT-{number}.json" for number in range(1, 11)]
+    found = [c.read(path) for path in paths if os.path.lexists(path)]
+    return {receipt["round"]: receipt for receipt in found if receipt["purpose"] == purpose}
+
+
+def check_last_rounds(judged):
+    """Refuses everything more if round 9 or 10 ended before all its games were played, or if round 10 failed."""
+    for number, receipt in judged.items():
+        over = (number > 8 and receipt["due"]) or (number == 10 and receipt["result"] == "failed")
+        c.check(not over, "owner", f"after this end of round {number} only the owner can decide what is played")
 
 
 def check_plan(plan):
@@ -149,7 +205,8 @@ def check_plan(plan):
     c.keys(plan["inputs"], " ".join(c.INPUTS))
     c.approvals(plan["approvals"], not real)
     if real:
-        c.check([row["name"] for row in plan["approvals"]] == APPROVALS, "format", "approvals")
+        c.check({row["name"]: row["sha256"] for row in plan["approvals"]} == APPROVALS, "digest", "approvals")
+        c.check(plan["approval_sha256"] == SIGNATURE, "digest", "approval_sha256")
         c.check(plan["rehearsal"] is None, "format", "a crash check has fixed sizes")
         return REAL
     sizes = plan["rehearsal"]
@@ -159,7 +216,7 @@ def check_plan(plan):
     return sizes
 
 
-def deals_of(folder, plan, sizes):
+def deals_of(folder, plan, sizes, judged):
     """The name, the phase and the first number of each deal."""
     start = sizes["first"] + (plan["round"] - 1) * ROUND_NUMBERS
     deals = [("compare", "screen", start)]
@@ -168,10 +225,10 @@ def deals_of(folder, plan, sizes):
     # Deals that failed in another round. They keep their numbers and the name of their first round.
     for item in plan["again"]:
         c.keys(item, "round deal")
-        number, name = item["round"], item["deal"]
-        receipt = read_receipt(folder, c.number(number, 1, 9))
-        _, old = read_round(folder, number, receipt["round_sha256"])
-        c.check(name in receipt["failed"], "mismatch", f"{name} did not fail in round {number}")
+        number, name = c.number(item["round"], 1, 9), item["deal"]
+        c.check(number in judged and name in judged[number]["failed"], "mismatch",
+                f"{name} did not fail in round {number}")
+        _, old = read_round(folder, number, judged[number]["round_sha256"])
         run = next(run for run in old["runs"] if run["deal"] == name)
         c.check(run["count"] == sizes[f"{run['phase']}_count"], "count", f"{name} had another size")
         deals.append((name if name.startswith("r") else f"r{number}-{name}", run["phase"], run["first"]))
@@ -183,9 +240,13 @@ def prepare(folder, plan_path):
     """Makes the files of a round. Returns the digest of the round's file."""
     plan = c.read(plan_path, existing=True)
     sizes = check_plan(plan)
-    number = plan["round"]
-    c.check(number < 10 or read_receipt(folder, 9)["result"] == "failed", "mismatch", "round 9 did not fail")
-    deals = deals_of(folder, plan, sizes)
+    number, judged = plan["round"], receipts(folder, plan["purpose"])
+    check_last_rounds(judged)
+    if number == 10:
+        c.check(9 in judged and judged[9]["result"] == "failed", "mismatch", "round 9 did not fail")
+        for key in ("source_commit", "executable_sha256"):
+            c.check(plan[key] != judged[9][key], "mismatch", f"round 9 had the same {key}")
+    deals = deals_of(folder, plan, sizes, judged)
     out = folder / f"round-{number}"
     c.check(not os.path.lexists(out), "file_set", f"{out.name} exists")
     stage = folder / f".round-{uuid.uuid4().hex}"
@@ -196,6 +257,7 @@ def prepare(folder, plan_path):
     except BaseException:
         shutil.rmtree(stage)
         raise
+    sync(folder)
     return sha256
 
 
@@ -204,6 +266,7 @@ def write_round(stage, plan, sizes, deals, plan_folder):
         save(stage / name, data)
         return dict(path=name, sha256=c.digest(data))
 
+    real = plan["purpose"] == "crash_check"
     (stage / "inputs").mkdir()
     inputs = dict.fromkeys(c.INPUTS)
     for name, ref in plan["inputs"].items():
@@ -213,10 +276,10 @@ def write_round(stage, plan, sizes, deals, plan_folder):
         with c.input_stream(plan_folder / ref["path"]) as file:
             data = file.read()
         c.check(c.digest(data) == ref["sha256"], "digest", name)
+        c.check(not real or c.digest(data) == LISTS.get(name, ref["sha256"]), "digest", f"not the survey's {name}")
         inputs[name] = write(f"inputs/{name}.json", data)
 
-    signed = plan["purpose"] == "crash_check"
-    rules = dict(schema="cube_survey_rules/v1", status="signed" if signed else "draft",
+    rules = dict(schema="cube_survey_rules/v1", status="signed" if real else "draft",
                  approval_sha256=plan["approval_sha256"],
                  classes={kind: "stop" if kind in STOPS else "void" for kind in reader.STAGES},
                  name_fields=[*reader.FIELDS], name_phases=["screen", "final"],
@@ -237,15 +300,16 @@ def write_round(stage, plan, sizes, deals, plan_folder):
         decks = f"{name}.decks"
         survey_rebuild.rebuild(stage / deal["path"], deal["sha256"], stage / decks, [])
         report = c.read(stage / decks / "rebuild.json")
-        crews = [("", plan["workers"])] if phase == "final" else [("-one", 1), ("-all", plan["workers"])]
-        for ending, workers in crews:
+        cards = len(c.read(stage / decks / "pool.json", report["pool_sha256"])["rows"])
+        c.check(not real or cards == CARDS, "count", f"the pool has {cards} cards, not {CARDS}")
+        for run_name, _, workers in crews(name, plan["workers"]):
             permit = dict(schema="cube_survey_permit/v1", phase=phase, workers=workers, deal=deal, rules=rules,
                           pool=dict(path=f"{decks}/pool.json", sha256=report["pool_sha256"]),
                           decks=dict(path=f"{decks}/decks.jsonl", sha256=report["decks_sha256"]),
-                          approvals=approvals, out_dir=f"{name}{ending}/run",
+                          approvals=approvals, out_dir=f"{run_name}/run",
                           **{key: plan[key] for key in ("source_commit", "executable_sha256", "policy")})
-            permit = write(f"{name}{ending}.permit.json", c.encode(permit))
-            runs.append(dict(name=name + ending, deal=name, phase=phase, first=first, count=count,
+            permit = write(f"{run_name}.permit.json", c.encode(permit))
+            runs.append(dict(name=run_name, deal=name, phase=phase, first=first, count=count,
                              workers=workers, deal_sha256=deal["sha256"], permit_sha256=permit["sha256"]))
     fixed = {key: plan[key] for key in ("purpose", "round", "machine", "workers", "source_commit",
                                         "executable_sha256", "approvals")}
@@ -254,6 +318,11 @@ def write_round(stage, plan, sizes, deals, plan_folder):
 
 
 # ---- One worker's games, in a process of its own ----
+
+
+def error_row(index, reasons, stop=None, nameless=None):
+    return dict(index=index, reasons=[dict(code=code, detail=detail) for code, detail in reasons],
+                stop=stop, nameless=nameless)
 
 
 def nameless(stop):
@@ -269,27 +338,34 @@ def nameless(stop):
 
 
 def check_game(index, rows, episode, deal, lookup, classes):
-    """The error row of one game, or None if the survey's reader takes its rows and finds nothing void."""
-    game = stop = None
+    """The error row of one game, or None if the survey's reader takes its rows and finds nothing void.
+
+    Without a game row the game was broken off. Then only a stop row that came can show an error.
+    """
     try:
-        games, stops, ledger = (((raw, c.parse(raw)) for raw in rows[word])
-                                for word in (b"game", b"stop", b"ledger"))
-        (_, game), (_, stop) = reader.take_game(games, stops, index)
-        reader.check_game(game, stop, episode, ledger, deal, lookup)
-        for left in (games, stops):
-            c.check(next(left, None) is None, "row_order", "extra row")
-        reasons = [*reader.void_reasons(stop, classes)] if stop else []
+        if rows[b"game"]:
+            games, stops, ledger = (((raw, c.parse(raw)) for raw in rows[word])
+                                    for word in (b"game", b"stop", b"ledger"))
+            (_, game), (_, stop) = reader.take_game(games, stops, index)
+            reader.check_game(game, stop, episode, ledger, deal, lookup)
+            for left in (games, stops):
+                c.check(next(left, None) is None, "row_order", "extra row")
+        reasons = [reason for raw in rows[b"stop"] for reason in reader.void_reasons(c.parse(raw), classes)]
     except c.Refusal as error:
         reasons = [(error.code, str(error))]
     except Exception as error:
         reasons = [("check_failed", place_of(error))]
     if not reasons:
         return None
-    # Without its stop row nobody can repair such a game. No other stop row is ever kept.
-    void = stop is not None and stop.get("class") == game["class"] and classes[game["class"]] == "void"
-    incomplete = any(code == "cards_incomplete" for code, _ in reasons)
-    return dict(index=index, reasons=[dict(code=code, detail=detail) for code, detail in reasons],
-                stop=stop if void else None, nameless=nameless(stop) if incomplete else None)
+    # Without its stop row nobody can repair a void game. No other stop row is ever kept.
+    void = first = None
+    with contextlib.suppress(Exception):  # What is wrong with the row stands in the reasons.
+        [stop] = map(c.parse, rows[b"stop"])
+        if classes[stop["class"]] == "void":
+            void = stop
+        if any(code == "cards_incomplete" for code, _ in reasons):
+            first = nameless(stop)
+    return error_row(index, reasons, void, first)
 
 
 def check_worker(permit_path, sha256, lines, say):
@@ -302,29 +378,36 @@ def check_worker(permit_path, sha256, lines, say):
     with c.input_stream(paths["decks"]) as file:
         episodes = [deck["episode"] for _, deck in reader.lines(file, permit["decks"]["sha256"])]
     say("ready")
-    index, rows = None, {}
+
+    def check(episode=None):
+        if error := check_game(index, rows, episode, data.deal, lookup, classes):
+            say("error", error)
+
+    index, rows, cut = None, {}, False
     for line in lines:
-        if not line.endswith(b"\n"):
+        cut = not line.endswith(b"\n")
+        if cut:
             break  # The program ended while it wrote this line.
         word, _, row = line[:-1].partition(b" ")
-        if word == b"begin" and row.isdigit():
+        if word == b"begin" and index is None and row.isdigit():
             index, rows = int(row), {b"ledger": [], b"stop": [], b"game": []}
             say("begin", index)
+            if index >= len(episodes):
+                say("error", error_row(index, [("foreign", "not a game of this deal")]))
+                break
         elif word in rows:
             rows[word].append(row)
             if word == b"game":
-                sha256 = c.digest(b"\n".join(rows[b"game"] + rows[b"stop"]))
-                if index < len(episodes):
-                    error = check_game(index, rows, episodes[index], data.deal, lookup, classes)
-                else:
-                    error = dict(index=index, reasons=[dict(code="foreign", detail="not a game of this deal")],
-                                 stop=None, nameless=None)
-                say("end", index, sha256, error)
+                check(episodes[index])
+                say("end", index, c.digest(b"\n".join(rows[b"game"] + rows[b"stop"])))
                 index, rows = None, {}
         else:
-            say("unreadable")
-            return
-    say("done")
+            say("error", error_row(index, [("unreadable", "an unknown line, or one in the wrong place")]))
+            break
+    if rows:
+        check()  # This game was broken off.
+    # After a `break` nobody reads the pipe any more, and so the program ends too.
+    say("done", cut)
 
 
 # ---- One start of the program ----
@@ -337,33 +420,50 @@ ABORT = re.compile(
     r"|memory allocation of \d+ bytes failed|thread '[\w:<>-]*' (\(\d+\) )?has overflowed its stack"
 )
 LAST_LINE = re.compile("cube-crash-check: .*")
+# The harness prints `test ENTRY ... ok` too. But that line looks different if the engine printed one of its own before
+# the `ok`, so the log would show that a game stopped. The harness's last line says the same.
 HARNESS = re.compile(
-    rf"running \d+ tests?|ok|FAILED|failures:|    {ENTRY}|test {ENTRY} \.\.\. (ok|FAILED)"
-    rf"|test {ENTRY} has been running for over \d+ seconds"
+    rf"running \d+ tests?|failures:|    {ENTRY}"
     r"|test result: \w+\. \d+ passed; \d+ failed; \d+ ignored; \d+ measured; \d+ filtered out; finished in [\d.]+s"
 )
+
+
+def make_start(own):
+    """Makes the folder of a start. It has its name only when both files are in it."""
+    part = own.with_name(f".{own.name}")
+    shutil.rmtree(part, ignore_errors=True)  # From a call that broke off here.
+    part.mkdir()
+    for name in ("errors.jsonl", COMPLETE):
+        save(part / name, b"")
+    part.rename(own)
+    sync(own.parent)
 
 
 def add_row(own, row):
     try:
         append(own / "errors.jsonl", row)
     except OSError as error:
-        # The next call would see only a run that broke off, so this one has to say it.
+        # The next call has to know that there was an error. Even on a full disk a file can be removed.
+        with contextlib.suppress(OSError):
+            (own / COMPLETE).unlink()
+            sync(own)
         raise OSError(f"an error was found but not written down: {error}") from error
 
 
 def add_error(own, code, detail, index=None):
-    add_row(own, dict(index=index, reasons=[dict(code=code, detail=detail)], stop=None, nameless=None))
+    add_row(own, error_row(index, [(code, detail)]))
 
 
 class Watch:
     """What one start of the program shows, until the program and the processes at its pipes are silent."""
 
-    def __init__(self, own, log):
+    def __init__(self, own, log, first):
         self.own, self.log = own, log
+        self.first = first  # The digests of the comparison's first run, if this is the second one.
         self.digests, self.begun, self.running = {}, set(), {}
-        self.done = 0
-        self.last = time.monotonic()
+        self.done = {}  # For each process that is done: whether the last line from the program was cut off.
+        self.log_error, self.stopped, self.late = None, False, False
+        self.started = self.last = time.monotonic()
 
     def hear_program(self, line):
         """Keeps a line only if it is one of the known ones. The engine's own lines can name cards."""
@@ -380,12 +480,16 @@ class Watch:
             text = found[0]
         elif not HARNESS.fullmatch(text):
             return
-        self.log.write(text.encode() + b"\n")
-        self.log.flush()
+        try:
+            self.log.write(text.encode() + b"\n")
+            self.log.flush()
+        except OSError as error:
+            self.log_error = error
 
     def hear_checker(self, worker, line):
         kind, *rest = json.loads(line)
-        self.last = time.monotonic()
+        if kind in ("begin", "end"):
+            self.last = time.monotonic()  # Nothing else shows that the run goes on.
         if kind == "begin":
             [index] = rest
             if index in self.begun:
@@ -393,20 +497,31 @@ class Watch:
             self.begun.add(index)
             self.running[worker] = index
         elif kind == "end":
-            index, sha256, error = rest
-            if error:
-                add_row(self.own, error)
+            index, sha256 = rest
+            if self.first.get(index, sha256) != sha256:
+                add_error(self.own, "digests_differ", "the first run of the comparison had another digest", index)
             self.digests[index] = sha256
             del self.running[worker]
-        elif kind == "unreadable":
-            add_error(self.own, "unreadable", "the program handed over an unknown line")
+        elif kind == "error":
+            add_row(self.own, rest[0])
         else:
-            self.done += 1
+            self.done[worker] = rest[0]
+
+    def check_time(self):
+        """Whether one of the two time limits is over. Then the run has failed, whatever else ends it."""
+        now = time.monotonic()
+        for code, since, limit, detail in (
+            ("standstill", self.last, STANDSTILL, "no game began or ended for too long"),
+            ("too_long", self.started, LONGEST, "the run did not end in time"),
+        ):
+            if not self.late and now - since > limit:
+                self.late = True
+                add_error(self.own, code, detail)
+        return self.late
 
     def until_silent(self, program, checkers, stop):
-        """Returns why this script ended the program, or None if it did not."""
-        started = look = time.monotonic()
-        why = None
+        """Hears all of them to their end. Ends the program on a STOP or without a log, and all after a time limit."""
+        look = self.started
         with selectors.DefaultSelector() as selector:
             hear = [self.hear_program, *(lambda line, n=n: self.hear_checker(n, line) for n in range(len(checkers)))]
             for process, listener in zip((program, *checkers), hear, strict=True):
@@ -421,20 +536,17 @@ class Watch:
                     *lines, key.data[0] = (key.data[0] + data).split(b"\n")
                     for line in lines:
                         key.data[1](line)
-                now = time.monotonic()
-                if why is None and now >= look and program.poll() is None:
-                    look = now + TICK
-                    if os.path.lexists(stop):
-                        why = "stop"
-                    elif now - self.last > STANDSTILL:
-                        why = "standstill"
-                        add_error(self.own, why, "no game began or ended for too long")
-                    elif now - started > LONGEST:
-                        why = "too_long"
-                        add_error(self.own, why, "the run did not end in time")
-                    if why:
+                if time.monotonic() < look:
+                    continue
+                look = time.monotonic() + TICK
+                if self.check_time():
+                    for process in (program, *checkers):
+                        process.kill()
+                elif program.poll() is None:
+                    self.stopped |= os.path.lexists(stop)
+                    if self.stopped or self.log_error:
                         program.kill()
-        return why
+        self.check_time()  # The run can have ended since the last look.
 
 
 def die_with_parent():
@@ -442,8 +554,7 @@ def die_with_parent():
     parent, prctl, set_death_signal = os.getpid(), ctypes.CDLL(None).prctl, 1
 
     def ask():
-        prctl(set_death_signal, signal.SIGKILL)
-        if os.getppid() != parent:
+        if prctl(set_death_signal, signal.SIGKILL) != 0 or os.getppid() != parent:
             os._exit(1)
 
     return ask
@@ -476,6 +587,25 @@ def find_damage(own, run, permit):
     return None
 
 
+def find_last_errors(own, run, permit, watch, code, finished, checkers):
+    """The errors that show only when all processes have ended."""
+    for name in CRASHES:
+        if code == -getattr(signal, name):
+            add_error(own, "crash", name)
+    for worker, checker in enumerate(checkers):
+        # After a time limit this script ended them itself.
+        if (checker.wait() != 0 or worker not in watch.done) and not watch.late:
+            add_error(own, "check_failed", "the process that checks the games broke off", watch.running.get(worker))
+    if finished:
+        # A game that has no end is missing, unless it came twice or is foreign.
+        if missing := sorted(set(range(run["count"])) - watch.digests.keys()):
+            add_error(own, "missing", f"{len(missing)} games are missing, this is the first", missing[0])
+        if any(watch.done.values()):
+            add_error(own, "unreadable", "the last line of a worker is cut off")
+        if damage := find_damage(own, run, permit):
+            add_error(own, "damaged", damage)
+
+
 def digest_rows(phase, digests):
     """One row for each game of a comparison, and one for each group of games in a main deal."""
     size = 1 if phase == "screen" else GROUP
@@ -487,20 +617,31 @@ def digest_rows(phase, digests):
             for index, group in groups.items()]
 
 
+def digests_in(own):
+    """The digests that a finished start left, by the first index of each. There are none after any other end."""
+    return {row["index"]: row["sha256"] for row in rows_of(own / "digests.jsonl")}
+
+
 def write_end(own, end, running=(), seconds=None):
     """Closes a start: looks for a difference and writes its last file."""
+    if end != "finished":
+        for name in ("digests.jsonl", ".digests.jsonl"):
+            (own / name).unlink(missing_ok=True)
     try:
         difference = json.loads(survey_launch.read_regular(own / "run/start_checks.json"))["difference"]
     except (OSError, LookupError, TypeError, ValueError):
         difference = None  # The program did not get that far.
     if difference is not None:
         add_error(own, "difference", "start_checks.json names it")
-    save(own / "end.json", c.encode(dict(schema="cube_survey_crash_end/v1", end=end, files=digests_of(own),
+    files = digests_of(own)
+    for name in files:
+        sync(own / name)  # A power failure must not leave less than the digests say.
+    save(own / "end.json", c.encode(dict(schema="cube_survey_crash_end/v1", end=end, files=files,
                                          running=sorted(running), seconds=seconds)))
 
 
 def digests_of(own):
-    names = ["digests.jsonl", "errors.jsonl", "run.exit.json", "run.log",
+    names = ["digests.jsonl", "errors.jsonl", COMPLETE, "run.exit.json", "run.log",
              *(f"run/{name}" for name in (*PAYLOAD, "finished.json"))]
     return {name: survey_launch.file_sha256(own / name) for name in names if os.path.lexists(own / name)}
 
@@ -511,31 +652,34 @@ def write_cause(own, cause):
 
 
 def check_limit(folder, round_, games):
-    """Every start counts in full, whatever became of it."""
+    """Every start counts in full, whatever became of it. A row that nobody can read counts as the largest run."""
     number = round_["round"]
     rounds, limit = (range(1, 9), 90_000) if number < 9 else ((number,), 110_000)
-    counted = sum(row["games"] for row in rows_of(folder / "PLAYS.jsonl")
-                  if row and row["purpose"] == round_["purpose"] and row["round"] in rounds)
+    counted = sum(row["games"] if row else REAL["final_count"] for row in rows_of(folder / "PLAYS.jsonl")
+                  if not row or row["purpose"] == round_["purpose"] and row["round"] in rounds)
     c.check(counted + games <= limit, "limit", f"{counted} of {limit} games were started, this run has {games}")
 
 
-def read_permit(place, run):
-    """The path and the content of a run's permit. Refuses them if a file that it names has changed."""
+def read_permit(place, round_, run):
+    """The path and the content of a run's permit. Refuses it if it does not fit the round or a file has changed."""
     path = place / f"{run['name']}.permit.json"
     permit = c.read(path, run["permit_sha256"])
-    c.check(permit["deal"]["sha256"] == run["deal_sha256"], "mismatch", "the permit has another deal")
     for key in ("deal", "pool", "decks", "rules"):
         named = c.reference(place, permit[key])
         c.check(survey_launch.file_sha256(named) == permit[key]["sha256"], "digest", named.name)
+    found = permit | c.read(c.reference(place, permit["deal"])) | dict(deal_sha256=permit["deal"]["sha256"])
+    for key in ("purpose", "phase", "first", "count", "workers", "source_commit", "executable_sha256", "deal_sha256"):
+        c.check(found[key] == (round_ | run)[key], "mismatch", f"{run['name']} has another {key} in its permit")
     return path, permit
 
 
 def start(folder, place, round_, run, binary):
-    """Starts the program for one run and stays until its games are checked."""
-    sha256 = run["permit_sha256"]
-    permit_path, permit = read_permit(place, run)
+    """Starts the program for one run and stays until its games are checked. After a STOP it does nothing."""
+    name, sha256 = run["name"], run["permit_sha256"]
+    permit_path, permit = read_permit(place, round_, run)
     check_limit(folder, round_, run["count"])
-    own = place / run["name"]
+    own = place / name
+    first = digests_in(place / f"{run['deal']}-one") if name.endswith("-all") else {}
     with contextlib.ExitStack() as stack:
         def launch(command, **options):
             process = stack.enter_context(subprocess.Popen(command, stdout=subprocess.PIPE, bufsize=0,
@@ -548,38 +692,39 @@ def start(folder, place, round_, run, binary):
         for checker in checkers:
             c.check(checker.stdout.readline() == b'["ready"]\n', "format", "the reader cannot check this deal")
 
-        append(folder / "PLAYS.jsonl", dict(purpose=round_["purpose"], round=round_["round"], run=run["name"],
+        if os.path.lexists(folder / "STOP"):
+            return
+        if os.path.lexists(own):
+            own.rename(place / f"{name}.{len(starts_of(place, name))}")
+            sync(place)
+        append(folder / "PLAYS.jsonl", dict(purpose=round_["purpose"], round=round_["round"], run=name,
                                             games=run["count"], permit_sha256=sha256,
                                             utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
-        own.mkdir()
-        save(own / "errors.jsonl", b"")
+        make_start(own)
         run_folder, log, environment = survey_launch.open_run(binary, permit_path, sha256)
         stack.enter_context(log)
         pipes = [checker.stdin.fileno() for checker in checkers]
         environment[PIPES] = os.pathsep.join(f"/dev/fd/{pipe}" for pipe in pipes)
-        watch, begun = Watch(own, log), time.monotonic()
+        watch = Watch(own, log, first)
         program = launch([str(binary), *survey_launch.ARGUMENTS], stdin=subprocess.DEVNULL,
                          stderr=subprocess.STDOUT, env=environment, pass_fds=pipes)
         for checker in checkers:
             checker.stdin.close()  # So that only the program holds the pipe open.
-        why = watch.until_silent(program, checkers, folder / "STOP")
+        watch.until_silent(program, checkers, folder / "STOP")
         code = program.wait()
-    for name in CRASHES:
-        if code == -getattr(signal, name):
-            add_error(own, "crash", name)
-    code = survey_launch.write_exit(run_folder, sha256, code)
-
-    if code == 0 and survey_launch.is_finished(run_folder) and watch.done == len(checkers):
-        why = "finished"
-        missing = sorted(set(range(run["count"])) - watch.digests.keys())
-        if missing:
-            add_error(own, "missing", f"{len(missing)} games are missing, this is the first", missing[0])
-        if damage := find_damage(own, run, permit):
-            add_error(own, "damaged", damage)
+        finished = code == 0 and survey_launch.is_finished(run_folder)
+        # Errors come first. On a full disk everything after them can fail, even the end of the log.
+        find_last_errors(own, run, permit, watch, code, finished, checkers)
+        if watch.log_error:
+            raise watch.log_error
+    survey_launch.write_exit(run_folder, sha256, code)
+    if finished:
         save(own / "digests.jsonl", b"\n".join(map(c.encode, digest_rows(run["phase"], watch.digests))))
-    running = () if why in ("finished", "stop") else watch.running.values()
-    write_end(own, why or "broken_off", running, int(time.monotonic() - begun))
-    if why == "stop":
+    # A program that had already ended by itself was not ended by the STOP.
+    stopped = watch.stopped and code == -signal.SIGKILL
+    write_end(own, "finished" if finished else "stop" if stopped else "broken_off",
+              () if stopped else watch.running.values(), int(time.monotonic() - watch.started))
+    if stopped:
         write_cause(own, "STOP")
 
 
@@ -587,12 +732,15 @@ def start(folder, place, round_, run, binary):
 
 
 def codes_of(own):
-    return [reason["code"] for row in rows_of(own / "errors.jsonl")
-            for reason in (row["reasons"] if row else [dict(code="cut")])]
+    codes = [reason["code"] for row in rows_of(own / "errors.jsonl")
+             for reason in (row["reasons"] if row else [dict(code="cut")])]
+    return codes if os.path.lexists(own / COMPLETE) else [*codes, "not_written"]
 
 
 def outcome(own):
-    """What the last start of a run came to: `finished`, `error`, `broken_off`, or `again` if its cause is known."""
+    """What the last start of a run came to: `finished`, `error`, `broken_off`, or `again` if the run is due."""
+    if not os.path.lexists(own):
+        return "again"
     if codes_of(own):
         return "error"
     if c.read(own / "end.json")["end"] == "finished":
@@ -609,6 +757,18 @@ def starts_of(place, name):
         old.append(place / f"{name}.{len(old) + 1}")
     last = place / name
     return [*old, last] if os.path.lexists(last) else old
+
+
+def check_starts(place, name, charged):
+    starts = starts_of(place, name)
+    c.check(len(starts) == charged, "count", f"{name} has {len(starts)} folders, but {charged} rows in PLAYS.jsonl")
+    return starts
+
+
+def plays_of(folder, round_):
+    """The rows of `PLAYS.jsonl` for this round. Each start has one."""
+    return [row for row in rows_of(folder / "PLAYS.jsonl")
+            if row and (row["purpose"], row["round"]) == (round_["purpose"], round_["round"])]
 
 
 def forbid_dumps():
@@ -643,15 +803,21 @@ def run_round(folder, place, round_, binary, cause):
     c.check(round_["purpose"] != "crash_check" or not hosted, "mismatch", "never on a hosted machine")
     c.check(platform.node() == round_["machine"], "mismatch", "the round names another machine")
     c.check(survey_launch.file_sha256(binary) == round_["executable_sha256"], "digest", "program")
+    check_last_rounds(receipts(folder, round_["purpose"]))
     names = [run["name"] for run in round_["runs"]]
+    charged = Counter(row["run"] for row in plays_of(folder, round_))
     for name in names:
+        own = place / name
+        # This script ended between the row of a start and its folder.
+        if not os.path.lexists(own) and len(starts_of(place, name)) + 1 == charged[name]:
+            make_start(own)
+        check_starts(place, name, charged[name])
         # This script ended before that start was over.
-        if os.path.lexists(place / name) and not os.path.lexists(place / name / "end.json"):
-            write_end(place / name, "broken_off")
+        if os.path.lexists(own) and not os.path.lexists(own / "end.json"):
+            write_end(own, "broken_off")
     if cause:
         name, text = cause
-        c.check(name in names and os.path.lexists(place / name) and outcome(place / name) == "broken_off",
-                "mismatch", f"{name} did not break off")
+        c.check(name in names and outcome(place / name) == "broken_off", "mismatch", f"{name} did not break off")
         write_cause(place / name, text)
     forbid_dumps()
 
@@ -661,13 +827,11 @@ def run_round(folder, place, round_, binary, cause):
     errors = False
     for run in round_["runs"]:
         name, own = run["name"], place / run["name"]
-        state = outcome(own) if os.path.lexists(own) else "again"
+        state = outcome(own)
         if state == "again":
             if os.path.lexists(folder / "STOP"):
                 report(name, "waits for the end of the STOP")
                 return 3
-            if os.path.lexists(own):
-                own.rename(place / f"{name}.{len(starts_of(place, name))}")
             report(name, "running")
             try:
                 start(folder, place, round_, run, binary)
@@ -686,15 +850,12 @@ def run_round(folder, place, round_, binary, cause):
     return int(errors)
 
 
-def judge_run(place, run, counted):
-    """Checks every file of a run. Returns its part of the receipt, and its digests if it finished."""
+def judge_run(place, round_, run, charged):
+    """Checks every file of a run. Returns its part of the receipt."""
     name = run["name"]
-    read_permit(place, run)
-    starts = starts_of(place, name)
-    c.check(len(starts) <= counted, "count", f"PLAYS.jsonl lacks a start of {name}")
-    part = dict(codes=[], ends={}, again=[], seconds=0)
-    digests = None
-    for own in starts:
+    read_permit(place, round_, run)
+    part = dict(codes=[], ends={}, again=[], seconds=0, finished=False)
+    for own in check_starts(place, name, charged):
         end = c.read(own / "end.json")
         c.check(end["files"] == digests_of(own), "digest", f"files of {own.name}")
         part["ends"][own.name] = survey_launch.file_sha256(own / "end.json")
@@ -702,40 +863,41 @@ def judge_run(place, run, counted):
         part["codes"] += codes_of(own)
         if own.name != name:
             part["again"].append(dict(run=own.name, cause=c.read(own / "cause.json")["cause"]))
-        elif end["end"] == "finished":
-            digests = rows_of(own / "digests.jsonl")
-    state = outcome(place / name) if place / name in starts else "again"
+        else:
+            part["finished"] = end["end"] == "finished"
+    state = outcome(place / name)
     if state == "error" and not part["codes"]:
         part["codes"] = ["broken_off"]
-    return dict(part, due=state in ("again", "broken_off")), digests
+    return dict(part, due=state in ("again", "broken_off"))
 
 
 def judge(folder, place, round_, sha256, unfinished):
     """Checks every file of a round and writes its receipt. Returns the exit code."""
     number, runs = round_["round"], round_["runs"]
-    plays = [row for row in rows_of(folder / "PLAYS.jsonl")
-             if row and (row["purpose"], row["round"]) == (round_["purpose"], number)]
-    counted = Counter(row["run"] for row in plays)
-    parts, digests = {}, {}
-    for run in runs:
-        parts[run["name"]], digests[run["name"]] = judge_run(place, run, counted[run["name"]])
+    plays = plays_of(folder, round_)
+    charged = Counter(row["run"] for row in plays)
+    parts = {run["name"]: judge_run(place, round_, run, charged[run["name"]]) for run in runs}
     due = [name for name, part in parts.items() if part["due"]]
     c.check(unfinished or not due, "count", f"still due: {', '.join(due)}")
 
     errors = Counter(code for part in parts.values() for code in part["codes"])
     failed = {run["deal"] for run in runs if parts[run["name"]]["codes"]}
     for deal in {run["deal"] for run in runs if run["phase"] == "screen"}:
-        one, both = digests[f"{deal}-one"], digests[f"{deal}-all"]
-        if None not in (one, both) and one != both:
-            errors["digests_differ"] += max(1, sum(a != b for a, b in zip(one, both)))
+        one, both = (digests_in(place / f"{deal}-{crew}") for crew in ("one", "all"))
+        differ = sum(both.get(index, digest) != digest for index, digest in one.items())
+        # `run` has written down each difference that it saw. This only looks once more.
+        if differ and "digests_differ" not in parts[f"{deal}-all"]["codes"]:
+            errors["digests_differ"] += differ
             failed.add(deal)
     result = "failed" if errors else "unfinished" if due else "passed"
-    finished = {run["deal"]: run["count"] for run in runs if digests[run["name"]] is not None}
+    finished = {run["deal"]: run["count"] for run in runs if parts[run["name"]]["finished"]}
+    failed_rounds = [other for other, receipt in receipts(folder, round_["purpose"]).items()
+                     if receipt["result"] == "failed"]
     receipt = dict(schema="cube_survey_crash_receipt/v1", purpose=round_["purpose"], round=number, round_sha256=sha256,
                    result=result, machine=round_["machine"], workers=round_["workers"],
                    source_commit=round_["source_commit"], executable_sha256=round_["executable_sha256"],
                    plays=sum(row["games"] for row in plays), different_games=sum(finished.values()),
-                   errors=dict(errors), failed=sorted(failed), due=due,
+                   errors=dict(errors), failed=sorted(failed), due=due, failed_rounds=failed_rounds,
                    again=[row for part in parts.values() for row in part["again"]],
                    ends={name: end for part in parts.values() for name, end in part["ends"].items()},
                    seconds=sum(part["seconds"] for part in parts.values()))
