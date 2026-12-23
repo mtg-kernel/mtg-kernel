@@ -183,7 +183,8 @@ fn run(args: &[OsString]) -> Result<(), String> {
 fn main() {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     let result = std::thread::Builder::new()
-        .stack_size(16 * 1024 * 1024)
+        // What the trainer's collectors have. An overflow would end the worker.
+        .stack_size(64 * 1024 * 1024)
         .spawn(move || run(&args))
         .map_err(|error| error.to_string())
         .and_then(|thread| thread.join().map_err(|_| "T13 worker panicked".to_owned()))
