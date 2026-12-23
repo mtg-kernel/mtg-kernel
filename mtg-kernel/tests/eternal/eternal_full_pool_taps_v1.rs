@@ -4,6 +4,10 @@
 //! goes for an additional ability like Mana Confluence's too (#1684). If the
 //! ability costs {1}, paying it can make the room (#1661).
 //!
+//! Some priority windows opened only because of mana that such a tap can't
+//! add. The last tests here show what a player can still do in them, under
+//! each rule for priority windows.
+//!
 //! Every position is played for both seats, live and with a reload before
 //! each decision.
 #![cfg(feature = "eternal-fixtures")]
@@ -13,7 +17,7 @@ use mtg_kernel::effect::{self, EffectOp, ExecCtx};
 use mtg_kernel::engine::{self, Action, Decision, ReplacedManaAbilityV1};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor::{self, B, C, G, R, U, W};
-use mtg_kernel::priority_action_windows_v1::SeatPriorityWindowsV1;
+use mtg_kernel::priority_action_windows_v1::{mana_enables_action_v1, SeatPriorityWindowsV1};
 use mtg_kernel::rl::legal_action_candidates_v1;
 use mtg_kernel::state::{
     AbilitySourceContractV4, GameObject, GameState, ObjectLinkV4, ObjectStateV4, Step, Target, Zone,
@@ -1502,6 +1506,511 @@ fn issue1661_a_paid_land_under_damping_sphere_makes_room_for_what_it_adds() {
         for (green, paid) in [(254, C), (255, G)] {
             let row = (tap.clone(), Some(paid), vec![(C, 1), (G, 1)]);
             check_paid(&game, land, &[(G, green), (C, 1)], &[row]);
+        }
+    }
+}
+
+/// A game that goes on from one window, with both seats under the same rule
+/// for priority windows, or in the engine itself.
+struct Table {
+    state: GameState,
+    surface: Option<HarnessSurfaceV2>,
+    reload: bool,
+    label: String,
+}
+
+impl Table {
+    fn next(&mut self) -> Decision {
+        if self.reload {
+            let saved = serde_json::to_vec(&self.state).unwrap();
+            self.state = serde_json::from_slice(&saved).unwrap();
+        }
+        let decision = match &mut self.surface {
+            Some(surface) => match surface.next_decision(&mut self.state) {
+                SurfaceDecision::Decision(decision) => decision,
+                other => panic!("{}: {other:?}", self.label),
+            },
+            None => engine::advance_until_decision(&mut self.state),
+        };
+        assert!(
+            !matches!(decision, Decision::Halted { .. }),
+            "{}: {decision:?}",
+            self.label
+        );
+        decision
+    }
+
+    /// Answers the open decision and returns the next one.
+    fn act(&mut self, action: Action) -> Decision {
+        let result = match &mut self.surface {
+            Some(surface) => surface.apply(&mut self.state, SurfaceAction::Action(action.clone())),
+            None => engine::step(&mut self.state, action.clone()),
+        };
+        result.unwrap_or_else(|error| panic!("{}: {action:?}: {error}", self.label));
+        self.next()
+    }
+
+    /// Both players pass from `decision` on, until something else is asked.
+    fn pass_on(&mut self, mut decision: Decision) -> Decision {
+        for _ in 0..4 {
+            if !matches!(decision, Decision::CastSpellOrPass { .. }) {
+                return decision;
+            }
+            decision = self.act(Action::Pass);
+        }
+        panic!("{}: only priority is asked", self.label);
+    }
+
+    /// Whether `decision` gives the player priority in the window where
+    /// `game` stands.
+    fn asks(&self, game: &Game, decision: &Decision) -> bool {
+        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == game.player)
+            && self.state.active_player == game.state.active_player
+            && self.state.step == game.state.step
+            && self.state.stack.len() == game.state.stack.len()
+    }
+
+    fn mana(&self, player: PlayerId) -> [u8; 6] {
+        self.state.players[player.index()].mana_pool
+    }
+
+    fn zone(&self, object: ObjectId) -> Zone {
+        self.state.objects.get(object).zone
+    }
+}
+
+impl Game {
+    /// Both players pass and attack with nobody until this player may act in
+    /// `step` of a turn of `active`.
+    fn pass_until(&mut self, active: PlayerId, step: Step) {
+        for _ in 0..200 {
+            let action = match self.next() {
+                Decision::CastSpellOrPass { player, .. }
+                    if player == self.player
+                        && self.state.active_player == active
+                        && self.state.step == step =>
+                {
+                    return;
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+                other => panic!("{other:?}"),
+            };
+            self.act(action);
+        }
+        panic!("the game never got there");
+    }
+
+    /// This window under `rule`, or in the engine itself without one.
+    fn table(&self, rule: Option<SeatPriorityWindowsV1>) -> Table {
+        Table {
+            state: self.state.clone(),
+            surface: rule.map(surface),
+            reload: self.reload,
+            label: format!("{rule:?}, {:?}, reload {}", self.player, self.reload),
+        }
+    }
+
+    /// The player can only make mana in this window. The mana test says
+    /// whether that enables a spell or an ability. It needs at most `tries`
+    /// activations for that, so it never gives up at its limit of 64, where it
+    /// would ask in any case.
+    #[track_caller]
+    fn check_mana_test(&self, enables: bool, tries: u32) {
+        let mut game = self.copy();
+        let Decision::CastSpellOrPass {
+            player,
+            castable_spells,
+            mana_abilities,
+            land_drops,
+            activatable_abilities,
+            plot_actions,
+        } = game.next()
+        else {
+            panic!("nobody has priority");
+        };
+        assert_eq!(player, game.player);
+        assert!(castable_spells.is_empty() && plot_actions.is_empty());
+        assert!(land_drops.is_empty() && activatable_abilities.is_empty());
+        let test = mana_enables_action_v1(&game.state, player, &mana_abilities, false);
+        let label = format!("{player:?}, reload {}: {test:?}", self.reload);
+        assert_eq!(test.enables, enables, "{label}");
+        assert!(!test.cap_reached && test.activations <= tries, "{label}");
+    }
+
+    /// Opens this window under each of `WINDOW_RULES` and in the engine.
+    /// `kept` says under which rules the player is asked. The engine always
+    /// asks. Returns the games where the player is asked now, and the others
+    /// with the next decision in them.
+    #[track_caller]
+    fn windows(&self, kept: [bool; 4]) -> (Vec<Table>, Vec<(Table, Decision)>) {
+        let mut raw = self.table(None);
+        let decision = raw.next();
+        assert!(raw.asks(self, &decision), "{}: {decision:?}", raw.label);
+        let mut asked = vec![raw];
+        let mut passed = Vec::new();
+        for ((rule, _), kept) in WINDOW_RULES.into_iter().zip(kept) {
+            let mut table = self.table(Some(rule));
+            let decision = table.next();
+            let asks = table.asks(self, &decision);
+            assert_eq!(asks, kept, "{}: {decision:?}", table.label);
+            if kept {
+                asked.push(table);
+            } else {
+                passed.push((table, decision));
+            }
+        }
+        (asked, passed)
+    }
+}
+
+/// Where Wild Growth is, beside an Ancient Tomb and a Gaea's Cradle without a
+/// creature.
+#[derive(Clone, Copy)]
+enum Growth {
+    /// The Cradle makes no mana, so Wild Growth adds nothing (#1700).
+    OnCradle,
+    /// The Tomb makes {C}{C}, so Wild Growth adds {G}.
+    OnTomb,
+    Gone,
+}
+
+impl Growth {
+    fn enchant(self, game: &mut Game, cradle: ObjectId, tomb: ObjectId) {
+        let host = match self {
+            Growth::OnCradle => cradle,
+            Growth::OnTomb => tomb,
+            Growth::Gone => return,
+        };
+        game.enchant(GROWTH, host);
+    }
+}
+
+/// The opponent's end step. The player's Ancestral Recall is on the stack, and
+/// the opponent's Spell Pierce on it. The player has an untapped Tomb and
+/// Cradle, and Veil of Summer in hand. Returns the Recall and the Tomb.
+fn await_spell_pierce(game: &mut Game, growth: Growth) -> (ObjectId, ObjectId) {
+    let player = game.player;
+    let opponent = player.opponent();
+    game.state.active_player = opponent;
+    game.state.priority_player = opponent;
+    let tomb = game.put("Ancient Tomb");
+    let cradle = game.put("Gaea's Cradle");
+    growth.enchant(game, cradle, tomb);
+    game.put("Island");
+    let recall = game.put_for(player, "Ancestral Recall", Zone::Hand);
+    game.put_for(player, "Veil of Summer", Zone::Hand);
+    game.put_for(opponent, "Island", Zone::Battlefield);
+    let pierce = game.put_for(opponent, "Spell Pierce", Zone::Hand);
+
+    game.pass_until(opponent, Step::End);
+    game.act(Action::CastSpell(recall));
+    game.act(Action::ChooseTarget(Target::Player(player)));
+    game.act(Action::Pass);
+    game.act(Action::CastSpell(pierce));
+    game.act(Action::ChooseTarget(Target::Object(recall)));
+    game.act(Action::Pass);
+    game.next();
+    assert_eq!(game.state.stack.len(), 2);
+    assert_eq!(game.mana(), [0; 6]);
+    (recall, tomb)
+}
+
+/// The Tomb's mana can pay for Spell Pierce if the player taps it before Spell
+/// Pierce resolves. The mana test doesn't look at that payment.
+///
+/// `ActionWindowsV1` and `ActionWindowsEndStepV1` asked here before #1700, only
+/// because the test counted Wild Growth's {G} for the empty Cradle and found
+/// Veil of Summer. Now they pass, and Spell Pierce counters the Recall. Without
+/// Wild Growth they always passed. `HarnessV2` never asks in an end step. The
+/// engine and `EngineWindowsV1` ask, now as before. What happened before #1700
+/// comes from reading that code, not from a run.
+#[test]
+fn issue1700_an_empty_cradle_opens_no_window_to_pay_for_spell_pierce() {
+    let engine_only = [false, false, false, true];
+    for game in games() {
+        for (growth, kept, enables) in [
+            (Growth::OnCradle, engine_only, false),
+            (Growth::Gone, engine_only, false),
+            // The Tomb and Wild Growth really make {G} for Veil of Summer.
+            (Growth::OnTomb, [false, true, true, true], true),
+        ] {
+            let mut game = game.copy();
+            let (recall, tomb) = await_spell_pierce(&mut game, growth);
+            let player = game.player;
+            game.check_mana_test(enables, 4);
+            let (asked, passed) = game.windows(kept);
+            if enables {
+                continue;
+            }
+            for mut table in asked {
+                let label = table.label.clone();
+                let decision = table.act(Action::ActivateManaAbility(tomb));
+                assert_eq!(table.mana(player), pool(&[(C, 2)]), "{label}");
+                let life = table.state.players[player.index()].life;
+                assert_eq!(life, game.life() - 2, "{label}");
+                let decision = table.pass_on(decision);
+                assert!(
+                    matches!(&decision, Decision::ChooseEffectBoolean { player: payer, .. }
+                        if *payer == player),
+                    "{label}: {decision:?}"
+                );
+                table.act(Action::ChooseEffectBoolean(true));
+                assert_eq!(table.mana(player), [0; 6], "{label}");
+                assert_eq!(table.zone(recall), Zone::Stack, "{label}");
+                table.act(Action::Pass);
+                table.act(Action::Pass);
+                assert_eq!(table.zone(recall), Zone::Graveyard, "{label}");
+                // Veil of Summer and three new cards.
+                let hand = &table.state.players[player.index()].hand;
+                assert_eq!(hand.len(), 4, "{label}");
+            }
+            for (table, decision) in passed {
+                let label = format!("{}: {decision:?}", table.label);
+                assert_eq!(table.zone(recall), Zone::Graveyard, "{label}");
+                assert_eq!(table.state.active_player, player, "{label}");
+                assert_eq!(table.state.step, Step::Main1, "{label}");
+                // Veil of Summer and the card for the turn.
+                let hand = &table.state.players[player.index()].hand;
+                assert_eq!(hand.len(), 2, "{label}");
+            }
+        }
+    }
+}
+
+/// The player's first main phase, after they played Ancient Tomb and tapped two
+/// Forests for {G}{G}. They have a Cradle without a creature, and Spinewoods
+/// Paladin in hand. Returns the Paladin and the Tomb.
+fn await_paladin(game: &mut Game, growth: Growth) -> (ObjectId, ObjectId) {
+    let cradle = game.put("Gaea's Cradle");
+    let forests = [0; 2].map(|_| game.put("Forest"));
+    let paladin = game.put_for(game.player, "Spinewoods Paladin", Zone::Hand);
+    let tomb = game.put_for(game.player, "Ancient Tomb", Zone::Hand);
+    game.act(Action::PlayLand(tomb));
+    growth.enchant(game, cradle, tomb);
+    for forest in forests {
+        game.act(Action::ActivateManaAbility(forest));
+    }
+    game.next();
+    assert_eq!(game.mana(), pool(&[(G, 2)]));
+    (paladin, tomb)
+}
+
+/// With the Tomb's {C}{C} the player can plot Spinewoods Paladin for {3}{G}, but
+/// not cast it for {4}{G}. The mana test looks for a spell and doesn't look at
+/// the plot (#1708).
+///
+/// `ActionWindowsV1` asked here before #1700, only because the test counted Wild
+/// Growth's {G} for the empty Cradle as the fifth mana. Now it passes, and the
+/// plot is lost for this turn. Without Wild Growth it always passed. The other
+/// three rules and the engine ask, now as before, and the plot can be taken
+/// there. What happened before #1700 comes from reading that code, not from a
+/// run.
+#[test]
+fn issue1700_an_empty_cradle_opens_no_window_to_plot_with_a_tomb() {
+    let all_but_one = [true, true, false, true];
+    for game in games() {
+        for (growth, kept, enables) in [
+            (Growth::OnCradle, all_but_one, false),
+            (Growth::Gone, all_but_one, false),
+            // The Tomb and Wild Growth really make the fifth mana.
+            (Growth::OnTomb, [true; 4], true),
+        ] {
+            let mut game = game.copy();
+            let (paladin, tomb) = await_paladin(&mut game, growth);
+            let player = game.player;
+            game.check_mana_test(enables, 4);
+            let (asked, passed) = game.windows(kept);
+            if enables {
+                continue;
+            }
+            for mut table in asked {
+                let label = table.label.clone();
+                let decision = table.act(Action::ActivateManaAbility(tomb));
+                assert_eq!(table.mana(player), pool(&[(G, 2), (C, 2)]), "{label}");
+                assert!(table.asks(&game, &decision), "{label}: {decision:?}");
+                let Decision::CastSpellOrPass {
+                    castable_spells,
+                    plot_actions,
+                    ..
+                } = decision
+                else {
+                    unreachable!();
+                };
+                assert!(castable_spells.is_empty(), "{label}");
+                assert_eq!(plot_actions, [paladin], "{label}");
+                table.act(Action::PlotSpell(paladin));
+                assert_eq!(table.zone(paladin), Zone::Exile, "{label}");
+                let plotted = table.state.objects.get(paladin).plotted_turn;
+                assert!(plotted.is_some(), "{label}");
+                assert_eq!(table.mana(player), [0; 6], "{label}");
+            }
+            for (table, decision) in passed {
+                let label = format!("{}: {decision:?}", table.label);
+                assert_eq!(table.state.active_player, player.opponent(), "{label}");
+                assert_eq!(table.zone(paladin), Zone::Hand, "{label}");
+                assert_eq!(table.mana(player), [0; 6], "{label}");
+            }
+        }
+    }
+}
+
+/// What the player has beside Karmic Guide's echo.
+struct GuidesUpkeep {
+    guide: ObjectId,
+    treasure: ObjectId,
+    cradle: ObjectId,
+    diamond: ObjectId,
+    bolt: ObjectId,
+}
+
+/// Karmic Guide's echo {3}{W}{W} is on the stack in the player's upkeep. They
+/// have a Cub, a creature Treasure, Gaea's Cradle, Lion's Eye Diamond and
+/// `goblins` Goblins, and Lightning Bolt in hand. Nothing is tapped.
+fn await_guides_echo(game: &mut Game, goblins: usize) -> GuidesUpkeep {
+    let player = game.player;
+    game.cast("Karmic Guide", &[(W, 2), (C, 3)]);
+    let battlefield = &game.state.players[player.index()].battlefield;
+    let guide = *battlefield.last().unwrap();
+    game.put(CUB);
+    let treasure = game.put("Treasure Token");
+    game.make_robot(treasure);
+    game.pass_until(player, Step::Upkeep);
+    assert_eq!(game.state.stack.last().unwrap().source, guide);
+    let cradle = game.put("Gaea's Cradle");
+    let diamond = game.put("Lion's Eye Diamond");
+    let bolt = game.put_for(player, "Lightning Bolt", Zone::Hand);
+    for _ in 0..goblins {
+        game.put("Goblin Token");
+    }
+    game.next();
+    assert_eq!(game.mana(), [0; 6]);
+    GuidesUpkeep {
+        guide,
+        treasure,
+        cradle,
+        diamond,
+        bolt,
+    }
+}
+
+/// Whether `decision` asks how the echo of `guide` resolves.
+fn is_echo(decision: &Decision, guide: ObjectId) -> bool {
+    matches!(decision, Decision::ChooseEffectOption { source, .. } if *source == guide)
+}
+
+/// The player tapped the Cradle with 255 creatures. The Diamond's {W}{W}{W} can
+/// now pay for the echo, if it is sacrificed before the echo resolves. The
+/// player discards the Bolt for it, and the mana test doesn't look at the
+/// payment.
+///
+/// `ActionWindowsV1` asked here before #1619, only because the Treasure's {R}
+/// for the Bolt left out the Cub's {G}. The pool has no room for that {G}. Now
+/// the rule passes, and the Guide is sacrificed. With a tapped Treasure it
+/// always passed. `HarnessV2` and `ActionWindowsEndStepV1` never ask in an
+/// upkeep. The engine and `EngineWindowsV1` ask, now as before. What happened
+/// before #1619 comes from reading that code, not from a run.
+#[test]
+fn issue1619_a_treasure_without_room_opens_no_window_to_pay_for_echo() {
+    let engine_only = [false, false, false, true];
+    for game in games() {
+        for (goblins, tapped, kept, enables) in [
+            (252, false, engine_only, false),
+            (252, true, engine_only, false),
+            // With one Goblin less, the Treasure's {R} and the Cub's {G} fit.
+            (251, false, [false, false, true, true], true),
+        ] {
+            let mut game = game.copy();
+            let upkeep = await_guides_echo(&mut game, goblins);
+            let player = game.player;
+            game.state.objects.get_mut(upkeep.treasure).tapped = tapped;
+            game.act(Action::ActivateManaAbility(upkeep.cradle));
+            game.next();
+            // The Goblins, the Guide, the Cub and the Treasure.
+            let green = u8::try_from(goblins + 3).unwrap();
+            assert_eq!(game.mana(), pool(&[(G, green)]));
+            // Without room only the Diamond is tried, once for each of four
+            // colors. With room the Treasure's {W}, {U} and {B} come first,
+            // each with the Diamond's four colors after it, and then its {R}.
+            game.check_mana_test(enables, if enables { 16 } else { 4 });
+            let (asked, passed) = game.windows(kept);
+            if enables {
+                continue;
+            }
+            for mut table in asked {
+                let label = table.label.clone();
+                let white = Action::ActivateManaAbilityChoice(upkeep.diamond, W);
+                let decision = table.act(white);
+                let floating = pool(&[(W, 3), (G, 255)]);
+                assert_eq!(table.mana(player), floating, "{label}");
+                assert_eq!(table.zone(upkeep.bolt), Zone::Graveyard, "{label}");
+                let decision = table.pass_on(decision);
+                assert!(is_echo(&decision, upkeep.guide), "{label}: {decision:?}");
+                table.act(Action::ChooseEffectOption(0));
+                assert_eq!(table.state.step, Step::Upkeep, "{label}");
+                assert_eq!(table.zone(upkeep.guide), Zone::Battlefield, "{label}");
+                let left: u32 = table.mana(player).map(u32::from).iter().sum();
+                assert_eq!(left, 253, "{label}");
+            }
+            for (mut table, decision) in passed {
+                let label = table.label.clone();
+                assert!(is_echo(&decision, upkeep.guide), "{label}: {decision:?}");
+                table.act(Action::ChooseEffectOption(0));
+                assert_eq!(table.zone(upkeep.guide), Zone::Graveyard, "{label}");
+                assert_eq!(table.zone(upkeep.diamond), Zone::Battlefield, "{label}");
+            }
+        }
+    }
+}
+
+/// The same echo under `ActionWindowsV1`, before the Cradle is tapped. If the
+/// Treasure makes {R} first, the Cub's {G} fits, and the Cradle's 254 creatures
+/// then fill the pool exactly. The floating {R} for the Bolt keeps each window
+/// open, and the Diamond's mana pays for the echo. If the Cradle is tapped
+/// first, the next window is passed, and the Guide is lost.
+#[test]
+fn issue1619_a_treasure_used_before_the_cradle_keeps_the_window_for_echo() {
+    for mut game in games() {
+        let upkeep = await_guides_echo(&mut game, 252);
+        let player = game.player;
+        let start = || {
+            let mut table = game.table(Some(SeatPriorityWindowsV1::ActionWindowsV1));
+            let decision = table.next();
+            assert!(
+                table.asks(&game, &decision),
+                "{}: {decision:?}",
+                table.label
+            );
+            table
+        };
+        let red = Action::ActivateManaAbilityChoice(upkeep.treasure, R);
+        let cradle = Action::ActivateManaAbility(upkeep.cradle);
+        let white = Action::ActivateManaAbilityChoice(upkeep.diamond, W);
+
+        let mut table = start();
+        let label = table.label.clone();
+        for (action, green) in [(red, 1), (cradle.clone(), 255)] {
+            let decision = table.act(action);
+            let floating = pool(&[(R, 1), (G, green)]);
+            assert_eq!(table.mana(player), floating, "{label}");
+            assert!(table.asks(&game, &decision), "{label}: {decision:?}");
+        }
+        // The Bolt is gone now, so the next window is passed.
+        let decision = table.act(white);
+        assert!(is_echo(&decision, upkeep.guide), "{label}: {decision:?}");
+        let floating = pool(&[(W, 3), (R, 1), (G, 255)]);
+        assert_eq!(table.mana(player), floating, "{label}");
+        table.act(Action::ChooseEffectOption(0));
+        assert_eq!(table.zone(upkeep.guide), Zone::Battlefield, "{label}");
+
+        let mut table = start();
+        let decision = table.act(cradle);
+        assert!(is_echo(&decision, upkeep.guide), "{label}: {decision:?}");
+        table.act(Action::ChooseEffectOption(0));
+        assert_eq!(table.zone(upkeep.guide), Zone::Graveyard, "{label}");
+        for unused in [upkeep.treasure, upkeep.diamond] {
+            assert_eq!(table.zone(unused), Zone::Battlefield, "{label}");
         }
     }
 }

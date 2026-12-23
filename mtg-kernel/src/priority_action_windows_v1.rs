@@ -49,7 +49,10 @@ pub enum SeatPriorityWindowsV1 {
     #[serde(rename = "harness-v2")]
     HarnessV2,
     /// A window wherever the seat has a real action, in every step and while
-    /// holding priority, plus mana-only windows that pass the mana test.
+    /// holding priority, plus mana-only windows that pass the mana test. That
+    /// test looks for a castable spell or a usable ability after tapping, not
+    /// for a plot after tapping, nor for a payment that a resolving spell or
+    /// ability will ask for.
     #[serde(rename = "action-windows-v1")]
     ActionWindowsV1,
     /// [`Self::ActionWindowsV1`]'s test, applied only in the end step: for
