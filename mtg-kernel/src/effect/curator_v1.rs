@@ -988,6 +988,7 @@ pub(crate) fn refuse_legacy(state: &GameState) -> Result<(), String> {
     }) || state
         .engine
         .event_history
+        .scan_for_v1(&[crate::event_history_v1::EventKindV1::CuratorEnteredV1])
         .iter()
         .any(|e| matches!(e, event::CommittedEvent::CuratorEnteredV1 { .. }))
     {

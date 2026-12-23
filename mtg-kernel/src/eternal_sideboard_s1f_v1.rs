@@ -184,6 +184,9 @@ pub(crate) fn lattice_timestamp(state: &GameState) -> Option<u64> {
         return None;
     }
     let id = lattice_id()?;
+    if crate::continuous_source_frame_v1::absent(state, MYCOSYNTH_LATTICE) {
+        return None;
+    }
     crate::eternal_legacy_e9a_v1::statics::painter_or_lattice_sources(state, id)
         .map(|live| live.v4.layer_timestamp.unwrap_or(0))
         .max()

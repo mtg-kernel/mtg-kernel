@@ -5192,6 +5192,7 @@ fn sba_fixed_point_with_protected_triggers(
         // owner's graveyard. 704.5h: a creature with lethal damage marked
         // is destroyed.
         let mut dying = Vec::new();
+        let frame = crate::continuous_source_frame_v1::open_frame(state);
         for (id, obj) in state.objects.iter() {
             if obj.zone != Zone::Battlefield {
                 continue;
@@ -5204,6 +5205,7 @@ fn sba_fixed_point_with_protected_triggers(
                 continue;
             }
             let Ok((_, toughness)) = crate::engine::checked_effective_pt(state, id) else {
+                drop(frame);
                 state.engine.halted = Some((
                     crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                     id,
@@ -5227,6 +5229,7 @@ fn sba_fixed_point_with_protected_triggers(
                 dying.push(id);
             }
         }
+        drop(frame);
         // Regeneration (eternal wave E7b): a creature destroyed by lethal
         // damage regenerates instead when it has a shield.
         #[cfg(feature = "eternal-fixtures")]

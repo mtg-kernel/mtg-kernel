@@ -360,6 +360,9 @@ fn bound_timestamps(state: &GameState, object: ObjectId) -> Option<(u64, Option<
 /// The timestamp of the Unable to Scream attached to `host` whose
 /// abilities apply, the latest if several are.
 pub(crate) fn scream_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
+    if crate::continuous_source_frame_v1::absent(state, UNABLE_TO_SCREAM) {
+        return None;
+    }
     let object = state.objects.try_get(host)?;
     if object.zone != Zone::Battlefield || object.attachments.is_empty() {
         return None;

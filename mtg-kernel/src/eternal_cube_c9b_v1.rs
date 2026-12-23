@@ -405,6 +405,7 @@ fn active_permanents<'a>(
 ) -> impl Iterator<Item = ObjectId> + 'a {
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
+        .filter(move |_| !crate::continuous_source_frame_v1::absent(state, name))
         .flat_map(move |seat| state.players[seat.index()].battlefield.iter().copied())
         .filter(move |&object| {
             active_named(state, object, name)
@@ -657,6 +658,9 @@ pub(crate) fn granted_keywords(state: &GameState, object: ObjectId) -> Keywords 
 /// Latest attachment timestamp of an active Swift Reconfiguration enchanting
 /// `host`. Does not query `host`'s effective types to avoid Layer 4 cycles.
 pub(crate) fn swift_reconfiguration_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
+    if crate::continuous_source_frame_v1::absent(state, SWIFT_RECONFIGURATION) {
+        return None;
+    }
     let live = state.objects.try_get(host)?;
     if live.zone != Zone::Battlefield || live.attachments.is_empty() {
         return None;

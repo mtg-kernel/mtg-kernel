@@ -527,10 +527,12 @@ pub(crate) fn active_permanents<'a>(
     name: &'a str,
     controller: Option<PlayerId>,
 ) -> impl Iterator<Item = ObjectId> + 'a {
-    battlefield(state).filter(move |&object| {
-        active_named(state, object, name)
-            && controller.is_none_or(|player| state.objects.get(object).controller == player)
-    })
+    battlefield(state)
+        .take_while(move |_| !crate::continuous_source_frame_v1::absent(state, name))
+        .filter(move |&object| {
+            active_named(state, object, name)
+                && controller.is_none_or(|player| state.objects.get(object).controller == player)
+        })
 }
 
 /// The resolving ability's source, if it is still the incarnation that

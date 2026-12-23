@@ -4607,7 +4607,16 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
     let construct = CARD_DEFS[live.card_def as usize].name == KARN_CONSTRUCT_TOKEN;
     let mut boost = (emblem_boost, emblem_boost);
     let mut artifacts = 0_i128;
-    for &id in &state.players[controller.index()].battlefield {
+    let searched = construct
+        || ![
+            WARLEADERS_CALL,
+            CASE_OF_THE_GATEWAY_EXPRESS,
+            CLAY_FIRED_BRICKS,
+        ]
+        .into_iter()
+        .all(|name| crate::continuous_source_frame_v1::absent(state, name));
+    let permanents = &state.players[controller.index()].battlefield;
+    for &id in permanents.iter().filter(|_| searched) {
         if construct && crate::engine::object_has_type(state, id, CardType::Artifact) {
             artifacts += 1;
         }
@@ -6882,13 +6891,14 @@ pub(crate) fn kaito_is_creature(state: &GameState, id: ObjectId) -> bool {
     // This effect starts in layer 4. Removing its ability in layer 6
     // cannot stop the type or base P/T changes (613.6); the hexproof
     // grant is separately ordered against ability removal in layer 6.
-    state.objects.try_get(id).is_some_and(|o| {
-        o.zone == Zone::Battlefield
-            && CARD_DEFS[o.card_def as usize].name == "Kaito, Bane of Nightmares"
-            && o.v4.face_down_v1.is_none()
-            && state.active_player == o.controller
-            && crate::planeswalker_v1::loyalty(state, id).is_some_and(|n| n > 0)
-    })
+    !crate::continuous_source_frame_v1::absent(state, "Kaito, Bane of Nightmares")
+        && state.objects.try_get(id).is_some_and(|o| {
+            o.zone == Zone::Battlefield
+                && CARD_DEFS[o.card_def as usize].name == "Kaito, Bane of Nightmares"
+                && o.v4.face_down_v1.is_none()
+                && state.active_player == o.controller
+                && crate::planeswalker_v1::loyalty(state, id).is_some_and(|n| n > 0)
+        })
 }
 pub(crate) fn ninja_emblems(state: &GameState) -> Option<[u16; 2]> {
     state.standard_v1.as_ref().and_then(|s| s.ninja_emblems)

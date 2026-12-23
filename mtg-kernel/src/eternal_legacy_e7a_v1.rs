@@ -487,6 +487,7 @@ fn active_permanents<'a>(
 ) -> impl Iterator<Item = ObjectId> + 'a {
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
+        .filter(move |_| !crate::continuous_source_frame_v1::absent(state, name))
         .flat_map(move |player| state.players[player.index()].battlefield.iter().copied())
         .filter(move |&object| {
             active_named(state, object, name)
@@ -2989,6 +2990,9 @@ pub(crate) fn keyword_lost(state: &GameState, object: ObjectId, keyword: Keyword
 /// Dress Down: "Creatures lose all abilities." The timestamp of the latest
 /// Dress Down whose ability applies, for a creature.
 pub(crate) fn removal_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
+    if read_state(state)?.dress_downs.is_empty() {
+        return None;
+    }
     let live = state.objects.try_get(object)?;
     // A stationed Extinguisher Battleship's creature type doesn't depend on
     // its abilities either (wave S1m), nor does an Invasion Submersible's
@@ -3047,14 +3051,16 @@ pub(crate) fn active_dress_down_timestamp(
 /// Yavimaya, Cradle of Growth: "Each land is a Forest in addition to its
 /// other land types."
 pub(crate) fn is_extra_forest(state: &GameState, object: ObjectId) -> bool {
-    state.objects.try_get(object).is_some_and(|live| {
-        live.zone == Zone::Battlefield
-            && live.v4.face_down_v1.is_none()
-            && CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
-                def.types_for_face(live.v4.face_index)
-                    .contains(&CardType::Land)
-            })
-    }) && any_active(state, YAVIMAYA)
+    !crate::continuous_source_frame_v1::absent(state, YAVIMAYA)
+        && state.objects.try_get(object).is_some_and(|live| {
+            live.zone == Zone::Battlefield
+                && live.v4.face_down_v1.is_none()
+                && CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
+                    def.types_for_face(live.v4.face_index)
+                        .contains(&CardType::Land)
+                })
+        })
+        && any_active(state, YAVIMAYA)
 }
 
 /// The timestamp of the latest Yavimaya, Cradle of Growth whose ability

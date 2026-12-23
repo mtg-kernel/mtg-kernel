@@ -42,6 +42,7 @@ fn active_with_id<'a>(
 ) -> impl Iterator<Item = ObjectId> + 'a {
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
+        .filter(move |_| !crate::continuous_source_frame_v1::absent(state, name))
         .filter(move |&player| controller.is_none_or(|wanted| wanted == player))
         .flat_map(move |player| state.players[player.index()].battlefield.iter().copied())
         .filter(move |&object| {
@@ -91,10 +92,11 @@ pub(crate) fn enters_tapped(state: &GameState, object: ObjectId, _controller: Pl
 /// any other type and amount." Whether the land `land` produces only {B}
 /// (one mana) for each tap.
 pub(crate) fn produces_only_black(state: &GameState, land: ObjectId) -> bool {
-    state
-        .objects
-        .try_get(land)
-        .is_some_and(|live| live.zone == Zone::Battlefield)
+    !crate::continuous_source_frame_v1::absent(state, CONTAMINATION)
+        && state
+            .objects
+            .try_get(land)
+            .is_some_and(|live| live.zone == Zone::Battlefield)
         && crate::engine::object_has_type(state, land, CardType::Land)
         && active_with_id(state, static_ids().contamination, CONTAMINATION, None)
             .next()

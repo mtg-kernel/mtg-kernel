@@ -296,7 +296,9 @@ fn active_permanents<'a>(
     state: &'a GameState,
     name: &'a str,
 ) -> impl Iterator<Item = ObjectId> + 'a {
-    battlefield(state).filter(move |&object| active_named(state, object, name))
+    battlefield(state)
+        .take_while(move |_| !crate::continuous_source_frame_v1::absent(state, name))
+        .filter(move |&object| active_named(state, object, name))
 }
 
 /// The active Auras named `name` attached to `host`'s current incarnation.

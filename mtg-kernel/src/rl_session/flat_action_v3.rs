@@ -394,6 +394,7 @@ fn cube_preparation_v1(
     Result<FlatActionDecisionCacheV2, FlatActionDecisionSliceErrorV1>,
     Vec<crate::rl::CorePolicyActionCandidateV1>,
 ) {
+    let _frame = crate::continuous_source_frame_v1::open_frame(&session.state);
     let mut frozen = current.clone();
     let result = prepare_and_build_frozen_v3(session, &mut frozen);
     let mut candidates = frozen.candidates.clone();
