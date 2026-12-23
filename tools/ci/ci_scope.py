@@ -298,8 +298,8 @@ TRAINER_RULE = ("A trainer pull request without those rows linked is not mergeab
                 "with itself. Then the maintainer who runs the rows may link a written finding instead. It names the "
                 "exact head and base and shows, for every build of the rows, that the code with its dependencies, the "
                 "embedded data, the compiler and linker settings, and the recipes' launchers, arguments and inputs "
-                "are the same. Only what the program records about its own source may differ (commit, tree and source "
-                "digests).")
+                "are the same. The recorded commit, tree and driver-source digests may differ if the finding shows that "
+                "those differences do not affect execution, validation or the results compared by any recipe.")
 RULES_NOTE = ("Engine rules and card changes that alter play are never bit-identical by scope: they run the rules "
               "groups (the whole set, or rules-limited), and, if a running lineage's trainer would pick them up, "
               "need a declaration.")
