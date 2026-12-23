@@ -33,6 +33,19 @@ def follow_plan(node, follow=True, segment_updates=4, c_wall=600.0, label=None):
     return chains.make_plan(jwrite(node.t / f'inputs-{label or "follow"}.json', inputs))[1]
 
 
+def remove(tmp):
+    """Deletes a node's folder. A virtual environment's python.exe on Windows starts the real interpreter as a child.
+    That child can hold trainer.err for a moment after the driver has killed the trainer and seen it end."""
+    deadline = time.monotonic() + 30
+    while True:
+        try:
+            return tmp.cleanup()
+        except PermissionError:
+            if time.monotonic() > deadline:
+                raise
+            time.sleep(0.05)
+
+
 class FollowPlan(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -69,7 +82,7 @@ class FollowPlan(unittest.TestCase):
 class FollowDrive(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(remove, self.tmp)
         env = mock.patch.dict(os.environ, {'FAKE_CPU_STEP': str(STEP_C), 'FAKE_CPU_STEP_X': str(STEP_X),
                                            'FAKE_SLEEP': '0.01'})
         env.start()
