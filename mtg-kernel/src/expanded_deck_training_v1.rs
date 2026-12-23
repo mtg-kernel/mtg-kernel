@@ -4214,6 +4214,7 @@ struct CollectionEpisodeOptionsV1<'a> {
     progress: Option<&'a std::sync::atomic::AtomicU64>,
     /// Synchronous, one-based count in this collection, including the step
     /// that ends play. The optional observer owns its clock.
+    #[cfg(feature = "eternal-fixtures")]
     accepted_policy_step: Option<&'a mut dyn FnMut(u64)>,
     /// M3 observes completed physical decisions on both seats.
     physical_progress: Option<&'a mut m3_progress_v1::ActiveAttempt>,
@@ -4256,6 +4257,7 @@ fn collect_episode_hooked_with_options_v1(
         omit_opponent_tensors,
         typed_refusals,
         progress,
+        #[cfg(feature = "eternal-fixtures")]
         mut accepted_policy_step,
         mut physical_progress,
         mut play,
@@ -4490,6 +4492,9 @@ fn collect_episode_hooked_with_options_v1(
                 if let Some(play) = play.as_deref_mut() {
                     play.submitted_v1(&session, &d, selected);
                 }
+                #[cfg(not(feature = "eternal-fixtures"))]
+                session.step(d.episode_id, d.step, selected).map_err(err)?;
+                #[cfg(feature = "eternal-fixtures")]
                 observe_policy_step_v1(
                     session.step(d.episode_id, d.step, selected),
                     decisions.len(),
@@ -4510,6 +4515,7 @@ fn collect_episode_hooked_with_options_v1(
 
 /// The session result is the acceptance boundary. A submission can fail,
 /// and a successful step need not produce another decision.
+#[cfg(feature = "eternal-fixtures")]
 #[inline]
 fn observe_policy_step_v1<T, E>(
     result: Result<T, E>,
