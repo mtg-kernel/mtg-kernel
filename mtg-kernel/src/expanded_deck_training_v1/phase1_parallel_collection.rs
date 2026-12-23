@@ -1284,7 +1284,13 @@ mod tests {
             assert!(error.contains(NOT_REPRODUCED), "{name}: {error}");
             check(&changed);
             match update(&format!("{name}-checked"), &changed, loss) {
-                Ok(_) => assert!(!learner_row, "the learner step checks its own rows"),
+                Ok(receipt) => {
+                    assert!(!learner_row, "the learner step checks its own rows");
+                    // The GAE update's own preparation used the pass, not the
+                    // reference one that takes over when that preparation fails.
+                    let deferred = receipt["update_preparation"]["deferred_learner_rows"].is_u64();
+                    assert_eq!(deferred, name == "gae-other", "{name}");
+                }
                 Err(error) => assert!(
                     learner_row && !error.contains(NOT_REPRODUCED),
                     "{name}: {error}"
