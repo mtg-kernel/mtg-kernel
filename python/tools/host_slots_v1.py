@@ -146,7 +146,7 @@ CANONICAL_ROOT = "C:/mtg-node/host-lock" if os.name == "nt" else "/mnt/c/mtg-nod
 PRIORITIES = ("normal", "below_normal", "idle")
 EXIT_OK, EXIT_USAGE, EXIT_HELD, EXIT_REFUSED = 0, 2, 3, 6
 MUTEX_TIMEOUT_SECONDS = 30.0
-FILE_RETRY_SECONDS = 1.0  # how long a read or write waits for a file that another process has open
+FILE_RETRY_SECONDS = 1.0  # all pauses of a read or write that waits for a file another process has open
 MUTEX_STALE_SECONDS = 30.0
 TIMED_VACATE_SECONDS = 60.0
 BACKFILL_MAX_RUNNING = 12
@@ -583,10 +583,15 @@ def token_hash(token: str) -> str:
 _PAUSES = random.Random()  # its own, so that a program that imports this file keeps its random numbers
 
 
-def retry_pause() -> None:
-    """Between two tries for a file that another process has open. The length varies, because a fixed
-    pause can stay in step with a process that polls the file at the same interval. Then every try fails."""
-    time.sleep(_PAUSES.uniform(0.01, 0.05))
+def retry_pauses():
+    """The pauses between tries for a file that another process has open, about a second in all. Their
+    length varies, because equal pauses can stay in step with a process that polls the file at the same
+    interval. Then every try fails."""
+    left = FILE_RETRY_SECONDS
+    while left > 0:
+        pause = _PAUSES.uniform(0.01, 0.05)
+        left -= pause
+        yield pause
 
 
 def write_json(path: Path, value: dict) -> None:
@@ -594,31 +599,33 @@ def write_json(path: Path, value: dict) -> None:
     briefly blocks the rename, so it is retried for up to a second."""
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    deadline = time.monotonic() + FILE_RETRY_SECONDS
+    pauses = retry_pauses()
     while True:
         try:
             os.replace(tmp, path)
             return
         except PermissionError:
-            if time.monotonic() >= deadline:
+            pause = next(pauses, None)
+            if pause is None:
                 os.remove(tmp)
                 raise
-            retry_pause()
+            time.sleep(pause)
 
 
 def read_json(path: Path) -> dict | None:
     """A JSON object, or None when the file is absent or not one. A read that a concurrent
     rename blocks is retried for up to a second."""
-    deadline = time.monotonic() + FILE_RETRY_SECONDS
+    pauses = retry_pauses()
     while True:
         try:
             value = json.loads(read_shared(path).decode("utf-8"))
         except FileNotFoundError:
             return None
         except PermissionError:
-            if time.monotonic() >= deadline:
+            pause = next(pauses, None)
+            if pause is None:
                 return None
-            retry_pause()
+            time.sleep(pause)
             continue
         except (OSError, ValueError):
             return None

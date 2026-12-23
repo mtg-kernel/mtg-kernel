@@ -3110,7 +3110,8 @@ class BusyFileTests(unittest.TestCase):
     setUp = HostSlotsTests.setUp
 
     def held_open(self, busy):
-        """A file whose other user has it open whenever busy(milliseconds) says so. Time passes only in sleep()."""
+        """A file whose other user has it open whenever busy(milliseconds) says so. Time passes only in sleep(),
+        and the pauses are the same in every run."""
         path, clock, replace, read = self.tmp_path / "held.json", [0.0], os.replace, slots.read_shared
 
         def guarded(call):
@@ -3122,9 +3123,9 @@ class BusyFileTests(unittest.TestCase):
 
         def sleep(seconds):
             clock[0] += seconds
-        for target, name, stand_in in ((slots.time, "sleep", sleep), (slots.time, "monotonic", lambda: clock[0]),
-                                       (slots.os, "replace", guarded(replace)), (slots, "read_shared", guarded(read))):
-            patcher = patch.object(target, name, side_effect=stand_in)
+        for patcher in (patch.object(slots, "_PAUSES", random.Random(1)), patch.object(slots.time, "sleep", sleep),
+                        patch.object(slots.os, "replace", guarded(replace)),
+                        patch.object(slots, "read_shared", guarded(read))):
             patcher.start()
             self.addCleanup(patcher.stop)
         return path, clock
@@ -3134,8 +3135,10 @@ class BusyFileTests(unittest.TestCase):
         path, clock = self.held_open(lambda now: now % 50 < 20)
         numbers = random.getstate()
         slots.write_json(path, {"cores": [1]})
+        self.assertGreater(clock[0], 0)
         clock[0] = 10.0
         self.assertEqual(slots.read_json(path), {"cores": [1]})
+        self.assertGreater(clock[0], 10.0)
         self.assertEqual(random.getstate(), numbers)  # a program that imports the tool keeps its random numbers
 
     def test_a_file_that_stays_open_elsewhere_ends_the_tries_after_a_second(self):
@@ -3146,8 +3149,8 @@ class BusyFileTests(unittest.TestCase):
         written = clock[0]
         self.assertIsNone(slots.read_json(path))
         for waited in (written, clock[0] - written):
-            self.assertGreaterEqual(waited, 1.0)
-            self.assertLess(waited, 1.1)
+            self.assertGreater(waited, 0.99)
+            self.assertLess(waited, 1.06)
 
 
 class SmallFixTests(unittest.TestCase):
