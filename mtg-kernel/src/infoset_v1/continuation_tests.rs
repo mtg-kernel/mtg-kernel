@@ -2994,19 +2994,19 @@ mod row_hashes {
             |id: &ObjectId| state.objects.get(*id).card_def == card_id_by_name(name).unwrap();
         let card = hand.filter(named).nth(which).unwrap();
         act(state, Action::CastSpell(card)).unwrap();
-        let mut decision = advance_until_decision(state);
-        if matches!(decision, Decision::ChooseCastMode { .. }) {
-            act(state, Action::ChooseCastMode(engine::CastMode::Normal)).unwrap();
-            decision = advance_until_decision(state);
+        let mut target = target;
+        loop {
+            let action = match advance_until_decision(state) {
+                Decision::CastSpellOrPass { .. } => break,
+                Decision::ChooseCastMode { .. } => Action::ChooseCastMode(engine::CastMode::Normal),
+                Decision::ChooseTargets { .. } if target.is_some() => {
+                    Action::ChooseTarget(target.take().unwrap())
+                }
+                other => panic!("{name}: {other:?}"),
+            };
+            act(state, action).unwrap();
         }
-        if let Some(target) = target {
-            act(state, Action::ChooseTarget(target)).unwrap();
-            decision = advance_until_decision(state);
-        }
-        assert!(
-            matches!(decision, Decision::CastSpellOrPass { .. }),
-            "{name}: {decision:?}"
-        );
+        assert_eq!(target, None, "{name}");
         card
     }
 
@@ -3991,9 +3991,11 @@ mod row_hashes {
             settle(&mut state);
             assert_eq!(state.objects.get(ragavan).zone, Zone::Command);
             let image = cast(&mut state, me, (IMAGE, 0), &BLUE_AND_ONE, None);
-            settle(&mut state);
-            let copied = state.objects.get(image).card_def;
-            assert_eq!(copied, card_id_by_name(RAGAVAN).unwrap());
+            // The Image chooses what it copies after it has left the stack.
+            let copied = card_id_by_name(RAGAVAN).unwrap();
+            step_until(&mut state, |state| {
+                state.objects.get(image).card_def == copied
+            });
             for _ in 0..100 {
                 if state.pending_legend_rule_v1.is_some() {
                     break;
