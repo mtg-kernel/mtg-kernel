@@ -5,6 +5,7 @@
 use super::super::cube_d9_collector_v1::D9_EXPORT_SCHEMA_V1;
 use super::super::cube_m3_dev_panel_v1::checkpoint;
 use super::super::encoder_refusal_voids_v1::inject_panic_for_test_v1;
+use super::super::m3_supervision_v1::Moment;
 use super::super::{
     episode_session_for_test_v1, inject_refusal_for_test_v1,
     validate_trajectory_with_play_seeds_v1, CollectionSamplerV1, WideCategoricalScratchV1,
@@ -13,6 +14,7 @@ use super::*;
 use crate::card_def::card_id_by_name;
 use crate::flat_policy_v2::FlatDecisionErrorV2::UnsupportedVisibleObservation;
 use crate::native_flat_tensorizer_v9::FEATURE_DESCRIPTOR_SHA256_V9;
+use crate::rl_session::pauper_london_v1::counted_step_v1::BEFORE_ADVANCE;
 use crate::rl_session::{FastActorResponseV1, RlSessionTerminalV1};
 use crate::state::SplitMix64;
 use crate::test_temp_dir_v1::TempTestDir;
@@ -25,9 +27,6 @@ use std::time::{Duration, Instant};
 const PANEL: &str = "made-up-check";
 const UPDATE: u64 = 5;
 const TRAINER: &str = "5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e5e";
-/// A stream with a zero among its words. In the game of
-/// `a_changed_row_is_refused` it comes up at a menu that refuses it.
-const REJECTED: u64 = 0;
 
 /// The first and the second player's deck in a pair's first game.
 type Decks = [&'static str; 2];
@@ -914,66 +913,75 @@ fn a_failed_game_cancels_the_others() {
     assert_eq!(table.supervision.exit_code_for_test_v1(), None);
 }
 
-/// Slot 1 stands still for 600 s while the other games finish. The gap file
-/// lists their results, and the process ends with code 75.
+/// Slot 1 stands still for 600 s while the other games finish: before its
+/// fourth decision, or right after that one is counted. The gap file lists
+/// their results, and the process ends with code 75.
 #[test]
 fn a_gap_keeps_the_results_that_are_on_file() {
-    let mut table = Table::new("gap", 2);
-    let (reached, held) = mpsc::channel();
-    let (release, released) = mpsc::channel::<()>();
-    let released = Mutex::new(released);
-    let asked = AtomicUsize::new(0);
-    table.supervision.pause_for_test_v1(move |slot| {
-        if slot == 1 && asked.fetch_add(1, Ordering::SeqCst) == 3 {
-            let _ = reached.send(());
-            let _ = released.lock().unwrap().recv();
-        }
-    });
-    let folder = table.folder.clone();
-    let Table {
-        supervision,
-        candidate,
-        read,
-        ..
-    } = &mut table;
-    let supervision = &*supervision;
-    let watched = &folder;
-    std::thread::scope(|scope| {
-        scope.spawn(move || {
-            // Dropped at the end, also after a failed check.
-            let _release = release;
-            held.recv_timeout(Duration::from_secs(120)).unwrap();
-            wait_until("the other games end", || {
-                [0, 2, 3]
-                    .iter()
-                    .all(|slot| watched.join(format!("game-5-{slot}.json")).exists())
-            });
-            supervision.set_clock_for_test_v1(Duration::from_secs(600));
-            wait_until("the judge", || {
-                supervision.exit_code_for_test_v1().is_some()
-            });
+    for (run, stop, decisions) in [
+        ("gap", Moment::Decision(1), 3),
+        ("gap-counted", Moment::Counted(1), 4),
+    ] {
+        let mut table = Table::new(run, 2);
+        let (reached, held) = mpsc::channel();
+        let (release, released) = mpsc::channel::<()>();
+        let released = Mutex::new(released);
+        let times = AtomicUsize::new(0);
+        table.supervision.hold_for_test_v1(move |moment| {
+            if moment == stop && times.fetch_add(1, Ordering::SeqCst) == 3 {
+                let _ = reached.send(BEFORE_ADVANCE.get());
+                let _ = released.lock().unwrap().recv();
+            }
         });
-        let identity = json!("made-up");
-        let played = read.play(supervision, identity, candidate, None, 2);
-        let error = played.unwrap_err();
-        assert!(error.contains("code 75"), "{error}");
-    });
-    assert_eq!(supervision.exit_code_for_test_v1(), Some(75));
-    let gap = table.file("gap-5.json");
-    assert_eq!(gap["read"], "made-up");
-    assert_eq!(gap["deciding"]["slot"], 1);
-    assert_eq!(gap["deciding"]["driver_decisions"], 3);
-    assert_eq!(gap["deciding"]["first_expiry"]["driver_decisions"], 3);
-    assert_eq!(gap["others"], json!([]));
-    assert_eq!(gap["causes"], json!([]));
-    let results: Vec<_> = [0, 2, 3]
-        .map(|slot| {
-            let bytes = fs::read(folder.join(format!("game-5-{slot}.json"))).unwrap();
-            json!({"slot": slot, "sha256": hex(&Sha256::digest(&bytes))})
-        })
-        .into();
-    assert_eq!(gap["results"], json!(results));
-    assert!(!folder.join("final-5.json").exists());
+        let folder = table.folder.clone();
+        let Table {
+            supervision,
+            candidate,
+            read,
+            ..
+        } = &mut table;
+        let supervision = &*supervision;
+        let watched = &folder;
+        std::thread::scope(|scope| {
+            scope.spawn(move || {
+                // Dropped at the end, also after a failed check.
+                let _release = release;
+                let counted = held.recv_timeout(Duration::from_secs(120)).unwrap();
+                // The count comes before the way to the next decision.
+                assert_eq!(counted, stop == Moment::Counted(1));
+                wait_until("the other games end", || {
+                    [0, 2, 3]
+                        .iter()
+                        .all(|slot| watched.join(format!("game-5-{slot}.json")).exists())
+                });
+                supervision.set_clock_for_test_v1(Duration::from_secs(600));
+                wait_until("the judge", || {
+                    supervision.exit_code_for_test_v1().is_some()
+                });
+            });
+            let identity = json!("made-up");
+            let played = read.play(supervision, identity, candidate, None, 2);
+            let error = played.unwrap_err();
+            assert!(error.contains("code 75"), "{error}");
+        });
+        assert_eq!(supervision.exit_code_for_test_v1(), Some(75));
+        let gap = table.file("gap-5.json");
+        assert_eq!(gap["read"], "made-up");
+        assert_eq!(gap["deciding"]["slot"], 1);
+        assert_eq!(gap["deciding"]["driver_decisions"], decisions);
+        let expiry = &gap["deciding"]["first_expiry"];
+        assert_eq!(expiry["driver_decisions"], decisions);
+        assert_eq!(gap["others"], json!([]));
+        assert_eq!(gap["causes"], json!([]));
+        let results: Vec<_> = [0, 2, 3]
+            .map(|slot| {
+                let bytes = fs::read(folder.join(format!("game-5-{slot}.json"))).unwrap();
+                json!({"slot": slot, "sha256": hex(&Sha256::digest(&bytes))})
+            })
+            .into();
+        assert_eq!(gap["results"], json!(results));
+        assert!(!folder.join("final-5.json").exists());
+    }
 }
 
 /// A result that can't be written is a fault, never a missing game.
@@ -1038,8 +1046,17 @@ fn a_changed_row_is_refused() {
     let mut table = Table::new("rows", 1);
     let game = &table.read.games[0];
     let (episode, own) = (game.episode.clone(), game.policy_seeds);
-    let seeds = [own[0], REJECTED];
-    let hand = by_hand(&episode, seeds, &table.candidate, None, u64::MAX);
+    // Word k of this stream is zero. A menu refuses it if its width is no
+    // power of two, so one of the first k does.
+    let (seeds, hand) = (1..=64u64)
+        .find_map(|k| {
+            let zero = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(k).wrapping_neg();
+            let seeds = [own[0], zero];
+            let hand = by_hand(&episode, seeds, &table.candidate, None, u64::MAX);
+            let refused = hand.uniform.iter().any(|(_, words)| *words > 1);
+            refused.then_some((seeds, hand))
+        })
+        .expect("a menu that refuses a word");
     let good = trajectory(&mut table.candidate, &episode, seeds);
     assert_eq!(Some(&good.terminal), hand.terminal.as_ref());
     let drawn: Vec<_> = good.decisions.iter().filter(|row| row.actor == 1).collect();
@@ -1141,31 +1158,4 @@ fn a_uniform_chair_has_a_route_of_its_own() {
         .apply_to_learner_v1(&mut other.policy)
         .unwrap();
     refused(&mut other, None, &episode, 1, true);
-}
-
-/// Prints where a stream whose word k is zero meets a menu that rejects it.
-#[test]
-#[ignore = "a look at the menus"]
-fn scratch_widths() {
-    let table = Table::new("scratch", 1);
-    for slot in [0, 1] {
-        let hand = table.by_hand(slot, u64::MAX);
-        println!("slot {slot}: {:?} {:?}", hand.decisions, hand.uniform);
-    }
-    for word in 1u64..80 {
-        let zero = 0x9e37_79b9_7f4a_7c15_u64.wrapping_mul(word).wrapping_neg();
-        for slot in [0, 1] {
-            let game = &table.read.games[slot];
-            let mut seeds = game.policy_seeds;
-            seeds[1 - slot] = zero;
-            let hand = by_hand(&game.episode, seeds, &table.candidate, None, u64::MAX);
-            let twice: Vec<_> = hand
-                .uniform
-                .iter()
-                .enumerate()
-                .filter(|(_, (_, words))| *words > 1)
-                .collect();
-            println!("word {word} slot {slot}: {twice:?}");
-        }
-    }
 }
