@@ -566,8 +566,18 @@ fn a_halt_is_charged_to_the_last_action_submitted() {
 #[test]
 fn a_limit_inside_a_decision_of_several_steps_charges_the_action_before_it() {
     let (root, mut run) = config("m3-staged", 1, 0x1342_2026_12b3);
-    let twenty = |name| vec![crate::card_def::card_id_by_name(name).unwrap(); 20];
-    let list = [twenty("Mountain"), twenty("Goblin Tomb Raider")].concat();
+    let card = |name| crate::card_def::card_id_by_name(name).unwrap();
+    let mut list = vec![card("Mountain"); 20];
+    // Four of each, the most that a deck may have.
+    for name in [
+        "Burning-Tree Emissary",
+        "Clockwork Percussionist",
+        "Goblin Bushwhacker",
+        "Goblin Tomb Raider",
+        "Voldaren Epicure",
+    ] {
+        list.extend([card(name); 4]);
+    }
     for item in &mut run.iterations[0].episodes {
         let decks = item.episode.selected.iter_mut();
         for deck in decks.chain(&mut item.episode.registered) {
