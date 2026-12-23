@@ -36,6 +36,12 @@ VOIDS = ("void_class", "cards_incomplete", "last_unknown")
 REFERENCE = {"arena_id", "card_db_id", "owner", "controller", "zone", "zone_change_count"}
 EMPTY = {"state": "none"}
 UNKNOWN = {"state": "unknown"}
+# Section 2.5. The first is the digest of the option's text, the others are of files that are not public.
+HAND_PROFILE = {
+    "hand-option": "40e6d22b0d1c535c75ad4f63cd630ba237ec8e3d4c07a1a82d4de3981c0a5588",
+    "hand-profile": "78e89d96791381c9b0737e6824f32e3533d1fa28b1f3b58cc1ff4432aa969296",
+    "hand-profile-signature": "2a4a106db58e0672e7f3bb8ccfb13bee3603f76a0fe9672c34ef7b197d24daf9",
+}
 
 
 def same(actual, expected, code, detail):
@@ -71,6 +77,9 @@ def run_inputs(path, permit):
     data = c.inputs(paths["deal"], permit["deal"]["sha256"], rebuild=False)
     rehearsal = data.deal["purpose"] == "rehearsal"
     c.approvals(permit["approvals"], rehearsal)
+    approved = {row["name"]: row["sha256"] for row in permit["approvals"]}
+    for name, sha in HAND_PROFILE.items():
+        check(approved[name] == sha if name in approved else rehearsal, "format", f"approval {name}")
     for key, size in (("source_commit", 40), ("executable_sha256", 64)):
         if not rehearsal or permit[key] is not None:
             hex_digits(permit[key], size)

@@ -34,6 +34,24 @@ const STOP_CLASSES: [&str; 10] = [
     "terminal_limit",
 ];
 
+/// What a permit's approvals say about the hand profile (section 2.5). The
+/// first digest is that of the option's text, and a test computes it. The other
+/// two are digests of files that are not public.
+const HAND_PROFILE: [(&str, &str); 3] = [
+    (
+        "hand-option",
+        "40e6d22b0d1c535c75ad4f63cd630ba237ec8e3d4c07a1a82d4de3981c0a5588",
+    ),
+    (
+        "hand-profile",
+        "78e89d96791381c9b0737e6824f32e3533d1fa28b1f3b58cc1ff4432aa969296",
+    ),
+    (
+        "hand-profile-signature",
+        "2a4a106db58e0672e7f3bb8ccfb13bee3603f76a0fe9672c34ef7b197d24daf9",
+    ),
+];
+
 /// A file, named from the folder of the file that holds this.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -263,6 +281,24 @@ fn check_approvals(approvals: &[Approval], what: &str) -> Result<(), String> {
         ascending(&names) && approvals.iter().all(|row| is_hex(&row.sha256, 64)),
         &format!("{what}: approvals are not names in ascending order with digests"),
     )
+}
+
+/// A real permit names the hand profile. A rehearsal may leave these rows out,
+/// but it cannot give one of them another digest.
+fn check_hand_profile(approvals: &[Approval], rehearsal: bool) -> Result<(), String> {
+    for (name, sha256) in HAND_PROFILE {
+        match approvals.iter().find(|row| row.name == name) {
+            Some(row) => ensure(
+                row.sha256 == sha256,
+                &format!("permit: the digest of {name} in approvals is not {sha256}"),
+            )?,
+            None => ensure(
+                rehearsal,
+                &format!("a survey or confirmation needs {name} in the permit's approvals"),
+            )?,
+        }
+    }
+    Ok(())
 }
 
 /// Only the reader applies the rules to a result. The permit binds them, so a
@@ -589,7 +625,9 @@ fn allow(
         permit.phase != Phase::Repeat || rules.repeats > 0,
         "the rules want no repeat",
     )?;
-    if deal.purpose != Purpose::Rehearsal {
+    let rehearsal = deal.purpose == Purpose::Rehearsal;
+    check_hand_profile(&permit.approvals, rehearsal)?;
+    if !rehearsal {
         ensure(
             !program.hosted,
             "a survey or confirmation never runs where CI or GITHUB_ACTIONS is set",
@@ -599,8 +637,8 @@ fn allow(
             "a confirmation is always final",
         )?;
         ensure(
-            !deal.approvals.is_empty() && !permit.approvals.is_empty(),
-            "a survey or confirmation needs approvals in the deal and in the permit",
+            !deal.approvals.is_empty(),
+            "a survey or confirmation needs approvals in the deal",
         )?;
         ensure(
             permit.source_commit.is_some() && permit.executable_sha256.is_some(),
@@ -1096,6 +1134,14 @@ mod tests {
         json!({"name": name, "sha256": "0".repeat(64)})
     }
 
+    /// The rows that a real permit needs.
+    fn hand_profile() -> Vec<Value> {
+        HAND_PROFILE
+            .iter()
+            .map(|(name, sha256)| json!({"name": name, "sha256": sha256}))
+            .collect()
+    }
+
     #[test]
     fn issue1342_survey_inputs_remake_the_sample_deal() {
         let deal = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1515,9 +1561,11 @@ mod tests {
         program.hosted = false;
         program.lock = CubeSeedLockV1::for_test(1000, &[]);
         kit.deal["purpose"] = json!(purpose);
-        // The two need not be the same.
+        // The two need not be the same, and other rows are allowed.
         kit.deal["approvals"] = json!([approval("made up")]);
-        kit.permit["approvals"] = json!([approval("also made up")]);
+        let mut approvals = vec![approval("also made up")];
+        approvals.extend(hand_profile());
+        kit.permit["approvals"] = json!(approvals);
         kit.permit["phase"] = json!("final");
         kit.permit["source_commit"] = json!("0".repeat(40));
         kit.permit["executable_sha256"] = json!(measure(&program.executable).unwrap().1);
@@ -1553,6 +1601,60 @@ mod tests {
     #[test]
     fn issue1342_survey_inputs_refuse_a_confirmation_with_draft_rules() {
         needs_signed_rules("confirmation");
+    }
+
+    /// Each row alone is missing, and each one alone has another digest.
+    #[test]
+    fn issue1342_survey_inputs_want_the_hand_profile_in_a_real_permit() {
+        let base = flat_v9_policy();
+        let mut program = program(&base, &no_game);
+        let mut kit = Kit::made_up(&base, 1000, 1);
+        for purpose in ["rehearsal", "survey", "confirmation"] {
+            let rehearsal = purpose == "rehearsal";
+            let first = if rehearsal {
+                kit.permit["approvals"] = json!(hand_profile());
+                0
+            } else {
+                make_real(&mut program, &mut kit, purpose);
+                1
+            };
+            assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 1);
+            for (row, (name, sha256)) in HAND_PROFILE.iter().enumerate() {
+                let row = format!("/approvals/{}", first + row);
+                let other = Some(json!("0".repeat(64)));
+                let other = at("permit.json", &format!("{row}/sha256"), other);
+                assert_eq!(
+                    refusal(&program, &kit.write(&*other)),
+                    format!("permit: the digest of {name} in approvals is not {sha256}")
+                );
+                let missing = kit.write(&*at("permit.json", &row, None));
+                if rehearsal {
+                    assert_eq!(accepted(&program, &missing).len(), 1);
+                } else {
+                    assert_eq!(
+                        refusal(&program, &missing),
+                        format!("a survey or confirmation needs {name} in the permit's approvals")
+                    );
+                }
+            }
+        }
+    }
+
+    /// The option that a permit names is the one in every deck row.
+    #[test]
+    fn issue1342_survey_inputs_compute_the_digest_of_the_hand_option() {
+        let option = r#"{"cube_hand_profile":"cube-hand/v2","hand_knowledge_by_name_v2":true}"#;
+        let (name, sha256) = HAND_PROFILE[0];
+        assert_eq!(name, "hand-option");
+        assert_eq!(sha(option.as_bytes()), sha256);
+        let rows = decode("decks.jsonl", &repo_file(&format!("{SAMPLE}/decks.jsonl")));
+        for row in rows.as_array().unwrap() {
+            let own = json!({
+                "cube_hand_profile": row["profile"],
+                "hand_knowledge_by_name_v2": row["episode"]["hand_knowledge_by_name_v2"],
+            });
+            assert_eq!(canonical(&own), option.as_bytes());
+        }
     }
 
     #[test]

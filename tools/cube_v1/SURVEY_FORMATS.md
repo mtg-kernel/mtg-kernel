@@ -114,10 +114,20 @@ One run of the program.
 | `source_commit` | 40 lower-case hexadecimal digits, or null in a rehearsal |
 | `executable_sha256` | Digest of the program's executable file, or null in a rehearsal |
 | `policy` | `{feature_contract_digest, parameters_sha256}`: the text and the digest that the kernel reports for the scoring policy |
-| `approvals` | Rows by the same rules as in `deal.json`. They may differ from the deal's |
+| `approvals` | Rows by the same rules as in `deal.json`. They may differ from the deal's. The permit of a survey or confirmation has the three rows below |
 | `out_dir` | The run folder, as a path by the rules of section 1 |
 
 A `screen` and a `final` play every game of the deal. A `repeat` plays only index 0. A confirmation is always `final`. Every run has a permit and a run folder of its own.
+
+**The hand profile.** The permit of a survey or confirmation names it with these rows. Other rows may stand beside them.
+
+| `name` | `sha256` |
+|---|---|
+| `hand-option` | `40e6d22b0d1c535c75ad4f63cd630ba237ec8e3d4c07a1a82d4de3981c0a5588` |
+| `hand-profile` | `78e89d96791381c9b0737e6824f32e3533d1fa28b1f3b58cc1ff4432aa969296` |
+| `hand-profile-signature` | `2a4a106db58e0672e7f3bb8ccfb13bee3603f76a0fe9672c34ef7b197d24daf9` |
+
+The first is the digest of the text `{"cube_hand_profile":"cube-hand/v2","hand_knowledge_by_name_v2":true}`. The other two are digests of files that are not public. If a row is missing or has another digest, the program refuses the permit before it makes the run folder, and the reader refuses the run. A rehearsal may leave these rows out, but it cannot give one of them another digest.
 
 ### 2.6 Rules file, schema `cube_survey_rules/v1`
 

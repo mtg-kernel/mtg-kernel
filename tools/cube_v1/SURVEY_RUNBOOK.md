@@ -2,7 +2,7 @@
 
 The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY_FORMATS.md) fixes every file and what each tool checks.
 
-**Real runs:** a survey or a confirmation needs a signed permit and a custody record first. This page does not cover them.
+**Real runs:** a survey or a confirmation needs a signed permit and a custody record first. The permit also names the hand profile (section 2.5 of the formats). This page does not cover them.
 
 **One survey, one platform.** Make all runs of a survey on one machine, and do not update its system in between. The scores use the system's own `tanh`, so another processor type or system library can change their last bits. The reader compares the screens with each other, but nothing would show that the final run came from another platform.
 
