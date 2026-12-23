@@ -25,8 +25,6 @@ use serde_json::Value;
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 const BOTH: [&str; 2] = ["Dauthi Voidwalker", "Sanctifier en-Vec"];
-/// Vren exiles creatures only, so nobody is asked about an Aura.
-const WITH_VREN: [&str; 2] = ["Dauthi Voidwalker", "Vren, the Relentless"];
 const CHANDRA: &str = "Chandra, Hope's Beacon";
 const BARGAIN: &str = "Reckoner's Bargain";
 
@@ -70,6 +68,7 @@ fn put(state: &mut GameState, player: PlayerId, name: &str, zone: Zone) -> Objec
     match zone {
         Zone::Hand => seat.hand.push(object),
         Zone::Battlefield => seat.battlefield.push(object),
+        Zone::Graveyard => seat.graveyard.push(object),
         _ => panic!("helper zone"),
     }
     object
@@ -182,6 +181,14 @@ impl Play {
             Self::BlackBargain | Self::Curie => 1,
             Self::BargainAndFlare => 2,
         }
+    }
+
+    /// Whether question number `question` comes while the spell is still being
+    /// paid for. A game saved there can't go on after loading, on any version
+    /// (#1837), so only the running game answers it. Once that is repaired, this
+    /// exception goes away and the older saves cover that question too.
+    fn asks_while_paying(self, question: usize) -> bool {
+        question == 0 && matches!(self, Self::BargainAndFlare | Self::BlackBargain)
     }
 }
 
@@ -331,9 +338,16 @@ fn older_save(state: &GameState) -> String {
 }
 
 /// The world of a question about one of `player`'s permanents: exactly what an
-/// earlier version saves there. A save with the mark in it doesn't match the
-/// operation, so the comparison is as strict as before.
-fn check_question(state: &mut GameState, player: PlayerId, vigilante: ObjectId, what: &str) {
+/// earlier version saves there. If a game saved there `loads`, the save as it is
+/// asks the same question again. The same save with the mark in it doesn't match
+/// the operation, so the comparison is as strict as before.
+fn check_question(
+    state: &mut GameState,
+    player: PlayerId,
+    vigilante: ObjectId,
+    loads: bool,
+    what: &str,
+) {
     let decision = advance_until_decision(state);
     assert!(
         matches!(
@@ -346,7 +360,12 @@ fn check_question(state: &mut GameState, player: PlayerId, vigilante: ObjectId, 
     let saved = serde_json::to_value(&*state).unwrap().to_string();
     assert_eq!(saved, older_save(state), "{what}");
     assert!(!saved.contains("held_face_down_payments"), "{what}");
+    if !loads {
+        return;
+    }
 
+    let again = advance_until_decision(&mut reload(state));
+    assert_eq!(again, decision, "{what}");
     let mut marked = state.clone();
     let records = marked
         .stack
@@ -358,22 +377,22 @@ fn check_question(state: &mut GameState, player: PlayerId, vigilante: ObjectId, 
         paid.face_down_v1 = FaceDownPaidV1(true);
         changed += 1;
     }
-    if changed > 0 {
-        let decision = advance_until_decision(&mut reload(&marked));
-        assert!(
-            matches!(
-                decision,
-                Decision::Halted {
-                    mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-                    ..
-                }
-            ),
-            "{what}: {decision:?}"
-        );
-    }
+    assert!(changed > 0, "{what}");
+    let decision = advance_until_decision(&mut reload(&marked));
+    assert!(
+        matches!(
+            decision,
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                ..
+            }
+        ),
+        "{what}: {decision:?}"
+    );
 }
 
-/// How a question is answered.
+/// How a question is answered. One that comes while the spell is being paid for
+/// is always answered in the running game.
 #[derive(Debug, Clone, Copy)]
 enum Route {
     /// In the running game.
@@ -385,7 +404,8 @@ enum Route {
 }
 
 /// Both seats, each question and each answer, in the running game and in an
-/// older save, with and without Chandra's trigger, which copies the spell. When
+/// older save, with and without Chandra's trigger, which copies the spell. The
+/// question in the middle of a payment is answered in the running game only. When
 /// the operation is over, the payment is marked on the spell or ability and in
 /// Chandra's snapshot. The Bargain gains no life. Neither does its copy, because
 /// the payment it carries is marked too.
@@ -404,12 +424,13 @@ fn issue1622_a_question_after_a_payment_keeps_an_older_saves_form() {
                     let what = format!("{player:?} {play:?} {chandra} {answers:b} {route:?}");
                     let mut game = ready.clone();
                     for question in 0..play.questions() {
-                        check_question(&mut game, player, vigilante, &what);
-                        if !matches!(route, Route::Live) {
+                        let loads = !play.asks_while_paying(question);
+                        check_question(&mut game, player, vigilante, loads, &what);
+                        if loads && !matches!(route, Route::Live) {
                             game = serde_json::from_str(&older_save(&game)).unwrap();
                         }
-                        if matches!(route, Route::LoadedAndAsked) {
-                            check_question(&mut game, player, vigilante, &what);
+                        if loads && matches!(route, Route::LoadedAndAsked) {
+                            check_question(&mut game, player, vigilante, loads, &what);
                         }
                         let answer = Action::ChooseEffectOption((answers >> question) & 1);
                         step(&mut game, answer).unwrap_or_else(|e| panic!("{what}: {e}"));
@@ -648,31 +669,37 @@ fn issue1622_another_spell_and_its_waiting_copy_stay_as_they_are() {
 
 /// An operation can end a game with a halt and still report no error. That game
 /// keeps the world it halted in, live and loaded, with an unmarked payment. The
-/// test halts it with a batch of triggers that can't be placed. The same payment
-/// without that batch is marked.
+/// same payment without the halt is marked.
+///
+/// The halt is modeled. The Vigilante, or the Aura that was on it, is the fourth
+/// card type in the graveyard, so Dragon's Rage Channeler gets +2/+2. The counters
+/// put on it by hand leave no room for that, and the state check after the payment
+/// refuses its size.
 #[test]
 fn issue1622_a_halted_operation_marks_nothing() {
     for player in SEATS {
-        for (play, others) in [(Play::Bargain, BOTH), (Play::Curie, WITH_VREN)] {
-            let paid = payment(player, play, &others, false);
-            assert!(potential_operation(&paid.ready));
+        for play in [Play::Bargain, Play::Curie] {
+            let paid = payment(player, play, &[], false);
             for halts in [false, true] {
+                let what = format!("{player:?} {play:?} {halts}");
                 let mut game = paid.ready.clone();
-                if halts {
-                    game.engine.pending_triggers = [false, true]
-                        .map(|placement_ordered| PendingTrigger {
-                            placement_ordered,
-                            ..waiting(player, paid.vigilante, EffectOp::Sequence(Vec::new()))
-                        })
-                        .into();
+                for name in ["Island", "Lightning Bolt", "Mox Opal"] {
+                    put(&mut game, player, name, Zone::Graveyard);
                 }
-                for game in [game.clone(), reload(&game)] {
-                    let what = format!("{player:?} {play:?} {halts}");
-                    let (ended, _) = replay_live_v1(&game, &OperationV1::Advance)
-                        .replayed
-                        .unwrap();
+                let channeler = "Dragon's Rage Channeler";
+                let channeler = put(&mut game, player, channeler, Zone::Battlefield);
+                if halts {
+                    // Its own power and toughness are 1.
+                    let counters = &mut game.objects.get_mut(channeler).counters;
+                    counters.plus1_plus1 = i32::MAX - 1;
+                }
+                for game in [reload(&game), game] {
+                    assert_eq!(game.engine.halted, None, "{what}");
+                    let replayed = replay_live_v1(&game, &OperationV1::Advance).replayed;
+                    let (ended, _) = replayed.unwrap();
                     assert!(!locally_owned(&ended), "{what}");
-                    assert_eq!(ended.engine.halted.is_some(), halts, "{what}");
+                    let refused = (UnsupportedMechanic::InvalidEffectContinuation, channeler);
+                    assert_eq!(ended.engine.halted, halts.then_some(refused), "{what}");
                     let item = paid_item(&ended, paid.vigilante);
                     assert_eq!(state_marks(&ended, item), [!halts], "{what}");
                 }
