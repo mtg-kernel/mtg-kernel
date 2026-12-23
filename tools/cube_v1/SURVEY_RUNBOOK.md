@@ -122,14 +122,17 @@ The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY
 
 | `run` prints | What to do |
 |---|---|
+| `finished` | Nothing |
 | `error` | Nothing. The round has failed, but its other runs are still played, to find more errors |
-| `stopped by STOP` | Somebody made the file `STOP` in `$C`. Remove it when its reason is over, and call `run` again. The run starts again from its beginning |
-| `broken off`, `waits for its cause` | Find out what ended the program. If it was something outside, such as a power failure or a full disk, call `run` again with `--cause RUN "WHAT IT WAS"`. If nobody knows, use `--unclear RUN`, and it counts as an error |
-| `an error was found but not written down` | Make room on the disk and call `run` again. The run counts as an error. If `run` waits for its cause all the same, use `--unclear RUN` |
+| `waits for its cause` | The run did not finish. Find out what ended the program. If it was something outside, such as a STOP, a power failure or a full disk, call `run` again with `--cause RUN "WHAT IT WAS"`. The run then starts again from its beginning. If nobody knows, use `--unclear RUN`, and it counts as an error |
+| `waits for the end of the STOP` | The file `STOP` is in `$C`. Remove it when its reason is over, and call `run` again |
+| `broken off` and a reason | The script itself could not go on, for example because the disk is full. Remove the reason and call `run` again. It then prints `error` or `waits for its cause` |
 
-If a round cannot go on, `judge` with `--unfinished` closes it as it is. If that was round 9 or 10, or if round 10 failed, nothing more of its purpose is prepared or played, and the owner has to decide. No command repeats a run that finished. The only files that a command deletes are the digests of a start that broke off.
+**To stop a round,** make a file with the name `STOP` in `$C`. The running program ends at once, and its run then waits for its cause like any other.
 
-**An error:** `errors.jsonl` in the folder of the run says what was found. Open it only to repair the error. No row, number or deck of a real round goes into an issue, a test or a pull request.
+If a round cannot go on, `judge` with `--unfinished` closes it as it is. No other round is prepared or played before that. If it was round 9 or 10, or if round 10 failed, nothing more of its purpose is prepared or played at all, and the owner has to decide. No command repeats a run that finished. The only files that a command deletes are the digests of a start that did not finish, and the empty file `clean` at the first error.
+
+**An error:** `errors.jsonl` in the folder of the run says what was found. If there is no such file, or if a row is cut off, the script could not write it down. Open it only to repair the error. No row, number or deck of a real round goes into an issue, a test or a pull request.
 
 **The worker count:** play the same plan with other values of `workers`, each in a folder of its own, while nothing else runs on the machine. Take the count with the smallest `seconds` in `round-1/main-00/end.json`. For this, one run should take some minutes, so raise `final_count` if needed.
 

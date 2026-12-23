@@ -722,7 +722,8 @@ fn issue1342_survey_rehearsal_tools_name_the_real_entries() {
     ];
     // Its approvals, and the words that begin the program's lines.
     let mut script = inputs::CRASH_CHECK_APPROVALS.to_vec();
-    script.extend([crash_check::PIPES, "cube-crash-check: "]);
+    let differ = "cube-crash-check: the given files differ: ";
+    script.extend([crash_check::PIPES, differ]);
     script.extend(["begin", "ledger", "stop", "game"]);
     let script: Vec<String> = script.iter().map(|name| format!("\"{name}")).collect();
     for (file, names) in [

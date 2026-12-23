@@ -1035,6 +1035,15 @@ pub(super) fn start(program: &Program<'_>, path: &Path, sha256: &str) -> Result<
             difference = Some(format!("{file}: given digest {given}, own {own}"));
         }
     }
+    let compared = || match &difference {
+        Some(difference) => Err(format!("the given files differ: {difference}")),
+        None => Ok(()),
+    };
+    // The start script of a crash check learns of a difference only from the
+    // program's last line. That line must not depend on room for a file.
+    if deal.purpose.is_crash_check() {
+        compared()?;
+    }
     folder.write(
         "start_checks.json",
         &json!({
@@ -1046,9 +1055,7 @@ pub(super) fn start(program: &Program<'_>, path: &Path, sha256: &str) -> Result<
             "difference": difference,
         }),
     )?;
-    if let Some(difference) = difference {
-        return Err(format!("the given files differ: {difference}"));
-    }
+    compared()?;
     // A repeat checks the whole deal and plays only its first game.
     if permit.phase == Phase::Repeat {
         games.truncate(1);
@@ -2162,7 +2169,7 @@ mod tests {
     fn issue1342_survey_inputs_name_the_first_difference_and_play_nothing() {
         let base = flat_v9_policy();
         let program = program(&base, &no_game);
-        let kit = Kit::made_up(&base, 1000, 4);
+        let mut kit = Kit::made_up(&base, 1000, 4);
         let decks = decode("decks.jsonl", &kit.files["decks.jsonl"]);
         let mut reversed = decks[1]["episode"]["registered"][0]["mainboard"].clone();
         reversed.as_array_mut().unwrap().reverse();
@@ -2252,6 +2259,15 @@ mod tests {
             assert!(difference.starts_with(says), "{difference}");
             assert_eq!(refused, format!("the given files differ: {difference}"));
         }
+
+        // A crash check says it before it writes the file.
+        kit.deal["purpose"] = json!("crash_check_rehearsal");
+        give_pipes(&program, 1);
+        let case = kit.write(&*in_both(0, "0/sideboard", &json!([5])));
+        let refused = execute(&program, &case.permit, &case.sha256).unwrap_err();
+        let says = "the given files differ: decks[0].episode.registered[0].sideboard[0]: ";
+        assert!(refused.starts_with(says), "{refused}");
+        assert_eq!(names_in(&case.run), ["started.json"]);
     }
 
     #[test]

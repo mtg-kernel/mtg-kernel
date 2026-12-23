@@ -293,13 +293,17 @@ A `crash_check` plays games on the real card list before a survey, only to find 
 | `stop ROW` | If the game has a stop row |
 | `game ROW` | Last |
 
-`ROW` has the bytes that a survey writes into its files. The variable `MTG_CUBE_CRASH_CHECK` holds the paths of the pipes, joined like those in `PATH`. A crash check is refused if there is not one pipe for each worker, and any other run if there is a pipe at all. A file, a terminal or the null device is no pipe, and no pipe may stand for two workers. If a run with this variable fails, the program does not panic: its last line is `cube-crash-check: ` and the reason, and it exits with 1.
+`ROW` has the bytes that a survey writes into its files. The variable `MTG_CUBE_CRASH_CHECK` holds the paths of the pipes, joined like those in `PATH`. A crash check is refused if there is not one pipe for each worker, and any other run if there is a pipe at all. A file, a terminal or the null device is no pipe, and no pipe may stand for two workers. If a run with this variable fails, the program does not panic: its last line is `cube-crash-check: ` and the reason, and it exits with 1. If the given files differ from its own (section 6), this reason begins with `the given files differ: `, and the program ends before it writes `start_checks.json`.
 
-**The script** has one process at the end of each pipe. This process keeps the rows of one game in memory and checks them with the reader's own functions: the rows of a game (section 8.1), against the deck row of the rebuild, and what makes a run void (section 8.2). Then it throws them away. The first line that does not fit is an error, and the process reads no further: an unknown line, a row outside a game, a second `begin` inside one, or a game that is not in the deal. If the program ends inside a game, that alone is no error. But if the stop row of this game is there, it is still checked for what makes a run void.
+**The script** has one process at the end of each pipe. This process keeps the rows of one game in memory and checks them with the reader's own functions: the rows of a game (section 8.1), against the deck row of the rebuild, and what makes a run void (section 8.2). Then it throws them away. In a crash check `refusal_encoding`, `terminal_halted` and `terminal_limit` are `stop` and all other classes are `void`, whatever the rules file says. The first line that does not fit is an error, and the process reads no further: an unknown line, a row outside a game, a second `begin` inside one, anything but the game row after a stop row, or a game that is not in the deal. If the program ends inside a game, that alone is no error. But if the stop row of this game is there, it is still checked for what makes a run void.
 
 The script also reads all that the program prints, because in test builds the engine's own lines can name cards. The log keeps only the place of a panic, the message of an abort, the program's last line, and what the test harness prints before and after the test. The harness's line `test ... ok` is left out. It looks different if the engine printed something during a game, so it would show that a game stopped. Before the first game the script switches memory dumps off, and a small test crash shows that none is left. If the script ends, the program ends with it.
 
-**A round** has one deal for the comparison: 500 games, played as a `screen` with 1 worker and again with the round's worker count. Both must give the same digests, and the script compares them while the second run goes on. Then come the main deals of 2,500 games, each played once as a `final`. Let `B` be the first number of the crash check (section 3). In round `r` the comparison starts at `B + (r - 1) * 2^18`. The first main deal starts 2^17 numbers later, and each further one right after the one before it. The script starts at most 90,000 games in the rounds 1 to 8 together, at most 110,000 in round 9, and at most 110,000 in round 10. Every start counts in full, whatever became of it. A row of `PLAYS.jsonl` that nobody can read counts as 2,500 games. If round 10 failed, or if round 9 or 10 was judged before all its runs were over, the script prepares and plays nothing more of this purpose.
+**What the script is built for:** errors of the program, and one event from outside at a time. Such an event is a STOP, a restart, a power failure, a full disk or a signal. The files of a round come from `prepare`, and only the script writes into the round's folder. Two independent events in the same moment are outside of this, and so are files that somebody changed by hand and recorded anew. One thing can still be lost: an error that the script was just finding when the power failed. The repeat plays the same games again. Before a run is played again, a person names the cause why its start did not finish, and the receipt shows it.
+
+**A round** has one deal for the comparison: 500 games, played as a `screen` with 1 worker and again with the round's worker count. Both must give the same digests, and the script compares them while the second run goes on. Then come the main deals of 2,500 games, each played once as a `final`. Let `B` be the first number of the crash check (section 3). In round `r` the comparison starts at `B + (r - 1) * 2^18`. The first main deal starts 2^17 numbers later, and each further one right after the one before it. The script starts at most 90,000 games in the rounds 1 to 8 together, at most 110,000 in round 9, and at most 110,000 in round 10. Every start counts in full, whatever became of it. A row of `PLAYS.jsonl` that nobody can read counts as 2,500 games.
+
+Only one round is open at a time: while a round has no receipt, the script prepares and plays no other round in the same folder. If round 10 failed, or if round 9 or 10 was judged before all its runs were over, the script prepares and plays nothing more of this purpose.
 
 **The plan** of a round is written by hand, in any JSON layout. Schema `cube_survey_crash_plan/v1`:
 
@@ -310,7 +314,7 @@ The script also reads all that the program prints, because in test builds the en
 | `machine` | The computer's name, as Python's `platform.node()` gives it |
 | `workers` | 2 to 64 |
 | `mains` | The number of new main deals. Together with `again` 1 to 16 in the rounds 1 to 8, and exactly 38 in the rounds 9 and 10 |
-| `again` | Deals that failed in an earlier round, as `{round, deal}`. They keep their numbers. Empty in the rounds 9 and 10 |
+| `again` | The names of deals that failed in another round, each with the number of its first round in front, such as `r1-main-00`. They keep their numbers. Empty in the rounds 9 and 10 |
 | `source_commit`, `executable_sha256`, `policy` | As in a permit, and never null |
 | `inputs` | File references for `cube_list`, `gaps`, `removals`, `card_ids` and `reference_card_ids`. The last may be null. A path is relative to the plan's folder, or absolute |
 | `approvals` | The three rows that only a crash check has (section 2.5). A rehearsal may have others or none |
@@ -326,7 +330,7 @@ For a `crash_check` the script knows the digests of the approvals, of `approval_
 | `PLAYS.jsonl` | One row for each start, written right before its folder: `{purpose, round, run, games, permit_sha256, utc}`. A run must have as many folders as rows. If only the newest folder is missing, the next `run` makes it, and that start broke off |
 | `STOP` | Made by a person. The running program is ended at once, and nothing starts while the file is there |
 | `LOCK` | Keeps out a second script |
-| `round-N/ROUND-N.json`, schema `cube_survey_crash_round/v1` | All that is fixed before the first game: values of the plan, `rules_sha256`, and `runs` with the digests of each deal and permit. It is refused if a run of the round is missing or does not fit its permit |
+| `round-N/ROUND-N.json`, schema `cube_survey_crash_round/v1` | All that is fixed before the first game: from the plan `purpose`, `round`, `machine`, `workers`, `mains`, `again`, `source_commit`, `executable_sha256`, `approvals` and `rehearsal`, then `rules_sha256`, and `runs` with the numbers of each run and the digests of its deal and permit. The numbers follow from the plan's values. The script works them out again each time and refuses the file if they differ, or if a run does not fit its permit |
 | `round-N/RUN.permit.json` | A permit. The files that it names are in the same folder |
 | `round-N/RUN/` | The newest start of a run. Older ones are renamed `RUN.1`, `RUN.2` and so on |
 | `round-N/RECEIPT-N.json`, schema `cube_survey_crash_receipt/v1` | The judgement. `result` is `passed`, `failed` or `unfinished`, and `errors` counts each code. `failed_rounds` has the rounds that had failed before. It names no game and no card |
@@ -335,28 +339,28 @@ Each start has these files beside `run`, `run.log` and `run.exit.json`:
 
 | File | Content |
 |---|---|
+| `clean` | Empty, and there before the program starts. It means that no error was found so far. The script removes it before it writes the first error row. A start without it has an error, also if no row says which |
 | `errors.jsonl` | One error row for each error, written as soon as it is found |
-| `errors.complete` | Empty, and there before the program starts. The script removes it if an error row cannot be written. A start without it counts as an error |
 | `digests.jsonl` | Only for a finished run: `{index, games, sha256}`. If the script could not write `end.json`, the next `run` removes it |
-| `end.json`, schema `cube_survey_crash_end/v1` | `end`: `finished`, `stop` or `broken_off`. `files`: the digest of each file of this start. `running`: the games that had begun and not ended, but none after `stop`. `seconds`, or null if the script did not live to the end |
-| `cause.json`, schema `cube_survey_crash_cause/v1` | `cause`: why a run did not finish. It is `STOP`, a text by a person, or null if nobody knows. Null is an error |
+| `end.json`, schema `cube_survey_crash_end/v1` | `end`: `finished` if the program wrote `finished.json` and its exit code was 0. `stop` if the script ended it because of a STOP, or did not start it any more. Else `broken_off`. `files`: the digest of each file of this start. `running`: the games that had begun and not ended, but none after `stop`. `seconds`, or null if no program was started or the script did not live to the end |
+| `cause.json`, schema `cube_survey_crash_cause/v1` | `cause`: why a run did not finish, also after a STOP. A person gives this text to `run`. It is null if nobody knows, and that is an error. The script never decides it by itself |
 
 A game's digest is over its game row or, if it stopped, over its game row and its stop row, joined by 0x0A. `digests.jsonl` has a row for each game of a `screen`. For a `final` it has one for every 500 games, over their digests as text, joined by 0x0A.
 
-**An error row** is `{index, reasons, stop, nameless}`. `index` is null if the error belongs to no game. `reasons` has rows of `{code, detail}`. `stop` is the whole stop row if the rules call the game's class `void`, else null. `nameless` is null, except after `cards_incomplete`: there it is the place and the `id` of the first reference without a name, if there is one. The codes are the reader's (section 8.3) and these:
+**An error row** is `{index, reasons, stop, nameless}`. `index` is null if the error belongs to no game. `reasons` has rows of `{code, detail}`. `stop` is the whole stop row if the game's class is `void`, else null. `nameless` is null, except after `cards_incomplete`: there it is the place and the `id` of the first reference without a name, if there is one. The codes are the reader's (section 8.3) and these:
 
 | Code | Meaning |
 |---|---|
-| `check_failed` | The check of a game broke off, or a whole process that checks games. Of an exception `detail` has only the kind and the place in the tools |
-| `missing`, `twice`, `foreign` | A finished run lacks a game, a game came twice, or a game is not in the deal |
-| `unreadable` | The program handed over an unknown line or one in the wrong place, or the last line of a finished run is cut off |
+| `check_failed` | The check of a game broke off, or a whole process that checks games did, or it said something that the script does not know. Of an exception `detail` has only the kind and the place in the tools |
+| `missing`, `twice`, `foreign` | A run that wrote `finished.json` lacks a game, a game came twice, or a game is not in the deal |
+| `unreadable` | The program handed over an unknown line or one in the wrong place, or the last line of a run that wrote `finished.json` is cut off |
 | `digests_differ` | The two runs of the comparison have different digests for this game |
 | `panicked` | The program's output has the words `panicked at`, also if the program caught the panic |
 | `abort`, `crash` | The output has the message of an abort. A signal such as SIGSEGV ended the program |
-| `difference` | `start_checks.json` names one |
+| `difference` | The program's last line says that the given files differ |
 | `standstill`, `too_long` | No game began or ended for 30 minutes, or the run took more than 3 hours. The script then ends the program and the checks |
-| `damaged` | The files of a finished run do not fit its permit |
-| `broken_off`, `cut`, `not_written` | Only in the receipt. A run broke off and nobody knows why. A row of `errors.jsonl` is not whole. An error row could not be written |
+| `damaged` | The files of a run that wrote `finished.json` do not fit its permit |
+| `broken_off`, `not_written` | Only in the receipt. A run did not finish and nobody knows why. An error was found, but its row is not whole or not there |
 
 ## 7. The rows
 

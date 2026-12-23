@@ -16,13 +16,12 @@ The program hands over the rows of its games through one pipe for each worker. A
 script at the other end lets the survey's reader check them, and throws them away.
 
 Exit codes: 0 if no error was found, 1 if there is one, 2 if the command was refused, 3 if the round
-has to wait: for the end of a STOP, or for the cause of a run that broke off.
+has to wait: for the end of a STOP, or for the cause of a run that did not finish.
 """
 
 import argparse
 import contextlib
 import ctypes
-import json
 import os
 import platform
 import re
@@ -31,10 +30,11 @@ import shutil
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
-import uuid
 from collections import Counter
+from itertools import groupby
 from pathlib import Path
 
 HERE = Path(__file__).resolve()
@@ -51,10 +51,11 @@ else:
 PIPES = "MTG_CUBE_CRASH_CHECK"
 # What the program writes, besides `finished.json`.
 PAYLOAD = ["start_checks.json", "started.json", "timing.json"]
-# What a stopped game may be without an error. Every other class is void.
-STOPS = ("refusal_encoding", "terminal_halted", "terminal_limit")
-# An empty file in the folder of each start. A start without it has an error that could not be written.
-COMPLETE = "errors.complete"
+# The rules of the crash check fix how a game may stop without an error. Every other class is void.
+CLASSES = {kind: "stop" if kind in ("refusal_encoding", "terminal_halted", "terminal_limit") else "void"
+           for kind in reader.STAGES}
+# An empty file in the folder of each start: no error so far. The first error takes it away, and it never comes back.
+CLEAN = "clean"
 
 # What a real crash check has to name: its approvals besides the hand profile, the signature of its rules, and the
 # survey's own lists. These leave a pool of so many cards.
@@ -86,29 +87,21 @@ CRASHES = ("SIGABRT", "SIGBUS", "SIGFPE", "SIGILL", "SIGSEGV")
 # In seconds.
 STANDSTILL = 30 * 60
 LONGEST = 3 * 60 * 60
-TICK = 1.0
+TICK = 0.1
 
 
-def sync(path):
-    """Waits until the disk has a file, or the names in a folder. Not on Windows, where no game is played."""
+def sync():
+    """Waits until the disk has everything, also what other programs wrote. Not on Windows, where no game is played."""
     if os.name == "posix":
-        file = os.open(path, os.O_RDONLY)
-        try:
-            os.fsync(file)
-        finally:
-            os.close(file)
+        os.sync()
 
 
 def save(path, data):
-    """Writes a new file. It has its name only when the disk has all of it, so the next call never finds half a file."""
+    """Writes a new file. It has its name only when the disk has all of it, and all that was written before."""
     part = path.with_name(f".{path.name}")
-    part.unlink(missing_ok=True)  # From a call that broke off here.
-    with c.output_stream(part) as file:
-        file.write(data)
-        file.flush()
-        os.fsync(file.fileno())
+    part.write_bytes(data)
+    sync()
     part.rename(path)
-    sync(path.parent)
 
 
 def append(path, row):
@@ -116,8 +109,15 @@ def append(path, row):
     with path.open("ab") as file:
         file.write((b"\n" if file.tell() else b"") + c.encode(row))
         file.flush()
-        os.fsync(file.fileno())
-    sync(path.parent)
+        os.fsync(file.fileno())  # Unlike `sync`, this fails if the disk does not take the row.
+
+
+def row_of(line):
+    """A row, or None if nobody can read it."""
+    try:
+        return c.parse(line)
+    except c.Refusal:
+        return None
 
 
 def rows_of(path):
@@ -126,13 +126,7 @@ def rows_of(path):
         return []
     with c.input_stream(path) as file:
         raw = file.read()
-    rows = []
-    for line in raw.split(b"\n") if raw else ():
-        try:
-            rows.append(c.parse(line))
-        except c.Refusal:
-            rows.append(None)
-    return rows
+    return [row_of(line) for line in raw.split(b"\n")] if raw else []
 
 
 def place_of(error):
@@ -144,32 +138,61 @@ def place_of(error):
 
 # ---- Before a round ----
 
+# What the plan of a round and its file have in common.
+FIXED = "purpose round machine workers mains again source_commit executable_sha256 approvals rehearsal"
 
-def crews(deal, workers):
-    """The name, the phase and the workers of each run of a deal. Only a comparison is played twice."""
-    if deal.endswith("compare"):
-        return [(f"{deal}-one", "screen", 1), (f"{deal}-all", "screen", workers)]
-    return [(deal, "final", workers)]
+
+def sizes_of(obj):
+    """The first number and the sizes for the deals of a round. Only a rehearsal has its own."""
+    if obj["purpose"] == "crash_check":
+        c.check(obj["rehearsal"] is None, "format", "a crash check has fixed sizes")
+        return REAL
+    c.keys(obj["rehearsal"], " ".join(REAL))
+    return obj["rehearsal"]
+
+
+def deal_of(name, number, sizes):
+    """The phase, the first number and the size of a deal in the round with this number."""
+    # A deal that is played again has its first round in its name, such as `r1-main-03`.
+    old, main = re.fullmatch(r"(?:r([1-9])-)?(?:compare|main-(\d\d))", name).groups()
+    first = sizes["first"] + (int(old or number) - 1) * ROUND_NUMBERS
+    if main is None:
+        return "screen", first, sizes["screen_count"]
+    return "final", first + MAIN_NUMBERS + int(main) * sizes["final_count"], sizes["final_count"]
+
+
+def runs_of(obj):
+    """All runs of a round. They follow from the values that its plan and its file have in common."""
+    mains, again, sizes = c.number(obj["mains"]), c.array(obj["again"]), sizes_of(obj)
+    if obj["round"] < 9:
+        c.check(1 <= mains + len(again) <= 16, "count", "a round has 1 to 16 deals besides its comparison")
+    else:
+        c.check(mains == 38 and not again, "count", "rounds 9 and 10 have 38 new deals")
+    c.check(c.number(sizes["screen_count"], 1) <= MAIN_NUMBERS
+            and mains * c.number(sizes["final_count"], 1) <= MAIN_NUMBERS, "count", "numbers of another round")
+    deals = ["compare", *(f"main-{main:02}" for main in range(mains)), *again]
+    c.check(len(set(deals)) == len(deals), "mismatch", "a deal was named twice")
+    runs = []
+    for deal in deals:
+        phase, first, count = deal_of(deal, obj["round"], sizes)
+        # Only a comparison is played twice.
+        crews = [("", obj["workers"])] if phase == "final" else [("-one", 1), ("-all", obj["workers"])]
+        runs += [dict(name=deal + crew, deal=deal, phase=phase, first=first, count=count, workers=workers)
+                 for crew, workers in crews]
+    return runs
 
 
 def read_round(folder, number, sha256):
-    """The folder and the file of a round. Refuses a file that does not have all the deals and runs of a round."""
+    """The folder and the file of a round. Refuses a file whose runs do not follow from its other values."""
     place = folder / f"round-{number}"
     obj = c.read(place / f"ROUND-{number}.json", sha256)
-    c.keys(obj, "purpose round machine workers source_commit executable_sha256 approvals rules_sha256 runs",
-           "crash_round")
+    c.keys(obj, f"{FIXED} rules_sha256 runs", "crash_round")
     c.check(obj["round"] == number, "mismatch", "another round")
-    for run in c.array(obj["runs"]):
-        c.keys(run, "name deal phase first count workers deal_sha256 permit_sha256")
-    deals = [*dict.fromkeys(run["deal"] for run in obj["runs"])]
-    if number < 9:
-        whole = 2 <= len(deals) <= 17
-    else:
-        whole = deals[1:] == [f"main-{main:02}" for main in range(38)]
-    c.check(deals[:1] == ["compare"] and whole, "count", "these are not the deals of a round")
-    c.check([(run["deal"], run["name"], run["phase"], run["workers"]) for run in obj["runs"]]
-            == [(deal, *crew) for deal in deals for crew in crews(deal, obj["workers"])],
-            "count", "a run is missing, or it is there twice")
+    bare = [{key: run[key] for key in run if key not in ("deal_sha256", "permit_sha256")} for run in obj["runs"]]
+    c.check(bare == runs_of(obj), "mismatch", "these are not the runs of the round")
+    # Both runs of a comparison play the same deal, and no two deals are the same.
+    pairs = {(run["deal"], run["deal_sha256"]) for run in obj["runs"]}
+    c.check(all(len(set(side)) == len(pairs) for side in zip(*pairs)), "mismatch", "not one digest for each deal")
     return place, obj
 
 
@@ -180,26 +203,25 @@ def receipts(folder, purpose):
     return {receipt["round"]: receipt for receipt in found if receipt["purpose"] == purpose}
 
 
-def check_last_rounds(judged):
-    """Refuses everything more if round 9 or 10 ended before all its games were played, or if round 10 failed."""
-    for number, receipt in judged.items():
-        over = (number > 8 and receipt["due"]) or (number == 10 and receipt["result"] == "failed")
-        c.check(not over, "owner", f"after this end of round {number} only the owner can decide what is played")
+def check_others(folder, number, judged):
+    """Refuses while another round is open, and everything more after an end that only the owner can judge."""
+    for other in range(1, 11):
+        place = folder / f"round-{other}"
+        if other != number and os.path.lexists(place):
+            c.check(os.path.lexists(place / f"RECEIPT-{other}.json"), "open", f"{place.name} is not judged yet")
+    for other, receipt in judged.items():
+        # Round 9 or 10 ended before all its games were played, or round 10 failed.
+        over = (other > 8 and receipt["due"]) or (other == 10 and receipt["result"] == "failed")
+        c.check(not over, "owner", f"after this end of round {other} only the owner can decide what is played")
 
 
 def check_plan(plan):
-    """Returns the sizes of the deals."""
-    c.keys(plan, "purpose round machine workers mains again source_commit executable_sha256 policy inputs "
-           "approvals approval_sha256 rehearsal", "crash_plan")
+    c.keys(plan, f"{FIXED} policy inputs approval_sha256", "crash_plan")
     c.check(plan["purpose"] in c.CRASH_CHECKS, "mismatch", "purpose")
     real = plan["purpose"] == "crash_check"
     c.text(plan["machine"])
+    c.number(plan["round"], 1, 10)
     c.number(plan["workers"], 2, 64)
-    mains, again = c.number(plan["mains"]), len(c.array(plan["again"]))
-    if c.number(plan["round"], 1, 10) < 9:
-        c.check(1 <= mains + again <= 16, "count", "a round has 1 to 16 deals besides its comparison")
-    else:
-        c.check(mains == 38 and not again, "count", "rounds 9 and 10 have 38 new deals")
     c.hex_digits(plan["source_commit"], 40)
     c.hex_digits(plan["executable_sha256"])
     c.keys(plan["inputs"], " ".join(c.INPUTS))
@@ -207,66 +229,38 @@ def check_plan(plan):
     if real:
         c.check({row["name"]: row["sha256"] for row in plan["approvals"]} == APPROVALS, "digest", "approvals")
         c.check(plan["approval_sha256"] == SIGNATURE, "digest", "approval_sha256")
-        c.check(plan["rehearsal"] is None, "format", "a crash check has fixed sizes")
-        return REAL
-    sizes = plan["rehearsal"]
-    c.keys(sizes, " ".join(REAL))
-    c.check(c.number(sizes["screen_count"], 1) <= MAIN_NUMBERS
-            and mains * c.number(sizes["final_count"], 1) <= MAIN_NUMBERS, "count", "numbers of another round")
-    return sizes
-
-
-def deals_of(folder, plan, sizes, judged):
-    """The name, the phase and the first number of each deal."""
-    start = sizes["first"] + (plan["round"] - 1) * ROUND_NUMBERS
-    deals = [("compare", "screen", start)]
-    for main in range(plan["mains"]):
-        deals.append((f"main-{main:02}", "final", start + MAIN_NUMBERS + main * sizes["final_count"]))
-    # Deals that failed in another round. They keep their numbers and the name of their first round.
-    for item in plan["again"]:
-        c.keys(item, "round deal")
-        number, name = c.number(item["round"], 1, 9), item["deal"]
-        c.check(number in judged and name in judged[number]["failed"], "mismatch",
-                f"{name} did not fail in round {number}")
-        _, old = read_round(folder, number, judged[number]["round_sha256"])
-        run = next(run for run in old["runs"] if run["deal"] == name)
-        c.check(run["count"] == sizes[f"{run['phase']}_count"], "count", f"{name} had another size")
-        deals.append((name if name.startswith("r") else f"r{number}-{name}", run["phase"], run["first"]))
-    c.check(len({name for name, _, _ in deals}) == len(deals), "mismatch", "a deal was named twice")
-    return deals
 
 
 def prepare(folder, plan_path):
     """Makes the files of a round. Returns the digest of the round's file."""
     plan = c.read(plan_path, existing=True)
-    sizes = check_plan(plan)
+    check_plan(plan)
     number, judged = plan["round"], receipts(folder, plan["purpose"])
-    check_last_rounds(judged)
+    check_others(folder, number, judged)
     if number == 10:
         c.check(9 in judged and judged[9]["result"] == "failed", "mismatch", "round 9 did not fail")
         for key in ("source_commit", "executable_sha256"):
             c.check(plan[key] != judged[9][key], "mismatch", f"round 9 had the same {key}")
-    deals = deals_of(folder, plan, sizes, judged)
+    failed = [f"r{other}-{name}" for other, receipt in judged.items() for name in receipt["failed"]]
+    for name in c.array(plan["again"]):
+        c.check(name in failed, "mismatch", f"{name} did not fail in another round")
     out = folder / f"round-{number}"
     c.check(not os.path.lexists(out), "file_set", f"{out.name} exists")
-    stage = folder / f".round-{uuid.uuid4().hex}"
-    stage.mkdir()
-    try:
-        sha256 = write_round(stage, plan, sizes, deals, plan_path.parent)
+    with tempfile.TemporaryDirectory(dir=folder, prefix=".") as parent:
+        stage = Path(parent) / out.name
+        stage.mkdir()
+        sha256 = write_round(stage, plan, plan_path.parent)
+        sync()
         stage.rename(out)
-    except BaseException:
-        shutil.rmtree(stage)
-        raise
-    sync(folder)
     return sha256
 
 
-def write_round(stage, plan, sizes, deals, plan_folder):
+def write_round(stage, plan, plan_folder):
     def write(name, data):
-        save(stage / name, data)
+        (stage / name).write_bytes(data)
         return dict(path=name, sha256=c.digest(data))
 
-    real = plan["purpose"] == "crash_check"
+    runs, sizes, real = runs_of(plan), sizes_of(plan), plan["purpose"] == "crash_check"
     (stage / "inputs").mkdir()
     inputs = dict.fromkeys(c.INPUTS)
     for name, ref in plan["inputs"].items():
@@ -280,8 +274,7 @@ def write_round(stage, plan, sizes, deals, plan_folder):
         inputs[name] = write(f"inputs/{name}.json", data)
 
     rules = dict(schema="cube_survey_rules/v1", status="signed" if real else "draft",
-                 approval_sha256=plan["approval_sha256"],
-                 classes={kind: "stop" if kind in STOPS else "void" for kind in reader.STAGES},
+                 approval_sha256=plan["approval_sha256"], classes=CLASSES,
                  name_fields=[*reader.FIELDS], name_phases=["screen", "final"],
                  screen_workers=[1, plan["workers"]], repeats=0,
                  screen_count=sizes["screen_count"], final_count=sizes["final_count"])
@@ -291,29 +284,27 @@ def write_round(stage, plan, sizes, deals, plan_folder):
     approvals = sorted(plan["approvals"] + profile, key=lambda row: row["name"])
     c.approvals(approvals, False)
 
-    runs = []
-    for name, phase, first in deals:
-        count = sizes[f"{phase}_count"]
-        deal = dict(schema="cube_survey_deal/v1", purpose=plan["purpose"], first=first, count=count,
-                    approvals=plan["approvals"], **inputs, **{key: sizes[key] for key in c.LIMITS})
+    for name, crew in groupby(runs, key=lambda run: run["deal"]):
+        crew = [*crew]
+        deal = dict(schema="cube_survey_deal/v1", purpose=plan["purpose"], first=crew[0]["first"],
+                    count=crew[0]["count"], approvals=plan["approvals"], **inputs,
+                    **{key: sizes[key] for key in c.LIMITS})
         deal = write(f"{name}.deal.json", c.encode(deal))
         decks = f"{name}.decks"
         survey_rebuild.rebuild(stage / deal["path"], deal["sha256"], stage / decks, [])
         report = c.read(stage / decks / "rebuild.json")
         cards = len(c.read(stage / decks / "pool.json", report["pool_sha256"])["rows"])
         c.check(not real or cards == CARDS, "count", f"the pool has {cards} cards, not {CARDS}")
-        for run_name, _, workers in crews(name, plan["workers"]):
-            permit = dict(schema="cube_survey_permit/v1", phase=phase, workers=workers, deal=deal, rules=rules,
-                          pool=dict(path=f"{decks}/pool.json", sha256=report["pool_sha256"]),
+        for run in crew:
+            permit = dict(schema="cube_survey_permit/v1", phase=run["phase"], workers=run["workers"], deal=deal,
+                          rules=rules, pool=dict(path=f"{decks}/pool.json", sha256=report["pool_sha256"]),
                           decks=dict(path=f"{decks}/decks.jsonl", sha256=report["decks_sha256"]),
-                          approvals=approvals, out_dir=f"{run_name}/run",
+                          approvals=approvals, out_dir=f"{run['name']}/run",
                           **{key: plan[key] for key in ("source_commit", "executable_sha256", "policy")})
-            permit = write(f"{run_name}.permit.json", c.encode(permit))
-            runs.append(dict(name=run_name, deal=name, phase=phase, first=first, count=count,
-                             workers=workers, deal_sha256=deal["sha256"], permit_sha256=permit["sha256"]))
-    fixed = {key: plan[key] for key in ("purpose", "round", "machine", "workers", "source_commit",
-                                        "executable_sha256", "approvals")}
-    round_ = dict(schema="cube_survey_crash_round/v1", rules_sha256=rules["sha256"], runs=runs, **fixed)
+            permit = write(f"{run['name']}.permit.json", c.encode(permit))
+            run.update(deal_sha256=deal["sha256"], permit_sha256=permit["sha256"])
+    round_ = dict(schema="cube_survey_crash_round/v1", rules_sha256=rules["sha256"], runs=runs,
+                  **{key: plan[key] for key in FIXED.split()})
     return write(f"ROUND-{plan['round']}.json", c.encode(round_))["sha256"]
 
 
@@ -337,7 +328,7 @@ def nameless(stop):
     return None
 
 
-def check_game(index, rows, episode, deal, lookup, classes):
+def check_game(index, rows, episode, deal, lookup):
     """The error row of one game, or None if the survey's reader takes its rows and finds nothing void.
 
     Without a game row the game was broken off. Then only a stop row that came can show an error.
@@ -348,9 +339,8 @@ def check_game(index, rows, episode, deal, lookup, classes):
                                     for word in (b"game", b"stop", b"ledger"))
             (_, game), (_, stop) = reader.take_game(games, stops, index)
             reader.check_game(game, stop, episode, ledger, deal, lookup)
-            for left in (games, stops):
-                c.check(next(left, None) is None, "row_order", "extra row")
-        reasons = [reason for raw in rows[b"stop"] for reason in reader.void_reasons(c.parse(raw), classes)]
+            c.check(next(stops, None) is None, "row_order", "extra row")
+        reasons = [reason for raw in rows[b"stop"] for reason in reader.void_reasons(c.parse(raw), CLASSES)]
     except c.Refusal as error:
         reasons = [(error.code, str(error))]
     except Exception as error:
@@ -361,7 +351,7 @@ def check_game(index, rows, episode, deal, lookup, classes):
     void = first = None
     with contextlib.suppress(Exception):  # What is wrong with the row stands in the reasons.
         [stop] = map(c.parse, rows[b"stop"])
-        if classes[stop["class"]] == "void":
+        if CLASSES[stop["class"]] == "void":
             void = stop
         if any(code == "cards_incomplete" for code, _ in reasons):
             first = nameless(stop)
@@ -371,16 +361,15 @@ def check_game(index, rows, episode, deal, lookup, classes):
 def check_worker(permit_path, sha256, lines, say):
     """Checks the games of one worker. `lines` is what the program hands over, and `say` gets each message."""
     permit = c.read(permit_path, sha256)
-    paths = {key: c.reference(permit_path.parent, permit[key]) for key in ("deal", "decks", "rules")}
+    paths = {key: c.reference(permit_path.parent, permit[key]) for key in ("deal", "decks")}
     data = c.inputs(paths["deal"], permit["deal"]["sha256"], rebuild=True)
-    classes = c.read(paths["rules"], permit["rules"]["sha256"])["classes"]
     lookup = reader.card_names(data.ids)
     with c.input_stream(paths["decks"]) as file:
         episodes = [deck["episode"] for _, deck in reader.lines(file, permit["decks"]["sha256"])]
     say("ready")
 
     def check(episode=None):
-        if error := check_game(index, rows, episode, data.deal, lookup, classes):
+        if error := check_game(index, rows, episode, data.deal, lookup):
             say("error", error)
 
     index, rows, cut = None, {}, False
@@ -395,7 +384,7 @@ def check_worker(permit_path, sha256, lines, say):
             if index >= len(episodes):
                 say("error", error_row(index, [("foreign", "not a game of this deal")]))
                 break
-        elif word in rows:
+        elif word in rows and (word == b"game" or not rows[b"stop"]):  # Only the game row comes after a stop row.
             rows[word].append(row)
             if word == b"game":
                 check(episodes[index])
@@ -412,42 +401,36 @@ def check_worker(permit_path, sha256, lines, say):
 
 # ---- One start of the program ----
 
-ENTRY = re.escape(survey_launch.ENTRY)
 PLACE = re.compile(r"panicked at ([^\s:]+:\d+:\d+)")
 ABORT = re.compile(
     r"thread panicked while processing panic\. aborting\.|thread caused non-unwinding panic\. aborting\."
     r"|aborting due to panic at [^\s:]+:\d+:\d+|fatal runtime error: [ -~]+"
     r"|memory allocation of \d+ bytes failed|thread '[\w:<>-]*' (\(\d+\) )?has overflowed its stack"
 )
-LAST_LINE = re.compile("cube-crash-check: .*")
-# The harness prints `test ENTRY ... ok` too. But that line looks different if the engine printed one of its own before
-# the `ok`, so the log would show that a game stopped. The harness's last line says the same.
-HARNESS = re.compile(
-    rf"running \d+ tests?|failures:|    {ENTRY}"
+# The program's last line if it failed, and the harness's lines. Without `test ENTRY ... ok`: that line looks different
+# if the engine printed one of its own before the `ok`, so the log would show that a game stopped.
+KNOWN = re.compile(
+    rf"cube-crash-check: .*|running \d+ tests?|failures:|    {re.escape(survey_launch.ENTRY)}"
     r"|test result: \w+\. \d+ passed; \d+ failed; \d+ ignored; \d+ measured; \d+ filtered out; finished in [\d.]+s"
 )
 
 
 def make_start(own):
-    """Makes the folder of a start. It has its name only when both files are in it."""
+    """Makes the folder of a start. It has its name only with the mark in it."""
     part = own.with_name(f".{own.name}")
     shutil.rmtree(part, ignore_errors=True)  # From a call that broke off here.
     part.mkdir()
-    for name in ("errors.jsonl", COMPLETE):
-        save(part / name, b"")
+    (part / CLEAN).touch()
+    sync()
     part.rename(own)
-    sync(own.parent)
+    sync()
 
 
 def add_row(own, row):
-    try:
-        append(own / "errors.jsonl", row)
-    except OSError as error:
-        # The next call has to know that there was an error. Even on a full disk a file can be removed.
-        with contextlib.suppress(OSError):
-            (own / COMPLETE).unlink()
-            sync(own)
-        raise OSError(f"an error was found but not written down: {error}") from error
+    """Takes the mark away before it writes the row. So an error counts even if its row never reaches the disk."""
+    (own / CLEAN).unlink(missing_ok=True)
+    sync()
+    append(own / "errors.jsonl", row)
 
 
 def add_error(own, code, detail, index=None):
@@ -455,7 +438,7 @@ def add_error(own, code, detail, index=None):
 
 
 class Watch:
-    """What one start of the program shows, until the program and the processes at its pipes are silent."""
+    """What one start of the program shows, until the program and the processes at its pipes have ended."""
 
     def __init__(self, own, log, first):
         self.own, self.log = own, log
@@ -466,19 +449,19 @@ class Watch:
         self.started = self.last = time.monotonic()
 
     def hear_program(self, line):
-        """Keeps a line only if it is one of the known ones. The engine's own lines can name cards."""
-        text = line.decode("utf-8", "replace")
+        """Keeps a line only if it begins as one of the known ones. The engine's own lines can name cards."""
+        # The harness leaves its line open, so the next one can stand behind it.
+        text = line.decode("utf-8", "replace").removeprefix(f"test {survey_launch.ENTRY} ... ")
         if "panicked at" in text:
             place = PLACE.search(text)
-            place = place[1] if place else "an unknown place"
-            add_error(self.own, "panicked", place)
-            text = f"panicked at {place}"
-        elif found := ABORT.search(text):
+            text = f"panicked at {place[1] if place else 'an unknown place'}"
+            add_error(self.own, "panicked", text)
+        elif found := ABORT.match(text):
             text = found[0]
             add_error(self.own, "abort", text)
-        elif found := LAST_LINE.search(text):
-            text = found[0]
-        elif not HARNESS.fullmatch(text):
+        elif text.startswith("cube-crash-check: the given files differ: "):
+            add_error(self.own, "difference", "the program's last line names it")
+        elif not KNOWN.fullmatch(text):
             return
         try:
             self.log.write(text.encode() + b"\n")
@@ -487,25 +470,31 @@ class Watch:
             self.log_error = error
 
     def hear_checker(self, worker, line):
-        kind, *rest = json.loads(line)
-        if kind in ("begin", "end"):
-            self.last = time.monotonic()  # Nothing else shows that the run goes on.
-        if kind == "begin":
-            [index] = rest
-            if index in self.begun:
-                add_error(self.own, "twice", "the game was played twice", index)
-            self.begun.add(index)
-            self.running[worker] = index
-        elif kind == "end":
-            index, sha256 = rest
-            if self.first.get(index, sha256) != sha256:
-                add_error(self.own, "digests_differ", "the first run of the comparison had another digest", index)
-            self.digests[index] = sha256
-            del self.running[worker]
-        elif kind == "error":
-            add_row(self.own, rest[0])
-        else:
-            self.done[worker] = rest[0]
+        """Every message has to be a known one in its place, and none comes after `done`."""
+        match None if worker in self.done else row_of(line):
+            case ["begin", index] if worker not in self.running:
+                self.go_on()
+                if index in self.begun:
+                    add_error(self.own, "twice", "the game was played twice", index)
+                self.begun.add(index)
+                self.running[worker] = index
+            case ["end", index, sha256] if self.running.get(worker) == index:
+                self.go_on()
+                if self.first.get(index, sha256) != sha256:
+                    add_error(self.own, "digests_differ", "the first run of the comparison had another digest", index)
+                self.digests[index] = sha256
+                del self.running[worker]
+            case ["error", row]:
+                add_row(self.own, row)
+            case ["done", cut]:
+                self.done[worker] = cut
+            case _:
+                add_error(self.own, "check_failed", "an unknown message from a process that checks games")
+
+    def go_on(self):
+        """A game began or ended. Nothing else sets the clock of the standstill back."""
+        self.check_time()
+        self.last = time.monotonic()
 
     def check_time(self):
         """Whether one of the two time limits is over. Then the run has failed, whatever else ends it."""
@@ -519,14 +508,14 @@ class Watch:
                 add_error(self.own, code, detail)
         return self.late
 
-    def until_silent(self, program, checkers, stop):
-        """Hears all of them to their end. Ends the program on a STOP or without a log, and all after a time limit."""
-        look = self.started
+    def until_over(self, program, checkers, stop):
+        """Hears all of them until they have ended. Ends the program on a STOP or without a log, all on a time limit."""
+        processes = (program, *checkers)
         with selectors.DefaultSelector() as selector:
             hear = [self.hear_program, *(lambda line, n=n: self.hear_checker(n, line) for n in range(len(checkers)))]
-            for process, listener in zip((program, *checkers), hear, strict=True):
+            for process, listener in zip(processes, hear, strict=True):
                 selector.register(process.stdout, selectors.EVENT_READ, [b"", listener])
-            while selector.get_map():
+            while selector.get_map() or any(process.poll() is None for process in processes):
                 for key, _ in selector.select(TICK):
                     data = key.fileobj.read(1 << 16)
                     if not data:
@@ -536,17 +525,14 @@ class Watch:
                     *lines, key.data[0] = (key.data[0] + data).split(b"\n")
                     for line in lines:
                         key.data[1](line)
-                if time.monotonic() < look:
-                    continue
-                look = time.monotonic() + TICK
                 if self.check_time():
-                    for process in (program, *checkers):
+                    for process in processes:
                         process.kill()
                 elif program.poll() is None:
                     self.stopped |= os.path.lexists(stop)
                     if self.stopped or self.log_error:
                         program.kill()
-        self.check_time()  # The run can have ended since the last look.
+        self.check_time()  # They can have ended since the last look.
 
 
 def die_with_parent():
@@ -587,16 +573,16 @@ def find_damage(own, run, permit):
     return None
 
 
-def find_last_errors(own, run, permit, watch, code, finished, checkers):
-    """The errors that show only when all processes have ended."""
+def find_last_errors(own, run, permit, watch, code, checkers, over):
+    """The errors that show only when all processes have ended. `over`: the program says that it is finished."""
     for name in CRASHES:
         if code == -getattr(signal, name):
             add_error(own, "crash", name)
     for worker, checker in enumerate(checkers):
         # After a time limit this script ended them itself.
-        if (checker.wait() != 0 or worker not in watch.done) and not watch.late:
+        if (checker.returncode != 0 or worker not in watch.done) and not watch.late:
             add_error(own, "check_failed", "the process that checks the games broke off", watch.running.get(worker))
-    if finished:
+    if over:
         # A game that has no end is missing, unless it came twice or is foreign.
         if missing := sorted(set(range(run["count"])) - watch.digests.keys()):
             add_error(own, "missing", f"{len(missing)} games are missing, this is the first", missing[0])
@@ -623,32 +609,17 @@ def digests_in(own):
 
 
 def write_end(own, end, running=(), seconds=None):
-    """Closes a start: looks for a difference and writes its last file."""
+    """Closes a start with its last file. Only a finished one keeps its digests."""
     if end != "finished":
-        for name in ("digests.jsonl", ".digests.jsonl"):
-            (own / name).unlink(missing_ok=True)
-    try:
-        difference = json.loads(survey_launch.read_regular(own / "run/start_checks.json"))["difference"]
-    except (OSError, LookupError, TypeError, ValueError):
-        difference = None  # The program did not get that far.
-    if difference is not None:
-        add_error(own, "difference", "start_checks.json names it")
-    files = digests_of(own)
-    for name in files:
-        sync(own / name)  # A power failure must not leave less than the digests say.
-    save(own / "end.json", c.encode(dict(schema="cube_survey_crash_end/v1", end=end, files=files,
+        (own / "digests.jsonl").unlink(missing_ok=True)
+    save(own / "end.json", c.encode(dict(schema="cube_survey_crash_end/v1", end=end, files=digests_of(own),
                                          running=sorted(running), seconds=seconds)))
 
 
 def digests_of(own):
-    names = ["digests.jsonl", "errors.jsonl", COMPLETE, "run.exit.json", "run.log",
+    names = [CLEAN, "digests.jsonl", "errors.jsonl", "run.exit.json", "run.log",
              *(f"run/{name}" for name in (*PAYLOAD, "finished.json"))]
     return {name: survey_launch.file_sha256(own / name) for name in names if os.path.lexists(own / name)}
-
-
-def write_cause(own, cause):
-    """Why a run broke off. None if nobody knows, and then it is an error."""
-    save(own / "cause.json", c.encode(dict(schema="cube_survey_crash_cause/v1", cause=cause)))
 
 
 def check_limit(folder, round_, games):
@@ -667,15 +638,17 @@ def read_permit(place, round_, run):
     for key in ("deal", "pool", "decks", "rules"):
         named = c.reference(place, permit[key])
         c.check(survey_launch.file_sha256(named) == permit[key]["sha256"], "digest", named.name)
-    found = permit | c.read(c.reference(place, permit["deal"])) | dict(deal_sha256=permit["deal"]["sha256"])
-    for key in ("purpose", "phase", "first", "count", "workers", "source_commit", "executable_sha256", "deal_sha256"):
+    found = permit | c.read(c.reference(place, permit["deal"]))
+    found |= {f"{key}_sha256": permit[key]["sha256"] for key in ("deal", "rules")}
+    for key in ("purpose", "phase", "first", "count", "workers", "source_commit", "executable_sha256", "deal_sha256",
+                "rules_sha256"):
         c.check(found[key] == (round_ | run)[key], "mismatch", f"{run['name']} has another {key} in its permit")
     return path, permit
 
 
 def start(folder, place, round_, run, binary):
-    """Starts the program for one run and stays until its games are checked. After a STOP it does nothing."""
-    name, sha256 = run["name"], run["permit_sha256"]
+    """Starts the program for one run and stays until its games are checked. After a STOP it starts nothing."""
+    name, sha256, stop = run["name"], run["permit_sha256"], folder / "STOP"
     permit_path, permit = read_permit(place, round_, run)
     check_limit(folder, round_, run["count"])
     own = place / name
@@ -692,17 +665,19 @@ def start(folder, place, round_, run, binary):
         for checker in checkers:
             c.check(checker.stdout.readline() == b'["ready"]\n', "format", "the reader cannot check this deal")
 
-        if os.path.lexists(folder / "STOP"):
+        if os.path.lexists(stop):
             return
         if os.path.lexists(own):
             own.rename(place / f"{name}.{len(starts_of(place, name))}")
-            sync(place)
+            sync()
         append(folder / "PLAYS.jsonl", dict(purpose=round_["purpose"], round=round_["round"], run=name,
                                             games=run["count"], permit_sha256=sha256,
                                             utc=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())))
         make_start(own)
         run_folder, log, environment = survey_launch.open_run(binary, permit_path, sha256)
         stack.enter_context(log)
+        if os.path.lexists(stop):  # The digest of the program took a while.
+            return write_end(own, "stop")
         pipes = [checker.stdin.fileno() for checker in checkers]
         environment[PIPES] = os.pathsep.join(f"/dev/fd/{pipe}" for pipe in pipes)
         watch = Watch(own, log, first)
@@ -710,35 +685,32 @@ def start(folder, place, round_, run, binary):
                          stderr=subprocess.STDOUT, env=environment, pass_fds=pipes)
         for checker in checkers:
             checker.stdin.close()  # So that only the program holds the pipe open.
-        watch.until_silent(program, checkers, folder / "STOP")
-        code = program.wait()
-        finished = code == 0 and survey_launch.is_finished(run_folder)
+        watch.until_over(program, checkers, stop)
+        code, over = program.returncode, survey_launch.is_finished(run_folder)
         # Errors come first. On a full disk everything after them can fail, even the end of the log.
-        find_last_errors(own, run, permit, watch, code, finished, checkers)
+        find_last_errors(own, run, permit, watch, code, checkers, over)
         if watch.log_error:
             raise watch.log_error
     survey_launch.write_exit(run_folder, sha256, code)
-    if finished:
-        save(own / "digests.jsonl", b"\n".join(map(c.encode, digest_rows(run["phase"], watch.digests))))
     # A program that had already ended by itself was not ended by the STOP.
-    stopped = watch.stopped and code == -signal.SIGKILL
-    write_end(own, "finished" if finished else "stop" if stopped else "broken_off",
-              () if stopped else watch.running.values(), int(time.monotonic() - watch.started))
-    if stopped:
-        write_cause(own, "STOP")
+    end = "finished" if over and code == 0 else "stop" if watch.stopped and code == -signal.SIGKILL else "broken_off"
+    if end == "finished":
+        (own / "digests.jsonl").write_bytes(b"\n".join(map(c.encode, digest_rows(run["phase"], watch.digests))))
+    write_end(own, end, () if end == "stop" else watch.running.values(), int(time.monotonic() - watch.started))
 
 
 # ---- A round ----
 
 
 def codes_of(own):
+    """The codes of a start's errors. Without its mark it has one, also if no row says which."""
     codes = [reason["code"] for row in rows_of(own / "errors.jsonl")
-             for reason in (row["reasons"] if row else [dict(code="cut")])]
-    return codes if os.path.lexists(own / COMPLETE) else [*codes, "not_written"]
+             for reason in (row["reasons"] if row else [dict(code="not_written")])]
+    return codes or ([] if os.path.lexists(own / CLEAN) else ["not_written"])
 
 
 def outcome(own):
-    """What the last start of a run came to: `finished`, `error`, `broken_off`, or `again` if the run is due."""
+    """What the last start of a run came to: `finished`, `error`, `broken_off` until it has a cause, or `again`."""
     if not os.path.lexists(own):
         return "again"
     if codes_of(own):
@@ -803,10 +775,9 @@ def run_round(folder, place, round_, binary, cause):
     c.check(round_["purpose"] != "crash_check" or not hosted, "mismatch", "never on a hosted machine")
     c.check(platform.node() == round_["machine"], "mismatch", "the round names another machine")
     c.check(survey_launch.file_sha256(binary) == round_["executable_sha256"], "digest", "program")
-    check_last_rounds(receipts(folder, round_["purpose"]))
-    names = [run["name"] for run in round_["runs"]]
+    check_others(folder, round_["round"], receipts(folder, round_["purpose"]))
     charged = Counter(row["run"] for row in plays_of(folder, round_))
-    for name in names:
+    for name in [run["name"] for run in round_["runs"]]:
         own = place / name
         # This script ended between the row of a start and its folder.
         if not os.path.lexists(own) and len(starts_of(place, name)) + 1 == charged[name]:
@@ -817,21 +788,20 @@ def run_round(folder, place, round_, binary, cause):
             write_end(own, "broken_off")
     if cause:
         name, text = cause
-        c.check(name in names and outcome(place / name) == "broken_off", "mismatch", f"{name} did not break off")
-        write_cause(place / name, text)
+        c.check(outcome(place / name) == "broken_off", "mismatch", f"{name} waits for no cause")
+        c.check(text is None or text.strip(), "format", "a cause without a text")
+        save(place / name / "cause.json", c.encode(dict(schema="cube_survey_crash_cause/v1", cause=text)))
     forbid_dumps()
 
     def report(name, state):
         print(f"round {round_['round']}, {name}: {state}", flush=True)
 
+    waits = dict(again="waits for the end of the STOP", broken_off="waits for its cause")
     errors = False
     for run in round_["runs"]:
         name, own = run["name"], place / run["name"]
         state = outcome(own)
-        if state == "again":
-            if os.path.lexists(folder / "STOP"):
-                report(name, "waits for the end of the STOP")
-                return 3
+        if state == "again" and not os.path.lexists(folder / "STOP"):
             report(name, "running")
             try:
                 start(folder, place, round_, run, binary)
@@ -840,11 +810,8 @@ def run_round(folder, place, round_, binary, cause):
                 report(name, f"broken off, {error}")
                 return 3
             state = outcome(own)
-            report(name, dict(again="stopped by STOP", broken_off="broken off").get(state, state))
-        if state == "again":
-            return 3
-        if state == "broken_off":
-            report(name, "waits for its cause")
+        report(name, waits.get(state, state))
+        if state in waits:
             return 3
         errors |= state == "error"
     return int(errors)

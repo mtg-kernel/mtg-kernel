@@ -41,6 +41,11 @@ def change(name, **changes):
     write(name, json.loads((run / name).read_bytes()) | changes)
 
 
+def fail(text):
+    say(f"cube-crash-check: {text}")
+    sys.exit(1)
+
+
 def begin_run(difference=None):
     """The program's first two files. The test harness leaves its line open while the games are played."""
     say(f"\nrunning 1 test\ntest {ENTRY} ... ", end="")
@@ -49,9 +54,11 @@ def begin_run(difference=None):
         schema="cube_survey_started/v1", permit_sha256=os.environ["CUBE_SURVEY_V2_PERMIT_SHA256"],
         executable_sha256=permit["executable_sha256"], policy=permit["policy"],
         kernel_carddb_hash=load(permit["pool"])["kernel_carddb_hash"], inputs={}))
+    if difference:
+        fail(f"the given files differ: {difference}")
     write("start_checks.json", dict(
         schema="cube_survey_start_checks/v1", pool=load(permit["pool"]), pool_sha256=permit["pool"]["sha256"],
-        decks_sha256=permit["decks"]["sha256"], games=count, difference=difference))
+        decks_sha256=permit["decks"]["sha256"], games=count, difference=None))
 
 
 def finish(**changes):
@@ -97,6 +104,14 @@ def play_all(kinds=()):
     begin_run()
     for index in range(count):
         play(index, dict(kinds).get(index, "natural"))
+
+
+def close_all():
+    """Closes everything that the script can hear."""
+    for pipe in pipes:
+        pipe.close()
+    os.close(1)
+    os.close(2)
 
 
 def wait():

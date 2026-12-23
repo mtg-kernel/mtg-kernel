@@ -588,7 +588,7 @@ def void_reasons(stop, classes):
     sources = (stop[field].get("source") for field in ("last_applied", "last_sourced"))
     if not stop["cards_complete"] or any(src and src["name"] is None for src in sources):
         yield "cards_incomplete", f"index {stop['index']}"
-    if stop["last_applied"] == UNKNOWN:
+    if UNKNOWN in (stop["last_applied"], stop["last_sourced"]):
         yield "last_unknown", f"index {stop['index']}"
 
 
