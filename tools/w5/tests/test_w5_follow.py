@@ -8,6 +8,7 @@ import json
 import os
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -33,10 +34,10 @@ def follow_plan(node, follow=True, segment_updates=4, c_wall=600.0, label=None):
     return chains.make_plan(jwrite(node.t / f'inputs-{label or "follow"}.json', inputs))[1]
 
 
-def remove(tmp):
+def remove(tmp, seconds=30):
     """Deletes a node's folder. A virtual environment's python.exe on Windows starts the real interpreter as a child.
     That child can hold trainer.err for a moment after the driver has killed the trainer and seen it end."""
-    deadline = time.monotonic() + 30
+    deadline = time.monotonic() + seconds
     while True:
         try:
             return tmp.cleanup()
@@ -44,6 +45,29 @@ def remove(tmp):
             if time.monotonic() > deadline:
                 raise
             time.sleep(0.05)
+
+
+class Remove(unittest.TestCase):
+    @unittest.skipUnless(os.name == 'nt', 'only Windows refuses to delete an open file')
+    def test_a_log_released_late_is_deleted_and_one_still_held_is_an_error(self):
+        tmp = tempfile.TemporaryDirectory()
+        log = open(Path(tmp.name) / 'trainer.err', 'wb')
+        self.addCleanup(log.close)
+        with self.assertRaises(PermissionError):
+            remove(tmp, seconds=0.3)
+        self.assertTrue(Path(log.name).exists())
+        late = threading.Timer(0.3, log.close)
+        late.start()
+        self.addCleanup(late.join)
+        remove(tmp)
+        self.assertFalse(Path(tmp.name).exists())
+
+    def test_another_error_is_not_retried(self):
+        tmp = mock.Mock()
+        tmp.cleanup.side_effect = OSError('disk error')
+        with self.assertRaisesRegex(OSError, 'disk error'):
+            remove(tmp)
+        self.assertEqual(tmp.cleanup.call_count, 1)
 
 
 class FollowPlan(unittest.TestCase):
