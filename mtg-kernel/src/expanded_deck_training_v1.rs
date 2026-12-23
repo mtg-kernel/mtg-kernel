@@ -113,6 +113,8 @@ pub mod cube_d9_collector_v1;
 mod cube_m3_dev_panel_v1;
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_t13_panel_v1;
+#[cfg(feature = "eternal-fixtures")]
+mod m3_halt_charge_v1;
 mod m3_progress_v1;
 mod phase1_parallel_collection;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
@@ -4218,6 +4220,10 @@ struct CollectionEpisodeOptionsV1<'a> {
     accepted_policy_step: Option<&'a mut dyn FnMut(u64)>,
     /// M3 observes completed physical decisions on both seats.
     physical_progress: Option<&'a mut m3_progress_v1::ActiveAttempt>,
+    /// Where the source and seat of the last action submitted are kept for the
+    /// ledger row of an ordinary halt. Needs `typed_refusals`.
+    #[cfg(feature = "eternal-fixtures")]
+    last_submission: Option<&'a std::cell::Cell<m3_halt_charge_v1::SubmittedV1>>,
     /// D9 (`cube_d9_collector_v1`): the pod runner's play accounting and the
     /// attempt's own sampler streams. None keeps every prior behavior.
     play: Option<&'a mut dyn CollectionPlayHookV1>,
@@ -4260,6 +4266,8 @@ fn collect_episode_hooked_with_options_v1(
         #[cfg(feature = "eternal-fixtures")]
         mut accepted_policy_step,
         mut physical_progress,
+        #[cfg(feature = "eternal-fixtures")]
+        last_submission,
         mut play,
     } = options;
     let configs = episode.configurations()?;
@@ -4489,6 +4497,10 @@ fn collect_episode_hooked_with_options_v1(
                     record.actor,
                     || session.current_action_source_card_v1(selected),
                 );
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(last) = last_submission {
+                    last.set(last_action);
+                }
                 if let Some(play) = play.as_deref_mut() {
                     play.submitted_v1(&session, &d, selected);
                 }
@@ -4641,6 +4653,11 @@ struct NonNaturalLedgerEntryV1 {
     error_text: String,
     /// `RlSessionTerminalV1::policy_step_count` at the terminal.
     step: u64,
+    /// Whom the halt is charged to, in by-name runs with
+    /// `encoder_refusal_voids` only.
+    #[cfg(feature = "eternal-fixtures")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    charge: Option<m3_halt_charge_v1::HaltChargeV1>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4753,6 +4770,8 @@ pub(crate) fn ledgered_retry_seed_overrides_v1(
             entry.seed == expected_seed,
             "non-natural ledger seed does not re-derive from the schedule",
         )?;
+        #[cfg(feature = "eternal-fixtures")]
+        m3_halt_charge_v1::check(entry.charge.as_ref(), false)?;
         *failed += 1;
         ensure(
             *failed < NON_NATURAL_RETRY_LIMIT,
@@ -4942,6 +4961,8 @@ fn collect_episode_tolerant_with_options_v1(
                     terminal_reason: terminal.terminal_reason,
                     error_text: NON_NATURAL_ERROR_TEXT_V1.to_string(),
                     step: terminal.policy_step_count,
+                    #[cfg(feature = "eternal-fixtures")]
+                    charge: None,
                 });
                 if attempt == NON_NATURAL_RETRY_LIMIT {
                     return Err((NON_NATURAL_ERROR_TEXT_V1.to_string(), ledger));
@@ -5004,6 +5025,8 @@ fn collect_slot_voiding_v1(
     for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
         let mut active =
             m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
+        #[cfg(feature = "eternal-fixtures")]
+        let last_submission = std::cell::Cell::new(None);
         let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             encoder_refusal_voids_v1::panic_if_injected_v1(attempt_episode.seed);
             collect_episode_hooked_with_options_v1(
@@ -5016,6 +5039,8 @@ fn collect_slot_voiding_v1(
                     omit_opponent_tensors,
                     typed_refusals: true,
                     physical_progress: active.as_mut(),
+                    #[cfg(feature = "eternal-fixtures")]
+                    last_submission: Some(&last_submission),
                     ..Default::default()
                 },
             )
@@ -5065,6 +5090,13 @@ fn collect_slot_voiding_v1(
                     terminal_reason: terminal.terminal_reason,
                     error_text: NON_NATURAL_ERROR_TEXT_V1.to_string(),
                     step: terminal.policy_step_count,
+                    #[cfg(feature = "eternal-fixtures")]
+                    charge: episode.hand_knowledge_by_name_v2.then(|| {
+                        m3_halt_charge_v1::HaltChargeV1::new(
+                            last_submission.get(),
+                            terminal.physical_decision_count,
+                        )
+                    }),
                 });
                 if last {
                     out.result = fail(
@@ -13612,6 +13644,8 @@ pub(crate) mod tests {
             terminal_reason: "test".into(),
             error_text: NON_NATURAL_ERROR_TEXT_V1.into(),
             step: 1,
+            #[cfg(feature = "eternal-fixtures")]
+            charge: None,
         }
     }
 

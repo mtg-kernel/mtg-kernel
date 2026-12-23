@@ -637,6 +637,8 @@ fn verify_retry_seed_overrides_v1(
                 && entry.starting_player == episode.starting_player,
             "non-natural ledger entry does not match the scheduled episode",
         )?;
+        #[cfg(feature = "eternal-fixtures")]
+        m3_halt_charge_v1::check(entry.charge.as_ref(), episode.hand_knowledge_by_name_v2)?;
         ensure(
             attempts
                 .insert((entry.slot, entry.attempt), entry.seed)

@@ -228,6 +228,8 @@ fn halt_at_v1(slot: usize) -> NonNaturalLedgerEntryV1 {
         terminal_reason: "halted".into(),
         error_text: NON_NATURAL_ERROR_TEXT_V1.into(),
         step: 1,
+        #[cfg(feature = "eternal-fixtures")]
+        charge: None,
     }
 }
 
@@ -1225,6 +1227,61 @@ fn write_halt_ledger_v1(
         },
         count,
     )
+}
+
+/// A by-name run charges every halt to an action. A row without that is an
+/// error there, and a row with it is one everywhere else.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn ledgers_name_a_charged_action_exactly_in_by_name_runs() {
+    use m3_halt_charge_v1::HaltChargeV1;
+    let fixture = fixture_v1("t15-charge", 2_026_122_390, 2);
+    let mut by_name = fixture.episodes.clone();
+    for episode in &mut by_name {
+        episode.hand_knowledge_by_name_v2 = true;
+    }
+    let mut plain = halt_at_v1(1);
+    let episode = &fixture.episodes[1];
+    plain.episode_id = episode.id.clone();
+    plain.seed = episode.seed;
+    plain.starting_player = episode.starting_player;
+    plain.decks = episode.selected.each_ref().map(|deck| deck.label.clone());
+    let mut charged = plain.clone();
+    charged.charge = Some(HaltChargeV1::new(Some((None, 1)), 4));
+    let mut invalid = plain.clone();
+    invalid.charge = Some(HaltChargeV1::new(Some((None, 2)), 4));
+    let kinds = both_kinds_v1().config.eligible_kinds;
+    let (voids, _) = write_void_ledger_v1(&fixture, "no-voids", Vec::new());
+    let second = derived_retry_seed_v1(&episode.id, episode.seed, 1);
+    for (name, entry, in_by_name, elsewhere) in [
+        ("plain", plain, false, true),
+        ("charged", charged, true, false),
+        ("invalid", invalid, false, false),
+    ] {
+        let ledger = NonNaturalLedgerV1 {
+            schema: NON_NATURAL_LEDGER_SCHEMA_V1.into(),
+            entries: vec![entry],
+        };
+        let (halts, _) = write_halt_ledger_v1(&fixture, name, ledger);
+        let with_voids = |episodes: &[ExpandedEpisodeV1]| {
+            voided_retry_seed_overrides_v1(&voids, 0, Some(&halts), &kinds, episodes)
+        };
+        let expected = |accepted: bool| accepted.then(|| vec![None, Some(second)]);
+        assert_eq!(with_voids(&by_name).ok(), expected(in_by_name), "{name}");
+        assert_eq!(
+            with_voids(&fixture.episodes).ok(),
+            expected(elsewhere),
+            "{name}"
+        );
+        // Without void rules no run charges its halts.
+        for episodes in [&by_name, &fixture.episodes] {
+            assert_eq!(
+                ledgered_retry_seed_overrides_v1(&halts, episodes).ok(),
+                expected(elsewhere),
+                "{name}"
+            );
+        }
+    }
 }
 
 #[test]
