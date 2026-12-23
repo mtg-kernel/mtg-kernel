@@ -551,8 +551,8 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 /// turns later. `Through` also answers every other choice, after it uses the
 /// card of the given name. `PassTurn` passes until the other player's first main
 /// phase. `Aim` chooses the card of the given name wherever a spell can be aimed
-/// at it, passes until the stack is empty, and goes on as `PassTurn`. Only
-/// Eternal builds have the cards for the last eight.
+/// at it, and otherwise plays as `PassTurn`. Only Eternal builds have the cards
+/// for the last eight.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -760,19 +760,24 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 },
                 _ => false,
             };
+            let player = session.game_state().active_player;
             for _ in 0..64 {
+                let state = session.game_state();
+                let there = state.active_player != player
+                    && state.step == crate::state::Step::Main1
+                    && state.stack.is_empty();
                 let menu = session
                     .diagnostic_current_action_semantics()
                     .unwrap_or_else(|| panic!("{at}: {:?}", session.current_response()));
                 let pass = menu.iter().position(|a| matches!(a, Semantic::Pass { .. }));
-                if pass.is_some() && session.game_state().stack.is_empty() {
-                    return play(session, Next::PassTurn, at);
+                if there && pass.is_some() {
+                    return;
                 }
                 let index = menu.iter().position(aimed).or(pass);
                 let index = index.unwrap_or(menu.len() - 1) as u32;
                 resume_with(session, index).unwrap_or_else(|error| panic!("{at}: {error}"));
             }
-            panic!("{at}: the stack never emptied");
+            panic!("{at}: the next turn never came");
         }
         Next::BoltToken => {
             let state = session.game_state();
@@ -804,9 +809,8 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
     }
 }
 
-/// What both players see after a step: the stack from the bottom up, and for
-/// each player the life total, the number of cards in the hand and the library,
-/// and the names on the battlefield and in the graveyard.
+/// What both players see after a step: the stack from the bottom up, each
+/// life total, and the names on each battlefield and in each graveyard.
 fn public_outcome(state: &GameState) -> Vec<Vec<String>> {
     let names = |ids: &[ObjectId]| -> Vec<String> {
         ids.iter()
@@ -817,13 +821,24 @@ fn public_outcome(state: &GameState) -> Vec<Vec<String>> {
     let stack: Vec<ObjectId> = state.stack.iter().map(|row| row.source).collect();
     let mut seen = vec![names(&stack)];
     for player in &state.players {
-        let cards = [player.hand.len(), player.library.len()];
-        seen.push(vec![player.life.to_string(), format!("{cards:?}")]);
+        seen.push(vec![player.life.to_string()]);
         for zone in [&player.battlefield, &player.graveyard] {
             let mut cards = names(zone);
             cards.sort_unstable();
             seen.push(cards);
         }
+    }
+    seen
+}
+
+/// [`public_outcome`], and after `Aim` also the size of each library. Those
+/// games stop where the player always has a land to play. Elsewhere a pass can
+/// be forced or not with the hidden cards, and a game may already draw again.
+fn outcome_after(next: Next, state: &GameState) -> Vec<Vec<String>> {
+    let mut seen = public_outcome(state);
+    if matches!(next, Next::Aim(_)) {
+        let cards = state.players.iter().map(|player| player.library.len());
+        seen.push(cards.map(|count| count.to_string()).collect());
     }
     seen
 }
@@ -888,7 +903,7 @@ pub(super) fn check_exports(
     let mut original =
         FastActorSessionV1::import_infoset_with_surface_v1(&template, native.clone(), 0, None);
     play(&mut original, next, label);
-    let expected = public_outcome(original.game_state());
+    let expected = outcome_after(next, original.game_state());
     #[cfg(feature = "eternal-fixtures")]
     let mut renumbered = [false; 2];
     for (mode, export) in EXPORT_MODES {
@@ -905,7 +920,7 @@ pub(super) fn check_exports(
             let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
             let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
             play(&mut imported, next, &at);
-            assert_eq!(public_outcome(imported.game_state()), expected, "{at}");
+            assert_eq!(outcome_after(next, imported.game_state()), expected, "{at}");
             if matches!(next, Next::Retarget | Next::Target) {
                 let mut altered = native.clone();
                 change_retarget(&mut altered);
@@ -968,7 +983,7 @@ pub(super) fn check_exports(
                     );
                     play(&mut session, next, &format!("{at}, B21 {seed}"));
                     assert_eq!(
-                        public_outcome(session.game_state()),
+                        outcome_after(next, session.game_state()),
                         expected,
                         "{at}, B21 {seed}"
                     );
@@ -2981,6 +2996,10 @@ mod row_hashes {
         let card = hand.filter(named).nth(which).unwrap();
         act(state, Action::CastSpell(card)).unwrap();
         let mut decision = advance_until_decision(state);
+        if matches!(decision, Decision::ChooseCastMode { .. }) {
+            act(state, Action::ChooseCastMode(engine::CastMode::Normal)).unwrap();
+            decision = advance_until_decision(state);
+        }
         if let Some(target) = target {
             act(state, Action::ChooseTarget(target)).unwrap();
             decision = advance_until_decision(state);
@@ -3876,7 +3895,12 @@ mod row_hashes {
             for change in [Change::Nothing, Change::Misdirection, Change::Commandeer] {
                 let (state, lists) = gone_target(me, "Remand", change);
                 let at = format!("{me:?}, {change:?}");
-                check_returned(&state, &lists, me.opponent(), &at, Next::Aim(BOLT));
+                check_views(&state, &lists, &at, Next::Aim(BOLT), &[me.opponent()]);
+                for (mode, export) in EXPORT_MODES {
+                    let (code, detail) = after_a_reveal(mode);
+                    let result = export(&token_input(&state, me, &lists));
+                    assert_export_refused(result, code, detail, &format!("{at}, {mode}"));
+                }
             }
         }
     }
