@@ -2,8 +2,12 @@ name: Compare two trainers
 
 # Third comparison: the profile is recorded with one half of the made-up cards
 # and the programs are timed with the other half. The halves share no card
-# (tools/ci/two_trainers_cards.json). The usual program and the recording
-# program come from the first run. The profile leaves out the functions with
+# (tools/ci/two_trainers_cards.json). All programs have the same source:
+# - portable: no compiler flags
+# - usual: x86-64-v3, from the first run
+# - guided: x86-64-v3 and the recorded profile
+# Portable is compared with each of the other two. The recording program also
+# comes from the first run. The profile leaves out the functions with
 # processor-specific number loops: a recording on a processor with AVX-512
 # counts their AVX2 versions as never used.
 
@@ -85,6 +89,45 @@ jobs:
           path: target/release/examples/cube_update_profile_inputs_v1
           if-no-files-found: error
           retention-days: 7
+
+      - name: Report the hosted Linux runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report
+
+  portable:
+    name: Build portable
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'speed-lead/two-trainers-probe-20261223'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Make the fixed folder of the probe
+        run: |
+          sudo mkdir /opt/probe
+          sudo chown "$USER" /opt/probe
+
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Add swap space for the heavy builds
+        uses: ./.github/actions/zram-swap
+
+      - name: Guard the hosted Linux runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Build the program
+        uses: ./.github/actions/build-trainer
+        with:
+          name: portable
+          copy: 1
+          commit: 245d84235aa6fc53dc6d0961a904b0f58110b731
+          flags: ""
+          lto: "on"
 
       - name: Report the hosted Linux runner's memory use
         if: always() && steps.memory_guard.outcome == 'success'
@@ -256,13 +299,14 @@ jobs:
           mode: report
 
   compare:
-    name: Compare on one machine (${{ matrix.copy }})
-    needs: [inputs, guided]
+    name: Compare portable and ${{ matrix.other }} (${{ matrix.copy }})
+    needs: [inputs, portable, guided]
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     strategy:
       fail-fast: false
       matrix:
+        other: [usual, guided]
         copy: [1, 2]
     steps:
       - name: Make the fixed folder of the probe
@@ -286,7 +330,14 @@ jobs:
           name: input-writer
           path: /opt/probe/writer
 
+      - name: Fetch the portable program
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: program-portable-1
+          path: /opt/probe/programs/program-portable-1
+
       - name: Fetch the usual program
+        if: matrix.other == 'usual'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: program-usual-1
@@ -294,7 +345,8 @@ jobs:
           run-id: ${{ env.FIRST_RUN }}
           github-token: ${{ github.token }}
 
-      - name: Fetch the new guided programs
+      - name: Fetch both guided programs
+        if: matrix.other == 'guided'
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           pattern: program-guided-*
@@ -322,14 +374,14 @@ jobs:
       - name: Run both programs in turns and compare their results
         timeout-minutes: 60
         run: |
-          python3 tools/ci/compare_two_trainers.py compare --pair "usual guided" \
+          python3 tools/ci/compare_two_trainers.py compare --pair "portable ${{ matrix.other }}" \
             --programs /opt/probe/programs --inputs /opt/probe/inputs --results results
 
       - name: Save only text reports
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: comparison-${{ matrix.copy }}-${{ github.run_attempt }}
+          name: comparison-portable-${{ matrix.other }}-${{ matrix.copy }}-${{ github.run_attempt }}
           path: results/*.txt
           if-no-files-found: error
           retention-days: 7

@@ -2,7 +2,25 @@
  "recording": {
   "first_number": 2026122400001,
   "updates": 12,
-  "left_out": {},
+  "left_out": {
+   "2026122400019": "V9 actor-visible encoding: ObservationContract",
+   "2026122400022": "V9 actor-visible encoding: ObservationContract",
+   "2026122400032": "Halted engine_halted:InvalidEffectContinuation:source:77",
+   "2026122400036": "V9 visible tensorization: InvalidActionRange",
+   "2026122400058": "V9 actor-visible encoding: ObservationContract",
+   "2026122400060": "V9 actor-visible encoding: ObservationContract",
+   "2026122400082": "V9 actor-visible encoding: ObservationContract",
+   "2026122400100": "V9 actor-visible encoding: Action(UnsupportedActionSemantic)",
+   "2026122400105": "V9 visible tensorization: InvalidActionRange",
+   "2026122400106": "V9 actor-visible encoding: ObservationContract",
+   "2026122400107": "V9 actor-visible encoding: ObservationContract",
+   "2026122400112": "V9 actor-visible encoding: ObservationContract",
+   "2026122400120": "V9 actor-visible encoding: ObservationContract",
+   "2026122400129": "V9 actor-visible encoding: ObservationContract",
+   "2026122400152": "V9 actor-visible encoding: ObservationContract",
+   "2026122400197": "V9 actor-visible encoding: ObservationContract",
+   "2026122400201": "V9 actor-visible encoding: ObservationContract"
+  },
   "cards": [
    "Abeyance",
    "Abjure",
@@ -278,7 +296,7 @@
  },
  "timing": {
   "first_number": 2026122500001,
-  "updates": 32,
+  "updates": 25,
   "left_out": {},
   "cards": [
    "Abandon Attachments",

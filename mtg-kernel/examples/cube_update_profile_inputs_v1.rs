@@ -201,10 +201,16 @@ fn fixed_decks() -> Result<[Value; 2], String> {
 }
 
 /// Two games of a pair use the same decks for the same players in swapped
-/// seats. The learner's deck alternates from pair to pair.
-fn game(number: usize, update: usize, game: usize, decks: &[Value; 2]) -> Value {
+/// seats. The learner's deck depends on the pair's own number, so leaving out
+/// a pair does not change any other game.
+fn game(
+    number: usize,
+    update: usize,
+    game: usize,
+    learner_deck: usize,
+    decks: &[Value; 2],
+) -> Value {
     let learner_seat = game % 2;
-    let learner_deck = game / 2 % 2;
     let seats = [0, 1].map(|seat| {
         let own = seat == learner_seat;
         decks[if own { learner_deck } else { 1 - learner_deck }].clone()
@@ -249,9 +255,10 @@ fn iterations(
             let mut games = Vec::new();
             for (pair, number) in numbers.by_ref().take(PAIRS).enumerate() {
                 let decks = decks(number)?;
-                games.extend(
-                    [0, 1].map(|side| game(number + side, update, 2 * pair + side, &decks)),
-                );
+                let learner_deck = (number - first_number) / 2 % 2;
+                games.extend([0, 1].map(|side| {
+                    game(number + side, update, 2 * pair + side, learner_deck, &decks)
+                }));
             }
             Ok(json!({"episodes": games}))
         })
