@@ -6247,6 +6247,9 @@ pub(crate) fn tamper_drake_saved_output_runtime_for_test(state: &mut GameState) 
     state.engine.linked_aura_operation_v1.runtime = Some(Box::new(runner));
 }
 
+#[cfg(all(test, feature = "popular-202612-fixtures"))]
+mod popular_payment_receipt_tests;
+
 mod genesis_current_slots_v69;
 pub(crate) use genesis_current_slots_v69::sample_genesis_checkpoint_v69;
 
