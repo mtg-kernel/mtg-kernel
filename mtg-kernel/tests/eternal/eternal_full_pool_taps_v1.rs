@@ -453,6 +453,23 @@ fn issue1683_a_second_creature_in_the_cost_adds_nothing() {
     }
 }
 
+/// An untapped Lotus Petal is no creature here, so a Cub adds nothing for it.
+/// It is left out only in a color that is full itself, as before.
+#[test]
+fn issue1683_an_untapped_lotus_petal_loses_only_a_full_color() {
+    for mut game in games() {
+        let petal = game.put("Lotus Petal");
+        for cub in [false, true] {
+            if cub {
+                game.put(CUB);
+            }
+            check_colors(&game, petal, &[], &each(&FIVE_COLORS, 0));
+            check_colors(&game, petal, &[(G, 254)], &each(&FIVE_COLORS, 0));
+            check_colors(&game, petal, &[(G, 255)], &each(&[W, U, B, R], 0));
+        }
+    }
+}
+
 /// Wild Growth counts only for the land it enchants. Another Island keeps its
 /// action.
 #[test]
