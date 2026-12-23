@@ -6942,6 +6942,43 @@ fn queued_triggers_v1(state: &GameState) -> impl Iterator<Item = &PendingTrigger
         )
 }
 
+/// The triggers of [`queued_triggers_v1`], to change. Both name the same places.
+fn queued_triggers_mut_v1(state: &mut GameState) -> impl Iterator<Item = &mut PendingTrigger> {
+    let deferred = state
+        .standard_v1
+        .as_mut()
+        .and_then(|standard| standard.resolution_play.as_mut())
+        .into_iter()
+        .flat_map(|parent| &mut parent.deferred_triggers);
+    let (dredge, garruk) = state
+        .eternal_v1
+        .as_mut()
+        .map(|eternal| {
+            (
+                &mut eternal.e7b.dredge_captures,
+                &mut eternal.c6c.garruk_pending,
+            )
+        })
+        .unzip();
+    state
+        .engine
+        .pending_triggers
+        .iter_mut()
+        .chain(deferred)
+        .chain(state.engine.waiting_placement_triggers.as_mut_slice())
+        .chain(state.legend_pending_v1.iter_mut().flatten())
+        .chain(
+            state
+                .pending_legend_rule_v1
+                .iter_mut()
+                .flat_map(|pending| pending.waiting_triggers_mut()),
+        )
+        .chain(state.wildwood_waiting_v1.iter_mut().flatten())
+        .chain(state.raid_waiting_v1.iter_mut().flatten())
+        .chain(dredge.into_iter().flatten())
+        .chain(garruk.into_iter().flatten())
+}
+
 /// The spells each player has cast this turn through the history record
 /// `through`: the `SpellCast` records after the last `UpkeepBegan` before
 /// it, by their controller (round 8, audit finding 9). Every turn starts at
@@ -44465,6 +44502,7 @@ fn finalize_owned_cast_in_scope(
         &[],
         &mut paid_cost_refs,
     );
+    HeldFaceDownPaymentsV1::hold(state, stack_item_id, &mut paid_cost_refs);
     let selected_target_spec = if cast_method == CastMethodV4::Omen {
         if let Some(adventure) = supported_adventure(def) {
             adventure.target_spec
@@ -45597,6 +45635,109 @@ impl FaceDownPayersV1 {
     }
 }
 
+/// The marked payments of one spell or ability, held back while an operation
+/// runs that a save may replay (`linked_aura_operation_v1`). A question in that
+/// operation is then saved as in an earlier version. The marks are written when
+/// the operation is over. Nothing reads them before: that takes a resolution,
+/// and both players pass first.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct HeldFaceDownPaymentsV1 {
+    stack_item_id: StackItemId,
+    /// The marked records, each by its object as the cost left it.
+    paid: Vec<ObjectLinkV4>,
+}
+
+impl HeldFaceDownPaymentsV1 {
+    /// Takes the marks off `paid_cost_refs`, which go to `stack_item_id`, and
+    /// holds them. Changes nothing if no such operation runs.
+    pub(crate) fn hold(
+        state: &mut GameState,
+        stack_item_id: StackItemId,
+        paid_cost_refs: &mut [PaidCostRefV4],
+    ) {
+        if !crate::linked_aura_operation_v1::locally_owned(state) {
+            return;
+        }
+        let mut paid = Vec::new();
+        for reference in paid_cost_refs {
+            if !std::mem::take(&mut reference.face_down_v1).is_empty() {
+                paid.push(ObjectLinkV4 {
+                    object: reference.object,
+                    zone_change_count: reference.zone_change_count,
+                });
+            }
+        }
+        if !paid.is_empty() {
+            let held = Self {
+                stack_item_id,
+                paid,
+            };
+            crate::linked_aura_operation_v1::hold_face_down_payments(state, held);
+        }
+    }
+
+    fn mark(&self, item: &mut StackItem) {
+        if item.v4.stack_item_id != self.stack_item_id {
+            return;
+        }
+        for reference in &mut item.v4.paid_cost_refs {
+            let marked = ObjectLinkV4 {
+                object: reference.object,
+                zone_change_count: reference.zone_change_count,
+            };
+            if self.paid.contains(&marked) {
+                reference.face_down_v1 = crate::state::FaceDownPaidV1(true);
+            }
+        }
+    }
+
+    /// A trigger that will copy the spell keeps it as it was cast.
+    /// `validate_copy_snapshot` compares that one with the spell on the stack.
+    fn mark_snapshots(&self, effect: &mut EffectOp) {
+        match effect {
+            EffectOp::CopySpellSnapshot { spell } => self.mark(spell),
+            EffectOp::Sequence(ops) => {
+                for op in ops {
+                    self.mark_snapshots(op);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// The operation is over, and `held` is what it held back. Marks those payments
+/// on the spell or ability itself, and on each waiting trigger's snapshot of
+/// that same spell, also in the menu that the operation ends with. Any other
+/// spell or ability stays as it is. One that has left the stack is skipped.
+pub(crate) fn mark_held_payments(
+    state: &mut GameState,
+    held: &[HeldFaceDownPaymentsV1],
+    menu: Option<&mut Decision>,
+) {
+    if held.is_empty() {
+        return;
+    }
+    let mut effects = Vec::new();
+    if let Some(Decision::OrderTriggers { pending, .. }) = menu {
+        effects.extend(pending.iter_mut().map(|trigger| &mut trigger.effect));
+    }
+    effects.extend(queued_triggers_mut_v1(state).map(|trigger| &mut trigger.effect));
+    for effect in effects {
+        for payments in held {
+            payments.mark_snapshots(effect);
+        }
+    }
+    for item in &mut state.stack {
+        for payments in held {
+            payments.mark(item);
+            if let Some(effect) = &mut item.inline_effect {
+                payments.mark_snapshots(effect);
+            }
+        }
+    }
+}
+
 /// Whether this effect, or any part of it, reads the mana value of a permanent
 /// that was sacrificed to pay for it.
 fn reads_paid_mana_value(op: &EffectOp) -> bool {
@@ -45888,6 +46029,7 @@ fn push_paid_activation_in_scope(
         .map_or(u16::from(x_value), |revealed| {
             u16::try_from(revealed.len()).expect("validated Martyr reveal count")
         });
+    HeldFaceDownPaymentsV1::hold(state, stack_item_id, &mut paid_cost_refs);
     state.stack.push(StackItem {
         kind: StackItemKind::ActivatedAbility,
         source: pending.source,
