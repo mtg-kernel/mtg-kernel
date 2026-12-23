@@ -24094,8 +24094,9 @@ fn remaining_cast_payment_is_payable(
 }
 
 /// What a cast announces and its stack row shows once the cast is paid for
-/// (601.2b). `begin_cast` leaves these values empty in the row. Targets have
-/// their own fields.
+/// (601.2b). `begin_cast` gives the row a staged cast method, normally `Normal`,
+/// and leaves the other values empty. The final method is still open then.
+/// Targets have their own fields.
 struct AnnouncedRowV1 {
     cast_method: CastMethodV4,
     mode_chosen: u8,

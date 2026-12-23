@@ -759,7 +759,9 @@ mod tests {
 
     /// Both kickers of Thornscape Battlemage, and a card that may be cast face
     /// down. No known payment of these two stops at a question, so this looks at
-    /// the announced casts themselves (#1837).
+    /// the announced casts themselves (#1837). `kicked` alone tells every paid
+    /// combination from the unpaid row, so this doesn't prove the comparison of
+    /// `battlemage_kickers_v1` by itself.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn issue1837_a_row_needs_every_kicker_and_the_right_face_to_be_shown() {
@@ -796,7 +798,8 @@ mod tests {
                 issue_and_step_for_test(&mut state, white_answer).unwrap();
                 assert_eq!(shown(&state), !red && !white, "{actor:?} {red} {white}");
             }
-            // The row is face down from the start and names no method yet.
+            // The row is face down from the start. It has a staged method, but
+            // the final one is still open.
             for mode in [CastMode::Normal, CastMode::Alternative] {
                 let mana = [(ManaColor::W, 2), (ManaColor::C, 4)];
                 let mut state = cast(actor, "Exalted Angel", &mana);
