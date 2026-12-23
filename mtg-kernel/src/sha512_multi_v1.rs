@@ -66,10 +66,10 @@
 //! each stream's schedule inside its round loop. Vector streams with
 //! `EOR3`/`XAR`, alone or mixed in, and a schedule of two blocks in vector
 //! lanes measured slower. Measured on one core of an Apple M3 Ultra, six
-//! counters, in ns per block per stream for 2, 8 and 160 blocks: `sha2` with
-//! its `asm` feature 70.1, 77.3, 77.8; without it 172, 178, 174; this path
-//! 52.4, 39.8, 35.5. `MTG_KERNEL_SHA512_FORCE_SCALAR` (any value) keeps
-//! `sha2`.
+//! counters, in ns per block per stream for 2, 8 and 160 blocks
+//! (`grouped_block_count_throughput_probe_v1`): `sha2` 174.0, 175.5, 173.9,
+//! with its `asm` feature 70.3, 76.4, 77.3; this path 52.4, 39.8, 35.5.
+//! `MTG_KERNEL_SHA512_FORCE_SCALAR` (any value) keeps `sha2`.
 
 use sha2::{Digest, Sha512};
 use std::ops::Range;
@@ -1614,7 +1614,7 @@ mod x86 {
 #[cfg(target_arch = "aarch64")]
 mod arm {
     use super::{
-        digest_bytes_v1, sha512_job_scalar_v1, Sha512CheckpointsV1, Sha512JobV1,
+        digest_bytes_v1, sha512_job_scalar_v1, Sha512CheckpointsV1, Sha512JobV1, INITIAL_STATE_V1,
         ROUND_CONSTANTS_V1, SHARED_GROUP_MAX_V1,
     };
     use std::arch::aarch64::*;
@@ -1722,7 +1722,13 @@ mod arm {
         let mut all_states = [[0u64; 8]; SHARED_GROUP_MAX_V1];
         let states = &mut all_states[..count];
         for (state, job) in states.iter_mut().zip(jobs) {
-            *state = job.start_state;
+            // Without checkpoints a job at block 0 is a whole message, and
+            // its start state is ignored, as in `scalar_job_v1`.
+            *state = if job.start_block == 0 && checkpoints.is_none() {
+                INITIAL_STATE_V1
+            } else {
+                job.start_state
+            };
         }
         let every = checkpoints.as_deref().map(|checkpoints| checkpoints.every);
         let mut blocks = [[0u8; 128]; SHARED_GROUP_MAX_V1];
@@ -2843,12 +2849,49 @@ mod tests {
         }
     }
 
-    /// On Apple silicon the ARM path must run (and pass its self check);
-    /// otherwise the tests above would only compare `sha2` with itself.
-    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    /// A start state given for block 0 counts only with checkpoints, exactly
+    /// as in the scalar path. (The x86 vector paths use it in both cases. No
+    /// caller resumes at block 0: every checkpoint lies after a block.)
+    #[cfg(target_arch = "aarch64")]
     #[test]
-    fn arm_path_runs_on_apple_silicon() {
-        if std::env::var_os("MTG_KERNEL_SHA512_FORCE_SCALAR").is_none() {
+    fn arm_path_treats_a_start_state_at_block_zero_like_sha2() {
+        let mut random = 0x0b10_c000_u64;
+        let body: Vec<u8> = (0..700).map(|_| next(&mut random) as u8).collect();
+        for len in [0, 90, 300, 700] {
+            for size in 1..=SHARED_GROUP_MAX_V1 {
+                let jobs: Vec<Sha512JobV1<'_>> = (0..size)
+                    .map(|counter| {
+                        let state: [u64; 8] = std::array::from_fn(|_| next(&mut random));
+                        Sha512JobV1::new(b"", counter as u32, &body[..len]).resumed(0, state)
+                    })
+                    .collect();
+                assert_group_matches_scalar(&jobs, &format!("len {len} size {size}"));
+                let hash = |mode| {
+                    let mut out = vec![[0u8; 64]; size];
+                    let mut checkpoints = Sha512CheckpointsV1 {
+                        every: 2,
+                        states: Vec::new(),
+                    };
+                    sha512_jobs_with_mode_v1(mode, &jobs, &mut out, Some(&mut checkpoints));
+                    (out, checkpoints.states)
+                };
+                assert!(
+                    hash(Sha512ModeV1::Avx2) == hash(Sha512ModeV1::Scalar),
+                    "len {len} size {size} with checkpoints"
+                );
+            }
+        }
+    }
+
+    /// The ARM path must run (and pass its self check) on Apple silicon, and
+    /// wherever `MTG_CI_REQUIRE_ARM_SHA512` is set. Otherwise the tests above
+    /// would only compare `sha2` with itself.
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn arm_path_runs_where_it_must() {
+        let apple = cfg!(target_os = "macos")
+            && std::env::var_os("MTG_KERNEL_SHA512_FORCE_SCALAR").is_none();
+        if apple || std::env::var_os("MTG_CI_REQUIRE_ARM_SHA512").is_some() {
             assert!(arm::available_v1());
         }
     }

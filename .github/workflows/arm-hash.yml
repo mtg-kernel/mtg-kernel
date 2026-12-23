@@ -8,12 +8,14 @@ on:
       - mtg-kernel/src/sha512_multi_v1.rs
       - tools/ci/arm-hash/**
       - .github/workflows/arm-hash.yml
+      - rust-toolchain.toml
   push:
     branches: [main]
     paths:
       - mtg-kernel/src/sha512_multi_v1.rs
       - tools/ci/arm-hash/**
       - .github/workflows/arm-hash.yml
+      - rust-toolchain.toml
 
 permissions:
   contents: read
@@ -38,11 +40,12 @@ jobs:
         run: |
           channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
           rustup toolchain install "$channel" --profile minimal --component clippy --no-self-update
-      - name: The machine has the SHA-512 instructions
-        run: grep -m1 -ow sha512 /proc/cpuinfo
       - name: Lint
         working-directory: tools/ci/arm-hash
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
+        # Fails on a machine without the instructions, where the tests would only compare sha2 with itself.
+        env:
+          MTG_CI_REQUIRE_ARM_SHA512: "1"
         working-directory: tools/ci/arm-hash
         run: cargo test --locked --release
