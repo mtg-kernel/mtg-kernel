@@ -10,7 +10,8 @@ use super::*;
 use crate::engine::{advance_until_decision, step, UnsupportedMechanic};
 use crate::ids::ObjectId;
 use crate::mana::ManaColor;
-use crate::policy_observation_v6::tests::put;
+use crate::policy_observation_v6::tests::{put, ready_state_for};
+use crate::rl::{ObservationV5, PlayerSeatV1, TargetRefV1};
 use crate::state::Step;
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
@@ -273,5 +274,234 @@ fn issue1837_a_changed_save_of_a_bargain_is_still_refused() {
         let at = receipt_at(&game, paid.bargain).unwrap();
         game.engine.event_history.remove(at);
         check_refused(&game, "the second question without the receipt");
+    }
+}
+
+fn is_step_limit(decision: &Decision) -> bool {
+    matches!(
+        decision,
+        Decision::Halted {
+            mechanic: UnsupportedMechanic::StepBoundExceeded,
+            ..
+        }
+    )
+}
+
+/// The step limit stops the replay behind this question for the running and the
+/// loaded game alike, when it is asked again and when it is answered. A view may
+/// show the spell only after a complete replay, so it stops there too.
+#[test]
+fn issue1837_the_step_limit_stops_a_loaded_bargain_like_a_running_one() {
+    use crate::step_bound_v1::with_bound_v1;
+
+    for player in SEATS {
+        let paid = payment(player, false);
+        let mut game = paid.ready.clone();
+        let asked = ask(&mut game, &paid, 0);
+        let answer = Action::ChooseEffectOption(1);
+        let mut answered = game.clone();
+        step(&mut answered, answer.clone()).unwrap();
+        // What a view asks about the spell's row first.
+        let shown = |state: &GameState| {
+            let row = state.stack.iter().find(|item| item.source == paid.bargain);
+            crate::engine::validated_stack_item_target_spec(row.unwrap(), state)
+        };
+
+        let [mut hidden, mut stopped] = [0; 2];
+        let mut seen = false;
+        for bound in 0.. {
+            let what = format!("{player:?} {bound}");
+            assert!(bound < 100_000, "{what}: the answer never fits");
+            let [running, loaded] =
+                [game.clone(), reload(&game)].map(|state| with_bound_v1(bound, || shown(&state)));
+            assert_eq!(running.is_ok(), loaded.is_ok(), "{what}");
+            if let Ok(spec) = running {
+                assert_eq!(spec, None, "{what}");
+                seen = true;
+            } else {
+                assert!(!seen, "{what}");
+                hidden += 1;
+            }
+
+            let [running, loaded] = [game.clone(), reload(&game)]
+                .map(|mut state| with_bound_v1(bound, || advance_until_decision(&mut state)));
+            let asks = running == asked;
+            assert!(asks || is_step_limit(&running), "{what}: {running:?}");
+            assert_eq!(asks, loaded == asked, "{what}");
+            assert!(asks || is_step_limit(&loaded), "{what}: {loaded:?}");
+            assert!(seen || !asks, "{what}");
+
+            let mut loaded = reload(&game);
+            with_bound_v1(bound, || step(&mut loaded, answer.clone())).unwrap();
+            let Some((mechanic, _)) = loaded.engine.halted.take() else {
+                assert!(asks, "{what}");
+                assert_eq!(text(&loaded), text(&answered), "{what}");
+                break;
+            };
+            assert_eq!(mechanic, UnsupportedMechanic::StepBoundExceeded, "{what}");
+            if !asks {
+                // No answer, and nothing more was paid.
+                assert_eq!(text(&loaded), text(&game), "{what}");
+                stopped += 1;
+            }
+        }
+        assert!(hidden > 0 && stopped > 0 && seen, "{player:?}");
+    }
+}
+
+/// `player` pays for the flashback of Cabal Therapy with the Elves. The opponent
+/// is its target and controls two Heads of the Hunt, so the payment asks which
+/// one exiles them.
+struct Therapy {
+    game: GameState,
+    opponent: PlayerId,
+    therapy: ObjectId,
+    elves: ObjectId,
+}
+
+fn therapy(player: PlayerId) -> Therapy {
+    let opponent = player.opponent();
+    let target = Target::Player(opponent);
+    let mut game = ready_state_for(player);
+    let elves = put(&mut game, player, "Llanowar Elves", Zone::Battlefield);
+    // A second creature, so the player has to choose.
+    put(&mut game, player, "Birds of Paradise", Zone::Battlefield);
+    for _ in 0..2 {
+        put(&mut game, opponent, "Head of the Hunt", Zone::Battlefield);
+    }
+    let therapy = put(&mut game, player, "Cabal Therapy", Zone::Graveyard);
+    act(&mut game, Action::CastSpell(therapy));
+    for _ in 0..4 {
+        let action = match advance_until_decision(&mut game) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&target));
+                Action::ChooseTarget(target)
+            }
+            Decision::ChooseCostTargets { .. } => Action::ChooseCostTarget(elves),
+            Decision::ChooseEffectOption {
+                player: asked,
+                option_count,
+                ..
+            } => {
+                assert_eq!((asked, option_count), (player, 2));
+                let (original, _) = pending_original_operation(&game).unwrap();
+                let cast = original.engine.pending_cast.as_ref().unwrap();
+                assert_eq!((cast.spell, cast.is_flashback), (therapy, true));
+                assert_eq!(cast.targets_chosen, vec![target]);
+                assert!(game.engine.pending_cast.is_none());
+                assert_eq!(receipt_at(&game, therapy), None);
+                let row = game.stack.last().unwrap();
+                assert_eq!(row.source, therapy);
+                assert!(row.targets.is_empty());
+                return Therapy {
+                    game,
+                    opponent,
+                    therapy,
+                    elves,
+                };
+            }
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        step(&mut game, action).unwrap();
+    }
+    panic!("the payment never asked");
+}
+
+/// A spell with a target loads at such a question and goes on like every other.
+/// Its row gets the target after the payment.
+#[test]
+fn issue1837_cabal_therapy_goes_on_from_a_save_during_its_payment() {
+    for player in SEATS {
+        let paid = therapy(player);
+        let mut asked_game = paid.game.clone();
+        let asked = advance_until_decision(&mut asked_game);
+        for index in [0u16, 1] {
+            let mut ends = Vec::new();
+            for route in ["running", "loaded", "loaded and asked again"] {
+                let what = format!("{player:?} {index} {route}");
+                let mut game = if route == "running" {
+                    asked_game.clone()
+                } else {
+                    reload(&asked_game)
+                };
+                if route == "loaded and asked again" {
+                    assert_eq!(advance_until_decision(&mut game), asked, "{what}");
+                }
+                step(&mut game, Action::ChooseEffectOption(index))
+                    .unwrap_or_else(|error| panic!("{what}: {error}"));
+                let decision = advance_until_decision(&mut game);
+                assert!(
+                    matches!(decision, Decision::CastSpellOrPass { .. }),
+                    "{what}: {decision:?}"
+                );
+                let row = game.stack.iter().find(|item| item.source == paid.therapy);
+                assert_eq!(
+                    row.unwrap().targets,
+                    vec![Target::Player(paid.opponent)],
+                    "{what}"
+                );
+                assert!(receipt_at(&game, paid.therapy).is_some(), "{what}");
+                assert_eq!(game.objects.get(paid.elves).zone, Zone::Exile, "{what}");
+                let paid_for = text(&game);
+                settle(&mut game);
+                assert_eq!(game.objects.get(paid.therapy).zone, Zone::Exile, "{what}");
+                // Both Heads and the Wolf.
+                let board = &game.players[paid.opponent.index()].battlefield;
+                assert_eq!(board.len(), 3, "{what}");
+                ends.push((paid_for, text(&game)));
+            }
+            assert!(ends.iter().all(|end| *end == ends[0]), "{player:?} {index}");
+        }
+    }
+}
+
+/// The row has no targets yet, and no view may say that the spell has none. So
+/// both players' views still stop at this question, with another error than
+/// before. Once the payment is over they show the target.
+#[test]
+fn issue1837_no_view_shows_a_spell_in_payment_without_its_target() {
+    fn view(state: &GameState, viewer: PlayerId) -> Result<ObservationV5, String> {
+        let mut state = state.clone();
+        let mut surface = crate::policy_surface_v5::PolicySurfaceV5::new_with_engine_priority_v1();
+        surface.next_decision(&mut state)?;
+        crate::rl::observe_policy_v5(&state, &surface, viewer, 0, 0, 0, 1).map_err(|error| error.0)
+    }
+
+    for player in SEATS {
+        let mut paid = therapy(player);
+        crate::rl::enable_public_shroud_v1(&mut paid.game);
+        let mut loaded = reload(&paid.game);
+        // The saved game leaves these two out.
+        loaded.observation_journal = paid.game.observation_journal.clone();
+        loaded.reveal_meaning_v3 = paid.game.reveal_meaning_v3.clone();
+        for (what, game) in [("running", &paid.game), ("loaded", &loaded)] {
+            for viewer in SEATS {
+                let what = format!("{player:?} seen by {viewer:?}, {what}");
+                let error = view(game, viewer).unwrap_err();
+                assert!(
+                    error.contains("stack target specification does not match its definition"),
+                    "{what}: {error}"
+                );
+            }
+        }
+
+        let mut game = loaded;
+        act(&mut game, Action::ChooseEffectOption(0));
+        // The Wolf comes first.
+        act(&mut game, Action::Pass);
+        act(&mut game, Action::Pass);
+        for viewer in SEATS {
+            let seen = view(&game, viewer).unwrap_or_else(|error| panic!("{viewer:?}: {error}"));
+            let [row] = seen.projection.surface.stack.as_slice() else {
+                panic!("{:?}", seen.projection.surface.stack);
+            };
+            assert_eq!(row.source.arena_id, paid.therapy.0);
+            assert_eq!(
+                row.targets,
+                vec![TargetRefV1::Player {
+                    player: PlayerSeatV1::from(paid.opponent)
+                }]
+            );
+        }
     }
 }

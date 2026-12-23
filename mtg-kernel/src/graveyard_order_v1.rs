@@ -2529,6 +2529,57 @@ mod tests {
         }
     }
 
+    /// An answer to a loaded game first asks the question again and then replays
+    /// the payment with the answer. Below the limit for the question the game stops
+    /// where it was saved, like the running one. Below the limit for the answer it
+    /// still stops at the limit. From there on the answer counts.
+    #[test]
+    fn issue1837_the_step_limit_stops_an_answer_to_a_loaded_payment() {
+        use crate::step_bound_v1::with_bound_v1;
+
+        for owner in [PlayerId::P0, PlayerId::P1] {
+            let question = fireblast_question(owner);
+            let answer = Action::ChooseEffectTarget(Target::Object(question.cards[1]));
+            let mut answered = question.game.clone();
+            step(&mut answered, answer.clone()).unwrap();
+            let [mut at_question, mut at_answer] = [0; 2];
+            for bound in 0.. {
+                assert!(bound < 100_000, "the answer never fits");
+                let asks = with_bound_v1(bound, || {
+                    advance_until_decision(&mut reload(&question.game)) == question.asked
+                });
+                let mut loaded = reload(&question.game);
+                with_bound_v1(bound, || step(&mut loaded, answer.clone())).unwrap();
+                if loaded.engine.halted.is_none() {
+                    assert!(asks, "{owner:?} {bound}");
+                    assert_eq!(text(&loaded), text(&answered), "{owner:?} {bound}");
+                    break;
+                }
+                let mut stopped = vec![loaded];
+                if asks {
+                    at_answer += 1;
+                } else {
+                    at_question += 1;
+                    let mut running = question.game.clone();
+                    with_bound_v1(bound, || step(&mut running, answer.clone())).unwrap();
+                    stopped.push(running);
+                }
+                for mut game in stopped {
+                    let halted = game.engine.halted.take();
+                    assert!(
+                        matches!(halted, Some((UnsupportedMechanic::StepBoundExceeded, _))),
+                        "{owner:?} {bound}: {halted:?}"
+                    );
+                    if !asks {
+                        // No answer, and nothing more was paid.
+                        assert_eq!(text(&game), text(&question.game), "{owner:?} {bound}");
+                    }
+                }
+            }
+            assert!(at_question > 0 && at_answer > 0, "{owner:?}");
+        }
+    }
+
     #[test]
     fn absent_runtime_and_pending_bytes_remain_omitted() {
         let legacy = GameState::new_from_libraries(&[], &[], crate::rl::card_name, 60_011);

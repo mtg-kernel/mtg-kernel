@@ -2104,11 +2104,12 @@ mod tests {
         }
     }
 
-    /// Reckoner's Bargain sacrifices Gurmag Angler, and Sanctifier en-Vec and
-    /// Dauthi Voidwalker both want to exile it. The public session asks for the
-    /// order in the middle of the payment, when the spell has no receipt yet. Both
-    /// players can see that position, in the running game and in the loaded one,
-    /// and each answer goes on to the end of the spell.
+    /// Reckoner's Bargain sacrifices Gurmag Angler, or Grab the Prize discards
+    /// Lightning Bolt. Sanctifier en-Vec and Dauthi Voidwalker both want to exile
+    /// that card. The public session asks for the order in the middle of the
+    /// payment, when the spell has no receipt yet. Both players can see that
+    /// position, in the running game and in the loaded one, and each answer goes on
+    /// to the end of the spell.
     #[cfg(feature = "popular-202612-fixtures")]
     #[test]
     fn issue1837_popular_session_asks_in_the_middle_of_a_payment() {
@@ -2203,40 +2204,56 @@ mod tests {
             })
         }
 
-        for player in SEATS {
+        for (player, discards) in SEATS
+            .into_iter()
+            .flat_map(|seat| [(seat, false), (seat, true)])
+        {
             let opponent = player.opponent();
             let mut ready = ready_state_for(player);
             crate::rl::enable_public_shroud_v1(&mut ready);
             for _ in 0..3 {
                 put(&mut ready, player, "Island", Zone::Library);
             }
-            let angler = put(&mut ready, player, "Gurmag Angler", Zone::Battlefield);
-            // A second creature, so the player has to choose.
-            put(&mut ready, player, "Llanowar Elves", Zone::Battlefield);
+            // The card that pays, and another one, so the player has to choose.
+            let (spell, color, from, cards) = if discards {
+                let cards = ["Lightning Bolt", "Island"];
+                ("Grab the Prize", ManaColor::R, Zone::Hand, cards)
+            } else {
+                let cards = ["Gurmag Angler", "Llanowar Elves"];
+                ("Reckoner's Bargain", ManaColor::B, Zone::Battlefield, cards)
+            };
+            let [victim, _] = cards.map(|name| put(&mut ready, player, name, from));
             put(&mut ready, opponent, "Sanctifier en-Vec", Zone::Battlefield);
-            put(&mut ready, opponent, "Dauthi Voidwalker", Zone::Battlefield);
-            let bargain = put(&mut ready, player, "Reckoner's Bargain", Zone::Hand);
+            let voidwalker = put(&mut ready, opponent, "Dauthi Voidwalker", Zone::Battlefield);
+            let spell = put(&mut ready, player, spell, Zone::Hand);
             let pool = &mut ready.players[player.index()].mana_pool;
-            pool[ManaColor::B.pool_index()] = 1;
+            pool[color.pool_index()] = 1;
             pool[ManaColor::C.pool_index()] = 1;
+            let pay = if discards {
+                Action::Discard(vec![victim])
+            } else {
+                Action::ChooseCostTarget(victim)
+            };
+            // The question never names a card from the hand.
+            let asking = if discards { voidwalker } else { victim };
 
             // The views first: without the repair they name the missing receipt.
             let mut asked = ready.clone();
-            for action in [Action::CastSpell(bargain), Action::ChooseCostTarget(angler)] {
+            for action in [Action::CastSpell(spell), pay] {
                 advance_until_decision(&mut asked);
                 step(&mut asked, action).unwrap();
             }
             advance_until_decision(&mut asked);
             let seen = views(&asked);
-            assert_eq!(views(&reload(&asked)), seen, "{player:?}");
+            assert_eq!(views(&reload(&asked)), seen, "{player:?} {discards}");
             for (viewer, view) in SEATS.into_iter().zip(&seen) {
-                let what = format!("{player:?} seen by {viewer:?}");
+                let what = format!("{player:?} {discards} seen by {viewer:?}");
                 let menu = view.projection.exile_order.as_ref();
                 assert_eq!(menu.is_some(), viewer == player, "{what}");
                 let [row] = view.projection.surface.stack.as_slice() else {
                     panic!("{what}: {:?}", view.projection.surface.stack);
                 };
-                assert_eq!(row.source.arena_id, bargain.0, "{what}");
+                assert_eq!(row.source.arena_id, spell.0, "{what}");
                 assert_eq!(row.controller, PlayerSeatV1::from(player), "{what}");
                 assert!(row.targets.is_empty(), "{what}");
                 assert!(row.paid_cost_refs.is_empty(), "{what}");
@@ -2245,7 +2262,7 @@ mod tests {
             for index in [0u16, 1] {
                 let mut ends = Vec::new();
                 for loaded in [false, true] {
-                    let what = format!("{player:?} option {index}, loaded: {loaded}");
+                    let what = format!("{player:?} {discards} option {index}, loaded: {loaded}");
                     let mut server = LimitedJsonlServerV1::new_with_public_shroud_v1();
                     let reset = serde_json::json!({
                         "request_type": "reset",
@@ -2267,12 +2284,17 @@ mod tests {
                     install(&mut server, ready.clone());
                     submit(
                         &mut server,
-                        |action| matches!(action, ActionSemanticV1::CastSpell { source, .. } if source.arena_id == bargain.0),
+                        |action| matches!(action, ActionSemanticV1::CastSpell { source, .. } if source.arena_id == spell.0),
                     );
-                    let mut question = submit(
-                        &mut server,
-                        |action| matches!(action, ActionSemanticV1::ChooseCostTarget { candidate, .. } if candidate.arena_id == angler.0),
-                    );
+                    let mut question = submit(&mut server, |action| match action {
+                        ActionSemanticV1::ChooseCostTarget { candidate, .. } => {
+                            candidate.arena_id == victim.0
+                        }
+                        ActionSemanticV1::Discard { cards, .. } => {
+                            matches!(cards.as_slice(), [card] if card.arena_id == victim.0)
+                        }
+                        _ => false,
+                    });
                     if loaded {
                         let saved = reload(server.active.as_ref().unwrap().game_state());
                         install(&mut server, saved);
@@ -2287,7 +2309,7 @@ mod tests {
                         "{what}"
                     );
                     let menu = projection.exile_order.as_ref().unwrap();
-                    assert_eq!((menu.player, menu.source), (player, angler), "{what}");
+                    assert_eq!((menu.player, menu.source), (player, asking), "{what}");
                     assert_eq!(
                         menu.outcomes,
                         [
@@ -2305,39 +2327,41 @@ mod tests {
                                 option_index,
                                 option_count: 2,
                                 ..
-                            } if source.arena_id == angler.0 => *option_index,
+                            } if source.arena_id == asking.0 => *option_index,
                             other => panic!("{what}: {other:?}"),
                         })
                         .collect::<Vec<_>>();
                     assert_eq!(options, [0, 1], "{what}");
 
-                    let paid = answer(&mut server, index, angler);
+                    let paid = answer(&mut server, index, asking);
                     assert_eq!(paid.acting_player, PlayerSeatV1::from(player), "{what}");
                     assert!(paid.observation.projection.exile_order.is_none(), "{what}");
                     let game = server.active.as_ref().unwrap().game_state();
-                    assert_eq!(game.objects.get(angler).zone, Zone::Exile, "{what}");
+                    assert_eq!(game.objects.get(victim).zone, Zone::Exile, "{what}");
                     assert_eq!(
-                        crate::eternal_e9b_v1::has_void_counter(game, angler),
+                        crate::eternal_e9b_v1::has_void_counter(game, victim),
                         index == 1,
                         "{what}"
                     );
 
-                    // The Bargain is black too, so it asks again as it leaves the
-                    // stack.
+                    // The spell is black or red too, so it asks again as it leaves
+                    // the stack.
                     for _ in 0..2 {
                         submit(&mut server, |action| {
                             matches!(action, ActionSemanticV1::Pass { .. })
                         });
                     }
-                    answer(&mut server, 0, bargain);
+                    answer(&mut server, 0, spell);
                     let game = server.active.as_ref().unwrap().game_state();
                     assert!(game.stack.is_empty(), "{what}");
-                    // Two cards, and life equal to the Angler's mana value.
-                    assert_eq!(game.players[player.index()].hand.len(), 2, "{what}");
-                    assert_eq!(game.players[player.index()].life, 27, "{what}");
+                    // Two cards, and life equal to the Angler's mana value. Or two
+                    // cards beside the Island, and 2 damage.
+                    let [own, other] = [player, opponent].map(|seat| &game.players[seat.index()]);
+                    let expected = if discards { (3, 20, 18) } else { (2, 27, 20) };
+                    assert_eq!((own.hand.len(), own.life, other.life), expected, "{what}");
                     ends.push(serde_json::to_string(game).unwrap());
                 }
-                assert_eq!(ends[0], ends[1], "{player:?} option {index}");
+                assert_eq!(ends[0], ends[1], "{player:?} {discards} option {index}");
             }
         }
     }
