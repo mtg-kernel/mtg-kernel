@@ -10,9 +10,8 @@ use mtg_kernel::priority_action_windows_v1::SeatPriorityWindowsV1::{
     self, ActionWindowsEndStepV1, ActionWindowsV1, EngineWindowsV1, HarnessV2,
 };
 use mtg_kernel::priority_action_windows_v1::{mana_enables_action_v1, MANA_TEST_ACTIVATION_CAP_V1};
-use mtg_kernel::surface::{SurfaceAction, SurfaceDecision};
+use mtg_kernel::surface::{HarnessSurfaceV1, SuppressionReason, SurfaceAction, SurfaceDecision};
 use mtg_kernel::surface_v2::{HarnessSurfaceV2, PriorityModeV1, SuppressionAuditMode};
-use std::ops::RangeInclusive;
 
 const MODES: [SeatPriorityWindowsV1; 4] = [
     HarnessV2,
@@ -30,7 +29,7 @@ struct Window<'a> {
     mana: &'a [ObjectId],
     plots: &'a [ObjectId],
     /// How many taps the mana test tries.
-    tries: RangeInclusive<u32>,
+    tries: u32,
     /// Which of `MODES` ask.
     asked: [bool; 4],
     /// A play that starts here.
@@ -65,6 +64,22 @@ fn asked(state: &GameState, actor: PlayerId) -> [bool; 4] {
         }
         asked
     })
+}
+
+/// Whether `HarnessSurfaceV1` asks `actor` at this window. If it passes, it saw nothing
+/// to do. It is the older surface and no rule for a seat, so it isn't in `MODES`.
+fn older_surface_asks(state: &GameState, actor: PlayerId) -> bool {
+    let mut surface = HarnessSurfaceV1::new();
+    let decision = surface.next_decision(&mut state.clone());
+    if let Some(first) = surface.suppressions().first() {
+        assert_eq!(first.reason, SuppressionReason::NoRealOption);
+        return false;
+    }
+    assert!(matches!(
+        decision,
+        SurfaceDecision::Decision(Decision::CastSpellOrPass { player, .. }) if player == actor
+    ));
+    true
 }
 
 /// Carries out `play` with the engine alone and through `EngineWindowsV1`. Both games
@@ -112,7 +127,7 @@ fn check_window(state: &GameState, actor: PlayerId, expected: &Window, check: im
 
         let test = mana_enables_action_v1(&branch, actor, &mana_abilities, false);
         assert!(!test.enables && !test.cap_reached, "{test:?}");
-        assert!(expected.tries.contains(&test.activations), "{test:?}");
+        assert_eq!(test.activations, expected.tries, "{test:?}");
         assert_eq!(asked(&branch, actor), expected.asked);
         check(&carry_out(&branch, expected.play));
     }
@@ -148,8 +163,8 @@ fn check_plotted(state: &GameState, actor: PlayerId, paladin: ObjectId) {
 
 /// With {G}{G}{G}{G} in the pool, Spinewoods Paladin can be plotted for {3}{G}. `main`
 /// counted a fifth {G}, enough to cast it. The two modes that never look at a plot
-/// (#1708) pass now, as they do beside a tapped Arbor. An untapped one that is still a
-/// land has the {G}.
+/// (#1708) pass now, as they do beside a tapped Arbor. So does `HarnessSurfaceV1`. An
+/// untapped one that is still a land has the {G}.
 #[test]
 fn issue1519_two_modes_pass_over_an_open_plot_beside_a_vehicle() {
     let green = [ManaColor::G; 4];
@@ -167,13 +182,17 @@ fn issue1519_two_modes_pass_over_an_open_plot_beside_a_vehicle() {
             let window = Window {
                 mana: &[],
                 plots: &[paladin],
-                tries: 0..=0,
+                tries: 0,
                 asked: [false, true, false, true],
                 play: &[Action::PlotSpell(paladin)],
             };
             check_window(&state, actor, &window, |state| {
                 check_plotted(state, actor, paladin);
             });
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                next(&mut branch);
+                assert!(!older_surface_asks(&branch, actor));
+            }
         }
 
         let mut state = game(actor);
@@ -181,6 +200,10 @@ fn issue1519_two_modes_pass_over_an_open_plot_beside_a_vehicle() {
         put(&mut state, actor, PALADIN, Zone::Hand);
         pool(&mut state, actor, &green, 0);
         check_reopened(&state, actor, [true; 4]);
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            next(&mut branch);
+            assert!(older_surface_asks(&branch, actor));
+        }
     }
 }
 
@@ -209,8 +232,10 @@ fn issue1519_action_windows_pass_over_a_plot_that_a_petal_would_pay() {
             let window = Window {
                 mana: &mana,
                 plots: &[],
-                // 38 if the order of taps makes no difference to the test, else 53.
-                tries: 38..=53,
+                // The test keeps the orders of the taps apart. Three taps come before
+                // the Petal is used. Its five colors go with ten ways to tap up to
+                // three Forests before and after it.
+                tries: 53,
                 asked: [true, false, true, true],
                 play: &[
                     Action::ActivateManaAbilityChoice(petal, ManaColor::G),
@@ -256,7 +281,7 @@ fn issue1519_action_windows_pass_over_a_land_that_a_sacrifice_would_return() {
                 plots: &[],
                 // The Arbor, the Tower alone or with the sacrifice: three to begin
                 // with, two after the Arbor, one after the Tower alone.
-                tries: 6..=6,
+                tries: 6,
                 asked: [true, false, true, true],
                 play: &[
                     Action::ActivateManaAbilityWithCostTarget(tower, ManaColor::B, arbor),
@@ -278,8 +303,8 @@ fn issue1519_action_windows_pass_over_a_land_that_a_sacrifice_would_return() {
 /// Force Spike asks for {1} while it resolves, and then only what floats or pays by
 /// itself counts. So a Lotus Petal has to be used before. The mana test of
 /// `ActionWindowsV1` doesn't look for that payment, and the mode loses the Llanowar
-/// Elves. `main` counted the Vehicle's {G} beside the Petal's {U} and offered Mana
-/// Leak. An Island has the second mana.
+/// Elves. `main` asked because Mana Leak could be cast after the Petal was tapped for
+/// {U}: it counted the Vehicle's {G} as the second mana. An Island really has one.
 #[test]
 fn issue1519_action_windows_pass_over_a_petal_that_would_pay_for_force_spike() {
     let with = |actor: PlayerId, vehicle: bool, island: bool| {
@@ -309,7 +334,7 @@ fn issue1519_action_windows_pass_over_a_petal_that_would_pay_for_force_spike() {
             let window = Window {
                 mana: &[petal],
                 plots: &[],
-                tries: 5..=5,
+                tries: 5,
                 asked: [true, false, true, true],
                 play: &[
                     Action::ActivateManaAbilityChoice(petal, ManaColor::G),
@@ -377,7 +402,7 @@ fn issue1519_action_windows_pass_over_a_sacrifice_in_response() {
                     mana: &[tower],
                     plots: &[],
                     // {C}, or {B}{B} for the only creature.
-                    tries: 2..=2,
+                    tries: 2,
                     asked,
                     play: &[
                         Action::ActivateManaAbilityWithCostTarget(tower, ManaColor::B, creature),
@@ -397,10 +422,10 @@ fn issue1519_action_windows_pass_over_a_sacrifice_in_response() {
     }
 }
 
-/// The mana test asks for the window when it would have to try a 65th tap. Four
-/// different lands take 32, or 64 if it keeps the order of the taps apart. With the
-/// Vehicle as a fifth source `main` needed more and asked for that reason alone: the
-/// hand is empty. A Lotus Petal beside Llanowar Elves is found long before that.
+/// The mana test asks only if it would have to try a 65th tap. Four different lands
+/// take exactly 64, because it keeps the orders of the taps apart: 4 + 12 + 24 + 24.
+/// With the Vehicle as a fifth source `main` needed more and asked for that reason
+/// alone: the hand is empty. A Lotus Petal beside Llanowar Elves is found long before.
 #[test]
 fn issue1519_action_windows_pass_where_only_the_limit_of_the_mana_test_asked() {
     assert_eq!(MANA_TEST_ACTIVATION_CAP_V1, 64);
@@ -415,7 +440,7 @@ fn issue1519_action_windows_pass_where_only_the_limit_of_the_mana_test_asked() {
             let window = Window {
                 mana: &lands,
                 plots: &[],
-                tries: 32..=64,
+                tries: 64,
                 asked: [true, false, true, true],
                 play: &[Action::ActivateManaAbility(lands[1])],
             };

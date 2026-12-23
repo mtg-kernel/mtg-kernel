@@ -3,9 +3,14 @@
 use super::*;
 use mtg_kernel::card_def::{mana_colors_mask, TargetSpec};
 use mtg_kernel::combat_damage_v1::enable_foundations_combat_v1;
-use mtg_kernel::priority_action_windows_v1::SeatPriorityWindowsV1;
+use mtg_kernel::priority_action_windows_v1::mana_enables_action_v1;
+use mtg_kernel::priority_action_windows_v1::SeatPriorityWindowsV1::{
+    self, ActionWindowsEndStepV1, ActionWindowsV1, EngineWindowsV1, HarnessV2,
+};
 use mtg_kernel::state::StackItemKind;
-use mtg_kernel::surface::{SurfaceAction, SurfaceDecision};
+use mtg_kernel::surface::{
+    HarnessSurfaceV1, Suppression, SuppressionReason, SurfaceAction, SurfaceDecision,
+};
 use mtg_kernel::surface_v2::{HarnessSurfaceV2, PriorityModeV1, SuppressionAuditMode};
 use ManaColor::{B, C, G, R, U, W};
 
@@ -76,6 +81,14 @@ impl Replay {
             }
         }
         self.advance();
+    }
+
+    /// Puts a card into `zone` of both games.
+    fn put(&mut self, player: PlayerId, name: &str, zone: Zone) -> ObjectId {
+        let id = put(&mut self.live, player, name, zone);
+        assert_eq!(put(&mut self.restored, player, name, zone), id);
+        self.advance();
+        id
     }
 
     fn target(&mut self, source: ObjectId, target: ObjectId) {
@@ -712,7 +725,12 @@ fn issue1442_a_later_tidebinder_takes_deathtouch_from_a_reef_over_witness_protec
 
 /// Passes and declares no attackers until `active`'s first main phase.
 fn pass_to_main(game: &mut Replay, active: PlayerId) {
-    while game.live.active_player != active || game.live.step != Step::Main1 {
+    pass_to(game, active, Step::Main1);
+}
+
+/// The same until `active`'s next `step`.
+fn pass_to(game: &mut Replay, active: PlayerId, step: Step) {
+    while game.live.active_player != active || game.live.step != step {
         let action = match &game.decision {
             Decision::CastSpellOrPass { .. } => Action::Pass,
             Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
@@ -987,9 +1005,17 @@ fn issue1442_kellans_later_types_replace_an_animation_over_witness_protection() 
     }
 }
 
+/// The rules for a player's priority windows.
+const MODES: [SeatPriorityWindowsV1; 4] = [
+    HarnessV2,
+    ActionWindowsEndStepV1,
+    ActionWindowsV1,
+    EngineWindowsV1,
+];
+
 /// A surface on which both players use `mode`.
 fn surface_with(mode: SeatPriorityWindowsV1) -> HarnessSurfaceV2 {
-    if mode == SeatPriorityWindowsV1::EngineWindowsV1 {
+    if mode == EngineWindowsV1 {
         return HarnessSurfaceV2::new_with_priority_mode_v1(
             PriorityModeV1::EngineWindowsV1,
             SuppressionAuditMode::Full,
@@ -1000,66 +1026,132 @@ fn surface_with(mode: SeatPriorityWindowsV1) -> HarnessSurfaceV2 {
     surface
 }
 
+/// Whether a surface asks `player` at the window where it began. `decision` is the first
+/// that it returned, after it had passed the windows in `passed`.
+fn asks_at_once(decision: SurfaceDecision, passed: &[Suppression], player: PlayerId) -> bool {
+    let asks = passed.is_empty();
+    if asks {
+        assert!(matches!(
+            decision,
+            SurfaceDecision::Decision(Decision::CastSpellOrPass { player: p, .. }) if p == player
+        ));
+    }
+    asks
+}
+
+/// Which of `MODES` ask `player` at this window.
+fn asked(state: &GameState, player: PlayerId) -> [bool; 4] {
+    MODES.map(|mode| {
+        let mut surface = surface_with(mode);
+        let decision = surface.next_decision(&mut state.clone());
+        asks_at_once(decision, surface.suppressions(), player)
+    })
+}
+
+/// Whether `HarnessSurfaceV1` asks `player` at this window. If it passes, it saw nothing
+/// to do. It is the older surface and no rule for a seat, so it isn't in `MODES`.
+fn older_surface_asks(state: &GameState, player: PlayerId) -> bool {
+    let mut surface = HarnessSurfaceV1::new();
+    let decision = surface.next_decision(&mut state.clone());
+    if let Some(first) = surface.suppressions().first() {
+        assert_eq!(first.reason, SuppressionReason::NoRealOption);
+    }
+    asks_at_once(decision, surface.suppressions(), player)
+}
+
+/// Carries out `play` with the engine alone and through `EngineWindowsV1`, which agree
+/// after every action. Returns the game after each.
+fn carry_out(state: &GameState, play: &[Action]) -> Vec<GameState> {
+    let mut by_engine = state.clone();
+    let mut by_surface = state.clone();
+    let mut surface = surface_with(EngineWindowsV1);
+    surface.next_decision(&mut by_surface);
+    play.iter()
+        .map(|action| {
+            engine::step(&mut by_engine, action.clone())
+                .unwrap_or_else(|error| panic!("{action:?}: {error}"));
+            next(&mut by_engine);
+            surface
+                .apply(&mut by_surface, SurfaceAction::Action(action.clone()))
+                .unwrap_or_else(|error| panic!("{action:?}: {error}"));
+            surface.next_decision(&mut by_surface);
+            let hashes = [&by_engine, &by_surface].map(GameState::state_hash);
+            assert_eq!(hashes[0], hashes[1], "{action:?}");
+            by_engine.clone()
+        })
+        .collect()
+}
+
+fn check_plotted(state: &GameState, player: PlayerId, paladin: ObjectId) {
+    let card = state.objects.get(paladin);
+    assert_eq!(card.zone, Zone::Exile);
+    assert_eq!(card.plotted_turn, Some(state.turn));
+    assert_eq!(pool(state, player), [0; 6]);
+}
+
+/// `player`'s first main phase with Shoot the Sheriff and `other` in hand. With
+/// `sanctuary` the only creature is a Soulstone Sanctuary that was animated over Witness
+/// Protection. It has every creature type, so it is an outlaw, and the spell can't target
+/// it. `main` left it a Citizen only and allowed that. Without it there is no creature.
+fn game_with_sheriff(player: PlayerId, other: &str, sanctuary: bool) -> (Replay, [ObjectId; 2]) {
+    let mut state = ready_at(player, Step::Main1);
+    let hand = ["Shoot the Sheriff", other].map(|name| put(&mut state, player, name, Zone::Hand));
+    if !sanctuary {
+        return (Replay::new(state), hand);
+    }
+    let PendingLand { mut game, land, .. } = land_pending_under_witness(
+        state,
+        player,
+        ("Soulstone Sanctuary", &[C, C, C, C], &[], 3),
+        1,
+    );
+    game.pass_both();
+    assert!(game.live.stack.is_empty());
+    assert!(engine::object_has_type(
+        &game.live,
+        land,
+        CardType::Creature
+    ));
+    // The Gingerbrutes would be targets, and their abilities a reason to ask.
+    let brutes: Vec<ObjectId> = game.live.players[player.index()]
+        .battlefield
+        .iter()
+        .copied()
+        .filter(|&id| game.live.objects.get(id).name == "Gingerbrute")
+        .collect();
+    assert_eq!(brutes.len(), 2);
+    for brute in brutes {
+        game.activate(brute, 1, &[C, C], None);
+        game.pass_both();
+        assert_eq!(game.live.objects.get(brute).zone, Zone::Graveyard);
+    }
+    (game, hand)
+}
+
+/// Shoot the Sheriff can target exactly the opponent's Llanowar Elves, which are put
+/// there now if `elves`, and else nothing.
+fn check_targets(game: &mut Replay, player: PlayerId, elves: bool) {
+    let elves = elves.then(|| game.put(player.opponent(), "Llanowar Elves", Zone::Battlefield));
+    let expected: Vec<Target> = elves.into_iter().map(Target::Object).collect();
+    for state in [&game.live, &game.restored] {
+        let targets = engine::legal_targets_for(TargetSpec::NonOutlawCreature, &[], state);
+        assert_eq!(targets, expected);
+    }
+}
+
 /// `player` has Shoot the Sheriff and Spinewoods Paladin in hand and {B}{G}{C}{C}
 /// floating: enough to shoot, or to plot the Paladin for {3}{G}, but not to cast it.
-/// Soulstone Sanctuary has every creature type from an activation over Witness
-/// Protection, so it is an outlaw and Shoot the Sheriff can't target it. `main` left it
-/// a Citizen only, offered the spell and asked. Two modes never look at a plot (#1708).
-/// They pass now, as they do without a creature. With the opponent's Llanowar Elves as
-/// a right target every mode asks.
+/// `main` offered the spell at the Sanctuary, a wrong target, and asked. Two modes never
+/// look at a plot (#1708). They pass now, as they do without a creature. So does
+/// `HarnessSurfaceV1`. With the opponent's Llanowar Elves as a right target all of them
+/// ask.
 #[test]
 fn issue1442_two_modes_pass_over_a_plot_as_a_spell_loses_its_wrong_target() {
-    use SeatPriorityWindowsV1::{
-        ActionWindowsEndStepV1, ActionWindowsV1, EngineWindowsV1, HarnessV2,
-    };
-    let modes = [
-        HarnessV2,
-        ActionWindowsEndStepV1,
-        ActionWindowsV1,
-        EngineWindowsV1,
-    ];
     for player in [PlayerId::P0, PlayerId::P1] {
-        for (with_sanctuary, with_elves) in [(true, false), (false, false), (true, true)] {
-            let mut state = ready_at(player, Step::Main1);
-            let sheriff = put(&mut state, player, "Shoot the Sheriff", Zone::Hand);
-            let paladin = put(&mut state, player, "Spinewoods Paladin", Zone::Hand);
-            let mut targets = Vec::new();
-            if with_elves {
-                let opponent = player.opponent();
-                let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
-                targets.push(Target::Object(elves));
-            }
-            let mut game = if with_sanctuary {
-                let PendingLand { mut game, land, .. } = land_pending_under_witness(
-                    state,
-                    player,
-                    ("Soulstone Sanctuary", &[C, C, C, C], &[], 3),
-                    1,
-                );
-                game.pass_both();
-                assert!(game.live.stack.is_empty());
-                assert!(engine::object_has_type(
-                    &game.live,
-                    land,
-                    CardType::Creature
-                ));
-                // The Gingerbrutes would be targets, and their abilities a reason to ask.
-                let brutes: Vec<ObjectId> = game.live.players[player.index()]
-                    .battlefield
-                    .iter()
-                    .copied()
-                    .filter(|&id| game.live.objects.get(id).name == "Gingerbrute")
-                    .collect();
-                assert_eq!(brutes.len(), 2);
-                for brute in brutes {
-                    game.activate(brute, 1, &[C, C], None);
-                    game.pass_both();
-                    assert_eq!(game.live.objects.get(brute).zone, Zone::Graveyard);
-                }
-                game
-            } else {
-                Replay::new(state)
-            };
+        for (sanctuary, elves) in [(true, false), (false, false), (true, true)] {
+            let (mut game, [sheriff, paladin]) =
+                game_with_sheriff(player, "Spinewoods Paladin", sanctuary);
+            check_targets(&mut game, player, elves);
             game.float(player, &[B, G, C, C]);
 
             // Nothing else is on the menu.
@@ -1067,7 +1159,7 @@ fn issue1442_two_modes_pass_over_a_plot_as_a_spell_loses_its_wrong_target() {
                 game.decision,
                 Decision::CastSpellOrPass {
                     player,
-                    castable_spells: if with_elves { vec![sheriff] } else { vec![] },
+                    castable_spells: if elves { vec![sheriff] } else { vec![] },
                     mana_abilities: vec![],
                     land_drops: vec![],
                     activatable_abilities: vec![],
@@ -1075,42 +1167,232 @@ fn issue1442_two_modes_pass_over_a_plot_as_a_spell_loses_its_wrong_target() {
                 }
             );
             for state in [&game.live, &game.restored] {
-                assert_eq!(
-                    engine::legal_targets_for(TargetSpec::NonOutlawCreature, &[], state),
-                    targets
-                );
-                let asked = modes.map(|mode| {
-                    let mut surface = surface_with(mode);
-                    let decision = surface.next_decision(&mut state.clone());
-                    let asked = surface.suppressions().is_empty();
-                    if asked {
-                        assert!(matches!(
-                            decision,
-                            SurfaceDecision::Decision(Decision::CastSpellOrPass { player: p, .. })
-                                if p == player
-                        ));
-                    }
-                    asked
-                });
-                assert_eq!(asked, [with_elves, with_elves, true, true]);
+                assert_eq!(asked(state, player), [elves, elves, true, true]);
+                assert_eq!(older_surface_asks(state, player), elves);
 
                 // The plot stays: by the engine alone and through `EngineWindowsV1`.
-                let plot = Action::PlotSpell(paladin);
-                let mut by_engine = state.clone();
-                engine::step(&mut by_engine, plot.clone()).unwrap();
-                next(&mut by_engine);
-                let mut by_surface = state.clone();
-                let mut surface = surface_with(EngineWindowsV1);
-                surface.next_decision(&mut by_surface);
-                surface
-                    .apply(&mut by_surface, SurfaceAction::Action(plot))
-                    .unwrap_or_else(|error| panic!("{error}"));
-                surface.next_decision(&mut by_surface);
-                assert_eq!(by_engine.state_hash(), by_surface.state_hash());
-                let card = by_engine.objects.get(paladin);
-                assert_eq!(card.zone, Zone::Exile);
-                assert_eq!(card.plotted_turn, Some(by_engine.turn));
-                assert_eq!(pool(&by_engine, player), [0; 6]);
+                let after = carry_out(state, &[Action::PlotSpell(paladin)]);
+                check_plotted(&after[0], player, paladin);
+            }
+        }
+    }
+}
+
+/// The menu has only the taps of `sources`, which are in the order of their object
+/// numbers. The mana test makes `tries` taps, says `found`, and doesn't reach its limit.
+fn check_mana_only(
+    game: &Replay,
+    player: PlayerId,
+    sources: &[ObjectId],
+    (tries, found): (u32, bool),
+) {
+    let Decision::CastSpellOrPass { mana_abilities, .. } = &game.decision else {
+        panic!("expected priority, got {:?}", game.decision);
+    };
+    assert_eq!(
+        game.decision,
+        Decision::CastSpellOrPass {
+            player,
+            castable_spells: vec![],
+            mana_abilities: mana_abilities.clone(),
+            land_drops: vec![],
+            activatable_abilities: vec![],
+            plot_actions: vec![],
+        }
+    );
+    let mut offered = mana_abilities.clone();
+    offered.sort();
+    assert_eq!(offered, sources);
+    for state in [&game.live, &game.restored] {
+        let test = mana_enables_action_v1(state, player, mana_abilities, false);
+        assert!(!test.cap_reached, "{test:?}");
+        assert_eq!((test.activations, test.enables), (tries, found));
+    }
+}
+
+/// Three Forests and a Lotus Petal can plot Spinewoods Paladin for {3}{G}, but only
+/// after the Petal was used by hand. The mana test of `ActionWindowsV1` doesn't look for
+/// a plot (#1708). By reading: `main` asked because the Petal's {B} makes Shoot the
+/// Sheriff castable at the Sanctuary, a wrong target. Automatic payment adds {1} from a
+/// Forest. The mode passes now, as it does without a creature. With the opponent's
+/// Llanowar Elves as a right target it asks.
+///
+/// Without the Eternal cards the mana test skips the Forests, because automatic payment
+/// can tap them. With those cards it tries every source.
+#[test]
+fn issue1442_action_windows_pass_over_a_plot_that_a_petal_would_pay() {
+    let every_source = cfg!(feature = "eternal-fixtures");
+    for player in [PlayerId::P0, PlayerId::P1] {
+        for (sanctuary, elves) in [(true, false), (false, false), (true, true)] {
+            let (mut game, [_, paladin]) =
+                game_with_sheriff(player, "Spinewoods Paladin", sanctuary);
+            check_targets(&mut game, player, elves);
+            let sources = ["Forest", "Forest", "Forest", "Lotus Petal"]
+                .map(|name| game.put(player, name, Zone::Battlefield));
+            let petal = sources[3];
+            let tries = match (every_source, elves) {
+                // The Petal's five colors.
+                (false, false) => 5,
+                // {W}, {U}, and {B} finds the spell.
+                (false, true) => 3,
+                // Three taps before the Petal is used. Its five colors go with ten ways
+                // to tap up to three Forests before and after it.
+                (true, false) => 53,
+                // The three Forests, then as above.
+                (true, true) => 6,
+            };
+            check_mana_only(&game, player, &sources, (tries, elves));
+
+            for state in [&game.live, &game.restored] {
+                assert_eq!(asked(state, player), [true, true, elves, true]);
+
+                let play = [
+                    Action::ActivateManaAbilityChoice(petal, G),
+                    Action::PlotSpell(paladin),
+                ];
+                let after = carry_out(state, &play);
+                assert_eq!(pool(&after[0], player), mana(G));
+                assert_eq!(after[0].objects.get(petal).zone, Zone::Graveyard);
+                check_plotted(&after[1], player, paladin);
+                for &forest in &sources[..3] {
+                    assert!(!after[0].objects.get(forest).tapped);
+                    assert!(after[1].objects.get(forest).tapped);
+                }
+            }
+        }
+    }
+}
+
+/// The opponent's Lightning Bolt would kill `player` in the end step. Island, Mountain
+/// and Conduit Pylons can pay for Counterspell, but only if the Mountain is tapped by
+/// hand and its {R} pays for the Pylons' {U}. Automatic payment takes the Island for
+/// that, because it comes first on the battlefield, and then a {U} is missing.
+///
+/// Without the Eternal cards the mana test tries only the Pylons' paid colors. It skips
+/// the Mountain, because automatic payment can tap it, and so it misses this play
+/// (#1708). By reading: `main` asked at its third try for another reason. The Pylons'
+/// {B} and the Mountain pay for Shoot the Sheriff, with the Sanctuary as a wrong target.
+/// It never saw Counterspell either. Now two modes pass, as they do without a creature,
+/// and the player loses. If the Mountain comes first on the battlefield, they ask.
+///
+/// With the Eternal cards the mana test tries every source and finds the play.
+#[test]
+fn issue1442_action_windows_pass_over_a_counterspell_that_needs_a_tap_by_hand() {
+    let every_source = cfg!(feature = "eternal-fixtures");
+    for player in [PlayerId::P0, PlayerId::P1] {
+        let opponent = player.opponent();
+        for (sanctuary, mountain_first) in [(true, false), (false, false), (true, true)] {
+            let (mut game, [_, counterspell]) =
+                game_with_sheriff(player, "Counterspell", sanctuary);
+            let lands = ["Island", "Mountain", "Conduit Pylons"]
+                .map(|name| game.put(player, name, Zone::Battlefield));
+            let [island, mountain, pylons] = lands;
+            let bolt = game.put(opponent, "Lightning Bolt", Zone::Hand);
+            for state in [&mut game.live, &mut game.restored] {
+                let seat = &mut state.players[player.index()];
+                seat.life = 3;
+                if mountain_first {
+                    let place = seat.battlefield.iter().position(|&id| id == island);
+                    let place = place.unwrap();
+                    seat.battlefield.swap(place, place + 1);
+                }
+            }
+            game.advance();
+            pass_to(&mut game, opponent, Step::End);
+            game.float(opponent, &[R]);
+            game.act(Action::CastSpell(bolt));
+            game.act(Action::ChooseTarget(Target::Player(player)));
+            assert_eq!(pool(&game.live, opponent), [0; 6]);
+            game.act(Action::Pass);
+            assert_eq!(game.live.stack.len(), 1);
+            check_targets(&mut game, player, false);
+
+            // The mana test goes by the object numbers, and automatic payment by the
+            // order on the battlefield.
+            assert!(island < mountain && mountain < pylons);
+            let by_place = if mountain_first {
+                [mountain, island, pylons]
+            } else {
+                lands
+            };
+            let (tries, found) = match (every_source, mountain_first) {
+                // {W}{U}{B}{R}{G} from the Pylons.
+                (false, false) => (5, false),
+                // {W}, and {U} leaves the Island for Counterspell.
+                (false, true) => (2, true),
+                // 20 that begin with the Island: itself, the Mountain and the Pylons'
+                // six colors after both, and those six at once, each with the Mountain
+                // after it. Then the Mountain, the Island and six colors after both,
+                // and from the Pylons {C} and {W}, each with the Island after it, and
+                // {U}.
+                (true, _) => (33, true),
+            };
+            check_mana_only(&game, player, &lands, (tries, found));
+
+            for state in [&game.live, &game.restored] {
+                let seat = &state.players[player.index()];
+                assert_eq!((seat.life, seat.mana_pool), (3, [0; 6]));
+                let order: Vec<ObjectId> = seat
+                    .battlefield
+                    .iter()
+                    .copied()
+                    .filter(|id| lands.contains(id))
+                    .collect();
+                assert_eq!(order, by_place);
+                let creatures = seat
+                    .battlefield
+                    .iter()
+                    .filter(|&&id| engine::object_has_type(state, id, CardType::Creature));
+                assert_eq!(creatures.count(), usize::from(sanctuary));
+
+                // `HarnessV2` never asks in an end step. A mode that passes loses.
+                let asks = asked(state, player);
+                assert_eq!(asks, [false, found, found, true]);
+                for (mode, asks) in MODES.into_iter().zip(asks) {
+                    if asks {
+                        continue;
+                    }
+                    let mut lost = state.clone();
+                    let decision = surface_with(mode).next_decision(&mut lost);
+                    let won = Decision::GameOver {
+                        winner: Some(opponent),
+                    };
+                    assert_eq!(decision, SurfaceDecision::Decision(won));
+                    assert_eq!(lost.players[player.index()].life, 0);
+                }
+
+                // Automatic payment of the Pylons' {1}, on a copy.
+                let blue = Action::ActivateManaAbilityChoice(pylons, U);
+                let mut paid = state.clone();
+                engine::step(&mut paid, blue.clone()).unwrap();
+                next(&mut paid);
+                assert_eq!(pool(&paid, player), mana(U));
+                assert_eq!(
+                    lands.map(|land| paid.objects.get(land).tapped),
+                    [!mountain_first, mountain_first, true]
+                );
+
+                let play = [
+                    Action::ActivateManaAbility(mountain),
+                    blue,
+                    Action::ActivateManaAbility(island),
+                    Action::CastSpell(counterspell),
+                    Action::ChooseTarget(Target::Object(bolt)),
+                    Action::Pass,
+                    Action::Pass,
+                ];
+                let after = carry_out(state, &play);
+                let mut two_blue = mana(U);
+                two_blue[U.pool_index()] = 2;
+                let pools: Vec<[u8; 6]> = after.iter().map(|state| pool(state, player)).collect();
+                assert_eq!(pools[..3], [mana(R), mana(U), two_blue]);
+                assert_eq!(pools[4..], [[0; 6]; 3]);
+                let end = &after[6];
+                assert!(end.stack.is_empty());
+                for spell in [bolt, counterspell] {
+                    assert_eq!(end.objects.get(spell).zone, Zone::Graveyard);
+                }
+                assert_eq!(end.players[player.index()].life, 3);
             }
         }
     }
