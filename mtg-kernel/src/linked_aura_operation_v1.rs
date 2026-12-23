@@ -3257,9 +3257,10 @@ pub(crate) fn apply_step(
     state: &mut GameState,
     action: Action,
     validated: Option<ValidatedAnswer>,
+    pt_checked: crate::engine::BattlefieldPtCheckedV1,
 ) -> Result<(), String> {
     let Some(ValidatedAnswer(order)) = validated else {
-        return step_in_order(state, action, None, false);
+        return step_in_order(state, action, None, false, Some(pt_checked));
     };
     let marker = state.engine.linked_aura_operation_v1.damage_order;
     marker
@@ -3269,7 +3270,7 @@ pub(crate) fn apply_step(
             // same checkpoint again. Reuse the metered authentication for
             // them, then leave its scope before the answer replaces the world.
             preflight_with_validated_checkpoint(state, |state| answer_checks(state))?;
-            step_in_order(state, action, order, true)
+            step_in_order(state, action, order, true, None)
         })
 }
 
@@ -3293,11 +3294,13 @@ fn answer_checks(state: &GameState) -> Result<(), String> {
     crate::banner_of_kinship_v1::entry::validate_state(state)
 }
 
+/// `pt_checked` proves the power and toughness check of the unchanged state.
 fn step_in_order(
     state: &mut GameState,
     action: Action,
     hallow_order: Option<hallow_replay::Order>,
     checked: bool,
+    pt_checked: Option<crate::engine::BattlefieldPtCheckedV1>,
 ) -> Result<(), String> {
     if !checked {
         answer_checks(state)?;
@@ -3489,7 +3492,7 @@ fn step_in_order(
         );
     }
     if locally_owned(state) || (!has_pending(state) && !potential_operation(state)) {
-        return crate::engine::step_without_linked_aura_v1(state, action);
+        return crate::engine::step_without_linked_aura_checked_v1(state, action, pt_checked);
     }
     if let Some(pending) = state.engine.linked_aura_operation_v1.pending.as_ref() {
         let Action::ChooseEffectTarget(Target::Object(host)) = action else {
@@ -3589,6 +3592,15 @@ fn settled_decision_for_driver(state: &mut GameState) -> Result<Decision, String
 }
 
 pub(crate) fn advance(state: &mut GameState) -> Decision {
+    advance_checked_v1(state, None)
+}
+
+/// [`advance`], with the proof of a power and toughness check since which
+/// nothing changed `state`, if there is one.
+pub(crate) fn advance_checked_v1(
+    state: &mut GameState,
+    pt_checked: Option<crate::engine::BattlefieldPtCheckedV1>,
+) -> Decision {
     if crate::event::validate_copied_token_abilities_v1(state).is_err()
         || mage_entry::validate_retained(state).is_err()
     {
@@ -3618,7 +3630,7 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
         };
     }
     if locally_owned(state) || !potential_operation(state) {
-        return crate::engine::advance_without_linked_aura_v1(state);
+        return crate::engine::advance_without_linked_aura_checked_v1(state, pt_checked);
     }
     let ReplayedV1 { replayed, meter } = replay_live_v1(state, &OperationV1::Advance);
     match replayed {

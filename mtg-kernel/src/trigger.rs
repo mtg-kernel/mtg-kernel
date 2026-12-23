@@ -5153,16 +5153,20 @@ fn sba_fixed_point_with_protected_triggers(
             return any_changed;
         }
         // Refuse the entire sweep before legend/death/detachment mutations.
-        if crate::engine::halt_on_invalid_battlefield_pt(state) {
+        let Some(checked) = crate::engine::check_battlefield_pt_or_halt_v1(state) else {
             return any_changed;
-        }
+        };
         #[cfg(feature = "standard-magezero-fixtures")]
         {
-            crate::standard_cards_v1::refresh_aegis_copies(state);
-            if crate::engine::halt_on_invalid_battlefield_pt(state) {
+            // Only the end of a copy can change what was just checked.
+            if !crate::standard_cards_v1::refresh_aegis_copies(state) {
+                checked.use_up(state);
+            } else if crate::engine::halt_on_invalid_battlefield_pt(state) {
                 return any_changed;
             }
         }
+        #[cfg(not(feature = "standard-magezero-fixtures"))]
+        let _ = checked;
         let protected_players = crate::game_outcome_protection_v1::protected_players(state);
         let protected_draws_consumed =
             crate::game_outcome_protection_v1::consume_protected_empty_draws(

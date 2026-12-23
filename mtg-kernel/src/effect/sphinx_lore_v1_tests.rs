@@ -1014,3 +1014,14 @@ fn unaffordable_installed_base_preserves_genuine_printed_flashback_without_new_c
         assert_eq!(s.objects.get(card).zone, Zone::Exile);
     }
 }
+
+#[test]
+fn a_history_without_lore_has_no_grants_up_to_its_end_and_no_later_boundary() {
+    let s = ready(PlayerId::P0);
+    let end = s.engine.event_history.len();
+    assert_eq!(active_at(&s, end), Ok(vec![]));
+    assert_eq!(
+        active_at(&s, end + 1),
+        Err("Sphinx history boundary outside stream".into())
+    );
+}

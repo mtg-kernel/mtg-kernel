@@ -2335,13 +2335,13 @@ fn mana_action_offered_v1(state: &GameState, player: PlayerId, action: &Action) 
     if crate::popular_w07_v1::tablet_choice(state, source, &choices) {
         match action {
             Action::ActivateManaAbility(_) => {
-                return crate::popular_w07_v1::tablet_single_fits(state, player);
+                return crate::popular_w07_v1::tablet_single_fits(state, player, source);
             }
             Action::ActivateManaAbilityChoice(_, ManaColor::R) => return true,
             _ => {}
         }
     }
-    let single_choice = choices.len() == 1;
+    let single_choice = single_mana_choice_v1(player, source, state, choices.len());
     if let Some(candidates) = two_object_mana_cost_candidates(state, player, source) {
         if let Action::ActivateManaAbilityWithTwoCostTargetsV1(_, choice, [first, second]) = action
         {
@@ -12125,32 +12125,63 @@ fn target_prefix_can_complete_for_controller_and_source_unframed(
     if spec != TargetSpec::CounterDistribution && targets_chosen.len() > max {
         return false;
     }
-    let mut validated_prefix = Vec::with_capacity(targets_chosen.len());
-    for &target in targets_chosen {
-        if !legal_targets_for_controller_from_source(
+    target_prefix_is_legal_v1(spec, targets_chosen, controller, source, state)
+        && legal_target_prefix_can_complete_v1(spec, targets_chosen, controller, source, state)
+}
+
+/// Whether each target was a legal choice after the ones before it.
+fn target_prefix_is_legal_v1(
+    spec: TargetSpec,
+    targets_chosen: &[Target],
+    controller: PlayerId,
+    source: Option<TargetingSource>,
+    state: &GameState,
+) -> bool {
+    targets_chosen.iter().enumerate().all(|(at, target)| {
+        legal_targets_for_controller_from_source(
             spec,
-            &validated_prefix,
+            &targets_chosen[..at],
             controller,
             source,
             state,
         )
-        .contains(&target)
-        {
-            return false;
-        }
-        validated_prefix.push(target);
-    }
+        .contains(target)
+    })
+}
+
+/// Completes a prefix that is legal already. A candidate from the list of
+/// legal targets makes the next prefix legal too, so that list is not built
+/// a second time to find the candidate in it. With a validation frame on
+/// `state` the next prefix is checked in full, as a frame can take charges.
+fn legal_target_prefix_can_complete_v1(
+    spec: TargetSpec,
+    targets_chosen: &[Target],
+    controller: PlayerId,
+    source: Option<TargetingSource>,
+    state: &GameState,
+) -> bool {
     if targets_chosen.len() >= usize::from(target_min_count(spec)) {
         return true;
     }
+    let metered = crate::step_bound_v1::frame_meter_v1(state).is_some();
     legal_targets_for_controller_from_source(spec, targets_chosen, controller, source, state)
         .into_iter()
         .any(|candidate| {
             let mut next = targets_chosen.to_vec();
             next.push(candidate);
-            target_prefix_can_complete_for_controller_and_source(
-                spec, &next, controller, source, state,
-            )
+            if metered {
+                return target_prefix_can_complete_for_controller_and_source(
+                    spec, &next, controller, source, state,
+                );
+            }
+            #[cfg(test)]
+            assert!(
+                target_prefix_is_legal_v1(spec, &next, controller, source, state),
+                "a listed target is not legal after its prefix"
+            );
+            (spec == TargetSpec::CounterDistribution
+                || next.len() <= usize::from(target_count(spec)))
+                && legal_target_prefix_can_complete_v1(spec, &next, controller, source, state)
         })
 }
 
@@ -13383,14 +13414,17 @@ fn effect_mana_plan(
         {
             continue;
         }
-        let choices = available_mana_ability_choices(player, id, state);
+        // Badgermole Cub's {G} is no reason to leave a color out. Whether it
+        // surely fits is decided when the plan is paid (#1619).
+        let mut choices = ManaColorSetV1::new();
+        mana_ability_choices_into(player, id, state, &mut choices, OutputRoomV1::Ignored);
         if choices.is_empty() {
             continue;
         }
         treasure_ids.push(id);
         sources.push(mana::ManaSource {
             id,
-            choices,
+            choices: choices.as_slice().to_vec(),
             yield_per_tap: 1,
             #[cfg(feature = "eternal-fixtures")]
             granted_colors: 0,
@@ -13485,11 +13519,32 @@ fn pay_effect_mana_v1(
     let Some(plan) = effect_mana_plan(player, colored, generic, state, nonartifact_cast) else {
         return Ok(false);
     };
+    // Decided once, before anything changes. The offer doesn't depend on it.
+    #[cfg(feature = "eternal-fixtures")]
+    let cubs_fit =
+        replaced_mana_v1::cub_mana_surely_fits(state, player, &plan.ordinary, &plan.treasures);
     for (id, color) in plan.treasures {
         // Use the real printed tap/sacrifice activation and committed events.
         // Resolution remains atomic: queued triggers/SBAs wait for completion.
-        let activated =
-            activate_mana_ability_for_with_checkpoint(state, player, id, color, &[], false);
+        #[cfg(feature = "eternal-fixtures")]
+        let activation = if cubs_fit {
+            ManaActivationV1::Ordinary
+        } else {
+            ManaActivationV1::WithoutCubs
+        };
+        #[cfg(not(feature = "eternal-fixtures"))]
+        let activation = ManaActivationV1::Ordinary;
+        let activated = crate::step_bound_v1::with_processing_object_v1(state, id, |state| {
+            activate_mana_ability_for_with_checkpoint_scoped(
+                state,
+                player,
+                id,
+                color,
+                &[],
+                false,
+                activation,
+            )
+        });
         crate::step_bound_v1::crossed_v1(state)?;
         if activated.is_err() {
             return Ok(false);
@@ -20510,12 +20565,12 @@ fn rich_mana_ability_amount_for_source_v1(
     rich_mana_ability_amount(amount, player, state)
 }
 
+/// Whether `rich` can be activated, apart from the mana in its cost.
 fn rich_mana_ability_is_payable(
     player: PlayerId,
     source: ObjectId,
     ability_index: u16,
     rich: ManaAbilityDef,
-    mana_cost: Option<Cost>,
     state: &GameState,
 ) -> bool {
     let object = state.objects.get(source);
@@ -20527,11 +20582,6 @@ fn rich_mana_ability_is_payable(
                 || mana_ability_use_count(state, source, ability_index) >= u16::from(limit),
                 |text| text.wall_mana_used(state),
             )
-    }) {
-        return false;
-    }
-    if mana_cost.is_some_and(|cost| {
-        mana::can_pay_excluding_source(&cost, 0, player, state, source).is_none()
     }) {
         return false;
     }
@@ -20639,7 +20689,8 @@ pub(crate) fn two_object_mana_cost_choices(
     source: ObjectId,
 ) -> ManaColorSetV1 {
     let mut choices = ManaColorSetV1::new();
-    available_mana_ability_choices_unreplaced_into(player, source, state, &mut choices);
+    let room = OutputRoomV1::Required;
+    available_mana_ability_choices_unreplaced_into(player, source, state, &mut choices, room);
     let object = state.objects.get(source);
     let printed = card_def::CARD_DEFS[usize::from(object.card_def)]
         .primary_mana_ability_choices(object.mana_choice_color());
@@ -20658,7 +20709,8 @@ pub(crate) fn granted_tap_mana_choices(state: &GameState, source: ObjectId) -> V
     if object.tapped || creature_summoning_sick(state, source, definition) {
         return Vec::new();
     }
-    let colors = crate::standard_legends_v1::katilda_mana_colors(state, source);
+    let mut colors = crate::standard_legends_v1::katilda_mana_colors(state, source);
+    colors.retain(|&color| granted_tap_has_room_v1(state, object.controller, source, color));
     #[cfg(feature = "eternal-fixtures")]
     if !colors.is_empty()
         && crate::eternal_premodern_p2a_v1::statics::produces_only_black(state, source)
@@ -20666,6 +20718,40 @@ pub(crate) fn granted_tap_mana_choices(state: &GameState, source: ObjectId) -> V
         return vec![ManaColor::B];
     }
     colors
+}
+
+/// Whether the pool has room for a granted tap for `color`. If not, a printed
+/// ability of the same color may still have it: with a full green pool and
+/// Badgermole Cub, Urza can tap an artifact but not use Katilda's tap (#1683).
+fn granted_tap_has_room_v1(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: ManaColor,
+) -> bool {
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        let room = OutputRoomV1::Required;
+        replaced_mana_v1::plain_tap_fits(state, player, source, color, false, room)
+    }
+    #[cfg(not(feature = "eternal-fixtures"))]
+    {
+        // Nothing adds mana to a tap in these builds.
+        let _ = (state, player, source, color);
+        true
+    }
+}
+
+/// Whether a printed tap for one `color` has room (Tablet of Discovery).
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn printed_tap_fits_v1(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: ManaColor,
+) -> bool {
+    let room = OutputRoomV1::Required;
+    replaced_mana_v1::plain_tap_fits(state, player, source, color, true, room)
 }
 
 fn has_sacrificeable_mana_cost_subtype(
@@ -20796,7 +20882,9 @@ fn unreplaced_mana_cost_targets(
     let primary = mana_ability_cost_targets(player, source, state);
     if !primary.is_empty() {
         // A plain grant does not inherit the cost of another ability.
-        return if crate::standard_legends_v1::katilda_mana_colors(state, source).contains(&choice) {
+        return if crate::standard_legends_v1::katilda_mana_colors(state, source).contains(&choice)
+            && granted_tap_has_room_v1(state, player, source, choice)
+        {
             Vec::new()
         } else {
             primary
@@ -20928,11 +21016,7 @@ pub(crate) fn separate_mana_choices_v1(
         }
     }
     for &color in extra.as_slice() {
-        let fits = state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX;
-        #[cfg(feature = "eternal-fixtures")]
-        let fits =
-            replaced_mana_v1::taxed_tap_fits(state, player, source, color, false).unwrap_or(fits);
-        if !result.contains(color) && fits {
+        if !result.contains(color) && granted_tap_has_room_v1(state, player, source, color) {
             result.push(color);
         }
     }
@@ -20974,22 +21058,100 @@ pub(crate) fn available_mana_ability_choices_into(
     state: &GameState,
     out: &mut ManaColorSetV1,
 ) -> Vec<ReplacedManaChoiceV1> {
-    available_mana_ability_choices_unreplaced_into(player, source, state, out);
+    mana_ability_choices_into(player, source, state, out, OutputRoomV1::Required)
+}
+
+/// What a list of colors does with one that has no room in the pool because
+/// of what other permanents add, like Badgermole Cub (#1619, #1683), because
+/// the ability's own mana cost can't make room for what it adds (#1661), or
+/// because it is a full color of an additional ability (#1684).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputRoomV1 {
+    /// Leave it out.
+    Required,
+    /// Keep it, to see the colors the source has with room in the pool.
+    Ignored,
+}
+
+fn mana_ability_choices_into(
+    player: PlayerId,
+    source: ObjectId,
+    state: &GameState,
+    out: &mut ManaColorSetV1,
+    room: OutputRoomV1,
+) -> Vec<ReplacedManaChoiceV1> {
+    available_mana_ability_choices_unreplaced_into(player, source, state, out, room);
     #[cfg(feature = "eternal-fixtures")]
-    if let Some(menu) = replaced_mana_v1::menu(state, player, source, out) {
+    if let Some(menu) = replaced_mana_v1::menu(state, player, source, out, room) {
         *out = menu.colors;
         return menu.into_alternatives();
     }
     Vec::new()
 }
 
-/// `available_mana_ability_choices_into` before any replacement of the mana
-/// a land produces.
+/// An upper limit for the permanents that see a source leave to pay its own
+/// cost. Its departure can bring back cards that it exiled.
+fn most_permanents_v1(state: &GameState) -> usize {
+    let battlefields = state.players.iter().map(|seat| seat.battlefield.len());
+    battlefields.sum::<usize>() + state.exile.len()
+}
+
+/// Whether `fits` holds for an upper limit of the permanents that can add
+/// mana to a tap. The number of all objects needs no count, so it comes first.
+fn surely_fits_v1(state: &GameState, fits: impl Fn(usize) -> bool) -> bool {
+    fits(state.objects.len()) || fits(most_permanents_v1(state))
+}
+
+/// Whether every color surely has room for all that one ability can make: a
+/// fixed amount or a count of permanents, and one more from each permanent.
+/// The largest fixed amount is four. A count of charge counters has no limit.
+fn pool_has_ample_room_v1(state: &GameState, player: PlayerId) -> bool {
+    let pool = state.players[player.index()].mana_pool;
+    let fullest = usize::from(pool.into_iter().max().unwrap_or(0));
+    surely_fits_v1(state, |most| {
+        fullest + most + most.max(6) <= usize::from(u8::MAX)
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static MANA_CHOICE_RECOUNTS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Whether `source`, which now offers `offered` colors, takes the mana action
+/// that names no color. It does if it has exactly one color.
+///
+/// A color that is left out only for want of room (`OutputRoomV1`) still
+/// counts. So the actions that remain keep their form while the pool fills
+/// up, and an answer from before stays valid (#1619). With ample room no color
+/// is left out for that, and nothing is counted a second time.
+pub(crate) fn single_mana_choice_v1(
+    player: PlayerId,
+    source: ObjectId,
+    state: &GameState,
+    offered: usize,
+) -> bool {
+    if offered != 1 {
+        return false;
+    }
+    if pool_has_ample_room_v1(state, player) {
+        return true;
+    }
+    #[cfg(test)]
+    MANA_CHOICE_RECOUNTS.set(MANA_CHOICE_RECOUNTS.get() + 1);
+    let mut all = ManaColorSetV1::new();
+    mana_ability_choices_into(player, source, state, &mut all, OutputRoomV1::Ignored);
+    all.len() == 1
+}
+
+/// `mana_ability_choices_into` before any replacement of the mana a land
+/// produces.
 fn available_mana_ability_choices_unreplaced_into(
     player: PlayerId,
     source: ObjectId,
     state: &GameState,
     out: &mut ManaColorSetV1,
+    room: OutputRoomV1,
 ) {
     *out = ManaColorSetV1::new();
     let Some(object) = state.objects.try_get(source) else {
@@ -21005,25 +21167,14 @@ fn available_mana_ability_choices_unreplaced_into(
         return;
     };
     let plain_tap_fits = |color: ManaColor, printed: bool| {
-        #[cfg(not(feature = "eternal-fixtures"))]
-        let _ = printed;
-        #[cfg(feature = "eternal-fixtures")]
-        if let Some(fits) = replaced_mana_v1::taxed_tap_fits(state, player, source, color, printed)
-        {
-            // A replacement can change the color that needs room. Keep the
-            // original selector until the replacement menu checks its output.
-            return fits || replaced_mana_v1::menu_checks_tap(state, source, color, 1);
-        }
-        if state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX {
-            return true;
-        }
         #[cfg(feature = "eternal-fixtures")]
         {
-            replaced_mana_v1::menu_checks_tap(state, source, color, 1)
+            replaced_mana_v1::plain_tap_fits(state, player, source, color, printed, room)
         }
         #[cfg(not(feature = "eternal-fixtures"))]
         {
-            false
+            let _ = printed;
+            state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX
         }
     };
     if crate::continuous_characteristics_v1::land_grants_colorless_mana(state, source) {
@@ -21074,7 +21225,7 @@ fn available_mana_ability_choices_unreplaced_into(
     let mut primary = ManaColorSetV1::new();
     def.primary_mana_ability_choices_into(object.mana_choice_color(), &mut primary);
     let primary_payable = if let Some(rich) = def.mana_ability_def {
-        rich_mana_ability_is_payable(player, source, 0, rich, None, state)
+        rich_mana_ability_is_payable(player, source, 0, rich, state)
     } else {
         !(object.tapped || creature_summoning_sick(state, source, def))
     };
@@ -21141,14 +21292,36 @@ fn available_mana_ability_choices_unreplaced_into(
                         continue;
                     }
                 }
+                if room == OutputRoomV1::Required
+                    && mana_payment_with_room(
+                        player,
+                        source,
+                        rich,
+                        &Cost::zero(),
+                        &mana::PaymentPlan::default(),
+                        color,
+                        state,
+                    )
+                    .is_none()
+                {
+                    continue;
+                }
             } else {
                 let fits = match def.conditional_tap_yield {
                     Some(value) => tap_output_fits(state, player, source, color, value),
                     None => plain_tap_fits(color, true),
                 };
                 #[cfg(feature = "popular-202612-fixtures")]
-                let fits =
-                    fits || amber_mask == Some(0) || crate::popular_w07_v1::tablet(state, source);
+                let fits = fits
+                    || amber_mask == Some(0)
+                    || crate::popular_w07_v1::tablet(state, source)
+                        && (room == OutputRoomV1::Ignored
+                            || replaced_mana_v1::restricted_tap_fits(
+                                state,
+                                player,
+                                source,
+                                card_def::ManaSpendRestrictionDef::InstantOrSorcerySpellV1,
+                            ));
                 if !fits {
                     continue;
                 }
@@ -21159,6 +21332,22 @@ fn available_mana_ability_choices_unreplaced_into(
         }
     }
 
+    let restricted_tap_offered = |restriction| {
+        let Some(restriction) = mana::resolved_source_restriction_v60(state, source, restriction)
+        else {
+            return false;
+        };
+        #[cfg(feature = "eternal-fixtures")]
+        {
+            room == OutputRoomV1::Ignored
+                || replaced_mana_v1::restricted_tap_fits(state, player, source, restriction)
+        }
+        #[cfg(not(feature = "eternal-fixtures"))]
+        {
+            let _ = restriction;
+            true
+        }
+    };
     let primary_ability_count =
         if def.mana_ability_def.is_some() || def.mana_ability_includes_chosen_color {
             u16::from(!primary.is_empty())
@@ -21182,20 +21371,24 @@ fn available_mana_ability_choices_unreplaced_into(
             .copied()
             .flatten()
             .is_none_or(|condition| mana_ability_condition_holds(player, source, condition, state));
-        if condition_holds
+        let mana_cost = crate::eternal_cube_c4a_v1::reduce_artifact_activation(
+            state,
+            source,
+            additional.mana_cost,
+        );
+        let payment = if condition_holds
             && rich_mana_ability_is_payable(
                 player,
                 source,
                 primary_ability_count + index,
                 additional.ability,
-                Some(crate::eternal_cube_c4a_v1::reduce_artifact_activation(
-                    state,
-                    source,
-                    additional.mana_cost,
-                )),
                 state,
-            )
-        {
+            ) {
+            mana::can_pay_excluding_source(&mana_cost, 0, player, state, source)
+        } else {
+            None
+        };
+        if let Some(payment) = payment {
             if let ManaAbilityAmountDef::FixedColorsV1(colors) = additional.ability.amount {
                 if additional.mana_cost.generic == 0
                     && additional.mana_cost.pips.is_empty()
@@ -21215,15 +21408,33 @@ fn available_mana_ability_choices_unreplaced_into(
                     *out = ManaColorSetV1::new();
                     return;
                 }
-                out.push(color);
+                if room == OutputRoomV1::Ignored
+                    || mana_payment_with_room(
+                        player,
+                        source,
+                        additional.ability,
+                        &mana_cost,
+                        &payment,
+                        color,
+                        state,
+                    )
+                    .is_some()
+                    // Plaza of Heroes: the action then makes the restricted
+                    // mana, and keeps its place (#1684).
+                    || primary_payable
+                        && def.restricted_mana_abilities.iter().any(|restricted| {
+                            restricted.colors.contains(&color)
+                                && restricted_tap_offered(restricted.restriction)
+                        })
+                {
+                    out.push(color);
+                }
             }
         }
     }
     if primary_payable {
         for restricted in def.restricted_mana_abilities {
-            if mana::resolved_source_restriction_v60(state, source, restricted.restriction)
-                .is_none()
-            {
+            if !restricted_tap_offered(restricted.restriction) {
                 continue;
             }
             for &color in restricted.colors {
@@ -21244,6 +21455,19 @@ pub(crate) fn available_mana_ability_choices(
     state: &GameState,
 ) -> Vec<ManaColor> {
     mana_activation_choices_v1(player, source, state).0
+}
+
+/// The colors that an automatic payment can take from `source`. It can spend
+/// floating mana before the tap, so what other permanents add is no reason to
+/// leave a color out here. The payment checks that room itself (#1683).
+pub(crate) fn payment_mana_choices_v1(
+    player: PlayerId,
+    source: ObjectId,
+    state: &GameState,
+) -> Vec<ManaColor> {
+    let mut choices = ManaColorSetV1::new();
+    mana_ability_choices_into(player, source, state, &mut choices, OutputRoomV1::Ignored);
+    choices.as_slice().to_vec()
 }
 
 pub(crate) fn mana_activation_choices_v1(
@@ -21431,6 +21655,136 @@ fn tap_output_will_be_replaced(
     }
 }
 
+/// The payment for the mana cost of `ability` that leaves room in the pool
+/// for all the mana it makes for `color`: `usual`, or if that leaves too
+/// little, one that spends more floating mana of the full color. None if
+/// neither does. The list of colors and the activation both ask this.
+///
+/// It covers free abilities (#1683, #1684), a source that is tapped and
+/// sacrificed for its own mana, where Badgermole Cub adds {G} for a creature
+/// (#1619), and paid abilities like Prophetic Prism's or Heap Gate's (#1661).
+fn mana_payment_with_room<'a>(
+    player: PlayerId,
+    source: ObjectId,
+    ability: ManaAbilityDef,
+    mana_cost: &Cost,
+    usual: &'a mana::PaymentPlan,
+    color: ManaColor,
+    state: &GameState,
+) -> Option<std::borrow::Cow<'a, mana::PaymentPlan>> {
+    let usual = std::borrow::Cow::Borrowed(usual);
+    let sacrificed = ability.cost == ManaAbilityCostDef::TapAndSacrificeSelf;
+    let paid = mana_cost.generic != 0;
+    // The menu for a creature cost checks each creature by itself.
+    let free = *mana_cost == Cost::zero()
+        && ability.cost != ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1;
+    if !free && !sacrificed && !paid {
+        return Some(usual);
+    }
+    // Don't count a changing amount here if it surely fits.
+    if free
+        && ability.amount != ManaAbilityAmountDef::ChargeCountersOnSourceV1
+        && pool_has_ample_room_v1(state, player)
+    {
+        return Some(usual);
+    }
+    let mut incoming = [0; 6];
+    if let ManaAbilityAmountDef::FixedColorsV1(colors) = ability.amount {
+        for color in colors {
+            incoming[color.pool_index()] += 1;
+        }
+    } else if ability.amount == ManaAbilityAmountDef::EachControlledPermanentColor {
+        let mask = crate::bloom_tender_mana_v1::color_mask(state, player);
+        for (index, amount) in incoming.iter_mut().enumerate() {
+            *amount = usize::from((mask >> index) & 1);
+        }
+    } else {
+        let Ok(amount) =
+            rich_mana_ability_amount_for_source_v1(ability.amount, player, source, state)
+        else {
+            return Some(usual);
+        };
+        incoming[color.pool_index()] = usize::from(amount);
+    }
+    let floating = state.players[player.index()].mana_pool;
+    let cap = usize::from(u8::MAX);
+    // Each permanent adds at most one mana to each tap. With that much room,
+    // don't look for the ones that do. A permanent that replaces the mana with
+    // one of another color adds none itself, so its place is enough for that.
+    let taps = usual.taps.len() + 1;
+    let fullest = (0..6)
+        .map(|index| {
+            usize::from(floating[index]) + usize::from(usual.surplus[index]) + incoming[index]
+        })
+        .max()
+        .unwrap_or(0);
+    if surely_fits_v1(state, |most| fullest + taps * most <= cap) {
+        return Some(usual);
+    }
+    let made = incoming.iter().sum::<usize>();
+    // Mana that nothing makes triggers nothing (106.12a).
+    if made == 0 {
+        return Some(usual);
+    }
+    if tap_output_will_be_replaced(state, source, ability.cost, made >= 2) {
+        // The menu for replaced mana checks its own output. Only a paid
+        // ability can make room for that output here (#1661).
+        if !paid {
+            return Some(usual);
+        }
+        #[cfg(feature = "eternal-fixtures")]
+        if let Some(effect) = replaced_mana_v1::replacement(state, source) {
+            incoming = [0; 6];
+            incoming[effect.output().pool_index()] = 1;
+        }
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    let left = {
+        let bonus = if sacrificed {
+            replaced_mana_v1::sacrificed_tap_bonus(state, player, source)
+        } else if mana_ability_cost_taps_source(ability.cost) {
+            crate::eternal_pauper_e6b_v1::tap_bonus(state, source, true)
+        } else {
+            [0; 6]
+        };
+        if !free && !paid && bonus == [0; 6] {
+            return Some(usual);
+        }
+        let left = replaced_mana_v1::pool_after_payment(state, player, &usual);
+        if free && replaced_mana_v1::own_mana_moves_out(state, source, ability.cost) {
+            if (0..6).any(|index| left[index] + incoming[index] > cap) {
+                return None;
+            }
+            incoming = [0; 6];
+        }
+        for (amount, extra) in incoming.iter_mut().zip(bonus) {
+            *amount += extra;
+        }
+        left
+    };
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let left: [usize; 6] = {
+        if !free && !paid {
+            return Some(usual);
+        }
+        std::array::from_fn(|index| {
+            usize::from(floating[index]) + usize::from(usual.surplus[index])
+                - usize::from(usual.pool_used[index])
+        })
+    };
+    if left
+        .into_iter()
+        .zip(incoming)
+        .all(|(amount, extra)| amount + extra <= cap)
+    {
+        return Some(usual);
+    }
+    if free || !mana_cost.pips.is_empty() {
+        return None;
+    }
+    mana::pay_generic_with_room(mana_cost.generic, floating, incoming).map(std::borrow::Cow::Owned)
+}
+
 /// Whether a mana ability's cost has the tap symbol: the source is "tapped
 /// for mana" (106.12). Tapping two other permanents is not the symbol.
 #[cfg(feature = "eternal-fixtures")]
@@ -21518,6 +21872,10 @@ fn activate_granted_tap_v1(
 enum ManaActivationV1 {
     Ordinary,
     Replaced(ReplacedManaAbilityV1),
+    /// Pays for an effect that has no sure room for the {G} of Badgermole
+    /// Cubs, so they add none for this source (#1619).
+    #[cfg(feature = "eternal-fixtures")]
+    WithoutCubs,
     #[cfg(feature = "popular-202612-fixtures")]
     TabletDouble,
 }
@@ -21532,7 +21890,16 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     activation: ManaActivationV1,
 ) -> Result<(), String> {
     let mut raw = ManaColorSetV1::new();
-    available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw);
+    #[cfg(feature = "eternal-fixtures")]
+    let without_cubs = matches!(activation, ManaActivationV1::WithoutCubs);
+    #[cfg(not(feature = "eternal-fixtures"))]
+    let without_cubs = false;
+    let room = if without_cubs {
+        OutputRoomV1::Ignored
+    } else {
+        OutputRoomV1::Required
+    };
+    available_mana_ability_choices_unreplaced_into(player, source, state, &mut raw, room);
     // Preserve the chosen ability for costs, restrictions and use counts.
     // Replace only its production, before any independent mana triggers.
     #[cfg(feature = "popular-202612-fixtures")]
@@ -21543,7 +21910,8 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     };
     #[cfg(feature = "eternal-fixtures")]
     let (choice, output, replaced_output) = if let Some(menu) =
-        replaced_mana_v1::menu(state, player, source, &raw).filter(|_| cost_targets.len() != 2)
+        replaced_mana_v1::menu(state, player, source, &raw, room)
+            .filter(|_| cost_targets.len() != 2)
     {
         let (original, replacement) = menu.resolve(choice, replaced, cost_targets)?;
         (
@@ -21589,6 +21957,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     }
     if cost_targets.len() != 2
         && crate::standard_legends_v1::katilda_mana_colors(state, source).contains(&choice)
+        && granted_tap_has_room_v1(state, player, source, choice)
     {
         if cost_target.is_some() {
             return Err("Katilda's granted mana has no other cost target".into());
@@ -21602,9 +21971,28 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         return activate_granted_tap_v1(state, player, source, output, checkpoint);
     }
     let primary_choices = definition.primary_mana_ability_choices(chosen_color);
+    // One action stands for both colored abilities of Plaza of Heroes. If the
+    // ordinary mana has no room, it makes the restricted mana (#1684).
+    let additional_pays = || {
+        active_additional_mana_choice(state, player, source, definition, choice).is_some_and(
+            |additional| {
+                definition.restricted_mana_abilities.is_empty()
+                    || additional.mana_cost != Cost::zero()
+                    || mana_payment_with_room(
+                        player,
+                        source,
+                        additional.ability,
+                        &Cost::zero(),
+                        &mana::PaymentPlan::default(),
+                        choice,
+                        state,
+                    )
+                    .is_some()
+            },
+        )
+    };
     if matches!(replaced, Some(ReplacedManaAbilityV1::Restricted(_)))
-        || !primary_choices.contains(&choice)
-            && active_additional_mana_choice(state, player, source, definition, choice).is_none()
+        || !primary_choices.contains(&choice) && !additional_pays()
     {
         if let Some(restricted) = definition
             .restricted_mana_abilities
@@ -21701,9 +22089,13 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     } else {
         additional.map(|ability| ability.ability)
     };
-    // A zero yield gives a replacement nothing to change and does not
-    // trigger other permanents' mana abilities (CR 106.12a).
+    // A tap that makes no mana gives a replacement nothing to change and does
+    // not trigger other permanents' mana abilities (CR 106.12a, #1700).
     let empty_tap;
+    // Whether this taps a creature for mana. Read before the source can be
+    // sacrificed for its own ability.
+    #[cfg(feature = "eternal-fixtures")]
+    let mut creature_tapped = false;
     if let Some(rich) = rich {
         let legal_cost_targets = unreplaced_mana_cost_targets(player, source, choice, state);
         match rich.cost {
@@ -21744,8 +22136,19 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
                     source,
                     ability.mana_cost,
                 );
-                mana::can_pay_excluding_source(&cost, 0, player, state, source)
-                    .ok_or_else(|| "additional mana-ability cost became unpayable".to_string())
+                let usual = mana::can_pay_excluding_source(&cost, 0, player, state, source)
+                    .ok_or_else(|| "additional mana-ability cost became unpayable".to_string())?;
+                mana_payment_with_room(
+                    player,
+                    source,
+                    ability.ability,
+                    &cost,
+                    &usual,
+                    choice,
+                    state,
+                )
+                .map(std::borrow::Cow::into_owned)
+                .ok_or_else(|| "mana ability result exceeds the pool capacity".to_string())
             })
             .transpose()?;
 
@@ -21784,7 +22187,9 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
             {
                 return Err("fixed multi-color mana requires its pure primary tap recipe".into());
             }
+            // `mana_plan` leaves room for a paid bundle once it has paid.
             if !replaced_output
+                && additional.is_none_or(|ability| ability.mana_cost.generic == 0)
                 && !fixed_colors_fit_in_pool(state.players[player.index()].mana_pool, colors)
             {
                 return Err("mana bundle exceeds the pool capacity".into());
@@ -21812,7 +22217,10 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         } else {
             rich_mana_ability_amount_for_source_v1(rich.amount, player, source, state)?
         };
-        empty_tap = replaced_output && amount == 0 && bundle.as_ref().is_none_or(Vec::is_empty);
+        // A combination of two colors has its own amount.
+        empty_tap = amount == 0
+            && bundle.as_ref().is_none_or(Vec::is_empty)
+            && (replaced_output || combo_choice.is_none());
         let (amount, bundle) = if replaced_output {
             (u8::from(!empty_tap), None)
         } else {
@@ -21876,6 +22284,13 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
             if stop_crossed_at_v1(state, source) {
                 return Ok(());
             }
+        }
+
+        #[cfg(feature = "eternal-fixtures")]
+        if amount > 0 || bundle.as_ref().is_some_and(|colors| !colors.is_empty()) {
+            creature_tapped = !without_cubs
+                && mana_ability_cost_taps_source(rich.cost)
+                && object_has_type(state, source, CardType::Creature);
         }
 
         match rich.cost {
@@ -22017,21 +22432,25 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
             .mana_ability_program_for(choice, chosen_color)
             .expect("validated mana choice has a generated program");
         #[cfg(feature = "popular-202612-fixtures")]
-        let program = if crate::popular_w04_v1::amber_mask(state, player, definition) == Some(0) {
+        let no_color = crate::popular_w04_v1::amber_mask(state, player, definition) == Some(0);
+        #[cfg(feature = "popular-202612-fixtures")]
+        let program = if no_color {
             EffectOp::TapObject {
                 object: ObjectRef::ThisSource,
             }
         } else {
             program
         };
-        let amount = if replaced_output {
-            definition
-                .conditional_tap_yield
-                .map_or(1, |value| evaluate_dynamic_value(state, value, player))
+        let amount = definition
+            .conditional_tap_yield
+            .map_or(1, |value| evaluate_dynamic_value(state, value, player));
+        #[cfg(feature = "popular-202612-fixtures")]
+        let amount = if no_color && !replaced_output {
+            0
         } else {
-            1
+            amount
         };
-        empty_tap = replaced_output && amount == 0;
+        empty_tap = amount <= 0;
         let program = if replaced_output && amount > 0 {
             EffectOp::Sequence(vec![
                 EffectOp::TapObject {
@@ -22094,7 +22513,16 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         crate::eternal_e5a_v1::note_tapped_for_mana(state, player, source);
         // Each tap observer may itself be the crossing: no use record, trigger,
         // priority or activation write follows it (`step_bound_v1`).
-        if state.objects.get(source).tapped {
+        if creature_tapped
+            && state.objects.get(source).zone_change_count != source_zone_change_count
+        {
+            // The source was sacrificed for its own mana. Only Badgermole Cub
+            // still sees that a creature was tapped (#1619).
+            crate::eternal_cube_c9a_v1::after_creature_sacrificed_for_mana(state, player, source);
+            if stop_crossed_at_v1(state, source) {
+                return Ok(());
+            }
+        } else if state.objects.get(source).tapped {
             crate::eternal_pauper_e6b_v1::after_tapped_for_mana(state, source);
             if stop_crossed_at_v1(state, source) {
                 return Ok(());
@@ -23008,7 +23436,11 @@ fn preflight_replay_v1(
 /// The halt the driver's preflight records for a world whose saved state
 /// fails validation, in the order the checks run (`None`: all pass). Read
 /// only; [`advance_historical_preflight`] runs it in a metered frame.
-fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId)> {
+/// `checked` receives the proof of its power and toughness check.
+fn preflight_halt_v1(
+    state: &GameState,
+    checked: &mut Option<BattlefieldPtCheckedV1>,
+) -> Option<(UnsupportedMechanic, ObjectId)> {
     if let Err(_error) = preflight_replay_v1(state, guarded_time_stop_validate_v1)
         .and_then(|_| ordinary_cleanup_v1::validate(state))
         .and_then(|()| effect::genesis_wave_v1::validate_state(state))
@@ -23043,8 +23475,9 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
     if let Some(halt) = state.engine.halted {
         return Some(halt);
     }
-    if let Err(source) = validate_battlefield_pt(state) {
-        return Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+    match check_battlefield_pt_v1(state) {
+        Ok(proof) => *checked = Some(proof),
+        Err(source) => return Some((UnsupportedMechanic::InvalidEffectContinuation, source)),
     }
     if native_validation_stage(
         "drake",
@@ -23155,8 +23588,9 @@ fn advance_historical_preflight(
     // (Drake, Panda and Time Stop operations) are charged to this interval,
     // and a crossing inside one settles with its own source before any
     // validation halt is recorded.
+    let mut checked = None;
     let halt = match crate::step_bound_v1::validate_metered_v1(state, |state| {
-        Ok(preflight_halt_v1(state))
+        Ok(preflight_halt_v1(state, &mut checked))
     }) {
         Ok(halt) => halt,
         Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
@@ -23202,7 +23636,10 @@ fn advance_historical_preflight(
             return Decision::Halted { mechanic, source };
         }
     }
-    linked_decision.unwrap_or_else(|| crate::linked_aura_operation_v1::advance(state))
+    // Since the preflight's power and toughness check only read-only checks
+    // ran, and the receipt check cleared its one-time flag.
+    linked_decision
+        .unwrap_or_else(|| crate::linked_aura_operation_v1::advance_checked_v1(state, checked))
 }
 
 /// The halt the advance records for a world whose saved state fails one of
@@ -23295,7 +23732,23 @@ fn advance_validation_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic,
 }
 
 pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision {
-    if halt_on_invalid_battlefield_pt(state) {
+    advance_without_linked_aura_checked_v1(state, None)
+}
+
+/// [`advance_without_linked_aura_v1`], with the proof of a power and
+/// toughness check since which nothing changed `state`, if there is one.
+pub(crate) fn advance_without_linked_aura_checked_v1(
+    state: &mut GameState,
+    checked: Option<BattlefieldPtCheckedV1>,
+) -> Decision {
+    let refused = match checked {
+        Some(checked) if state.engine.halted.is_none() => {
+            checked.use_up(state);
+            false
+        }
+        _ => halt_on_invalid_battlefield_pt(state),
+    };
+    if refused {
         let (mechanic, source) = state.engine.halted.expect("PT refusal halted");
         return Decision::Halted { mechanic, source };
     }
@@ -36313,15 +36766,74 @@ fn validate_battlefield_pt_unframed(state: &GameState) -> Result<(), ObjectId> {
     Ok(())
 }
 
+/// Proof that [`validate_battlefield_pt`] passed. Only
+/// [`check_battlefield_pt_v1`] makes one. It is handed along by value while
+/// nothing changes the state, and the next check of that state uses it up
+/// instead of running again. It cannot be copied or kept in a state.
+pub(crate) struct BattlefieldPtCheckedV1(());
+
+/// [`validate_battlefield_pt`] with a proof of its success. The check only
+/// reads: it charges nothing to a step meter, so a repeat that is left out
+/// takes no charge with it.
+pub(crate) fn check_battlefield_pt_v1(
+    state: &GameState,
+) -> Result<BattlefieldPtCheckedV1, ObjectId> {
+    #[cfg(test)]
+    let meter = crate::step_bound_v1::frame_meter_v1(state);
+    let checked = validate_battlefield_pt(state);
+    #[cfg(test)]
+    assert_eq!(
+        meter,
+        crate::step_bound_v1::frame_meter_v1(state),
+        "the power and toughness check charged its frame"
+    );
+    checked.map(|()| BattlefieldPtCheckedV1(()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The repeats that proofs replaced on this thread.
+    static PT_REPEATS_SKIPPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+impl BattlefieldPtCheckedV1 {
+    /// Takes the place of a repeated check. Test builds run the repeat, so a
+    /// proof that outlived a change of the state fails there.
+    #[inline]
+    pub(crate) fn use_up(self, state: &GameState) {
+        #[cfg(test)]
+        {
+            assert_eq!(
+                validate_battlefield_pt(state),
+                Ok(()),
+                "a skipped power and toughness check would have failed"
+            );
+            PT_REPEATS_SKIPPED.set(PT_REPEATS_SKIPPED.get() + 1);
+        }
+        #[cfg(not(test))]
+        let _ = state;
+    }
+}
+
 pub(crate) fn halt_on_invalid_battlefield_pt(state: &mut GameState) -> bool {
+    check_battlefield_pt_or_halt_v1(state).is_none()
+}
+
+/// The proof of a passed check, or `None` for a state that is halted, by
+/// this check or before it.
+pub(crate) fn check_battlefield_pt_or_halt_v1(
+    state: &mut GameState,
+) -> Option<BattlefieldPtCheckedV1> {
     if state.engine.halted.is_some() {
-        return true;
+        return None;
     }
-    if let Err(source) = validate_battlefield_pt(state) {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
-        return true;
+    match check_battlefield_pt_v1(state) {
+        Ok(checked) => Some(checked),
+        Err(source) => {
+            state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+            None
+        }
     }
-    false
 }
 
 /// Legacy scalar API cannot represent refusal. Current producers, ingress,
@@ -39168,7 +39680,7 @@ fn step_routed_v1(state: &mut GameState, action: Action) -> Result<(), String> {
     )
 }
 
-fn validate_driver_step_preflight(state: &GameState) -> Result<(), String> {
+fn validate_driver_step_preflight(state: &GameState) -> Result<BattlefieldPtCheckedV1, String> {
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_e5a_v1::permissions::validate_published_library_payments(state)?;
     guarded_time_stop_validate_v1(state)?;
@@ -39182,7 +39694,7 @@ fn validate_driver_step_preflight(state: &GameState) -> Result<(), String> {
     tinybones_v72::validate_state(state)?;
     crate::leyline_axe_v1::validate(state)?;
     crate::eternal_opening_v1::validate(state)?;
-    validate_battlefield_pt(state)
+    let checked = check_battlefield_pt_v1(state)
         .map_err(|id| format!("native PT envelope exceeded for {id:?}"))?;
     crate::drake_hatcher_v1::custody::validate(state)?;
     crate::fake_your_own_death_v50::spell_custody::validate_retained_grant_history(state)?;
@@ -39198,21 +39710,22 @@ fn validate_driver_step_preflight(state: &GameState) -> Result<(), String> {
     crate::krenko_v1::validate_state(state)?;
     crate::fishing_pole_v39::lifecycle::validate_state(state)?;
     crate::twinflame_tyrant_v1::combat::validate(state)?;
-    Ok(())
+    Ok(checked)
 }
 
 enum DriverStepRouteV1 {
     EternalOpening,
     Leyline,
     NativeCombat,
-    Linked,
+    /// With the proof of the preflight's power and toughness check.
+    Linked(BattlefieldPtCheckedV1),
 }
 
 /// Read-only refusals and route selection before an answer applies. With a
 /// linked checkpoint they run in its authenticated scope, which ends before
 /// the selected route changes the world.
 fn driver_step_route(state: &GameState) -> Result<DriverStepRouteV1, String> {
-    validate_driver_step_preflight(state)?;
+    let checked = validate_driver_step_preflight(state)?;
     if crate::eternal_opening_v1::owns_action(state) {
         return Ok(DriverStepRouteV1::EternalOpening);
     }
@@ -39226,7 +39739,7 @@ fn driver_step_route(state: &GameState) -> Result<DriverStepRouteV1, String> {
     }
     if crate::twinflame_tyrant_v1::combat::has_pending(state) {
         if crate::drake_hatcher_v1::custody::relevant(state) {
-            return Ok(DriverStepRouteV1::Linked);
+            return Ok(DriverStepRouteV1::Linked(checked));
         }
         crate::heraldic_banner_v1::validate_state(state)?;
         event::validate_exile_if_dies_replacements(state).map_err(|source| {
@@ -39237,7 +39750,7 @@ fn driver_step_route(state: &GameState) -> Result<DriverStepRouteV1, String> {
     }
     event::validate_exile_if_dies_replacements(state)
         .map_err(|source| format!("invalid exile-if-dies replacement authority for {source:?}"))?;
-    Ok(DriverStepRouteV1::Linked)
+    Ok(DriverStepRouteV1::Linked(checked))
 }
 
 /// [`driver_step_route`] in a metered frame (`step_bound_v1`): the
@@ -39271,8 +39784,8 @@ fn step_after_linked_validation(
             }
             _ => Err("only the actual combat replacement/allocation menu may be answered".into()),
         },
-        DriverStepRouteV1::Linked => {
-            crate::linked_aura_operation_v1::apply_step(state, action, linked)
+        DriverStepRouteV1::Linked(checked) => {
+            crate::linked_aura_operation_v1::apply_step(state, action, linked, checked)
         }
     }
 }
@@ -39281,6 +39794,16 @@ pub(crate) fn step_without_linked_aura_v1(
     state: &mut GameState,
     action: Action,
 ) -> Result<(), String> {
+    step_without_linked_aura_checked_v1(state, action, None)
+}
+
+/// [`step_without_linked_aura_v1`], with the proof of a power and toughness
+/// check since which nothing changed `state`, if there is one.
+pub(crate) fn step_without_linked_aura_checked_v1(
+    state: &mut GameState,
+    action: Action,
+    checked: Option<BattlefieldPtCheckedV1>,
+) -> Result<(), String> {
     // The answer's saved-state checks run in one metered frame (#1093), as
     // the step's route preflight does: the Time Stop journal replays they
     // reach (Hunter's and the pending effect's owners, Garruk's Uprising
@@ -39288,8 +39811,11 @@ pub(crate) fn step_without_linked_aura_v1(
     // interval. A crossing refuses with the crossing latched in the meter,
     // for the step's boundary to settle; every other refusal is unchanged.
     crate::step_bound_v1::validate_metered_on_driver_world_v1(state, |state| {
-        validate_battlefield_pt(state)
-            .map_err(|id| format!("native PT envelope exceeded for {id:?}"))?;
+        match checked {
+            Some(checked) => checked.use_up(state),
+            None => validate_battlefield_pt(state)
+                .map_err(|id| format!("native PT envelope exceeded for {id:?}"))?,
+        }
         crate::high_society_hunter_custody_v45::validate(state)?;
         crate::controlled_creature_grants_v1::validate_color_history(state)?;
         event::validate_exile_if_dies_replacements(state).map_err(|source| {
@@ -39551,17 +40077,17 @@ pub(crate) fn step_without_linked_aura_v1(
             let choices = available_mana_ability_choices(p, id, state);
             #[cfg(feature = "popular-202612-fixtures")]
             if crate::popular_w07_v1::tablet_choice(state, id, &choices) {
-                if !crate::popular_w07_v1::tablet_single_fits(state, p) {
+                if !crate::popular_w07_v1::tablet_single_fits(state, p, id) {
                     return Err("mana ability result exceeds the pool capacity".into());
                 }
                 return activate_mana_ability_for(state, p, id, ManaColor::R, None);
             }
-            let [choice] = choices.as_slice() else {
+            if !single_mana_choice_v1(p, id, state, choices.len()) {
                 return Err(format!(
                     "{id} requires an explicit mana choice from {choices:?}"
                 ));
-            };
-            activate_mana_ability_for(state, p, id, *choice, None)
+            }
+            activate_mana_ability_for(state, p, id, choices[0], None)
         }
         Action::ActivateManaAbilityChoice(id, choice) => {
             let p = state.priority_player;
@@ -39572,7 +40098,7 @@ pub(crate) fn step_without_linked_aura_v1(
                     activate_mana_ability_for_with_checkpoint_scoped(state, p, id, choice, &[], true, ManaActivationV1::TabletDouble)
                 });
             }
-            if choices.len() < 2 {
+            if choices.is_empty() || single_mana_choice_v1(p, id, state, choices.len()) {
                 return Err(format!(
                     "{id} is a single-color source and uses ActivateManaAbility"
                 ));
@@ -68114,6 +68640,14 @@ mod t17_r18_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_r19_w_tests.rs"]
 mod t17_r19_w_tests;
+
+#[cfg(test)]
+#[path = "engine/battlefield_pt_checked_tests.rs"]
+mod battlefield_pt_checked_tests;
+
+#[cfg(test)]
+#[path = "engine/target_prefix_tests.rs"]
+mod target_prefix_tests;
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_r21_copy_tests.rs"]
