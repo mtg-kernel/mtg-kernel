@@ -1,7 +1,7 @@
 //! Timing probe only, not for merging: writes the inputs of a made-up Cube
 //! training run. The weights are a fixed synthetic set, the two forty-card
 //! lists are those of the checked-in deck format test and the seeds are
-//! invented. No trained model, card pool or schedule goes in.
+//! invented by the caller. No trained model, card pool or schedule goes in.
 #![recursion_limit = "512"]
 
 use mtg_kernel::expanded_deck_training_v1 as training;
@@ -9,8 +9,7 @@ use mtg_kernel::native_expanded_training_run_v1::NativeExpandedTrainingRunV1;
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
-const USAGE: &str = "usage: cube_update_profile_inputs_v1 REPOSITORY OUTPUT_DIRECTORY";
-const FIRST_SEED: usize = 2_026_122_200_001;
+const USAGE: &str = "usage: cube_update_profile_inputs_v1 REPOSITORY OUTPUT_DIRECTORY FIRST_SEED";
 const UPDATES: usize = 64;
 const PAIRS: usize = 8;
 
@@ -27,7 +26,7 @@ fn deck(label: &str, basic: &str, cards: [&str; 6]) -> Result<Value, String> {
 
 /// Two games of a pair use the same decks for the same players in swapped
 /// seats. The learner's deck alternates from pair to pair.
-fn game(update: usize, game: usize, decks: &[Value; 2]) -> Value {
+fn game(first_seed: usize, update: usize, game: usize, decks: &[Value; 2]) -> Value {
     let learner_seat = game % 2;
     let learner_deck = game / 2 % 2;
     let seats = [0, 1].map(|seat| {
@@ -37,7 +36,7 @@ fn game(update: usize, game: usize, decks: &[Value; 2]) -> Value {
     json!({
         "episode": {
             "id": format!("profile-u{update:02}-g{game:02}"),
-            "seed": FIRST_SEED + update * 2 * PAIRS + game,
+            "seed": first_seed + update * 2 * PAIRS + game,
             "starting_player": 0,
             "learner_seat": learner_seat,
             "registered": seats,
@@ -65,9 +64,13 @@ fn write_run(path: &Path, run: &Value) -> Result<(), String> {
 
 fn main() -> Result<(), String> {
     let arguments: Vec<PathBuf> = std::env::args_os().skip(1).map(PathBuf::from).collect();
-    let [repository, output] = arguments.as_slice() else {
+    let [repository, output, first_seed] = arguments.as_slice() else {
         return Err(USAGE.into());
     };
+    let first_seed: usize = first_seed
+        .to_str()
+        .and_then(|text| text.parse().ok())
+        .ok_or(USAGE)?;
     let repository = repository
         .canonicalize()
         .map_err(|error| error.to_string())?;
@@ -108,7 +111,7 @@ fn main() -> Result<(), String> {
     let iterations: Vec<Value> = (0..UPDATES)
         .map(|update| {
             let games: Vec<Value> = (0..2 * PAIRS)
-                .map(|index| game(update, index, &decks))
+                .map(|index| game(first_seed, update, index, &decks))
                 .collect();
             json!({"episodes": games})
         })
@@ -139,16 +142,6 @@ fn main() -> Result<(), String> {
         "hand_knowledge_by_name_v2": true
     });
     write_run(&output.join("plain.json"), &run)?;
-
-    run["verified_reads"] = json!("resident");
-    write_run(&output.join("resident.json"), &run)?;
-    run.as_object_mut().unwrap().remove("verified_reads");
-
-    run["update_backward_execution"] = json!("fixed_partition_4");
-    write_run(&output.join("partition4.json"), &run)?;
-    run.as_object_mut()
-        .unwrap()
-        .remove("update_backward_execution");
 
     // The card table widens the same synthetic weights by one tensor.
     let table = mtg_kernel::card_semantics_e1_cube_v1::declared_config_v1(&repository);
