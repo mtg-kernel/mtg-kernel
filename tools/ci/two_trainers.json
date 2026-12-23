@@ -8,13 +8,13 @@
       "name": "before",
       "commit": "245d84235aa6fc53dc6d0961a904b0f58110b731",
       "flags": "-C target-cpu=x86-64-v3",
-      "lto": "off"
+      "lto": "on"
     },
     {
       "name": "after",
       "commit": "head",
       "flags": "-C target-cpu=x86-64-v3",
-      "lto": "off"
+      "lto": "on"
     }
   ]
 }
