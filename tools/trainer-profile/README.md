@@ -1,0 +1,78 @@
+# A recorded profile for the Cube trainer
+
+The compiler makes a faster trainer if it knows which code a training uses. This tool records that once, with made-up games, and checks the result. The trainer still computes the same: every result file has to be the same with and without the profile.
+
+Time per update against a trainer without any compiler flag, on two hosted machines ([run 51248698315](https://github.com/mtg-kernel/mtg-kernel/actions/runs/51248698315), decks from cards that the recording did not use):
+
+| Build | Without the card table | With the card table |
+|---|---|---|
+| `x86-64-v3` and a profile | 0.764 and 0.755 | 0.767 and 0.759 |
+| `x86-64-v3` alone | 0.995 and 1.008 | 0.988 and 0.969 |
+
+The profile makes the difference. The processor type alone brings almost nothing, so the default is a profile without one. That combination has not been measured yet.
+
+## Record
+
+```sh
+gh workflow run trainer-profile.yml -f branch=BRANCH
+```
+
+The run builds a recording trainer from that branch, trains with it and keeps the artifact `trainer-profile` for 90 days:
+
+- `trainer.profdata`: the profile for the compiler
+- `manifest.json`: source, compiler, command, flags, games left out, processor, and the SHA-256 of the other files
+- `functions.json`: the functions that ran, and those left out of the profile on purpose
+- `recorded.profdata`: the recording with all functions
+
+Then it builds a trainer with the profile and lets the trainers train in turns on one machine, with cards that the recording never saw. The run fails if the profile does not fit, or if a result file differs in anything but times and the program's own name. The artifact `trainer-comparison` has the seconds per update. `-f check=false` stops after the recording.
+
+By default all trainers run on every x86-64 processor. With `-f target_cpu=x86-64-v3` the recording trainer and the two compared ones are built for that type, and a third one without any compiler flag joins the comparison (`-f portable=false` leaves it out). The recording and the final build always need the same processor type.
+
+Functions with a separate version per processor type are left out of the profile (`LEFT_OUT` in `trainer_profile.py`). A recording on a processor with AVX-512 would tell the compiler that nobody uses their AVX2 versions.
+
+## Use it in a final build
+
+1. Fetch the artifact `trainer-profile` by the number of its run, and compare the SHA-256 of `manifest.json` with the one in the run's summary:
+
+   ```sh
+   gh run download RUN --name trainer-profile --dir profile
+   echo "SHA256  profile/manifest.json" | sha256sum -c -
+   ```
+
+2. Build with the Cargo command in the manifest and these flags. More `--bin` and `--example` targets may be added. Keep the log. If `CARGO_ENCODED_RUSTFLAGS` is set, even to nothing, Cargo ignores `RUSTFLAGS`, so unset it.
+
+   ```sh
+   unset CARGO_ENCODED_RUSTFLAGS
+   export RUSTFLAGS="-Cprofile-use=$PWD/profile/trainer.profdata -Cllvm-args=-pgo-warn-missing-function"
+   cargo build ... 2>&1 | tee build-log.txt
+   ```
+
+   If the recording had a processor type, add the same `-Ctarget-cpu`.
+
+3. Prove that the profile fits. This also checks the files, the source, the compiler and the processor type (`--target-cpu`, if there is one) against the manifest:
+
+   ```sh
+   python3 tools/trainer-profile/trainer_profile.py check-fit --log build-log.txt --profile profile
+   ```
+
+`trainer_profile.py build --kind guided --profile profile` does steps 2 and 3 for the trainer alone.
+
+## What makes a profile useless
+
+The compiler looks up each function by its name, and the name contains a hash. By default it says nothing if it finds none of them. The hash changes with
+
+- another Cargo command: with or without `--target`, other features, another release profile (LTO, codegen units)
+- another kind of target: the functions of a test build (`cargo test --lib`) have other names, so this profile cannot serve one
+- another compiler version
+
+A changed source can keep the names and still make the counts wrong. So record again after each of these changes. The compiler flags change no name.
+
+`check-fit` proves that a profile fits. With `-pgo-warn-missing-function` the compiler names each function without a profile. The functions left out on purpose must be among them under exactly the names of the recording, and hardly any function that ran may appear there with another hash.
+
+## Made-up games
+
+`cards.json` has a recording half and a timing half without a common card. Each pair of games gets two decks of its own from its game number. `cannot_play_yet` names the cards whose games often stop early, with the reason. Delete a line there once the trainer can play the card.
+
+A game that stops early or never ends is left out and named in the manifest, and the recording starts again without it. More than 12 such games are an error.
+
+The tests are in `tools/ci/tests/test_trainer_profile.py`.
