@@ -6,6 +6,10 @@
 //!   that half of `tools/ci/two_trainers_cards.json`. The halves share no
 //!   card. The file also holds the first game number, the number of updates
 //!   and the games left out because the engine stops them early.
+//!   These cards are missing from the timing half because games with them
+//!   often stop early or never end: Mirrex; Portent; Nomads en-Kor; Consign to
+//!   Memory; Birchlore Rangers; Subterranean Schooner; Katilda, Dawnhart Prime;
+//!   Quirion Beastcaller; Essence Channeler; Meddling Mage.
 //! - a first game number: the two fixed forty-card lists of the checked-in
 //!   deck format test, with twelve different spells.
 #![recursion_limit = "512"]
