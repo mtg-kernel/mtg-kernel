@@ -1,7 +1,8 @@
 //! A mana pool holds 255 of each color, and mana that doesn't fit stops the
 //! game. So a mana action is only offered if everything it makes fits: its own
 //! mana, and what other permanents add when its source is tapped (#1683). That
-//! goes for an additional ability like Mana Confluence's too (#1684).
+//! goes for an additional ability like Mana Confluence's too (#1684). If the
+//! ability costs {1}, paying it can make the room (#1661).
 //!
 //! Every position is played for both seats, live and with a reload before
 //! each decision.
@@ -9,14 +10,18 @@
 
 use mtg_kernel::card_def::{card_id_by_name, ManaSpendRestrictionDef, CARD_DEFS};
 use mtg_kernel::effect::{self, EffectOp, ExecCtx};
-use mtg_kernel::engine::{self, Action, Decision};
+use mtg_kernel::engine::{self, Action, Decision, ReplacedManaAbilityV1};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor::{self, B, C, G, R, U, W};
+use mtg_kernel::priority_action_windows_v1::SeatPriorityWindowsV1;
 use mtg_kernel::rl::legal_action_candidates_v1;
 use mtg_kernel::state::{
     AbilitySourceContractV4, GameObject, GameState, ObjectLinkV4, ObjectStateV4, Step, Target, Zone,
 };
-use mtg_kernel::surface_v2::{SurfaceAction, SurfaceDecision};
+use mtg_kernel::surface_v2::{
+    HarnessSurfaceV2, PriorityModeV1, SuppressionAuditMode, SuppressionReason, SurfaceAction,
+    SurfaceDecision,
+};
 
 const CUB: &str = "Badgermole Cub";
 const GROWTH: &str = "Wild Growth";
@@ -264,28 +269,42 @@ impl Game {
         floating: &[(ManaColor, u8)],
         expected: &[(Action, Mana)],
     ) -> Vec<Game> {
+        let rows: Vec<(Action, [u8; 6])> = expected
+            .iter()
+            .map(|(action, mana)| (action.clone(), pool(&[floating, &mana[..]].concat())))
+            .collect();
+        self.check_pools(source, &[], floating, &rows)
+    }
+
+    /// `check` where the menu to compare with is the one with `roomy` mana,
+    /// and `expected` has the whole pool after each action.
+    #[track_caller]
+    fn check_pools(
+        &self,
+        source: ObjectId,
+        roomy: &[(ManaColor, u8)],
+        floating: &[(ManaColor, u8)],
+        expected: &[(Action, [u8; 6])],
+    ) -> Vec<Game> {
         let name = CARD_DEFS[self.state.objects.get(source).card_def as usize].name;
         let label = format!(
             "{name}, {:?}, reload {}, {floating:?}",
             self.player, self.reload
         );
         let mut empty = self.copy();
-        empty.set_mana(&[]);
+        empty.set_mana(roomy);
         let all = empty.taps(source);
         for (action, _) in expected {
             assert!(all.contains(action), "{label}: {action:?} not in {all:?}");
         }
-        let made = |action: &Action| {
-            let row = expected.iter().find(|(offered, _)| offered == action);
-            row.map(|(_, mana)| pool(mana))
-        };
+        let offered = |action: &Action| expected.iter().any(|(row, _)| row == action);
 
         let mut game = self.copy();
         game.set_mana(floating);
         let mut left = all.clone();
-        left.retain(|action| made(action).is_some());
+        left.retain(offered);
         assert_eq!(game.taps(source), left, "{label}");
-        for action in all.iter().filter(|action| made(action).is_none()) {
+        for action in all.iter().filter(|action| !offered(action)) {
             game.next();
             let before = game.state.diagnostic_state_hash();
             assert!(
@@ -300,14 +319,10 @@ impl Game {
         }
         expected
             .iter()
-            .map(|(action, mana)| {
+            .map(|(action, after)| {
                 let mut played = game.copy();
                 played.act(action.clone());
-                let mut after = pool(floating);
-                for (total, added) in after.iter_mut().zip(pool(mana)) {
-                    *total += added;
-                }
-                assert_eq!(played.mana(), after, "{label}: {action:?}");
+                assert_eq!(played.mana(), *after, "{label}: {action:?}");
                 played.next();
                 played
             })
@@ -1066,6 +1081,409 @@ fn issue1700_popular_mox_amber_without_a_color_triggers_nothing() {
             for played in game.check_empty(amber, &floating) {
                 assert!(played.state.objects.get(amber).tapped);
             }
+        }
+    }
+}
+
+/// These lands have "{T}: Add {C}" and "{1}, {T}: Add one mana of any color."
+const PAID_LANDS: [&str; 4] = [
+    "Heap Gate",
+    "Conduit Pylons",
+    "Planar Nexus",
+    "Talon Gates of Madara",
+];
+
+/// An action, the mana that pays its {1} if it has that cost, and the mana it
+/// makes.
+type Paid = (Action, Option<ManaColor>, Mana);
+
+/// `check` for a land with a paid ability. The menu to compare with has one
+/// colorless mana for the {1} and room for everything.
+#[track_caller]
+fn check_paid(game: &Game, land: ObjectId, floating: &[(ManaColor, u8)], rows: &[Paid]) {
+    let expected: Vec<(Action, [u8; 6])> = rows
+        .iter()
+        .map(|(action, paid, made)| {
+            let mut after = pool(floating);
+            if let Some(paid) = paid {
+                after[paid.pool_index()] -= 1;
+            }
+            for (total, added) in after.iter_mut().zip(pool(made)) {
+                *total += added;
+            }
+            (action.clone(), after)
+        })
+        .collect();
+    for played in game.check_pools(land, &[(C, 1)], floating, &expected) {
+        assert!(played.state.objects.get(land).tapped);
+    }
+}
+
+/// One mana of `color`, and what other permanents add to it.
+fn with_extra(color: ManaColor, extra: &[(ManaColor, u8)]) -> Mana {
+    let mut made = vec![(color, 1)];
+    made.extend(extra);
+    made
+}
+
+/// The free tap for {C}.
+fn free_tap(land: ObjectId, extra: &[(ManaColor, u8)]) -> Paid {
+    let action = Action::ActivateManaAbilityChoice(land, C);
+    (action, None, with_extra(C, extra))
+}
+
+/// The paid tap for each color in `made`, all paid with `paid`.
+fn paid_taps(
+    land: ObjectId,
+    made: &[ManaColor],
+    paid: ManaColor,
+    extra: &[(ManaColor, u8)],
+) -> Vec<Paid> {
+    made.iter()
+        .map(|&color| {
+            let action = Action::ActivateManaAbilityChoice(land, color);
+            (action, Some(paid), with_extra(color, extra))
+        })
+        .collect()
+}
+
+/// `FIVE_COLORS` without `color`.
+fn others(color: ManaColor) -> Vec<ManaColor> {
+    FIVE_COLORS.into_iter().filter(|&c| c != color).collect()
+}
+
+/// The colorless mana usually pays. With 255 of a color floating, the land can
+/// still make that color, because one of the 255 pays for it.
+#[test]
+fn issue1661_a_paid_lands_cost_makes_room_for_its_mana() {
+    for name in PAID_LANDS {
+        for mut game in games() {
+            let land = game.put(name);
+            let free = free_tap(land, &[]);
+            for held in FIVE_COLORS {
+                for floating in [100, 254] {
+                    let mut rows = paid_taps(land, &FIVE_COLORS, C, &[]);
+                    rows.push(free.clone());
+                    check_paid(&game, land, &[(held, floating), (C, 1)], &rows);
+                }
+                let mut rows = paid_taps(land, &others(held), C, &[]);
+                rows.extend(paid_taps(land, &[held], held, &[]));
+                rows.push(free.clone());
+                check_paid(&game, land, &[(held, 255), (C, 1)], &rows);
+
+                let mut rows = paid_taps(land, &FIVE_COLORS, held, &[]);
+                rows.push(free.clone());
+                check_paid(&game, land, &[(held, 255)], &rows);
+            }
+            // The free tap has no cost that could make room.
+            let rows = paid_taps(land, &FIVE_COLORS, C, &[]);
+            check_paid(&game, land, &[(C, 255)], &rows);
+        }
+    }
+}
+
+/// Skycloud Expanse has only "{1}, {T}: Add {W}{U}." The {1} can make room in
+/// one of the two colors, not in both.
+#[test]
+fn issue1661_skycloud_expanses_cost_makes_room_for_one_of_its_colors() {
+    for mut game in games() {
+        let land = game.put("Skycloud Expanse");
+        let cases: [(Mana, Option<ManaColor>); 8] = [
+            (vec![(C, 1)], Some(C)),
+            (vec![(W, 254), (U, 254), (C, 1)], Some(C)),
+            (vec![(W, 255), (C, 1)], Some(W)),
+            (vec![(U, 255), (C, 1)], Some(U)),
+            (vec![(W, 255), (U, 254), (C, 1)], Some(W)),
+            (vec![(W, 255)], Some(W)),
+            (vec![(G, 255), (C, 1)], Some(C)),
+            (vec![(W, 255), (U, 255), (C, 1)], None),
+        ];
+        for (floating, paid) in cases {
+            let made = vec![(W, 1), (U, 1)];
+            let row = paid.map(|paid| (Action::ActivateManaAbility(land), Some(paid), made));
+            check_paid(&game, land, &floating, row.as_slice());
+        }
+    }
+}
+
+/// The rules for a player's priority windows, and whether each asks if a plot
+/// is all that is left (#1708).
+const WINDOW_RULES: [(SeatPriorityWindowsV1, bool); 4] = [
+    (SeatPriorityWindowsV1::HarnessV2, false),
+    (SeatPriorityWindowsV1::ActionWindowsEndStepV1, false),
+    (SeatPriorityWindowsV1::ActionWindowsV1, true),
+    (SeatPriorityWindowsV1::EngineWindowsV1, true),
+];
+
+/// A surface on which both seats play by `rule`.
+fn surface(rule: SeatPriorityWindowsV1) -> HarnessSurfaceV2 {
+    if rule == SeatPriorityWindowsV1::EngineWindowsV1 {
+        return HarnessSurfaceV2::new_with_priority_mode_v1(
+            PriorityModeV1::EngineWindowsV1,
+            SuppressionAuditMode::Full,
+        );
+    }
+    let mut surface = HarnessSurfaceV2::new();
+    surface.set_action_window_seats_v1([rule; 2]).unwrap();
+    surface
+}
+
+/// With 255 white and 255 blue mana, no payment makes room for Skycloud
+/// Expanse's {W}{U}, so it isn't offered. Under Arcane Laboratory a plot is
+/// then all that is left. It can be taken in the engine and under the two
+/// rules that ask. The other two pass over it, as they do without the land.
+#[test]
+fn issue1661_the_only_plot_beside_a_full_skycloud_expanse_can_be_taken() {
+    for expanse in [true, false] {
+        for mut game in games() {
+            let player = game.player;
+            if expanse {
+                game.put("Skycloud Expanse");
+            }
+            game.put("Arcane Laboratory");
+            let paladin = game.put_for(player, "Spinewoods Paladin", Zone::Hand);
+            game.state.players[player.index()].spells_cast_this_turn = 1;
+            game.set_mana(&[(W, 255), (U, 255), (G, 1)]);
+            let only_the_plot = Decision::CastSpellOrPass {
+                player,
+                castable_spells: Vec::new(),
+                mana_abilities: Vec::new(),
+                land_drops: Vec::new(),
+                activatable_abilities: Vec::new(),
+                plot_actions: vec![paladin],
+            };
+            let check_plotted = |state: &GameState| {
+                let card = state.objects.get(paladin);
+                assert_eq!(card.zone, Zone::Exile);
+                assert!(card.plotted_turn.is_some());
+                let mana = state.players[player.index()].mana_pool.map(u32::from);
+                assert_eq!(mana[G.pool_index()], 0);
+                assert_eq!(mana.iter().sum::<u32>(), 507);
+            };
+
+            let mut raw = game.copy();
+            assert_eq!(raw.next(), only_the_plot);
+            raw.act(Action::PlotSpell(paladin));
+            check_plotted(&raw.state);
+            raw.next();
+
+            for (rule, asks) in WINDOW_RULES {
+                let label = format!("{rule:?}, {player:?}, reload {}, {expanse}", game.reload);
+                let mut state = game.state.clone();
+                if game.reload {
+                    let saved = serde_json::to_vec(&state).unwrap();
+                    state = serde_json::from_slice(&saved).unwrap();
+                }
+                let mut surface = surface(rule);
+                let decision = surface.next_decision(&mut state);
+                if !asks {
+                    let passed = &surface.suppressions()[0];
+                    assert_eq!(passed.reason, SuppressionReason::NoRealOption, "{label}");
+                    // The mana is gone, and the opponent may play the Island
+                    // they drew for their own turn.
+                    let opponent = player.opponent();
+                    assert_eq!(state.active_player, opponent, "{label}");
+                    let mana = state.players[player.index()].mana_pool;
+                    assert_eq!(mana, [0; 6], "{label}");
+                    assert_eq!(state.objects.get(paladin).zone, Zone::Hand, "{label}");
+                    let island = Decision::CastSpellOrPass {
+                        player: opponent,
+                        castable_spells: Vec::new(),
+                        mana_abilities: Vec::new(),
+                        land_drops: state.players[opponent.index()].hand.clone(),
+                        activatable_abilities: Vec::new(),
+                        plot_actions: Vec::new(),
+                    };
+                    assert_eq!(state.players[opponent.index()].hand.len(), 1, "{label}");
+                    assert_eq!(decision, SurfaceDecision::Decision(island), "{label}");
+                    continue;
+                }
+                assert_eq!(
+                    decision,
+                    SurfaceDecision::Decision(only_the_plot.clone()),
+                    "{label}"
+                );
+                let plot = SurfaceAction::Action(Action::PlotSpell(paladin));
+                assert!(
+                    legal_action_candidates_v1(&decision, &state)
+                        .unwrap()
+                        .iter()
+                        .any(|row| row.surface_action == plot),
+                    "{label}"
+                );
+                surface
+                    .apply(&mut state, plot)
+                    .unwrap_or_else(|error| panic!("{label}: {error}"));
+                check_plotted(&state);
+            }
+        }
+    }
+}
+
+/// Wild Growth adds {G} to each tap, whatever the land makes. One mana pays, so
+/// it can make room for the land's mana or for that {G}, not for both.
+#[test]
+fn issue1661_a_paid_lands_cost_makes_room_for_wild_growths_green() {
+    let green = [(G, 1)];
+    for name in PAID_LANDS {
+        for mut game in games() {
+            let land = game.put(name);
+            game.enchant(GROWTH, land);
+            let free = free_tap(land, &green);
+
+            let mut rows = paid_taps(land, &FIVE_COLORS, C, &green);
+            rows.push(free.clone());
+            check_paid(&game, land, &[(G, 253), (C, 1)], &rows);
+
+            let mut rows = paid_taps(land, &others(G), C, &green);
+            rows.extend(paid_taps(land, &[G], G, &green));
+            rows.push(free.clone());
+            check_paid(&game, land, &[(G, 254), (C, 1)], &rows);
+
+            let mut rows = paid_taps(land, &[W, B, R], C, &green);
+            rows.extend(paid_taps(land, &[U], U, &green));
+            rows.extend(paid_taps(land, &[G], G, &green));
+            rows.push(free);
+            check_paid(&game, land, &[(U, 255), (G, 254), (C, 1)], &rows);
+
+            let rows = paid_taps(land, &others(G), G, &green);
+            check_paid(&game, land, &[(G, 255), (C, 1)], &rows);
+
+            let rows = paid_taps(land, &[W, B, R], G, &green);
+            check_paid(&game, land, &[(U, 255), (G, 255), (C, 1)], &rows);
+        }
+    }
+
+    for mut game in games() {
+        let land = game.put("Skycloud Expanse");
+        game.enchant(GROWTH, land);
+        let cases: [(Mana, Option<ManaColor>); 4] = [
+            (vec![(G, 254), (C, 1)], Some(C)),
+            (vec![(G, 255), (C, 1)], Some(G)),
+            (vec![(W, 255), (G, 254), (C, 1)], Some(W)),
+            (vec![(W, 255), (G, 255), (C, 1)], None),
+        ];
+        for (floating, paid) in cases {
+            let made = vec![(W, 1), (U, 1), (G, 1)];
+            let row = paid.map(|paid| (Action::ActivateManaAbility(land), Some(paid), made));
+            check_paid(&game, land, &floating, row.as_slice());
+        }
+    }
+}
+
+/// Yavimaya makes the land a Forest. So it also has a free {G} of its own, and
+/// Utopia Sprawl and Nissa see it.
+#[test]
+fn issue1661_a_paid_forest_makes_room_for_sprawl_and_nissa() {
+    for mut game in games() {
+        game.put("Yavimaya, Cradle of Growth");
+        let mut nissa = game.copy();
+
+        let land = game.put("Heap Gate");
+        game.sprawl(land, B);
+        let black = [(B, 1)];
+        let forest = Action::ActivateLandTypeManaV1(land, G);
+        let mut rows = paid_taps(land, &others(B), C, &black);
+        rows.extend(paid_taps(land, &[B], B, &black));
+        rows.push(free_tap(land, &black));
+        rows.push((forest, None, with_extra(G, &black)));
+        check_paid(&game, land, &[(B, 254), (C, 1)], &rows);
+        let rows = paid_taps(land, &others(B), B, &black);
+        check_paid(&game, land, &[(B, 255), (C, 1)], &rows);
+
+        nissa.cast("Nissa, Who Shakes the World", &[(G, 2), (C, 3)]);
+        let land = nissa.put("Heap Gate");
+        let green = [(G, 1)];
+        let mut rows = paid_taps(land, &others(G), C, &green);
+        rows.extend(paid_taps(land, &[G], G, &green));
+        rows.push(free_tap(land, &green));
+        check_paid(&nissa, land, &[(G, 254), (C, 1)], &rows);
+        let rows = paid_taps(land, &others(G), G, &green);
+        check_paid(&nissa, land, &[(G, 255), (C, 1)], &rows);
+    }
+}
+
+/// Under Contamination each of the land's two abilities makes one {B}. The {1}
+/// makes room for that {B} or for Wild Growth's {G}. How much of the ability's
+/// own color floats doesn't matter.
+#[test]
+fn issue1661_a_paid_land_under_contamination_makes_room_for_its_black() {
+    for mut game in games() {
+        game.put_for(game.player.opponent(), "Contamination", Zone::Battlefield);
+        let land = game.put("Talon Gates of Madara");
+        let expanse = game.put("Skycloud Expanse");
+        let paid_tap =
+            Action::ActivateReplacedManaAbilityV1(land, ReplacedManaAbilityV1::Printed(W), None);
+        let rows = |extra: &[(ManaColor, u8)], free: bool, paid: Option<ManaColor>| {
+            let made = with_extra(B, extra);
+            let mut rows: Vec<Paid> = Vec::new();
+            if free {
+                rows.push((Action::ActivateManaAbility(land), None, made.clone()));
+            }
+            if paid.is_some() {
+                rows.push((paid_tap.clone(), paid, made));
+            }
+            rows
+        };
+        check_paid(&game, land, &[(B, 254), (C, 1)], &rows(&[], true, Some(C)));
+        check_paid(&game, land, &[(W, 255), (C, 1)], &rows(&[], true, Some(C)));
+        check_paid(&game, land, &[(B, 255), (C, 1)], &rows(&[], false, Some(B)));
+
+        let cases: [(Mana, ManaColor); 2] = [
+            (vec![(W, 255), (U, 255), (C, 1)], C),
+            (vec![(B, 255), (C, 1)], B),
+        ];
+        for (floating, paid) in cases {
+            let row = (
+                Action::ActivateManaAbility(expanse),
+                Some(paid),
+                vec![(B, 1)],
+            );
+            check_paid(&game, expanse, &floating, &[row]);
+        }
+
+        game.enchant(GROWTH, land);
+        let green = [(G, 1)];
+        check_paid(
+            &game,
+            land,
+            &[(G, 254), (C, 1)],
+            &rows(&green, true, Some(C)),
+        );
+        check_paid(
+            &game,
+            land,
+            &[(G, 255), (C, 1)],
+            &rows(&green, false, Some(G)),
+        );
+        let full = [(B, 255), (G, 255), (C, 1)];
+        check_paid(&game, land, &full, &rows(&green, false, None));
+    }
+}
+
+/// Damping Sphere turns Skycloud Expanse's two mana into one {C}. A tap for one
+/// mana stays as it is.
+#[test]
+fn issue1661_a_paid_land_under_damping_sphere_makes_room_for_what_it_adds() {
+    for mut game in games() {
+        game.put_for(game.player.opponent(), "Damping Sphere", Zone::Battlefield);
+        let gates = game.put("Talon Gates of Madara");
+        let mut rows = paid_taps(gates, &others(U), C, &[]);
+        rows.extend(paid_taps(gates, &[U], U, &[]));
+        rows.push(free_tap(gates, &[]));
+        check_paid(&game, gates, &[(U, 255), (C, 1)], &rows);
+
+        let land = game.put("Skycloud Expanse");
+        let tap = Action::ActivateManaAbility(land);
+        let pools: [Mana; 2] = [vec![(C, 255)], vec![(W, 255), (U, 255), (C, 1)]];
+        for floating in pools {
+            let row = (tap.clone(), Some(C), vec![(C, 1)]);
+            check_paid(&game, land, &floating, &[row]);
+        }
+        game.enchant(GROWTH, land);
+        for (green, paid) in [(254, C), (255, G)] {
+            let row = (tap.clone(), Some(paid), vec![(C, 1), (G, 1)]);
+            check_paid(&game, land, &[(G, green), (C, 1)], &[row]);
         }
     }
 }

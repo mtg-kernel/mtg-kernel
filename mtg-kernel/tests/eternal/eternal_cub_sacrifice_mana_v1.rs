@@ -1012,41 +1012,67 @@ fn issue1619_a_hidden_cub_changes_no_payment() {
     }
 }
 
+/// Taps the creature `source` for its paid ability with different floating
+/// mana, beside one Cub. Its {1} makes room for its mana or for the Cub's {G},
+/// not for both.
+fn check_paid_tap(game: &mut Game, name: &str, source: ObjectId) {
+    let (green, colorless) = (ManaColor::G, ManaColor::C);
+    for (floating, color, left) in [
+        (100, green, Some((102, 0))),
+        (254, ManaColor::W, Some((255, 0))),
+        (254, green, Some((255, 1))),
+        (255, ManaColor::W, Some((255, 1))),
+        (255, green, None),
+    ] {
+        game.set_mana(game.player, &[(green, floating), (colorless, 1)]);
+        let label = format!("{name}, {floating} green, {color:?}, {}", game.label());
+        let action = Action::ActivateManaAbilityChoice(source, color);
+        assert_eq!(
+            game.taps(source).contains(&action),
+            left.is_some(),
+            "{label}"
+        );
+        let Some((green_left, colorless_left)) = left else {
+            game.refuse(action);
+            continue;
+        };
+        let mut copy = game.copy();
+        copy.act(action);
+        let mut expected = pool(&[(green, green_left), (colorless, colorless_left)]);
+        if color != green {
+            expected[color.pool_index()] = 1;
+        }
+        assert_eq!(copy.mana(), expected, "{label}");
+        assert!(copy.state.objects.get(source).tapped, "{label}");
+        copy.next();
+    }
+}
+
 /// A creature that is tapped for a paid ability stays, and the Cub adds {G}
 /// for it too. Its {1} makes room in the same way (#1661).
 #[test]
 fn issue1661_a_paid_tap_makes_room_for_the_cubs_green() {
-    let (green, colorless) = (ManaColor::G, ManaColor::C);
     for name in ["Prophetic Prism", "Giant's Boulder"] {
         for mut game in games() {
             game.put(CUB, Zone::Battlefield);
             let rock = game.put(name, Zone::Battlefield);
             game.animate(rock);
-            for (floating, color, left) in [
-                (100, green, Some((102, 0))),
-                (254, ManaColor::W, Some((255, 0))),
-                (254, green, Some((255, 1))),
-                (255, ManaColor::W, Some((255, 1))),
-                (255, green, None),
-            ] {
-                game.set_mana(game.player, &[(green, floating), (colorless, 1)]);
-                let label = format!("{name}, {floating} green, {color:?}, {}", game.label());
-                let action = Action::ActivateManaAbilityChoice(rock, color);
-                assert_eq!(game.taps(rock).contains(&action), left.is_some(), "{label}");
-                let Some((green_left, colorless_left)) = left else {
-                    game.refuse(action);
-                    continue;
-                };
-                let mut copy = game.copy();
-                copy.act(action);
-                let mut expected = pool(&[(green, green_left), (colorless, colorless_left)]);
-                if color != green {
-                    expected[color.pool_index()] = 1;
-                }
-                assert_eq!(copy.mana(), expected, "{label}");
-                assert!(copy.state.objects.get(rock).tapped, "{label}");
-                copy.next();
-            }
+            check_paid_tap(&mut game, name, rock);
+        }
+    }
+}
+
+/// The same for a land that the Cub itself makes a creature (#1661).
+#[test]
+fn issue1661_a_paid_creature_land_makes_room_for_the_cubs_green() {
+    for name in ["Heap Gate", "Planar Nexus"] {
+        for mut game in games() {
+            let land = game.put(name, Zone::Battlefield);
+            game.set_mana(game.player, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+            game.cast(CUB);
+            assert!(game.is_creature(land));
+            assert!(!game.state.objects.get(land).tapped);
+            check_paid_tap(&mut game, name, land);
         }
     }
 }

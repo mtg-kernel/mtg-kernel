@@ -21641,8 +21641,7 @@ fn is_lotus_petal_cost(def: &card_def::CardDef, cost: ManaAbilityCostDef) -> boo
 ///
 /// It covers free abilities (#1683, #1684), a source that is tapped and
 /// sacrificed for its own mana, where Badgermole Cub adds {G} for a creature
-/// (#1619), and paid abilities like Prophetic Prism's (#1661). The paid
-/// ability of a land gets `usual`, and the caller's own checks decide.
+/// (#1619), and paid abilities like Prophetic Prism's or Heap Gate's (#1661).
 #[allow(clippy::too_many_arguments)]
 fn mana_payment_with_room<'a>(
     player: PlayerId,
@@ -21657,7 +21656,7 @@ fn mana_payment_with_room<'a>(
     let usual = std::borrow::Cow::Borrowed(usual);
     let sacrificed = ability.cost == ManaAbilityCostDef::TapAndSacrificeSelf
         || is_lotus_petal_cost(def, ability.cost);
-    let paid = mana_cost.generic != 0 && !object_has_type(state, source, CardType::Land);
+    let paid = mana_cost.generic != 0;
     // The menu for a creature cost checks each creature by itself.
     let free = *mana_cost == Cost::zero()
         && ability.cost != ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1;
@@ -21692,7 +21691,8 @@ fn mana_payment_with_room<'a>(
     let floating = state.players[player.index()].mana_pool;
     let cap = usize::from(u8::MAX);
     // Each permanent adds at most one mana to each tap. With that much room,
-    // don't look for the ones that do.
+    // don't look for the ones that do. A permanent that replaces the mana with
+    // one of another color adds none itself, so its place is enough for that.
     let taps = usual.taps.len() + 1;
     let fullest = (0..6)
         .map(|index| {
@@ -21704,10 +21704,21 @@ fn mana_payment_with_room<'a>(
         return Some(usual);
     }
     let made = incoming.iter().sum::<usize>();
-    // Mana that nothing makes triggers nothing (106.12a). The menu for
-    // replaced mana checks its own output.
-    if made == 0 || tap_output_will_be_replaced(state, source, ability.cost, made >= 2) {
+    // Mana that nothing makes triggers nothing (106.12a).
+    if made == 0 {
         return Some(usual);
+    }
+    if tap_output_will_be_replaced(state, source, ability.cost, made >= 2) {
+        // The menu for replaced mana checks its own output. Only a paid
+        // ability can make room for that output here (#1661).
+        if !paid {
+            return Some(usual);
+        }
+        #[cfg(feature = "eternal-fixtures")]
+        if let Some(effect) = replaced_mana_v1::replacement(state, source) {
+            incoming = [0; 6];
+            incoming[effect.output().pool_index()] = 1;
+        }
     }
     #[cfg(feature = "eternal-fixtures")]
     let left = {
@@ -22166,7 +22177,9 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
             {
                 return Err("fixed multi-color mana requires its pure primary tap recipe".into());
             }
+            // `mana_plan` leaves room for a paid bundle once it has paid.
             if !replaced_output
+                && additional.is_none_or(|ability| ability.mana_cost.generic == 0)
                 && !fixed_colors_fit_in_pool(state.players[player.index()].mana_pool, colors)
             {
                 return Err("mana bundle exceeds the pool capacity".into());
