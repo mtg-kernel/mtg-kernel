@@ -3851,16 +3851,15 @@ fn contamination_prices_the_filter_before_reserving_black_and_each_trigger() {
         );
         let tap = Action::ActivateManaAbility(land);
         assert!(land_taps(&mut state, land).is_empty());
-        for initial in [[0, 0, 255, 0, 254, 0], [0, 0, 255, 0, 0, 1]] {
-            // Either Growth will overflow, or the generic payment will
-            // spend colorless first, leaving no room for the incoming B.
-            state.players[actor.index()].mana_pool = initial;
-            assert!(land_taps(&mut state, land).is_empty());
-            reject_tap(&state, tap.clone());
-        }
-        for green in [0, 253] {
+        // Whichever color pays, the B or a Growth will overflow.
+        state.players[actor.index()].mana_pool = [0, 0, 255, 0, 254, 0];
+        assert!(land_taps(&mut state, land).is_empty());
+        reject_tap(&state, tap.clone());
+        // Black pays and leaves room for the incoming B, even beside a
+        // colorless mana, which usually pays first (#1661).
+        for (green, colorless) in [(0, 0), (253, 0), (0, 1)] {
             let mut game = state.clone();
-            game.players[actor.index()].mana_pool = [0, 0, 255, 0, green, 0];
+            game.players[actor.index()].mana_pool = [0, 0, 255, 0, green, colorless];
             assert_eq!(
                 land_taps(&mut game, land).as_slice(),
                 std::slice::from_ref(&tap)
@@ -3879,7 +3878,7 @@ fn contamination_prices_the_filter_before_reserving_black_and_each_trigger() {
             );
             assert_eq!(
                 loaded.players[actor.index()].mana_pool,
-                [0, 0, 255, 0, green + 2, 0]
+                [0, 0, 255, 0, green + 2, colorless]
             );
         }
     }
