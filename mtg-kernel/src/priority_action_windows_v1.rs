@@ -58,8 +58,8 @@ pub enum SeatPriorityWindowsV1 {
     /// with the same card, color and cost target opens, if the first one's mana
     /// leaves no room for it. In builds without the Eternal cards it can miss
     /// what only an ordinary mana source tapped by hand opens, because
-    /// automatic payment would spend another source on a paid mana ability
-    /// (#1708).
+    /// automatic payment would spend another source or floating mana on a paid
+    /// mana ability, or because the source is then tapped (#1708).
     #[serde(rename = "action-windows-v1")]
     ActionWindowsV1,
     /// [`Self::ActionWindowsV1`]'s test, applied only in the end step: for
@@ -232,12 +232,17 @@ thread_local! {
 /// The (source, color) pairs autopay can pay with for `player` right now,
 /// read from the engine itself: `mana::gather_sources_for_spell` for a
 /// noncreature and for a creature spell (some sources pay creature spells
-/// only). An activation of one of these pairs without a cost target adds
-/// nothing autopay could not already use, so the mana test skips it; every
+/// only). The mana test skips an activation of one of these pairs without a
+/// cost target, because autopay can already use its mana for a spell. Every
 /// other activation (a sacrifice or life cost, a paid filtering ability, a
 /// cost that taps or sacrifices another object, mana autopay only gives a
 /// spell with particular subtypes) is searched. Searching an activation
 /// autopay could have made is never wrong, only slower.
+///
+/// Skipping one can miss a play (#1708). For a paid mana ability autopay may
+/// spend another source or floating mana that a spell needs, where the player
+/// could tap this source by hand and pay with its mana. And a spell can need
+/// the source to be tapped: Luminous Rebuke costs less for a tapped creature.
 ///
 /// Builds with `eternal-fixtures` skip nothing: their cards add mana on a tap
 /// outside the payment planner (Utopia Sprawl, Wild Growth: the eternal hooks
