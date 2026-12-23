@@ -2,8 +2,65 @@ use super::super::tests::group_bytes;
 use super::*;
 use crate::expanded_deck_training_v1::tests::replay_fixture;
 use std::cell::Cell;
+use std::sync::Condvar;
+use std::time::Duration;
 
 const NOT_REPRODUCED: &str = "stored tensor does not reproduce rollout outputs";
+
+/// Makes the checks of one collection independent of timing and of what the
+/// parse-ahead store keeps: every game stays held, and the job that adds the
+/// last of `games` ends only after a worker without a job has checked all it
+/// could, so at least every other game.
+pub(super) struct HeldGamesV1 {
+    games: usize,
+    held: Mutex<Vec<Arc<ExpandedTrajectoryV1>>>,
+    checked: (Mutex<bool>, Condvar),
+}
+
+thread_local! {
+    static HOLD_NEXT_V1: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+impl FinishedGamesV1<'_> {
+    /// Holds the next collection this thread starts, which plays `games`
+    /// games on two or more workers ([`HeldGamesV1`]).
+    pub(in crate::expanded_deck_training_v1) fn hold_next_for_test_v1(games: usize) {
+        HOLD_NEXT_V1.set(Some(games));
+    }
+}
+
+impl HeldGamesV1 {
+    pub(super) fn requested_v1() -> Option<Self> {
+        HOLD_NEXT_V1.take().map(|games| Self {
+            games,
+            held: Mutex::default(),
+            checked: Default::default(),
+        })
+    }
+
+    pub(super) fn add_v1(&self, game: &Arc<ExpandedTrajectoryV1>) {
+        let added = {
+            let mut held = self.held.lock().unwrap();
+            held.push(Arc::clone(game));
+            held.len()
+        };
+        if added == self.games {
+            // The limit only ends a run in which another job failed.
+            let (checked, changed) = &self.checked;
+            let limit = Duration::from_secs(600);
+            let waited = changed
+                .wait_timeout_while(checked.lock().unwrap(), limit, |checked| !*checked)
+                .unwrap()
+                .1;
+            assert!(!waited.timed_out(), "no idle worker checked the games");
+        }
+    }
+
+    pub(super) fn checked_v1(&self) {
+        *self.checked.0.lock().unwrap() = true;
+        self.checked.1.notify_all();
+    }
+}
 
 /// A made-up game of one-row decisions by `ACTORS`, seat 0 the learner's, and
 /// the models that played it.

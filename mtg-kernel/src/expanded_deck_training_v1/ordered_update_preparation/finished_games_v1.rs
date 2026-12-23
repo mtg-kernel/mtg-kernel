@@ -65,6 +65,8 @@ struct WaitingRowsV1 {
 pub(in super::super) struct FinishedGamesV1<'a> {
     learner: &'a ExpandedSeatBehaviorV1,
     waiting: Mutex<Vec<WaitingRowsV1>>,
+    #[cfg(test)]
+    hold: Option<tests::HeldGamesV1>,
 }
 
 impl<'a> FinishedGamesV1<'a> {
@@ -72,6 +74,8 @@ impl<'a> FinishedGamesV1<'a> {
         Self {
             learner,
             waiting: Mutex::default(),
+            #[cfg(test)]
+            hold: tests::HeldGamesV1::requested_v1(),
         }
     }
 
@@ -87,6 +91,10 @@ impl<'a> FinishedGamesV1<'a> {
                 game: Arc::downgrade(game),
             }));
         }
+        #[cfg(test)]
+        if let Some(hold) = &self.hold {
+            hold.add_v1(game);
+        }
     }
 
     /// Checks waiting games on this thread while other games are `playing`,
@@ -99,6 +107,10 @@ impl<'a> FinishedGamesV1<'a> {
     ) {
         while playing() {
             let Some((rows, game, acting)) = self.claim_v1(policy, opponents) else {
+                #[cfg(test)]
+                if let Some(hold) = &self.hold {
+                    hold.checked_v1();
+                }
                 return;
             };
             let passed = catch_unwind(AssertUnwindSafe(|| {

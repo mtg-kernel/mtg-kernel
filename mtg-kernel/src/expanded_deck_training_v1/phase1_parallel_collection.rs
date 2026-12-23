@@ -1155,7 +1155,8 @@ mod tests {
 
     /// A parallel collection checks its finished games on idle workers, and an
     /// update over checked games writes the checkpoint and the receipt, apart
-    /// from its times, of an update that replays every decision itself.
+    /// from its times, of an update that replays every decision itself. Which
+    /// decisions the update left out shows on changed stored bits.
     #[test]
     fn games_checked_while_others_play_give_the_update_of_unchecked_games() {
         let run = thread::Builder::new()
@@ -1172,7 +1173,10 @@ mod tests {
             take_passed_games_v1, PassedGameV1, DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES,
             DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
         };
-        let math = TrainingMathV1::PlatformLibm;
+        const NOT_REPRODUCED: &str = "stored tensor does not reproduce rollout outputs";
+        // The worker with the last game waits until the other, which has none
+        // left, has checked the finished ones.
+        FinishedGamesV1::hold_next_for_test_v1(5);
         let (root, pins) = collect_parallel_for_parse_ahead_test_v1("checked-games");
         let receipt: Value =
             serde_json::from_slice(&fs::read(root.join("collect/collection.json")).unwrap())
@@ -1180,23 +1184,16 @@ mod tests {
         let source: ExpandedModelSourceV1 =
             serde_json::from_value(receipt["source"].clone()).unwrap();
         let state = receipt["behavior_state_sha256"].as_str().unwrap();
-        // Two workers, five games: one worker waits for the other's last game.
-        // How far it gets depends on the machine, so a collection in which it
-        // got nowhere is repeated.
-        let checked = |pins: &[PinnedFileV1]| {
-            take_passed_games_v1(pins, state)
-                .iter()
-                .any(|game| *game != PassedGameV1::default())
-        };
-        assert!(
-            checked(&pins)
-                || (0..4).any(|attempt| {
-                    let label = format!("checked-games-{attempt}");
-                    let (_root, pins) = collect_parallel_for_parse_ahead_test_v1(&label);
-                    checked(&pins)
-                }),
-            "no idle worker checked a finished game"
-        );
+        let games: Vec<Arc<ExpandedTrajectoryV1>> = pins
+            .iter()
+            .map(|pin| Arc::new(serde_json::from_slice(&fs::read(&pin.path).unwrap()).unwrap()))
+            .collect();
+        let whole = take_passed_games_v1(&pins, state)
+            .iter()
+            .zip(&games)
+            .filter(|(passed, game)| **passed == [game.decisions.len(); 2])
+            .count();
+        assert!(whole >= 4, "the idle worker checked {whole} whole games");
 
         let (policy, identity, _) =
             super::super::load_collection_policy_and_identity_v1(&source, None).unwrap();
@@ -1204,68 +1201,95 @@ mod tests {
             source: source.clone(),
             identity,
         };
-        let games: Vec<Arc<ExpandedTrajectoryV1>> = pins
-            .iter()
-            .map(|pin| Arc::new(serde_json::from_slice(&fs::read(&pin.path).unwrap()).unwrap()))
-            .collect();
+        // Keeps the passes of `games` as those of `files`.
+        let check = |files: &[PinnedFileV1]| {
+            let finished = FinishedGamesV1::new_v1(&learner);
+            for (file, game) in files.iter().zip(&games) {
+                finished.add_v1(&file.sha256, game);
+            }
+            finished.check_while_v1(&policy, &OpponentCacheV1::default(), &|| true);
+        };
+        let update = |name: &str, files: &[PinnedFileV1], loss: ExpandedLossSelectionV1| {
+            let updated = execute_v1(ExpandedTrainingCommandV1::UpdatePrepared {
+                source: source.clone(),
+                trajectories: files.to_vec(),
+                learning_rate: 1e-4,
+                value_coefficient: 0.5,
+                preparation_workers: 2,
+                max_prepared_tensor_mebibytes: DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES,
+                max_trajectory_batch_mebibytes: DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
+                output_directory: root.join(format!("update-{name}")),
+                update_backend: ExpandedUpdateBackendV1::Cpu,
+                update_backward_execution: UpdateBackwardExecutionV1::Sequential,
+                line_b: None,
+                training_math: TrainingMathV1::PlatformLibm,
+                loss_selection: loss,
+                record_format: CheckpointRecordFormatV1::default(),
+                record_envelope: RecordEnvelopeV1::None,
+                card_semantics: None,
+            });
+            // The update took the passes out, whether it used them or not.
+            assert!(take_passed_games_v1(files, state)
+                .iter()
+                .all(|game| *game == PassedGameV1::default()));
+            updated
+        };
+        let untimed = |mut receipt: Value| {
+            let strip = |value: &mut Value| {
+                value.as_object_mut().unwrap().retain(|name, _| {
+                    !name.ends_with("_seconds")
+                        && name != "worker_timings"
+                        && name != "gae_phase_profile"
+                });
+            };
+            strip(&mut receipt);
+            strip(&mut receipt["update_preparation"]);
+            // Its hash stays; only the directory differs.
+            receipt["checkpoint"]["path"] = Value::Null;
+            receipt
+        };
         let gae = ExpandedLossSelectionV1::GaeAdvantageValueV1 {
             gamma: 1.0,
             lambda: 0.9,
             entropy_coefficient: 0.0,
             pregame_advantage: Default::default(),
         };
-        for (name, loss_selection) in [
-            (
-                "terminal",
-                ExpandedLossSelectionV1::TerminalReinforceValueV3,
-            ),
-            ("gae", gae),
+        let terminal = ExpandedLossSelectionV1::TerminalReinforceValueV3;
+        for (name, loss) in [("terminal", terminal), ("gae", gae)] {
+            let unchecked = update(&format!("{name}-unchecked"), &pins, loss).unwrap();
+            check(&pins);
+            let checked = update(&format!("{name}-checked"), &pins, loss).unwrap();
+            assert_eq!(untimed(checked), untimed(unchecked), "{name}");
+        }
+
+        // The equal receipts alone would also fit an update that ignores the
+        // passes. In a file with one changed stored value, the preparation
+        // reports that decision unless a pass covers it. The GAE update leaves
+        // the learner's decisions to its learner step with or without passes.
+        for (name, loss, learner_row) in [
+            ("terminal-other", terminal, false),
+            ("terminal-learner", terminal, true),
+            ("gae-other", gae, false),
         ] {
-            let [checked, unchecked] = [true, false].map(|check| {
-                if check {
-                    let finished = FinishedGamesV1::new_v1(&learner);
-                    for (pin, game) in pins.iter().zip(&games) {
-                        finished.add_v1(&pin.sha256, game);
-                    }
-                    finished.check_while_v1(&policy, &OpponentCacheV1::default(), &|| true);
-                }
-                let mut receipt = execute_v1(ExpandedTrainingCommandV1::UpdatePrepared {
-                    source: source.clone(),
-                    trajectories: pins.clone(),
-                    learning_rate: 1e-4,
-                    value_coefficient: 0.5,
-                    preparation_workers: 2,
-                    max_prepared_tensor_mebibytes: DEFAULT_MAX_PREPARED_TENSOR_MEBIBYTES,
-                    max_trajectory_batch_mebibytes: DEFAULT_MAX_TRAJECTORY_BATCH_MEBIBYTES,
-                    output_directory: root.join(format!("update-{name}-{check}")),
-                    update_backend: ExpandedUpdateBackendV1::Cpu,
-                    update_backward_execution: UpdateBackwardExecutionV1::Sequential,
-                    line_b: None,
-                    training_math: math,
-                    loss_selection,
-                    record_format: CheckpointRecordFormatV1::default(),
-                    record_envelope: RecordEnvelopeV1::None,
-                    card_semantics: None,
-                })
+            let mut game = ExpandedTrajectoryV1::clone(&games[0]);
+            let seat = game.episode.learner_seat;
+            let row = game
+                .decisions
+                .iter_mut()
+                .find(|row| (row.actor == seat) == learner_row)
                 .unwrap();
-                // The update took the passes out, whether it used them or not.
-                assert!(take_passed_games_v1(&pins, state)
-                    .iter()
-                    .all(|game| *game == PassedGameV1::default()));
-                let untimed = |value: &mut Value| {
-                    value.as_object_mut().unwrap().retain(|name, _| {
-                        !name.ends_with("_seconds")
-                            && name != "worker_timings"
-                            && name != "gae_phase_profile"
-                    });
-                };
-                untimed(&mut receipt);
-                untimed(&mut receipt["update_preparation"]);
-                // Its hash stays; only the directory differs.
-                receipt["checkpoint"]["path"] = Value::Null;
-                receipt
-            });
-            assert_eq!(checked, unchecked, "{name}");
+            row.value ^= 1;
+            let changed = [publish_json(&root, &format!("{name}.json"), &game).unwrap()];
+            let error = update(&format!("{name}-unchecked"), &changed, loss).unwrap_err();
+            assert!(error.contains(NOT_REPRODUCED), "{name}: {error}");
+            check(&changed);
+            match update(&format!("{name}-checked"), &changed, loss) {
+                Ok(_) => assert!(!learner_row, "the learner step checks its own rows"),
+                Err(error) => assert!(
+                    learner_row && !error.contains(NOT_REPRODUCED),
+                    "{name}: {error}"
+                ),
+            }
         }
     }
 
