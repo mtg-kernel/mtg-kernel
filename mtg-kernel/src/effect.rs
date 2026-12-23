@@ -16468,16 +16468,20 @@ fn drive_resumable_in_departure_scope_v1(
                         return Err("land-untap frame metadata changed".into());
                     }
                     let candidates = tapped_land_bindings(state);
-                    let mut seen = Vec::new();
+                    let mut lands = Vec::new();
                     for binding in objects {
                         validate_effect_object_binding(state, binding)?;
-                        if !candidates.contains(&binding) || seen.contains(&binding.object) {
+                        if !candidates.contains(&binding) || lands.contains(&binding.object) {
                             return Err(
                                 "land-untap frame contains a stale or duplicate land".into()
                             );
                         }
-                        seen.push(binding.object);
-                        crate::engine::attempt_untap(state, binding.object);
+                        lands.push(binding.object);
+                    }
+                    // Only once all of them are checked, so that a refused
+                    // answer untaps nothing.
+                    for land in lands {
+                        crate::engine::attempt_untap(state, land);
                     }
                 }
                 EffectFrame::LinkedExileChosenHandCard {
