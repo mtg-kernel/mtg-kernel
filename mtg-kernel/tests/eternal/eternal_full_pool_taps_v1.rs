@@ -1069,7 +1069,8 @@ fn issue1700_an_artifact_creature_that_makes_no_mana_triggers_nothing() {
     }
 }
 
-/// Mox Amber without a legendary creature or planeswalker makes no mana.
+/// Mox Amber has no color to make here, so it makes no mana. The animated
+/// Amber is a legendary creature itself, but it is colorless.
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
 fn issue1700_popular_mox_amber_without_a_color_triggers_nothing() {
