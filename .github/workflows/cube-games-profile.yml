@@ -1,0 +1,241 @@
+name: Cube games profile
+
+# Probe, not for merging. Made-up decks with 260 cards, fresh weights.
+# - before and after: the repository's release settings without and with the
+#   power check once per answer (#1839), run in turns on the same machine
+# - sampled: the same source as after, with frame pointers, for the stacks
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/cube-games-profile.yml
+      - tools/ci/cube_update_profile.py
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  inputs:
+    name: Build the input writer
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'speed-lead/cube-games-profile-20261223'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Add swap space for the heavy builds
+        uses: ./.github/actions/zram-swap
+
+      - name: Guard the hosted Linux runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Install the pinned Rust toolchain
+        env:
+          RUSTUP_HOME: ${{ runner.temp }}/fdn-rustup
+        run: |
+          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --no-self-update
+
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-tests-ubuntu-24.04-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-registry-tests-ubuntu-24.04-
+
+      - name: Build the input writer
+        run: cargo build --locked --release -p mtg-kernel --features eternal-fixtures --example cube_update_profile_inputs_v1
+
+      - name: Keep the input writer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: input-writer
+          path: target/release/examples/cube_update_profile_inputs_v1
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Report the hosted Linux runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report
+
+  programs:
+    name: Build ${{ matrix.name }}
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'speed-lead/cube-games-profile-20261223'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: before
+            commit: b383588d9b0f6bbdef5bf053644f9897759fa5d3
+            flags: ""
+            lto: "on"
+          - name: after
+            commit: 75ffdc2e8eb5077a80f5ee07ebc528d2d5d48f90
+            flags: ""
+            lto: "on"
+          - name: sampled
+            commit: 75ffdc2e8eb5077a80f5ee07ebc528d2d5d48f90
+            flags: -C force-frame-pointers=yes
+            lto: "off"
+    steps:
+      - name: Make the fixed folder of the probe
+        run: |
+          sudo mkdir /opt/probe
+          sudo chown "$USER" /opt/probe
+
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Add swap space for the heavy builds
+        uses: ./.github/actions/zram-swap
+
+      - name: Guard the hosted Linux runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Build the program
+        uses: ./.github/actions/build-trainer
+        with:
+          name: ${{ matrix.name }}
+          copy: 1
+          commit: ${{ matrix.commit }}
+          flags: ${{ matrix.flags }}
+          lto: ${{ matrix.lto }}
+
+      - name: Report the hosted Linux runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report
+
+  measure:
+    name: ${{ matrix.task }} (${{ matrix.copy }})
+    needs: [inputs, programs]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        task: [Compare before and after, Sample the stacks]
+        copy: [1, 2]
+    steps:
+      - name: Make the fixed folder of the probe
+        run: |
+          sudo mkdir /opt/probe
+          sudo chown "$USER" /opt/probe
+
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Guard the hosted Linux runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Fetch the input writer
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: input-writer
+          path: /opt/probe/writer
+
+      - name: Fetch the programs
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          pattern: program-*
+          path: /opt/probe/programs
+
+      - name: Write the made-up inputs and describe the machine
+        run: |
+          chmod +x /opt/probe/writer/* /opt/probe/programs/*/trainer
+          mkdir results
+          if [ ! -x /usr/bin/time ]; then
+            sudo apt-get update -qq
+            sudo apt-get install -y --no-install-recommends time
+          fi
+          {
+            git rev-parse HEAD
+            uname -r
+            nproc
+            lscpu
+            free -m
+            df -h /opt/probe
+            cat /opt/probe/programs/*/build.txt
+          } | tee results/host.txt
+          /opt/probe/writer/cube_update_profile_inputs_v1 "$PWD" /opt/probe/inputs timing | tee results/cards.txt
+
+      - name: Run both programs in turns and compare their results
+        if: matrix.task == 'Compare before and after'
+        timeout-minutes: 60
+        run: |
+          python3 tools/ci/compare_two_trainers.py compare --pair "before after" \
+            --programs /opt/probe/programs --inputs /opt/probe/inputs --results results
+
+      - name: Install and verify perf for this kernel
+        if: matrix.task == 'Sample the stacks'
+        run: |
+          kernel=$(uname -r)
+          if ! sudo apt-get update -qq || ! sudo apt-get install -y --no-install-recommends "linux-tools-$kernel" || ! perf version; then
+            echo "::error::No working perf for the running kernel $kernel (linux-tools-$kernel)"
+            exit 1
+          fi
+          sudo sysctl -w kernel.perf_event_paranoid=-1 kernel.kptr_restrict=0
+
+      - name: Sample the stacks of the training runs
+        if: matrix.task == 'Sample the stacks'
+        timeout-minutes: 60
+        run: |
+          mkdir /opt/probe/tanh /opt/probe/work
+          export MTG_KERNEL_VECTOR_TANH_DIR=/opt/probe/tanh
+          trainer=/opt/probe/programs/program-sampled-1/trainer
+          "$trainer" --settle-vector-tanh
+          ls -l /opt/probe/tanh | tee -a results/host.txt
+          python3 tools/ci/cube_update_profile.py --results results --work /opt/probe/work \
+            --trainer "$trainer" --inputs /opt/probe/inputs
+
+      - name: Save only text reports
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: cube-games-${{ startsWith(matrix.task, 'Sample') && 'stacks' || 'comparison' }}-${{ matrix.copy }}-${{ github.run_attempt }}
+          path: |
+            results/*.txt
+            results/*.jsonl
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Report the hosted Linux runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report
