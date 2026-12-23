@@ -814,8 +814,10 @@ fn issue1619_a_full_pool_leaves_the_other_mana_actions_as_they_were() {
             game.set_mana(game.player, &[(green, full)]);
             let left = game.taps(land);
             // A land that is sacrificed adds the Cub's {G}. If the Cub itself
-            // is sacrificed, there is none.
+            // is sacrificed, there is none. The Crevice's own {R} adds it too,
+            // and with a full green pool that has no room either (#1683).
             let expected: Vec<Action> = match name {
+                "Geothermal Crevice" if damping_sphere => vec![],
                 "Geothermal Crevice" => {
                     vec![Action::ActivateManaAbilityChoice(land, ManaColor::R)]
                 }
@@ -844,13 +846,11 @@ fn issue1619_a_full_pool_leaves_the_other_mana_actions_as_they_were() {
             }
             game.refuse(Action::ActivateManaAbility(land));
 
-            // Damping Sphere doesn't change the Crevice's {R}. That tap adds
-            // the Cub's {G} like any other creature's, and has no room here.
-            if damping_sphere {
+            let Some(first) = left.first() else {
                 continue;
-            }
+            };
             let mut copy = game.copy();
-            copy.act(left[0].clone());
+            copy.act(first.clone());
             let made = match name {
                 "Geothermal Crevice" => (ManaColor::R, 1),
                 "Phyrexian Tower" => (black, 2),

@@ -102,6 +102,27 @@ pub(super) fn printed_restriction(name: &str, cost: ManaAbilityCostDef) -> Optio
     }
 }
 
+/// Whether the mana that this printed tap makes moves from the ordinary pool
+/// to the restricted one before other permanents add theirs. So it needs room
+/// only until then. These are the sources of `record_floating_mana` and of the
+/// functions named `restrict_produced_mana`.
+pub(super) fn own_mana_moves_out(
+    state: &GameState,
+    source: ObjectId,
+    cost: ManaAbilityCostDef,
+) -> bool {
+    let live = state.objects.get(source);
+    let name = card_def::CARD_DEFS[usize::from(live.card_def)].name;
+    printed_restriction(name, cost).is_some()
+        || match name {
+            crate::eternal_cube_c3c_v1::MIGHTSTONE
+            | crate::eternal_sideboard_s1q_v1::POWERSTONE_TOKEN => true,
+            // Barracks of the Thousand.
+            "Thousand Moons Smithy" => live.v4.face_index == 1,
+            _ => false,
+        }
+}
+
 // Tower and Quarry have a fixed printed yield and a creature cost. The
 // selector belongs to the ability as announced. What it adds depends on
 // which abilities are still active after paying that particular cost.
@@ -626,9 +647,17 @@ impl Tap {
             pool[color.pool_index()] += amount;
         }
         let cap = usize::from(u8::MAX);
-        let most = most_permanents_v1(state);
-        if pool.iter().all(|&n| n + most <= cap) {
+        let fullest = pool.into_iter().max().unwrap_or(0);
+        if surely_fits_v1(state, |most| fullest + most <= cap) {
             return true;
+        }
+        if printed && self.restriction.is_none() && own_mana_moves_out(state, source, self.cost) {
+            let (color, amount) = production;
+            let own = &mut pool[color.pool_index()];
+            if *own > cap {
+                return false;
+            }
+            *own -= amount;
         }
         // Most observers run only if the source survived its own cost.
         // Badgermole Cub still sees a creature that was tapped for mana.
@@ -716,6 +745,42 @@ pub(super) fn menu_checks_tap(
 ) -> bool {
     replacement(state, source)
         .is_some_and(|effect| color == ManaColor::C || effect.applies(amount >= 2))
+}
+
+/// Whether a plain tap for one mana of `color` has room for it and for what
+/// other permanents add (#1683). With `OutputRoomV1::Ignored` only that one
+/// mana counts. A replacement can change the color that needs room, so then
+/// the replacement menu checks its output instead.
+pub(super) fn plain_tap_fits(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: ManaColor,
+    printed: bool,
+    room: OutputRoomV1,
+) -> bool {
+    let fits = if room == OutputRoomV1::Required {
+        PLAIN.fits(state, player, source, (color, 1), printed, None)
+    } else {
+        taxed_tap_fits(state, player, source, color, printed)
+            .unwrap_or(state.players[player.index()].mana_pool[color.pool_index()] < u8::MAX)
+    };
+    fits || menu_checks_tap(state, source, color, 1)
+}
+
+/// Whether a printed tap for restricted mana has room. That mana needs none in
+/// the ordinary pool, but what other permanents add does (#1683).
+pub(super) fn restricted_tap_fits(
+    state: &GameState,
+    player: PlayerId,
+    source: ObjectId,
+    restriction: Restriction,
+) -> bool {
+    let tap = Tap {
+        restriction: Some(restriction),
+        ..PLAIN
+    };
+    tap.fits(state, player, source, (ManaColor::C, 1), true, None)
 }
 
 pub(super) fn conditional_tap_fits(

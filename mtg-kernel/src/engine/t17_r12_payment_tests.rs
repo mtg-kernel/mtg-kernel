@@ -770,8 +770,8 @@ fn issue1619_floating_colorless_mana_still_blocks_an_echo() {
     }
 }
 
-/// With room for a {G} from every permanent, the number of colors decides the
-/// form of a mana action, as it always did, and they are counted once.
+/// With ample room for every color, the number of colors decides the form of a
+/// mana action, as it always did, and they are counted once (#1619, #1683).
 #[test]
 fn issue1619_a_source_is_counted_again_only_near_a_full_pool() {
     let mut state = world();
@@ -780,9 +780,14 @@ fn issue1619_a_source_is_counted_again_only_near_a_full_pool() {
         put(&mut state, P0, name, Zone::Battlefield);
     }
     let battlefield = state.players[0].battlefield.clone();
-    let room = 255 - 3 - u8::try_from(battlefield.len()).unwrap();
-    for floating in [0, 100, room, room + 1] {
-        state.players[0].mana_pool[ManaColor::G.pool_index()] = floating;
+    let most = battlefield.len();
+    let room = 255 - u8::try_from(most + most.max(6)).unwrap();
+    for (color, floating) in ManaColor::ALL
+        .into_iter()
+        .flat_map(|color| [0, 100, room, room + 1].map(|floating| (color, floating)))
+    {
+        state.players[0].mana_pool = [0; 6];
+        state.players[0].mana_pool[color.pool_index()] = floating;
         MANA_CHOICE_RECOUNTS.set(0);
         let mut singles = 0;
         for &source in &battlefield {
@@ -790,13 +795,13 @@ fn issue1619_a_source_is_counted_again_only_near_a_full_pool() {
             assert_eq!(
                 single_mana_choice_v1(P0, source, &state, offered),
                 offered == 1,
-                "{floating} green, {source:?}"
+                "{floating} {color:?}, {source:?}"
             );
             singles += usize::from(offered == 1);
         }
         assert_eq!(singles, 2, "the Mountain and the Mox");
         let recounts = if floating > room { singles } else { 0 };
-        assert_eq!(MANA_CHOICE_RECOUNTS.get(), recounts, "{floating} green");
+        assert_eq!(MANA_CHOICE_RECOUNTS.get(), recounts, "{floating} {color:?}");
     }
 }
 

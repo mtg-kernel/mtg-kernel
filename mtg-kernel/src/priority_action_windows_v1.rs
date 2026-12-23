@@ -345,7 +345,7 @@ fn activations_v1(
                     if choice == crate::mana::ManaColor::R
                         && crate::popular_w07_v1::tablet(state, id)
                     {
-                        if crate::popular_w07_v1::tablet_single_fits(state, player) {
+                        if crate::popular_w07_v1::tablet_single_fits(state, player, id) {
                             out.push(ManaActivationV1 {
                                 action: Action::ActivateManaAbility(id),
                             });

@@ -3285,7 +3285,7 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                 // when it fits. The restricted tap always has an explicit color.
                 #[cfg(feature = "popular-202612-fixtures")]
                 if crate::popular_w07_v1::tablet_choice(state, *object, choices.as_slice())
-                    && crate::popular_w07_v1::tablet_single_fits(state, *player)
+                    && crate::popular_w07_v1::tablet_single_fits(state, *player, *object)
                 {
                     mana_action_count = mana_action_count.checked_add(1).ok_or_else(invalid)?;
                 }
@@ -3339,7 +3339,7 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                 #[cfg(feature = "popular-202612-fixtures")]
                 let single_choice =
                     if crate::popular_w07_v1::tablet_choice(state, *object, choices.as_slice()) {
-                        if crate::popular_w07_v1::tablet_single_fits(state, *player) {
+                        if crate::popular_w07_v1::tablet_single_fits(state, *player, *object) {
                             let candidate = &candidates[cursor];
                             if !matches!(
                                 (&candidate.semantic, &candidate.policy_action),
