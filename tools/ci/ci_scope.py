@@ -286,18 +286,20 @@ def training_reference_gaps(root=None) -> tuple[list[str], list[str]]:
     return gaps, sorted(set(TRAINING_REFERENCE_EXCLUSIONS) - referenced)
 
 
-# Trainer changes also need these rows, which run on a node, never in CI.
+# Trainer changes also need these rows (TRAINER_RULE has the one exception). They run on a node, never in CI.
 BIT_IDENTITY_ROWS = [
     "the 10-game main-chain recipe", "the 60-game recipe", "the pilot recipe with mulligans",
     "the pilot recipe with mulligans and priority windows",
 ]
 BIT_IDENTITY_BUILDS = "on the znver5 build and on the portable build, and on native arm64 when Mac arms use that build"
 TRAINER_RULE = ("A trainer pull request without those rows linked is not mergeable under the merge rule, "
-                "whatever CI says. One exception: all four recipes build the trainer with default features. If the "
-                "change leaves the code, embedded data and settings of that build as they were, and touches no file "
-                "that the recipes read, the rows would compare a program with itself. Then a written finding of this "
-                "by the maintainer who runs the rows, linked in the pull request, takes their place. It counts only "
-                "for the head and base that it names.")
+                "whatever CI says. One exception: all four recipes build the trainer with default features. If a "
+                "change cannot reach those builds or the way the recipes run them, the rows would compare a program "
+                "with itself. Then the maintainer who runs the rows may link a written finding instead. It names the "
+                "exact head and base and shows, for every build of the rows, that the code with its dependencies, the "
+                "embedded data, the compiler and linker settings, and the recipes' launchers, arguments and inputs "
+                "are the same. Only what the program records about its own source may differ (commit, tree and source "
+                "digests).")
 RULES_NOTE = ("Engine rules and card changes that alter play are never bit-identical by scope: they run the rules "
               "groups (the whole set, or rules-limited), and, if a running lineage's trainer would pick them up, "
               "need a declaration.")
@@ -397,8 +399,7 @@ def trainer_record() -> str:
     rows = "; ".join(BIT_IDENTITY_ROWS)
     return (f"Trainer scope: CI runs formatting, Clippy and the trainer library tests only (a local run covers "
             f"formatting, workspace Clippy and the library tests; the feature Clippy runs stay in the hosted "
-            f"rust-quality job). The bit-identity rows "
-            f"go with every trainer change and run on a node, not in CI: {rows}, {BIT_IDENTITY_BUILDS}. "
+            f"rust-quality job). The bit-identity rows run on a node, not in CI: {rows}, {BIT_IDENTITY_BUILDS}. "
             f"{TRAINER_RULE}")
 
 
