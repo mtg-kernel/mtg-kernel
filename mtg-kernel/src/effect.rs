@@ -32410,16 +32410,27 @@ fn require_no_copied_token_added_abilities_v1(state: &GameState) -> Result<(), S
         .objects
         .iter()
         .any(|(_, o)| o.zone == Zone::Battlefield && o.v4.copied_end_step_sacrifices_v1 != 0)
-        || state.engine.event_history.iter().any(|e| {
-            matches!(
-                e,
-                event::CommittedEvent::CopiedTokenAbilitiesEnteredV1 { .. }
-                    | event::CommittedEvent::CopiedTokenEndStepV1 { .. }
-                    | event::CommittedEvent::CopiedTokenEndStepCollectedV1 { .. }
-                    | event::CommittedEvent::CopiedTokenSacrificePublishedV1 { .. }
-                    | event::CommittedEvent::CopiedTokenSacrificeFinishedV1 { .. }
-            )
-        })
+        || state
+            .engine
+            .event_history
+            .scan_for_v1(&[
+                crate::event_history_v1::EventKindV1::CopiedTokenAbilitiesEnteredV1,
+                crate::event_history_v1::EventKindV1::CopiedTokenEndStepV1,
+                crate::event_history_v1::EventKindV1::CopiedTokenEndStepCollectedV1,
+                crate::event_history_v1::EventKindV1::CopiedTokenSacrificePublishedV1,
+                crate::event_history_v1::EventKindV1::CopiedTokenSacrificeFinishedV1,
+            ])
+            .iter()
+            .any(|e| {
+                matches!(
+                    e,
+                    event::CommittedEvent::CopiedTokenAbilitiesEnteredV1 { .. }
+                        | event::CommittedEvent::CopiedTokenEndStepV1 { .. }
+                        | event::CommittedEvent::CopiedTokenEndStepCollectedV1 { .. }
+                        | event::CommittedEvent::CopiedTokenSacrificePublishedV1 { .. }
+                        | event::CommittedEvent::CopiedTokenSacrificeFinishedV1 { .. }
+                )
+            })
     {
         return Err("copiable native token abilities require a distinct complete consumer".into());
     }

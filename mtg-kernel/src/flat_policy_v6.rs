@@ -853,6 +853,7 @@ impl crate::rl_session::FastActorSessionV1 {
     ) -> Result<FlatDecisionV9, FlatDecisionErrorV2> {
         let _scope = v9_scope_v1();
         let state = self.game_state();
+        let _frame = crate::continuous_source_frame_v1::open_frame(state);
         let actor = crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player);
         let _search_tie =
             SearchTieScopeV1::new(search_tie_rule_active_v1(state, actor, self.is_cube_v1()));

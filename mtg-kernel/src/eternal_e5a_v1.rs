@@ -395,6 +395,7 @@ pub(crate) fn active_permanents<'a>(
 ) -> impl Iterator<Item = ObjectId> + 'a {
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
+        .filter(move |_| !crate::continuous_source_frame_v1::absent(state, name))
         .flat_map(move |player| state.players[player.index()].battlefield.iter().copied())
         .filter(move |&object| {
             active_named(state, object, name)

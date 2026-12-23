@@ -435,12 +435,14 @@ pub(crate) fn granted_keywords(state: &GameState, object: ObjectId) -> Keywords 
     let controller = live.controller;
     let ids = static_ids();
     let mut keywords = Keywords::NONE;
-    if crate::engine::object_has_type(state, object, CardType::Creature)
+    if !crate::continuous_source_frame_v1::absent(state, SAMUT)
+        && crate::engine::object_has_type(state, object, CardType::Creature)
         && controls_granting(state, controller, ids[0], SAMUT, object)
     {
         keywords = keywords | Keywords::HASTE;
     }
-    if crate::engine::object_has_type(state, object, CardType::Land)
+    if !crate::continuous_source_frame_v1::absent(state, MARWYN)
+        && crate::engine::object_has_type(state, object, CardType::Land)
         && controls_granting(state, controller, ids[1], MARWYN, object)
     {
         keywords = keywords | Keywords::HEXPROOF;

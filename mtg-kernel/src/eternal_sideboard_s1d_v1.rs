@@ -2018,6 +2018,9 @@ pub(crate) mod statics {
     /// Spreading Seas: "Enchanted land is an Island." The timestamp of the
     /// latest Spreading Seas whose ability applies to `object`.
     pub(crate) fn island_aura_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
+        if crate::continuous_source_frame_v1::absent(state, SPREADING_SEAS) {
+            return None;
+        }
         let live = state.objects.try_get(object)?;
         if live.zone != Zone::Battlefield || live.attachments.is_empty() {
             return None;

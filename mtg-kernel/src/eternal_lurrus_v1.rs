@@ -257,6 +257,7 @@ fn active_permanents<'a>(
 ) -> impl Iterator<Item = ObjectId> + 'a {
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
+        .filter(move |_| !crate::continuous_source_frame_v1::absent(state, name))
         .flat_map(move |player| state.players[player.index()].battlefield.iter().copied())
         .filter(move |&object| {
             active_named(state, object, name)
@@ -672,6 +673,7 @@ pub(crate) fn escape_granted(state: &GameState, object: ObjectId, zone_change_co
         return false;
     };
     live.zone == Zone::Graveyard
+        && !crate::continuous_source_frame_v1::absent(state, UNDERWORLD_BREACH)
         && live.zone_change_count == zone_change_count
         && !live.v4.is_token
         && live.spell_copy_origin.is_none()
@@ -1395,6 +1397,9 @@ pub(crate) fn activations_prohibited(state: &GameState, object: ObjectId) -> boo
         .objects
         .try_get(object)
         .is_some_and(|live| live.zone == Zone::Battlefield)
+        && ![NULL_ROD, crate::eternal_sideboard_s1b_v1::STONY_SILENCE]
+            .into_iter()
+            .all(|name| crate::continuous_source_frame_v1::absent(state, name))
         && crate::engine::object_has_type(state, object, CardType::Artifact)
         && (active_permanents(state, NULL_ROD, None).next().is_some()
             // Stony Silence (wave S1b) says the same of artifacts.

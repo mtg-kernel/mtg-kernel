@@ -49,7 +49,10 @@ pub(crate) fn legendary_creature(state: &GameState, object: ObjectId) -> bool {
 #[cfg(feature = "standard-magezero-fixtures")]
 pub(crate) fn jodah_bonus(state: &GameState, recipient: ObjectId) -> i128 {
     let object = state.objects.get(recipient);
-    if object.zone != Zone::Battlefield || !legendary_creature(state, recipient) {
+    if object.zone != Zone::Battlefield
+        || crate::continuous_source_frame_v1::absent(state, "Jodah, the Unifier")
+        || !legendary_creature(state, recipient)
+    {
         return 0;
     }
     let battlefield = &state.players[object.controller.index()].battlefield;

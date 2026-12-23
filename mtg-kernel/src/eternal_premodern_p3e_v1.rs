@@ -123,10 +123,12 @@ fn active_with_id<'a>(
     id: Option<u16>,
     name: &'a str,
 ) -> impl Iterator<Item = ObjectId> + 'a {
-    battlefield(state).filter(move |&object| {
-        id.is_some_and(|id| state.objects.get(object).card_def == id)
-            && active_named(state, object, name)
-    })
+    battlefield(state)
+        .take_while(move |_| !crate::continuous_source_frame_v1::absent(state, name))
+        .filter(move |&object| {
+            id.is_some_and(|id| state.objects.get(object).card_def == id)
+                && active_named(state, object, name)
+        })
 }
 
 // ---- Programs -----------------------------------------------------------------------
@@ -146,6 +148,7 @@ pub fn kor_haven() -> EffectOp {
 pub(crate) fn protection_mask(state: &GameState, host: ObjectId) -> u8 {
     let ids = static_ids();
     if ids.absolute_law.is_none()
+        || crate::continuous_source_frame_v1::absent(state, ABSOLUTE_LAW)
         || state
             .objects
             .try_get(host)

@@ -46,6 +46,7 @@ fn active_with_id<'a>(
 ) -> impl Iterator<Item = ObjectId> + 'a {
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
+        .filter(move |_| !crate::continuous_source_frame_v1::absent(state, name))
         .filter(move |&player| controller.is_none_or(|wanted| wanted == player))
         .flat_map(move |player| state.players[player.index()].battlefield.iter().copied())
         .filter(move |&object| {

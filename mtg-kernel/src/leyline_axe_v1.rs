@@ -268,6 +268,7 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
     let inputs = state
         .engine
         .event_history
+        .scan_for_v1(&[crate::event_history_v1::EventKindV1::LeylineOpeningV1])
         .iter()
         .enumerate()
         .filter_map(|(at, e)| match e {
@@ -283,6 +284,7 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
             || state
                 .engine
                 .event_history
+                .scan_for_v1(&[crate::event_history_v1::EventKindV1::LeylineOpeningV1])
                 .iter()
                 .any(|e| matches!(e, CommittedEvent::LeylineOpeningV1 { .. }))
         {
@@ -582,14 +584,19 @@ pub(crate) fn require_legacy_absence(state: &GameState) -> Result<(), String> {
             ) && o.v4.face_down_v1.is_none()
                 && definition(o.card_def)
         })
-        || state.engine.event_history.iter().any(|e| {
-            matches!(
-                e,
-                CommittedEvent::LeylineOpeningV1 {
-                    record: RecordV1::Answer { accept: true, .. }
-                }
-            )
-        })
+        || state
+            .engine
+            .event_history
+            .scan_for_v1(&[crate::event_history_v1::EventKindV1::LeylineOpeningV1])
+            .iter()
+            .any(|e| {
+                matches!(
+                    e,
+                    CommittedEvent::LeylineOpeningV1 {
+                        record: RecordV1::Answer { accept: true, .. }
+                    }
+                )
+            })
     {
         return Err(
             "native Leyline opening/equipment requires a distinct complete consumer".into(),

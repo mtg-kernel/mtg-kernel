@@ -321,11 +321,17 @@ pub(crate) fn refuse_legacy(state: &GameState) -> Result<(), String> {
         matches!(o.zone, Zone::Battlefield | Zone::Stack)
             && o.v4.face_down_v1.is_none()
             && definition(o.card_def)
-    }) || state.engine.event_history.iter().any(|e| {
-        matches!(e,
+    }) || state
+        .engine
+        .event_history
+        .scan_for_v1(&[crate::event_history_v1::EventKindV1::SquadRallierResolutionBoundaryV1])
+        .iter()
+        .any(|e| {
+            matches!(e,
             event::CommittedEvent::SquadRallierResolutionBoundaryV1 { receipt }
                 if definition(receipt.source.card_def))
-    }) {
+        })
+    {
         return Err(
             "Loot land allowance/private library mechanics require a distinct complete consumer"
                 .into(),

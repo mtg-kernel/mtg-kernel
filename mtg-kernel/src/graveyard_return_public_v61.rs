@@ -226,7 +226,7 @@ pub(crate) fn require_legacy_visible(
             .collect()
     });
     let selected = |id: u16| ids.contains(&id);
-    let visible = state.objects.iter().any(|(id, live)| {
+    let visible = |(id, live): (ObjectId, &crate::state::GameObject)| {
         public::visible_known(state, id, viewer, selected)
             || viewer.is_some_and(|viewer| {
                 live.v4
@@ -234,8 +234,25 @@ pub(crate) fn require_legacy_visible(
                     .is_some_and(|face| face.lookers & (1 << viewer.index()) != 0)
                     && selected(live.card_def)
             })
-    });
-    if visible {
+    };
+    // Both tests need a selected definition, so a frame's list of the objects
+    // that have one stands for all of them.
+    let family = crate::continuous_source_frame_v1::sources(
+        state,
+        crate::continuous_source_frame_v1::SourceKindV1::GraveyardReturnFamily,
+        || {
+            state
+                .objects
+                .iter()
+                .filter(|(_, live)| selected(live.card_def))
+                .map(|(id, _)| id)
+                .collect()
+        },
+    );
+    if family.map_or_else(
+        || state.objects.iter().any(visible),
+        |ids| ids.iter().any(|&id| visible((id, state.objects.get(id)))),
+    ) {
         return Err("graveyard return rules require the distinct V61 consumer".into());
     }
     let item_selected = |item: &crate::state::StackItem| {
@@ -272,7 +289,15 @@ pub(crate) fn require_legacy_visible(
             .iter()
             .flatten()
             .any(|s| selected(s.source.card_def))
-        || state.engine.event_history.iter().any(marker_selected)
+        || state
+            .engine
+            .event_history
+            .scan_for_v1(&[
+                crate::event_history_v1::EventKindV1::AleshaPowerLkiV1,
+                crate::event_history_v1::EventKindV1::ControlledCreatureDeathCaptureV1,
+            ])
+            .iter()
+            .any(marker_selected)
         || state.engine.event_log.iter().any(marker_selected);
     if retained {
         // Authenticate the captured source/departure/death/schedule through the

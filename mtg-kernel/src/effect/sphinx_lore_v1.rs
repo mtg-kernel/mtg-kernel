@@ -441,14 +441,19 @@ pub(crate) fn installation(
 }
 pub(crate) fn active_at(state: &GameState, end: usize) -> Result<Vec<u64>, String> {
     let mut active = vec![];
-    for (i, e) in state
+    let past = state
         .engine
         .event_history
         .get(..end)
-        .ok_or("Sphinx history boundary outside stream")?
-        .iter()
-        .enumerate()
+        .ok_or("Sphinx history boundary outside stream")?;
+    if !state
+        .engine
+        .event_history
+        .has_any(&[crate::event_history_v1::EventKindV1::SphinxLoreV1])
     {
+        return Ok(active);
+    }
+    for (i, e) in past.iter().enumerate() {
         match e {
             event::CommittedEvent::SphinxLoreV1 {
                 journal: JournalV1::Installed { .. },

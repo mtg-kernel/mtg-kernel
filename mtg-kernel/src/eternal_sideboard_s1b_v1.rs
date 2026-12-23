@@ -670,7 +670,8 @@ fn active_named(state: &GameState, object: ObjectId, name: &str) -> bool {
 }
 
 fn any_active(state: &GameState, name: &str) -> bool {
-    battlefield(state).any(|object| active_named(state, object, name))
+    !crate::continuous_source_frame_v1::absent(state, name)
+        && battlefield(state).any(|object| active_named(state, object, name))
 }
 
 fn turn_now(state: &GameState) -> (u32, PlayerId) {
