@@ -54,7 +54,12 @@ pub enum SeatPriorityWindowsV1 {
     /// test looks for a castable spell or a usable ability after tapping. It
     /// doesn't look for a plot or a land to play after tapping, for a payment
     /// that a resolving spell or ability will ask for, or at what a tap does by
-    /// itself, such as a sacrifice.
+    /// itself, such as a sacrifice. It can also miss what only a second source
+    /// with the same card, color and cost target opens, if the first one's mana
+    /// leaves no room for it. In builds without the Eternal cards it can miss
+    /// what only an ordinary mana source tapped by hand opens, because
+    /// automatic payment would spend another source on a paid mana ability
+    /// (#1708).
     #[serde(rename = "action-windows-v1")]
     ActionWindowsV1,
     /// [`Self::ActionWindowsV1`]'s test, applied only in the end step: for
