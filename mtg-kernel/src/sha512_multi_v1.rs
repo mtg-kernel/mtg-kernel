@@ -2772,7 +2772,7 @@ mod tests {
                 29..36
             ]
         );
-        assert_eq!(found_groups_v1(&[], &[]), []);
+        assert!(found_groups_v1(&[], &[]).is_empty());
     }
 
     /// One call with named groups (one of them not sharing a body), groups
