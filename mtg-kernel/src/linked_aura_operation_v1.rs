@@ -6298,7 +6298,7 @@ mod genesis_current_slots_v69;
 pub(crate) use genesis_current_slots_v69::sample_genesis_checkpoint_v69;
 
 #[cfg(all(test, feature = "popular-202612-fixtures"))]
-mod held_face_down_tests;
+mod popular_held_face_down_tests;
 
 #[cfg(test)]
 mod runner_serde_tests {
