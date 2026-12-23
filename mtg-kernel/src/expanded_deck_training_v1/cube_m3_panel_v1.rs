@@ -94,7 +94,7 @@ const HEAD: [&str; 24] = [
 struct Order {
     schema: String,
     request: PinnedFileV1,
-    /// 0, or 1 for the repeat after a gap. It is only written down.
+    /// 0, or 1 for the repeat after a gap. There is no third one.
     execution: u32,
     workers: usize,
     /// Where the request's checkpoints are on this machine.
@@ -154,6 +154,7 @@ fn play_order(supervision: &SupervisionV1, folder: &Path) -> Result<(), String> 
         order.schema == "mtg-kernel-m3-read/v1",
         "read.json has another schema",
     )?;
+    ensure(order.execution <= 1, "a read is repeated at most once")?;
     validate_collection_workers_v1(order.workers)?;
     let request = read_pinned_shared_v1(&order.request)?;
     let mut read = Read::check(&request)?;

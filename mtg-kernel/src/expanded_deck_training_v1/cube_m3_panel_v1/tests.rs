@@ -673,7 +673,7 @@ fn an_order_is_checked_before_a_checkpoint_opens() {
         "opponent": null,
     });
     type Edit = fn(&mut Value);
-    let cases: [(&str, Edit); 7] = [
+    let cases: [(&str, Edit); 8] = [
         ("another schema", |o| {
             o["schema"] = json!("mtg-kernel-m3-read/v2");
         }),
@@ -681,6 +681,7 @@ fn an_order_is_checked_before_a_checkpoint_opens() {
         ("missing field `execution`", |o| {
             o.as_object_mut().unwrap().remove("execution");
         }),
+        ("repeated at most once", |o| o["execution"] = json!(2)),
         ("workers must be", |o| o["workers"] = json!(0)),
         ("file SHA differs", |o| {
             o["request"]["sha256"] = json!("0".repeat(64));
