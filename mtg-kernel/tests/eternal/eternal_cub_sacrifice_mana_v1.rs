@@ -15,6 +15,7 @@ use mtg_kernel::premodern_ordered_public_v1::observe;
 use mtg_kernel::rl::legal_action_candidates_v1;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 use mtg_kernel::surface_v2::{SurfaceAction, SurfaceDecision};
+use sha2::{Digest, Sha256};
 
 const CUB: &str = "Badgermole Cub";
 const TREASURE: &str = "Treasure Token";
@@ -1119,32 +1120,54 @@ fn order_two_auras(mut game: Game, other: &str) -> (Game, ObjectId, [ObjectId; 2
     (game, other, auras)
 }
 
+/// SHA-256 of the real older saves, in the order of `games()`: live and
+/// reloaded for the first player, then for the second. Engine rules 95 (commit
+/// d60c9f82efdd) played `order_two_auras` with a Cub, saved each game at the
+/// question, loaded it again and went on with either order.
+///
+/// If a later version writes this scene differently, the model below isn't the
+/// older save any more. Then the test needs the real files, not new hashes.
+const OLDER_SAVES: [&str; 4] = [
+    "NOT FILLED IN YET: SHA-256 of 1619-p0-live.json",
+    "NOT FILLED IN YET: SHA-256 of 1619-p0-reloaded.json",
+    "NOT FILLED IN YET: SHA-256 of 1619-p1-live.json",
+    "NOT FILLED IN YET: SHA-256 of 1619-p1-reloaded.json",
+];
+
 /// A question about the order of cards in a graveyard keeps the game from
 /// before the tap. Loading it plays that tap again and compares the two games
 /// exactly. A game saved there before #1619 has no {G} from the Cub, so it
 /// stops, whether the question is asked again or answered at once: nothing is
-/// answered, added or moved. Its public view is refused too. The same question
-/// without a Cub goes on, and so does one saved now.
+/// answered, added, moved, shown or recorded. Its public view is refused too.
+/// The same question without a Cub goes on, and so does one saved now.
+///
+/// The older save is modeled here. `OLDER_SAVES` shows that it is, byte for
+/// byte, the one that the older version wrote and went on with.
 #[test]
 fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
-    let load = |save: &serde_json::Value| -> GameState {
-        serde_json::from_slice(&serde_json::to_vec(save).unwrap()).unwrap()
-    };
-    for game in games() {
+    let load = |save: &[u8]| -> GameState { serde_json::from_slice(save).unwrap() };
+    for (game, real_save) in games().zip(OLDER_SAVES) {
         let label = game.label();
         let [cub, elves, birds] = [CUB, "Llanowar Elves", "Birds of Paradise"]
             .map(|other| order_two_auras(game.copy(), other));
         let other = cub.1;
         assert_eq!([elves.1, birds.1], [other; 2], "{label}");
 
-        // Each of these is a real save and goes on with either order.
+        // Each of these is a real save and goes on with either order, answered
+        // at once and after the question has been asked again.
         for ((asked, _, auras), green) in [(&cub, 1), (&elves, 0), (&birds, 0)] {
             let made = pool(&[(ManaColor::W, 1), (ManaColor::G, green)]);
             assert_eq!(asked.mana(), made, "{label}");
-            for bottom in 0..2 {
+            let save = serde_json::to_vec(&asked.state).unwrap();
+            for (bottom, asks_again) in [(0, false), (0, true), (1, false), (1, true)] {
                 let mut later = asked.copy();
-                later.state = load(&serde_json::to_value(&asked.state).unwrap());
-                later.act(Action::ChooseEffectTarget(Target::Object(auras[bottom])));
+                later.state = load(&save);
+                if asks_again {
+                    later.next();
+                }
+                let answer = Action::ChooseEffectTarget(Target::Object(auras[bottom]));
+                engine::step(&mut later.state, answer)
+                    .unwrap_or_else(|error| panic!("{label}, {asks_again}: {error}"));
                 later.settle();
                 assert_eq!(later.mana(), made, "{label}");
                 let graveyard = &later.state.players[later.player.index()].graveyard;
@@ -1163,6 +1186,12 @@ fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
                 let object = format!("{world}/objects/items/{}", other.0);
                 *save.pointer_mut(&object).unwrap() = from.pointer(&object).unwrap().clone();
             }
+            // The bytes of that game. Every older game below is loaded from them.
+            let save = serde_json::to_vec(&load(&serde_json::to_vec(&save).unwrap())).unwrap();
+            if stops {
+                let model = format!("{:x}", Sha256::digest(&save));
+                assert_eq!(model, real_save, "{label}: not the real older save");
+            }
             let mut older = load(&save);
             let made = pool(&[(ManaColor::W, 1)]);
             assert_eq!(older.players[game.player.index()].mana_pool, made);
@@ -1176,17 +1205,21 @@ fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
 
             // Neither seat gets a public view of the game that stops. In the
             // other one only the player who is asked sees the choice.
-            for viewer in [PlayerId::P0, PlayerId::P1] {
-                let seen = observe(&older, viewer).map(|view| view.order_choice.is_some());
-                let expected = if stops {
-                    Err("graveyard order checkpoint differs from its native replay".to_string())
-                } else {
-                    Ok(viewer == game.player)
-                };
-                assert_eq!(seen, expected, "{label}, {viewer:?}");
-            }
+            let check_views = |state: &GameState| {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let seen = observe(state, viewer).map(|view| view.order_choice.is_some());
+                    let expected = if stops {
+                        Err("graveyard order checkpoint differs from its native replay".to_string())
+                    } else {
+                        Ok(viewer == game.player)
+                    };
+                    assert_eq!(seen, expected, "{label}, {viewer:?}");
+                }
+            };
+            check_views(&older);
 
-            // The question is asked again.
+            // The question is asked again. The error that stops the game names
+            // no card: object 0 stands for an unknown one.
             let decision = engine::advance_until_decision(&mut older);
             if stops {
                 assert!(
@@ -1194,7 +1227,7 @@ fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
                         decision,
                         Decision::Halted {
                             mechanic: UnsupportedMechanic::InvalidEffectContinuation,
-                            ..
+                            source: ObjectId(0),
                         }
                     ),
                     "{label}: {decision:?}"
@@ -1207,6 +1240,9 @@ fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
                 );
             }
             assert!(serde_json::to_value(&older).unwrap() == before, "{label}");
+            // The save leaves out the notes of what players were shown.
+            assert!(older.observation_journal.notes().is_empty(), "{label}");
+            check_views(&older);
 
             // It is answered at once, in a copy that was only loaded.
             for bottom in 0..2 {
@@ -1215,9 +1251,13 @@ fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
                 let answer = Action::ChooseEffectTarget(Target::Object(elves.2[bottom]));
                 let result = engine::step(&mut answered.state, answer);
                 if stops {
-                    assert!(result.is_err(), "{label}");
-                    let after = serde_json::to_value(&answered.state).unwrap();
-                    assert!(after == before, "{label}");
+                    let refusal = "the world is not at the decision its driver issues: \
+                                   advance the driver first";
+                    assert_eq!(result, Err(refusal.to_string()), "{label}");
+                    let state = &answered.state;
+                    assert!(serde_json::to_value(state).unwrap() == before, "{label}");
+                    assert!(state.observation_journal.notes().is_empty(), "{label}");
+                    check_views(state);
                     continue;
                 }
                 result.unwrap_or_else(|error| panic!("{label}: {error}"));
