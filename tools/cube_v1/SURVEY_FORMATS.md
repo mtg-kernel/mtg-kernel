@@ -56,14 +56,14 @@ One set of games and the files they come from.
 
 | Key | Value |
 |---|---|
-| `purpose` | `rehearsal`, `survey` or `confirmation` |
+| `purpose` | `rehearsal`, `survey`, `confirmation`, `crash_check` or `crash_check_rehearsal`. Section 6.1 describes the last two |
 | `first`, `count` | The game numbers are `first` to `first + count - 1`. `count` is 1 to 100,000. Section 3 says which numbers are allowed |
 | `max_physical_decisions`, `max_policy_steps` | The session's two limits, each at least 1 |
 | `cube_list`, `gaps`, `removals`, `card_ids` | File references |
 | `reference_card_ids` | A file reference or null. A second card ID file. Every tool checks its digest and form, and only the rebuild uses its content |
 | `approvals` | `{name, sha256}` rows, ascending by `name`, no name twice. Empty only in a rehearsal |
 
-`index` always means the position in this set, from 0. `seed` always means the game number, `first + index`.
+`index` always means the position in this set, from 0. `seed` always means the game number, `first + index`. **A rehearsal** is a `rehearsal` or a `crash_check_rehearsal`.
 
 ### 2.3 `pool.json`, schema `cube_survey_pool/v1`
 
@@ -114,10 +114,22 @@ One run of the program.
 | `source_commit` | 40 lower-case hexadecimal digits, or null in a rehearsal |
 | `executable_sha256` | Digest of the program's executable file, or null in a rehearsal |
 | `policy` | `{feature_contract_digest, parameters_sha256}`: the text and the digest that the kernel reports for the scoring policy |
-| `approvals` | Rows by the same rules as in `deal.json`. They may differ from the deal's |
+| `approvals` | Rows by the same rules as in `deal.json`. They may differ from the deal's. The permit of a survey, confirmation or crash check has the rows below |
 | `out_dir` | The run folder, as a path by the rules of section 1 |
 
-A `screen` and a `final` play every game of the deal. A `repeat` plays only index 0. A confirmation is always `final`. Every run has a permit and a run folder of its own.
+A `screen` and a `final` play every game of the deal. A `repeat` plays only index 0. A confirmation is always `final`. A crash check is never a `repeat`. Every run has a permit and a run folder of its own.
+
+**The hand profile.** The permit of a survey, confirmation or crash check names it with these rows. Other rows may stand beside them.
+
+| `name` | `sha256` |
+|---|---|
+| `hand-option` | `40e6d22b0d1c535c75ad4f63cd630ba237ec8e3d4c07a1a82d4de3981c0a5588` |
+| `hand-profile` | `78e89d96791381c9b0737e6824f32e3533d1fa28b1f3b58cc1ff4432aa969296` |
+| `hand-profile-signature` | `2a4a106db58e0672e7f3bb8ccfb13bee3603f76a0fe9672c34ef7b197d24daf9` |
+
+The first is the digest of the text `{"cube_hand_profile":"cube-hand/v2","hand_knowledge_by_name_v2":true}`. The other two are digests of files that are not public. If a row is missing or has another digest, the program refuses the permit before it makes the run folder, and the reader refuses the run. A rehearsal may leave these rows out, but it cannot give one of them another digest.
+
+The permit of a crash check also has the rows `crash-check-review`, `crash-check-rules` and `owner-answer`, with the digests of files that are not public. The program only checks that these rows are there. A rehearsal may leave them out.
 
 ### 2.6 Rules file, schema `cube_survey_rules/v1`
 
@@ -141,8 +153,10 @@ The repository ships one draft, `survey_rules_draft.json`. Its counts suit the r
 Numbers from 2^63 up are kept for real runs. Everything made up uses lower numbers. The program, the reader and the rebuild each apply all of this before the first deck is made or read, to the whole range at once.
 
 1. `first + count - 1` must not pass 2^64 - 1.
-2. **Rehearsal:** the whole range is below 2^63. The card list is refused if more than half of its `(name, group)` rows are also rows of `data/cube_v1/mtgo_vintage_cube_20261007.json`. A made-up list may use real card names, because the program can only play cards it knows.
+2. **`rehearsal`:** the whole range is below 2^63 and has no number of point 4. The card list is refused if more than half of its `(name, group)` rows are also rows of `data/cube_v1/mtgo_vintage_cube_20261007.json`. A made-up list may use real card names, because the program can only play cards it knows.
 3. **Survey and confirmation:** the whole range is at or above 2^63, and it contains no known number.
+4. **`crash_check`:** the whole range is inside 4851011574577496064 to 4851011574594273279. These 2^24 numbers belong to this purpose alone. The card list has exactly the `(name, group)` rows of the file in point 2, in any order.
+5. **`crash_check_rehearsal`:** the range is as in point 2. The card list is refused if even one of its names is in that file, whatever its group.
 
 These are the known numbers. Public tests already use them:
 
@@ -262,9 +276,91 @@ While it plays, each worker writes its rows to its own file in a subfolder `part
 
 **Beside the folder** the launcher writes two files. `<out_dir>.log` is the program's complete output, in any form. `<out_dir>.exit.json`, schema `cube_survey_exit/v1`, is canonical like every other file and has `permit_sha256`, `exit_code` (0 to 2^32 - 1) and `log_sha256`.
 
-**Starting the program.** The real entry is the ignored test `cube_survey_v2_run`. It reads the permit's path from `CUBE_SURVEY_V2_PERMIT` and its digest from `CUBE_SURVEY_V2_PERMIT_SHA256`. Before it makes the run folder it checks the permit's digest, every other digest, every format, section 3, the policy, the card database hash of the build against the card ID file, that this build has the same name for every ID in that file and, if the permit names one, its own executable. Also before that, a survey or confirmation is refused if `CI` or `GITHUB_ACTIONS` is set, or if the `status` in the rules file is `draft`. Any run is refused if the deal's `count` is not the rules file's: `final_count` for a `final`, else `screen_count`. So are a `screen` whose worker count is not in `screen_workers` and a `repeat` if `repeats` is 0.
+**Starting the program.** The real entry is the ignored test `cube_survey_v2_run`. It reads the permit's path from `CUBE_SURVEY_V2_PERMIT` and its digest from `CUBE_SURVEY_V2_PERMIT_SHA256`. Before it makes the run folder it checks the permit's digest, every other digest, every format, section 3, the policy, the card database hash of the build against the card ID file, that this build has the same name for every ID in that file and, if the permit names one, its own executable. Also before that, a survey, confirmation or crash check is refused if `CI` or `GITHUB_ACTIONS` is set, or if the `status` in the rules file is `draft`. Any run is refused if the deal's `count` is not the rules file's: `final_count` for a `final`, else `screen_count`. So are a `screen` whose worker count is not in `screen_workers` and a `repeat` if `repeats` is 0.
 
 **Contents that differ.** Some values can have the right format and still differ from what the program works out itself: the null IDs and the land flags in the card ID file, the values in `pool.json`, and what the decks in `decks.jsonl` hold. After it has made the run folder, the program compares them in this order. It takes the card ID file row by row, each ID before its land flag. If it can deal every game, it names the first value that differs in `difference`. If no colour pair has enough cards for a seat, it refuses the deal, and the folder holds only `started.json`. If a pool card or a basic has no ID, or if a basic is not a land, it refuses the deal before it makes the folder (section 2.3). Everything else in a deck row is checked before the folder is made: it follows from the deal, and `registered` and `selected` must be equal.
+
+### 6.1 The crash check
+
+A `crash_check` plays games on the real card list before a survey, only to find errors of the program. It keeps nothing else: no ledger, no game row, no stop row of an ordinary stop, and not how many games stopped. A `crash_check_rehearsal` does the same with a made-up list. Both run only on Linux on x86-64, and only `crash_check.py` starts them.
+
+**The program** checks, deals and plays as for a survey, but it writes no row into a file. A finished run folder holds `started.json`, `start_checks.json`, `timing.json` and `finished.json`, and there is never a subfolder `parts`. Each worker hands its rows to the script through a pipe of its own, in lines that end in 0x0A:
+
+| Line | When |
+|---|---|
+| `begin INDEX` | Before the game begins. `INDEX` is a decimal number |
+| `ledger ROW` | For each ledger row, in step order |
+| `stop ROW` | If the game has a stop row |
+| `game ROW` | Last |
+
+`ROW` has the bytes that a survey writes into its files. The variable `MTG_CUBE_CRASH_CHECK` holds the paths of the pipes, joined like those in `PATH`. A crash check is refused if there is not one pipe for each worker, and any other run if there is a pipe at all. A file, a terminal or the null device is no pipe, and no pipe may stand for two workers. If a run with this variable fails, the program does not panic: its last line is `cube-crash-check: ` and the reason, and it exits with 1. If the given files differ from its own (section 6), this reason begins with `the given files differ: `, and the program ends before it writes `start_checks.json`.
+
+**The script** has one process at the end of each pipe. This process keeps the rows of one game in memory and checks them with the reader's own functions: the rows of a game (section 8.1), against the deck row of the rebuild, and what makes a run void (section 8.2). Then it throws them away. In a crash check `refusal_encoding`, `terminal_halted` and `terminal_limit` are `stop` and all other classes are `void`, whatever the rules file says. The first line that does not fit is an error, and the process reads no further: an unknown line, a row outside a game, a second `begin` inside one, anything but the game row after a stop row, or a game that is not in the deal. If the program ends inside a game, that alone is no error. But if the stop row of this game is there, it is still checked for what makes a run void.
+
+The script also reads all that the program prints, because in test builds the engine's own lines can name cards. The log keeps only the place of a panic, the message of an abort, the program's last line, and what the test harness prints before and after the test. The harness's line `test ... ok` is left out. It looks different if the engine printed something during a game, so it would show that a game stopped. Before the first game the script switches memory dumps off, and a small test crash shows that none is left. If the script ends, the program ends with it.
+
+**What the script is built for:** errors of the program, and one event from outside at a time. Such an event is a STOP, a restart, a power failure, a full disk or a signal. The files of a round come from `prepare`, and only the script writes into the round's folder. Two independent events in the same moment are outside of this, and so are files that somebody changed by hand and recorded anew. One thing can still be lost: what the script had not written down yet when it or the machine was ended. An error that is written down counts, whatever ended the start. If the program had finished and the start still has no `end.json`, the next `run` checks the program's own files, unless this start has such damage on record already. The script works nothing else out later from such a start, because the repeat plays the same games and has to pass every check. Before a run is played again, a person names the cause why its start did not finish, and the receipt shows it.
+
+**A round** has one deal for the comparison: 500 games, played as a `screen` with 1 worker and again with the round's worker count. Both must give the same digests, and the script compares them while the second run goes on. Then come the main deals of 2,500 games, each played once as a `final`. Let `B` be the first number of the crash check (section 3). In round `r` the comparison starts at `B + (r - 1) * 2^18`. The first main deal starts 2^17 numbers later, and each further one right after the one before it. The script starts at most 90,000 games in the rounds 1 to 8 together, at most 110,000 in round 9, and at most 110,000 in round 10. Every start counts in full, whatever became of it. A row of `PLAYS.jsonl` that nobody can read counts as 2,500 games.
+
+Only one round is open at a time: while a round has no receipt, the script prepares and plays no other round in the same folder. Once round 10 is judged, the script prepares and plays nothing more of this purpose, whatever the result is. The same goes for round 9 if it passed, or if it was judged before all its runs were over. After a round 9 that failed and was played to its end, rounds from 1 to 8 and round 10 can still follow.
+
+**The plan** of a round is written by hand, in any JSON layout. Schema `cube_survey_crash_plan/v1`:
+
+| Key | Value |
+|---|---|
+| `purpose` | `crash_check` or `crash_check_rehearsal` |
+| `round` | 1 to 10. Round 10 needs a failed round 9, and another commit and program than that one had |
+| `machine` | The computer's name, as Python's `platform.node()` gives it |
+| `workers` | 2 to 64 |
+| `mains` | The number of new main deals. Together with `again` 1 to 16 in the rounds 1 to 8, and exactly 38 in the rounds 9 and 10 |
+| `again` | The names of deals that failed in another round, each with the number of its first round in front, such as `r1-main-00`. They keep their numbers, so `rehearsal` has to be the same as in that round. Empty in the rounds 9 and 10 |
+| `source_commit`, `executable_sha256`, `policy` | As in a permit, and never null |
+| `inputs` | File references for `cube_list`, `gaps`, `removals`, `card_ids` and `reference_card_ids`. The last may be null. A path is relative to the plan's folder, or absolute |
+| `approvals` | The three rows that only a crash check has (section 2.5). A rehearsal may have others or none |
+| `approval_sha256` | For the rules file. Null in a rehearsal |
+| `rehearsal` | Null in a crash check, because its sizes are fixed. Else `{first, screen_count, final_count, max_physical_decisions, max_policy_steps}`, where `first` stands for `B` |
+
+For a `crash_check` the script knows the digests of the approvals, of `approval_sha256`, `cube_list`, `gaps` and `removals`. It refuses any others, and also a pool that does not have 506 cards.
+
+**The files.** One folder holds all rounds. `RUN` is `compare-one`, `compare-all`, `main-00`, `main-01` and so on. A deal that is played again has the number of its first round in front, such as `r1-main-00`.
+
+| File | Content |
+|---|---|
+| `PLAYS.jsonl` | One row for each start, written right before its folder: `{purpose, round, run, games, permit_sha256, utc}`. A run must have as many folders as rows. If only the newest folder is missing, the next `run` makes it, and that start broke off |
+| `STOP` | Made by a person. The script looks for this file right before it starts the program, and then about ten times a second. When it finds the file, it ends the program if that still runs, and starts nothing more. A start can still begin in the moment in which somebody makes the file, and the next look ends it. A program that finishes by itself in the moment of that look has finished |
+| `LOCK` | `prepare`, `run` and `judge` hold it while they work, so a second command is refused |
+| `round-N/ROUND-N.json`, schema `cube_survey_crash_round/v1` | All that is fixed before the first game: from the plan `purpose`, `round`, `machine`, `workers`, `mains`, `again`, `source_commit`, `executable_sha256`, `approvals` and `rehearsal`, then `rules_sha256`, and `runs` with the numbers of each run and the digests of its deal and permit. The numbers follow from the plan's values. The script works them out again each time and refuses the file if they differ, or if a run does not fit its permit |
+| `round-N/RUN.permit.json` | A permit. The files that it names are in the same folder |
+| `round-N/RUN/` | The newest start of a run. Older ones are renamed `RUN.1`, `RUN.2` and so on |
+| `round-N/RECEIPT-N.json`, schema `cube_survey_crash_receipt/v1` | The judgement. `result` is `passed`, `failed` or `unfinished`, and `errors` counts each code. `failed_rounds` has the rounds that had failed before. It names no game and no card |
+
+Each start has these files beside `run`, `run.log` and `run.exit.json`:
+
+| File | Content |
+|---|---|
+| `clean` | Empty, and there before the program starts. It means that no error was found so far. The script removes it before it writes the first error row. A start without it has an error, also if no row says which |
+| `errors.jsonl` | One error row for each error, written as soon as it is found |
+| `digests.jsonl` | Only for a finished run: `{index, games, sha256}`. If the script could not write `end.json`, the next `run` removes it |
+| `end.json`, schema `cube_survey_crash_end/v1` | `end`: `finished` if the program wrote `finished.json` and its exit code was 0. `stop` if the script ended it because of a STOP, or did not start it any more. Else `broken_off`. `files`: the digest of each file of this start. `running`: the games that had begun and not ended, but none after `stop`. `seconds`, or null if no program was started or the script did not live to the end |
+| `cause.json`, schema `cube_survey_crash_cause/v1` | `cause`: why a run did not finish, also after a STOP. A person gives this text to `run`. It is null if nobody knows, and that is an error. The script never decides it by itself |
+
+A game's digest is over its game row or, if it stopped, over its game row and its stop row, joined by 0x0A. `digests.jsonl` has a row for each game of a `screen`. For a `final` it has one for every 500 games, over their digests as text, joined by 0x0A.
+
+**An error row** is `{index, reasons, stop, nameless}`. `index` is null if the error belongs to no game. `reasons` has rows of `{code, detail}`. `stop` is the whole stop row if the game's class is `void`, else null. `nameless` is null, except after `cards_incomplete`: there it is the place and the `id` of the first reference without a name, if there is one. The codes are the reader's (section 8.3) and these:
+
+| Code | Meaning |
+|---|---|
+| `check_failed` | The check of a game broke off, or a whole process that checks games did, or it said something that the script does not know. Of an exception `detail` has only the kind and the place in the tools |
+| `missing`, `twice`, `foreign` | A run that wrote `finished.json` lacks a game, a game came twice, or a game is not in the deal |
+| `unreadable` | The program handed over an unknown line or one in the wrong place, or the last line of a run that wrote `finished.json` is cut off |
+| `digests_differ` | The two runs of the comparison have different digests for this game |
+| `panicked` | The program's output has the words `panicked at`, also if the program caught the panic |
+| `abort`, `crash` | The output has the message of an abort. A signal such as SIGSEGV ended the program |
+| `difference` | The program's last line says that the given files differ |
+| `standstill`, `too_long` | No game began or ended for 30 minutes, or the run took more than 3 hours. The script then ends the program and the checks |
+| `damaged` | The files of a run that wrote `finished.json` do not fit its permit |
+| `broken_off`, `not_written` | Only in the receipt. A run did not finish and nobody knows why. An error was found, but its row is not whole or not there |
 
 ## 7. The rows
 
@@ -404,7 +500,7 @@ python -I -B tools/cube_v1/survey_reader.py MODE --out VERDICT --run PERMIT SHA2
 | `survey` | The same, and one `final` |
 | `confirmation` | One `final` |
 
-The given digest is the one that was recorded for the permit. `VERDICT` must not exist. A wrong command line, or an existing `VERDICT`, exits with code 2 and writes nothing. The reader reads the ledger line by line and never loads it whole.
+The given digest is the one that was recorded for the permit. `VERDICT` must not exist. A wrong command line, or an existing `VERDICT`, exits with code 2 and writes nothing. The reader reads the ledger line by line and never loads it whole. It refuses both purposes of a crash check in every mode, with `mismatch`.
 
 ### 8.1 What it checks
 
@@ -453,7 +549,7 @@ Codes for a refusal: `digest`, `format`, `file_set`, `exit`, `lock`, `mismatch` 
 python -I -B tools/cube_v1/survey_rebuild.py DEAL SHA256 OUT_DIR [--earlier REPORT SHA256 ...]
 ```
 
-It checks sections 1 to 3, makes the pool and every deck, and writes `pool.json`, `decks.jsonl` and `rebuild.json` into `OUT_DIR`, which must not exist. If anything is refused it writes nothing, prints the reason and exits with code 2.
+It accepts every purpose of section 2.2. It checks sections 1 to 3, makes the pool and every deck, and writes `pool.json`, `decks.jsonl` and `rebuild.json` into `OUT_DIR`, which must not exist. If anything is refused it writes nothing, prints the reason and exits with code 2.
 
 **`rebuild.json`**, schema `cube_survey_rebuild/v1`: `deal_sha256`, `pool_sha256`, `decks_sha256`, `games`. `reference_card_ids_sha256`, or null. `pairs`, one digest per game in index order. `earlier`, the digests of the earlier reports in the order given.
 

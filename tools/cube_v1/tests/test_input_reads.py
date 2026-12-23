@@ -37,7 +37,10 @@ ALLOWED = (
     ("survey_reader.py", "manifest", ".iterdir", 1, "List the run after directory lstat and require exactly seven regular files"),
     ("survey_launch.py", "read_regular", ".read_bytes", 1, "The permit and the program's finished.json, after a regular-file lstat check"),
     ("survey_launch.py", "file_sha256", ".open", 1, "Streamed digest of the pinned test binary and of the log that this tool wrote"),
-    ("survey_launch.py", "launch", ".open", 2, "Exclusive binary creation of the log and the exit record only"),
+    ("survey_launch.py", "open_run", ".open", 1, "Exclusive binary creation of the log only"),
+    ("survey_launch.py", "write_exit", ".open", 1, "Exclusive binary creation of the exit record only"),
+    ("crash_check.py", "append", ".open", 1, "Adds rows to the plays and the errors; reads nothing"),
+    ("crash_check.py", "lock", ".open", 1, "The lock file, opened to add and never read"),
     # The read path itself.
     ("pod_record.py", "read_regular", ".read_bytes", 1,
      "read_regular itself: the bytes, after require_regular shows a regular file by its own metadata"),

@@ -4,8 +4,9 @@
 //! `CUBE_RESERVED_FROM_V1` up are kept for one survey and one confirmation,
 //! and a number that was ever dealt early is spoiled. So an old test or tool
 //! that makes Cube decks from a number it is given passes the number through
-//! here before its first deck. The lock prevents accidents. It is not
-//! security.
+//! here before its first deck. A small range below the boundary is kept for
+//! the crash check of the survey program. The lock prevents accidents. It is
+//! not security.
 //!
 //! Test builds have this module without `eternal-fixtures` too, because the
 //! Cube dealer and its made-up pool tests compile there.
@@ -21,6 +22,11 @@ pub const CUBE_KNOWN_SEEDS_V1: [(u64, u64); 5] = [
     (13_888_764_959_167_348_952, 13_888_764_959_167_348_952),
     (u64::MAX, u64::MAX),
 ];
+
+/// The numbers of the crash check, as an inclusive range of 2^24. No other run
+/// of the survey program may use one of them.
+pub const CUBE_CRASH_CHECK_SEEDS_V1: (u64, u64) =
+    (4_851_011_574_577_496_064, 4_851_011_574_594_273_279);
 
 /// The most numbers one call admits.
 const MAX_COUNT: u64 = 100_000;
@@ -38,31 +44,52 @@ impl AdmittedSeed {
 pub struct CubeSeedLockV1<'a> {
     reserved_from: u64,
     known: &'a [(u64, u64)],
+    crash_check: (u64, u64),
 }
 
 pub const CUBE_SEED_LOCK_V1: CubeSeedLockV1<'static> = CubeSeedLockV1 {
     reserved_from: CUBE_RESERVED_FROM_V1,
     known: &CUBE_KNOWN_SEEDS_V1,
+    crash_check: CUBE_CRASH_CHECK_SEEDS_V1,
 };
 
 // Each function checks the whole range before it returns the first number.
 impl CubeSeedLockV1<'_> {
-    /// Old tests and tools: every number is below the boundary or known.
+    /// Old tests and tools: every number is below the boundary or known, and
+    /// none belongs to the crash check.
     pub fn admit_open(&self, first: u64, count: u64) -> Result<Vec<AdmittedSeed>, String> {
         let from = self.reserved_from;
         let rule = format!(
-            "numbers from {from} up are kept for real runs, except those public tests already use"
+            "numbers from {from} up are kept for real runs, except those public tests already use, \
+             and the crash check has numbers of its own"
         );
         admit_range(first, count, &rule, |seed| {
-            seed < from || self.is_known(seed)
+            (seed < from || self.is_known(seed)) && !self.is_crash_check(seed)
         })
     }
 
-    /// A rehearsal: the whole range is below the boundary.
+    /// A rehearsal: the whole range is below the boundary and holds no number
+    /// of the crash check.
     pub fn admit_rehearsal(&self, first: u64, count: u64) -> Result<Vec<AdmittedSeed>, String> {
         let from = self.reserved_from;
-        let rule = format!("a rehearsal only uses numbers below {from}");
-        admit_range(first, count, &rule, |seed| seed < from)
+        let rule =
+            format!("a rehearsal only uses numbers below {from} that no crash check may use");
+        admit_range(first, count, &rule, |seed| {
+            seed < from && !self.is_crash_check(seed)
+        })
+    }
+
+    /// A crash check: the whole range is inside its own numbers. Test builds
+    /// only.
+    #[cfg(test)]
+    pub(crate) fn admit_crash_check(
+        &self,
+        first: u64,
+        count: u64,
+    ) -> Result<Vec<AdmittedSeed>, String> {
+        let (from, to) = self.crash_check;
+        let rule = format!("a crash check only uses numbers from {from} to {to}");
+        admit_range(first, count, &rule, |seed| self.is_crash_check(seed))
     }
 
     /// A survey or confirmation: the whole range is at or above the boundary
@@ -80,7 +107,8 @@ impl CubeSeedLockV1<'_> {
         })
     }
 
-    /// A lock with a made-up boundary, for tests.
+    /// A lock with a made-up boundary, for tests. No number belongs to the
+    /// crash check.
     #[cfg(test)]
     pub(crate) const fn for_test(
         reserved_from: u64,
@@ -89,6 +117,16 @@ impl CubeSeedLockV1<'_> {
         CubeSeedLockV1 {
             reserved_from,
             known,
+            crash_check: (1, 0),
+        }
+    }
+
+    /// The same lock with a made-up range for the crash check, for tests.
+    #[cfg(test)]
+    pub(crate) const fn with_crash_check(self, first: u64, last: u64) -> Self {
+        Self {
+            crash_check: (first, last),
+            ..self
         }
     }
 
@@ -96,6 +134,11 @@ impl CubeSeedLockV1<'_> {
         self.known
             .iter()
             .any(|&(first, last)| (first..=last).contains(&seed))
+    }
+
+    fn is_crash_check(&self, seed: u64) -> bool {
+        let (first, last) = self.crash_check;
+        (first..=last).contains(&seed)
     }
 }
 
@@ -214,6 +257,56 @@ mod tests {
         }
     }
 
+    /// One range belongs to the crash check alone. A range that only touches it
+    /// is refused on both sides.
+    #[test]
+    fn issue1342_seed_lock_keeps_the_crash_check_apart() {
+        let lock = CubeSeedLockV1::for_test(B, &[]).with_crash_check(500, 599);
+        // The first number that a crash check refuses, and everything else.
+        for (first, count, [crash, others]) in [
+            (500, 1, [None, Some(500)]),
+            (599, 1, [None, Some(599)]),
+            (500, 100, [None, Some(500)]),
+            (499, 1, [Some(499), None]),
+            (600, 1, [Some(600), None]),
+            (400, 100, [Some(400), None]),
+            // One number too many at each end, and more than the whole range.
+            (499, 2, [Some(499), Some(500)]),
+            (599, 2, [Some(600), Some(599)]),
+            (400, 300, [Some(400), Some(500)]),
+        ] {
+            for (result, refused, rule) in [
+                (
+                    lock.admit_crash_check(first, count),
+                    crash,
+                    "from 500 to 599",
+                ),
+                (
+                    lock.admit_rehearsal(first, count),
+                    others,
+                    "that no crash check may use",
+                ),
+                (
+                    lock.admit_open(first, count),
+                    others,
+                    "the crash check has numbers of its own",
+                ),
+            ] {
+                match refused {
+                    Some(seed) => assert_refused(result, &seed.to_string(), rule),
+                    None => {
+                        let seeds = result.unwrap().into_iter().map(AdmittedSeed::get);
+                        assert!(seeds.eq(first..first + count), "{first}, {count}");
+                    }
+                }
+            }
+        }
+        // Without such a range no number is one of the crash check.
+        for seed in [0, 1, 500, B, u64::MAX] {
+            assert!(LOCK.admit_crash_check(seed, 1).is_err(), "{seed}");
+        }
+    }
+
     #[test]
     fn issue1342_seed_lock_ships_the_published_numbers() {
         // 2^63, as the last open number plus one.
@@ -236,6 +329,29 @@ mod tests {
             assert_eq!(open.len() as u64, count);
             assert!(CUBE_SEED_LOCK_V1.admit_rehearsal(first, count).is_err());
             assert!(CUBE_SEED_LOCK_V1.admit_reserved(first, count).is_err());
+        }
+
+        // 2^24 numbers below the boundary, so a survey cannot touch them.
+        let (first, last) = CUBE_CRASH_CHECK_SEEDS_V1;
+        assert_eq!(
+            [first, last],
+            [0x4352_4153_4800_0000, 0x4352_4153_48ff_ffff]
+        );
+        assert!(last < CUBE_RESERVED_FROM_V1);
+        assert_eq!(CUBE_SEED_LOCK_V1.crash_check, CUBE_CRASH_CHECK_SEEDS_V1);
+        for (seed, crash_check) in [
+            (first - 1, false),
+            (first, true),
+            (last, true),
+            (last + 1, false),
+        ] {
+            let crash = CUBE_SEED_LOCK_V1.admit_crash_check(seed, 1);
+            let rehearsal = CUBE_SEED_LOCK_V1.admit_rehearsal(seed, 1);
+            let open = CUBE_SEED_LOCK_V1.admit_open(seed, 1);
+            assert_eq!(crash.is_ok(), crash_check, "{seed}");
+            assert_eq!(rehearsal.is_err(), crash_check, "{seed}");
+            assert_eq!(open.is_err(), crash_check, "{seed}");
+            assert!(CUBE_SEED_LOCK_V1.admit_reserved(seed, 1).is_err());
         }
     }
 }

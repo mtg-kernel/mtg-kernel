@@ -2,7 +2,7 @@
 
 The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY_FORMATS.md) fixes every file and what each tool checks.
 
-**Real runs:** a survey or a confirmation needs a signed permit and a custody record first. This page does not cover them.
+**Real runs:** a survey or a confirmation needs a signed permit and a custody record first. The permit also names the hand profile (section 2.5 of the formats). This page does not cover them.
 
 **One survey, one platform.** Make all runs of a survey on one machine, and do not update its system in between. The scores use the system's own `tanh`, so another processor type or system library can change their last bits. The reader compares the screens with each other, but nothing would show that the final run came from another platform.
 
@@ -69,6 +69,76 @@ The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY
 **If a run fails:** the launcher exits with 1, and `<run>.log` beside the run folder says why. Exit code 2 means that it started nothing. No tool repeats a run or overwrites a file. Keep the folder, and start again from step 1 with a new `R`.
 
 **If you press Ctrl+C:** the run ends at once. Its log and its folder stay, but `<run>.exit.json` is missing, so the reader refuses the run. Treat it like one that failed.
+
+## The crash check
+
+`crash_check.py` plays games on the real Cube list only to find errors of the survey program. Section 6.1 of the formats has its rules and its files. It needs Linux on x86-64. A real round needs its approvals first, and it never runs on a hosted machine. This page does not cover the approvals.
+
+**Try the whole chain first,** on the machine of the round and with the made-up list. Make the binary and the files as in steps 1 and 2 at the top of this page. Then:
+
+1. Write the plan of round 1, here with 8 workers and one main deal of 500 games.
+
+   ```bash
+   C=$R/crash
+   mkdir "$C"
+   python -I -B - "$R/final" "$BINARY" 8 $(git rev-parse HEAD) > "$C/plan.json" <<'EOF'
+   import hashlib, json, pathlib, platform, sys
+   folder, binary = (pathlib.Path(name).absolute() for name in sys.argv[1:3])
+   deal, permit = (json.loads((folder / name).read_bytes()) for name in ("deal.json", "w1.permit.json"))
+   inputs = {key: deal[key] and dict(deal[key], path=str(folder / deal[key]["path"]))
+             for key in ("cube_list", "gaps", "removals", "card_ids", "reference_card_ids")}
+   print(json.dumps(dict(
+       schema="cube_survey_crash_plan/v1", purpose="crash_check_rehearsal", round=1,
+       machine=platform.node(), workers=int(sys.argv[3]), mains=1, again=[],
+       source_commit=sys.argv[4], executable_sha256=hashlib.sha256(binary.read_bytes()).hexdigest(),
+       policy=permit["policy"], inputs=inputs, approvals=[], approval_sha256=None,
+       rehearsal=dict(first=5000, screen_count=20, final_count=500,
+                      max_physical_decisions=100000, max_policy_steps=200000)), indent=1))
+   EOF
+   ```
+
+2. Make the files of the round. This prints the digest of `ROUND-1.json`. Record it before the first game.
+
+   ```bash
+   python -I -B tools/cube_v1/crash_check.py prepare "$C" "$C/plan.json" | tee "$C/recorded"
+   SHA256=$(cut -d ' ' -f 2 "$C/recorded")
+   ```
+
+3. Play the round.
+
+   ```bash
+   python -I -B tools/cube_v1/crash_check.py run "$C" 1 $SHA256 "$BINARY"
+   ```
+
+4. When every run is over, judge the round.
+
+   ```bash
+   python -I -B tools/cube_v1/crash_check.py judge "$C" 1 $SHA256
+   ```
+
+**Exit codes:** 0 without an error, 1 with one, 2 if the command was refused, 3 if the round has to wait. `run` can be called again with the same arguments. It goes on with the runs that are still due.
+
+`run` prints how each run stands, for example `round 1, main-00: finished`. Here `main-00` is the name that stands for `RUN` below.
+
+| `run` prints | What to do |
+|---|---|
+| `finished` | Nothing |
+| `error` | Nothing. The round has failed, but its other runs are still played, to find more errors |
+| `waits for its cause` | The run did not finish. Find out what ended the program. If it was something outside, such as a STOP, a power failure or a full disk, call `run` again with `--cause RUN "WHAT IT WAS"`. The run then starts again from its beginning. If nobody knows, use `--unclear RUN`, and it counts as an error |
+| `waits for the end of the STOP` | The file `STOP` is in `$C`. Remove it when its reason is over, and call `run` again |
+| `broken off` and a reason | The script itself could not go on, for example because the disk is full. Remove the reason and call `run` again. It then prints `error` or `waits for its cause`, or it starts the run if no start had been counted yet. If the full disk cut the start's row in `PLAYS.jsonl`, this row counts as 2,500 games. If too few games are left for the run then, `run` refuses with `limit`, and `judge --unfinished` closes the round |
+
+**To stop a round,** make a file with the name `STOP` in `$C`. The script looks for this file right before it starts the program, and then about ten times a second. When it finds the file, it ends the program if that still runs, and starts nothing more. A start can still begin in the moment in which you make the file, and the next look ends it. A run that was cut short like this waits for its cause, unless it has an error already. If the program finishes by itself in the moment of that look, the run has finished like any other.
+
+If a round cannot go on, `judge` with `--unfinished` closes it as it is. No other round is prepared or played before that. After a break, such as a power failure, call `run` once before `judge`, also before `judge --unfinished`. It closes what was left open, and with a `STOP` in `$C` it starts nothing.
+
+Nothing more of a purpose is prepared or played after its round 10, or after a round 9 that passed or was judged before all its runs were over. Then only the owner can decide on more games. After a round 9 that failed and was played to its end, a repair and round 10 can follow.
+
+No command repeats a run that finished. The only files that a command deletes are the digests of a start that did not finish, and the empty file `clean` at the first error.
+
+**An error:** `errors.jsonl` in the folder of the run says what was found. If there is no such file, or if a row is cut off, the script could not write it down. Open it only to repair the error. No row, number or deck of a real round goes into an issue, a test or a pull request.
+
+**The worker count:** play the same plan with other values of `workers`, each in a folder of its own, while nothing else runs on the machine. Take the count with the smallest `seconds` in `round-1/main-00/end.json`. For this, one run should take some minutes, so raise `final_count` if needed.
 
 ## The committed sample run
 
