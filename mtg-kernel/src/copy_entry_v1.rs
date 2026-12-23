@@ -2060,10 +2060,17 @@ fn link_could_have_card_def(state: &GameState, link: ObjectLinkV4, card_def: u16
 /// counts anywhere in the game, also if it is a copy of something else now.
 /// Such a copy of a card of the same name shows none of the values Saheeli's
 /// has.
+///
+/// Stage's and Curie's copies have no end, and `eternal_legacy_e7a_v1` keeps a
+/// record of them while `link` stays, also while it is phased out. If there is
+/// none, `link` never was such a copy. Only after `link` left can one have been
+/// there.
 fn unrecorded_copy_possible(state: &GameState, link: ObjectLinkV4) -> bool {
     ended_copy_possible(state, link)
-        || link_had_name(state, link, "Thespian's Stage")
-        || any_object_is(state, "Curie, Emergent Intelligence")
+        || ((link_had_name(state, link, "Thespian's Stage")
+            || any_object_is(state, "Curie, Emergent Intelligence"))
+            && (!crate::state::battlefield_incarnation_holds(state, link)
+                || crate::eternal_legacy_e7a_v1::active_copy(state, link.object)))
 }
 
 /// Whether such a copy can have ended while `link` stayed. Stage's and Curie's

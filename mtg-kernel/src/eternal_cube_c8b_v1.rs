@@ -662,7 +662,7 @@ pub(crate) fn apply_copied_characteristics(
     if face_index == 0 && def.changeling {
         subtypes.extend(Subtype::CREATURE_TYPES.iter().map(|ty| ty.stable_id()));
     }
-    if state.objects.get(host).v4.copied_nightmare_v1 {
+    if is_creature_face && state.objects.get(host).v4.copied_nightmare_v1 {
         subtypes.push(Subtype::Nightmare.stable_id());
     }
     subtypes.sort_unstable();
@@ -1423,6 +1423,15 @@ pub(crate) fn begin_cleanup(state: &mut GameState) {
             .death_lki
             .retain(|_| iter.next().unwrap_or(false));
     }
+}
+
+/// Whether a permanent that enters as this card can enter as a copy of another
+/// one: Phantasmal Image, Superior Spider-Man or Mockingbird.
+pub(crate) fn enters_as_a_copy(card_def: u16) -> bool {
+    CARD_DEFS.get(usize::from(card_def)).is_some_and(|def| {
+        matches!(def.name, PHANTASMAL_IMAGE | SUPERIOR_SPIDER_MAN)
+            || crate::copy_entry_v1::has_creature_copy_rule(def.name)
+    })
 }
 
 /// Applies staged copiable modifications (`pending_token_mods`) to a newly
