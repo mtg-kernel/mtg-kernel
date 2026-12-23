@@ -251,6 +251,11 @@ class JobPagesTests(unittest.TestCase):
                 self.assertEqual(sleeps, waits)
                 self.assertEqual([method for method, _ in calls].count("POST"), 1)
 
+    def test_a_failed_answer_is_closed_before_the_next_try(self):
+        first = failure(502)
+        self.run_main([job(7, "failure", ["self-hosted"])], [first])
+        self.assertTrue(first.fp.closed)
+
     def test_the_tries_end_and_nothing_is_dispatched_then(self):
         calls, error, sleeps = self.run_main([job(7, "failure", ["self-hosted"])], [failure(502)] * 9)
         self.assertEqual(error.code, 502)

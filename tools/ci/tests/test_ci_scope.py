@@ -1308,6 +1308,23 @@ class MonitorTests(unittest.TestCase):
         jobs.pop()
         self.assertFalse(report.is_monitor(get, "o/r", {"id": 8}))
 
+    def test_a_rerun_never_changes_the_failures_a_report_names(self):
+        # The run failed in its first attempt. A rerun then lists its own jobs as the run's newest ones.
+        import post_merge_report as report
+        import red_push_runs as red
+        api = self.fake_api(["c1", "c2", "c3"], [(8, "c2", "success", "2026-11-21T11:00:00Z")], {"c3": (837, "x")})
+        first = [{"name": "Rust tests (ubuntu-24.04, limited)", "conclusion": "failure", "started_at": "t"},
+                 {"name": "Report a red post-merge run", "conclusion": "success", "started_at": "t"}]
+
+        def get(path):
+            if "/runs/9/" in path:
+                return {"jobs": first if "/runs/9/attempts/1/jobs?" in path else [{"name": "new", "conclusion": "failure"}]}
+            return api(path)
+        run = {"id": 9, "run_attempt": 1, "head_sha": "c3", "head_branch": "main", "event": "push",
+               "conclusion": "failure", "html_url": "https://x/runs/9"}
+        self.assertEqual(red.red_runs([run], ["main"], get, "o/r"), [run])
+        self.assertIn("\n\nFailed jobs:\n- Rust tests (ubuntu-24.04, limited)\n\n", report.report(get, "o/r", run)[0])
+
     def test_exhausted_history_is_incomplete_not_a_range_of_one(self):
         import post_merge_report as report
         get = self.fake_api(["c1", "c2", "c3"], [], {"c3": (837, "x")})

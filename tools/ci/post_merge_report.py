@@ -39,6 +39,13 @@ def request(method: str, path: str, body: dict | None = None):
         return json.loads(response.read() or b"null")
 
 
+def attempt(run: dict) -> str:
+    """The attempt a run is in or finished with, for job_pages.jobs. A later rerun has its own list of jobs, and one
+    that starts between two pages would mix both."""
+    number = run.get("run_attempt")
+    return f"{run['id']}/attempts/{number}" if number else str(run["id"])
+
+
 def failed_jobs(get: Get, repo: str, run_id) -> list[str]:
     # A shard stopped at its job timeout concludes cancelled (or timed_out).
     return sorted({job["name"] for job in job_pages.jobs(get, repo, run_id)
@@ -131,11 +138,10 @@ def merged_pull_request(get: Get, repo: str, branch: str, sha: str) -> dict:
 def is_monitor(get: Get, repo: str, run: dict) -> bool:
     """Whether a completed run is a red monitor: its post-merge-report job executed (the workflow starts it only
     for a push run, or a full dispatch, on main or a release line with a failed or cancelled job)."""
-    # It is the last job of the list, and a run of main has more than 100. A rerun may start between two pages.
-    attempt = f"/attempts/{run['run_attempt']}" if run.get("run_attempt") else ""
+    # It is the last job of the list, and a run of main has more than 100.
     return any(job["name"] == "Report a red post-merge run" and job.get("started_at")
                and job.get("conclusion") in ("success", "failure", "cancelled", "timed_out")
-               for job in job_pages.jobs(get, repo, f"{run['id']}{attempt}"))
+               for job in job_pages.jobs(get, repo, attempt(run)))
 
 
 # Failed-job name prefixes and the dispatch scope that reruns them alone; any other job reruns with a full dispatch.
@@ -195,8 +201,9 @@ def append_command(line: str) -> str:
 
 
 def report(get: Get, repo: str, run: dict) -> tuple[str, str, list[dict]]:
-    """Comment body, handoff line and covered merges of a red run (run: id, head_sha, head_branch, event, url)."""
-    failed = failed_jobs(get, repo, run["id"]) or ["(no failed job identified; see the run)"]
+    """Comment body, handoff line and covered merges of a red run (run: id, run_attempt, head_sha, head_branch, event,
+    html_url)."""
+    failed = failed_jobs(get, repo, attempt(run)) or ["(no failed job identified; see the run)"]
     merges, complete = covered_merges(get, repo, run["head_branch"], run["id"], run["head_sha"])
     body, line = compose(run["html_url"], run["head_branch"], run["event"], failed, merges, complete)
     return body, line, merges

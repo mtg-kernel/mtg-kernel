@@ -8,11 +8,12 @@ from __future__ import annotations
 import http.client
 import sys
 import time
+import urllib.error
 from typing import Callable, Iterator
 
 PAGE = 30
 ATTEMPTS = 4
-# The jobs that run these scripts have ten minutes. After four of them no read is tried again.
+# The jobs that run these scripts have ten minutes. After four of them a failed read is final.
 STARTED = time.monotonic()
 LAST_TRY = STARTED + 240
 # GitHub's own failures. A refusal such as 403 or 404 would only come again.
@@ -29,6 +30,8 @@ def read(get: Callable[[str], object], path: str):
                     or time.monotonic() + 2 ** attempt > LAST_TRY):
                 raise
             print(f"{path}: {error}. Trying again.", file=sys.stderr)
+            if isinstance(error, urllib.error.HTTPError):
+                error.close()
         time.sleep(2 ** attempt)
 
 
