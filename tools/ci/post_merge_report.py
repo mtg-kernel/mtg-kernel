@@ -20,6 +20,8 @@ import sys
 import urllib.request
 from typing import Callable
 
+import job_pages
+
 # The aggregate checks only repeat the groups' results.
 AGGREGATES = ("Rust tests (ubuntu-24.04)", "Rust tests (windows-2025)", "Report a red post-merge run",
               "Hosted fallback for self-hosted admission timeouts")
@@ -38,29 +40,17 @@ def request(method: str, path: str, body: dict | None = None):
 
 
 def failed_jobs(get: Get, repo: str, run_id) -> list[str]:
-    names, page = [], 1
-    while True:
-        rows = get(f"/repos/{repo}/actions/runs/{run_id}/jobs?per_page=100&page={page}")["jobs"]
-        # A shard stopped at its job timeout concludes cancelled (or timed_out).
-        names += [job["name"] for job in rows if job.get("conclusion") in ("failure", "cancelled", "timed_out")
-                  and job["name"] not in AGGREGATES]
-        if len(rows) < 100:
-            return sorted(set(names))
-        page += 1
+    # A shard stopped at its job timeout concludes cancelled (or timed_out).
+    return sorted({job["name"] for job in job_pages.jobs(get, repo, run_id)
+                   if job.get("conclusion") in ("failure", "cancelled", "timed_out") and job["name"] not in AGGREGATES})
 
 
 def ran(get: Get, repo: str, run: dict, before: str = "") -> bool:
     """Whether a run actually ran its checks (a run replaced while waiting started no job), judged only by jobs
     of any attempt that started before `before` (an ISO time), so a later rerun never changes an old report."""
-    page = 1
-    while True:
-        jobs = get(f"/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100&filter=all&page={page}")["jobs"]
-        if any(job.get("conclusion") in ("success", "failure", "timed_out")
-               and (not before or (job.get("started_at") or "9") < before) for job in jobs):
-            return True
-        if len(jobs) < 100:
-            return False
-        page += 1
+    return any(job.get("conclusion") in ("success", "failure", "timed_out")
+               and (not before or (job.get("started_at") or "9") < before)
+               for job in job_pages.jobs(get, repo, run["id"], "filter=all&"))
 
 
 def first_attempt_start(get: Get, repo: str, run: dict) -> str:
@@ -141,9 +131,10 @@ def merged_pull_request(get: Get, repo: str, branch: str, sha: str) -> dict:
 def is_monitor(get: Get, repo: str, run: dict) -> bool:
     """Whether a completed run is a red monitor: its post-merge-report job executed (the workflow starts it only
     for a push run, or a full dispatch, on main or a release line with a failed or cancelled job)."""
-    jobs = get(f"/repos/{repo}/actions/runs/{run['id']}/jobs?per_page=100")["jobs"]
+    # It is the last job of the list, and a run of main has more than 100.
     return any(job["name"] == "Report a red post-merge run" and job.get("started_at")
-               and job.get("conclusion") in ("success", "failure", "cancelled", "timed_out") for job in jobs)
+               and job.get("conclusion") in ("success", "failure", "cancelled", "timed_out")
+               for job in job_pages.jobs(get, repo, run["id"]))
 
 
 # Failed-job name prefixes and the dispatch scope that reruns them alone; any other job reruns with a full dispatch.

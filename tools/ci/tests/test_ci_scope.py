@@ -1286,6 +1286,22 @@ class MonitorTests(unittest.TestCase):
                               "started_at": None if conclusion == "skipped" else "t"}] if conclusion else []}
         self.assertEqual([r["id"] for r in red.red_runs(runs, ["main", "release/"], get, "o/r")], [1])
 
+    def test_the_last_of_many_jobs_is_read_too(self):
+        # A run of main has more than 100 jobs, and the report job is the last one.
+        import post_merge_report as report
+        jobs = [{"name": f"job {number}", "conclusion": "success", "started_at": "t"} for number in range(117)]
+        jobs += [{"name": "late", "conclusion": "timed_out", "started_at": "t"},
+                 {"name": "Report a red post-merge run", "conclusion": "success", "started_at": "t"}]
+
+        def get(path):
+            query = dict(part.split("=") for part in path.split("?")[1].split("&"))
+            size, page = int(query["per_page"]), int(query.get("page", 1))
+            return {"jobs": jobs[size * (page - 1):size * page]}
+        self.assertTrue(report.is_monitor(get, "o/r", {"id": 8}))
+        self.assertEqual(report.failed_jobs(get, "o/r", 8), ["late"])
+        jobs.pop()
+        self.assertFalse(report.is_monitor(get, "o/r", {"id": 8}))
+
     def test_exhausted_history_is_incomplete_not_a_range_of_one(self):
         import post_merge_report as report
         get = self.fake_api(["c1", "c2", "c3"], [], {"c3": (837, "x")})
@@ -1368,10 +1384,10 @@ class MonitorTests(unittest.TestCase):
     def test_later_jobs_page_is_judged_at_the_first_attempt_cutoff(self):
         import post_merge_report as report
         cutoff = "2026-11-21T12:30:00Z"
-        path = "/repos/o/r/actions/runs/8/jobs?per_page=100&filter=all&page="
+        path = "/repos/o/r/actions/runs/8/jobs?filter=all&per_page=30&page="
         for started, expected in [("2026-11-21T11:00:00Z", True), (cutoff, False)]:
             pages = {
-                path + "1": {"jobs": [{"conclusion": "cancelled"}] * 100},
+                path + "1": {"jobs": [{"conclusion": "cancelled"}] * 30},
                 path + "2": {"jobs": [{"conclusion": "success", "started_at": started}]},
             }
             with self.subTest(started=started):
