@@ -25,6 +25,8 @@ mod cube_training_driver_v1;
 mod eternal_bo3_v1;
 #[path = "eternal/eternal_catalog_v1.rs"]
 mod eternal_catalog_v1;
+#[path = "eternal/eternal_cub_sacrifice_mana_v1.rs"]
+mod eternal_cub_sacrifice_mana_v1;
 #[path = "eternal/eternal_cube_c1a_v1.rs"]
 mod eternal_cube_c1a_v1;
 #[path = "eternal/eternal_cube_c1b_v1.rs"]
@@ -105,6 +107,8 @@ mod eternal_moon_payment_v1;
 mod eternal_opening_v1;
 #[path = "eternal/eternal_outside_game_v1.rs"]
 mod eternal_outside_game_v1;
+#[path = "eternal/eternal_paid_mana_room_v1.rs"]
+mod eternal_paid_mana_room_v1;
 #[path = "eternal/eternal_pauper_e1_v1.rs"]
 mod eternal_pauper_e1_v1;
 #[path = "eternal/eternal_pauper_e6a_v1.rs"]

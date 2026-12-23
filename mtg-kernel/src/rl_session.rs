@@ -3334,7 +3334,8 @@ fn flat_validate_origin_decision_common_scoped_cube_inner(
                     state,
                     &mut choices,
                 );
-                let single_choice = choices.len() == 1;
+                let single_choice =
+                    crate::engine::single_mana_choice_v1(*player, *object, state, choices.len());
                 #[cfg(feature = "popular-202612-fixtures")]
                 let single_choice =
                     if crate::popular_w07_v1::tablet_choice(state, *object, choices.as_slice()) {
@@ -24682,6 +24683,9 @@ mod limited_return_v1;
 // Birchlore Rangers is in the eternal catalog only.
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod priority_windows_two_object_tests;
+// Badgermole Cub is in the eternal catalog only.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod mana_choice_form_tests;
 pub use eternal_actor_v1::{EternalActorDecisionV1, EternalActorSessionV1, EternalActorSnapshotV1};
 #[cfg(feature = "limited-fdn-fixtures")]
 mod rules_only_v1;

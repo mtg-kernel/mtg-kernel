@@ -270,7 +270,7 @@ const SECLUDED_COURTYARD: &str = "Secluded Courtyard";
 const SOWING_MYCOSPAWN: &str = "Sowing Mycospawn";
 const THIEF_OF_EXISTENCE: &str = "Thief of Existence";
 const VAMPIRE_SOVEREIGN: &str = "Vampire Sovereign";
-const WILD_GROWTH: &str = "Wild Growth";
+pub(crate) const WILD_GROWTH: &str = "Wild Growth";
 const ELDRAZI_SPAWN_TOKEN: &str = "Eldrazi Spawn Token";
 const TREASURE_TOKEN: &str = "Treasure Token";
 

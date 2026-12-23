@@ -302,7 +302,7 @@ fn activations_v1(
         let (mut choices, replaced) = engine::mana_activation_choices_v1(player, id, state);
         // Usually one color means one bare tap. Tablet also has a
         // restricted double tap in that same color.
-        let single_choice = choices.len() == 1;
+        let single_choice = engine::single_mana_choice_v1(player, id, state, choices.len());
         // A printed cost of tapping two permanents (`ManaAbilityCostDef::
         // TapTwoControlledPermanentsWithSubtypeV1`, Birchlore Rangers): each
         // printed color with each unordered pair that can pay, exactly as

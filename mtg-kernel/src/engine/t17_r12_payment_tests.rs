@@ -187,6 +187,645 @@ fn effect_mana_payment_stops_at_the_first_treasure_crossing() {
     }
 }
 
+/// A Badgermole Cub and `count` Treasures that are 3/3 creatures, as
+/// Tezzeret, Cruel Captain's emblem makes them.
+fn cub_and_creature_treasures(
+    state: &mut GameState,
+    player: PlayerId,
+    count: usize,
+) -> Vec<ObjectId> {
+    put(state, player, "Badgermole Cub", Zone::Battlefield);
+    (0..count)
+        .map(|_| {
+            let treasure = put(state, player, "Treasure Token", Zone::Battlefield);
+            state.objects.get_mut(treasure).counters.plus1_plus1 = 3;
+            let robot = link(state, treasure);
+            let eternal = state.eternal_v1.get_or_insert_with(Default::default);
+            eternal.vintage.robots.push(robot);
+            treasure
+        })
+        .collect()
+}
+
+/// The first Treasure adds one mana and then the Cub's {G} (#1619). A crossing
+/// at its tap, sacrifice, move or own mana adds no {G}. After a crossing at
+/// the {G} itself nothing is spent, and the other Treasure stays.
+#[test]
+fn issue1619_a_crossing_before_the_cubs_green_adds_none() {
+    let green = ManaColor::G.pool_index();
+    for player in [P0, P1] {
+        for (at, total) in [(0, 0), (1, 0), (2, 0), (3, 1), (4, 2)] {
+            let mut state = world();
+            let treasures = cub_and_creature_treasures(&mut state, player, 2);
+            let pay =
+                |s: &mut GameState| pay_effect_mana(player, &[ManaColor::W, ManaColor::U], 0, s);
+            let (first, second) = treasure_order(
+                &state,
+                |s| {
+                    let _ = pay(s);
+                },
+                [treasures[0], treasures[1]],
+            );
+            let receipt = |event: &CommittedEvent| match (at, event) {
+                (3, CommittedEvent::ManaAdded { colors, .. }) => *colors != [ManaColor::G],
+                (4, CommittedEvent::ManaAdded { colors, .. }) => *colors == [ManaColor::G],
+                _ => treasure_receipt(first, at)(event),
+            };
+            let ((fit, paid), (crossed, stopped)) = at_bound(&state, first, pay, receipt);
+            assert_eq!(paid, Ok(true));
+            let mut left = [0; 6];
+            left[green] = 2;
+            assert_eq!(fit.players[player.index()].mana_pool, left);
+            assert!(stopped.is_err(), "receipt {at}: {stopped:?}");
+            assert_eq!(crossed.objects.get(second).zone, Zone::Battlefield);
+            assert!(!crossed.objects.get(second).tapped);
+            let pool = crossed.players[player.index()].mana_pool;
+            assert_eq!(pool.iter().sum::<u8>(), total, "receipt {at}");
+            assert_eq!(pool[green], u8::from(at == 4), "receipt {at}");
+        }
+    }
+}
+
+/// Two Treasures pay {W} and {U}, and floating green pays the generic mana.
+/// Each creature Treasure leaves the Cub's {G}, if there is surely room for
+/// one from each Treasure. Without that room the same payment is made and no
+/// {G} is added. An offer always counted the {G} of a creature Treasure, so
+/// what can be paid doesn't change.
+#[test]
+fn issue1619_a_payment_adds_the_cubs_green_only_if_it_surely_fits() {
+    let colors = [ManaColor::W, ManaColor::U];
+    let green = ManaColor::G.pool_index();
+    for player in [P0, P1] {
+        for floating in (0..3).chain(250..=255_u8) {
+            for generic in 0..=floating.min(2) {
+                for plain in 0..=2_usize {
+                    let mut state = world();
+                    let creatures = cub_and_creature_treasures(&mut state, player, 2);
+                    let plains: Vec<ObjectId> = (0..plain)
+                        .map(|_| put(&mut state, player, "Treasure Token", Zone::Battlefield))
+                        .collect();
+                    state.players[player.index()].mana_pool[green] = floating;
+                    let label =
+                        format!("{player:?}, {floating} green, {generic} generic, {plain} plain");
+                    // The creature Treasures whose {G} has room.
+                    let room = 255 + usize::from(generic) - usize::from(floating);
+                    let payable = room.min(2) + plain >= 2;
+                    assert_eq!(
+                        can_pay_effect_mana(player, &colors, generic, &state),
+                        payable,
+                        "{label}"
+                    );
+                    let before = state.diagnostic_state_hash();
+                    assert_eq!(
+                        pay_effect_mana(player, &colors, generic, &mut state),
+                        Ok(payable),
+                        "{label}"
+                    );
+                    assert_eq!(state.engine.halted, None, "{label}");
+                    if !payable {
+                        assert_eq!(state.diagnostic_state_hash(), before, "{label}");
+                        continue;
+                    }
+                    let gone = |treasures: &[ObjectId]| {
+                        treasures
+                            .iter()
+                            .filter(|&&id| state.objects.get(id).zone != Zone::Battlefield)
+                            .count()
+                    };
+                    let used = gone(&creatures);
+                    assert_eq!(used + gone(&plains), 2, "{label}");
+                    // The generic mana is paid after both Treasures.
+                    let added = if floating <= 253 { used } else { 0 };
+                    let mut left = [0; 6];
+                    left[green] =
+                        u8::try_from(usize::from(floating - generic) + added).expect("it fits");
+                    assert_eq!(state.players[player.index()].mana_pool, left, "{label}");
+                }
+            }
+        }
+    }
+}
+
+/// `source` keeps the player's Cub without abilities until it leaves, as The
+/// Wondrous Wasp does. A Wasp that became a copy of `source` still does.
+fn sting_cub(state: &mut GameState, player: PlayerId, source: ObjectId) {
+    let cub = state.players[player.index()].battlefield[0];
+    let sting = crate::eternal_cube_c7c_v1::WaspStingV1 {
+        wasp: link(state, source),
+        target: link(state, cub),
+        timestamp: 1,
+    };
+    let eternal = state.eternal_v1.get_or_insert_with(Default::default);
+    eternal.c7c.wasp_stings.push(sting);
+    assert_eq!(
+        crate::eternal_cube_c9a_v1::badgermole_sacrifice_mana(state, player, source),
+        0
+    );
+}
+
+/// The first of two creature Treasures brings the Cub back as it leaves, so
+/// the Cub adds {G} for it and for the other one. If both have stung the Cub,
+/// it comes back only with the second. Near a full pool the same Treasures
+/// pay in the same order, and no {G} is added.
+#[test]
+fn issue1619_a_treasure_that_restores_a_cub_adds_green_only_if_it_surely_fits() {
+    let colors = [ManaColor::W, ManaColor::U];
+    let green = ManaColor::G.pool_index();
+    for player in [P0, P1] {
+        // Floating green, generic mana, noncreature Treasures, Treasures that
+        // have stung the Cub, and the green left.
+        for (floating, generic, plain, stings, green_left) in [
+            (100, 0, 0, 1, 102),
+            (253, 0, 0, 1, 255),
+            (254, 0, 0, 1, 254),
+            (255, 0, 0, 1, 255),
+            (255, 0, 1, 1, 255),
+            (255, 2, 0, 1, 253),
+            (100, 0, 0, 2, 101),
+            (253, 0, 0, 2, 254),
+            (254, 0, 0, 2, 254),
+            (255, 0, 0, 2, 255),
+        ] {
+            let mut state = world();
+            let treasures = cub_and_creature_treasures(&mut state, player, 2);
+            for &treasure in &treasures[..stings] {
+                sting_cub(&mut state, player, treasure);
+            }
+            for _ in 0..plain {
+                put(&mut state, player, "Treasure Token", Zone::Battlefield);
+            }
+            state.players[player.index()].mana_pool[green] = floating;
+            let label = format!(
+                "{player:?}, {floating} green, {generic} generic, {plain} plain, {stings} stings"
+            );
+            assert!(
+                can_pay_effect_mana(player, &colors, generic, &state),
+                "{label}"
+            );
+            let before = state.clone();
+            let pay = |s: &mut GameState| pay_effect_mana(player, &colors, generic, s);
+            assert_eq!(pay(&mut state), Ok(true), "{label}");
+            assert_eq!(state.engine.halted, None, "{label}");
+            let mut left = [0; 6];
+            left[green] = green_left;
+            assert_eq!(state.players[player.index()].mana_pool, left, "{label}");
+            for &treasure in &treasures {
+                let zone = state.objects.get(treasure).zone;
+                assert_ne!(zone, Zone::Battlefield, "{label}");
+            }
+            let order = treasure_order(
+                &before,
+                |s| {
+                    let _ = pay(s);
+                },
+                [treasures[0], treasures[1]],
+            );
+            assert_eq!(order, (treasures[0], treasures[1]), "{label}");
+        }
+    }
+}
+
+/// Birds of Paradise stay on the battlefield, so they always added the {G}
+/// of a Cub that the Treasure before them brought back. They still do when
+/// there is no sure room for the Treasure's own {G}.
+#[test]
+fn issue1619_a_creature_that_stays_adds_a_restored_cubs_green_as_before() {
+    for player in [P0, P1] {
+        for (floating, green_left) in [(100, 102), (253, 255), (254, 255)] {
+            let mut state = world();
+            let treasures = cub_and_creature_treasures(&mut state, player, 1);
+            sting_cub(&mut state, player, treasures[0]);
+            put(&mut state, player, "Birds of Paradise", Zone::Battlefield);
+            let mut left = [0; 6];
+            left[ManaColor::G.pool_index()] = floating;
+            state.players[player.index()].mana_pool = left;
+            let label = format!("{player:?}, {floating} green");
+            let paid = pay_effect_mana(player, &[ManaColor::W, ManaColor::U], 0, &mut state);
+            assert_eq!(paid, Ok(true), "{label}");
+            assert_eq!(state.engine.halted, None, "{label}");
+            left[ManaColor::G.pool_index()] = green_left;
+            assert_eq!(state.players[player.index()].mana_pool, left, "{label}");
+        }
+    }
+}
+
+/// A creature Treasure pays {W} and Tropical Island pays {U}. Every other
+/// {G} of the payment needs room too: an Aura's or Nissa's for the land, and
+/// the Cub's if the land were a creature. A red Utopia Sprawl takes none.
+#[test]
+fn issue1619_the_cubs_green_needs_room_beside_a_lands_extra_mana() {
+    let (green, red) = (ManaColor::G.pool_index(), ManaColor::R.pool_index());
+    let nissa = "Nissa, Who Shakes the World";
+    for player in [P0, P1] {
+        for (extra, color, floating, green_left) in [
+            ("Wild Growth", None, 252, Some(254)),
+            ("Wild Growth", None, 253, Some(254)),
+            ("Wild Growth", None, 254, None),
+            ("Utopia Sprawl", Some(ManaColor::G), 252, Some(254)),
+            ("Utopia Sprawl", Some(ManaColor::G), 253, Some(254)),
+            ("Utopia Sprawl", Some(ManaColor::R), 253, Some(254)),
+            ("Utopia Sprawl", Some(ManaColor::R), 254, Some(254)),
+            (nissa, None, 252, Some(254)),
+            (nissa, None, 253, Some(254)),
+            (nissa, None, 254, None),
+        ] {
+            let mut state = world();
+            cub_and_creature_treasures(&mut state, player, 1);
+            let land = put(&mut state, player, "Tropical Island", Zone::Battlefield);
+            let host = link(&state, land);
+            let extra_id = put(&mut state, player, extra, Zone::Battlefield);
+            let object = state.objects.get_mut(extra_id);
+            object.v4.chosen_color = color;
+            if extra != nissa {
+                object.v4.attached_to = Some(host);
+            }
+            let mut left = [0; 6];
+            left[green] = floating;
+            state.players[player.index()].mana_pool = left;
+            let label = format!("{player:?}, {extra} {color:?}, {floating} green");
+            let colors = [ManaColor::W, ManaColor::U];
+            assert_eq!(
+                can_pay_effect_mana(player, &colors, 0, &state),
+                green_left.is_some(),
+                "{label}"
+            );
+            let paid = pay_effect_mana(player, &colors, 0, &mut state);
+            assert_eq!(paid, Ok(green_left.is_some()), "{label}");
+            assert_eq!(state.engine.halted, None, "{label}");
+            left[green] = green_left.unwrap_or(floating);
+            left[red] = u8::from(color == Some(ManaColor::R));
+            assert_eq!(state.players[player.index()].mana_pool, left, "{label}");
+        }
+    }
+}
+
+/// A Treasure that was a copy of Temporary Lockdown brings back a card from
+/// exile as it leaves. That card could be a Cub, and here it is one.
+#[test]
+fn issue1619_a_cub_that_returns_from_exile_needs_room_for_its_green() {
+    let green = ManaColor::G.pool_index();
+    for player in [P0, P1] {
+        for (floating, green_left) in [(100, 102), (253, 255), (254, 254), (255, 255)] {
+            let mut state = world();
+            let treasures = cub_and_creature_treasures(&mut state, player, 2);
+            let cub = state.players[player.index()].battlefield.remove(0);
+            state.objects.get_mut(cub).zone = Zone::Exile;
+            state.exile.push(cub);
+            state.objects.get_mut(cub).v4.exiled_by = Some(link(&state, treasures[0]));
+            let mut source = AbilitySourceContractV4::capture(&state, treasures[0]);
+            source.card_def = card_def::card_id_by_name("Temporary Lockdown").unwrap();
+            let live = state.objects.get(cub);
+            let record = crate::state::LinkedExileRecordV4 {
+                source,
+                exiled: cub,
+                exiled_card_def: live.card_def,
+                exiled_owner: player,
+                exiled_zone_change_count: live.zone_change_count,
+            };
+            state.engine.linked_exile_records.push(record);
+            state.players[player.index()].mana_pool[green] = floating;
+            let label = format!("{player:?}, {floating} green");
+            let paid = pay_effect_mana(player, &[ManaColor::W, ManaColor::U], 0, &mut state);
+            assert_eq!(paid, Ok(true), "{label}");
+            assert_eq!(state.engine.halted, None, "{label}");
+            assert_eq!(state.objects.get(cub).zone, Zone::Battlefield, "{label}");
+            let mut left = [0; 6];
+            left[green] = green_left;
+            assert_eq!(state.players[player.index()].mana_pool, left, "{label}");
+        }
+    }
+}
+
+/// A card that is face down in exile can be an Island or another Cub. The
+/// player can't tell, so the offer, the payment, its events and the colors of
+/// a Treasure are the same.
+#[test]
+fn issue1619_a_face_down_card_in_exile_changes_no_payment() {
+    let colors = [ManaColor::W, ManaColor::U];
+    let green = ManaColor::G.pool_index();
+    for player in [P0, P1] {
+        for floating in 250..=255 {
+            let label = format!("{player:?}, {floating} green");
+            let [island, cub] = ["Island", "Badgermole Cub"].map(|hidden| {
+                let mut state = world();
+                let treasures = cub_and_creature_treasures(&mut state, player, 2);
+                let hidden = put(&mut state, player, hidden, Zone::Exile);
+                state.objects.get_mut(hidden).v4.face_down_v1 = Some(crate::state::FaceDownV1 {
+                    disguised: false,
+                    lookers: 1 << player.index(),
+                    hidden_by: None,
+                    hidden_by_source: None,
+                });
+                state.players[player.index()].mana_pool[green] = floating;
+                let taps = available_mana_ability_choices(player, treasures[0], &state);
+                let offered = can_pay_effect_mana(player, &colors, 0, &state);
+                let start = state.engine.event_history.len();
+                let paid = pay_effect_mana(player, &colors, 0, &mut state);
+                assert_eq!(paid, Ok(offered), "{label}");
+                assert_eq!(state.engine.halted, None, "{label}");
+                let events: Vec<CommittedEvent> = {
+                    let events = state.engine.event_history.iter().skip(start);
+                    events.cloned().collect()
+                };
+                let pool = state.players[player.index()].mana_pool;
+                (taps, offered, pool, events)
+            });
+            assert_eq!(island, cub, "{label}");
+            assert_eq!(island.1, floating <= 253, "{label}");
+            let added = if island.1 { 2 } else { 0 };
+            assert_eq!(island.2[green], floating + added, "{label}");
+        }
+    }
+}
+
+/// Geothermal Crevice, here a creature, brings the Cub back as it leaves. The
+/// Cub's {G} needs room beside the land's own mana, also when Contamination
+/// changes that.
+#[test]
+fn issue1619_a_land_that_restores_a_cub_needs_room_for_its_green() {
+    let (black, green) = (ManaColor::B, ManaColor::G);
+    for player in [P0, P1] {
+        for (contaminated, own_green) in [(false, 1), (true, 0)] {
+            for (over, action_fits) in [(0, true), (1, false)] {
+                let mut state = world();
+                state.active_player = player;
+                state.priority_player = player;
+                cub_and_creature_treasures(&mut state, player, 0);
+                let land = put(&mut state, player, "Geothermal Crevice", Zone::Battlefield);
+                state.objects.get_mut(land).counters.plus1_plus1 = 3;
+                let robot = link(&state, land);
+                let eternal = state.eternal_v1.get_or_insert_with(Default::default);
+                eternal.vintage.robots.push(robot);
+                sting_cub(&mut state, player, land);
+                let action = if contaminated {
+                    let opponent = player.opponent();
+                    put(&mut state, opponent, "Contamination", Zone::Battlefield);
+                    let ability = ReplacedManaAbilityV1::Printed(black);
+                    Action::ActivateReplacedManaAbilityV1(land, ability, None)
+                } else {
+                    Action::ActivateManaAbilityChoice(land, black)
+                };
+                let floating = 254 - own_green + over;
+                state.players[player.index()].mana_pool[green.pool_index()] = floating;
+                let label = format!("{player:?}, Contamination {contaminated}, {floating} green");
+                let stepped = issue_and_step_for_test(&mut state, action);
+                assert_eq!(stepped.is_ok(), action_fits, "{label}: {stepped:?}");
+                assert_eq!(state.engine.halted, None, "{label}");
+                let mut left = [0; 6];
+                left[green.pool_index()] = floating;
+                if action_fits {
+                    left[green.pool_index()] = 255;
+                    left[black.pool_index()] = 1;
+                }
+                assert_eq!(state.players[player.index()].mana_pool, left, "{label}");
+                let stays = state.objects.get(land).zone == Zone::Battlefield;
+                assert_eq!(stays, !action_fits, "{label}");
+            }
+        }
+    }
+}
+
+/// {W}{U} and three generic mana, paid by two creature Treasures, a restricted
+/// colorless mana and floating green.
+fn mixed_payment(player: PlayerId, floating: u8) -> (GameState, [ObjectId; 2]) {
+    let mut state = world();
+    let treasures = cub_and_creature_treasures(&mut state, player, 2);
+    // Its source is long gone from play.
+    let source = put(&mut state, player, "Island", Zone::Graveyard);
+    let unit = mana::RestrictedManaUnitV1 {
+        color: ManaColor::C,
+        restriction: card_def::ManaSpendRestrictionDef::PowerstoneV1,
+        source: link(&state, source),
+        source_card_def: state.objects.get(source).card_def,
+    };
+    let seat = &mut state.players[player.index()];
+    seat.restricted_mana_pool.0.push(unit);
+    seat.mana_pool[ManaColor::G.pool_index()] = floating;
+    (state, [treasures[0], treasures[1]])
+}
+
+fn pay_mixed(
+    player: PlayerId,
+    state: &mut GameState,
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
+    pay_effect_mana(player, &[ManaColor::W, ManaColor::U], 3, state)
+}
+
+/// The restricted mana pays one of the three generic mana and green the other
+/// two. All of it is spent after the last Treasure, with 100 green and with
+/// 255, where the Cub adds no {G}. So a payment that stops in the middle has
+/// spent nothing early and nothing twice.
+#[test]
+fn issue1619_a_stopped_payment_has_spent_no_floating_mana() {
+    let green = ManaColor::G.pool_index();
+    for player in [P0, P1] {
+        for (floating, cubs) in [(100, 1), (255, 0)] {
+            let (state, treasures) = mixed_payment(player, floating);
+            let pay = |s: &mut GameState| pay_mixed(player, s);
+            let (first, second) = treasure_order(
+                &state,
+                |s| {
+                    let _ = pay(s);
+                },
+                treasures,
+            );
+            // Each Treasure's tap, sacrifice, move, own mana and {G}.
+            for (treasure, at) in [
+                (first, 0),
+                (first, 1),
+                (first, 2),
+                (first, 3),
+                (first, 4),
+                (second, 0),
+                (second, 1),
+                (second, 2),
+                (second, 3),
+                (second, 4),
+            ] {
+                if at == 4 && cubs == 0 {
+                    continue;
+                }
+                let label = format!("{player:?}, {floating} green, {treasure:?}, receipt {at}");
+                // The colors are paid in order, one Treasure each.
+                let own = own_mana(&state, pay, usize::from(treasure == second));
+                // The {G} after this Treasure's own mana is its own.
+                let own_seen = std::cell::Cell::new(false);
+                let receipt = |event: &CommittedEvent| match (at, event) {
+                    (3, CommittedEvent::ManaAdded { colors, .. }) => *colors == [own],
+                    (4, CommittedEvent::Tap { .. }) => {
+                        own_seen.set(false);
+                        false
+                    }
+                    (4, CommittedEvent::ManaAdded { colors, .. }) => {
+                        own_seen.set(own_seen.get() || *colors == [own]);
+                        own_seen.get() && *colors == [ManaColor::G]
+                    }
+                    _ => treasure_receipt(treasure, at)(event),
+                };
+                let ((fit, paid), (crossed, stopped)) = at_bound(&state, treasure, pay, receipt);
+                assert_eq!(paid, Ok(true), "{label}");
+                let seat = &fit.players[player.index()];
+                let mut left = [0; 6];
+                left[green] = floating - 2 + 2 * cubs;
+                assert_eq!(seat.mana_pool, left, "{label}");
+                assert!(seat.restricted_mana_pool.is_empty(), "{label}");
+
+                assert!(stopped.is_err(), "{label}: {stopped:?}");
+                let seat = &crossed.players[player.index()];
+                assert_eq!(seat.restricted_mana_pool.0.len(), 1, "{label}");
+                let mut left = [0; 6];
+                left[green] = floating + cubs * (u8::from(treasure == second) + u8::from(at == 4));
+                if at >= 3 {
+                    left[own.pool_index()] = 1;
+                }
+                assert_eq!(seat.mana_pool, left, "{label}");
+                if treasure == first {
+                    let untouched = crossed.objects.get(second);
+                    assert_eq!(untouched.zone, Zone::Battlefield, "{label}");
+                    assert!(!untouched.tapped, "{label}");
+                }
+            }
+        }
+    }
+}
+
+/// The color of the `nth` Treasure's own mana in a complete payment.
+fn own_mana<T>(state: &GameState, pay: impl Fn(&mut GameState) -> T, nth: usize) -> ManaColor {
+    payment_events(state, pay)
+        .into_iter()
+        .filter_map(|event| match event {
+            CommittedEvent::ManaAdded { colors, .. } if colors != [ManaColor::G] => Some(colors[0]),
+            _ => None,
+        })
+        .nth(nth)
+        .expect("each Treasure adds its own mana")
+}
+
+/// What a complete payment writes to the event history.
+fn payment_events<T>(state: &GameState, pay: impl Fn(&mut GameState) -> T) -> Vec<CommittedEvent> {
+    let mut pilot = state.clone();
+    let start = pilot.engine.event_history.len();
+    pay(&mut pilot);
+    let events = pilot.engine.event_history.iter().skip(start);
+    events.cloned().collect()
+}
+
+/// Without sure room only the Cub's {G} is missing. The payment makes the
+/// same choices, and its other events are the same and in the same order.
+#[test]
+fn issue1619_without_room_only_the_cubs_green_is_missing() {
+    for player in [P0, P1] {
+        let [mut with_room, without] = [100, 255].map(|floating| {
+            let (state, _) = mixed_payment(player, floating);
+            payment_events(&state, |s| assert_eq!(pay_mixed(player, s), Ok(true)))
+        });
+        let taps = |event: &&CommittedEvent| matches!(event, CommittedEvent::Tap { .. });
+        assert_eq!(without.iter().filter(taps).count(), 2);
+        let all = with_room.len();
+        with_room.retain(|event| {
+            !matches!(event, CommittedEvent::ManaAdded { colors, .. } if *colors == [ManaColor::G])
+        });
+        assert_eq!(all - with_room.len(), 2, "one {{G}} for each Treasure");
+        assert_eq!(with_room, without, "{player:?}");
+    }
+}
+
+/// A known limit, as before #1619. Two creature Treasures could pay Karmic
+/// Guide's {3}{W}{W} if one of the three generic mana were green. The planner
+/// spends only the floating colorless mana, and then the {G} it counts for
+/// the second Treasure has no room. So the payment is refused and changes
+/// nothing. With one green less it is paid.
+#[test]
+fn issue1619_floating_colorless_mana_still_blocks_an_echo() {
+    let (green, colorless) = (ManaColor::G.pool_index(), ManaColor::C.pool_index());
+    for player in [P0, P1] {
+        for (floating, payable) in [(253, true), (254, false)] {
+            let mut state = world();
+            cub_and_creature_treasures(&mut state, player, 2);
+            let mut left = [0; 6];
+            left[green] = floating;
+            left[colorless] = 5;
+            state.players[player.index()].mana_pool = left;
+            let label = format!("{player:?}, {floating} green");
+            let white = [ManaColor::W; 2];
+            assert_eq!(
+                can_pay_effect_mana(player, &white, 3, &state),
+                payable,
+                "{label}"
+            );
+            let before = state.diagnostic_state_hash();
+            assert_eq!(
+                pay_effect_mana(player, &white, 3, &mut state),
+                Ok(payable),
+                "{label}"
+            );
+            if payable {
+                left[green] = 255;
+                left[colorless] = 2;
+            } else {
+                assert_eq!(state.diagnostic_state_hash(), before, "{label}");
+            }
+            assert_eq!(state.players[player.index()].mana_pool, left, "{label}");
+        }
+    }
+}
+
+/// With room for a {G} from every permanent, the number of colors decides the
+/// form of a mana action, as it always did, and they are counted once.
+#[test]
+fn issue1619_a_source_is_counted_again_only_near_a_full_pool() {
+    let mut state = world();
+    cub_and_creature_treasures(&mut state, P0, 1);
+    for name in ["Mountain", "Mox Pearl", "Black Lotus", "Geothermal Crevice"] {
+        put(&mut state, P0, name, Zone::Battlefield);
+    }
+    let battlefield = state.players[0].battlefield.clone();
+    let room = 255 - 3 - u8::try_from(battlefield.len()).unwrap();
+    for floating in [0, 100, room, room + 1] {
+        state.players[0].mana_pool[ManaColor::G.pool_index()] = floating;
+        MANA_CHOICE_RECOUNTS.set(0);
+        let mut singles = 0;
+        for &source in &battlefield {
+            let offered = available_mana_ability_choices(P0, source, &state).len();
+            assert_eq!(
+                single_mana_choice_v1(P0, source, &state, offered),
+                offered == 1,
+                "{floating} green, {source:?}"
+            );
+            singles += usize::from(offered == 1);
+        }
+        assert_eq!(singles, 2, "the Mountain and the Mox");
+        let recounts = if floating > room { singles } else { 0 };
+        assert_eq!(MANA_CHOICE_RECOUNTS.get(), recounts, "{floating} green");
+    }
+}
+
+/// Restricted mana usually pays an ability's {1} first, but spending it makes
+/// no room in the pool. With 255 green, one of those pays for one more green,
+/// and the restricted mana stays (#1661).
+#[test]
+fn issue1661_restricted_mana_stays_if_it_makes_no_room() {
+    let green = ManaColor::G.pool_index();
+    for (floating, color, green_left, units_left) in [
+        (100, ManaColor::G, 101, 0),
+        (255, ManaColor::W, 255, 0),
+        (255, ManaColor::G, 255, 1),
+    ] {
+        let (mut state, _) = mixed_payment(P0, floating);
+        let star = put(&mut state, P0, "Chromatic Star", Zone::Battlefield);
+        put(&mut state, P0, "Island", Zone::Library);
+        let label = format!("{floating} green, makes {color:?}");
+        issue_and_step_for_test(&mut state, Action::ActivateManaAbilityChoice(star, color))
+            .unwrap_or_else(|error| panic!("{label}: {error}"));
+        let mut left = [0; 6];
+        left[color.pool_index()] = 1;
+        left[green] = green_left;
+        let seat = &state.players[0];
+        assert_eq!(seat.mana_pool, left, "{label}");
+        assert_eq!(seat.restricted_mana_pool.0.len(), units_left, "{label}");
+    }
+}
+
 fn springheart_held(state: &GameState, source: ObjectId) -> EffectContinuation {
     let contract = AbilitySourceContractV4::capture(state, source);
     let mut ctx = ExecCtx::no_targets(source, P0);
