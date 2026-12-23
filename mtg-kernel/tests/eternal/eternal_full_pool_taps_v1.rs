@@ -2057,10 +2057,13 @@ fn issue1683_an_island_without_room_opens_no_window_to_play_a_sacrificed_land() 
     }
 }
 
+const TREASURE: &str = "Treasure Token";
+
 /// What the player has beside Karmic Guide's echo.
 struct GuidesUpkeep {
     guide: ObjectId,
-    treasure: ObjectId,
+    /// The Treasure or Lotus Petal that is a creature.
+    source: ObjectId,
     cradle: ObjectId,
     diamond: ObjectId,
 }
@@ -2078,13 +2081,13 @@ fn await_echo(game: &mut Game, name: &str, mana: &[(ManaColor, u8)]) -> ObjectId
 }
 
 /// Karmic Guide's echo {3}{W}{W} is on the stack in the player's upkeep. They
-/// have a Cub, a creature Treasure, Gaea's Cradle, Lion's Eye Diamond and
-/// `goblins` Goblins. Nothing is tapped.
-fn await_guides_echo(game: &mut Game, goblins: usize) -> GuidesUpkeep {
+/// have a Cub, the artifact `source` as a creature, Gaea's Cradle, Lion's Eye
+/// Diamond and `goblins` Goblins. Nothing is tapped.
+fn await_guides_echo(game: &mut Game, source: &str, goblins: usize) -> GuidesUpkeep {
     let guide = await_echo(game, "Karmic Guide", &[(W, 2), (C, 3)]);
     game.put(CUB);
-    let treasure = game.put("Treasure Token");
-    game.make_robot(treasure);
+    let source = game.put(source);
+    game.make_robot(source);
     let cradle = game.put("Gaea's Cradle");
     let diamond = game.put("Lion's Eye Diamond");
     for _ in 0..goblins {
@@ -2094,17 +2097,22 @@ fn await_guides_echo(game: &mut Game, goblins: usize) -> GuidesUpkeep {
     assert_eq!(game.mana(), [0; 6]);
     GuidesUpkeep {
         guide,
-        treasure,
+        source,
         cradle,
         diamond,
     }
 }
 
 /// `await_guides_echo`, and then the player taps the Cradle for the Goblins,
-/// the Guide, the Cub and the Treasure. `tapped` is for the Treasure.
-fn await_guides_echo_with_green(game: &mut Game, goblins: usize, tapped: bool) -> GuidesUpkeep {
-    let upkeep = await_guides_echo(game, goblins);
-    game.state.objects.get_mut(upkeep.treasure).tapped = tapped;
+/// the Guide, the Cub and `source`. `tapped` is for `source`.
+fn await_guides_echo_with_green(
+    game: &mut Game,
+    source: &str,
+    goblins: usize,
+    tapped: bool,
+) -> GuidesUpkeep {
+    let upkeep = await_guides_echo(game, source, goblins);
+    game.state.objects.get_mut(upkeep.source).tapped = tapped;
     game.act(Action::ActivateManaAbility(upkeep.cradle));
     game.next();
     let green = u8::try_from(goblins + 3).unwrap();
@@ -2180,7 +2188,7 @@ fn issue1619_a_treasure_without_room_opens_no_window_to_pay_for_echo() {
             (251, false, [false, false, true, true], true),
         ] {
             let mut game = game.copy();
-            let upkeep = await_guides_echo_with_green(&mut game, goblins, tapped);
+            let upkeep = await_guides_echo_with_green(&mut game, TREASURE, goblins, tapped);
             let player = game.player;
             let bolt = game.put_for(player, "Lightning Bolt", Zone::Hand);
             // Without room only the Diamond is tried, once for each of four
@@ -2354,13 +2362,13 @@ fn issue1619_two_rancors_on_a_treasure_open_no_window_to_pay_for_echo() {
             (251, false, 1),
         ] {
             let mut game = game.copy();
-            let upkeep = await_guides_echo_with_green(&mut game, goblins, tapped);
+            let upkeep = await_guides_echo_with_green(&mut game, TREASURE, goblins, tapped);
             for _ in 0..2 {
-                game.enchant("Rancor", upkeep.treasure);
+                game.enchant("Rancor", upkeep.source);
             }
             if goblins == 252 {
                 if !tapped {
-                    check_colors(&game, upkeep.treasure, &[(G, 255)], &[]);
+                    check_colors(&game, upkeep.source, &[(G, 255)], &[]);
                 }
                 let payers = [(upkeep.diamond, W)];
                 check_lost_echo(&game, upkeep.guide, tries, &payers, 253);
@@ -2368,7 +2376,7 @@ fn issue1619_two_rancors_on_a_treasure_open_no_window_to_pay_for_echo() {
             }
             game.check_mana_test(true, tries);
             game.windows([false, false, true, true]);
-            game.act(Action::ActivateManaAbilityChoice(upkeep.treasure, W));
+            game.act(Action::ActivateManaAbilityChoice(upkeep.source, W));
             let decision = game.next();
             assert_eq!(game.mana(), pool(&[(W, 1), (G, 255)]));
             assert!(
@@ -2405,7 +2413,7 @@ fn issue1619_a_cubs_green_in_an_islands_room_opens_no_window_to_pay_for_echo() {
             (250, false, 43),
         ] {
             let mut game = game.copy();
-            let upkeep = await_guides_echo_with_green(&mut game, goblins, tapped);
+            let upkeep = await_guides_echo_with_green(&mut game, TREASURE, goblins, tapped);
             let island = game.put("Island");
             game.enchant(GROWTH, island);
             game.put_for(game.player, "Prismari Charm", Zone::Hand);
@@ -2419,13 +2427,13 @@ fn issue1619_a_cubs_green_in_an_islands_room_opens_no_window_to_pay_for_echo() {
             check_single(&game, island, &floating, Some(vec![(U, 1), (G, 1)]));
             if !tapped {
                 let made = each(&[W, U, B, R], 1);
-                check_colors(&game, upkeep.treasure, &floating, &made);
+                check_colors(&game, upkeep.source, &floating, &made);
                 let mut after_red = game.copy();
-                after_red.act(Action::ActivateManaAbilityChoice(upkeep.treasure, R));
+                after_red.act(Action::ActivateManaAbilityChoice(upkeep.source, R));
                 assert!(after_red.taps(island).is_empty());
                 let mut after_blue = game.copy();
                 after_blue.act(Action::ActivateManaAbility(island));
-                assert!(after_blue.taps(upkeep.treasure).is_empty());
+                assert!(after_blue.taps(upkeep.source).is_empty());
             }
             check_lost_echo(&game, upkeep.guide, tries, &[(upkeep.diamond, W)], 252);
         }
@@ -2455,10 +2463,10 @@ fn issue1619_a_search_that_ends_opens_no_window_to_pay_for_echo() {
             (false, true, 36),
         ] {
             let mut game = game.copy();
-            let upkeep = await_guides_echo_with_green(&mut game, 252, tapped);
+            let upkeep = await_guides_echo_with_green(&mut game, TREASURE, 252, tapped);
             let lotus = game.put("Black Lotus");
             if !tapped {
-                check_colors(&game, upkeep.treasure, &[(G, 255)], &[]);
+                check_colors(&game, upkeep.source, &[(G, 255)], &[]);
             }
             if bolt {
                 game.put_for(game.player, "Lightning Bolt", Zone::Hand);
@@ -2481,7 +2489,7 @@ fn issue1619_a_search_that_ends_opens_no_window_to_pay_for_echo() {
 #[test]
 fn issue1619_a_treasure_used_before_the_cradle_keeps_the_window_for_echo() {
     for mut game in games() {
-        let upkeep = await_guides_echo(&mut game, 252);
+        let upkeep = await_guides_echo(&mut game, TREASURE, 252);
         let player = game.player;
         game.put_for(player, "Lightning Bolt", Zone::Hand);
         let start = || {
@@ -2494,7 +2502,7 @@ fn issue1619_a_treasure_used_before_the_cradle_keeps_the_window_for_echo() {
             );
             table
         };
-        let red = Action::ActivateManaAbilityChoice(upkeep.treasure, R);
+        let red = Action::ActivateManaAbilityChoice(upkeep.source, R);
         let cradle = Action::ActivateManaAbility(upkeep.cradle);
         let white = Action::ActivateManaAbilityChoice(upkeep.diamond, W);
 
@@ -2519,7 +2527,7 @@ fn issue1619_a_treasure_used_before_the_cradle_keeps_the_window_for_echo() {
         assert!(is_echo(&decision, upkeep.guide), "{label}: {decision:?}");
         table.act(Action::ChooseEffectOption(0));
         assert_eq!(table.zone(upkeep.guide), Zone::Graveyard, "{label}");
-        for unused in [upkeep.treasure, upkeep.diamond] {
+        for unused in [upkeep.source, upkeep.diamond] {
             assert_eq!(table.zone(unused), Zone::Battlefield, "{label}");
         }
     }
@@ -2792,6 +2800,48 @@ fn issue1618_a_petal_tapped_for_urza_opens_no_window_to_plot_with_his_construct(
             for (table, _) in passed {
                 table.check_plot_is_lost(player, paladin);
             }
+        }
+    }
+}
+
+/// Karmic Guide's echo, with 255 green mana and Lightning Bolt in hand. Lotus
+/// Petal is a creature. Its tap has no room for the Cub's {G}, so it isn't
+/// offered, and a tapped Petal makes no mana at all. The Diamond can still pay
+/// for the echo. The mana test doesn't look at the payment.
+///
+/// `ActionWindowsV1` asked here before #1618, only because the Petal's {R} for
+/// the Bolt left out the Cub's {G}, and even a tapped Petal made it. Now it
+/// passes, and the Guide is sacrificed. With a tapped Treasure in the Petal's
+/// place it always passed. `HarnessV2` and `ActionWindowsEndStepV1` never ask in
+/// an upkeep. The engine and `EngineWindowsV1` ask, now as before. What happened
+/// before #1618 comes from reading that code, not from a run.
+#[test]
+fn issue1618_a_petal_without_room_opens_no_window_to_pay_for_echo() {
+    for game in games() {
+        for (source, goblins, tapped, tries) in [
+            // Only the Diamond is tried, once for each of four colors.
+            (PETAL, 252, false, 4),
+            (PETAL, 252, true, 4),
+            (TREASURE, 252, true, 4),
+            // With one Goblin less, the Petal's {R} and the Cub's {G} fit. The
+            // Petal's {W}, {U} and {B} come first, each with the Diamond's four
+            // colors after it.
+            (PETAL, 251, false, 16),
+        ] {
+            let mut game = game.copy();
+            let upkeep = await_guides_echo_with_green(&mut game, source, goblins, tapped);
+            game.put_for(game.player, "Lightning Bolt", Zone::Hand);
+            if goblins == 251 {
+                let made = each(&[W, U, B, R], 1);
+                check_colors(&game, upkeep.source, &[(G, 254)], &made);
+                game.check_mana_test(true, tries);
+                game.windows([false, false, true, true]);
+                continue;
+            }
+            assert!(game.taps(upkeep.source).is_empty());
+            check_colors(&game, upkeep.source, &[(G, 255)], &[]);
+            let payers = [(upkeep.diamond, W)];
+            check_lost_echo(&game, upkeep.guide, tries, &payers, 253);
         }
     }
 }

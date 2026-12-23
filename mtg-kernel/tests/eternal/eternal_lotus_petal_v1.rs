@@ -14,6 +14,7 @@ use mtg_kernel::mana::ManaColor;
 use mtg_kernel::priority_action_windows_v1::SeatPriorityWindowsV1;
 use mtg_kernel::rl::{legal_action_candidates_v1, ActionSemanticV1};
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::surface::HarnessSurfaceV1;
 use mtg_kernel::surface_v2::{
     HarnessSurfaceV2, PriorityModeV1, SuppressionAuditMode, SuppressionReason, SurfaceAction,
     SurfaceDecision,
@@ -697,7 +698,9 @@ fn issue1618_a_window_with_only_a_plot_is_the_same_without_a_petal() {
 
 /// The plot can really be taken in that window, in the engine and from the
 /// menu of the two rules that ask. It costs the four mana, and on the player's
-/// next turn the Paladin is cast for nothing.
+/// next turn the Paladin is cast for nothing. `HarnessSurfaceV1`, the older
+/// surface, which is no rule for a seat, passes over the plot with the tapped
+/// Petal and without any Petal.
 #[test]
 fn issue1618_the_only_plot_beside_a_tapped_petal_can_be_taken() {
     for petal in [true, false] {
@@ -723,6 +726,19 @@ fn issue1618_the_only_plot_beside_a_tapped_petal_can_be_taken() {
             raw.act(Action::PlotSpell(paladin));
             check_plotted(&raw);
             raw.next();
+
+            let mut state = game.state.clone();
+            if game.reload {
+                let saved = serde_json::to_vec(&state).unwrap();
+                state = serde_json::from_slice(&saved).unwrap();
+            }
+            let mut older = HarnessSurfaceV1::new();
+            older.next_decision(&mut state);
+            let reason = older.suppressions()[0].reason;
+            assert_eq!(reason, SuppressionReason::NoRealOption);
+            assert_ne!(state.step, Step::Main1);
+            assert_eq!(state.objects.get(paladin).zone, Zone::Hand);
+            assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
 
             for rule in [
                 SeatPriorityWindowsV1::ActionWindowsV1,
