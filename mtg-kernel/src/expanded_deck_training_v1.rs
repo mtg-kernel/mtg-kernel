@@ -7157,6 +7157,7 @@ fn prepare_update_groups_v1<'a>(
     training_math: TrainingMathV1,
     row_cache: ordered_update_preparation::ReplayRowCacheV1,
     defer_learner_rows: bool,
+    passed: &[ordered_update_preparation::PassedGameV1],
 ) -> Result<
     (
         Vec<LearnerTensorGroupV1<'a>>,
@@ -7177,6 +7178,7 @@ fn prepare_update_groups_v1<'a>(
                     max_groups,
                     training_math,
                     ordered_update_preparation::replay_other_seat_rows_cached_v1(),
+                    passed,
                 )
             {
                 if !prepared.groups.is_empty() {
@@ -7199,6 +7201,7 @@ fn prepare_update_groups_v1<'a>(
             max_groups,
             training_math,
             row_cache,
+            passed,
         )?;
         Ok((prepared.groups, Some(prepared.telemetry), false))
     } else {
@@ -7249,6 +7252,7 @@ fn fallback_reference_preparation_v1(
         max_groups,
         training_math,
         row_cache,
+        &[],
     )?;
     Ok(())
 }
@@ -7742,7 +7746,9 @@ fn execute_update_inner_v1(
     );
     let max_groups = ordered_update_preparation::preparation_groups_bound_v1(max_batch_bytes);
     // Recompute all actor-visible rows, including opponent decisions,
-    // before constructing learner groups. No private state is decoded.
+    // before constructing learner groups. No private state is decoded. Rows
+    // that idle collection workers recomputed already are left out.
+    let passed = ordered_update_preparation::take_passed_games_v1(&trajectories, &before);
     let (tensor_groups, preparation_telemetry, used_deferred_learner_rows) =
         prepare_update_groups_v1(
             &episodes,
@@ -7754,6 +7760,7 @@ fn execute_update_inner_v1(
             training_math,
             row_cache,
             defer_learner_rows,
+            &passed,
         )?;
     ensure(!tensor_groups.is_empty(), "no learner decisions")?;
     // Config-driven fixed-partition backward is a fresh-V4-lineage-only
