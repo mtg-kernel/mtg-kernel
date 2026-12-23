@@ -236,7 +236,7 @@ pub(crate) fn require_legacy_visible(
             })
     };
     // Both tests need a selected definition, so a frame's list of the objects
-    // that have one stands for all of them.
+    // that have one, or that are face down, stands for all of them.
     let family = crate::continuous_source_frame_v1::sources(
         state,
         crate::continuous_source_frame_v1::SourceKindV1::GraveyardReturnFamily,
@@ -244,7 +244,7 @@ pub(crate) fn require_legacy_visible(
             state
                 .objects
                 .iter()
-                .filter(|(_, live)| selected(live.card_def))
+                .filter(|(_, live)| live.v4.face_down_v1.is_some() || selected(live.card_def))
                 .map(|(id, _)| id)
                 .collect()
         },

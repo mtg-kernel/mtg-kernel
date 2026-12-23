@@ -13,9 +13,13 @@ fn battlefield_definition_name(state: &GameState, id: ObjectId) -> Option<&'stat
 }
 
 /// The name above even if the permanent lost its printed abilities, for
-/// callers that ask about them only once the name matters.
+/// callers that ask about them only once the name matters. A face-down
+/// permanent has none, and its definition is not read.
 fn permanent_definition_name(state: &GameState, id: ObjectId) -> Option<&'static str> {
     let object = state.objects.try_get(id)?;
+    if object.v4.face_down_v1.is_some() {
+        return None;
+    }
     let definition = CARD_DEFS.get(object.card_def as usize)?;
     (object.zone == Zone::Battlefield && definition.is_executable()).then_some(definition.name)
 }

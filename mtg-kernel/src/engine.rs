@@ -36392,6 +36392,9 @@ fn live_plus_one_counter_characteristics(
     id: ObjectId,
 ) -> Option<(Keywords, card_def::Subtype)> {
     let object = state.objects.try_get(id)?;
+    if object.v4.face_down_v1.is_some() {
+        return None;
+    }
     let definition = card_def::CARD_DEFS.get(object.card_def as usize)?;
     let (minimum, keywords, subtype) =
         static_plus_one_counter_characteristics_for(definition.name)?;

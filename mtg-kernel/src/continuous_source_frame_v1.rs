@@ -17,7 +17,7 @@
 
 use crate::card_def::CARD_DEFS;
 use crate::ids::ObjectId;
-use crate::state::{GameState, Zone};
+use crate::state::{GameObject, GameState, Zone};
 use std::cell::{Cell, RefCell};
 use std::marker::PhantomData;
 use std::rc::Rc;
@@ -30,7 +30,8 @@ pub(crate) enum SourceKindV1 {
     ControlledSubtypeBoost(usize),
     ChosenColorCreatureBoost,
     GarruksUprising,
-    /// Objects of the graveyard-return family in any zone.
+    /// Objects of the graveyard-return family in any zone, and every
+    /// face-down object, whose definition the list does not read.
     GraveyardReturnFamily,
 }
 
@@ -96,14 +97,19 @@ impl NameCellsV1 {
     }
 
     /// Collects the names of every permanent, by both players' battlefield
-    /// lists and by zone, so that a search over either is covered. A state
-    /// whose lists or permanents point outside the tables counts every name
-    /// as present: its searches then run, and fail, as they always did.
+    /// lists and by zone, so that a search over either is covered. Only the
+    /// definition an object has now counts, as in the searches: a copy has
+    /// the copied one. A face-down permanent's definition is never read. With
+    /// one, or with lists or permanents that point outside the tables, every
+    /// name counts as present, so each search runs as it always did.
     #[cold]
     #[inline(never)]
     fn collect(&self, state: &GameState) {
-        let add = |card_def: u16| {
-            let def = CARD_DEFS.get(usize::from(card_def))?;
+        let add = |object: &GameObject| {
+            if object.v4.face_down_v1.is_some() {
+                return None;
+            }
+            let def = CARD_DEFS.get(usize::from(object.card_def))?;
             for bit in name_bits(def.name) {
                 let word = &self.bits[bit / 64];
                 word.set(word.get() | (1 << (bit % 64)));
@@ -114,13 +120,13 @@ impl NameCellsV1 {
             .players
             .iter()
             .flat_map(|player| &player.battlefield)
-            .try_for_each(|&id| add(state.objects.try_get(id)?.card_def))
+            .try_for_each(|&id| add(state.objects.try_get(id)?))
             .and_then(|()| {
                 state
                     .objects
                     .iter()
                     .filter(|(_, object)| object.zone == Zone::Battlefield)
-                    .try_for_each(|(_, object)| add(object.card_def))
+                    .try_for_each(|(_, object)| add(object))
             });
         if complete.is_none() {
             self.bits.iter().for_each(|word| word.set(u64::MAX));
@@ -167,8 +173,12 @@ fn check_absent(state: &GameState, name: &str) {
         return;
     }
     let named = |id: ObjectId| {
-        let def = usize::from(state.objects.get(id).card_def);
-        CARD_DEFS[def].name == name
+        let object = state.objects.get(id);
+        assert!(
+            object.v4.face_down_v1.is_none(),
+            "a frame skipped {name} beside a face-down permanent"
+        );
+        CARD_DEFS[usize::from(object.card_def)].name == name
     };
     let listed = state
         .players
@@ -495,7 +505,7 @@ mod tests {
     }
 
     #[test]
-    fn names_count_by_the_current_definition_shared_copied_or_face_down() {
+    fn names_count_by_the_current_definition_shared_or_copied() {
         let mut state = ready_state();
         let card = put(&mut state, PlayerId::P0, NAMED, Zone::Battlefield);
         for (id, def) in CARD_DEFS.iter().enumerate() {
@@ -506,13 +516,47 @@ mod tests {
         state.objects.get_mut(card).card_def = card_id_by_name(OTHER).unwrap();
         assert_eq!(&*state.objects.get(card).name, NAMED);
         assert!(framed_absent(&state, NAMED));
-        state.objects.get_mut(card).v4.face_down_v1 = Some(crate::state::FaceDownV1 {
+        assert!(!framed_absent(&state, OTHER));
+    }
+
+    fn turn_face_down(state: &mut GameState, id: ObjectId) {
+        state.objects.get_mut(id).v4.face_down_v1 = Some(crate::state::FaceDownV1 {
             disguised: true,
             lookers: 0,
             hidden_by: None,
             hidden_by_source: None,
         });
-        assert!(!framed_absent(&state, OTHER));
+    }
+
+    #[test]
+    fn a_face_down_permanent_makes_every_search_run() {
+        for (zone, listed) in [
+            (Zone::Battlefield, true),
+            (Zone::Battlefield, false),
+            (Zone::Graveyard, true),
+        ] {
+            let mut state = ready_state();
+            put(&mut state, PlayerId::P0, OTHER, Zone::Battlefield);
+            let hidden = put(&mut state, PlayerId::P1, NAMED, Zone::Battlefield);
+            state.objects.get_mut(hidden).zone = zone;
+            if !listed {
+                state.players[1].battlefield.clear();
+            }
+            assert!(framed_absent(&state, "Swamp"));
+            turn_face_down(&mut state, hidden);
+            // The answers do not depend on which card is hidden.
+            for def in [NAMED, OTHER, "Swamp"] {
+                state.objects.get_mut(hidden).card_def = card_id_by_name(def).unwrap();
+                for name in [NAMED, OTHER, "Swamp"] {
+                    assert!(!framed_absent(&state, name));
+                }
+            }
+        }
+        // A face-down card elsewhere is no permanent.
+        let mut state = ready_state();
+        let exiled = put(&mut state, PlayerId::P1, NAMED, Zone::Exile);
+        turn_face_down(&mut state, exiled);
+        assert!(framed_absent(&state, NAMED));
     }
 
     #[test]
@@ -649,6 +693,16 @@ mod tests {
             with_frame(&crowded, || layer_answers(&crowded)),
             layer_answers(&crowded)
         );
+        for hidden in ["Mycosynth Lattice", "Goblin Warchief", "Mountain"] {
+            let mut state = crowded.clone();
+            let id = put(&mut state, PlayerId::P1, hidden, Zone::Battlefield);
+            turn_face_down(&mut state, id);
+            assert_eq!(
+                with_frame(&state, || layer_answers(&state)),
+                layer_answers(&state),
+                "face-down {hidden}"
+            );
+        }
         // The board is not a vacuous witness: these change other permanents.
         for name in [
             "Yavimaya, Cradle of Growth",
