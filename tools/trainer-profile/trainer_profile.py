@@ -375,10 +375,12 @@ def read_profile(folder, source, rustc, target_cpu):
 def check_comparison(file, manifest):
     """Refuses a profile unless a trainer guided by it wrote the same result files as one without it."""
     report = read_json(file)
+    used = {(kind, report["profile_sha256"][name]) for name, kind in report["kinds"].items()}
     if (not manifest or report["source"] != manifest["source"]
-            or manifest["profile"]["sha256"] not in report["profile_sha256"].values()):
+            or used != {("plain", None), ("guided", manifest["profile"]["sha256"])}):
         raise ValueError("the comparison belongs to another profile")
-    if report["differences"] or set(report["result_files"]) != set(CASES):
+    files = report["result_files"]
+    if report["differences"] or set(files) != set(CASES) or min(files.values()) < 1:
         raise ValueError("the trainer with this profile wrote other result files")
 
 
@@ -447,7 +449,10 @@ def all_workers(records):
     for record in records:
         for key, value in record.items():
             if key == "episode_seconds":
-                together["episodes"] += [number for number, _ in value]
+                if record.get("completed_episodes") != len(value):  # the sum of all workers would hide it
+                    raise ValueError(f"worker {record.get('worker')} counts {record.get('completed_episodes')} games "
+                                     f"and lists {len(value)}")
+                together["episodes"] += [[number, type(seconds).__name__] for number, seconds in value]
             elif not key.endswith("_seconds"):
                 together[key].append(value)
     return {"fields": kinds, **{key: sum(values) if key.startswith("completed_") else sorted(values)
@@ -540,6 +545,7 @@ def compare(programs, repository, work, results, updates, rounds):
                               read_cards()["timing"], updates, work, environments[names[0]])
     report = {"source": receipts[names[0]]["source"], "processor": processor(), "updates": updates,
               "games_left_out": {str(number): message for number, message in sorted(left_out.items())},
+              "kinds": dict(zip(names, kinds)),
               "flags": {name: receipt["flags"] for name, receipt in receipts.items()},
               "trainer_sha256": hashes,
               "profile_sha256": {name: receipt["profile_sha256"] for name, receipt in receipts.items()},

@@ -145,6 +145,7 @@ jobs:
           [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
 
       - name: Guard the hosted Linux runner's memory
+        id: memory_guard
         uses: ./.github/actions/memory-guard
 
       - name: Install pinned Rust with its profile tool
@@ -181,7 +182,7 @@ jobs:
           overwrite: true
 
       - name: Report the hosted Linux runner's memory use
-        if: always()
+        if: always() && steps.memory_guard.outcome == 'success'
         uses: ./.github/actions/memory-guard
         with:
           mode: report
@@ -239,6 +240,7 @@ jobs:
           [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
 
       - name: Guard the hosted Linux runner's memory
+        id: memory_guard
         uses: ./.github/actions/memory-guard
 
       - name: Fetch the trainers
@@ -279,7 +281,7 @@ jobs:
           overwrite: true
 
       - name: Report the hosted Linux runner's memory use
-        if: always()
+        if: always() && steps.memory_guard.outcome == 'success'
         uses: ./.github/actions/memory-guard
         with:
           mode: report

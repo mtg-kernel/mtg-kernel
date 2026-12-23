@@ -149,15 +149,22 @@ class BuildTests(Case):
 
     def test_a_final_build_takes_only_a_profile_that_changed_no_result_file(self):
         profile, file = self.profile(), self.folder / "comparison.json"
+        counts = tool.digest(profile / "trainer.profdata")
         good = {"source": SOURCE, "differences": {}, "result_files": {"basic": 40, "table": 40},
-                "profile_sha256": {"plain": None, "guided": tool.digest(profile / "trainer.profdata")}}
+                "kinds": {"plain": "plain", "guided": "guided"}, "profile_sha256": {"plain": None, "guided": counts}}
         tool.write_json(file, good)
         _, receipt, _ = self.build("guided", profile=profile, log=self.FITS, comparison=file)
         self.assertEqual(receipt["comparison_sha256"], tool.digest(file))
         for message, bad in (("other result files", {"differences": {"basic-1-guided": ["x"]}}),
                              ("other result files", {"result_files": {"basic": 40}}),
+                             ("other result files", {"result_files": {"basic": 40, "table": 0}}),
                              ("another profile", {"source": dict(SOURCE, commit="e" * 40)}),
-                             ("another profile", {"profile_sha256": {"plain": None, "guided": "0" * 64}})):
+                             ("another profile", {"profile_sha256": {"plain": None, "guided": "0" * 64}}),
+                             ("another profile", {"profile_sha256": {"plain": counts, "guided": "0" * 64}}),
+                             ("another profile", {"kinds": {"plain": "guided", "guided": "guided"},
+                                                  "profile_sha256": {"plain": "0" * 64, "guided": counts}}),
+                             ("another profile", {"kinds": {"plain": "guided", "guided": "guided"},
+                                                  "profile_sha256": {"plain": counts, "guided": counts}})):
             tool.write_json(file, good | bad)
             with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, message):
                 self.build("guided", target_cpu="x86-64-v3", profile=profile, log=self.FITS, comparison=file)
@@ -540,6 +547,7 @@ class CompareTests(Case):
         self.assertEqual(report["seconds_per_update"]["table"]["guided"], [6.0, 6.0])
         self.assertEqual(report["games_left_out"], {"7": "refused"})
         self.assertEqual(report["profile_sha256"], {"portable": None, "plain": None, "guided": "counts"})
+        self.assertEqual(report["kinds"], {"portable": "plain", "plain": "plain", "guided": "guided"})
         self.assertEqual(report["fields_not_compared"], [
             "collection.json: collection_worker_timings (share of each worker)",
             "complete.json: update.sha256 (hash of a receipt that holds times)", "run.json: executable_sha256 (program)",
@@ -562,7 +570,16 @@ class CompareTests(Case):
                 elif kind == "fewer jobs" and path.endswith(update + "update.json"):
                     files[path]["worker_timings"][0]["completed_groups"] = 6
                 elif kind == "fewer games" and path.endswith("collection.json"):
-                    files[path]["collection_worker_timings"][0]["completed_episodes"] += 1
+                    worker = max(files[path]["collection_worker_timings"], key=lambda one: one["completed_episodes"])
+                    worker["completed_episodes"] -= 1
+                    worker["episode_seconds"].pop()
+                elif kind == "count of a worker" and path.endswith("collection.json"):
+                    one, other = files[path]["collection_worker_timings"]
+                    one["completed_episodes"] += 1
+                    other["completed_episodes"] -= 1
+                elif kind == "true as time of a game" and path.endswith("collection.json"):
+                    max(files[path]["collection_worker_timings"],
+                        key=lambda one: one["completed_episodes"])["episode_seconds"][0][1] = True
                 elif kind == "same game twice" and path.endswith("collection.json"):
                     for worker in files[path]["collection_worker_timings"]:
                         worker["episode_seconds"] = [[max(1, number), 1] for number, _ in worker["episode_seconds"]]
@@ -596,16 +613,18 @@ class CompareTests(Case):
 
     def test_a_real_difference_is_found(self):
         for kind in ("bytes", "loss", "no time", "fewer jobs", "fewer games", "same game twice", "no time of a worker",
-                     "no number as time", "true as time", "0 for false", "false for 0", "1.0 for 1", "setting", "commit",
+                     "no number as time", "true as time", "true as time of a game", "0 for false", "false for 0", "1.0 for 1",
+                     "setting", "commit",
                      "missing", "no lock", "second lock"):
             with self.subTest(kind=kind):
                 report, _ = self.compare(self.altered(kind))
                 self.assertEqual(sorted(report["differences"]),
                                  [f"{case}-{turn}-guided" for case in tool.CASES for turn in (1, 2)])
 
-    def test_a_receipt_with_a_wrong_hash_is_a_fault(self):
+    def test_a_receipt_with_a_wrong_hash_or_count_is_a_fault(self):
         for kind, message in (("hash of a receipt", "update names another hash than the one of .*update.json"),
-                              ("hash of the program", "run.json names another program")):
+                              ("hash of the program", "run.json names another program"),
+                              ("count of a worker", "worker 0 counts . games and lists .")):
             with self.subTest(kind=kind), self.assertRaisesRegex(ValueError, message):
                 self.compare(self.altered(kind))
 
@@ -687,6 +706,11 @@ class WorkflowTests(unittest.TestCase):
                     self.assertIn('run: |\n          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || {', second)
                     self.assertIn("exit 1; }", second)
                     self.assertEqual(body.count("uses: actions/checkout@"), 1)
+                    # A step that always runs would otherwise also run after a failed check.
+                    for step in re.split(r"^ {6}- name: ", body, flags=re.M)[1:]:
+                        if "if: always()" in step and "uses: actions/" not in step:
+                            self.assertIn("        if: always() && steps.memory_guard.outcome == 'success'\n", step)
+                            self.assertIn("        id: memory_guard\n        uses: ./.github/actions/memory-guard\n", body)
 
 
 if __name__ == "__main__":
