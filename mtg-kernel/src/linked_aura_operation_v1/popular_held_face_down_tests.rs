@@ -182,14 +182,6 @@ impl Play {
             Self::BargainAndFlare => 2,
         }
     }
-
-    /// Whether question number `question` comes while the spell is still being
-    /// paid for. A game saved there can't go on after loading, on any version
-    /// (#1837), so only the running game answers it. Once that is repaired, this
-    /// exception goes away and the older saves cover that question too.
-    fn asks_while_paying(self, question: usize) -> bool {
-        question == 0 && matches!(self, Self::BargainAndFlare | Self::BlackBargain)
-    }
 }
 
 struct Paid {
@@ -338,16 +330,11 @@ fn older_save(state: &GameState) -> String {
 }
 
 /// The world of a question about one of `player`'s permanents: exactly what an
-/// earlier version saves there. If a game saved there `loads`, the save as it is
-/// asks the same question again. The same save with the mark in it doesn't match
-/// the operation, so the comparison is as strict as before.
-fn check_question(
-    state: &mut GameState,
-    player: PlayerId,
-    vigilante: ObjectId,
-    loads: bool,
-    what: &str,
-) {
+/// earlier version saves there. The save as it is asks the same question again.
+/// The same save with the mark in it doesn't match the operation, so the
+/// comparison is as strict as before. While the spell is still being paid for,
+/// its row has no payment that could carry the mark.
+fn check_question(state: &mut GameState, player: PlayerId, vigilante: ObjectId, what: &str) {
     let decision = advance_until_decision(state);
     assert!(
         matches!(
@@ -360,9 +347,6 @@ fn check_question(
     let saved = serde_json::to_value(&*state).unwrap().to_string();
     assert_eq!(saved, older_save(state), "{what}");
     assert!(!saved.contains("held_face_down_payments"), "{what}");
-    if !loads {
-        return;
-    }
 
     let again = advance_until_decision(&mut reload(state));
     assert_eq!(again, decision, "{what}");
@@ -377,7 +361,14 @@ fn check_question(
         paid.face_down_v1 = FaceDownPaidV1(true);
         changed += 1;
     }
-    assert!(changed > 0, "{what}");
+    let paying = state.stack.iter().any(|item| {
+        let origin = state.objects.get(item.source).v4.spell_cast_origin;
+        origin.is_some_and(|origin| origin.finalized_method.is_none())
+    });
+    assert_eq!(changed == 0, paying, "{what}");
+    if paying {
+        return;
+    }
     let decision = advance_until_decision(&mut reload(&marked));
     assert!(
         matches!(
@@ -391,8 +382,7 @@ fn check_question(
     );
 }
 
-/// How a question is answered. One that comes while the spell is being paid for
-/// is always answered in the running game.
+/// How a question is answered.
 #[derive(Debug, Clone, Copy)]
 enum Route {
     /// In the running game.
@@ -404,8 +394,7 @@ enum Route {
 }
 
 /// Both seats, each question and each answer, in the running game and in an
-/// older save, with and without Chandra's trigger, which copies the spell. The
-/// question in the middle of a payment is answered in the running game only. When
+/// older save, with and without Chandra's trigger, which copies the spell. When
 /// the operation is over, the payment is marked on the spell or ability and in
 /// Chandra's snapshot. The Bargain gains no life. Neither does its copy, because
 /// the payment it carries is marked too.
@@ -424,13 +413,12 @@ fn issue1622_a_question_after_a_payment_keeps_an_older_saves_form() {
                     let what = format!("{player:?} {play:?} {chandra} {answers:b} {route:?}");
                     let mut game = ready.clone();
                     for question in 0..play.questions() {
-                        let loads = !play.asks_while_paying(question);
-                        check_question(&mut game, player, vigilante, loads, &what);
-                        if loads && !matches!(route, Route::Live) {
+                        check_question(&mut game, player, vigilante, &what);
+                        if !matches!(route, Route::Live) {
                             game = serde_json::from_str(&older_save(&game)).unwrap();
                         }
-                        if loads && matches!(route, Route::LoadedAndAsked) {
-                            check_question(&mut game, player, vigilante, loads, &what);
+                        if matches!(route, Route::LoadedAndAsked) {
+                            check_question(&mut game, player, vigilante, &what);
                         }
                         let answer = Action::ChooseEffectOption((answers >> question) & 1);
                         step(&mut game, answer).unwrap_or_else(|e| panic!("{what}: {e}"));
