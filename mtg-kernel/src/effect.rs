@@ -18569,7 +18569,7 @@ fn drive_resumable_in_departure_scope_v1(
                     .try_get(target)
                     .ok_or("destroy-then-search target no longer exists")?;
                 if live.zone != Zone::Battlefield
-                    || !crate::card_def::CARD_DEFS[live.card_def as usize].has_type(CardType::Land)
+                    || !crate::engine::object_has_type(state, target, CardType::Land)
                 {
                     return Err("destroy-then-search target is not a battlefield land".into());
                 }
