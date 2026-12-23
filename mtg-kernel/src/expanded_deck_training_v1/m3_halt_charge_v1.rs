@@ -62,7 +62,12 @@ impl HaltChargeV1 {
 }
 
 /// `required`: the ledger belongs to a run that charges its halts.
-pub(super) fn check(charge: Option<&HaltChargeV1>, required: bool) -> Result<(), String> {
+/// `steps`: the policy steps of the halted game, from the same row.
+pub(super) fn check(
+    charge: Option<&HaltChargeV1>,
+    required: bool,
+    steps: u64,
+) -> Result<(), String> {
     ensure(
         charge.is_some() == required,
         if required {
@@ -79,9 +84,15 @@ pub(super) fn check(charge: Option<&HaltChargeV1>, required: bool) -> Result<(),
                     *seat < 2 && card_name_v1(*id).as_ref() == Some(name)
                 }
                 LastActionV1::NoSource { seat } => *seat < 2,
-                LastActionV1::NoSubmission => charge.physical_decisions == 0,
+                LastActionV1::NoSubmission => true,
             },
         "an ordinary halt names an invalid charged action",
+    )?;
+    // Every step submits an action, and a physical decision has one or more.
+    ensure(
+        (charge.last_action == LastActionV1::NoSubmission) == (steps == 0)
+            && charge.physical_decisions <= steps,
+        "an ordinary halt's charge does not fit its number of steps",
     )
 }
 
@@ -94,17 +105,20 @@ mod tests {
     #[test]
     fn a_charge_names_the_card_no_source_or_no_action() {
         let forest = card_id_by_name("Forest").unwrap();
-        for (action, decisions, shown) in [
+        for (action, decisions, steps, shown) in [
             (
                 Some((Some(forest), 1)),
                 41,
+                44,
                 json!({"card": {"id": forest, "name": "Forest", "seat": 1}}),
             ),
-            (Some((None, 0)), 41, json!({"no_source": {"seat": 0}})),
-            (None, 0, json!("no_submission")),
+            (Some((None, 0)), 41, 41, json!({"no_source": {"seat": 0}})),
+            // Halted inside its first decision, which takes several steps.
+            (Some((None, 0)), 0, 1, json!({"no_source": {"seat": 0}})),
+            (None, 0, 0, json!("no_submission")),
         ] {
             let charge = HaltChargeV1::new(action, decisions);
-            check(Some(&charge), true).unwrap();
+            check(Some(&charge), true, steps).unwrap();
             let document = json!(charge);
             assert_eq!(
                 document,
@@ -128,7 +142,7 @@ mod tests {
         let read = |document: Value| -> Result<(), String> {
             let charge: HaltChargeV1 =
                 serde_json::from_value(document).map_err(|e| e.to_string())?;
-            check(Some(&charge), true)
+            check(Some(&charge), true, 41)
         };
         read(good.clone()).unwrap();
         for (path, wrong) in [
@@ -158,8 +172,34 @@ mod tests {
         assert!(read(document).is_err());
 
         let charge = HaltChargeV1::new(Some((None, 0)), 1);
-        assert!(check(None, true).is_err());
-        assert!(check(Some(&charge), false).is_err());
-        check(None, false).unwrap();
+        assert!(check(None, true, 1).is_err());
+        assert!(check(Some(&charge), false, 1).is_err());
+        check(None, false, 1).unwrap();
+    }
+
+    /// A row can't claim more decisions than steps, and "no action" only
+    /// where the game had none.
+    #[test]
+    fn a_charge_fits_the_steps_of_its_game() {
+        let forest = card_id_by_name("Forest").unwrap();
+        let (card, pass) = (Some((Some(forest), 1)), Some((None, 1)));
+        for (action, decisions, steps, fits) in [
+            (card, 1, 1, true),
+            (card, 2, 1, false),
+            (pass, 4, 1, false),
+            (pass, 0, 1, true),
+            (pass, 0, 0, false),
+            (card, 0, 0, false),
+            (None, 0, 0, true),
+            (None, 0, 1, false),
+            (None, 1, 0, false),
+        ] {
+            let charge = HaltChargeV1::new(action, decisions);
+            assert_eq!(
+                check(Some(&charge), true, steps).is_ok(),
+                fits,
+                "{action:?}, {decisions} decisions, {steps} steps"
+            );
+        }
     }
 }

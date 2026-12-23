@@ -91,7 +91,7 @@ fn a_late_increment_or_terminal_cannot_hide_a_full_gap() {
     assert_eq!(resumed.physical_decisions, 1);
 }
 
-fn refusal() -> CollectEpisodeErrorV1 {
+pub(in super::super) fn refusal() -> CollectEpisodeErrorV1 {
     CollectEpisodeErrorV1::EncoderRefusal(Box::new(EncoderRefusalV1 {
         kind: "UnsupportedVisibleObservation".into(),
         eligible: true,
@@ -109,7 +109,7 @@ fn refusal() -> CollectEpisodeErrorV1 {
     }))
 }
 
-fn halt() -> CollectEpisodeErrorV1 {
+pub(in super::super) fn halt() -> CollectEpisodeErrorV1 {
     CollectEpisodeErrorV1::NonNatural(Box::new(RlSessionTerminalV1 {
         schema_version: RL_SESSION_SCHEMA_VERSION,
         deck_ids: ["a".into(), "b".into()],

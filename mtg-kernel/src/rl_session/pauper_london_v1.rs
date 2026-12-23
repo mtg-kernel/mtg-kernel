@@ -18,6 +18,8 @@ use super::*;
 use crate::engine::Action;
 use crate::london_mulligan_v1;
 
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) mod counted_step_v1;
 #[cfg(test)]
 mod flat_v7_tests;
 pub(crate) mod hand_cast_v1;

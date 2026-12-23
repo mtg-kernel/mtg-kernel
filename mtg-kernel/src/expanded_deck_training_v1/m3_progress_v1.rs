@@ -4,7 +4,11 @@
 //! even if the worker immediately starts another attempt.
 
 #[cfg(feature = "eternal-fixtures")]
+use super::encoder_refusal_voids_v1::SlotFailureV1;
+#[cfg(feature = "eternal-fixtures")]
 use super::m3_supervision_v1::Batch;
+#[cfg(all(test, feature = "eternal-fixtures"))]
+use super::m3_supervision_v1::Moment;
 use super::{encoder_refusal_voids_v1::card_name_v1, CollectEpisodeErrorV1, ExpandedEpisodeV1};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -193,6 +197,9 @@ pub(super) struct ActiveAttempt {
     batch: Option<Arc<Batch>>,
     #[cfg(feature = "eternal-fixtures")]
     cancelled: bool,
+    /// Set before the end of an attempt that is fatal for its slot.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) failure: Option<SlotFailureV1>,
 }
 
 pub(super) fn begin(
@@ -270,6 +277,8 @@ fn begin_at(
         batch: observer.batch.clone(),
         #[cfg(feature = "eternal-fixtures")]
         cancelled: false,
+        #[cfg(feature = "eternal-fixtures")]
+        failure: None,
     })
 }
 
@@ -291,6 +300,10 @@ impl ActiveAttempt {
         self.handle
             .state()
             .advance(physical.saturating_sub(initial), Instant::now());
+        #[cfg(all(test, feature = "eternal-fixtures"))]
+        if let Some(batch) = &self.batch {
+            batch.reached(Moment::Counted(self.handle.game.slot));
+        }
     }
 
     /// The game is over. Its clock ends here, before the collector checks it.
@@ -308,6 +321,22 @@ impl ActiveAttempt {
         let slot = self.handle.game.slot;
         self.cancelled = self.batch.as_ref().is_some_and(|batch| batch.cancels(slot));
         self.cancelled
+    }
+
+    /// Ends the attempt. A supervised batch does it under its own lock, so
+    /// that nothing comes between the end and what follows from it.
+    #[cfg(feature = "eternal-fixtures")]
+    fn over(self) {
+        if let Some(batch) = self.batch.clone() {
+            batch.over(self);
+        }
+    }
+
+    /// For the batch: ends the attempt now. Returns its slot, and what the
+    /// slot failed with if this end is fatal.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) fn end(mut self) -> (usize, Option<SlotFailureV1>) {
+        (self.handle.game.slot, self.failure.take())
     }
 }
 
@@ -334,6 +363,8 @@ pub(super) fn finish<T>(active: Option<ActiveAttempt>, result: &Result<T, Collec
             Err(CollectEpisodeErrorV1::Other(_)) if active.cancelled => End::Cancelled,
             Err(CollectEpisodeErrorV1::Other(_)) => End::Error,
         };
+        #[cfg(feature = "eternal-fixtures")]
+        active.over();
     }
 }
 
@@ -341,6 +372,8 @@ pub(super) fn finish<T>(active: Option<ActiveAttempt>, result: &Result<T, Collec
 pub(super) fn caught_panic(active: Option<ActiveAttempt>) {
     if let Some(mut active) = active {
         active.end = End::Panicked;
+        #[cfg(feature = "eternal-fixtures")]
+        active.over();
     }
 }
 
@@ -565,7 +598,20 @@ pub(super) mod timed {
     pub(in super::super) fn end(active: ActiveAttempt, end: End, now: Instant) {
         active.handle.state().finish(end, active.last_action, now);
     }
+
+    /// Ends an attempt together with what follows from it, as the collector
+    /// does.
+    pub(in super::super) fn over(
+        mut active: ActiveAttempt,
+        end: End,
+        failure: Option<SlotFailureV1>,
+        now: Instant,
+    ) {
+        active.handle.state().finish(end, active.last_action, now);
+        active.failure = failure;
+        active.over();
+    }
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

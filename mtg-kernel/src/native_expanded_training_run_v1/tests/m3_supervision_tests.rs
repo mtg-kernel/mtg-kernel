@@ -63,6 +63,25 @@ fn config(
     (root, run)
 }
 
+/// The next config file of `run`: one more update, from its last one on.
+fn continued(run: &NativeExpandedTrainingRunV1, output: &Path) -> NativeExpandedTrainingRunV1 {
+    let last = run.iterations.len() - 1;
+    let last = format!("iterations/{last:06}/complete.json");
+    let last = run.output_directory.join(last);
+    let receipt = read_json(&last, SMALL_CAP).unwrap();
+    let update = read_pin(&parse_pin(&receipt, "update").unwrap()).unwrap();
+    let mut next = run.clone();
+    next.output_directory = output.to_path_buf();
+    next.iterations.truncate(1);
+    for (slot, item) in next.iterations[0].episodes.iter_mut().enumerate() {
+        item.episode.id = format!("m3-next-{slot}");
+        item.episode.seed += 100;
+    }
+    next.initial_source.checkpoint = Some(parse_pin(&update, "checkpoint").unwrap());
+    next.encoder_refusal_previous_iteration = Some(pin(&last).unwrap());
+    next
+}
+
 /// In one step, as a launcher writes.
 fn write(path: &Path, document: &Value) {
     let next = path.with_extension("next");
@@ -313,18 +332,7 @@ fn the_answer_end_stops_between_two_updates() {
     assert_eq!(done.unwrap()["complete"], true);
     assert!(launch.has("final-1.json") && !launch.has("final-0.json"));
 
-    let last = run.output_directory.join("iterations/000001/complete.json");
-    let receipt = read_json(&last, SMALL_CAP).unwrap();
-    let update = read_pin(&parse_pin(&receipt, "update").unwrap()).unwrap();
-    let mut next = run.clone();
-    next.output_directory = root.join("next");
-    next.iterations.truncate(1);
-    for (slot, item) in next.iterations[0].episodes.iter_mut().enumerate() {
-        item.episode.id = format!("m3-next-{slot}");
-        item.episode.seed += 100;
-    }
-    next.initial_source.checkpoint = Some(parse_pin(&update, "checkpoint").unwrap());
-    next.encoder_refusal_previous_iteration = Some(pin(&last).unwrap());
+    let next = continued(&run, &root.join("next"));
     let mut launch = Launch::new(&root, &next, 4);
     launch.earlier_updates = 2;
     let (done, code) = launch.run(|_| {});
@@ -333,8 +341,30 @@ fn the_answer_end_stops_between_two_updates() {
     let record = launch.file("final-2.json");
     assert_eq!(record["update"], 2);
     assert_eq!(record["iteration"], 0);
-    let after = json!({"complete_sha256": pin(&last).unwrap().sha256});
-    assert_eq!(record["after"], after);
+    let last = next.encoder_refusal_previous_iteration.as_ref().unwrap();
+    assert_eq!(record["after"], json!({"complete_sha256": last.sha256}));
+}
+
+/// A permission allows one batch, once. The second run here would take the
+/// same one, because it has the same predecessor, start, update and seeds.
+#[test]
+fn a_supervised_start_belongs_to_one_run() {
+    let (root, run) = config("m3-twice", 1, 0x1342_2026_12a3);
+    run_native_expanded_training_v1(&run, None).unwrap();
+    let [first, second] = ["first", "second"].map(|name| continued(&run, &root.join(name)));
+    let mut launch = Launch::new(&root, &first, 1);
+    launch.earlier_updates = 1;
+    let supervision = SupervisionV1::open_for_test_v1(&launch.folder).unwrap();
+    let done = std::thread::scope(|scope| {
+        scope.spawn(|| launch.answer(|| false));
+        run_native_expanded_training_supervised_v1(&first, None, &supervision)
+    });
+    assert_eq!(done.unwrap()["complete"], true);
+    let error = run_native_expanded_training_supervised_v1(&second, None, &supervision);
+    let error = error.unwrap_err();
+    assert!(error.contains("already belongs to a run"), "{error}");
+    assert!(!second.output_directory.exists());
+    assert_eq!(supervision.exit_code_for_test_v1(), None);
 }
 
 /// The games of a batch are over, but its evidence is not complete. No later
@@ -353,23 +383,33 @@ fn a_supervised_output_takes_only_supervised_starts_and_new_batches() {
     assert!(output.join(COLLECT).join("collection.json").exists());
     assert!(!iteration.join("complete.json").exists());
     let before = files_under_v1(output);
-
     let error = run_native_expanded_training_v1(&run, None).unwrap_err();
     assert!(error.contains("needs --supervision-v1"), "{error}");
-    let launch = Launch::new(&root, &run, 2);
-    let (result, code) = launch.run(|_| {});
-    let error = result.unwrap_err();
-    assert!(error.contains("still has an earlier attempt"), "{error}");
-    assert_eq!(code, None);
-    assert_eq!(launch.file("fatal-0.json")["error"], error);
-    let (result, _) = Launch::of(&root, &run, 3, "another-run").run(|_| {});
+    assert_eq!(files_under_v1(output), before);
+
+    // The old attempt is in the way, also under a name without a number.
+    let mut attempt = iteration.join("attempt-000000");
+    for (start, next) in (2..).zip(["attempt-000000.old", "attempt-", "void"]) {
+        let before = files_under_v1(output);
+        let launch = Launch::new(&root, &run, start);
+        let (result, code) = launch.run(|_| {});
+        let error = result.unwrap_err();
+        assert!(error.contains("still has an earlier attempt"), "{error}");
+        assert_eq!(code, None);
+        assert_eq!(launch.file("fatal-0.json")["error"], error);
+        assert!(!launch.has("final-0.json"));
+        assert_eq!(files_under_v1(output), before);
+        let moved = iteration.join(next);
+        fs::rename(&attempt, &moved).unwrap();
+        attempt = moved;
+    }
+    // Now it is moved aside, but the output still belongs to its run ID.
+    let before = files_under_v1(output);
+    let (result, _) = Launch::of(&root, &run, 5, "another-run").run(|_| {});
     let error = result.unwrap_err();
     assert!(error.contains("another supervised run"), "{error}");
     assert_eq!(files_under_v1(output), before);
-
-    // Moved aside, the old attempt is out of the way.
-    fs::rename(iteration.join("attempt-000000"), iteration.join("void")).unwrap();
-    let (result, code) = Launch::new(&root, &run, 4).run(|_| {});
+    let (result, code) = Launch::new(&root, &run, 6).run(|_| {});
     assert_eq!(result.unwrap()["complete"], true);
     assert_eq!(code, None);
     let error = run_native_expanded_training_v1(&run, None).unwrap_err();
@@ -379,7 +419,7 @@ fn a_supervised_output_takes_only_supervised_starts_and_new_batches() {
     let mut plain = run.clone();
     plain.output_directory = root.join("plain-run");
     run_native_expanded_training_v1(&plain, None).unwrap();
-    let (result, _) = Launch::new(&root, &plain, 5).run(|_| {});
+    let (result, _) = Launch::new(&root, &plain, 7).run(|_| {});
     let error = result.unwrap_err();
     assert!(error.contains("without --supervision-v1"), "{error}");
 
@@ -391,8 +431,8 @@ fn a_supervised_output_takes_only_supervised_starts_and_new_batches() {
     without_voids.output_directory = root.join("without-voids");
     without_voids.encoder_refusal_voids = None;
     for (start, config, reason) in [
-        (6, &unpaired, "adjacent pairs"),
-        (7, &without_voids, "needs encoder_refusal_voids"),
+        (8, &unpaired, "adjacent pairs"),
+        (9, &without_voids, "needs encoder_refusal_voids"),
     ] {
         let launch = Launch::new(&root, config, start);
         let (result, _) = launch.run(|_| {});
@@ -404,73 +444,100 @@ fn a_supervised_output_takes_only_supervised_starts_and_new_batches() {
     }
 }
 
+/// One action of a finished game.
+struct Submitted {
+    source: Option<u16>,
+    seat: u64,
+    /// Its place in the steps of its decision, and their number.
+    substep: [u64; 2],
+    /// The physical decisions that are complete with it.
+    decisions: u64,
+}
+
+impl Submitted {
+    fn completes_a_decision(&self) -> bool {
+        self.substep[0] + 1 == self.substep[1]
+    }
+
+    /// The charge of a game that halts after it.
+    fn charge(&self) -> Value {
+        let last_action = match self.source {
+            Some(id) => json!({"card": {
+                "id": id,
+                "name": crate::card_def::CARD_DEFS[usize::from(id)].name,
+                "seat": self.seat,
+            }}),
+            None => json!({"no_source": {"seat": self.seat}}),
+        };
+        json!({
+            "schema": "mtg-kernel-m3-halt-charge/v1",
+            "last_action": last_action,
+            "physical_decisions": self.decisions,
+        })
+    }
+}
+
+/// Every action of the game in slot 0 of a finished run, played again.
+fn played(run: &NativeExpandedTrainingRunV1) -> Vec<Submitted> {
+    let game = run.output_directory.join(COLLECT).join("episode-0000.json");
+    let game: Value = serde_json::from_slice(&fs::read(game).unwrap()).unwrap();
+    let episode: ExpandedEpisodeV1 = serde_json::from_value(game["episode"].clone()).unwrap();
+    let mut session = episode.validated_priority_session_v1().unwrap();
+    let rows = game["decisions"].as_array().unwrap().iter();
+    rows.map(|row| {
+        let FastActorResponseV1::Decision(decision) = session.current_response() else {
+            panic!("the game outlasted its session");
+        };
+        let number = |member: &str| row[member].as_u64().unwrap();
+        let selected = u32::try_from(number("selected")).unwrap();
+        let source = session.current_action_source_card_v1(selected);
+        session
+            .step(decision.episode_id, decision.step, selected)
+            .unwrap();
+        Submitted {
+            source,
+            seat: number("actor"),
+            substep: ["substep_index", "substep_count"].map(number),
+            decisions: session.physical_decision_count(),
+        }
+    })
+    .collect()
+}
+
+/// Every game of `run` gets to a limit. Returns the rows of its halts.
+fn halts(run: &NativeExpandedTrainingRunV1) -> Vec<Value> {
+    // The other games had their three attempts before the first stop.
+    assert!(run_native_expanded_training_v1(run, None).is_err());
+    let ledger = run.output_directory.join(COLLECT).join("non-natural.json");
+    let ledger = read_json(&ledger, SMALL_CAP).unwrap();
+    ledger["entries"].as_array().unwrap().clone()
+}
+
 /// The row of a halted game names the last action submitted in it. The same
 /// game without the limit shows which one that is.
 #[test]
 fn a_halt_is_charged_to_the_last_action_submitted() {
     let (root, run) = config("m3-charge", 1, 0x1342_2026_1253);
     run_native_expanded_training_v1(&run, None).unwrap();
-    let game = run.output_directory.join(COLLECT).join("episode-0000.json");
-    let game: Value = serde_json::from_slice(&fs::read(game).unwrap()).unwrap();
-    let episode: ExpandedEpisodeV1 = serde_json::from_value(game["episode"].clone()).unwrap();
-    let mut session = episode.validated_priority_session_v1().unwrap();
-    // For each count of physical decisions, the action that completed it.
-    let mut completed_by = BTreeMap::new();
-    for row in game["decisions"].as_array().unwrap() {
-        let FastActorResponseV1::Decision(decision) = session.current_response() else {
-            panic!("the game outlasted its session");
-        };
-        let selected = u32::try_from(row["selected"].as_u64().unwrap()).unwrap();
-        let source = session.current_action_source_card_v1(selected);
-        session
-            .step(decision.episode_id, decision.step, selected)
-            .unwrap();
-        completed_by
-            .entry(session.physical_decision_count())
-            .or_insert((source, row["actor"].clone()));
-    }
-    completed_by.remove(&0);
-    let first = |with_source: bool| {
-        completed_by
+    let played = played(&run);
+    for with_source in [true, false] {
+        let last = played
             .iter()
-            .find(|(_, (source, _))| source.is_some() == with_source)
-            .unwrap()
-    };
-    for (&limit, (source, seat)) in [first(true), first(false)] {
+            .find(|action| action.completes_a_decision() && action.source.is_some() == with_source)
+            .unwrap();
+        let limit = last.decisions;
         let mut halted = run.clone();
         halted.output_directory = root.join(format!("limit-{limit}"));
         for item in &mut halted.iterations[0].episodes {
-            item.episode.max_physical_decisions = u32::try_from(limit).unwrap().into();
+            item.episode.max_physical_decisions = limit;
         }
-        // The other games had their three attempts before the first stop.
-        assert!(run_native_expanded_training_v1(&halted, None).is_err());
-        let rows = |run: &NativeExpandedTrainingRunV1| {
-            let ledger = run.output_directory.join(COLLECT).join("non-natural.json");
-            let ledger = read_json(&ledger, SMALL_CAP).unwrap();
-            ledger["entries"].as_array().unwrap().clone()
-        };
-        let charged = rows(&halted);
+        let charged = halts(&halted);
         assert_eq!(charged.len(), 6);
-        let last_action = match source {
-            Some(id) => json!({"card": {
-                "id": id,
-                "name": crate::card_def::CARD_DEFS[usize::from(*id)].name,
-                "seat": seat,
-            }}),
-            None => json!({"no_source": {"seat": seat}}),
-        };
         assert_eq!(
             (&charged[0]["slot"], &charged[0]["attempt"]),
             (&json!(0), &json!(1))
         );
-        assert_eq!(
-            charged[0]["charge"],
-            json!({
-                "schema": "mtg-kernel-m3-halt-charge/v1",
-                "last_action": last_action,
-                "physical_decisions": limit,
-            })
-        );
+        assert_eq!(charged[0]["charge"], last.charge());
         for row in &charged {
             assert_eq!(row["charge"]["physical_decisions"], limit);
         }
@@ -484,14 +551,85 @@ fn a_halt_is_charged_to_the_last_action_submitted() {
         for item in &mut legacy.iterations[0].episodes {
             item.episode.hand_knowledge_by_name_v2 = false;
         }
-        assert!(run_native_expanded_training_v1(&legacy, None).is_err());
-        let plain = rows(&legacy);
+        let plain = halts(&legacy);
         assert_eq!(plain.len(), 6);
         let members = |row: &Value| row.as_object().unwrap().keys().cloned().collect::<Vec<_>>();
         let mut expected = members(&charged[0]);
         expected.retain(|member| member != "charge");
         assert!(plain.iter().all(|row| members(row) == expected));
     }
+}
+
+/// A decision of several steps starts only if the limit has room for all of
+/// them. So a limit in the middle of one ends the game before it, and the row
+/// names the action before. A limit at its end lets it happen.
+#[test]
+fn a_limit_inside_a_decision_of_several_steps_charges_the_action_before_it() {
+    let (root, mut run) = config("m3-staged", 1, 0x1342_2026_12b3);
+    let twenty = |name| vec![crate::card_def::card_id_by_name(name).unwrap(); 20];
+    let list = [twenty("Mountain"), twenty("Goblin Tomb Raider")].concat();
+    for item in &mut run.iterations[0].episodes {
+        let decks = item.episode.selected.iter_mut();
+        for deck in decks.chain(&mut item.episode.registered) {
+            deck.mainboard.clone_from(&list);
+        }
+    }
+    run_native_expanded_training_v1(&run, None).unwrap();
+    let played = played(&run);
+    let first = played.iter().position(|action| action.substep[1] > 1);
+    let first = first.expect("nobody could attack or block with two creatures");
+    let last = first + played[first].substep[1] as usize;
+    for (limit, steps) in [(first + 1, first), (last, last)] {
+        let mut halted = run.clone();
+        halted.output_directory = root.join(format!("limit-{limit}"));
+        for item in &mut halted.iterations[0].episodes {
+            item.episode.max_policy_steps = limit as u64;
+        }
+        let row = &halts(&halted)[0];
+        assert_eq!((&row["slot"], &row["attempt"]), (&json!(0), &json!(1)));
+        let reason = format!("policy_step_cap_reached:{limit}");
+        assert_eq!(row["terminal_reason"], reason);
+        assert_eq!(row["step"], steps);
+        assert_eq!(row["charge"], played[steps - 1].charge());
+    }
+}
+
+/// The first attempt is refused after one action, and the second one halts.
+/// Its row names its own last action.
+#[test]
+fn a_halt_after_a_refusal_is_charged_to_its_own_game() {
+    let (root, run) = config("m3-retried", 1, 0x1342_2026_12c3);
+    let first = &run.iterations[0].episodes[0].episode;
+    let retry = derived_retry_seed_v1(&first.id, first.seed, 1);
+    // The game of the second attempt, without a limit.
+    let mut alone = run.clone();
+    alone.output_directory = root.join("alone");
+    alone.iterations[0].episodes[0].episode.seed = retry;
+    run_native_expanded_training_v1(&alone, None).unwrap();
+    let played = played(&alone);
+    // Seat 0 begins, so the refused game has no action of seat 1.
+    let last = played
+        .iter()
+        .find(|action| action.completes_a_decision() && action.source.is_some() && action.seat == 1)
+        .unwrap();
+    inject_refusal_for_test_v1(first.seed, 1, UnsupportedVisibleObservation);
+    let mut halted = run.clone();
+    for item in &mut halted.iterations[0].episodes {
+        item.episode.max_physical_decisions = last.decisions;
+    }
+    let rows = halts(&halted);
+    let refusals = halted.output_directory.join(COLLECT);
+    let refusals = refusals.join("encoder-refusal-voids.json");
+    let refusals = read_json(&refusals, SMALL_CAP).unwrap();
+    assert_eq!(refusals["entries"].as_array().unwrap().len(), 1);
+    let refusal = &refusals["entries"][0]["refusal"];
+    assert_eq!(refusal["submitted_actions"], 1);
+    assert_eq!(refusal["last_acting_seat"], 0);
+    let own: Vec<_> = rows.iter().filter(|row| row["slot"] == 0).collect();
+    let attempts: Vec<_> = own.iter().map(|row| row["attempt"].clone()).collect();
+    assert_eq!(attempts, [2, 3]);
+    assert_eq!(own[0]["seed"], retry);
+    assert_eq!(own[0]["charge"], last.charge());
 }
 
 const CHILD: &str = "MTG_TEST_SUPERVISED_CHILD_V1";
@@ -550,9 +688,18 @@ fn the_process_ends_with_the_code_of_the_reason() {
                 assert!(!output.join("iterations/000000/complete.json").exists());
                 assert_eq!(launch.has("gap-0.json"), code == 75);
                 assert_eq!(launch.has("fatal-0-0.json"), code == 76);
+                assert_eq!(launch.has("stuck-0.json"), code == 76);
                 assert_eq!(launch.has("final-0.json"), code == 77);
                 if code == 75 {
                     assert_eq!(launch.file("gap-0.json")["deciding"]["slot"], 1);
+                }
+                if code == 76 {
+                    let stuck = launch.file("stuck-0.json");
+                    assert_eq!(stuck["open_slots"], json!([1]));
+                    let cause = &stuck["causes"][0];
+                    assert_eq!(cause["slot"], 0);
+                    assert_eq!(cause["reason"], "retry_exhausted");
+                    assert_eq!(cause["failed_attempts"], 3);
                 }
             });
         }

@@ -142,7 +142,7 @@ where
                 Err(error) => {
                     cancelled.store(true, Ordering::Release);
                     #[cfg(feature = "eternal-fixtures")]
-                    m3_supervision_v1::worker_not_started(&error);
+                    m3_supervision_v1::worker_not_started(worker, &error);
                     failure = Some(format!("could not start collector {worker}: {error}"));
                     break;
                 }
@@ -793,6 +793,10 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
         ),
     };
     if let Some((reason, slot, text)) = stop {
+        #[cfg(feature = "eternal-fixtures")]
+        if let (Some(batch), None) = (batch, slot) {
+            batch.stopped(reason, &text);
+        }
         return Err(publish_stop_v1(
             output_directory,
             voids,
