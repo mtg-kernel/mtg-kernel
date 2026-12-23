@@ -394,6 +394,12 @@ pub(crate) fn animation_keywords(state: &GameState, id: ObjectId) -> crate::card
 /// replaces every earlier animation. An activation that resolves after the
 /// Aura attached applies over it (613.7). Animations from other Auras still
 /// yield to the override in either order.
+///
+/// Under the Aura there is no animation at all, not even a real later one, if
+/// `standard_cards_v1::copies_leave_its_card_open` says so: a copy was recorded
+/// for this permanent in this stay, or the card it shows now differs from the
+/// first one recorded for it, in this stay or an earlier one. That doesn't tell
+/// which copy it was, or whether it came before the activation or after it.
 pub(crate) fn animation(
     state: &GameState,
     id: ObjectId,
@@ -402,6 +408,11 @@ pub(crate) fn animation(
     let Some((_, overridden_at)) = creature_override(state, id) else {
         return candidates.max_by_key(|(_, timestamp)| *timestamp);
     };
+    // A copy effect may have changed the definition since the activation (CR 707.4).
+    // What is read here is the current one (#1211), so the Aura stays alone.
+    if crate::standard_cards_v1::copies_leave_its_card_open(state, id) {
+        return None;
+    }
     let activated = state.objects.get(id).v4.animation_timestamp;
     candidates
         .filter(|&(_, timestamp)| timestamp > overridden_at && Some(timestamp) == activated)
