@@ -649,3 +649,228 @@ fn issue1827_an_answer_plays_on_when_the_unpicked_options_differ() {
         }
     }
 }
+
+/// The list an older version asked with: every tapped permanent whose card is
+/// a land, in the order of the objects, face down or not.
+fn older_list(state: &GameState) -> Vec<ObjectId> {
+    state
+        .objects
+        .iter()
+        .filter(|(_, live)| {
+            live.zone == Zone::Battlefield
+                && live.tapped
+                && CARD_DEFS[live.card_def as usize].has_type(CardType::Land)
+        })
+        .map(|(object, _)| object)
+        .collect()
+}
+
+/// The open choice `state` with `picks` as what is picked so far, in this
+/// order. The other options keep their order.
+fn with_picks(state: &GameState, picks: &[ObjectId]) -> GameState {
+    let mut state = state.clone();
+    let pending = state.engine.pending_effect.as_mut().unwrap();
+    let Some(PendingEffectChoice::SelectTargets {
+        selected, legal, ..
+    }) = pending.choice.as_mut()
+    else {
+        panic!("not at the untap choice");
+    };
+    assert!(selected.is_empty());
+    for &pick in picks {
+        let position = legal
+            .iter()
+            .position(|candidate| candidate.target == Target::Object(pick))
+            .unwrap();
+        selected.push(legal.remove(position));
+    }
+    reload(&state)
+}
+
+/// Answers a loaded game directly. It refuses with an error that names no
+/// card, and it is unchanged.
+fn refuses(older: &GameState, answer: Action) {
+    let mut state = reload(older);
+    assert_eq!(
+        engine::step(&mut state, answer).unwrap_err(),
+        "the world is not at the decision its driver issues: advance the driver first"
+    );
+    assert_eq!(state, *older);
+}
+
+/// Asks a loaded game for its next decision. It has to stop, and after that
+/// it takes no answer. Returns the stopped game.
+fn stopped(older: &GameState, search: ObjectId) -> GameState {
+    let mut state = reload(older);
+    let halt = Decision::Halted {
+        mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+        source: search,
+    };
+    assert_eq!(engine::advance_until_decision(&mut state), halt);
+    let after = state.clone();
+    assert!(engine::step(&mut state, Action::FinishEffectSelection).is_err());
+    assert_eq!(engine::advance_until_decision(&mut state), halt);
+    assert_eq!(state, after);
+    state
+}
+
+/// In an older version, a tapped manifested Island was on the list too. Such a
+/// save stops at the open choice, after an ordinary pick and after the Island
+/// was picked. Nothing but the halt changes: no land untaps and the Island
+/// stays face down. These saves are modeled, not made by an older version.
+#[test]
+fn issue1827_a_modeled_older_choice_with_a_manifested_land_stops() {
+    for owner in [P0, P1] {
+        for caster in [owner, owner.opponent()] {
+            let (mut open, card, search, islands) =
+                beside_a_tapped_manifest(owner, caster, "Island");
+            assert_eq!(offered(&mut open, caster, search), islands);
+            let [a, b, c] = islands;
+            let listed = older_list(&open);
+            assert_eq!(listed, [card, a, b, c]);
+
+            // The model of a pick is just what the game itself keeps of it.
+            let mut one = open.clone();
+            act(&mut one, Action::ChooseEffectTarget(Target::Object(a)));
+            assert_eq!(with_picks(&open, &[a]), one);
+
+            let older = older_save(&open, &listed);
+            for picks in [vec![], vec![a], vec![card], vec![a, card], vec![card, a]] {
+                let older = with_picks(&older, &picks);
+                refuses(&older, Action::ChooseEffectTarget(Target::Object(b)));
+                refuses(&older, Action::FinishEffectSelection);
+                if !picks.contains(&card) {
+                    refuses(&older, Action::ChooseEffectTarget(Target::Object(card)));
+                }
+
+                let stopped = stopped(&older, search);
+                assert_eq!(tapped(&stopped, [card, a, b, c]), [true; 4]);
+                assert!(stopped.objects.get(card).v4.face_down_v1.is_some());
+                let mut expected = older;
+                expected.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, search));
+                assert_eq!(stopped, expected);
+            }
+        }
+    }
+}
+
+/// The same after the player finished with the manifested Island among the
+/// picks, before anything untaps. An ordinary land that was picked before or
+/// after it stays tapped too. These saves are modeled.
+#[test]
+fn issue1827_a_modeled_older_answer_with_a_manifested_land_stops() {
+    for owner in [P0, P1] {
+        for caster in [owner, owner.opponent()] {
+            let (mut state, card, search, islands) =
+                beside_a_tapped_manifest(owner, caster, "Island");
+            assert_eq!(offered(&mut state, caster, search), islands);
+            let [a, b, c] = islands;
+            answer(&mut state, &[a]);
+            for picks in [vec![card], vec![a, card], vec![card, a]] {
+                let older = older_answer(&state, &picks);
+                // No question is open, so nothing can be answered here.
+                refuses(&older, Action::FinishEffectSelection);
+
+                let stopped = stopped(&older, search);
+                assert_eq!(tapped(&stopped, [card, a, b, c]), [true; 4]);
+                assert!(stopped.objects.get(card).v4.face_down_v1.is_some());
+                // The halt takes the place of the noted answer.
+                let mut expected = older;
+                expected.engine.pending_effect = None;
+                expected.engine.halted =
+                    Some((UnsupportedMechanic::InvalidEffectContinuation, search));
+                assert_eq!(stopped, expected);
+            }
+        }
+    }
+}
+
+/// Manifested Llanowar Elves were never on the list. So the modeled older save
+/// is the same as a new one, and it plays on: answered directly or after the
+/// game asks again, at the open choice and after a pick.
+#[test]
+fn issue1827_a_modeled_older_choice_with_a_manifested_creature_plays_on() {
+    for owner in [P0, P1] {
+        for caster in [owner, owner.opponent()] {
+            let (mut open, card, search, islands) =
+                beside_a_tapped_manifest(owner, caster, "Llanowar Elves");
+            assert_eq!(offered(&mut open, caster, search), islands);
+            let [a, b, c] = islands;
+            let listed = older_list(&open);
+            assert_eq!(listed, islands);
+            let older = older_save(&open, &listed);
+            assert_eq!(older, open);
+
+            let mut ends = Vec::new();
+            for picks in [vec![], vec![a]] {
+                for asked_again in [false, true] {
+                    let mut game = with_picks(&older, &picks);
+                    let answers = if picks.is_empty() {
+                        vec![
+                            Action::ChooseEffectTarget(Target::Object(a)),
+                            Action::FinishEffectSelection,
+                        ]
+                    } else {
+                        vec![Action::FinishEffectSelection]
+                    };
+                    for answer in answers {
+                        game = reload(&game);
+                        if asked_again {
+                            next(&mut game);
+                        }
+                        engine::step(&mut game, answer).unwrap();
+                    }
+                    ends.push(replay(&game, |state| untap(state, &[])));
+                }
+            }
+            assert_eq!(tapped(&ends[0], [card, a, b, c]), [true, false, true, true]);
+            assert!(ends[0].objects.get(card).v4.face_down_v1.is_some());
+            assert_eq!(zone(&ends[0], search), Zone::Graveyard);
+            assert!(ends.iter().all(|end| *end == ends[0]));
+        }
+    }
+}
+
+/// A finished answer holds only what was picked. So a save of an older version
+/// that had offered the manifested Island, but in which it wasn't picked, is
+/// the same as a new one and plays on. From the open choice to the end, the
+/// player who doesn't know the card sees the same as with manifested Llanowar
+/// Elves.
+#[test]
+fn issue1827_an_answer_without_the_manifested_land_plays_on_and_hides_it() {
+    use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
+    use mtg_kernel::rl::observe_policy_v5;
+
+    for owner in [P0, P1] {
+        for caster in [owner, owner.opponent()] {
+            let view = |state: &GameState| {
+                let viewer = owner.opponent();
+                let surface = PolicySurfaceV5::new();
+                let view = observe_policy_v5(state, &surface, viewer, 0, 0, 0, 1).unwrap();
+                assert!(view.known_face_down_cards.is_empty());
+                view
+            };
+            let mut seen = Vec::new();
+            for hidden in ["Island", "Llanowar Elves"] {
+                let (mut open, card, search, islands) =
+                    beside_a_tapped_manifest(owner, caster, hidden);
+                assert_eq!(offered(&mut open, caster, search), islands);
+                let [a, b, c] = islands;
+                let mut picked = open.clone();
+                act(&mut picked, Action::ChooseEffectTarget(Target::Object(a)));
+                let menus = [next(&mut open), next(&mut picked)];
+
+                let mut finished = open.clone();
+                answer(&mut finished, &[a]);
+                let done = replay(&finished, |state| untap(state, &[]));
+                assert_eq!(tapped(&done, [card, a, b, c]), [true, false, true, true]);
+                assert!(done.objects.get(card).v4.face_down_v1.is_some());
+                assert_eq!(zone(&done, search), Zone::Graveyard);
+
+                seen.push((menus, [&open, &picked, &finished, &done].map(view)));
+            }
+            assert_eq!(seen[0], seen[1]);
+        }
+    }
+}
