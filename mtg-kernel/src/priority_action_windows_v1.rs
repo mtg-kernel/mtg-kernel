@@ -44,15 +44,17 @@ pub struct PauperFullSeatV1(());
 /// surface; `HarnessV2` is the same thing spelled out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SeatPriorityWindowsV1 {
-    /// Today's surface exactly.
+    /// Today's surface exactly. It passes a window whose only choice is to plot
+    /// a card (#1708).
     #[default]
     #[serde(rename = "harness-v2")]
     HarnessV2,
     /// A window wherever the seat has a real action, in every step and while
     /// holding priority, plus mana-only windows that pass the mana test. That
-    /// test looks for a castable spell or a usable ability after tapping, not
-    /// for a plot after tapping, nor for a payment that a resolving spell or
-    /// ability will ask for.
+    /// test looks for a castable spell or a usable ability after tapping. It
+    /// doesn't look for a plot or a land to play after tapping, for a payment
+    /// that a resolving spell or ability will ask for, or at what a tap does by
+    /// itself, such as a sacrifice.
     #[serde(rename = "action-windows-v1")]
     ActionWindowsV1,
     /// [`Self::ActionWindowsV1`]'s test, applied only in the end step: for
