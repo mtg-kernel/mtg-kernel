@@ -100,8 +100,9 @@ impl NameCellsV1 {
     /// lists and by zone, so that a search over either is covered. Only the
     /// definition an object has now counts, as in the searches: a copy has
     /// the copied one. A face-down permanent's definition is never read. With
-    /// one, or with lists or permanents that point outside the tables, every
-    /// name counts as present, so each search runs as it always did.
+    /// one, or with damaged data (a list, definition, owner or controller that
+    /// points outside its table), every name counts as present, so each search
+    /// runs, or stops, as it always did.
     #[cold]
     #[inline(never)]
     fn collect(&self, state: &GameState) {
@@ -109,6 +110,8 @@ impl NameCellsV1 {
             if object.v4.face_down_v1.is_some() {
                 return None;
             }
+            state.players.get(object.owner.index())?;
+            state.players.get(object.controller.index())?;
             let def = CARD_DEFS.get(usize::from(object.card_def))?;
             for bit in name_bits(def.name) {
                 let word = &self.bits[bit / 64];
@@ -648,6 +651,57 @@ mod tests {
         let result = run();
         SEARCH_ALL.set(false);
         result
+    }
+
+    /// A damaged saved state can hold a permanent of a seat that does not
+    /// exist. Jodah's count of legendary creatures then stops at the Ring's
+    /// levels, even without a Jodah, so a frame must not leave it out.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn a_permanent_outside_the_two_seats_makes_every_search_run() {
+        use std::panic::{catch_unwind, AssertUnwindSafe};
+        const JODAH: &str = "Jodah, the Unifier";
+        let mut state = ready_state();
+        state.eternal_v1 = Some(Default::default());
+        let djeru = put(
+            &mut state,
+            PlayerId::P0,
+            "Djeru and Hazoret",
+            Zone::Battlefield,
+        );
+        let elves = put(
+            &mut state,
+            PlayerId::P0,
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        // Djeru's power, or `None` if the question stops.
+        let ask = |state: &GameState| {
+            let power = || {
+                catch_unwind(AssertUnwindSafe(|| {
+                    crate::engine::checked_effective_pt(state, djeru)
+                }))
+                .ok()
+            };
+            let full = searching_all(power);
+            assert_eq!(power(), full);
+            assert_eq!(with_frame(state, power), full);
+            full
+        };
+        assert!(framed_absent(&state, JODAH));
+        assert!(matches!(ask(&state), Some(Ok(_))));
+        state.objects.get_mut(elves).owner = PlayerId(2);
+        assert!(!framed_absent(&state, JODAH));
+        state.objects.get_mut(elves).owner = PlayerId::P0;
+        assert!(framed_absent(&state, JODAH));
+        state.objects.get_mut(elves).controller = PlayerId(2);
+        assert!(!framed_absent(&state, JODAH));
+        assert!(ask(&state).is_none());
+        // Djeru's own error comes after that count, too.
+        state.objects.get_mut(djeru).counters.plus1_plus1 = i32::MAX;
+        assert!(ask(&state).is_none());
+        state.objects.get_mut(elves).controller = PlayerId::P0;
+        assert!(matches!(ask(&state), Some(Err(_))));
     }
 
     /// Everything the shortened searches feed, for every object.
