@@ -1022,7 +1022,9 @@ impl Batch {
             .iter()
             .enumerate()
             .filter(|(index, (_, sample))| {
-                *index != deciding && (sample.end.is_none() || sample.first_expiry.is_some())
+                // Also halts and refusals: their own file can still be missing.
+                *index != deciding
+                    && (sample.end != Some(End::Natural) || sample.first_expiry.is_some())
             })
             .map(|(_, (attempt, sample))| self.game(now, attempt, sample))
             .collect();

@@ -279,14 +279,34 @@ fn equal_deadlines_go_to_the_lowest_slot() {
     let retry_seed = table.seed(1, 2);
     assert_ne!(retry_seed, 1_001);
     assert_eq!(gap["deciding"]["attempt_seed"], retry_seed);
-    // The halted attempt had no gap and is over, so the gap file leaves it out.
+    // The halted attempt had no gap, but only natural ends are left out.
     let others: Vec<_> = gap["others"]
         .as_array()
         .unwrap()
         .iter()
         .map(|game| (game["slot"].clone(), game["attempt"].clone()))
         .collect();
-    assert_eq!(others, [(json!(2), json!(1)), (json!(3), json!(1))]);
+    let expected = [(1, 1), (2, 1), (3, 1)].map(|(slot, n)| (json!(slot), json!(n)));
+    assert_eq!(others, expected);
+}
+
+/// A refusal ends its game before its own file is written. A gap that is judged
+/// in between must not hide it, or the launcher would repeat the batch.
+#[test]
+fn a_gap_shows_a_failed_game_that_has_no_file_yet() {
+    let table = Table::new("m3-gap-failure", 4);
+    let [refused, finished] = [0, 2].map(|slot| table.begin(slot, 1, 0.0).unwrap());
+    let _still = table.begin(1, 1, 0.0).unwrap();
+    table.end(finished, End::Natural, 5.0);
+    table.end(refused, End::EncoderRefusal, 599.0);
+    assert_eq!(table.look(600.0), Some(75));
+    let gap = table.file("gap-37.json");
+    assert_eq!(gap["deciding"]["slot"], 1);
+    assert_eq!(gap["fatal"], json!([]));
+    let others = gap["others"].as_array().unwrap();
+    assert_eq!(others.len(), 1);
+    assert_eq!(others[0]["slot"], 0);
+    assert_eq!(others[0]["end"], "encoder_refusal");
 }
 
 /// Every game starts at 0 s and completes its first decision at 100 s, so its
