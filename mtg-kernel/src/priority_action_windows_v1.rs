@@ -44,12 +44,22 @@ pub struct PauperFullSeatV1(());
 /// surface; `HarnessV2` is the same thing spelled out.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SeatPriorityWindowsV1 {
-    /// Today's surface exactly.
+    /// Today's surface exactly. It passes a window whose only choice is to plot
+    /// a card (#1708).
     #[default]
     #[serde(rename = "harness-v2")]
     HarnessV2,
     /// A window wherever the seat has a real action, in every step and while
-    /// holding priority, plus mana-only windows that pass the mana test.
+    /// holding priority, plus mana-only windows that pass the mana test. That
+    /// test looks for a castable spell or a usable ability after tapping. It
+    /// doesn't look for a plot or a land to play after tapping, for a payment
+    /// that a resolving spell or ability will ask for, or at what a tap does by
+    /// itself, such as a sacrifice. It can also miss what only a second source
+    /// with the same card, color and cost target opens, if the first one's mana
+    /// leaves no room for it. In builds without the Eternal cards it can miss
+    /// what only an ordinary mana source tapped by hand opens, because
+    /// automatic payment would spend another source on a paid mana ability
+    /// (#1708).
     #[serde(rename = "action-windows-v1")]
     ActionWindowsV1,
     /// [`Self::ActionWindowsV1`]'s test, applied only in the end step: for
@@ -302,7 +312,7 @@ fn activations_v1(
         let (mut choices, replaced) = engine::mana_activation_choices_v1(player, id, state);
         // Usually one color means one bare tap. Tablet also has a
         // restricted double tap in that same color.
-        let single_choice = choices.len() == 1;
+        let single_choice = engine::single_mana_choice_v1(player, id, state, choices.len());
         // A printed cost of tapping two permanents (`ManaAbilityCostDef::
         // TapTwoControlledPermanentsWithSubtypeV1`, Birchlore Rangers): each
         // printed color with each unordered pair that can pay, exactly as
@@ -345,7 +355,7 @@ fn activations_v1(
                     if choice == crate::mana::ManaColor::R
                         && crate::popular_w07_v1::tablet(state, id)
                     {
-                        if crate::popular_w07_v1::tablet_single_fits(state, player) {
+                        if crate::popular_w07_v1::tablet_single_fits(state, player, id) {
                             out.push(ManaActivationV1 {
                                 action: Action::ActivateManaAbility(id),
                             });

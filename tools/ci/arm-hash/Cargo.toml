@@ -1,0 +1,12 @@
+# A crate that holds only mtg-kernel/src/sha512_multi_v1.rs, so that a hosted ARM machine can test its ARM path in a
+# minute (.github/workflows/arm-hash.yml). The whole kernel takes half an hour, and the other workflows run on x86.
+[package]
+name = "arm-hash"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sha2 = { version = "0.10", features = ["compress"] }
+
+[workspace]

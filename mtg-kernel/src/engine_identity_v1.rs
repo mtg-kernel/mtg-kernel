@@ -18,6 +18,24 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 97 corrects mana near the engine's limit. A mana pool has one entry for
+/// each color and one for colorless mana, and an entry holds at most 255. The
+/// mana actions that are checked for room now count their own unrestricted
+/// mana together with what Badgermole Cub, Wild Growth, Utopia Sprawl and
+/// Nissa, Who Shakes the World are known to add for the tap, and are offered
+/// only if every entry has room for it (#1683). Mana Confluence, painlands and
+/// similar sources no longer offer a color that has no room (#1684). A mana
+/// ability's own generic cost can be paid so that it makes room for that
+/// ability's mana (#1661). In builds with the Eternal cards, Badgermole Cub
+/// adds {G} for a creature that is tapped and sacrificed for its own mana,
+/// such as a Treasure (#1619). It still adds none for Lotus Petal (#1618), and
+/// a payment during an effect leaves that {G} out if it might not fit. In the
+/// same builds, a tap that makes no mana gets no extra mana (#1700). Two of the
+/// gaps that stay: a sacrifice for mana that gives Badgermole Cub its ability
+/// back can still overfill the green entry, which stops the game (#1683), and
+/// with two creature Treasures beside the Cub an effect's payment can be
+/// refused although the rules allow it (#1709).
+///
 /// 96 corrects cards that enter together or as a copy, in builds with the
 /// Eternal cards. With Stronghold Gambit, the owner of a revealed Phyrexian
 /// Metamorph is asked what it copies, where the game stopped before. The land
@@ -365,7 +383,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 96;
+pub const ENGINE_RULES_VERSION_V1: u32 = 97;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

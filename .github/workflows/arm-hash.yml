@@ -1,0 +1,51 @@
+# Tests the ARM path of mtg-kernel/src/sha512_multi_v1.rs on a hosted ARM machine. The other workflows run on x86 and
+# never compile it. tools/ci/arm-hash holds only that file, so this takes about a minute.
+name: ARM hash
+
+on:
+  pull_request:
+    paths:
+      - mtg-kernel/src/sha512_multi_v1.rs
+      - tools/ci/arm-hash/**
+      - .github/workflows/arm-hash.yml
+      - rust-toolchain.toml
+  push:
+    branches: [main]
+    paths:
+      - mtg-kernel/src/sha512_multi_v1.rs
+      - tools/ci/arm-hash/**
+      - .github/workflows/arm-hash.yml
+      - rust-toolchain.toml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: arm-hash-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ARM hash tests
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+      - name: Install the pinned Rust
+        shell: bash
+        run: |
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          rustup toolchain install "$channel" --profile minimal --component clippy --no-self-update
+      - name: Lint
+        working-directory: tools/ci/arm-hash
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        # Fails on a machine without the instructions, where the tests would only compare sha2 with itself.
+        env:
+          MTG_CI_REQUIRE_ARM_SHA512: "1"
+        working-directory: tools/ci/arm-hash
+        run: cargo test --locked --release
