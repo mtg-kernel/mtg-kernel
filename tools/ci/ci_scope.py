@@ -293,7 +293,10 @@ BIT_IDENTITY_ROWS = [
 ]
 BIT_IDENTITY_BUILDS = "on the znver5 build and on the portable build, and on native arm64 when Mac arms use that build"
 TRAINER_RULE = ("A trainer pull request without those rows linked is not mergeable under the merge rule, "
-                "whatever CI says.")
+                "whatever CI says. One exception: all four recipes build the trainer with default features. If that "
+                "build has the same code, data and settings before and after the change, the rows would compare a "
+                "program with itself. Then a written finding of this by the maintainer who runs the rows, linked in "
+                "the pull request, takes their place. It counts only for the head and base that it names.")
 RULES_NOTE = ("Engine rules and card changes that alter play are never bit-identical by scope: they run the rules "
               "groups (the whole set, or rules-limited), and, if a running lineage's trainer would pick them up, "
               "need a declaration.")
