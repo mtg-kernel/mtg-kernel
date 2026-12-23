@@ -55,14 +55,16 @@ pub const CUBE_SEED_LOCK_V1: CubeSeedLockV1<'static> = CubeSeedLockV1 {
 
 // Each function checks the whole range before it returns the first number.
 impl CubeSeedLockV1<'_> {
-    /// Old tests and tools: every number is below the boundary or known.
+    /// Old tests and tools: every number is below the boundary or known, and
+    /// none belongs to the crash check.
     pub fn admit_open(&self, first: u64, count: u64) -> Result<Vec<AdmittedSeed>, String> {
         let from = self.reserved_from;
         let rule = format!(
-            "numbers from {from} up are kept for real runs, except those public tests already use"
+            "numbers from {from} up are kept for real runs, except those public tests already use, \
+             and the crash check has numbers of its own"
         );
         admit_range(first, count, &rule, |seed| {
-            seed < from || self.is_known(seed)
+            (seed < from || self.is_known(seed)) && !self.is_crash_check(seed)
         })
     }
 
@@ -260,8 +262,8 @@ mod tests {
     #[test]
     fn issue1342_seed_lock_keeps_the_crash_check_apart() {
         let lock = CubeSeedLockV1::for_test(B, &[]).with_crash_check(500, 599);
-        // The first number that a crash check refuses, and a rehearsal.
-        for (first, count, [crash, rehearsal]) in [
+        // The first number that a crash check refuses, and everything else.
+        for (first, count, [crash, others]) in [
             (500, 1, [None, Some(500)]),
             (599, 1, [None, Some(599)]),
             (500, 100, [None, Some(500)]),
@@ -281,8 +283,13 @@ mod tests {
                 ),
                 (
                     lock.admit_rehearsal(first, count),
-                    rehearsal,
+                    others,
                     "that no crash check may use",
+                ),
+                (
+                    lock.admit_open(first, count),
+                    others,
+                    "the crash check has numbers of its own",
                 ),
             ] {
                 match refused {
@@ -340,8 +347,10 @@ mod tests {
         ] {
             let crash = CUBE_SEED_LOCK_V1.admit_crash_check(seed, 1);
             let rehearsal = CUBE_SEED_LOCK_V1.admit_rehearsal(seed, 1);
+            let open = CUBE_SEED_LOCK_V1.admit_open(seed, 1);
             assert_eq!(crash.is_ok(), crash_check, "{seed}");
             assert_eq!(rehearsal.is_err(), crash_check, "{seed}");
+            assert_eq!(open.is_err(), crash_check, "{seed}");
             assert!(CUBE_SEED_LOCK_V1.admit_reserved(seed, 1).is_err());
         }
     }

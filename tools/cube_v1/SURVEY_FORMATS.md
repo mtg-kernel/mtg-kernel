@@ -293,7 +293,7 @@ A `crash_check` plays games on the real card list before a survey, only to find 
 | `stop ROW` | If the game has a stop row |
 | `game ROW` | Last |
 
-`ROW` has the bytes that a survey writes into its files. The variable `MTG_CUBE_CRASH_CHECK` holds the paths of the pipes, joined like those in `PATH`. A crash check is refused if there is not one pipe for each worker, and any other run if there is a pipe at all. A path of a regular file is refused too. If a run with this variable fails, the program does not panic: its last line is `cube-crash-check: ` and the reason, and it exits with 1.
+`ROW` has the bytes that a survey writes into its files. The variable `MTG_CUBE_CRASH_CHECK` holds the paths of the pipes, joined like those in `PATH`. A crash check is refused if there is not one pipe for each worker, and any other run if there is a pipe at all. A file, a terminal or the null device is no pipe, and no pipe may stand for two workers. If a run with this variable fails, the program does not panic: its last line is `cube-crash-check: ` and the reason, and it exits with 1.
 
 **The script** has one process at the end of each pipe. This process keeps the rows of one game in memory and checks them with the reader's own functions: the rows of a game (section 8.1), against the deck row of the rebuild, and what makes a run void (section 8.2). Then it throws them away. The script also reads all that the program prints, because in test builds the engine's own lines can name cards. It keeps only the lines of the test harness, the place of a panic, the message of an abort and the program's last line. Before the first game it switches memory dumps off, and a small test crash shows that none is left. If the script ends, the program ends with it.
 

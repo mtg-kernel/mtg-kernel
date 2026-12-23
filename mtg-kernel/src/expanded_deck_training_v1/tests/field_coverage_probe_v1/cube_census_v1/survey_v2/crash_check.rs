@@ -11,7 +11,7 @@
 use super::inputs::Started;
 use super::run::Shared;
 use super::*;
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{self, BufWriter, Write};
 
 /// The start script puts the paths of its pipes here, one for each worker. The
@@ -27,17 +27,33 @@ pub(super) fn pipes() -> Result<Vec<Pipe>, String> {
     let Some(paths) = std::env::var_os(PIPES) else {
         return Ok(Vec::new());
     };
+    let mut known = BTreeSet::new();
     std::env::split_paths(&paths)
         .map(|path| {
             let refuse = |error: io::Error| format!("pipe {}: {error}", path.display());
             let pipe = File::options().write(true).open(&path).map_err(refuse)?;
+            let id = pipe_id(&pipe.metadata().map_err(refuse)?);
             ensure(
-                !pipe.metadata().map_err(refuse)?.is_file(),
-                "a crash check puts its rows into no file",
+                id.is_some_and(|id| known.insert(id)),
+                "a crash check hands its rows only to pipes, and each worker has its own",
             )?;
             Ok(Box::new(pipe) as Pipe)
         })
         .collect()
+}
+
+/// What tells a pipe from every other one. A file, a terminal and the null
+/// device have none.
+#[cfg(unix)]
+fn pipe_id(file: &Metadata) -> Option<(u64, u64)> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    file.file_type().is_fifo().then(|| (file.dev(), file.ino()))
+}
+
+/// The start script only runs on Linux.
+#[cfg(not(unix))]
+fn pipe_id(_: &Metadata) -> Option<(u64, u64)> {
+    None
 }
 
 /// Ends a crash check that failed. This is no panic: a panic is an error of the
@@ -307,16 +323,25 @@ mod tests {
         let says = "a crash check needs its start script, ";
         assert!(said.contains(says), "{said}");
 
+        // A file, the null device, and one pipe for two workers. Only Linux names
+        // an open pipe by a path. Here it is the program's input.
         let rows = case.folder.join("rows");
         fs::write(&rows, b"").unwrap();
-        let (code, said) = start(Some(rows.as_os_str()), Stdio::null());
-        assert_eq!(code, Some(1), "{said}");
-        let says = "cube-crash-check: a crash check puts its rows into no file\n";
-        assert!(said.contains(says) && !said.contains("panicked"), "{said}");
+        let mut wrong = vec![rows.as_os_str()];
+        if cfg!(target_os = "linux") {
+            wrong.extend(["/dev/null", "/dev/fd/0:/dev/fd/0"].map(OsStr::new));
+        }
+        for paths in wrong {
+            let (_end, pipe) = io::pipe().unwrap();
+            let (code, said) = start(Some(paths), pipe.into());
+            assert_eq!(code, Some(1), "{paths:?}: {said}");
+            let says = "cube-crash-check: a crash check hands its rows only to pipes, \
+                        and each worker has its own\n";
+            assert!(said.contains(says) && !said.contains("panicked"), "{said}");
+            assert!(!case.run.exists(), "{paths:?}");
+        }
         assert_eq!(fs::read(&rows).unwrap(), b"");
-        assert!(!case.run.exists());
 
-        // Only Linux names an open pipe by a path. This one is the program's input.
         if cfg!(target_os = "linux") {
             let (end, pipe) = io::pipe().unwrap();
             let end = std::thread::spawn(move || io::read_to_string(end).unwrap());
