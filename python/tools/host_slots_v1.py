@@ -580,10 +580,13 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+_PAUSES = random.Random()  # its own, so that a program that imports this file keeps its random numbers
+
+
 def retry_pause() -> None:
     """Between two tries for a file that another process has open. The length varies, because a fixed
     pause can stay in step with a process that polls the file at the same interval. Then every try fails."""
-    time.sleep(random.uniform(0.01, 0.05))
+    time.sleep(_PAUSES.uniform(0.01, 0.05))
 
 
 def write_json(path: Path, value: dict) -> None:

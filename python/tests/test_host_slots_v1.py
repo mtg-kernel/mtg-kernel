@@ -5,6 +5,7 @@ discovers. Test bodies keep spellbench's plain asserts so the two files compare 
 usable_cpus() test is left out because it imports spellbench. Every test uses its own temporary root."""
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
@@ -3131,9 +3132,11 @@ class BusyFileTests(unittest.TestCase):
     def test_a_file_gets_through_while_another_process_polls_it_every_50_ms(self):
         # Tries exactly 50 ms apart would always meet the other process.
         path, clock = self.held_open(lambda now: now % 50 < 20)
+        numbers = random.getstate()
         slots.write_json(path, {"cores": [1]})
         clock[0] = 10.0
         self.assertEqual(slots.read_json(path), {"cores": [1]})
+        self.assertEqual(random.getstate(), numbers)  # a program that imports the tool keeps its random numbers
 
     def test_a_file_that_stays_open_elsewhere_ends_the_tries_after_a_second(self):
         path, clock = self.held_open(lambda now: True)
