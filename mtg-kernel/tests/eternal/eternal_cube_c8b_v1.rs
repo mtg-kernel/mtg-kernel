@@ -5,8 +5,8 @@
 
 use crate::eternal_catalog_v1::{play_observed, Policy};
 use mtg_kernel::card_def::{
-    card_id_by_name, mana_color_mask, CardCapability, CardDef, CardType, Keywords, Subtype,
-    Supertype, TargetSpec, CARD_DEFS,
+    card_id_by_name, mana_color_mask, mana_colors_mask, CardCapability, CardDef, CardType,
+    Keywords, Subtype, Supertype, TargetSpec, CARD_DEFS,
 };
 use mtg_kernel::engine::{self, Action, Decision, OptionalCostChoice};
 use mtg_kernel::eternal_cards_v1::EternalStateV1;
@@ -5253,6 +5253,176 @@ fn cube_copies_load_refuses_a_hidden_entry_copy_without_a_copy_that_hides_it() {
     }
 }
 
+/// The save of `state`, changed to say that `metamorph` copied `face` of `claimed`
+/// and that the copied permanent had no exception.
+fn save_with_another_copy(
+    state: &GameState,
+    metamorph: ObjectId,
+    claimed: &str,
+    face: u8,
+) -> Value {
+    let mut state = state.clone();
+    let claimed = id(claimed);
+    let card = &CARD_DEFS[usize::from(claimed)];
+    let shown = ObjectStateV4::from_card_def(claimed);
+    let live = state.objects.get_mut(metamorph);
+    let (generation, copied) = (live.zone_change_count, live.card_def);
+    live.card_def = claimed;
+    live.name = card.object_name.into();
+    live.v4.effective_color_mask = shown.effective_color_mask;
+    live.v4.effective_subtype_ids = shown.effective_subtype_ids;
+    if face == 1 {
+        let back = card.transform_face.as_ref().unwrap();
+        live.name = back.name.into();
+        live.v4.face_index = 1;
+        live.v4.effective_color_mask = mana_colors_mask(back.colors);
+        live.v4.effective_subtype_ids = back.subtypes.iter().map(|ty| ty.stable_id()).collect();
+        live.v4.effective_subtype_ids.sort_unstable();
+    }
+    let mut save = serde_json::to_value(&state).unwrap();
+    change_metamorph_receipts(&mut save, |receipt| {
+        assert_eq!(receipt["copy"]["copied"]["card_def"], copied);
+        receipt["copy"]["copied"]["card_def"] = claimed.into();
+        let copy = receipt["copy"].as_object_mut().unwrap();
+        copy.remove("values");
+        if face == 1 {
+            let values = serde_json::json!({
+                "card_def": claimed,
+                "face_index": 1,
+                "mods": {},
+                "copied_end_step_sacrifices_v1": 0,
+                "copied_nightmare_v1": false,
+                "prototyped": false,
+            });
+            copy.insert("values".to_owned(), values);
+        }
+        if let Some(entrant) = receipt.get_mut("entrant") {
+            entrant["card_def"] = claimed.into();
+        }
+    });
+    let link = serde_json::json!({
+        "object": metamorph.0,
+        "zone_change_count": generation,
+    });
+    let mods = &mut save["eternal_v1"]["c8b"]["copy_mods"];
+    mods.as_array_mut().unwrap().retain(|row| row[0] != link);
+    let had = &mut save["standard_v1"]["copied_card_defs"];
+    let mut had = had.as_array_mut().unwrap().iter_mut();
+    let row = |card: u16| serde_json::json!([metamorph.0, generation, card]);
+    *had.find(|had| **had == row(copied)).unwrap() = row(claimed);
+    save
+}
+
+/// A Metamorph that Reanimate returned as a copy of a permanent which is `model`
+/// through a newer copy: `actor`'s Absorbing Man in the turn of their opponent,
+/// who has the Metamorph, or `actor`'s Myr Enforcer through Saheeli. Returns the
+/// permanent and the Metamorph.
+fn metamorph_of_a_newer_copy(
+    actor: PlayerId,
+    through_man: bool,
+    model: &str,
+) -> (GameState, ObjectId, ObjectId) {
+    if through_man {
+        let mut state = main_phase_of(actor);
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let model = put(&mut state, actor, model, Zone::Battlefield);
+        pass_until(&mut state, |s| s.active_player != actor);
+        pass_until(&mut state, |s| {
+            s.active_player == actor && s.step == Step::Main1
+        });
+        settle_choosing(&mut state, model);
+        shows_card(&state, man, state.objects.get(model).card_def);
+        to_main_of(&mut state, actor.opponent());
+        let metamorph = metamorph_returns_as(&mut state, actor.opponent(), man);
+        return (state, man, metamorph);
+    }
+    let (mut state, saheeli) = with_saheeli(actor);
+    let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+    let model = put(&mut state, actor, model, Zone::Battlefield);
+    saheeli_copies(&mut state, saheeli, enforcer, model);
+    let metamorph = metamorph_returns_as(&mut state, actor, enforcer);
+    (state, enforcer, metamorph)
+}
+
+/// Agatha's Soul Cauldron lends `host` the ability of the Curie it exiles, and
+/// `actor` makes `host` a copy of a Baleful Strix with that.
+fn becomes_a_strix_like_curie(state: &mut GameState, actor: PlayerId, host: ObjectId) {
+    let gets_priority = |state: &mut GameState| {
+        next(state);
+        if state.priority_player != actor {
+            act(state, Action::Pass);
+            next(state);
+        }
+        assert_eq!(state.priority_player, actor);
+    };
+    let strix = put(state, actor, "Baleful Strix", Zone::Battlefield);
+    let cauldron = "Agatha's Soul Cauldron";
+    let cauldron = put(state, actor, cauldron, Zone::Battlefield);
+    let curie = "Curie, Emergent Intelligence";
+    let curie = put(state, actor.opponent(), curie, Zone::Graveyard);
+    gets_priority(state);
+    activate(state, cauldron, 0, &[Target::Object(curie)]);
+    settle_choosing(state, host);
+    assert_eq!(state.objects.get(host).counters.plus1_plus1, 1);
+    gets_priority(state);
+    pool(state, actor, &[ManaColor::U], 1);
+    let mut abilities = priority(state).1;
+    abilities.retain(|&(object, _)| object == host);
+    // The lent ability comes after the host's own.
+    let lent = abilities.iter().map(|&(_, index)| index).max().unwrap();
+    act(state, Action::ActivateAbility(host, lent));
+    settle_choosing(state, strix);
+    assert_eq!(zone(state, strix), Zone::Exile);
+    shows_card(state, host, id("Baleful Strix"));
+}
+
+/// A returned Metamorph copied a permanent that Absorbing Man's ability or
+/// Saheeli made a Mind Stone, Llanowar Elves or Clay-Fired Bricks. A save changed
+/// to say that it copied the permanent's own card, or the other face of the
+/// Bricks, is refused although a Curie is in the game, because the permanent has
+/// no copy of Curie's. Such a save loads if it has one, or if it has left.
+#[test]
+fn cube_copies_load_refuses_another_copy_where_curies_never_was() {
+    let mut loaded = Vec::new();
+    for case in [P0, P1].into_iter().flat_map(|actor| {
+        [(true, false), (true, true), (false, false), (false, true)]
+            .map(|(through_man, other_face)| (actor, through_man, other_face))
+    }) {
+        let (actor, through_man, other_face) = case;
+        let bricks = "Clay-Fired Bricks";
+        let (model, claimed) = match (through_man, other_face) {
+            (_, true) => (bricks, bricks),
+            (true, false) => ("Mind Stone", "Absorbing Man"),
+            (false, false) => ("Llanowar Elves", "Myr Enforcer"),
+        };
+        let (mut state, host, metamorph) = metamorph_of_a_newer_copy(actor, through_man, model);
+        let face = u8::from(other_face);
+        let changed = |state: &GameState| save_with_another_copy(state, metamorph, claimed, face);
+        next(&mut state);
+        assert!(loads(&serde_json::to_value(&state).unwrap()), "{case:?}");
+        assert!(!loads(&changed(&state)), "{case:?}");
+
+        let curie = "Curie, Emergent Intelligence";
+        put(&mut state, actor, curie, Zone::Library);
+        assert!(loads(&serde_json::to_value(&state).unwrap()), "{case:?}");
+        if loads(&changed(&state)) {
+            loaded.push(case);
+        }
+
+        let mut left = state.clone();
+        let active = left.active_player;
+        disenchant_by(&mut left, active, host);
+        assert!(loads(&changed(&left)), "{case:?}");
+
+        if !other_face {
+            becomes_a_strix_like_curie(&mut state, actor, host);
+            assert!(loads(&serde_json::to_value(&state).unwrap()), "{case:?}");
+            assert!(loads(&changed(&state)), "{case:?}");
+        }
+    }
+    assert!(loaded.is_empty(), "{loaded:?}");
+}
+
 /// `actor` casts Superior Spider-Man, who enters as a copy of the Baleful
 /// Strix in their graveyard.
 fn spider_man_as_strix(state: &mut GameState, actor: PlayerId) -> ObjectId {
@@ -7286,6 +7456,61 @@ fn cube_copies_token_enters_tapped_for_a_type_that_a_copy_added() {
                 let tapped = state.objects.get(token).tapped;
                 assert_eq!(tapped, !plain, "{actor:?} {count} {kind}");
             }
+        });
+    }
+}
+
+/// The same with Saheeli's copy of a Phantasmal Image that copied nothing and
+/// lives through Shared Triumph. Reflection's token of it then enters as a copy
+/// of Llanowar Elves, which is no artifact, so it enters untapped.
+#[test]
+fn cube_copies_token_that_enters_as_a_copy_enters_untapped() {
+    use mtg_kernel::eternal_cards_v1::e3::cavern_type_options;
+
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let image = put(&mut state, actor, "Phantasmal Image", Zone::Hand);
+        let triumph = put(&mut state, actor, "Shared Triumph", Zone::Hand);
+        let types = cavern_type_options(&state, actor);
+        let illusion = types
+            .iter()
+            .position(|ty| ty.same_subtype_as(Subtype::Illusion));
+        pool(&mut state, actor, &[ManaColor::W], 1);
+        cast(&mut state, triumph, &[]);
+        settle_option(&mut state, u16::try_from(illusion.unwrap()).unwrap());
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        pool(&mut state, actor, &[ManaColor::U], 1);
+        cast(&mut state, image, &[]);
+        settle_option(&mut state, 0);
+        shows_card(&state, image, id("Phantasmal Image"));
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, stone, image);
+        assert!(has_type(&state, stone, CardType::Artifact));
+
+        let fable = "Fable of the Mirror-Breaker";
+        let fable = put(&mut state, actor, fable, Zone::Battlefield);
+        event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+        settled(&mut state);
+        put(&mut state, actor, "Root Maze", Zone::Battlefield);
+        let before = state.players[actor.index()].battlefield.clone();
+        pool(&mut state, actor, &[], 1);
+        activate(&mut state, fable, 0, &[Target::Object(stone)]);
+        // The first option copies nothing.
+        let mut creatures = [P0, P1]
+            .map(|seat| state.players[seat.index()].battlefield.clone())
+            .concat();
+        creatures.retain(|&object| has_type(&state, object, CardType::Creature));
+        let at = creatures.iter().position(|&object| object == elves);
+        settle_option(&mut state, u16::try_from(at.unwrap() + 1).unwrap());
+        let mut created = state.players[actor.index()].battlefield.clone();
+        created.retain(|object| !before.contains(object));
+        assert_eq!(created.len(), 1);
+        live_and_reloaded(state, |state| {
+            next(state);
+            shows_card(state, created[0], id("Llanowar Elves"));
+            assert!(state.objects.get(created[0]).v4.is_token);
+            assert!(!has_type(state, created[0], CardType::Artifact));
+            assert!(!state.objects.get(created[0]).tapped, "{actor:?}");
         });
     }
 }

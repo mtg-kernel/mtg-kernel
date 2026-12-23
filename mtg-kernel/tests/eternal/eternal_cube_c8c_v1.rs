@@ -1838,6 +1838,83 @@ fn absorbing_man_copied_bombardment_self_sacrifice_retains_the_paid_form() {
     }
 }
 
+/// The save of `state`, changed to say that Absorbing Man's ability made `man` a
+/// copy of `donor` the last time. It also says that he was a Mind Stone once.
+fn save_with_another_donor(state: &GameState, man: ObjectLinkV4, donor: ObjectId) -> Value {
+    let live = state.objects.get(donor);
+    let link = ObjectLinkV4 {
+        object: donor,
+        zone_change_count: live.zone_change_count,
+    };
+    let host = serde_json::json!(man);
+    let mut save = serde_json::to_value(state).unwrap();
+    let history = save["engine"]["event_history"].as_array_mut().unwrap();
+    let copy = history
+        .iter_mut()
+        .rev()
+        .filter_map(|event| {
+            event.pointer_mut("/CopyEntryProvenanceV1/journal/AbsorbingCopyApplied")
+        })
+        .find(|copy| copy["host"] == host)
+        .unwrap();
+    copy["donor"] = serde_json::json!(link);
+    copy["card_def"] = live.card_def.into();
+    let ability = copy["stack_item"].clone();
+    let mut targets = 0;
+    for event in history {
+        if let Some(target) = event.get_mut("Targeted") {
+            if target["targeting_stack_item"] == ability {
+                target["target"] = serde_json::json!(donor);
+                target["target_zone_change_count"] = link.zone_change_count.into();
+                targets += 1;
+            }
+        }
+    }
+    assert_eq!(targets, 1);
+    let stone = serde_json::json!([man.object, man.zone_change_count, id("Mind Stone")]);
+    let had = &mut save["standard_v1"]["copied_card_defs"];
+    had.as_array_mut().unwrap().push(stone);
+    save
+}
+
+/// Absorbing Man as Goblin Bombardment is sacrificed to pay for his own ability. A
+/// save changed to say that he had copied a Mind Stone is refused, although an
+/// Assimilation Aegis is in the game, whose copy could have covered his. If it
+/// says that he had copied another Bombardment, it goes on.
+#[test]
+fn cube_copies_payment_refuses_another_card_although_an_aegis_is_in_the_game() {
+    for actor in [P0, P1] {
+        let mut state = plains();
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let model = put(&mut state, actor, "Goblin Bombardment", Zone::Battlefield);
+        let other = put(&mut state, actor, "Goblin Bombardment", Zone::Battlefield);
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        if actor == P0 {
+            pass_until(&mut state, |s| s.active_player == P1);
+        }
+        assert_eq!(precombat_main_choices(&mut state, actor, model), [man]);
+        assert_eq!(state.objects.get(man).card_def, id("Goblin Bombardment"));
+        let link = ObjectLinkV4 {
+            object: man,
+            zone_change_count: state.objects.get(man).zone_change_count,
+        };
+        put(&mut state, P1, "Assimilation Aegis", Zone::Hand);
+        activate(&mut state, man, 0, &[Target::Player(actor.opponent())]);
+        next(&mut state);
+        assert_eq!(zone(&state, man), Zone::Graveyard);
+        assert_eq!(state.stack.len(), 1);
+
+        let pays = |donor: ObjectId| {
+            let save = save_with_another_donor(&state, link, donor);
+            let mut loaded: GameState = serde_json::from_value(save).unwrap();
+            engine::step(&mut loaded, Action::Pass).is_ok()
+        };
+        assert!(pays(model), "{actor:?}");
+        assert!(pays(other), "{actor:?}");
+        assert!(!pays(stone), "{actor:?}");
+    }
+}
+
 fn copied_equipment() -> (GameState, ObjectId, ObjectId) {
     let mut state = plains();
     let copy = put(&mut state, P0, "Absorbing Man", Zone::Battlefield);
