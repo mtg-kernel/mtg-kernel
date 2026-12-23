@@ -786,6 +786,67 @@ fn issue1827_a_modeled_older_answer_with_a_manifested_land_stops() {
     }
 }
 
+/// What the players see of these stopped games. Both older games are modeled
+/// with the face-down card on the list or as the pick. With manifested Llanowar
+/// Elves no version ever made such a game: they are here because the player who
+/// doesn't know the card has to see the same.
+///
+/// - At the open choice no view can be built, before the stop or after it. The
+///   error names no card.
+/// - After a finished answer, each player's view shows the halt in place of the
+///   resolving spell's effect. Nothing else in it changes.
+#[test]
+fn issue1827_the_views_of_a_stopped_older_game_hide_the_manifested_card() {
+    use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
+    use mtg_kernel::rl::{observe_policy_v5, EngineDecisionStageV2};
+
+    let view = |state: &GameState, viewer: PlayerId| {
+        observe_policy_v5(state, &PolicySurfaceV5::new(), viewer, 0, 0, 0, 1)
+    };
+    for owner in [P0, P1] {
+        for caster in [owner, owner.opponent()] {
+            let mut seen = Vec::new();
+            for hidden in ["Island", "Llanowar Elves"] {
+                let (mut open, card, search, islands) =
+                    beside_a_tapped_manifest(owner, caster, hidden);
+                assert_eq!(offered(&mut open, caster, search), islands);
+                let [a, b, c] = islands;
+
+                let choice = older_save(&open, &[card, a, b, c]);
+                let stopped_choice = stopped(&choice, search);
+                for viewer in [P0, P1] {
+                    for game in [&choice, &stopped_choice] {
+                        assert_eq!(
+                            view(game, viewer).unwrap_err().0,
+                            "land-untap original candidate set changed"
+                        );
+                    }
+                }
+
+                answer(&mut open, &[a]);
+                let finished = older_answer(&open, &[card]);
+                let stopped_answer = stopped(&finished, search);
+                for viewer in [P0, P1] {
+                    let mut expected = view(&finished, viewer).unwrap();
+                    let found = view(&stopped_answer, viewer).unwrap();
+                    let context = &mut expected.projection.surface.engine_context;
+                    assert!(context.pending_effect.take().is_some());
+                    context.current_stage = EngineDecisionStageV2::Halted;
+                    expected.visible_projection_hash = found.visible_projection_hash;
+                    assert_eq!(found, expected, "{hidden} of {owner:?} for {viewer:?}");
+                }
+                let known = view(&stopped_answer, owner).unwrap().known_face_down_cards;
+                assert_eq!(known.len(), 1);
+                assert_eq!(known[0].card_db_id, id(hidden));
+                let other = view(&stopped_answer, owner.opponent()).unwrap();
+                assert!(other.known_face_down_cards.is_empty());
+                seen.push(other);
+            }
+            assert_eq!(seen[0], seen[1]);
+        }
+    }
+}
+
 /// Manifested Llanowar Elves were never on the list. So the modeled older save
 /// is the same as a new one, and it plays on: answered directly or after the
 /// game asks again, at the open choice and after a pick.
