@@ -445,13 +445,13 @@ fn issue1519_a_sanctum_that_is_a_vehicle_empowers_no_jace_under_blood_moon() {
             let green = [ManaColor::G; 2];
             let nissa = cast_permanent(&mut st, "Nissa, Who Shakes the World", &green, 3, None);
             act(&mut st, Action::ActivateAbility(nissa, 0));
-            act(&mut st, Action::ChooseTarget(Target::Object(sanctum)));
+            act(&mut st, Action::ChooseEffectTarget(Target::Object(sanctum)));
             settled(&mut st);
             assert_eq!(power_toughness(&st, sanctum), (3, 3));
             cast_permanent(&mut st, SWIFT, &white, 0, Some(sanctum));
             let karn = cast_permanent(&mut st, "Karn, the Great Creator", &[], 4, None);
             act(&mut st, Action::ActivateAbility(karn, 0));
-            act(&mut st, Action::ChooseTarget(Target::Object(sanctum)));
+            act(&mut st, Action::ChooseEffectTarget(Target::Object(sanctum)));
             next(&mut st);
             assert_eq!(st.stack.len(), 1);
             for mut branch in [st.clone(), reload(&st)] {

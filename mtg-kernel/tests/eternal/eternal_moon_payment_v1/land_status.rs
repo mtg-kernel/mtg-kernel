@@ -874,10 +874,7 @@ const CREW_5: u8 = 253;
 fn animate_with_nissa(state: &mut GameState, actor: PlayerId, land: ObjectId) {
     let nissa = cast_from_pool(state, actor, NISSA, &[ManaColor::G; 2], 3, &[]);
     act(state, Action::ActivateAbility(nissa, 0));
-    act(state, Action::ChooseTarget(Target::Object(land)));
-    if matches!(next(state), Decision::ChooseTargets { .. }) {
-        act(state, Action::FinishEffectSelection);
-    }
+    act(state, Action::ChooseEffectTarget(Target::Object(land)));
     settled(state);
     assert!(engine::object_has_type(state, land, CardType::Creature));
 }
@@ -1376,7 +1373,7 @@ fn issue1519_a_vehicle_that_copies_phantasmal_image_stays_as_it_was_under_blood_
                 cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
             }
             act(&mut state, Action::ActivateAbility(karn, 0));
-            act(&mut state, Action::ChooseTarget(targets[0]));
+            act(&mut state, Action::ChooseEffectTarget(targets[0]));
             settled(&mut state);
             if karn_first {
                 assert!(engine::object_has_type(&state, host, CardType::Creature));
