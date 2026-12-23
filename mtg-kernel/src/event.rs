@@ -7090,13 +7090,16 @@ fn materialize_event_v1(
             crate::eternal_pauper_e6b_v1::adjust_zone_change(state, &mut z);
             #[cfg(feature = "eternal-fixtures")]
             crate::eternal_cube_c8a_v1::adjust_zone_change(state, &mut z);
-            // A copy of Mox Diamond without its discard goes to the graveyard in the batch that
-            // it would have entered with. A permanent that enters in that batch doesn't replace
-            // this (CR 614.4).
+            // A permanent that enters in the same batch doesn't replace what this member does
+            // (CR 614.4, 614.12): neither its entry nor, for a copy of Mox Diamond without its
+            // discard, its way to the graveyard.
             #[cfg(feature = "eternal-fixtures")]
             if !(batch_decided
-                && z.to_zone == Zone::Graveyard
-                && crate::linked_aura_operation_v1::copy_declined_discard(state, z.object))
+                && (z.to_zone == Zone::Battlefield
+                    || (z.to_zone == Zone::Graveyard
+                        && crate::linked_aura_operation_v1::copy_declined_discard(
+                            state, z.object,
+                        ))))
             {
                 // Dauthi Voidwalker exiles instead, with a void counter.
                 crate::eternal_e9b_v1::replace_zone_change(state, &mut z, !mode.is_scene());
@@ -8028,8 +8031,11 @@ pub(crate) fn sacrifice_batch_replaced_v1(state: &GameState, chosen: &[ObjectId]
 /// included. The name-keyed graveyard replacements read the live battlefield
 /// as each member commits, so they are decided here for the whole batch,
 /// before any member moves: a Rest in Peace or Dauthi Voidwalker destroyed in
-/// the same batch still exiles the others, whatever their order. Applying it
-/// twice changes nothing. Only the eternal catalog has such replacements.
+/// the same batch still exiles the others, whatever their order. Containment
+/// Priest is decided here in the same way: only a Priest that is already on the
+/// battlefield exiles an entering creature, not one that enters with it
+/// (614.12). Applying it twice changes nothing. Only the eternal catalog has
+/// such replacements.
 fn pre_apply_batch_zone_replacements_v1(
     state: &mut GameState,
     events: &mut [ProposedEvent],
@@ -8040,6 +8046,11 @@ fn pre_apply_batch_zone_replacements_v1(
             return false;
         };
         for (event, replacement) in events.iter_mut().zip(replacements) {
+            if let ProposedEvent::ZoneChange(change) = event {
+                if change.to_zone == Zone::Battlefield {
+                    crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, change);
+                }
+            }
             apply_batch_graveyard_replacement_v1(state, event, replacement);
         }
     }

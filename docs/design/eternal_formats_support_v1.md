@@ -528,7 +528,7 @@ New, each built once in the first wave that needs it:
   existing observer metadata and redaction without a second executable owner.
   Source review and formatting passed; native qualification is pending.
   Other noncast copy-entry producers remain outside this path. Copied Show
-  still lacks the shared pre-entry Priest replacement and does not support
+  uses the pre-entry Priest replacement of every batch (#1718) but does not support
   the new Metamorph copy path; it is not qualified by this physical-spell repair.
   Extirpate uses the shared extraction continuation to require all
   public graveyard matches, offer any subset of the hidden matches, and provide the caster
@@ -2639,8 +2639,7 @@ Oracle text and rulings (Scryfall, read 2026-11-17) and rules 101.4, 113.7a, 302
   the battlefield under their owners' control in one batch; the rest stay in hand. As with Show
   and Tell's paid route, the destinations are decided from the battlefield before any entrant
   moves, so Containment Priest exiles an entrant only if it was already on the battlefield, not
-  when it enters in the same batch. A batch moves its members one at a time and Containment
-  Priest's replacement is applied as each one moves, so the entrants sent to the battlefield are
+  when it enters in the same batch. The entrants sent to the battlefield are
   recorded in the wave's state (`S1oStateV1::gambit_entries`, absent from snapshots and hashes
   while empty) and `eternal_sideboard_s1a_v1::statics::replace_zone_change` leaves them alone. The
   record stays while an entrant waits in hand for an as-enters choice (Meddling Mage's name) and
@@ -3097,9 +3096,10 @@ Return's flashback sacrificing a Rest in Peace that Opalescence animates). A mem
 counter or an exile-if-it-would-die shield applies to is left out: those general replacements apply
 first, as for a single event, so it gets no void counter. A Rest in Peace or Dauthi
 Voidwalker destroyed in the batch still exiles the other members (Pest Infestation, every
-sweeper, Pestilence). Containment Priest's entry replacement is still applied as each member
-enters, so a Priest entering earlier in one entry batch exiles a later nontoken creature of the
-same batch.
+sweeper, Pestilence). Containment Priest's entry replacement is decided at the same point (614.12):
+only a Priest already on the battlefield exiles an entering nontoken creature, not one that enters
+in the same batch (Exhume, a copied Show and Tell, Parallax Wave). One that leaves in the batch
+still does (Goblin Welder).
 
 A Phyrexian Metamorph that isn't cast and becomes Mox Diamond discards its land after the copy
 choices of the whole batch, and only if it enters. One that Containment Priest exiles as a creature
@@ -3802,10 +3802,8 @@ tracked in #365.
   the engine drains the choice handlers in module order; it does not order the choices by active
   player and then nonactive player. Veteran Explorer has a separate two-search order in
   `explorer_dies` that still asks its controller first.
-- **Simultaneous entry replacements.** Reanimation batches can apply Containment Priest as
-  each entry commits. A Priest that entered first can then exile another nontoken entrant of the
-  same batch. Stronghold Gambit has its own guard. External static tap requirements
-  (Archon of Emeria, Root Maze, Spider-Woman) also read the live battlefield for a later batch
+- **Simultaneous entry replacements.** External static tap requirements
+  (Archon of Emeria, Root Maze, Spider-Woman) read the live battlefield for a later batch
   member. A static source that entered earlier can tap a later creature, land or artifact in
   the same entry batch. The effective-type fix in #756 does not take a pre-entry snapshot.
 - **Printed entry hooks and controller.** The shared printed "enters tapped unless" test

@@ -166,6 +166,33 @@ fn exhume_pays_for_a_mox_diamond_copy_only_if_it_enters() {
     });
 }
 
+/// Exhume returns the Priest beside the creature copy. A Priest that enters at the same time
+/// doesn't exile it (#1718), so its owner discards the land.
+#[test]
+fn exhume_pays_for_a_mox_diamond_copy_beside_an_entering_containment_priest() {
+    for (caster, owner) in SEATS {
+        let mut state = game(&["Lightning Bolt"; 20]);
+        let [_, man] = mox_and_absorbing_man(&mut state, owner.opponent(), caster);
+        let metamorph = put(&mut state, owner, METAMORPH, Zone::Graveyard);
+        let priest = put(&mut state, owner.opponent(), PRIEST, Zone::Graveyard);
+        let land = put(&mut state, owner, "Taiga", Zone::Hand);
+        let spell = put(&mut state, caster, "Exhume", Zone::Hand);
+        pool(&mut state, caster, &[ManaColor::B], 1);
+        cast(&mut state, spell, &[]);
+        choose(&mut state, owner, man);
+        answer(&mut state, owner, Action::ChooseEffectOption(1));
+        both(&mut state, settled);
+        assert_eq!(
+            [metamorph, priest, land].map(|card| zone(&state, card)),
+            [Zone::Battlefield, Zone::Battlefield, Zone::Graveyard],
+            "Exhume by {caster:?}, the Metamorph of {owner:?}"
+        );
+        assert_eq!(state.objects.get(metamorph).card_def, id(MOX));
+        assert_eq!(payments(&state), 1);
+        both(&mut state, |state| act(state, Action::Pass));
+    }
+}
+
 #[test]
 fn stronghold_gambit_pays_for_a_mox_diamond_copy_only_if_it_enters() {
     check(&SEATS, |state, caster, owner| {
@@ -333,22 +360,28 @@ fn aether_vial_pays_for_a_mox_diamond_copy_only_if_it_enters() {
     }
 }
 
-/// Without a discard, the copy of Mox Diamond goes to the graveyard. A Dauthi Voidwalker that
-/// enters at the same time doesn't replace that (CR 614.4). One that was there before does.
+/// Without a discard, the copy of Mox Diamond goes to the graveyard. A Dauthi Voidwalker or
+/// Leyline of the Void that enters at the same time doesn't replace that (CR 614.4). One that was
+/// there before does.
 #[test]
-fn show_and_tell_puts_a_voidwalker_beside_a_mox_diamond_copy_without_a_discard() {
+fn show_and_tell_puts_an_exiling_card_beside_a_mox_diamond_copy_without_a_discard() {
     for (caster, owner) in SEATS {
-        for there_before in [false, true] {
+        for (exiler, there_before) in [
+            ("Dauthi Voidwalker", false),
+            ("Dauthi Voidwalker", true),
+            ("Leyline of the Void", false),
+            ("Leyline of the Void", true),
+        ] {
             let other = owner.opponent();
             let mut state = islands();
             state.active_player = caster;
             state.priority_player = caster;
             let mox = put(&mut state, owner, MOX, Zone::Battlefield);
             let entering = if there_before {
-                put(&mut state, other, "Dauthi Voidwalker", Zone::Battlefield);
+                put(&mut state, other, exiler, Zone::Battlefield);
                 BALOTH
             } else {
-                "Dauthi Voidwalker"
+                exiler
             };
             let entering = put(&mut state, other, entering, Zone::Hand);
             let metamorph = put(&mut state, owner, METAMORPH, Zone::Hand);
@@ -368,10 +401,13 @@ fn show_and_tell_puts_a_voidwalker_beside_a_mox_diamond_copy_without_a_discard()
             assert_eq!(
                 [metamorph, entering, land].map(|card| zone(&state, card)),
                 [to, Zone::Battlefield, Zone::Hand],
-                "Show and Tell by {caster:?}, the Metamorph of {owner:?}, a Voidwalker before: \
+                "Show and Tell by {caster:?}, the Metamorph of {owner:?}, {exiler} there before: \
                  {there_before}"
             );
-            assert_eq!(has_void_counter(&state, metamorph), there_before);
+            assert_eq!(
+                has_void_counter(&state, metamorph),
+                there_before && exiler == "Dauthi Voidwalker"
+            );
             both(&mut state, |state| act(state, Action::Pass));
         }
     }
