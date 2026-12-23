@@ -441,10 +441,11 @@ pub(crate) fn installation(
 }
 pub(crate) fn active_at(state: &GameState, end: usize) -> Result<Vec<u64>, String> {
     let mut active = vec![];
+    // The range reads the shared history. `get(..end)` would copy it whole.
     for (i, e) in state
         .engine
         .event_history
-        .get(..end)
+        .get_range_v2(..end)
         .ok_or("Sphinx history boundary outside stream")?
         .iter()
         .enumerate()

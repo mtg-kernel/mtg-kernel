@@ -12125,32 +12125,63 @@ fn target_prefix_can_complete_for_controller_and_source_unframed(
     if spec != TargetSpec::CounterDistribution && targets_chosen.len() > max {
         return false;
     }
-    let mut validated_prefix = Vec::with_capacity(targets_chosen.len());
-    for &target in targets_chosen {
-        if !legal_targets_for_controller_from_source(
+    target_prefix_is_legal_v1(spec, targets_chosen, controller, source, state)
+        && legal_target_prefix_can_complete_v1(spec, targets_chosen, controller, source, state)
+}
+
+/// Whether each target was a legal choice after the ones before it.
+fn target_prefix_is_legal_v1(
+    spec: TargetSpec,
+    targets_chosen: &[Target],
+    controller: PlayerId,
+    source: Option<TargetingSource>,
+    state: &GameState,
+) -> bool {
+    targets_chosen.iter().enumerate().all(|(at, target)| {
+        legal_targets_for_controller_from_source(
             spec,
-            &validated_prefix,
+            &targets_chosen[..at],
             controller,
             source,
             state,
         )
-        .contains(&target)
-        {
-            return false;
-        }
-        validated_prefix.push(target);
-    }
+        .contains(target)
+    })
+}
+
+/// Completes a prefix that is legal already. A candidate from the list of
+/// legal targets makes the next prefix legal too, so that list is not built
+/// a second time to find the candidate in it. With a validation frame on
+/// `state` the next prefix is checked in full, as a frame can take charges.
+fn legal_target_prefix_can_complete_v1(
+    spec: TargetSpec,
+    targets_chosen: &[Target],
+    controller: PlayerId,
+    source: Option<TargetingSource>,
+    state: &GameState,
+) -> bool {
     if targets_chosen.len() >= usize::from(target_min_count(spec)) {
         return true;
     }
+    let metered = crate::step_bound_v1::frame_meter_v1(state).is_some();
     legal_targets_for_controller_from_source(spec, targets_chosen, controller, source, state)
         .into_iter()
         .any(|candidate| {
             let mut next = targets_chosen.to_vec();
             next.push(candidate);
-            target_prefix_can_complete_for_controller_and_source(
-                spec, &next, controller, source, state,
-            )
+            if metered {
+                return target_prefix_can_complete_for_controller_and_source(
+                    spec, &next, controller, source, state,
+                );
+            }
+            #[cfg(test)]
+            assert!(
+                target_prefix_is_legal_v1(spec, &next, controller, source, state),
+                "a listed target is not legal after its prefix"
+            );
+            (spec == TargetSpec::CounterDistribution
+                || next.len() <= usize::from(target_count(spec)))
+                && legal_target_prefix_can_complete_v1(spec, &next, controller, source, state)
         })
 }
 
@@ -68216,6 +68247,10 @@ mod t17_r19_w_tests;
 #[cfg(test)]
 #[path = "engine/battlefield_pt_checked_tests.rs"]
 mod battlefield_pt_checked_tests;
+
+#[cfg(test)]
+#[path = "engine/target_prefix_tests.rs"]
+mod target_prefix_tests;
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_r21_copy_tests.rs"]
