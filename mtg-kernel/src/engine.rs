@@ -1004,8 +1004,9 @@ pub enum UnsupportedMechanic {
     /// item being processed (`step_bound_v1`). Appended to preserve prior
     /// unsupported-state discriminants.
     StepBoundExceeded,
-    /// A cast Metamorph chose a face-down permanent in a catalog without
-    /// the face-up, nameless copy definition. The source is the spell.
+    /// A Metamorph that was cast, or that Metamorphosis Fanatic returned,
+    /// chose a face-down permanent in a catalog without the face-up, nameless
+    /// copy definition. The source is the Metamorph.
     AnonymousMetamorphOutsideCatalogV1,
 }
 
