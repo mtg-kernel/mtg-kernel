@@ -4561,7 +4561,15 @@ fn collect_episode_hooked_with_options_v1(
                 session.step(d.episode_id, d.step, selected).map_err(err)?;
                 #[cfg(feature = "eternal-fixtures")]
                 observe_policy_step_v1(
-                    session.step(d.episode_id, d.step, selected),
+                    match physical_progress.as_deref() {
+                        // Its clock starts anew before the game goes on.
+                        Some(attempt) => {
+                            session.step_counted_v1(d.episode_id, d.step, selected, |physical| {
+                                attempt.after_step(initial_physical, physical)
+                            })
+                        }
+                        None => session.step(d.episode_id, d.step, selected),
+                    },
                     decisions.len(),
                     &mut accepted_policy_step,
                 )
@@ -4569,6 +4577,7 @@ fn collect_episode_hooked_with_options_v1(
                 if let Some(progress) = progress {
                     progress.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 }
+                #[cfg(not(feature = "eternal-fixtures"))]
                 if let Some(attempt) = physical_progress.as_deref() {
                     attempt.after_step(initial_physical, session.physical_decision_count());
                 }
@@ -4824,7 +4833,7 @@ pub(crate) fn ledgered_retry_seed_overrides_v1(
             "non-natural ledger seed does not re-derive from the schedule",
         )?;
         #[cfg(feature = "eternal-fixtures")]
-        m3_halt_charge_v1::check(entry.charge.as_ref(), false)?;
+        m3_halt_charge_v1::check(entry.charge.as_ref(), false, entry.step)?;
         *failed += 1;
         ensure(
             *failed < NON_NATURAL_RETRY_LIMIT,
@@ -5111,6 +5120,7 @@ fn collect_slot_voiding_v1(
         let outcome = match played {
             Ok(outcome) => outcome,
             Err(payload) => {
+                #[cfg(not(feature = "eternal-fixtures"))]
                 m3_progress_v1::caught_panic(active);
                 out.panicked = true;
                 out.result = fail(
@@ -5120,6 +5130,13 @@ fn collect_slot_voiding_v1(
                         panic_message_v1(payload.as_ref())
                     ),
                 );
+                #[cfg(feature = "eternal-fixtures")]
+                {
+                    if let Some(active) = &mut active {
+                        active.failure = out.result.as_ref().err().cloned();
+                    }
+                    m3_progress_v1::caught_panic(active);
+                }
                 return out;
             }
         };
@@ -5129,6 +5146,17 @@ fn collect_slot_voiding_v1(
             ),
             other => other,
         };
+        // A fatal end stops a supervised batch at once, not only after this
+        // worker has prepared its policies anew.
+        #[cfg(feature = "eternal-fixtures")]
+        if let Some(active) = &mut active {
+            active.failure = m3_supervision_v1::failure_of(
+                &outcome,
+                attempt == NON_NATURAL_RETRY_LIMIT,
+                max_non_natural_episode_fraction > 0.0,
+                voids,
+            );
+        }
         m3_progress_v1::finish(active, &outcome);
         #[cfg(feature = "eternal-fixtures")]
         if cancelled() {
@@ -5181,11 +5209,6 @@ fn collect_slot_voiding_v1(
                     (true, true) => (VoidOutcomeV1::Exhausted, Some(Reason::RetryExhausted)),
                     (false, _) => (VoidOutcomeV1::Fatal, Some(Reason::FatalRefusal)),
                 };
-                // Fatal: nothing else may start while this worker reforks.
-                #[cfg(feature = "eternal-fixtures")]
-                if let Some(batch) = batch.filter(|_| reason.is_some()) {
-                    batch.stop();
-                }
                 let text = refusal.text.clone();
                 let entry = void_entry_v1(
                     episode,
@@ -5212,10 +5235,6 @@ fn collect_slot_voiding_v1(
                 }
             }
             Err(error) => {
-                #[cfg(feature = "eternal-fixtures")]
-                if let Some(batch) = batch {
-                    batch.stop();
-                }
                 let text = match refork(policy, opponent.as_deref_mut()) {
                     Ok(()) => error.to_string(),
                     Err(refork_error) => format!("{error}; {refork_error}"),

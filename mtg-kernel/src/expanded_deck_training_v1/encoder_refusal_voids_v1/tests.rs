@@ -1250,10 +1250,16 @@ fn ledgers_name_a_charged_action_exactly_in_by_name_runs() {
     plain.seed = episode.seed;
     plain.starting_player = episode.starting_player;
     plain.decks = episode.selected.each_ref().map(|deck| deck.label.clone());
-    let mut charged = plain.clone();
-    charged.charge = Some(HaltChargeV1::new(Some((None, 1)), 4));
-    let mut invalid = plain.clone();
-    invalid.charge = Some(HaltChargeV1::new(Some((None, 2)), 4));
+    // Each of these games halted after one policy step.
+    let with_charge = |last_action, physical_decisions| {
+        let mut entry = plain.clone();
+        entry.charge = Some(HaltChargeV1::new(last_action, physical_decisions));
+        entry
+    };
+    let charged = with_charge(Some((None, 1)), 1);
+    let invalid = with_charge(Some((None, 2)), 1);
+    let too_many = with_charge(Some((None, 1)), 2);
+    let no_action = with_charge(None, 0);
     let kinds = both_kinds_v1().config.eligible_kinds;
     let (voids, _) = write_void_ledger_v1(&fixture, "no-voids", Vec::new());
     let second = derived_retry_seed_v1(&episode.id, episode.seed, 1);
@@ -1261,6 +1267,8 @@ fn ledgers_name_a_charged_action_exactly_in_by_name_runs() {
         ("plain", plain, false, true),
         ("charged", charged, true, false),
         ("invalid", invalid, false, false),
+        ("too-many", too_many, false, false),
+        ("no-action", no_action, false, false),
     ] {
         let ledger = NonNaturalLedgerV1 {
             schema: NON_NATURAL_LEDGER_SCHEMA_V1.into(),

@@ -2440,6 +2440,7 @@ pub fn run_native_expanded_training_supervised_v1(
     max_new_iterations: Option<usize>,
     supervision: &SupervisionV1,
 ) -> Result<Value, String> {
+    supervision.claim_v1()?;
     run_native_expanded_training_observed_v1(
         config,
         max_new_iterations,
@@ -2933,6 +2934,14 @@ fn run_native_expanded_training_observed_v1(
         let mut attempts = Vec::new();
         for entry in fs::read_dir(&directory).map_err(err)? {
             let entry = entry.map_err(err)?;
+            // A supervised batch plays again, so nothing of an earlier try may
+            // be there, whatever comes after `attempt-` in its name.
+            #[cfg(feature = "eternal-fixtures")]
+            check(
+                supervision.is_none()
+                    || !entry.file_name().to_string_lossy().starts_with("attempt-"),
+                "a supervised batch still has an earlier attempt; move it aside first",
+            )?;
             if let Some(number) = entry
                 .file_name()
                 .to_str()
@@ -2947,12 +2956,6 @@ fn run_native_expanded_training_observed_v1(
             }
         }
         attempts.sort_by_key(|entry| entry.0);
-        // A repeat has to play again, so nothing of an earlier try is reused.
-        #[cfg(feature = "eternal-fixtures")]
-        check(
-            supervision.is_none() || attempts.is_empty(),
-            "a supervised batch still has an earlier attempt; move it aside first",
-        )?;
         if let Some(clock) = clock.as_deref_mut().filter(|_| !attempts.is_empty()) {
             clock.prior_attempts_v1(index);
         }

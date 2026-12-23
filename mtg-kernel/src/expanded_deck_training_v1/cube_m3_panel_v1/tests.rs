@@ -372,7 +372,7 @@ fn play_twice(label: &str, tag: &str) -> Vec<ByHand> {
         let last = read_json(&folder.join("final-5.json"));
         assert_eq!(last["read"], identity);
         assert_eq!(last["outcome"], "played");
-        assert_eq!(last["fatal"], json!([]));
+        assert_eq!(last["causes"], json!([]));
         assert_eq!(last["faults"], json!([]));
         assert_eq!(last["slots"].as_array().unwrap().len(), slots.len());
         for (index, (slot, hand)) in slots.iter().zip(&hands).enumerate() {
@@ -783,7 +783,7 @@ fn an_ordinary_halt_has_a_result_without_a_winner() {
     assert_eq!(table.supervision.exit_code_for_test_v1(), None);
     let last = table.file("final-5.json");
     assert_eq!(last["outcome"], "played");
-    assert_eq!(last["fatal"], json!([]));
+    assert_eq!(last["causes"], json!([]));
 
     let capped = &table.file("game-5-0.json")["result"];
     assert_eq!(capped["end"], "driver_decision_cap");
@@ -852,8 +852,9 @@ fn a_failed_game_ends_the_read_and_stays_on_file() {
         let last = table.file("final-5.json");
         assert_eq!(last["outcome"], "failed");
         assert_eq!(last["error"], error);
-        assert_eq!(last["fatal"][0]["file"], "fatal-5-1.json");
-        assert_eq!(last["fatal"][0]["reason"], reason);
+        assert_eq!(last["causes"].as_array().unwrap().len(), 1);
+        assert_eq!(last["causes"][0]["file"], "fatal-5-1.json");
+        assert_eq!(last["causes"][0]["reason"], reason);
         if run == "refused" {
             let result = &fatal["result"];
             assert_eq!(result["refusal"]["kind"], "UnsupportedVisibleObservation");
@@ -964,6 +965,7 @@ fn a_gap_keeps_the_results_that_are_on_file() {
     assert_eq!(gap["deciding"]["driver_decisions"], 3);
     assert_eq!(gap["deciding"]["first_expiry"]["driver_decisions"], 3);
     assert_eq!(gap["others"], json!([]));
+    assert_eq!(gap["causes"], json!([]));
     let results: Vec<_> = [0, 2, 3]
         .map(|slot| {
             let bytes = fs::read(folder.join(format!("game-5-{slot}.json"))).unwrap();

@@ -17,18 +17,31 @@
 //! others are synced before anything follows from them:
 //!
 //! - `trainer.json` claims the folder;
-//! - `progress.json`, once a second, is for alerts and proves nothing;
-//! - `gap-U.json`: a game completed no physical decision for 600 s. The
-//!   process ends with code 75;
+//! - `progress.json`, once a second, is for alerts and proves nothing. One
+//!   more write of it has to succeed before the trainer learns from a batch;
 //! - `fatal-U-S.json`: slot S failed for good. Nothing starts any more, and
-//!   the other games end at their next decision. If one is not back after
-//!   30 s, the process ends with code 76. An error outside a slot is in
-//!   `fatal-U.json` or, before the first update, in `fatal-start.json`;
+//!   the other games end at their next decision. An error outside the slots
+//!   is in `fatal-U.json` or, before the first update, in `fatal-start.json`;
+//! - `gap-U.json`: a game completed no physical decision for 600 s, and the
+//!   process ends at once;
+//! - `stuck-U.json`: a game is still open 30 s after the batch has stopped,
+//!   and the process ends at once;
 //! - `final-U.json`: every slot with every attempt, before the trainer learns
 //!   from the batch and also after a failed one.
 //!
-//! Evidence that is incomplete or can't be written is a fault: the process
-//! ends with code 77 and publishes no update.
+//! A cause is what is fatal for a batch: a slot's third failed attempt, a
+//! refusal without a retry, an error, a panic, a publication that failed, a
+//! cap. The batch knows it and stops in one step, before any file is written.
+//! `gap`, `stuck` and `final` name every cause in full. Its `file` is the
+//! synced file that holds it alone, or null as long as there is none.
+//!
+//! The judge ends the process with one of these codes:
+//!
+//! - 75: a gap, and nothing else was wrong. Only this can lead to a repeat;
+//! - 76: there is a cause, and because of a gap or an open game the trainer
+//!   can't end as usual;
+//! - 77: a fault. Evidence is incomplete or can't be written. This is also
+//!   the code without a gap or an open game, and no update is published.
 //!
 //! U counts the updates of a run over all its config files. Times are
 //! nanoseconds of the monotonic clock since `origin_unix_ms`.
@@ -37,17 +50,19 @@
 //! leaves the same files, with these differences: it needs no permission,
 //! every accepted decision renews a game's clock, no game is repeated, and
 //! `game-U-S.json` holds the result of slot S. That file is synced before the
-//! game counts as over, so a gap never hides a result.
+//! game counts as over, and `gap` and `stuck` list every result by then. If it
+//! can't be written, that is a fault.
 
 use super::encoder_refusal_voids_v1::{
-    CollectionStopReasonV1, EncoderRefusalVoidEntryV1, SlotFailureV1, COLLECTION_STOP_FILE_V1,
+    CollectionStopReasonV1, EncoderRefusalVoidEntryV1, EncoderRefusalVoidsV1, SlotFailureV1,
+    COLLECTION_STOP_FILE_V1,
 };
 use super::m3_halt_charge_v1::LastActionV1;
 use super::m3_progress_v1::{self, ActiveAttempt, Attempt, End, Observer, Sample};
 use super::{
     derived_retry_seed_v1, ensure, err, execute_command_v1, hex, CarriedLearnerV1,
-    ExpandedEpisodeV1, ExpandedTrainingCommandV1, ExpandedTrajectoryV1, NonNaturalLedgerEntryV1,
-    NON_NATURAL_RETRY_LIMIT,
+    CollectEpisodeErrorV1, ExpandedEpisodeV1, ExpandedTrainingCommandV1, ExpandedTrajectoryV1,
+    NonNaturalLedgerEntryV1, NON_NATURAL_RETRY_LIMIT,
 };
 use crate::durable_publication_v1::{capture_existing_publication_parent_v1, publish_new_bytes_v1};
 use serde::{Deserialize, Serialize};
@@ -74,7 +89,7 @@ const PERMISSION_INTERVAL: Duration = Duration::from_millis(10);
 const MAX_INPUT_BYTES: u64 = 64 * 1024;
 
 const GAP_EXIT: i32 = 75;
-const STUCK_EXIT: i32 = 76;
+const CAUSE_EXIT: i32 = 76;
 const FAULT_EXIT: i32 = 77;
 
 /// The result of a slot that ended without an outcome of its own.
@@ -92,6 +107,13 @@ fn unix_ms() -> u64 {
 
 fn schema(kind: &str) -> String {
     format!("mtg-kernel-m3-{kind}/v1")
+}
+
+/// Adds the members of one JSON object to another.
+fn add(document: &mut Value, members: Value) {
+    if let (Value::Object(document), Value::Object(members)) = (document, members) {
+        document.extend(members);
+    }
 }
 
 /// The published state that a permission has to name.
@@ -163,17 +185,30 @@ struct Start {
     test: TestControls,
 }
 
-/// A test's function that gets a game's slot before each of its decisions.
+/// Where a test can hold a thread of a supervised batch.
 #[cfg(test)]
-type Pause = Arc<dyn Fn(usize) + Send + Sync>;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Moment<'a> {
+    /// The game in this slot comes to its next decision.
+    Decision(usize),
+    /// An action in this slot is counted, and the game hasn't gone on yet.
+    Counted(usize),
+    /// An attempt in this slot is over, and the batch knows what follows.
+    Over(usize),
+    /// Before this file is written. The judge has the batch's lock then.
+    Write(&'a str),
+}
 
-/// Tests set the judge's clock, read the exit code and pause a game.
+#[cfg(test)]
+type Hold = Arc<dyn Fn(Moment<'_>) + Send + Sync>;
+
+/// Tests set the judge's clock, read the exit code and hold a thread.
 #[cfg(test)]
 #[derive(Default)]
 struct TestControls {
     now: Mutex<Option<Instant>>,
     exit: Mutex<Option<i32>>,
-    before_decision: Mutex<Option<Pause>>,
+    hold: Mutex<Option<Hold>>,
 }
 
 impl Start {
@@ -200,9 +235,19 @@ impl Start {
         })
     }
 
+    #[cfg(test)]
+    fn reached(&self, moment: Moment<'_>) {
+        let hold = lock(&self.test.hold).clone();
+        if let Some(hold) = hold {
+            hold(moment);
+        }
+    }
+
     /// Writes one new file. It and its name are synced when this returns its
     /// digest.
     fn publish(&self, name: &str, document: &Value) -> Result<String, String> {
+        #[cfg(test)]
+        self.reached(Moment::Write(name));
         let bytes = serde_json::to_vec(document).map_err(err)?;
         capture_existing_publication_parent_v1(&self.folder)
             .and_then(|parent| {
@@ -259,49 +304,68 @@ struct Current {
     batch: Option<Arc<Batch>>,
 }
 
+/// Gets the result of one write of `progress.json`.
+type Asked = mpsc::Sender<Result<(), String>>;
+
 /// The thread that replaces `progress.json`. It judges nothing, so a slow
 /// disk never delays the judge.
 struct Heartbeat {
-    running: Option<mpsc::Sender<()>>,
+    asks: Option<mpsc::Sender<Asked>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Heartbeat {
     fn start(start: Arc<Start>, current: Arc<Mutex<Current>>) -> Result<Self, String> {
-        let (running, ended) = mpsc::channel::<()>();
+        let (asks, asked) = mpsc::channel::<Asked>();
         let thread = std::thread::Builder::new()
             .name("m3-heartbeat".into())
             .spawn(move || {
                 let mut pause = Duration::ZERO;
                 let mut failures = 0u64;
                 for sequence in 0u64.. {
-                    let last =
-                        ended.recv_timeout(pause) == Err(mpsc::RecvTimeoutError::Disconnected);
+                    let asked = asked.recv_timeout(pause);
                     let shown = lock(&current).clone();
-                    if let Err(error) = write_progress(&start, &shown, sequence, failures) {
+                    let written = write_progress(&start, &shown, sequence, failures);
+                    if let Err(error) = &written {
                         if failures == 0 {
                             eprintln!("native expanded training: progress.json: {error}");
                         }
                         failures += 1;
                     }
-                    if last {
-                        break;
+                    match asked {
+                        Ok(answer) => drop(answer.send(written)),
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     }
                     pause = LOOK_INTERVAL;
                 }
             })
             .map_err(err)?;
         Ok(Self {
-            running: Some(running),
+            asks: Some(asks),
             thread: Some(thread),
         })
+    }
+
+    /// Writes `progress.json` now. A write that failed before doesn't count.
+    fn beat(&self) -> Result<(), String> {
+        let (answer, written) = mpsc::channel();
+        // Without its thread nobody keeps the sender, and the wait ends.
+        match &self.asks {
+            Some(asks) => drop(asks.send(answer)),
+            None => drop(answer),
+        }
+        written
+            .recv()
+            .unwrap_or_else(|_| Err("the thread that writes it has ended".into()))
+            .map_err(|error| format!("progress.json: {error}"))
     }
 }
 
 impl Drop for Heartbeat {
     fn drop(&mut self) {
         // The thread notices, writes once more and ends.
-        drop(self.running.take());
+        drop(self.asks.take());
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
@@ -345,6 +409,8 @@ fn write_progress(
 pub struct SupervisionV1 {
     start: Arc<Start>,
     current: Arc<Mutex<Current>>,
+    /// A run or a read has it, for good.
+    claimed: AtomicBool,
     finished: bool,
     heartbeat: Option<Heartbeat>,
 }
@@ -383,6 +449,7 @@ impl SupervisionV1 {
                     "progress.json",
                     "game-",
                     "gap-",
+                    "stuck-",
                     "fatal-",
                     "final-",
                 ]
@@ -407,7 +474,19 @@ impl SupervisionV1 {
         // gets past this line.
         let mut claim = start.document("trainer");
         claim["pid"] = json!(std::process::id());
-        start.publish("trainer.json", &claim)?;
+        if let Err(error) = start.publish("trainer.json", &claim) {
+            // The file can be there although its sync failed. This start is
+            // used up then, and a plain exit would look like a crash.
+            let ours = serde_json::to_vec(&claim).map_err(err)?;
+            let used_up = match fs::read(folder.join("trainer.json")) {
+                Ok(bytes) => bytes == ours,
+                Err(other) => other.kind() != std::io::ErrorKind::NotFound,
+            };
+            if used_up {
+                start.end(FAULT_EXIT, &error);
+            }
+            return Err(error);
+        }
         let mut supervision = Self {
             start,
             current: Arc::new(Mutex::new(Current {
@@ -417,6 +496,7 @@ impl SupervisionV1 {
                 update: None,
                 batch: None,
             })),
+            claimed: AtomicBool::new(false),
             finished: false,
             heartbeat: None,
         };
@@ -432,6 +512,15 @@ impl SupervisionV1 {
         current.phase = phase;
         current.since = Instant::now();
         change(&mut current);
+    }
+
+    /// A run or a read takes this start. No second one gets it, because every
+    /// permission allows one batch, once.
+    pub(crate) fn claim_v1(&self) -> Result<(), String> {
+        ensure(
+            !self.claimed.swap(true, Ordering::AcqRel),
+            "this supervised start already belongs to a run",
+        )
     }
 
     /// The document that binds an output to this run ID.
@@ -474,9 +563,22 @@ impl SupervisionV1 {
         if let Some(code) = *lock(&self.start.test.exit) {
             return Err(format!("the judge ended this process with code {code}"));
         }
+        if result.is_ok() {
+            // The trainer is about to learn, and has to be seen until then.
+            self.last_beat(&batch);
+        }
         let collection = result.as_ref().map(Some).map_err(String::as_str);
         batch.settle(collection, Some(output))?;
         result.map(|_| true)
+    }
+
+    /// A complete batch counts only if this start could be seen until its end.
+    fn last_beat(&self, batch: &Batch) {
+        if let Some(heartbeat) = &self.heartbeat {
+            if let Err(error) = heartbeat.beat() {
+                lock(&batch.state).faults.push(error);
+            }
+        }
     }
 
     /// Plays one read: `play` starts every game with the observer it gets and
@@ -488,6 +590,7 @@ impl SupervisionV1 {
         episodes: &[ExpandedEpisodeV1],
         play: impl FnOnce(&Observer) -> Result<(), String>,
     ) -> Result<(), String> {
+        self.claim_v1()?;
         let (batch, observer) = self.new_batch(episodes, update, Purpose::Panel(identity));
         self.enter(batch.phase(), |current| {
             current.update = Some(update);
@@ -498,6 +601,9 @@ impl SupervisionV1 {
         #[cfg(test)]
         if let Some(code) = *lock(&self.start.test.exit) {
             return Err(format!("the judge ended this process with code {code}"));
+        }
+        if result.is_ok() {
+            self.last_beat(&batch);
         }
         let played = result.as_ref().map(|()| None).map_err(String::as_str);
         batch.settle(played, None)?;
@@ -546,7 +652,7 @@ impl SupervisionV1 {
                 stopped_at: None,
                 closed: false,
                 ended: false,
-                fatal: Vec::new(),
+                causes: Vec::new(),
                 faults: Vec::new(),
             }),
             changed: Condvar::new(),
@@ -614,7 +720,16 @@ impl SupervisionV1 {
 
     /// Calls `pause` with the slot before every decision.
     pub(crate) fn pause_for_test_v1(&self, pause: impl Fn(usize) + Send + Sync + 'static) {
-        *lock(&self.start.test.before_decision) = Some(Arc::new(pause));
+        self.hold_for_test_v1(move |moment| {
+            if let Moment::Decision(slot) = moment {
+                pause(slot);
+            }
+        });
+    }
+
+    /// Calls `hold` at every moment, on the thread that gets there.
+    pub(crate) fn hold_for_test_v1(&self, hold: impl Fn(Moment<'_>) + Send + Sync + 'static) {
+        *lock(&self.start.test.hold) = Some(Arc::new(hold));
     }
 
     /// The judge's clock stands still from now on, `ahead` of the real one.
@@ -684,19 +799,29 @@ enum Outcome {
     NotStarted,
 }
 
+/// Something fatal for the batch.
+struct Cause {
+    /// The slot that failed for good, or `None` outside the slots.
+    slot: Option<usize>,
+    reason: CollectionStopReasonV1,
+    text: String,
+    /// The synced file that holds it alone.
+    file: Option<String>,
+}
+
 struct State {
     /// Each attempt arrives here once, when it starts.
     starts: mpsc::Receiver<Arc<Attempt>>,
     slots: Vec<Slot>,
     asked_at: Option<Instant>,
     allowed_at: Option<Instant>,
-    /// The first fatal outcome or fault.
+    /// The first cause, fault or gap.
     stopped_at: Option<Instant>,
     /// Every worker has ended.
     closed: bool,
     /// The answer was `end`.
     ended: bool,
-    fatal: Vec<Value>,
+    causes: Vec<Cause>,
     faults: Vec<String>,
 }
 
@@ -718,11 +843,47 @@ thread_local! {
     static COLLECTING: RefCell<Option<Arc<Batch>>> = const { RefCell::new(None) };
 }
 
-/// A worker thread that can't start is fatal, though no slot has failed.
-pub(super) fn worker_not_started(error: &std::io::Error) {
+/// A worker thread that can't start is fatal, though no slot has failed. The
+/// text is the scheduler's own, which comes once the other workers are done.
+pub(super) fn worker_not_started(worker: usize, error: &std::io::Error) {
     if let Some(batch) = COLLECTING.with_borrow(Clone::clone) {
-        batch.fatal_outside_a_slot(&format!("a collector thread did not start: {error}"));
+        let text = format!("could not start collector {worker}: {error}");
+        batch.stopped(CollectionStopReasonV1::OtherFatal, &text);
+        batch.keep(None, json!({}));
     }
+}
+
+/// What a slot fails with if this end of an attempt is fatal for it. The
+/// collector says the same (`collect_slot_voiding_v1`), but only after it has
+/// prepared the policies anew. `last`: no attempt is left. `retries_halts`:
+/// the run allows a retry after a halt.
+pub(super) fn failure_of<T>(
+    outcome: &Result<T, CollectEpisodeErrorV1>,
+    last: bool,
+    retries_halts: bool,
+    voids: &EncoderRefusalVoidsV1,
+) -> Option<SlotFailureV1> {
+    use CollectionStopReasonV1::{FatalRefusal, OtherFatal, RetryExhausted};
+    let error = outcome.as_ref().err()?;
+    let (allows_retry, otherwise) = match error {
+        CollectEpisodeErrorV1::NonNatural(_) => (retries_halts, OtherFatal),
+        CollectEpisodeErrorV1::EncoderRefusal(refusal) => {
+            let listed = refusal.eligible && voids.lists_kind_v1(&refusal.kind);
+            (listed, FatalRefusal)
+        }
+        // Another cause has stopped the batch.
+        CollectEpisodeErrorV1::Other(text) if text == CANCELLED => return None,
+        CollectEpisodeErrorV1::Other(_) => (false, OtherFatal),
+    };
+    let reason = match (allows_retry, last) {
+        (true, false) => return None,
+        (true, true) => RetryExhausted,
+        (false, _) => otherwise,
+    };
+    Some(SlotFailureV1 {
+        reason,
+        text: error.to_string(),
+    })
 }
 
 /// Lets the judge go when the workers have ended, also if the driver panics.
@@ -889,15 +1050,15 @@ impl Batch {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(super) fn reached(&self, moment: Moment<'_>) {
+        self.start.reached(moment);
+    }
+
     /// Whether the game in `slot` ends here, before its next decision.
     pub(super) fn cancels(&self, slot: usize) -> bool {
         #[cfg(test)]
-        {
-            let pause = lock(&self.start.test.before_decision).clone();
-            if let Some(pause) = pause {
-                pause(slot);
-            }
-        }
+        self.reached(Moment::Decision(slot));
         let stopping = self.stopping.load(Ordering::Acquire);
         if stopping {
             lock(&self.state).slots[slot].cancelled = true;
@@ -905,16 +1066,56 @@ impl Batch {
         stopping
     }
 
+    /// Whether another cause stands for `slot`, which has none of its own.
     pub(super) fn cancelled(&self, slot: usize) -> bool {
-        lock(&self.state).slots[slot].cancelled
+        let state = lock(&self.state);
+        let slot = &state.slots[slot];
+        slot.cancelled && !slot.failed
+    }
+
+    /// An attempt is over. Its end, a cause that follows from it and the stop
+    /// of the batch are one step: no look and no start comes between.
+    pub(super) fn over(&self, attempt: ActiveAttempt) {
+        let mut state = lock(&self.state);
+        let (slot, failure) = attempt.end();
+        if let Some(failure) = failure {
+            self.register(&mut state, Some(slot), &failure);
+        }
+        #[cfg(test)]
+        {
+            drop(state);
+            self.reached(Moment::Over(slot));
+        }
+    }
+
+    /// Keeps a cause and stops the batch. No file has it yet. A slot has one
+    /// cause, and so has everything outside the slots: a later error adds its
+    /// text, and its reason counts, as in the collector's own stop record.
+    fn register(&self, state: &mut State, slot: Option<usize>, failure: &SlotFailureV1) {
+        match state.causes.iter_mut().find(|cause| cause.slot == slot) {
+            None => state.causes.push(Cause {
+                slot,
+                reason: failure.reason,
+                text: failure.text.clone(),
+                file: None,
+            }),
+            Some(cause) => {
+                cause.reason = failure.reason;
+                if failure.text.contains(&cause.text) {
+                    cause.text.clone_from(&failure.text);
+                } else if !cause.text.contains(&failure.text) {
+                    cause.text = format!("{}; {}", cause.text, failure.text);
+                }
+            }
+        }
+        if let Some(slot) = slot {
+            state.slots[slot].failed = true;
+        }
+        self.stop_locked(state);
     }
 
     /// From now on no game and no attempt starts, and every running game ends
     /// before its next decision.
-    pub(super) fn stop(&self) {
-        self.stop_locked(&mut lock(&self.state));
-    }
-
     fn stop_locked(&self, state: &mut State) {
         if state.stopped_at.is_none() {
             state.stopped_at = Some(self.start.now());
@@ -929,15 +1130,16 @@ impl Batch {
         self.stop_locked(&mut state);
     }
 
-    /// The attempts in `slot` are over. Without a completed game nothing else
-    /// may start, so this comes before the worker prepares anything new.
+    /// The attempts in `slot` are over. A failure can also come from outside
+    /// a game, so this is before the worker prepares anything new.
     pub(super) fn played(&self, slot: usize, result: &Result<ExpandedTrajectoryV1, SlotFailureV1>) {
+        let mut state = lock(&self.state);
         match result {
             Ok(game) => {
-                let decisions = game.terminal.physical_decision_count;
-                lock(&self.state).slots[slot].decisions = Some(decisions);
+                state.slots[slot].decisions = Some(game.terminal.physical_decision_count);
             }
-            Err(_) => self.stop(),
+            Err(failure) if failure.text == CANCELLED => {}
+            Err(failure) => self.register(&mut state, Some(slot), failure),
         }
     }
 
@@ -945,10 +1147,10 @@ impl Batch {
         lock(&self.state).slots[slot].published = Some(sha256.to_owned());
     }
 
-    /// The game that a read plays in `slot` is over. It ends here, and its file
-    /// is synced under the lock that the judge needs too: a gap file shows it
-    /// either still running or with its result. `result` has the game's own
-    /// count of `physical_decisions`. A failure stops the batch.
+    /// The game that a read plays in `slot` is over, and ends here. Its file is
+    /// synced under the lock that the judge needs too, so a gap file shows the
+    /// game either still running or with its result. `result` has the game's
+    /// own count of `physical_decisions`. A failure is a cause, as in `fatal`.
     pub(super) fn keep_result(
         &self,
         slot: usize,
@@ -958,10 +1160,13 @@ impl Batch {
         result: &Value,
     ) -> Result<(), String> {
         let mut state = lock(&self.state);
-        if failure.is_some() {
-            self.stop_locked(&mut state);
-        }
         game.end_as(end);
+        if let Some(failure) = failure {
+            self.register(&mut state, Some(slot), failure);
+            drop(state);
+            self.keep(Some(slot), json!({"result": result}));
+            return Err(failure.text.clone());
+        }
         let (now, samples) = m3_progress_v1::look(&state.slots[slot].attempts, || self.start.now());
         let attempts: Vec<_> = state.slots[slot]
             .attempts
@@ -969,45 +1174,33 @@ impl Batch {
             .zip(&samples)
             .map(|(attempt, sample)| self.game(now, attempt, sample))
             .collect();
-        let kind = if failure.is_some() { "fatal" } else { "game" };
-        let mut document = self.slot_document(kind, slot, &attempts);
-        document["result"] = result.clone();
-        if let Some(failure) = failure {
-            document["phase"] = json!(self.phase());
-            document["reason"] = json!(failure.reason);
-            document["error"] = json!(failure.text);
-        }
-        let name = format!("{kind}-{}-{slot}.json", self.update);
-        let kept = self.start.publish(&name, &document);
-        let over = &mut state.slots[slot];
-        over.failed = failure.is_some();
-        match kept {
-            Ok(_) if over.failed => self.on_file(&mut state, name, &document),
+        let scheduled = &self.schedule[slot];
+        let mut document = self.document("game");
+        let members = json!({
+            "slot": slot,
+            "pair_index": slot / 2,
+            "episode_id": scheduled.episode_id,
+            "scheduled_seed": scheduled.seed,
+            "learner_seat": scheduled.learner_seat,
+            "attempts": attempts,
+            "result": result,
+        });
+        add(&mut document, members);
+        let name = format!("game-{}-{slot}.json", self.update);
+        match self.start.publish(&name, &document) {
             Ok(sha256) => {
+                let over = &mut state.slots[slot];
                 over.decisions = result["physical_decisions"].as_u64();
                 over.published = Some(sha256);
                 over.halted = end == End::NonNatural;
+                Ok(())
             }
             Err(error) => {
                 state.faults.push(error.clone());
                 self.stop_locked(&mut state);
-                return Err(error);
+                Err(error)
             }
         }
-        failure.map_or(Ok(()), |failure| Err(failure.text.clone()))
-    }
-
-    /// The head of a file about one slot.
-    fn slot_document(&self, kind: &str, slot: usize, attempts: &[Value]) -> Value {
-        let scheduled = &self.schedule[slot];
-        let mut document = self.document(kind);
-        document["slot"] = json!(slot);
-        document["pair_index"] = json!(slot / 2);
-        document["episode_id"] = json!(scheduled.episode_id);
-        document["scheduled_seed"] = json!(scheduled.seed);
-        document["learner_seat"] = json!(scheduled.learner_seat);
-        document["attempts"] = json!(attempts);
-        document
     }
 
     /// `slot` failed for good. Its file is synced when this returns.
@@ -1018,60 +1211,84 @@ impl Batch {
         non_natural: &[NonNaturalLedgerEntryV1],
         voids: &[EncoderRefusalVoidEntryV1],
     ) {
-        self.stop();
-        let attempts: Vec<Value> = {
-            let mut state = lock(&self.state);
-            if std::mem::replace(&mut state.slots[slot].failed, true) {
-                return;
-            }
-            let (now, games) = self.look(&state);
-            games
-                .iter()
-                .filter(|(attempt, _)| attempt.game.slot == slot)
-                .map(|(attempt, sample)| self.game(now, attempt, sample))
-                .collect()
+        self.register(&mut lock(&self.state), Some(slot), failure);
+        let halts: Vec<_> = non_natural.iter().filter(|row| row.slot == slot).collect();
+        let refusals: Vec<_> = voids.iter().filter(|row| row.slot == slot).collect();
+        let rows = json!({"non_natural": halts, "encoder_refusals": refusals});
+        self.keep(Some(slot), rows);
+    }
+
+    /// The collector stops for something outside the slots: a cap, or an error
+    /// of its scheduler. Its own stop record comes next.
+    pub(super) fn stopped(&self, reason: CollectionStopReasonV1, text: &str) {
+        let failure = SlotFailureV1 {
+            reason,
+            text: text.into(),
         };
-        let failed = attempts.iter().filter(|game| game["end"] != "natural");
-        let mut document = self.slot_document("fatal", slot, &attempts);
-        document["phase"] = json!(self.phase());
-        document["reason"] = json!(failure.reason);
-        document["error"] = json!(failure.text);
-        document["failed_attempts"] = json!(failed.count());
-        let rows: Vec<_> = non_natural.iter().filter(|row| row.slot == slot).collect();
-        document["non_natural"] = json!(rows);
-        let rows: Vec<_> = voids.iter().filter(|row| row.slot == slot).collect();
-        document["encoder_refusals"] = json!(rows);
-        self.keep_fatal(format!("fatal-{}-{slot}.json", self.update), &document);
+        self.register(&mut lock(&self.state), None, &failure);
     }
 
-    /// An error that ends the batch and belongs to no slot.
-    fn fatal_outside_a_slot(&self, error: &str) {
-        self.stop();
-        let mut document = self.document("fatal");
-        document["phase"] = json!(self.phase());
-        document["slot"] = Value::Null;
-        document["reason"] = json!(CollectionStopReasonV1::OtherFatal);
-        document["error"] = json!(error);
-        self.keep_fatal(format!("fatal-{}.json", self.update), &document);
-    }
-
-    fn keep_fatal(&self, name: String, document: &Value) {
-        let written = self.start.publish(&name, document);
+    /// The batch failed with `error`. Every worker has ended, but the judge
+    /// has not, so that a gap in its last look can't hide this either.
+    fn not_collected(&self, error: &str) {
         let mut state = lock(&self.state);
-        match written {
-            Ok(_) => self.on_file(&mut state, name, document),
-            Err(error) => state.faults.push(error),
+        if state.ended || !state.faults.is_empty() {
+            return;
+        }
+        let told = |cause: &Cause| {
+            // A read's scheduler puts its worker and the slot before the text.
+            cause.text.contains(error) || (self.is_panel() && error.ends_with(&cause.text))
+        };
+        let mut causes = state.causes.iter_mut();
+        match causes.find(|cause| told(cause)) {
+            // The same error comes back once the collector's stop record is
+            // written. It alone holds a cause outside the slots.
+            Some(cause) if cause.slot.is_none() => {
+                cause
+                    .file
+                    .get_or_insert_with(|| COLLECTION_STOP_FILE_V1.into());
+            }
+            Some(_) => {}
+            None => {
+                let failure = SlotFailureV1 {
+                    reason: CollectionStopReasonV1::OtherFatal,
+                    text: error.into(),
+                };
+                self.register(&mut state, None, &failure);
+            }
         }
     }
 
-    /// The fatal outcome in `document` is synced as `name`.
-    fn on_file(&self, state: &mut State, name: String, document: &Value) {
+    /// Writes the file of a cause that has none yet. The lock is free
+    /// meanwhile, so the judge never waits for this.
+    fn keep(&self, slot: Option<usize>, rows: Value) {
+        let mut document = self.document("fatal");
+        document["phase"] = json!(self.phase());
+        {
+            let state = lock(&self.state);
+            let mut causes = state.causes.iter();
+            let Some(cause) = causes.find(|cause| cause.slot == slot && cause.file.is_none())
+            else {
+                return;
+            };
+            let (now, games) = self.look(&state);
+            add(&mut document, self.cause(now, &games, cause));
+        }
+        add(&mut document, rows);
+        let name = match slot {
+            Some(slot) => format!("fatal-{}-{slot}.json", self.update),
+            None => format!("fatal-{}.json", self.update),
+        };
+        let written = self.start.publish(&name, &document);
+        let mut state = lock(&self.state);
+        if let Err(error) = written {
+            state.faults.push(error);
+            return;
+        }
         self.start.recorded.store(true, Ordering::Release);
-        state.fatal.push(json!({
-            "file": name,
-            "slot": document["slot"],
-            "reason": document["reason"],
-        }));
+        if let Some(cause) = state.causes.iter_mut().find(|cause| cause.slot == slot) {
+            cause.file = Some(name);
+        }
     }
 }
 
@@ -1099,6 +1316,9 @@ impl Batch {
             }
             COLLECTING.set(Some(Arc::clone(self)));
             let result = collect();
+            if let Err(error) = &result {
+                self.not_collected(error);
+            }
             drop(closer);
             result
         })
@@ -1107,39 +1327,25 @@ impl Batch {
     /// Looks at all games together, once a second and once more after every
     /// worker has ended.
     fn judge(&self) {
+        let mut state = lock(&self.state);
         loop {
-            let state = lock(&self.state);
-            let closed = state.closed;
-            let stopped_at = state.stopped_at;
-            let faulty = !state.faults.is_empty();
-            let recorded = faulty || !state.fatal.is_empty();
             let (now, games) = self.look(&state);
-            if let Some(deciding) = deciding_game(&games) {
-                // Under the lock, so that nothing ends after this look.
-                return self.end_with_gap(&state, now, &games, deciding);
+            let deciding = deciding_game(&games);
+            let overdue = state
+                .stopped_at
+                .is_some_and(|at| now.saturating_duration_since(at) >= STOP_GRACE);
+            let open = overdue && games.iter().any(|(_, sample)| playing(sample));
+            if deciding.is_some() || open {
+                return self.end_early(state, now, &games, deciding);
             }
-            drop(state);
-            let open: Vec<usize> = games
-                .iter()
-                .filter(|(_, sample)| sample.end.is_none())
-                .map(|(attempt, _)| attempt.game.slot)
-                .collect();
-            let overdue =
-                stopped_at.is_some_and(|at| now.saturating_duration_since(at) >= STOP_GRACE);
-            if overdue && recorded && !open.is_empty() {
-                let code = if faulty { FAULT_EXIT } else { STUCK_EXIT };
-                let seconds = STOP_GRACE.as_secs();
-                let reason =
-                    format!("slots {open:?} did not end within {seconds} s after the stop");
-                return self.start.end(code, &reason);
-            }
-            if closed {
+            if state.closed {
                 return;
             }
-            let state = lock(&self.state);
-            if !state.closed {
-                drop(self.changed.wait_timeout(state, LOOK_INTERVAL));
-            }
+            state = self
+                .changed
+                .wait_timeout(state, LOOK_INTERVAL)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
 
@@ -1155,29 +1361,42 @@ impl Batch {
         (now, attempts.into_iter().zip(samples).collect())
     }
 
-    fn end_with_gap(
+    /// A gap has come, or a game is still open 30 s after the stop. Ends the
+    /// process with everything that this look shows. The lock stays taken, so
+    /// nothing starts, ends or fails between the look and the end.
+    fn end_early(
         &self,
-        state: &State,
+        mut state: MutexGuard<'_, State>,
         now: Instant,
         games: &[(Arc<Attempt>, Sample)],
-        deciding: usize,
+        deciding: Option<usize>,
     ) {
-        let (attempt, sample) = &games[deciding];
-        let mut document = self.document("gap");
+        self.stop_locked(&mut state);
+        let open: Vec<usize> = games
+            .iter()
+            .filter(|(_, sample)| playing(sample))
+            .map(|(attempt, _)| attempt.game.slot)
+            .collect();
+        let kind = if deciding.is_some() { "gap" } else { "stuck" };
+        let mut document = self.document(kind);
         document["look_ns"] = json!(self.start.nanos(now));
-        document["deciding"] = self.game(now, attempt, sample);
+        document["stopped_ns"] = json!(state.stopped_at.map(|at| self.start.nanos(at)));
+        document["deciding"] = json!(deciding.map(|index| {
+            let (attempt, sample) = &games[index];
+            self.game(now, attempt, sample)
+        }));
         document["others"] = games
             .iter()
             .enumerate()
             .filter(|(index, (_, sample))| {
-                // Also halts and refusals: their own file can still be missing.
-                *index != deciding
+                // Also halts and refusals, whether or not they are a cause.
+                Some(*index) != deciding
                     && (sample.end != Some(End::Natural) || sample.first_expiry.is_some())
             })
             .map(|(_, (attempt, sample))| self.game(now, attempt, sample))
             .collect();
-        // A repeat must never hide one of these.
-        document["fatal"] = json!(state.fatal);
+        document["open_slots"] = json!(open);
+        document["causes"] = self.causes(&state, now, games);
         document["faults"] = json!(state.faults);
         if self.is_panel() {
             let results = state.slots.iter().enumerate();
@@ -1188,16 +1407,40 @@ impl Batch {
                 })
                 .collect();
         }
-        let (slot, number) = (attempt.game.slot, attempt.attempt);
-        let name = format!("gap-{}.json", self.update);
-        match self.start.publish(&name, &document) {
-            Ok(_) => self.start.end(
-                GAP_EXIT,
-                &format!("slot {slot}, attempt {number}: no decision for {WATCHDOG_SECONDS} s"),
+        let code = if !state.faults.is_empty() {
+            FAULT_EXIT
+        } else if !state.causes.is_empty() {
+            CAUSE_EXIT
+        } else {
+            GAP_EXIT
+        };
+        let mut reason = match deciding.map(|index| &games[index].0) {
+            Some(game) => format!(
+                "slot {}, attempt {}: no decision for {WATCHDOG_SECONDS} s",
+                game.game.slot, game.attempt
             ),
-            Err(error) => self.start.end(FAULT_EXIT, &error),
+            None => format!(
+                "slots {open:?} did not end within {} s after the stop",
+                STOP_GRACE.as_secs()
+            ),
+        };
+        let causes = state.causes.iter().map(|cause| &cause.text);
+        for text in causes.chain(&state.faults) {
+            reason.push_str("; ");
+            reason.push_str(text);
+        }
+        let name = format!("{kind}-{}.json", self.update);
+        match self.start.publish(&name, &document) {
+            Ok(_) => self.start.end(code, &reason),
+            Err(error) => self.start.end(FAULT_EXIT, &format!("{error}; {reason}")),
         }
     }
+}
+
+/// Whether the game itself still goes on. The collector's check of a finished
+/// one is no reason to end the process.
+fn playing(sample: &Sample) -> bool {
+    sample.end.is_none() && sample.terminal_at.is_none()
 }
 
 /// The game whose gap decides: the earliest deadline, then the lowest slot. A
@@ -1224,11 +1467,8 @@ impl Batch {
         result: Result<Option<&Value>, &str>,
         output: Option<&Path>,
     ) -> Result<(), String> {
-        if let Err(error) = result {
-            if !self.failure_on_file(output) {
-                self.fatal_outside_a_slot(error);
-            }
-        }
+        // Only an error outside the slots can be without its file until now.
+        self.keep(None, json!({}));
         let mut document = self.document("final");
         document["outcome"] = json!(match result {
             Ok(Some(_)) => "collected",
@@ -1239,6 +1479,12 @@ impl Batch {
         let mut state = lock(&self.state);
         if state.starts.try_recv().is_ok() {
             state.faults.push("a start was not registered".into());
+        }
+        if !state.causes.is_empty() {
+            self.start.recorded.store(true, Ordering::Release);
+        }
+        if state.causes.iter().any(|cause| cause.file.is_none()) {
+            state.faults.push("a cause has no file of its own".into());
         }
         if result.is_ok() {
             if state.stopped_at.is_some() {
@@ -1291,7 +1537,7 @@ impl Batch {
             }
         }
         document["slots"] = json!(slots);
-        document["fatal"] = json!(state.fatal);
+        document["causes"] = self.causes(&state, now, &games);
         document["faults"] = json!(state.faults);
         let name = format!("final-{}.json", self.update);
         if let Err(error) = self.start.publish(&name, &document) {
@@ -1304,18 +1550,6 @@ impl Batch {
         drop(state);
         self.start.end(FAULT_EXIT, &faults);
         Err(format!("supervision fault: {faults}"))
-    }
-
-    /// Whether a slot's file, a fault or the collector's own stop record
-    /// already names the reason of a failed batch.
-    fn failure_on_file(&self, output: Option<&Path>) -> bool {
-        let state = lock(&self.state);
-        let stop_record =
-            output.is_some_and(|output| output.join(COLLECTION_STOP_FILE_V1).is_file());
-        if stop_record {
-            self.start.recorded.store(true, Ordering::Release);
-        }
-        stop_record || !state.fatal.is_empty() || !state.faults.is_empty()
     }
 
     fn document(&self, kind: &str) -> Value {
@@ -1351,9 +1585,9 @@ impl Batch {
         let over = state.slots.iter().filter(|slot| slot.published.is_some());
         document["finished_slots"] = json!(over.count());
         document["stopping"] = json!(state.stopped_at.is_some());
-        document["fatal"] = json!(state.fatal);
         document["faults"] = json!(state.faults);
         let (now, games) = self.look(&state);
+        document["causes"] = self.causes(&state, now, &games);
         drop(state);
         // A read has too many finished games to show them every second.
         document["games"] = games
@@ -1363,11 +1597,47 @@ impl Batch {
             .collect();
     }
 
+    /// Every cause so far. `file` is null as long as no synced file holds it.
+    fn causes(&self, state: &State, now: Instant, games: &[(Arc<Attempt>, Sample)]) -> Value {
+        let shown = state.causes.iter().map(|cause| {
+            let mut shown = self.cause(now, games, cause);
+            shown["file"] = json!(cause.file);
+            shown
+        });
+        shown.collect()
+    }
+
+    /// One cause with all attempts of its slot, in the same form in every file.
+    fn cause(&self, now: Instant, games: &[(Arc<Attempt>, Sample)], cause: &Cause) -> Value {
+        let attempts: Vec<_> = games
+            .iter()
+            .filter(|(attempt, _)| Some(attempt.game.slot) == cause.slot)
+            .collect();
+        let failed = attempts.iter().filter(|(_, sample)| {
+            !matches!(sample.end, None | Some(End::Natural | End::Cancelled))
+        });
+        let scheduled = cause.slot.map(|slot| &self.schedule[slot]);
+        json!({
+            "slot": cause.slot,
+            "pair_index": cause.slot.map(|slot| slot / 2),
+            "episode_id": scheduled.map(|game| &game.episode_id),
+            "scheduled_seed": scheduled.map(|game| game.seed),
+            "learner_seat": scheduled.map(|game| game.learner_seat),
+            "reason": cause.reason,
+            "error": cause.text,
+            "failed_attempts": failed.count(),
+            "attempts": attempts
+                .iter()
+                .map(|(attempt, sample)| self.game(now, attempt, sample))
+                .collect::<Vec<_>>(),
+        })
+    }
+
     /// One attempt, in the same form in every file.
     fn game(&self, now: Instant, attempt: &Attempt, sample: &Sample) -> Value {
         let nanos = |at| self.start.nanos(at);
         let game = &attempt.game;
-        let playing = sample.end.is_none() && sample.terminal_at.is_none();
+        let playing = playing(sample);
         let idle = now.saturating_duration_since(sample.last_progress);
         let mut shown = json!({
             "pair_index": game.pair_index,
