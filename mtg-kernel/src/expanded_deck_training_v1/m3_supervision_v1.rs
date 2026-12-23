@@ -41,19 +41,20 @@
 //! cause. The files after the first one are called `fatal-U-S.2.json` and so on.
 //!
 //! After a gap the trainer can't end as usual, so the judge ends the process.
-//! It waits until every worker has put on file what it has in hand, and it
-//! gives them 30 s from the stop. That is a time to wait and no date for
-//! evidence: what is on file when the judge looks counts, also if it came
-//! later. A game that is still open holds no outcome and stays open in
-//! `final`. After any other stop the judge ends the process only if a game is
-//! still open after 30 s. Its codes are:
+//! It waits until every slot is done, and it gives the workers 30 s from the
+//! stop. That is a time to wait and no date for evidence: a slot that is done
+//! when the judge looks counts, also if it came later. A slot is done once its
+//! worker has let go of it, with everything about it on file. Until then it is
+//! pending, even if its result is on file already. A game that is still open
+//! holds no outcome and stays open in `final`. After any other stop the judge
+//! ends the process only if a game is still open after 30 s. Its codes are:
 //!
 //! - 75: a gap, and nothing else was wrong. Every outcome of the batch is in
 //!   `final`. Only this can lead to a repeat;
 //! - 76: there is a cause, and because of a gap or an open game the trainer
 //!   can't end as usual;
 //! - 77: a fault. Evidence can't be written or is incomplete: a game was over,
-//!   and its outcome was not on file when the judge looked after the 30 s.
+//!   and its slot was still pending when the judge looked after the 30 s.
 //!   This is also the code without a gap or an open game, and no update is
 //!   published.
 //!
@@ -1419,7 +1420,7 @@ impl Batch {
                 Place::Done => {}
                 Place::Open => open.push(slot),
                 Place::Pending => state.faults.push(format!(
-                    "slot {slot}: its outcome was not on file {} s after the stop",
+                    "slot {slot}: its worker had not finished with it {} s after the stop",
                     STOP_GRACE.as_secs()
                 )),
             }

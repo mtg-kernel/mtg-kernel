@@ -1051,7 +1051,7 @@ fn a_slow_check_of_a_finished_game_is_no_open_game() {
             let last = table.file("final-37.json");
             let expected = ["failed", "pending", "open", "not_started"];
             assert_eq!(outcomes(&last), expected);
-            let fault = "slot 1: its outcome was not on file 30 s after the stop";
+            let fault = "slot 1: its worker had not finished with it 30 s after the stop";
             assert_eq!(last["faults"], json!([fault]));
         } else {
             assert_eq!(table.look(5_000.0), None);
@@ -1956,12 +1956,13 @@ fn a_fatal_slot_stops_the_batch_while_another_game_stands_still() {
 }
 
 /// Slot 0's third refusal is there, so that game is over. Its worker is held as
-/// soon as it has made `recorded` records. Slot 1's worker is ready for slot 2
-/// and has to wait for what follows.
+/// soon as it has made `recorded` records. Slot 1's worker asks for slot 2 only
+/// after that, and it has to wait for what follows.
 fn no_game_starts_after_a_refusal(label: &str, first_seed: u64, recorded: usize) {
     let games = Games::new(label, first_seed, 4);
     games.refuse_slot_0(3);
     let (gate, held, release) = Gate::new();
+    let over = AtomicBool::new(false);
     let (tell, next) = mpsc::channel();
     let current = Arc::clone(&games.supervision.current);
     games
@@ -1971,10 +1972,15 @@ fn no_game_starts_after_a_refusal(label: &str, first_seed: u64, recorded: usize)
                 let batch = lock(&current).batch.clone().unwrap();
                 let attempts = lock(&batch.state).slots[0].attempts.len();
                 if attempts == 3 && RECORDED_FOR_TEST_V1.get() == recorded {
+                    over.store(true, Ordering::SeqCst);
                     gate.wait();
                 }
             }
-            Moment::Start(2) => drop(tell.send(())),
+            Moment::Start(2) => {
+                // Before that, slot 2 could start rightly.
+                wait_until("slot 0's last game is over", || over.load(Ordering::SeqCst));
+                drop(tell.send(()));
+            }
             _ => {}
         });
     games.answer("play");
