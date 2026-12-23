@@ -406,10 +406,21 @@ pub fn play_part_v1(
         identity,
     };
     let progress = WorkerProgress::new(part.first_key);
-    with_heartbeat(progress_path, &progress, HEARTBEAT_INTERVAL, || {
+    let proof = evidence
+        .as_ref()
+        .map(|e| {
+            worker_proof::Run::create(
+                progress_path,
+                &e.part_sha256,
+                part.first_key..part.first_key + part.episodes.len() as u64,
+            )
+        })
+        .transpose()?;
+    let play = || {
         for (offset, episode) in part.episodes.iter().enumerate() {
             let key = part.first_key + offset as u64;
             progress.begin(key);
+            let mut active = proof.as_ref().map(|run| run.begin(key)).transpose()?;
             let mut row = json!({"event": "start", "key": key, "id": episode.id});
             if let Some(evidence) = &evidence {
                 row["schema"] = json!("cube-t13-row/v2");
@@ -424,28 +435,50 @@ pub fn play_part_v1(
                 row["learner_seat"] = json!(episode.learner_seat);
                 row["starting_player"] = json!(episode.starting_player);
             }
-            write_row(&mut journal, &row)?;
-            if let Some(dir) = &record_dir {
-                crate::flat_policy_v6::recorder_v1::begin_episode_v1(
-                    dir,
-                    &format!("{arm}-{key:05}-{}", episode.id),
-                    crate::flat_policy_v6::recorder_v1::SESSION_T13_V1,
-                )?;
-            }
-            let played = collect_episode_hooked_with_options_v1(
-                &mut policy,
-                &learner,
-                None,
-                episode,
-                None,
-                CollectionEpisodeOptionsV1 {
-                    typed_refusals: true,
-                    progress: Some(progress.decision_counter()),
-                    ..Default::default()
-                },
-            );
-            let (_, decisions) = progress.sample();
-            let (status, outcome) = match played {
+            let played = write_row(&mut journal, &row).and_then(|()| {
+                if let Some(dir) = &record_dir {
+                    crate::flat_policy_v6::recorder_v1::begin_episode_v1(
+                        dir,
+                        &format!("{arm}-{key:05}-{}", episode.id),
+                        crate::flat_policy_v6::recorder_v1::SESSION_T13_V1,
+                    )?;
+                }
+                let mut notify = |n| {
+                    if let Some(active) = &mut active {
+                        active.accepted(n);
+                    }
+                };
+                Ok(collect_episode_hooked_with_options_v1(
+                    &mut policy,
+                    &learner,
+                    None,
+                    episode,
+                    None,
+                    CollectionEpisodeOptionsV1 {
+                        typed_refusals: true,
+                        progress: Some(progress.decision_counter()),
+                        accepted_policy_step: if proof.is_some() {
+                            Some(&mut notify)
+                        } else {
+                            None
+                        },
+                        ..Default::default()
+                    },
+                ))
+            });
+            // Reconcile after the final successful action, even on a typed
+            // stop or a zero-step game. Defer propagation until the original
+            // journal and B21 paths have recorded this outcome.
+            let counted = progress.sample();
+            let decisions = counted.1;
+            let seal = match (&proof, active) {
+                (Some(run), Some(active)) => run.finish(active, counted),
+                (None, None) => Ok(()),
+                _ => Err(format!("T13 key {key}: proof handle lost")),
+            };
+            // A start-row or recorder error still closes the timing interval
+            // at zero. It remains fatal and cannot create a result row.
+            let (status, outcome) = match played? {
                 Ok(game) => ("natural", json!(game.terminal)),
                 Err(error) => failure_outcome(error),
             };
@@ -471,8 +504,12 @@ pub fn play_part_v1(
                 return Err(format!("T13 key {key}: B21 record: {error}"));
             }
             check_result(key, &row)?;
+            seal?;
         }
         Ok(())
+    };
+    with_heartbeat(progress_path, &progress, HEARTBEAT_INTERVAL, || {
+        worker_proof::with_inspector(proof.as_ref(), &progress, play)
     })
 }
 
@@ -516,6 +553,9 @@ fn write_row(journal: &mut impl Write, row: &serde_json::Value) -> Result<(), St
         .and_then(|()| journal.flush())
         .map_err(err)
 }
+
+mod decision_progress;
+pub mod worker_proof;
 
 #[cfg(test)]
 mod hand_tests;

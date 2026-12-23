@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
+#[path = "cube_t13_panel_v1/proof.rs"]
+mod proof;
+
 const WATCHDOG: Duration = Duration::from_secs(600);
 const POLL: Duration = Duration::from_millis(250);
 const REQUEST_LIMIT: u64 = 16 * 1024 * 1024;
@@ -53,8 +56,12 @@ fn read_request(path: &Path) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
+fn progress_path(dir: &Path, index: usize) -> PathBuf {
+    dir.join(format!("worker-{index:03}.progress"))
+}
+
 fn start_worker(part: PinnedPart, dir: &Path, index: usize) -> Result<Worker, String> {
-    let progress = dir.join(format!("worker-{index:03}.progress"));
+    let progress = progress_path(dir, index);
     let journal = dir.join(format!("worker-{index:03}.jsonl"));
     let stderr = dir.join(format!("worker-{index:03}.stderr.log"));
     let process = Command::new(std::env::current_exe().map_err(|e| e.to_string())?)
@@ -92,7 +99,13 @@ fn supervise(plan: &Path, out: &Path) -> Result<(), String> {
     if parts.is_empty() || parts.len() > 32 {
         return Err("T13 requires between 1 and 32 worker parts".into());
     }
+    // Bind all requests before creating the output or launching any child.
+    // Missing v2 evidence must never select the legacy heartbeat path.
+    let expected = proof::preflight(&parts)?;
     fs::create_dir(out).map_err(|e| e.to_string())?;
+    if let Some(expected) = expected {
+        return proof::supervise(parts, expected, out);
+    }
     let mut workers = parts
         .into_iter()
         .enumerate()
