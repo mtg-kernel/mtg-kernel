@@ -26,9 +26,9 @@ use super::encoder_refusal_voids_v1::{
     panic_if_injected_v1, panic_message_v1, CollectionStopReasonV1, SlotFailureV1,
 };
 use super::m3_halt_charge_v1::LastActionV1;
-use super::m3_progress_v1::{self, End, Observer};
+use super::m3_progress_v1::{self, typed_failure, End, Observer};
 use super::m3_supervision_v1::{
-    check_schedule_v1, read_input, SupervisionV1, WATCHDOG, WATCHDOG_SECONDS,
+    check_schedule_v1, read_input, SupervisionV1, CANCELLED, WATCHDOG, WATCHDOG_SECONDS,
 };
 use super::phase1_parallel_collection::{ordered_parallel_jobs_v1, validate_collection_workers_v1};
 use super::{
@@ -397,11 +397,9 @@ impl Read {
             policy_seeds: game.policy_seeds,
             max_decisions: self.max_decisions,
             start: Value::Null,
-            decisions: [0; 2],
-            policy_steps: 0,
-            physical_decisions: 0,
+            counts: Counts::default(),
+            submitted: None,
             capped: false,
-            actions: Sha256::new(),
         };
         let last_action = Cell::new(None);
         let uniform_chair = opponent.is_none().then_some(1 - episode.learner_seat);
@@ -424,22 +422,31 @@ impl Read {
                 },
             )
         }));
-        if batch.cancelled(slot) {
-            active.end_as(End::Cancelled);
-            return Ok(());
-        }
-
-        let terminal = match &played {
-            Ok(Ok(trajectory)) => Some(&trajectory.terminal),
-            Ok(Err(CollectEpisodeErrorV1::NonNatural(terminal))) => Some(&**terminal),
-            _ => None,
+        let (terminal, typed) = match &played {
+            Ok(Ok(trajectory)) => (Some(&trajectory.terminal), None),
+            Ok(Err(error)) => {
+                let terminal = match error {
+                    CollectEpisodeErrorV1::NonNatural(terminal) => Some(&**terminal),
+                    _ => None,
+                };
+                (terminal, Some(typed_failure(error)))
+            }
+            Err(_) => (None, None),
         };
         // The game's own words against what the player read and counted.
+        let counts = &account.counts;
         let consistent = account.start == game.start
             && terminal.is_none_or(|terminal| {
-                terminal.policy_step_count == account.policy_steps
-                    && terminal.physical_decision_count == account.physical_decisions
+                terminal.policy_step_count == counts.policy_steps
+                    && terminal.physical_decision_count == counts.physical_decisions
             });
+        // From here on nothing starts until the batch knows how this one ended,
+        // unless it is a natural end in good order.
+        active.returned(consistent && matches!(played, Ok(Ok(_))));
+        if matches!(&played, Ok(Err(CollectEpisodeErrorV1::Other(text))) if text == CANCELLED) {
+            active.classify(End::Cancelled, None, None);
+            return Ok(());
+        }
         let mut result = json!({
             "focal_seat": episode.learner_seat,
             "policy_seeds": game.policy_seeds,
@@ -447,11 +454,11 @@ impl Read {
             "terminal": terminal,
             "winner": null,
             "last_action": LastActionV1::of(last_action.get()),
-            "driver_decisions": account.decisions.iter().sum::<u64>(),
-            "driver_decisions_by_seat": account.decisions,
-            "policy_steps": account.policy_steps,
-            "physical_decisions": account.physical_decisions,
-            "actions_sha256": hex(&account.actions.finalize()),
+            "driver_decisions": counts.decisions.iter().sum::<u64>(),
+            "driver_decisions_by_seat": counts.decisions,
+            "policy_steps": counts.policy_steps,
+            "physical_decisions": counts.physical_decisions,
+            "actions_sha256": hex(&counts.actions.clone().finalize()),
         });
         let failed = |reason, text| Some(SlotFailureV1 { reason, text });
         let (mut end, code, mut failure) = match played {
@@ -487,7 +494,10 @@ impl Read {
                 "the game's start or counts differ from its result".into(),
             );
         }
-        batch.keep_result(slot, active, end, failure.as_ref(), &result)
+        let told = failure.as_ref();
+        let typed = typed.or_else(|| told.map(|failure| json!({"error": failure.text})));
+        active.classify(end, typed, failure);
+        batch.keep_result(active, &result)
     }
 }
 
@@ -495,23 +505,31 @@ impl Read {
 fn load(export: &D9ExportV1, head: &Value, row: &Value) -> Result<Model, String> {
     let (pin, behavior, policy) = M2FastSessionCollectorV1::load_v1(export)?.into_parts_v1()?;
     let descriptor = &behavior.identity.feature_descriptor_sha256;
-    check_model(&pin, descriptor, &head["runtime"], row)?;
+    // D9 has compared this with the checkpoint.
+    let has_table = export.card_semantics.is_some();
+    check_model(&pin, descriptor, has_table, &head["runtime"], row)?;
     Ok(Model { policy, behavior })
 }
 
 fn check_model(
     pin: &PilotPin,
     descriptor: &str,
+    has_table: bool,
     runtime: &Value,
     row: &Value,
 ) -> Result<(), String> {
     let pins = &runtime["pins"];
     // Without the card table, D9's pin holds the feature descriptor instead.
-    let table = match runtime["arm"].as_str() {
-        Some("E") => &pins["table"],
-        Some("ID") => &pins["descriptor"],
+    // The digests alone therefore can't tell the arms apart.
+    let (needs_table, table) = match runtime["arm"].as_str() {
+        Some("E") => (true, &pins["table"]),
+        Some("ID") => (false, &pins["descriptor"]),
         _ => return Err("the request names an unknown arm".into()),
     };
+    ensure(
+        has_table == needs_table,
+        "arm E needs a checkpoint with the card table, and arm ID one without",
+    )?;
     for (what, loaded, asked) in [
         (
             "checkpoint",
@@ -541,13 +559,21 @@ struct Account {
     max_decisions: u64,
     /// Read from the game after its reset, `null` before.
     start: Value,
-    /// Submitted decisions of each physical seat, substeps included.
+    counts: Counts,
+    /// `counts` as they will be once the game accepts the submitted action.
+    submitted: Option<Counts>,
+    capped: bool,
+}
+
+/// The decisions that a game has accepted, substeps included.
+#[derive(Clone, Default)]
+struct Counts {
+    /// Those of each physical seat.
     decisions: [u64; 2],
     policy_steps: u64,
     physical_decisions: u64,
-    capped: bool,
-    /// Over every submitted decision: its numbers, the source card of every
-    /// action of its menu in order, and the choice.
+    /// Over each one: its numbers, the source card of every action of its menu
+    /// in order, and the choice.
     actions: Sha256,
 }
 
@@ -564,7 +590,7 @@ impl CollectionPlayHookV1 for Account {
     }
 
     fn before_decision_v1(&mut self) -> Result<(), String> {
-        self.capped = self.decisions.iter().sum::<u64>() >= self.max_decisions;
+        self.capped = self.counts.decisions.iter().sum::<u64>() >= self.max_decisions;
         ensure(!self.capped, "the driver's limit of decisions")
     }
 
@@ -575,9 +601,10 @@ impl CollectionPlayHookV1 for Account {
         selected: u32,
     ) {
         let actor = seat(d.acting_player);
-        self.decisions[usize::from(actor)] += 1;
-        self.policy_steps = d.step + 1;
-        self.physical_decisions =
+        let mut counts = self.counts.clone();
+        counts.decisions[usize::from(actor)] += 1;
+        counts.policy_steps = d.step + 1;
+        counts.physical_decisions =
             d.physical_decision_id + u64::from(d.substep_index + 1 == d.substep_count);
         let numbers = [
             d.step,
@@ -592,7 +619,14 @@ impl CollectionPlayHookV1 for Account {
             source.map_or(u64::MAX, u64::from)
         });
         for number in numbers.into_iter().chain(menu).chain([selected.into()]) {
-            self.actions.update(number.to_le_bytes());
+            counts.actions.update(number.to_le_bytes());
+        }
+        self.submitted = Some(counts);
+    }
+
+    fn accepted_v1(&mut self) {
+        if let Some(counts) = self.submitted.take() {
+            self.counts = counts;
         }
     }
 }

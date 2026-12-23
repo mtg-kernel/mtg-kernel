@@ -4257,6 +4257,10 @@ pub(crate) trait CollectionPlayHookV1 {
         d: &FastActorDecisionV1,
         selected: u32,
     );
+    /// Called once a watched game has accepted the submitted action, before it
+    /// goes on. An action that fails never gets here.
+    #[cfg(feature = "eternal-fixtures")]
+    fn accepted_v1(&mut self) {}
 }
 
 /// `typed_refusals` (T15 or T13) returns a V4
@@ -4378,12 +4382,19 @@ fn collect_episode_hooked_with_options_v1(
     let fixture = crate::spellbench_scorer_v1::fixture_transport_v1::begin_episode_v1()?;
     // T15 keeps its own copy for a subsequent typed refusal.
     let mut last_action: Option<(Option<u16>, u8)> = None;
+    // Below the rows, so that it is dropped before them.
+    #[cfg(feature = "eternal-fixtures")]
+    let leaving = physical_progress
+        .as_deref()
+        .map(m3_progress_v1::ActiveAttempt::leaving);
     loop {
         match session.current_response() {
             FastActorResponseV1::Terminal(terminal) => {
                 #[cfg(feature = "eternal-fixtures")]
-                if let Some(attempt) = physical_progress.as_deref() {
-                    attempt.game_over();
+                if let Some(leaving) = &leaving {
+                    let natural =
+                        terminal.terminal_classification == TerminalClassificationV1::Natural;
+                    leaving.game_over(natural);
                 }
                 if terminal.terminal_classification != TerminalClassificationV1::Natural {
                     return Err(CollectEpisodeErrorV1::NonNatural(Box::new(terminal)));
@@ -4422,13 +4433,26 @@ fn collect_episode_hooked_with_options_v1(
                 #[cfg(not(feature = "eternal-fixtures"))]
                 validate_trajectory_with_play_seeds_v1(&result, play_seeds)?;
                 #[cfg(feature = "eternal-fixtures")]
-                match uniform_chair {
-                    Some(chair) => cube_m3_panel_v1::check_uniform_game_v1(&result, chair, seeds)?,
-                    None => validate_trajectory_with_play_seeds_v1(&result, play_seeds)?,
+                {
+                    let checked = match uniform_chair {
+                        Some(chair) => {
+                            cube_m3_panel_v1::check_uniform_game_v1(&result, chair, seeds)
+                        }
+                        None => validate_trajectory_with_play_seeds_v1(&result, play_seeds),
+                    };
+                    if let (Err(_), Some(leaving)) = (&checked, &leaving) {
+                        // Before the rows in `result` are dropped.
+                        leaving.game_over(false);
+                    }
+                    checked?;
                 }
                 #[cfg(feature = "fixture-flat-v4-json")]
                 if let Some(fixture) = fixture {
                     fixture.finish_v1(result.decisions.len())?;
+                }
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(leaving) = leaving {
+                    leaving.naturally();
                 }
                 return Ok(result);
             }
@@ -4564,7 +4588,11 @@ fn collect_episode_hooked_with_options_v1(
                     match physical_progress.as_deref() {
                         // Its clock starts anew before the game goes on.
                         Some(attempt) => {
+                            let play = play.as_deref_mut();
                             session.step_counted_v1(d.episode_id, d.step, selected, |physical| {
+                                if let Some(play) = play {
+                                    play.accepted_v1();
+                                }
                                 attempt.after_step(initial_physical, physical)
                             })
                         }

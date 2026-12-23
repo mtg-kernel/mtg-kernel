@@ -20,7 +20,7 @@ use crate::state::SplitMix64;
 use crate::test_temp_dir_v1::TempTestDir;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{mpsc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
@@ -618,7 +618,10 @@ fn a_checkpoint_has_to_be_the_requested_one() {
         "trainer_sha256": names[2],
         "artifacts": {"checkpoint": names[0], "after_state": names[1]},
     });
-    check_model(&pin, names[3], &runtime, &row).unwrap();
+    let check = |pin: &PilotPin, has_table, runtime: &Value, row: &Value| {
+        check_model(pin, names[3], has_table, runtime, row)
+    };
+    check(&pin, true, &runtime, &row).unwrap();
     for (what, in_row, place) in [
         ("checkpoint", true, "/artifacts/checkpoint"),
         ("after-state", true, "/artifacts/after_state"),
@@ -632,16 +635,38 @@ fn a_checkpoint_has_to_be_the_requested_one() {
             let (mut runtime, mut row) = (runtime.clone(), row.clone());
             let changed = if in_row { &mut row } else { &mut runtime };
             *changed.pointer_mut(place).unwrap() = wrong;
-            let error = check_model(&pin, names[3], &runtime, &row).unwrap_err();
+            let error = check(&pin, true, &runtime, &row).unwrap_err();
             assert!(error.contains(what), "{place}: {error}");
         }
     }
     // Without the card table the pin holds the descriptor in its place.
     let mut runtime = runtime;
     runtime["arm"] = json!("ID");
-    assert!(check_model(&pin, names[3], &runtime, &row).is_err());
+    assert!(check(&pin, false, &runtime, &row).is_err());
     pin.table_sha256 = names[3].into();
-    check_model(&pin, names[3], &runtime, &row).unwrap();
+    check(&pin, false, &runtime, &row).unwrap();
+    let error = check(&pin, true, &runtime, &row).unwrap_err();
+    assert!(error.contains("arm ID one without"), "{error}");
+}
+
+/// A request for arm E can name the descriptor's digest as its card table. Then
+/// every digest fits a checkpoint that has no table at all.
+#[test]
+fn a_checkpoint_without_the_card_table_never_plays_as_arm_e() {
+    let root = TempTestDir::new_v1("m3-read-arm");
+    let mut head = request("x30", "made-up", &[LANDS]);
+    let pins = &mut head["runtime"]["pins"];
+    pins["table"] = pins["descriptor"].clone();
+    for (role, frozen) in [("candidate", false), ("opponent", true)] {
+        let export = export(&root.join(role), frozen);
+        let pin = open(&export).0;
+        let row = row(&pin.checkpoint_sha256, &pin.after_state_sha256);
+        head["runtime"]["arm"] = json!("ID");
+        load(&export, &head, &row).unwrap();
+        head["runtime"]["arm"] = json!("E");
+        let error = load(&export, &head, &row).err().expect(role);
+        assert!(error.contains("arm E needs"), "{role}: {error}");
+    }
 }
 
 /// The files of the made-up checkpoints don't exist, so only the last order
@@ -721,11 +746,16 @@ struct Table {
 
 impl Table {
     fn new(run: &str, pairs: usize) -> Self {
+        let root = TempTestDir::new_v1(&format!("m3-read-{run}-model"));
+        Self::with(run, pairs, open(&export(&root, false)).1)
+    }
+
+    fn with(run: &str, pairs: usize, candidate: Model) -> Self {
         let root = TempTestDir::new_v1(&format!("m3-read-{run}"));
         let folder = new_folder(&root, 0);
         Self {
             supervision: SupervisionV1::open_for_test_v1(&folder).unwrap(),
-            candidate: open(&export(&root.join("candidate"), false)).1,
+            candidate,
             read: checked(&request(run, "uniform", &vec![LANDS; pairs])).unwrap(),
             folder,
             _root: root,
@@ -793,6 +823,13 @@ fn an_ordinary_halt_has_a_result_without_a_winner() {
     assert_eq!(halted["terminal"]["terminal_classification"], "truncated");
     assert_eq!(halted["physical_decisions"], 30);
     for (slot, result) in [capped, halted].into_iter().enumerate() {
+        let attempt = &last["slots"][slot]["attempts"][0];
+        assert_eq!(attempt["end"], "non_natural");
+        let failure = match slot {
+            0 => json!({"error": "the driver's limit of decisions"}),
+            _ => json!({"terminal": result["terminal"]}),
+        };
+        assert_eq!(attempt["failure"], failure);
         assert_eq!(result["winner"], Value::Null);
         let decisions = result["driver_decisions"].as_u64().unwrap();
         assert_eq!(result["policy_steps"], decisions);
@@ -855,6 +892,12 @@ fn a_failed_game_ends_the_read_and_stays_on_file() {
         assert_eq!(last["causes"].as_array().unwrap().len(), 1);
         assert_eq!(last["causes"][0]["file"], "fatal-5-1.json");
         assert_eq!(last["causes"][0]["reason"], reason);
+        assert_eq!(last["causes"][0]["result"], fatal["result"]);
+        let failure = match run {
+            "refused" => json!({"refusal": fatal["result"]["refusal"]}),
+            _ => json!({"error": fatal["error"]}),
+        };
+        assert_eq!(fatal["attempts"][0]["failure"], failure);
         if run == "refused" {
             let result = &fatal["result"];
             assert_eq!(result["refusal"]["kind"], "UnsupportedVisibleObservation");
@@ -914,7 +957,7 @@ fn a_failed_game_cancels_the_others() {
     assert_eq!(table.supervision.exit_code_for_test_v1(), None);
 }
 
-/// Slot 1 stands still for 600 s while the other games finish: before its
+/// Slot 1 stands still for 630 s while the other games finish: before its
 /// fourth decision, or right after that one is counted. The gap file lists
 /// their results, and the process ends with code 75.
 #[test]
@@ -953,9 +996,12 @@ fn a_gap_keeps_the_results_that_are_on_file() {
                 wait_until("the other games end", || {
                     [0, 2, 3]
                         .iter()
-                        .all(|slot| watched.join(format!("game-5-{slot}.json")).exists())
+                        .all(|slot| supervision.is_done_for_test_v1(*slot))
                 });
                 supervision.set_clock_for_test_v1(Duration::from_secs(600));
+                wait_until("the gap", || watched.join("gap-5.json").exists());
+                assert_eq!(supervision.exit_code_for_test_v1(), None);
+                supervision.set_clock_for_test_v1(Duration::from_secs(630));
                 wait_until("the judge", || {
                     supervision.exit_code_for_test_v1().is_some()
                 });
@@ -981,15 +1027,318 @@ fn a_gap_keeps_the_results_that_are_on_file() {
             })
             .into();
         assert_eq!(gap["results"], json!(results));
-        assert!(!folder.join("final-5.json").exists());
+        assert_eq!(table.file("final-5.json")["outcome"], "gap");
+        let expected = ["completed", "open", "completed", "completed"];
+        assert_eq!(table.outcomes(), expected);
     }
+}
+
+/// The driver's limit ends slot 0's game, and its worker is held right after
+/// that for more than 600 s. A game that is over has no gap.
+#[test]
+fn the_drivers_limit_ends_the_clock_of_its_game() {
+    let mut table = Table::new("capped", 1);
+    table.read.max_decisions = 40;
+    let Table {
+        supervision,
+        candidate,
+        read,
+        ..
+    } = &mut table;
+    let supervision = &*supervision;
+    let (reached, held) = mpsc::channel();
+    let (release, released) = mpsc::channel::<()>();
+    let released = Mutex::new(released);
+    supervision.hold_for_test_v1(move |moment| {
+        if moment == Moment::Returned(0) {
+            let _ = reached.send(());
+            let _ = released.lock().unwrap().recv();
+        }
+    });
+    std::thread::scope(|scope| {
+        scope.spawn(move || {
+            // Dropped at the end, also after a failed check.
+            let _release = release;
+            held.recv_timeout(Duration::from_secs(120)).unwrap();
+            let late = Instant::now() + Duration::from_secs(5_000);
+            assert_eq!(supervision.look_for_test_v1(late), None);
+            // The next game starts by the real clock.
+            assert_eq!(supervision.look_for_test_v1(Instant::now()), None);
+        });
+        let identity = json!("made-up");
+        read.play(supervision, identity, candidate, None, 1)
+            .unwrap();
+    });
+    assert!(!table.folder.join("gap-5.json").exists());
+    assert_eq!(table.outcomes(), ["halted", "halted"]);
+    let last = table.file("final-5.json");
+    let attempt = &last["slots"][0]["attempts"][0];
+    assert_eq!(attempt["first_expiry"], Value::Null);
+}
+
+/// Slot 0 is refused, and its worker is held before it can say so. Slots 1 and
+/// 2 come to their ends meanwhile. The game that would start next has to wait,
+/// and then it never starts.
+#[test]
+fn no_game_starts_before_a_failed_one_is_known() {
+    let mut table = Table::new("unknown", 2);
+    let seed = table.read.games[0].episode.seed;
+    inject_refusal_for_test_v1(seed, 1, UnsupportedVisibleObservation);
+    let seen = [(); 4].map(|()| AtomicBool::new(false));
+    let results = [1, 2].map(|slot| table.folder.join(format!("game-5-{slot}.json")));
+    table.supervision.hold_for_test_v1(move |moment| {
+        let see = |slot: usize| seen[slot].store(true, Ordering::SeqCst);
+        let all = |slots: &[usize]| slots.iter().all(|slot| seen[*slot].load(Ordering::SeqCst));
+        match moment {
+            Moment::Decision(0) => wait_until("two more games", || all(&[1, 2])),
+            Moment::Decision(slot) => {
+                see(slot);
+                wait_until("slot 0 is refused", || all(&[0]));
+            }
+            Moment::Returned(0) => {
+                see(0);
+                wait_until("two results and one more start", || {
+                    all(&[3]) && results.iter().all(|result| result.exists())
+                });
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Moment::Start(3) => see(3),
+            _ => {}
+        }
+    });
+    let error = table.play(3).unwrap_err();
+    assert!(error.contains("UnsupportedVisibleObservation"), "{error}");
+    let expected = ["failed", "completed", "completed", "cancelled"];
+    assert_eq!(table.outcomes(), expected);
+    let last = table.file("final-5.json");
+    assert_eq!(last["slots"][3]["attempts"], json!([]));
+}
+
+// ---- Every moment of a worker ------------------------------------------------------------
+
+/// What slot 0 comes to while slot 1 stands still.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Comes {
+    Game,
+    /// A finished game whose name is taken on disk.
+    BlockedGame,
+    Halt,
+    /// The driver's own limit.
+    Cap,
+    Refusal,
+    /// Before its first decision.
+    Panic,
+}
+
+impl Comes {
+    fn prepare(self, table: &mut Table) {
+        let first = &mut table.read.games[0].episode;
+        match self {
+            Self::Game | Self::BlockedGame => {}
+            Self::Halt => first.max_physical_decisions = 5,
+            Self::Cap => table.read.max_decisions = 5,
+            Self::Refusal => {
+                inject_refusal_for_test_v1(first.seed, 5, UnsupportedVisibleObservation);
+            }
+            Self::Panic => inject_panic_for_test_v1(first.seed),
+        }
+    }
+
+    /// Where its worker gets to with it, in this order.
+    fn moments(self) -> Vec<Moment<'static>> {
+        use Moment::{Counted, Decision, GameOver, Over, Returned, Start, Write};
+        let result = Write("game-5-0.json");
+        let failure = Write("fatal-5-0.json");
+        let before = [Start(0), Decision(0), Counted(0)];
+        let after = [GameOver(0), Returned(0), Over(0)];
+        match self {
+            Self::Game => [&before[..], &after[..], &[result]].concat(),
+            Self::BlockedGame => vec![result],
+            Self::Halt | Self::Cap => [&after[..], &[result]].concat(),
+            Self::Refusal => [&after[..], &[failure]].concat(),
+            Self::Panic => [&after[1..], &[failure]].concat(),
+        }
+    }
+}
+
+/// Slot 1 stands still for good. Its 600 s are over while slot 0's worker stands
+/// at `moment` with whatever slot 0 `comes` to. The judge writes the gap down at
+/// once and waits, but not longer than 30 s from the stop. `goes_on`: the worker
+/// does so in time.
+fn stands_at(table: &mut Table, comes: Comes, moment: Moment<'static>, goes_on: bool) {
+    let case = format!("{comes:?} at {moment:?}, goes on: {goes_on}");
+    let playing = matches!(moment, Moment::Decision(_) | Moment::Counted(_));
+    let (reached, stands) = mpsc::channel();
+    let gates = [(); 3].map(|()| {
+        let (release, released) = mpsc::channel::<()>();
+        (release, Mutex::new(released))
+    });
+    let [(start_0, start), (go_0, go), (go_1, still)] = gates;
+    let mut go_0 = Some(go_0);
+    let times = [(); 3].map(|()| AtomicUsize::new(0));
+    // Holds the thread that gets to `moment` for the `nth` time.
+    let hold = move |gate: usize, nth, released: &Mutex<mpsc::Receiver<()>>| {
+        if times[gate].fetch_add(1, Ordering::SeqCst) == nth {
+            let _ = reached.send(gate);
+            let _ = released.lock().unwrap().recv();
+        }
+    };
+    table.supervision.hold_for_test_v1(move |now| {
+        if now == Moment::Decision(1) {
+            hold(0, 3, &still);
+        }
+        if now == Moment::Start(0) {
+            hold(1, 0, &start);
+        }
+        if now == moment {
+            hold(2, if playing { 2 } else { 0 }, &go);
+        }
+    });
+    let [gap, result] = &["gap-5.json", "game-5-0.json"].map(|name| table.folder.join(name));
+    let Table {
+        supervision,
+        candidate,
+        read,
+        ..
+    } = &mut *table;
+    let (supervision, case) = (&*supervision, &case);
+    let code = std::thread::scope(|scope| {
+        // It drops the three senders at its end, also after a failed check.
+        let looking = scope.spawn(move || {
+            let wait_for = |gates: &[usize]| {
+                let there = gates.iter().map(|_| {
+                    let patience = Duration::from_secs(120);
+                    stands.recv_timeout(patience).expect(case)
+                });
+                let there: BTreeSet<usize> = there.collect();
+                assert!(there.iter().eq(gates), "{case}: {there:?}");
+            };
+            wait_for(&[0, 1]);
+            if comes == Comes::BlockedGame {
+                fs::create_dir(result).unwrap();
+            }
+            // Slot 1 has moved before, and slot 0 only moves from here on.
+            let zero = Instant::now();
+            let look = |seconds| {
+                let now = zero + Duration::from_secs_f64(seconds);
+                supervision.look_for_test_v1(now)
+            };
+            assert_eq!(look(590.0), None, "{case}");
+            drop(start_0);
+            wait_for(&[2]);
+            assert!(!gap.exists(), "{case}");
+            assert_eq!(look(600.0), None, "{case}");
+            assert!(gap.exists(), "{case}");
+            assert_eq!(look(619.9), None, "{case}");
+            if goes_on {
+                drop(go_0.take());
+                wait_until(case, || supervision.is_done_for_test_v1(0));
+            }
+            let code = look(630.0);
+            drop((go_0, go_1));
+            code
+        });
+        let played = read.play(supervision, json!("made-up"), candidate, None, 2);
+        let code = looking.join().unwrap();
+        assert!(played.is_err(), "{case}");
+        code
+    });
+
+    let (outcome, expected) = match comes {
+        _ if playing && !goes_on => ("open", 75),
+        _ if !goes_on => ("pending", 77),
+        _ if playing || moment == Moment::Start(0) => ("cancelled", 75),
+        Comes::Game => ("completed", 75),
+        Comes::Halt | Comes::Cap => ("halted", 75),
+        Comes::Refusal | Comes::Panic => ("failed", 76),
+        Comes::BlockedGame => ("not_started", 77),
+    };
+    assert_eq!(code, Some(expected), "{case}");
+    let last = table.file("final-5.json");
+    assert_eq!(last["outcome"], "gap", "{case}");
+    let slots = [outcome, "open", "not_started", "not_started"];
+    assert_eq!(table.outcomes(), slots, "{case}");
+    let faults = last["faults"].as_array().unwrap();
+    assert_eq!(faults.is_empty(), expected != 77, "{case}: {faults:?}");
+    if matches!(outcome, "completed" | "halted") {
+        let game = fs::read(table.folder.join("game-5-0.json")).unwrap();
+        let sha256 = hex(&Sha256::digest(&game));
+        assert_eq!(last["slots"][0]["game_sha256"], sha256, "{case}");
+    }
+
+    // The gap names a cause as soon as the batch knows it, and with its result.
+    let gap = table.file("gap-5.json");
+    assert_eq!(gap["deciding"]["slot"], 1, "{case}");
+    assert_eq!(gap["results"], json!([]), "{case}");
+    let fails = matches!(comes, Comes::Refusal | Comes::Panic);
+    let known = fails && matches!(moment, Moment::Over(_) | Moment::Write(_));
+    for (file, is_named) in [(&gap, known), (&last, known || outcome == "failed")] {
+        let causes = file["causes"].as_array().unwrap();
+        assert_eq!(causes.len(), usize::from(is_named), "{case}");
+        for cause in causes {
+            let result = &cause["result"];
+            assert_eq!(result["focal_seat"], 0, "{case}");
+            assert_eq!(result["refusal"].is_null(), comes == Comes::Panic, "{case}");
+        }
+    }
+    if outcome == "failed" {
+        let own = table.file("fatal-5-0.json");
+        assert_eq!(last["causes"][0]["file"], "fatal-5-0.json", "{case}");
+        for member in ["reason", "error", "attempts", "result"] {
+            assert_eq!(last["causes"][0][member], own[member], "{case}: {member}");
+        }
+    }
+}
+
+/// These go through every moment of a worker that has something in hand while
+/// another game has its 600 s. The process ends with 75 exactly when no cause
+/// follows, with 76 when one does, and with 77 when nobody can tell.
+#[test]
+fn a_gap_at_every_moment_of_a_reads_worker() {
+    let root = TempTestDir::new_v1("m3-read-moments");
+    let mut candidate = open(&export(&root, false)).1;
+    let mut number = 0;
+    for comes in [
+        Comes::Game,
+        Comes::BlockedGame,
+        Comes::Halt,
+        Comes::Cap,
+        Comes::Refusal,
+        Comes::Panic,
+    ] {
+        for moment in comes.moments() {
+            for goes_on in [true, false] {
+                number += 1;
+                let mut table = Table::with(&format!("moment-{number}"), 2, candidate);
+                comes.prepare(&mut table);
+                stands_at(&mut table, comes, moment, goes_on);
+                table.supervision.finish_v1(None);
+                candidate = table.candidate;
+            }
+        }
+    }
+}
+
+/// Only a read has such files, so only a read refuses them.
+#[test]
+fn a_folder_with_an_earlier_result_is_refused() {
+    let mut table = Table::new("used", 1);
+    fs::write(table.folder.join("game-4-0.json"), b"{}").unwrap();
+    let error = table.play(1).unwrap_err();
+    assert!(error.contains("used by an earlier start"), "{error}");
+    assert!(!table.folder.join("final-5.json").exists());
 }
 
 /// A result that can't be written is a fault, never a missing game.
 #[test]
 fn a_result_that_cannot_be_written_ends_the_process() {
     let mut table = Table::new("unwritten", 1);
-    fs::create_dir(table.folder.join("game-5-0.json")).unwrap();
+    let taken = table.folder.join("game-5-0.json");
+    table.supervision.hold_for_test_v1(move |moment| {
+        if moment == Moment::Start(0) {
+            fs::create_dir(&taken).unwrap();
+        }
+    });
     let error = table.play(1).unwrap_err();
     assert!(error.contains("game-5-0.json not written"), "{error}");
     assert_eq!(table.supervision.exit_code_for_test_v1(), Some(77));
@@ -999,6 +1348,93 @@ fn a_result_that_cannot_be_written_ends_the_process() {
         .unwrap()
         .contains("game-5-0.json"));
     assert_eq!(table.outcomes()[1], "not_started");
+}
+
+/// The player's own account, whose game fails while it applies decision `at`.
+struct Fails<'a> {
+    account: &'a mut Account,
+    at: u64,
+}
+
+impl CollectionPlayHookV1 for Fails<'_> {
+    fn started_v1(&mut self, session: &FastActorSessionV1) -> [u64; 2] {
+        self.account.started_v1(session)
+    }
+
+    fn before_decision_v1(&mut self) -> Result<(), String> {
+        self.account.before_decision_v1()
+    }
+
+    fn submitted_v1(
+        &mut self,
+        session: &FastActorSessionV1,
+        d: &FastActorDecisionV1,
+        selected: u32,
+    ) {
+        self.account.submitted_v1(session, d, selected);
+        assert!(d.step < self.at, "made up");
+    }
+
+    fn accepted_v1(&mut self) {
+        self.account.accepted_v1();
+    }
+}
+
+/// Decision 9 is submitted, and then the game fails. It counts neither here nor
+/// for the judge, but its source and its seat stay on record.
+#[test]
+fn a_decision_counts_once_the_game_has_accepted_it() {
+    let mut table = Table::new("accepted", 1);
+    let game = &table.read.games[0];
+    let (episode, policy_seeds) = (game.episode.clone(), game.policy_seeds);
+    let mut account = Account {
+        policy_seeds,
+        max_decisions: MAX_DECISIONS,
+        start: Value::Null,
+        counts: Counts::default(),
+        submitted: None,
+        capped: false,
+    };
+    let last_action = Cell::new(None);
+    let (observer, starts) = m3_progress_v1::channel(UPDATE);
+    let mut active = m3_progress_v1::begin(Some(&observer), 0, &episode, 1, episode.seed);
+    let watched = starts.try_recv().unwrap();
+    let mut fails = Fails {
+        account: &mut account,
+        at: 9,
+    };
+    let play = AssertUnwindSafe(|| {
+        collect_episode_hooked_with_options_v1(
+            &mut table.candidate.policy,
+            &table.candidate.behavior,
+            None,
+            &episode,
+            None,
+            CollectionEpisodeOptionsV1 {
+                omit_opponent_tensors: true,
+                typed_refusals: true,
+                physical_progress: active.as_mut(),
+                last_submission: Some(&last_action),
+                uniform_chair: Some(1),
+                play: Some(&mut fails as &mut dyn CollectionPlayHookV1),
+                ..Default::default()
+            },
+        )
+        .map(|_| ())
+    });
+    assert!(catch_unwind(play).is_err());
+    let counts = &account.counts;
+    let hand = table.by_hand(0, 9);
+    assert_eq!(counts.decisions, hand.decisions);
+    assert_eq!(counts.policy_steps, 9);
+    let digest = hex(&Sha256::digest(&hand.actions));
+    assert_eq!(hex(&counts.actions.clone().finalize()), digest);
+    let shown = watched.sample(Instant::now());
+    assert_eq!(counts.physical_decisions, shown.physical_decisions);
+    let next = table.by_hand(0, 10);
+    assert_eq!(last_action.get(), next.last_action);
+    let submitted = account.submitted.unwrap();
+    assert_eq!(submitted.decisions, next.decisions);
 }
 
 // ---- The uniform chair in the collector ------------------------------------------------

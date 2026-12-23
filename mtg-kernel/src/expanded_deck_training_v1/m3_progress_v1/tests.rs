@@ -71,6 +71,62 @@ fn only_completed_physical_decisions_renew_their_own_game() {
     assert_eq!(quiet.sample(t + sec(1798)).physical_decisions, 0);
 }
 
+/// A reader has the lock when a step is counted. The step keeps the time from
+/// before that wait, so no reader can turn a step in time into a late one.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_count_that_waits_for_a_reader_keeps_its_own_time() {
+    let (observer, starts) = channel(37);
+    let e = episode("reader");
+    let active = begin(Some(&observer), 0, &e, 1, e.seed).unwrap();
+    let handle = starts.try_recv().unwrap();
+    let reader = handle.state();
+    let released = std::thread::scope(|scope| {
+        let counting = scope.spawn(|| active.after_step(0, 1));
+        while !handle.changing.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!counting.is_finished());
+        let released = Instant::now();
+        drop(reader);
+        counting.join().unwrap();
+        released
+    });
+    let sample = handle.sample(Instant::now());
+    assert_eq!(sample.physical_decisions, 1);
+    assert!(sample.last_progress < released);
+}
+
+/// The step has read its time and waits for the lock that a look has. The look
+/// can't leave it out, so it lets the step through and looks again.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_look_lets_a_step_through_that_has_its_time_already() {
+    let (observer, starts) = channel(37);
+    let [e, f] = ["step", "beside it"].map(episode);
+    let active = begin(Some(&observer), 0, &e, 1, e.seed).unwrap();
+    let _beside = begin(Some(&observer), 1, &f, 1, f.seed).unwrap();
+    let handles: Vec<_> = starts.try_iter().collect();
+    std::thread::scope(|scope| {
+        let looks = std::cell::Cell::new(0);
+        let (now, samples) = look(&handles, || {
+            looks.set(looks.get() + 1);
+            if looks.get() == 1 {
+                scope.spawn(|| active.after_step(0, 1));
+                while !handles[0].changing.load(Ordering::SeqCst) {
+                    std::thread::yield_now();
+                }
+            }
+            Instant::now()
+        });
+        assert!(looks.get() > 1);
+        assert_eq!(samples.len(), 2);
+        assert_eq!(samples[0].physical_decisions, 1);
+        assert!(samples[0].last_progress <= now);
+    });
+}
+
 #[test]
 fn a_late_increment_or_terminal_cannot_hide_a_full_gap() {
     let (observer, starts) = channel(37);

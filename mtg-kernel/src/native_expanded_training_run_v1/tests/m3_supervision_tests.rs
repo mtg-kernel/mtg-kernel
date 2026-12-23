@@ -698,18 +698,28 @@ fn the_process_ends_with_the_code_of_the_reason() {
                 assert!(!output.join("iterations/000000/complete.json").exists());
                 assert_eq!(launch.has("gap-0.json"), code == 75);
                 assert_eq!(launch.has("fatal-0-0.json"), code == 76);
-                assert_eq!(launch.has("stuck-0.json"), code == 76);
-                assert_eq!(launch.has("final-0.json"), code == 77);
+                let last = launch.file("final-0.json");
+                let [outcome, slot_0, slot_1] = match code {
+                    75 => ["gap", "completed", "open"],
+                    76 => ["stuck", "failed", "open"],
+                    _ => ["failed", "not_started", "not_started"],
+                };
+                assert_eq!(last["outcome"], outcome);
+                assert_eq!(last["slots"][0]["outcome"], slot_0);
+                assert_eq!(last["slots"][1]["outcome"], slot_1);
+                assert_eq!(last["faults"] == json!([]), code != 77);
+                let causes = last["causes"].as_array().unwrap();
+                assert_eq!(causes.len(), usize::from(code == 76));
                 if code == 75 {
                     assert_eq!(launch.file("gap-0.json")["deciding"]["slot"], 1);
+                    assert_eq!(last["gap"]["slot"], 1);
                 }
                 if code == 76 {
-                    let stuck = launch.file("stuck-0.json");
-                    assert_eq!(stuck["open_slots"], json!([1]));
-                    let cause = &stuck["causes"][0];
+                    let cause = &causes[0];
                     assert_eq!(cause["slot"], 0);
                     assert_eq!(cause["reason"], "retry_exhausted");
                     assert_eq!(cause["failed_attempts"], 3);
+                    assert_eq!(cause["file"], "fatal-0-0.json");
                 }
             });
         }
@@ -739,11 +749,8 @@ fn supervised_child(case: &Path) -> ! {
         }
     });
     // Slot 1 stands still. Time goes on once slot 0 is through.
-    let (seconds, reached) = match case["mode"].as_str().unwrap() {
-        "gap" => (
-            600,
-            run.output_directory.join(COLLECT).join("episode-0000.json"),
-        ),
+    let steps: &[u64] = match case["mode"].as_str().unwrap() {
+        "gap" => &[600, 630],
         "stuck" => {
             let first = &run.iterations[0].episodes[0].episode;
             for seed in [
@@ -753,16 +760,23 @@ fn supervised_child(case: &Path) -> ! {
             ] {
                 inject_refusal_for_test_v1(seed, 0, UnsupportedVisibleObservation);
             }
-            (30, folder.join("fatal-0-0.json"))
+            &[30]
         }
-        _ => (0, folder.join("never")),
+        _ => &[],
     };
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            while !reached.exists() {
-                std::thread::sleep(Duration::from_millis(5));
+            let wait = |done: &dyn Fn() -> bool| {
+                while !done() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
+            for seconds in steps {
+                wait(&|| supervision.is_done_for_test_v1(0));
+                supervision.set_clock_for_test_v1(Duration::from_secs(*seconds));
+                // The judge writes the gap down and waits for slot 1.
+                wait(&|| *seconds != 600 || folder.join("gap-0.json").exists());
             }
-            supervision.set_clock_for_test_v1(Duration::from_secs(seconds));
         });
         let result = run_native_expanded_training_supervised_v1(&run, None, &supervision);
         eprintln!("the trainer came back: {result:?}");
