@@ -1281,10 +1281,8 @@ impl Batch {
         add(&mut document, members);
         let name = format!("game-{}-{slot}.json", self.update);
         // The lock is free meanwhile, so the judge never waits for this.
-        let sha256 = self.start.publish(&name, &document).map_err(|error| {
-            self.fault(error.clone());
-            error
-        })?;
+        let published = self.start.publish(&name, &document);
+        let sha256 = published.inspect_err(|error| self.fault(error.clone()))?;
         let mut state = lock(&self.state);
         let slot = &mut state.slots[slot];
         slot.decisions = result["physical_decisions"].as_u64();
