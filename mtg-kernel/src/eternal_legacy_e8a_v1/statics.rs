@@ -145,6 +145,18 @@ fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype
     latest_land_type_setter(state, object).filter(|_| keeps_set_land_type(state, object))
 }
 
+/// Whether `object` drops the land type that an effect would set. It then has no
+/// printed ability on the battlefield: Oko or an Aura took them all, or it could only
+/// use the mana of its own land types and lost that with them, see
+/// `regains_no_ability`.
+///
+/// Only `event` asks this, for the record that a permanent left without its printed
+/// abilities. That record is true for such a permanent, and it stands where it always
+/// did. An older Ultima is played again with it and has to come out the same.
+pub(crate) fn drops_land_type_setter(state: &GameState, object: ObjectId) -> bool {
+    latest_land_type_setter(state, object).is_some() && !keeps_set_land_type(state, object)
+}
+
 /// Whether `object` would have no printed ability without a land type setter
 /// either. Oko or Witness Protection took them all. Or it is a card with a basic
 /// land type, or Multiversal Passage, and all it could use now is the mana of its
