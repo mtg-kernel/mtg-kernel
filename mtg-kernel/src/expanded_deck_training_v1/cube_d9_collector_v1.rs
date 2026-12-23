@@ -211,6 +211,18 @@ impl M2FastSessionCollectorV1 {
         })
     }
 
+    /// The loaded model with its pin, for a player of its own
+    /// (`cube_m3_panel_v1`).
+    pub(super) fn into_parts_v1(
+        self,
+    ) -> Result<(PilotPin, ExpandedSeatBehaviorV1, FrozenPlayPolicyV1), String> {
+        let policy = self
+            .template
+            .into_inner()
+            .map_err(|_| "the D9 policy template is poisoned".to_owned())?;
+        Ok((self.pin, self.learner, policy))
+    }
+
     #[cfg(test)]
     pub(super) fn from_parts_for_test_v1(
         pin: PilotPin,

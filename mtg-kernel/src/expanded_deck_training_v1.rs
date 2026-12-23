@@ -111,6 +111,9 @@ pub use encoder_refusal_voids_v1::{
 pub mod cube_d9_collector_v1;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod cube_m3_dev_panel_v1;
+/// The player of a development read (issue #1342, M3).
+#[cfg(feature = "eternal-fixtures")]
+pub mod cube_m3_panel_v1;
 #[cfg(feature = "eternal-fixtures")]
 pub mod cube_t13_panel_v1;
 #[cfg(feature = "eternal-fixtures")]
@@ -4227,6 +4230,11 @@ struct CollectionEpisodeOptionsV1<'a> {
     /// ledger row of an ordinary halt. Needs `typed_refusals`.
     #[cfg(feature = "eternal-fixtures")]
     last_submission: Option<&'a std::cell::Cell<m3_halt_charge_v1::SubmittedV1>>,
+    /// A development read against the uniform player (`cube_m3_panel_v1`):
+    /// this chair, never the learner's, is drawn uniformly from its own
+    /// stream. None keeps every prior behavior.
+    #[cfg(feature = "eternal-fixtures")]
+    uniform_chair: Option<u8>,
     /// D9 (`cube_d9_collector_v1`): the pod runner's play accounting and the
     /// attempt's own sampler streams. None keeps every prior behavior.
     play: Option<&'a mut dyn CollectionPlayHookV1>,
@@ -4271,6 +4279,8 @@ fn collect_episode_hooked_with_options_v1(
         mut physical_progress,
         #[cfg(feature = "eternal-fixtures")]
         last_submission,
+        #[cfg(feature = "eternal-fixtures")]
+        uniform_chair,
         mut play,
     } = options;
     let configs = episode.configurations()?;
@@ -4292,6 +4302,19 @@ fn collect_episode_hooked_with_options_v1(
         policy.uniform_selection_counts_v1().is_none()
             || (opponent.is_none() && hook.is_none() && episode.london_keep_offset.is_none()),
         "encoder-checked uniform collection plays both chairs itself and refuses an opponent, a collection hook and the London keep offset",
+    )?;
+    #[cfg(feature = "eternal-fixtures")]
+    ensure(
+        uniform_chair.is_none_or(|chair| {
+            chair < 2
+                && chair != episode.learner_seat
+                && typed_refusals
+                && opponent.is_none()
+                && hook.is_none()
+                && episode.london_keep_offset.is_none()
+                && policy.collection_sampler_identity_v1().is_none()
+        }),
+        "a uniform chair faces the learner's ordinary sampler, with typed refusals and without an opponent, a collection hook or a London keep offset",
     )?;
     if let Some(other) = &opponent {
         // Strict whole-generation equality (never a flag): a trajectory
@@ -4396,7 +4419,13 @@ fn collect_episode_hooked_with_options_v1(
                 // D9 deals from the episode seed but samples from the attempt's
                 // two physical-seat streams. Replay the pair used at reset.
                 let play_seeds = play.is_some().then_some(seeds);
+                #[cfg(not(feature = "eternal-fixtures"))]
                 validate_trajectory_with_play_seeds_v1(&result, play_seeds)?;
+                #[cfg(feature = "eternal-fixtures")]
+                match uniform_chair {
+                    Some(chair) => cube_m3_panel_v1::check_uniform_game_v1(&result, chair, seeds)?,
+                    None => validate_trajectory_with_play_seeds_v1(&result, play_seeds)?,
+                }
                 #[cfg(feature = "fixture-flat-v4-json")]
                 if let Some(fixture) = fixture {
                     fixture.finish_v1(result.decisions.len())?;
@@ -4431,6 +4460,14 @@ fn collect_episode_hooked_with_options_v1(
                 // `NativeFlatDecisionTensorV2`), so only this selection point
                 // differs.
                 let acting_sampler = acting.collection_sampler_identity_v1();
+                #[cfg(feature = "eternal-fixtures")]
+                let uniform = uniform_chair == Some(seat(d.acting_player));
+                #[cfg(feature = "eternal-fixtures")]
+                let acting_sampler = if uniform {
+                    Some(cube_m3_panel_v1::UNIFORM_INDEX_V1)
+                } else {
+                    acting_sampler
+                };
                 let pending = match hook.as_deref_mut() {
                     Some(hook) if hook.hooks_v1(&d) => Some(hook.before_select_v1(&session, d)?),
                     _ => None,
@@ -4448,6 +4485,8 @@ fn collect_episode_hooked_with_options_v1(
                                 encoder_refusal_voids_v1::injected_refusal_v1(episode.seed, d.step);
                             let selection = match injected {
                                 Some(error) => Err(SelectionErrorV1::encoding_v1(error, "V4", d)),
+                                #[cfg(feature = "eternal-fixtures")]
+                                None if uniform => acting.select_uniform_chair_v1(&session),
                                 None => acting.select_training_offset_typed_v4(&session, offset),
                             };
                             match selection {
@@ -5461,6 +5500,10 @@ pub(crate) enum SeatRowDrawV1 {
     Logits,
     /// V3 forced singleton, unscored: one draw over a single logit, action 0.
     Singleton,
+    /// `cube_draft_v1::uniform_index` over the row's width. It can take more
+    /// than one word of the seat's stream.
+    #[cfg(feature = "eternal-fixtures")]
+    UniformIndex,
 }
 
 /// A seat row check, called in order for each row of the hooked seat.
@@ -5678,6 +5721,16 @@ fn validate_episode_records_with_seeds_v1(
                     }
                 }
                 SeatRowDrawV1::Singleton => vec![0.0],
+                #[cfg(feature = "eternal-fixtures")]
+                SeatRowDrawV1::UniformIndex => {
+                    let stream = &mut rng[row.actor as usize];
+                    let drawn = crate::cube_draft_v1::uniform_index(stream, row.logits.len());
+                    ensure(
+                        drawn == row.selected as usize,
+                        "stored action differs from the uniform chair's draw",
+                    )?;
+                    continue;
+                }
             };
             let bits = rng[row.actor as usize].next_u64();
             let selected = if use_uniform {

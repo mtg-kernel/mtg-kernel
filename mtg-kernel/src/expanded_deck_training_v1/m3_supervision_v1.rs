@@ -32,6 +32,12 @@
 //!
 //! U counts the updates of a run over all its config files. Times are
 //! nanoseconds of the monotonic clock since `origin_unix_ms`.
+//!
+//! A development read (`cube_m3_panel_v1`) runs under the same judge and
+//! leaves the same files, with these differences: it needs no permission,
+//! every accepted decision renews a game's clock, no game is repeated, and
+//! `game-U-S.json` holds the result of slot S. That file is synced before the
+//! game counts as over, so a gap never hides a result.
 
 use super::encoder_refusal_voids_v1::{
     CollectionStopReasonV1, EncoderRefusalVoidEntryV1, SlotFailureV1, COLLECTION_STOP_FILE_V1,
@@ -59,8 +65,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 pub(crate) const MARKER_FILE_V1: &str = "supervision.json";
 
 /// The watchdog and its limit, which `m3_progress_v1` applies.
-const WATCHDOG: &str = "per-decision-v1";
-const WATCHDOG_SECONDS: u64 = 600;
+pub(super) const WATCHDOG: &str = "per-decision-v1";
+pub(super) const WATCHDOG_SECONDS: u64 = 600;
 /// How long a game may take to come back after the batch has stopped.
 const STOP_GRACE: Duration = Duration::from_secs(30);
 const LOOK_INTERVAL: Duration = Duration::from_secs(1);
@@ -126,7 +132,7 @@ enum Decision {
 }
 
 /// A small regular file, or `None` while nothing has that name.
-fn read_input(path: &Path) -> Result<Option<Vec<u8>>, String> {
+pub(super) fn read_input(path: &Path) -> Result<Option<Vec<u8>>, String> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(err(error)),
@@ -194,14 +200,15 @@ impl Start {
         })
     }
 
-    /// Writes one new file. It and its name are synced when this returns.
-    fn publish(&self, name: &str, document: &Value) -> Result<(), String> {
+    /// Writes one new file. It and its name are synced when this returns its
+    /// digest.
+    fn publish(&self, name: &str, document: &Value) -> Result<String, String> {
         let bytes = serde_json::to_vec(document).map_err(err)?;
         capture_existing_publication_parent_v1(&self.folder)
             .and_then(|parent| {
                 publish_new_bytes_v1(&parent, format!(".{name}.stage"), name, &bytes)
             })
-            .map(|_| ())
+            .map(|_| hex(&Sha256::digest(&bytes)))
             .map_err(|error| format!("{name} not written: {error}"))
     }
 
@@ -371,9 +378,16 @@ impl SupervisionV1 {
             let name = entry.map_err(err)?.file_name();
             let name = name.to_string_lossy();
             ensure(
-                !["trainer.json", "progress.json", "gap-", "fatal-", "final-"]
-                    .iter()
-                    .any(|used| name.starts_with(used)),
+                ![
+                    "trainer.json",
+                    "progress.json",
+                    "game-",
+                    "gap-",
+                    "fatal-",
+                    "final-",
+                ]
+                .iter()
+                .any(|used| name.starts_with(used)),
                 "the supervision folder was used by an earlier start",
             )?;
         }
@@ -460,8 +474,34 @@ impl SupervisionV1 {
         if let Some(code) = *lock(&self.start.test.exit) {
             return Err(format!("the judge ended this process with code {code}"));
         }
-        batch.settle(result.as_ref().map_err(String::as_str), output)?;
+        let collection = result.as_ref().map(Some).map_err(String::as_str);
+        batch.settle(collection, Some(output))?;
         result.map(|_| true)
+    }
+
+    /// Plays one read: `play` starts every game with the observer it gets and
+    /// ends it with `keep_result`. Returns when every slot has its result.
+    pub(super) fn panel_v1(
+        &self,
+        update: u64,
+        identity: Value,
+        episodes: &[ExpandedEpisodeV1],
+        play: impl FnOnce(&Observer) -> Result<(), String>,
+    ) -> Result<(), String> {
+        let (batch, observer) = self.new_batch(episodes, update, Purpose::Panel(identity));
+        self.enter(batch.phase(), |current| {
+            current.update = Some(update);
+            current.batch = Some(Arc::clone(&batch));
+        });
+        let result = batch.judged(|| play(&observer));
+        self.enter("ending", |current| current.batch = None);
+        #[cfg(test)]
+        if let Some(code) = *lock(&self.start.test.exit) {
+            return Err(format!("the judge ended this process with code {code}"));
+        }
+        let played = result.as_ref().map(|()| None).map_err(String::as_str);
+        batch.settle(played, None)?;
+        result
     }
 
     fn batch(
@@ -474,12 +514,21 @@ impl SupervisionV1 {
             current.iteration.zip(current.update)
         };
         let (iteration, update) = prepared.ok_or("no update was prepared")?;
+        let purpose = Purpose::Update { iteration, after };
+        Ok(self.new_batch(episodes, update, purpose))
+    }
+
+    fn new_batch(
+        &self,
+        episodes: &[ExpandedEpisodeV1],
+        update: u64,
+        purpose: Purpose,
+    ) -> (Arc<Batch>, Observer) {
         let (mut observer, starts) = m3_progress_v1::channel(update);
         let batch = Arc::new(Batch {
             start: Arc::clone(&self.start),
-            iteration,
+            purpose,
             update,
-            after,
             schedule: episodes
                 .iter()
                 .map(|episode| Scheduled {
@@ -503,7 +552,7 @@ impl SupervisionV1 {
             changed: Condvar::new(),
         });
         observer.supervise(Arc::clone(&batch));
-        Ok((batch, observer))
+        (batch, observer)
     }
 
     /// The trainer is done, with an error or without. An error that no file
@@ -594,6 +643,16 @@ pub(crate) fn check_schedule_v1<'a>(
 
 // ---- One batch -----------------------------------------------------------------
 
+/// What a batch is played for.
+enum Purpose {
+    /// The update that the trainer learns from, number `iteration` of its
+    /// config. A permission has to name `after`.
+    Update { iteration: usize, after: AfterV1 },
+    /// A development read: one opponent's games against a finished checkpoint.
+    /// Its identity goes into every file.
+    Panel(Value),
+}
+
 struct Scheduled {
     episode_id: String,
     seed: u64,
@@ -611,12 +670,15 @@ struct Slot {
     /// The completed game's own count, and the digest it was published with.
     decisions: Option<u64>,
     published: Option<String>,
+    /// The published result of a read's game is an ordinary halt.
+    halted: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum Outcome {
     Completed,
+    Halted,
     Failed,
     Cancelled,
     NotStarted,
@@ -642,9 +704,8 @@ struct State {
 /// takes the lock of `state` before the one of a game.
 pub(super) struct Batch {
     start: Arc<Start>,
-    iteration: usize,
+    purpose: Purpose,
     update: u64,
-    after: AfterV1,
     schedule: Vec<Scheduled>,
     /// `stopped_at` is set. Every game asks before every decision.
     stopping: AtomicBool,
@@ -697,6 +758,17 @@ impl Drop for Job<'_> {
 
 /// For the collector and its games.
 impl Batch {
+    pub(super) fn is_panel(&self) -> bool {
+        matches!(self.purpose, Purpose::Panel(_))
+    }
+
+    fn phase(&self) -> &'static str {
+        match self.purpose {
+            Purpose::Update { .. } => "collecting",
+            Purpose::Panel(_) => "playing",
+        }
+    }
+
     /// Waits for the permission to play this batch. Everything before the
     /// first game is ready by then, so the launcher's check runs beside it.
     pub(super) fn wait_to_play(&self) -> Result<(), String> {
@@ -729,12 +801,16 @@ impl Batch {
 
     fn read_permission(&self, input: &[u8]) -> Result<Decision, String> {
         let permission: Permission = serde_json::from_slice(input).map_err(err)?;
+        let after = match &self.purpose {
+            Purpose::Update { after, .. } => Some(after),
+            Purpose::Panel(_) => None,
+        };
         ensure(
             permission.schema == schema("permission")
                 && permission.run_id == self.start.run_id
                 && permission.start == self.start.number
                 && permission.update == self.update
-                && permission.after == self.after,
+                && Some(&permission.after) == after,
             "it names another run, start, update or predecessor",
         )?;
         Ok(permission.decision)
@@ -787,9 +863,13 @@ impl Batch {
             _ => derived_retry_seed_v1(&scheduled.episode_id, scheduled.seed, number - 1),
         };
         let game = &attempt.game;
+        let limit = match self.purpose {
+            Purpose::Update { .. } => NON_NATURAL_RETRY_LIMIT,
+            Purpose::Panel(_) => 1,
+        };
         ensure(
             number as usize == earlier.len() + 1
-                && number <= NON_NATURAL_RETRY_LIMIT
+                && number <= limit
                 && attempt.attempt_seed == seed
                 && game.update == self.update
                 && (game.slot, game.pair_index) == (slot, slot / 2)
@@ -865,6 +945,71 @@ impl Batch {
         lock(&self.state).slots[slot].published = Some(sha256.to_owned());
     }
 
+    /// The game that a read plays in `slot` is over. It ends here, and its file
+    /// is synced under the lock that the judge needs too: a gap file shows it
+    /// either still running or with its result. `result` has the game's own
+    /// count of `physical_decisions`. A failure stops the batch.
+    pub(super) fn keep_result(
+        &self,
+        slot: usize,
+        game: ActiveAttempt,
+        end: End,
+        failure: Option<&SlotFailureV1>,
+        result: &Value,
+    ) -> Result<(), String> {
+        let mut state = lock(&self.state);
+        if failure.is_some() {
+            self.stop_locked(&mut state);
+        }
+        game.end_as(end);
+        let (now, samples) = m3_progress_v1::look(&state.slots[slot].attempts, || self.start.now());
+        let attempts: Vec<_> = state.slots[slot]
+            .attempts
+            .iter()
+            .zip(&samples)
+            .map(|(attempt, sample)| self.game(now, attempt, sample))
+            .collect();
+        let kind = if failure.is_some() { "fatal" } else { "game" };
+        let mut document = self.slot_document(kind, slot, &attempts);
+        document["result"] = result.clone();
+        if let Some(failure) = failure {
+            document["phase"] = json!(self.phase());
+            document["reason"] = json!(failure.reason);
+            document["error"] = json!(failure.text);
+        }
+        let name = format!("{kind}-{}-{slot}.json", self.update);
+        let kept = self.start.publish(&name, &document);
+        let over = &mut state.slots[slot];
+        over.failed = failure.is_some();
+        match kept {
+            Ok(_) if over.failed => self.on_file(&mut state, name, &document),
+            Ok(sha256) => {
+                over.decisions = result["physical_decisions"].as_u64();
+                over.published = Some(sha256);
+                over.halted = end == End::NonNatural;
+            }
+            Err(error) => {
+                state.faults.push(error.clone());
+                self.stop_locked(&mut state);
+                return Err(error);
+            }
+        }
+        failure.map_or(Ok(()), |failure| Err(failure.text.clone()))
+    }
+
+    /// The head of a file about one slot.
+    fn slot_document(&self, kind: &str, slot: usize, attempts: &[Value]) -> Value {
+        let scheduled = &self.schedule[slot];
+        let mut document = self.document(kind);
+        document["slot"] = json!(slot);
+        document["pair_index"] = json!(slot / 2);
+        document["episode_id"] = json!(scheduled.episode_id);
+        document["scheduled_seed"] = json!(scheduled.seed);
+        document["learner_seat"] = json!(scheduled.learner_seat);
+        document["attempts"] = json!(attempts);
+        document
+    }
+
     /// `slot` failed for good. Its file is synced when this returns.
     pub(super) fn fatal(
         &self,
@@ -886,19 +1031,12 @@ impl Batch {
                 .map(|(attempt, sample)| self.game(now, attempt, sample))
                 .collect()
         };
-        let scheduled = &self.schedule[slot];
         let failed = attempts.iter().filter(|game| game["end"] != "natural");
-        let mut document = self.document("fatal");
-        document["phase"] = json!("collecting");
-        document["slot"] = json!(slot);
-        document["pair_index"] = json!(slot / 2);
-        document["episode_id"] = json!(scheduled.episode_id);
-        document["scheduled_seed"] = json!(scheduled.seed);
-        document["learner_seat"] = json!(scheduled.learner_seat);
+        let mut document = self.slot_document("fatal", slot, &attempts);
+        document["phase"] = json!(self.phase());
         document["reason"] = json!(failure.reason);
         document["error"] = json!(failure.text);
         document["failed_attempts"] = json!(failed.count());
-        document["attempts"] = json!(attempts);
         let rows: Vec<_> = non_natural.iter().filter(|row| row.slot == slot).collect();
         document["non_natural"] = json!(rows);
         let rows: Vec<_> = voids.iter().filter(|row| row.slot == slot).collect();
@@ -910,7 +1048,7 @@ impl Batch {
     fn fatal_outside_a_slot(&self, error: &str) {
         self.stop();
         let mut document = self.document("fatal");
-        document["phase"] = json!("collecting");
+        document["phase"] = json!(self.phase());
         document["slot"] = Value::Null;
         document["reason"] = json!(CollectionStopReasonV1::OtherFatal);
         document["error"] = json!(error);
@@ -921,16 +1059,19 @@ impl Batch {
         let written = self.start.publish(&name, document);
         let mut state = lock(&self.state);
         match written {
-            Ok(()) => {
-                self.start.recorded.store(true, Ordering::Release);
-                state.fatal.push(json!({
-                    "file": name,
-                    "slot": document["slot"],
-                    "reason": document["reason"],
-                }));
-            }
+            Ok(_) => self.on_file(&mut state, name, document),
             Err(error) => state.faults.push(error),
         }
+    }
+
+    /// The fatal outcome in `document` is synced as `name`.
+    fn on_file(&self, state: &mut State, name: String, document: &Value) {
+        self.start.recorded.store(true, Ordering::Release);
+        state.fatal.push(json!({
+            "file": name,
+            "slot": document["slot"],
+            "reason": document["reason"],
+        }));
     }
 }
 
@@ -973,10 +1114,11 @@ impl Batch {
             let faulty = !state.faults.is_empty();
             let recorded = faulty || !state.fatal.is_empty();
             let (now, games) = self.look(&state);
-            drop(state);
             if let Some(deciding) = deciding_game(&games) {
-                return self.end_with_gap(now, &games, deciding);
+                // Under the lock, so that nothing ends after this look.
+                return self.end_with_gap(&state, now, &games, deciding);
             }
+            drop(state);
             let open: Vec<usize> = games
                 .iter()
                 .filter(|(_, sample)| sample.end.is_none())
@@ -1013,7 +1155,13 @@ impl Batch {
         (now, attempts.into_iter().zip(samples).collect())
     }
 
-    fn end_with_gap(&self, now: Instant, games: &[(Arc<Attempt>, Sample)], deciding: usize) {
+    fn end_with_gap(
+        &self,
+        state: &State,
+        now: Instant,
+        games: &[(Arc<Attempt>, Sample)],
+        deciding: usize,
+    ) {
         let (attempt, sample) = &games[deciding];
         let mut document = self.document("gap");
         document["look_ns"] = json!(self.start.nanos(now));
@@ -1028,16 +1176,22 @@ impl Batch {
             })
             .map(|(_, (attempt, sample))| self.game(now, attempt, sample))
             .collect();
-        {
-            // A repeat must never hide one of these.
-            let state = lock(&self.state);
-            document["fatal"] = json!(state.fatal);
-            document["faults"] = json!(state.faults);
+        // A repeat must never hide one of these.
+        document["fatal"] = json!(state.fatal);
+        document["faults"] = json!(state.faults);
+        if self.is_panel() {
+            let results = state.slots.iter().enumerate();
+            document["results"] = results
+                .filter_map(|(slot, over)| {
+                    let sha256 = over.published.as_ref()?;
+                    Some(json!({"slot": slot, "sha256": sha256}))
+                })
+                .collect();
         }
         let (slot, number) = (attempt.game.slot, attempt.attempt);
         let name = format!("gap-{}.json", self.update);
         match self.start.publish(&name, &document) {
-            Ok(()) => self.start.end(
+            Ok(_) => self.start.end(
                 GAP_EXIT,
                 &format!("slot {slot}, attempt {number}: no decision for {WATCHDOG_SECONDS} s"),
             ),
@@ -1063,8 +1217,13 @@ fn deciding_game(games: &[(Arc<Attempt>, Sample)]) -> Option<usize> {
 /// The evidence of the batch.
 impl Batch {
     /// Every worker and the judge have ended. Writes the final record, and
-    /// ends the process if the evidence is not complete.
-    fn settle(&self, result: Result<&Value, &str>, output: &Path) -> Result<(), String> {
+    /// ends the process if the evidence is not complete. Only an update has a
+    /// collection and an output.
+    fn settle(
+        &self,
+        result: Result<Option<&Value>, &str>,
+        output: Option<&Path>,
+    ) -> Result<(), String> {
         if let Err(error) = result {
             if !self.failure_on_file(output) {
                 self.fatal_outside_a_slot(error);
@@ -1072,7 +1231,8 @@ impl Batch {
         }
         let mut document = self.document("final");
         document["outcome"] = json!(match result {
-            Ok(_) => "collected",
+            Ok(Some(_)) => "collected",
+            Ok(None) => "played",
             Err(_) => "failed",
         });
         document["error"] = json!(result.err());
@@ -1084,9 +1244,12 @@ impl Batch {
             if state.stopped_at.is_some() {
                 state.faults.push("a stopped batch was collected".into());
             }
-            match fs::read(output.join("collection.json")) {
-                Ok(bytes) => document["collection_sha256"] = json!(hex(&Sha256::digest(&bytes))),
-                Err(error) => state.faults.push(format!("collection.json: {error}")),
+            match output.map(|output| fs::read(output.join("collection.json"))) {
+                Some(Ok(bytes)) => {
+                    document["collection_sha256"] = json!(hex(&Sha256::digest(&bytes)));
+                }
+                Some(Err(error)) => state.faults.push(format!("collection.json: {error}")),
+                None => {}
             }
         }
         let nanos = |at: Option<Instant>| at.map(|at| self.start.nanos(at));
@@ -1101,6 +1264,10 @@ impl Batch {
                 .iter()
                 .filter(|(attempt, _)| attempt.game.slot == index)
                 .collect();
+            let published = match self.purpose {
+                Purpose::Update { .. } => "trajectory_sha256",
+                Purpose::Panel(_) => "game_sha256",
+            };
             slots.push(json!({
                 "slot": index,
                 "pair_index": index / 2,
@@ -1108,13 +1275,17 @@ impl Batch {
                 "scheduled_seed": scheduled.seed,
                 "learner_seat": scheduled.learner_seat,
                 "outcome": slot.outcome(),
-                "trajectory_sha256": slot.published,
+                published: slot.published,
                 "attempts": attempts
                     .iter()
                     .map(|(attempt, sample)| self.game(now, attempt, sample))
                     .collect::<Vec<_>>(),
             }));
-            let collected = result.ok().map(|c| &c["trajectories"][index]["sha256"]);
+            // A read has no list of its games besides this one.
+            let own = json!(slot.published);
+            let collected = result
+                .ok()
+                .map(|c| c.map_or(&own, |c| &c["trajectories"][index]["sha256"]));
             if let Err(error) = slot.check(&attempts, collected) {
                 state.faults.push(format!("slot {index}: {error}"));
             }
@@ -1137,9 +1308,10 @@ impl Batch {
 
     /// Whether a slot's file, a fault or the collector's own stop record
     /// already names the reason of a failed batch.
-    fn failure_on_file(&self, output: &Path) -> bool {
+    fn failure_on_file(&self, output: Option<&Path>) -> bool {
         let state = lock(&self.state);
-        let stop_record = output.join(COLLECTION_STOP_FILE_V1).is_file();
+        let stop_record =
+            output.is_some_and(|output| output.join(COLLECTION_STOP_FILE_V1).is_file());
         if stop_record {
             self.start.recorded.store(true, Ordering::Release);
         }
@@ -1148,9 +1320,14 @@ impl Batch {
 
     fn document(&self, kind: &str) -> Value {
         let mut document = self.start.document(kind);
-        document["iteration"] = json!(self.iteration);
         document["update"] = json!(self.update);
-        document["after"] = json!(self.after);
+        match &self.purpose {
+            Purpose::Update { iteration, after } => {
+                document["iteration"] = json!(iteration);
+                document["after"] = json!(after);
+            }
+            Purpose::Panel(identity) => document["read"] = identity.clone(),
+        }
         document
     }
 
@@ -1158,7 +1335,7 @@ impl Batch {
     fn show(&self, document: &mut Value) {
         let state = lock(&self.state);
         let entered = match (state.asked_at, state.allowed_at) {
-            (_, Some(at)) => Some(("collecting", at)),
+            (_, Some(at)) => Some((self.phase(), at)),
             (Some(at), None) => Some(("waiting", at)),
             (None, None) => None,
         };
@@ -1166,15 +1343,22 @@ impl Batch {
             document["phase"] = json!(phase);
             document["phase_ms"] = json!(since.elapsed().as_millis() as u64);
         }
-        document["after"] = json!(self.after);
+        match &self.purpose {
+            Purpose::Update { after, .. } => document["after"] = json!(after),
+            Purpose::Panel(identity) => document["read"] = identity.clone(),
+        }
         document["scheduled_slots"] = json!(self.schedule.len());
+        let over = state.slots.iter().filter(|slot| slot.published.is_some());
+        document["finished_slots"] = json!(over.count());
         document["stopping"] = json!(state.stopped_at.is_some());
         document["fatal"] = json!(state.fatal);
         document["faults"] = json!(state.faults);
         let (now, games) = self.look(&state);
         drop(state);
+        // A read has too many finished games to show them every second.
         document["games"] = games
             .iter()
+            .filter(|(_, sample)| !self.is_panel() || sample.end.is_none())
             .map(|(attempt, sample)| self.game(now, attempt, sample))
             .collect();
     }
@@ -1185,7 +1369,7 @@ impl Batch {
         let game = &attempt.game;
         let playing = sample.end.is_none() && sample.terminal_at.is_none();
         let idle = now.saturating_duration_since(sample.last_progress);
-        json!({
+        let mut shown = json!({
             "pair_index": game.pair_index,
             "slot": game.slot,
             "attempt": attempt.attempt,
@@ -1213,7 +1397,14 @@ impl Batch {
                 End::Cancelled => "cancelled",
             }),
             "ended_ns": sample.ended_at.map(nanos),
-        })
+        });
+        if self.is_panel() {
+            shown["driver_decisions"] = json!(sample.driver_decisions);
+            if sample.first_expiry.is_some() {
+                shown["first_expiry"]["driver_decisions"] = json!(sample.expiry_driver_decisions);
+            }
+        }
+        shown
     }
 }
 
@@ -1223,6 +1414,8 @@ impl Slot {
             Outcome::Failed
         } else if self.cancelled {
             Outcome::Cancelled
+        } else if self.halted {
+            Outcome::Halted
         } else if self.published.is_some() {
             Outcome::Completed
         } else {
@@ -1245,11 +1438,15 @@ impl Slot {
             outcome != Outcome::NotStarted || attempts.is_empty(),
             "its last attempt has no outcome",
         )?;
-        if outcome == Outcome::Completed {
+        let end = match outcome {
+            Outcome::Completed => Some(End::Natural),
+            Outcome::Halted => Some(End::NonNatural),
+            _ => None,
+        };
+        if end.is_some() {
             ensure(
                 attempts.last().is_some_and(|(_, sample)| {
-                    sample.end == Some(End::Natural)
-                        && Some(sample.physical_decisions) == self.decisions
+                    sample.end == end && Some(sample.physical_decisions) == self.decisions
                 }),
                 "its published game is not the last attempt",
             )?;
@@ -1258,7 +1455,7 @@ impl Slot {
             return Ok(());
         };
         ensure(
-            outcome == Outcome::Completed && collected.as_str() == self.published.as_deref(),
+            end.is_some() && collected.as_str() == self.published.as_deref(),
             "the collection holds another game or none",
         )
     }

@@ -20,6 +20,8 @@ use std::sync::Barrier;
 
 const RUN: &str = "made-up-run";
 const START: u64 = 3;
+/// The identity of a made-up development read.
+const READ: &str = "made-up read";
 
 /// In one step, as a launcher writes.
 fn write_json(path: &Path, document: &Value) {
@@ -88,6 +90,15 @@ struct Table {
 
 impl Table {
     fn new(label: &str, games: usize) -> Self {
+        Self::of(label, games, false)
+    }
+
+    /// A development read in place of an update.
+    fn read(label: &str, games: usize) -> Self {
+        Self::of(label, games, true)
+    }
+
+    fn of(label: &str, games: usize, read: bool) -> Self {
         let root = TempTestDir::new_v1(label);
         let folder = new_folder(&root);
         let supervision = open(&folder);
@@ -107,7 +118,11 @@ impl Table {
             })
             .collect();
         let after = AfterV1::Complete("ab".repeat(32));
-        let (batch, observer) = supervision.batch(&episodes, after.clone()).unwrap();
+        let (batch, observer) = if read {
+            supervision.new_batch(&episodes, 37, Purpose::Panel(json!(READ)))
+        } else {
+            supervision.batch(&episodes, after.clone()).unwrap()
+        };
         let zero = supervision.start.origin + Duration::from_secs(1);
         let table = Self {
             batch,
@@ -167,6 +182,29 @@ impl Table {
 
     fn end(&self, game: ActiveAttempt, end: End, seconds: f64) {
         timed::end(game, end, self.at(seconds));
+    }
+
+    /// One accepted decision of a read, after `physical` complete ones.
+    fn accept(&self, game: &ActiveAttempt, physical: u64, seconds: f64) {
+        timed::accept(game, physical, self.at(seconds));
+    }
+
+    /// A game of a read is over after seven decisions, with its result.
+    fn finish(
+        &self,
+        slot: usize,
+        game: ActiveAttempt,
+        end: End,
+        failure: Option<&SlotFailureV1>,
+    ) -> Result<(), String> {
+        self.accept(&game, 7, 1.0);
+        let result = json!({"physical_decisions": 7});
+        self.batch.keep_result(slot, game, end, failure, &result)
+    }
+
+    fn result(&self, slot: usize, end: End, failure: Option<&SlotFailureV1>) -> Result<(), String> {
+        let game = self.begin(slot, 1, 0.0).unwrap();
+        self.finish(slot, game, end, failure)
     }
 
     /// One look of the judge, and the exit code if it ended the process.
@@ -625,7 +663,10 @@ fn a_panic_outside_a_game_is_fatal_at_once() {
 fn a_complete_batch_leaves_its_final_record() {
     let table = Table::new("m3-final", 4);
     let (output, collection) = table.collected();
-    table.batch.settle(Ok(&collection), &output).unwrap();
+    table
+        .batch
+        .settle(Ok(Some(&collection)), Some(&output))
+        .unwrap();
     assert_eq!(exit_code(&table.supervision), None);
     let last = table.file("final-37.json");
     assert_eq!(last["schema"], "mtg-kernel-m3-final/v1");
@@ -689,7 +730,10 @@ fn an_incomplete_record_is_a_fault() {
         let table = Table::new("m3-incomplete", 2);
         let (output, mut collection) = table.collected();
         spoil(&table, &mut collection, &output);
-        let error = table.batch.settle(Ok(&collection), &output).unwrap_err();
+        let error = table
+            .batch
+            .settle(Ok(Some(&collection)), Some(&output))
+            .unwrap_err();
         assert!(error.contains(fault), "{fault}: {error}");
         assert_eq!(exit_code(&table.supervision), Some(77), "{fault}");
         if !table.folder.join("final-37.json").is_dir() {
@@ -718,7 +762,10 @@ fn a_failed_batch_leaves_its_final_record() {
     table.fail(0, 1.0);
     lock(&table.batch.state).slots[1].cancelled = true;
     table.end(game, End::Cancelled, 2.0);
-    table.batch.settle(Err("slot 0 failed"), &output).unwrap();
+    table
+        .batch
+        .settle(Err("slot 0 failed"), Some(&output))
+        .unwrap();
     assert_eq!(exit_code(&table.supervision), None);
     let last = table.file("final-37.json");
     assert_eq!(last["outcome"], "failed");
@@ -737,7 +784,7 @@ fn a_failed_batch_leaves_its_final_record() {
     let table = Table::new("m3-failed", 2);
     let output = table.root.join("collect");
     fs::create_dir(&output).unwrap();
-    table.batch.settle(Err("the model"), &output).unwrap();
+    table.batch.settle(Err("the model"), Some(&output)).unwrap();
     assert_eq!(table.file("fatal-37.json")["error"], "the model");
     assert_eq!(table.file("final-37.json")["fatal"][0]["slot"], Value::Null);
 
@@ -746,7 +793,7 @@ fn a_failed_batch_leaves_its_final_record() {
     let output = table.root.join("collect");
     fs::create_dir(&output).unwrap();
     write_json(&output.join(COLLECTION_STOP_FILE_V1), &json!({}));
-    table.batch.settle(Err("a cap"), &output).unwrap();
+    table.batch.settle(Err("a cap"), Some(&output)).unwrap();
     assert!(!table.has("fatal-37.json"));
     assert_eq!(table.file("final-37.json")["error"], "a cap");
     table.supervision.finish_v1(Some("a cap"));
@@ -785,6 +832,7 @@ fn a_folder_belongs_to_one_start() {
     write_json(&folder.join("start.json"), &start_file());
     for used in [
         "trainer.json",
+        "game-4-0.json",
         "gap-4.json",
         "fatal-4-0.json",
         "final-4.json",
@@ -933,6 +981,131 @@ fn only_the_permission_for_this_batch_counts() {
     assert!(lock(&table.batch.state).ended);
     assert!(table.faults().is_empty());
     assert!(!table.has("fatal-37.json"));
+}
+
+// ---- A development read ------------------------------------------------------------------
+
+/// Three substeps and the end of a physical decision, 500 s apart. Each one
+/// renews the clock, and the files count both kinds.
+#[test]
+fn every_accepted_decision_renews_the_clock_of_a_read() {
+    let table = Table::read("m3-read-clock", 2);
+    let game = table.begin(0, 1, 0.0).unwrap();
+    for (physical, seconds) in [(0, 500.0), (0, 1_000.0), (0, 1_500.0), (1, 2_000.0)] {
+        table.accept(&game, physical, seconds);
+    }
+    assert_eq!(table.look(2_599.999), None);
+    assert_eq!(table.look(2_600.0), Some(75));
+    let gap = table.file("gap-37.json");
+    assert_eq!(gap["read"], READ);
+    assert!(gap.get("iteration").is_none() && gap.get("after").is_none());
+    let deciding = &gap["deciding"];
+    for shown in [deciding, &deciding["first_expiry"]] {
+        assert_eq!(shown["physical_decisions"], 1);
+        assert_eq!(shown["driver_decisions"], 4);
+    }
+    assert_eq!(deciding["first_expiry"]["deadline_ns"], table.ns(2_600.0));
+}
+
+#[test]
+fn a_game_of_a_read_has_one_attempt() {
+    for end in [End::NonNatural, End::EncoderRefusal] {
+        let table = Table::read("m3-read-once", 2);
+        let game = table.begin(0, 1, 0.0).unwrap();
+        table.end(game, end, 1.0);
+        assert!(table.begin(0, 2, 2.0).is_none());
+        let faults = table.faults();
+        assert!(faults[0].contains("slot 0: it differs"), "{faults:?}");
+    }
+}
+
+/// Slot 1 stands still. What is on file by then is in the gap file.
+#[test]
+fn a_gap_file_lists_the_results_of_a_read() {
+    let table = Table::read("m3-read-gap", 4);
+    let _still = table.begin(1, 1, 0.0).unwrap();
+    for (slot, end) in [(2, End::NonNatural), (0, End::Natural)] {
+        table.result(slot, end, None).unwrap();
+    }
+    assert_eq!(table.look(600.0), Some(75));
+    let gap = table.file("gap-37.json");
+    assert_eq!(gap["deciding"]["slot"], 1);
+    let digest = |slot| {
+        let bytes = fs::read(table.folder.join(format!("game-37-{slot}.json"))).unwrap();
+        json!({"slot": slot, "sha256": hex(&Sha256::digest(&bytes))})
+    };
+    assert_eq!(gap["results"], json!([digest(0), digest(2)]));
+    let others = gap["others"].as_array().unwrap();
+    assert_eq!(others.len(), 1);
+    assert_eq!(others[0]["slot"], 2);
+    assert_eq!(others[0]["end"], "non_natural");
+}
+
+/// Nothing starts after a failure, and its file has the result too.
+#[test]
+fn a_failure_of_a_read_is_on_file_at_once() {
+    let table = Table::read("m3-read-fatal", 2);
+    let failure = SlotFailureV1 {
+        reason: CollectionStopReasonV1::FatalRefusal,
+        text: "no such row".into(),
+    };
+    let error = table.result(0, End::EncoderRefusal, Some(&failure));
+    assert_eq!(error.unwrap_err(), "no such row");
+    assert!(table.begin(1, 1, 3.0).is_none());
+    assert!(!table.has("game-37-0.json"));
+    let fatal = table.file("fatal-37-0.json");
+    for (member, value) in [
+        ("read", json!(READ)),
+        ("phase", json!("playing")),
+        ("reason", json!("fatal_refusal")),
+        ("error", json!("no such row")),
+        ("result", json!({"physical_decisions": 7})),
+    ] {
+        assert_eq!(fatal[member], value, "{member}");
+    }
+    assert_eq!(fatal["attempts"][0]["end"], "encoder_refusal");
+    table.batch.settle(Err("no such row"), None).unwrap();
+    assert!(!table.has("fatal-37.json"));
+    let last = table.file("final-37.json");
+    assert_eq!(last["outcome"], "failed");
+    assert_eq!(last["fatal"][0]["file"], "fatal-37-0.json");
+    assert_eq!(last["slots"][0]["outcome"], "failed");
+    assert_eq!(last["slots"][1]["outcome"], "cancelled");
+}
+
+/// A halt is a result. A slot without one is a fault.
+#[test]
+fn a_read_is_complete_with_a_result_for_every_slot() {
+    let table = Table::read("m3-read-final", 2);
+    let game = table.begin(1, 1, 0.0).unwrap();
+    table.result(0, End::NonNatural, None).unwrap();
+    let mut shown = json!({});
+    table.batch.show(&mut shown);
+    assert_eq!(shown["read"], READ);
+    assert_eq!(shown["scheduled_slots"], 2);
+    assert_eq!(shown["finished_slots"], 1);
+    let running = shown["games"].as_array().unwrap();
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0]["slot"], 1);
+    table.finish(1, game, End::Natural, None).unwrap();
+    table.batch.settle(Ok(None), None).unwrap();
+    assert_eq!(exit_code(&table.supervision), None);
+    let last = table.file("final-37.json");
+    assert_eq!(last["read"], READ);
+    assert_eq!(last["outcome"], "played");
+    for (slot, outcome) in ["halted", "completed"].into_iter().enumerate() {
+        let bytes = fs::read(table.folder.join(format!("game-37-{slot}.json"))).unwrap();
+        let shown = &last["slots"][slot];
+        assert_eq!(shown["outcome"], outcome);
+        assert_eq!(shown["game_sha256"], hex(&Sha256::digest(&bytes)));
+        assert!(shown.get("trajectory_sha256").is_none());
+    }
+
+    let table = Table::read("m3-read-hole", 2);
+    table.result(0, End::Natural, None).unwrap();
+    let error = table.batch.settle(Ok(None), None).unwrap_err();
+    assert!(error.contains("slot 1: the collection holds"), "{error}");
+    assert_eq!(exit_code(&table.supervision), Some(77));
 }
 
 // ---- Real games ------------------------------------------------------------------------

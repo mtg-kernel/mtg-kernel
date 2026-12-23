@@ -99,6 +99,13 @@ pub(super) struct Sample {
     /// `last_action` at the first expiry.
     #[cfg(feature = "eternal-fixtures")]
     pub(super) expiry_action: Option<(Option<u16>, u8)>,
+    /// Every accepted decision, substeps included. Only a development read
+    /// counts them.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) driver_decisions: u64,
+    /// `driver_decisions` at the first expiry.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) expiry_driver_decisions: u64,
 }
 
 impl Sample {
@@ -135,6 +142,7 @@ impl Sample {
             #[cfg(feature = "eternal-fixtures")]
             {
                 self.expiry_action = self.last_action;
+                self.expiry_driver_decisions = self.driver_decisions;
             }
         }
         self
@@ -144,6 +152,17 @@ impl Sample {
         if self.end.is_none() && count > self.physical_decisions && now >= self.last_progress {
             *self = self.at(now);
             self.physical_decisions = count;
+            self.last_progress = now;
+        }
+    }
+
+    /// In a development read every accepted decision renews the clock.
+    #[cfg(feature = "eternal-fixtures")]
+    fn accept(&mut self, physical_decisions: u64, now: Instant) {
+        if self.end.is_none() && now >= self.last_progress {
+            *self = self.at(now);
+            self.driver_decisions += 1;
+            self.physical_decisions = physical_decisions;
             self.last_progress = now;
         }
     }
@@ -259,6 +278,10 @@ fn begin_at(
             terminal_at: None,
             #[cfg(feature = "eternal-fixtures")]
             expiry_action: None,
+            #[cfg(feature = "eternal-fixtures")]
+            driver_decisions: 0,
+            #[cfg(feature = "eternal-fixtures")]
+            expiry_driver_decisions: 0,
         }),
     });
     observer.starts.send(Arc::clone(&handle)).ok()?;
@@ -288,6 +311,14 @@ impl ActiveAttempt {
     }
 
     pub(super) fn after_step(&self, initial: u64, physical: u64) {
+        #[cfg(feature = "eternal-fixtures")]
+        if self.batch.as_ref().is_some_and(|batch| batch.is_panel()) {
+            let physical_decisions = physical.saturating_sub(initial);
+            self.handle
+                .state()
+                .accept(physical_decisions, Instant::now());
+            return;
+        }
         self.handle
             .state()
             .advance(physical.saturating_sub(initial), Instant::now());
@@ -308,6 +339,12 @@ impl ActiveAttempt {
         let slot = self.handle.game.slot;
         self.cancelled = self.batch.as_ref().is_some_and(|batch| batch.cancels(slot));
         self.cancelled
+    }
+
+    /// Ends the attempt now, with an outcome that its caller has classified.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) fn end_as(mut self, end: End) {
+        self.end = end;
     }
 }
 
@@ -556,6 +593,11 @@ pub(super) mod timed {
 
     pub(in super::super) fn step(active: &ActiveAttempt, count: u64, now: Instant) {
         active.handle.state().advance(count, now);
+    }
+
+    /// One accepted decision of a development read.
+    pub(in super::super) fn accept(active: &ActiveAttempt, physical: u64, now: Instant) {
+        active.handle.state().accept(physical, now);
     }
 
     pub(in super::super) fn game_over(active: &ActiveAttempt, now: Instant) {
