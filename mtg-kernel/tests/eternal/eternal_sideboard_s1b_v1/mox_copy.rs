@@ -251,7 +251,7 @@ fn goblin_welder_keeps_the_land_when_the_sacrificed_priest_exiles_a_mox_diamond_
 /// already discarded then. A game saved at that question goes on.
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
-fn goblin_welder_asks_how_the_artifact_is_exiled_after_a_mox_diamond_copy_paid() {
+fn popular_goblin_welder_asks_how_the_artifact_is_exiled_after_a_mox_diamond_copy_paid() {
     for (player, owner) in SEATS {
         for void in [false, true] {
             let mut state = game(&["Lightning Bolt"; 20]);

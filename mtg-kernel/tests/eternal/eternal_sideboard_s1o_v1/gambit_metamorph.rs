@@ -377,7 +377,7 @@ fn stronghold_gambit_voidwalker_exiles_a_mox_diamond_copy_only_if_it_was_there_b
 /// the same question after the cards entered, and the game stops there (#1785).
 #[cfg(feature = "popular-202612-fixtures")]
 #[test]
-fn stronghold_gambit_asks_how_a_mox_diamond_copy_is_exiled_after_the_other_one_paid() {
+fn popular_stronghold_gambit_asks_how_a_mox_diamond_copy_is_exiled_after_the_other_one_paid() {
     for caster in [P0, P1] {
         for void in [false, true] {
             let owner = caster.opponent();
