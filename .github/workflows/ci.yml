@@ -2500,15 +2500,16 @@ jobs:
           fi
           python python/tools/run_rust_integration_tests.py standard_integration --features eternal-fixtures,m5-driver-fixtures
 
-      # Use the shared features for both examples. The launcher tests
+      # Use the shared features for all three examples. The launcher tests
       # need the short trained lineage from m5-driver-fixtures.
-      - name: Run the Cube launcher and census example tests
+      - name: Run the Cube launcher, panel and census example tests
         if: matrix.group == 'eternal-examples'
         run: |
           if [ "$RUNNER_OS" = Linux ]; then
             export CARGO_BUILD_JOBS=4
           fi
           cargo test --release --locked -p mtg-kernel --features eternal-fixtures,m5-driver-fixtures --example cube_training_launcher_v1
+          cargo test --release --locked -p mtg-kernel --features eternal-fixtures,m5-driver-fixtures --example cube_t13_panel_v1
           python python/tools/run_rust_lib_filters.py --features eternal-fixtures,m5-driver-fixtures --example cube_b_census_v1 issue1342_
 
       - name: Upload the names of the tests this part executed

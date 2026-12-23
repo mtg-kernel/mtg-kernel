@@ -959,6 +959,7 @@ class MatrixTests(unittest.TestCase):
         root = WORKFLOW.parents[2]
         manifest = tomllib.loads((root / "mtg-kernel" / "Cargo.toml").read_text(encoding="utf-8"))
         (example,) = [entry for entry in manifest["example"] if entry["name"] == "cube_training_launcher_v1"]
+        (panel,) = [entry for entry in manifest["example"] if entry["name"] == "cube_t13_panel_v1"]
         source = (root / "mtg-kernel" / "examples" / "cube_training_launcher_v1.rs").read_text(encoding="utf-8")
         self.assertIn('#[path = "cube_training_launcher/tests.rs"]\nmod tests;', source)
         tests = (root / "mtg-kernel" / "examples" / "cube_training_launcher" / "tests.rs").read_text(encoding="utf-8")
@@ -970,16 +971,20 @@ class MatrixTests(unittest.TestCase):
         self.assertIn("        if: matrix.group == 'eternal-examples'\n", step)
         prefix = "cargo test --release --locked -p mtg-kernel --features eternal-fixtures,m5-driver-fixtures --example "
         command = prefix + "cube_training_launcher_v1"
+        # #1342: the tests of the panel's supervisor exist only in this example.
+        supervisor = prefix + "cube_t13_panel_v1"
         census = ("python python/tools/run_rust_lib_filters.py --features eternal-fixtures,m5-driver-fixtures "
                   "--example cube_b_census_v1 issue1342_")
-        # Both commands must run outside the Linux-only limit, including on Windows.
+        # All commands must run outside the Linux-only limit, including on Windows.
         script = step.split("        run: |\n", 1)[1].splitlines()
         self.assertEqual([line.strip() for line in script if line.strip()],
-                         ['if [ "$RUNNER_OS" = Linux ]; then', "export CARGO_BUILD_JOBS=4", "fi", command, census])
-        for example_command in (command, census):
+                         ['if [ "$RUNNER_OS" = Linux ]; then', "export CARGO_BUILD_JOBS=4", "fi", command, supervisor,
+                          census])
+        for example_command in (command, supervisor, census):
             self.assertEqual(WORKFLOW.read_text(encoding="utf-8").count(example_command), 1)
         features = command.split("--features ", 1)[1].split()[0].split(",")
-        self.assertLessEqual(set(example["required-features"]), set(features))
+        for entry in (example, panel):
+            self.assertLessEqual(set(entry["required-features"]), set(features))
         # It follows the step that checks the shared build was reused, so it links that build's plain library.
         names = list(steps)
         self.assertLess(names.index("Check that Cargo reuses the shared build"),
