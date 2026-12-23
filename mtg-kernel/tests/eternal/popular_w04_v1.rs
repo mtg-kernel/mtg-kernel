@@ -705,6 +705,139 @@ fn ultima_destroys_together_discards_waiting_deaths_and_ends_the_turn() {
     assert!(s.players[1].hand.is_empty());
 }
 
+/// `actor`'s Thespian's Stage becomes a copy of `land`. As a copy, its own
+/// ability follows the printed ones of the copied card.
+fn stage_copy(s: &mut GameState, actor: PlayerId, stage: ObjectId, land: ObjectId) {
+    let shown = s.objects.get(stage).card_def;
+    let own = if shown == id("Thespian's Stage") {
+        0
+    } else {
+        CARD_DEFS[shown as usize].activated_abilities.len() as u8
+    };
+    s.objects.get_mut(stage).tapped = false;
+    pool(s, actor, &[], 2);
+    activate(s, stage, own);
+    choose_target(s, Target::Object(land));
+    settled(s);
+    assert_eq!(s.objects.get(stage).card_def, s.objects.get(land).card_def);
+}
+
+fn is_creature(s: &GameState, object: ObjectId) -> bool {
+    engine::object_has_type(s, object, mtg_kernel::card_def::CardType::Creature)
+}
+
+/// `actor`'s Thespian's Stage animated itself as a copy of `model` and shows
+/// an Island now. Returns the Stage and the `model`.
+fn hidden_animation(
+    actor: PlayerId,
+    model: &str,
+    colors: &[ManaColor],
+    generic: u8,
+) -> (GameState, ObjectId, ObjectId) {
+    let mut s = plains();
+    s.active_player = actor;
+    s.priority_player = actor;
+    let model = put(&mut s, actor, model, Zone::Battlefield);
+    let island = put(&mut s, actor, "Island", Zone::Battlefield);
+    let stage = put(&mut s, actor, "Thespian's Stage", Zone::Battlefield);
+    stage_copy(&mut s, actor, stage, model);
+    pool(&mut s, actor, colors, generic);
+    activate(&mut s, stage, 0);
+    settled(&mut s);
+    assert!(is_creature(&s, stage));
+    stage_copy(&mut s, actor, stage, island);
+    assert!(!is_creature(&s, stage));
+    (s, stage, model)
+}
+
+/// `actor` casts Ultima, and its cleanup ends the turn.
+fn ultima_ends_the_turn(s: &mut GameState, actor: PlayerId, stage: ObjectId) {
+    let ultima = put(s, actor, "Ultima", Zone::Hand);
+    pool(s, actor, &[W, W], 3);
+    cast(s, ultima, &[]);
+    settled(s);
+    assert_eq!(zone(s, ultima), Zone::Exile);
+    assert_eq!(zone(s, stage), Zone::Battlefield);
+    assert_eq!(s.active_player, actor.opponent());
+}
+
+/// Saves the game, changes the duration in the last record of an animation,
+/// and loads it.
+fn reload_with_recorded_duration(s: &mut GameState, until_end_of_turn: bool) {
+    let mut save = serde_json::to_value(&*s).unwrap();
+    let record = save["engine"]["event_history"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .rev()
+        .find_map(|event| {
+            event
+                .get_mut("CopyEntryProvenanceV1")?
+                .get_mut("journal")?
+                .get_mut("LandAnimated")
+        })
+        .expect("the animation was recorded");
+    record["until_end_of_turn"] = until_end_of_turn.into();
+    *s = serde_json::from_value(save).unwrap();
+}
+
+/// Ultima has its own cleanup, and a reload replays it. #1574.
+#[test]
+fn ultima_ends_a_temporary_animation_hidden_by_a_copy() {
+    for actor in [P0, P1] {
+        for reloaded in [false, true] {
+            let (mut s, stage, pit) = hidden_animation(actor, "Creeping Tar Pit", &[U, B], 1);
+            ultima_ends_the_turn(&mut s, actor, stage);
+            if reloaded {
+                s = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+            }
+
+            // In the opponent's turn it is a Tar Pit again, but not animated.
+            assert!(matches!(next(&mut s), Decision::CastSpellOrPass { .. }));
+            assert_eq!(s.priority_player, actor.opponent());
+            act(&mut s, Action::Pass);
+            stage_copy(&mut s, actor, stage, pit);
+            assert!(!is_creature(&s, stage));
+        }
+    }
+}
+
+/// Before #1574, Ultima's cleanup looked at the Island and kept the temporary
+/// animation. The save holds that result, a reload replays the cleanup with
+/// another one, and the game stops. If the animation was permanent, both
+/// results are the same and the game goes on.
+///
+/// While its record says "permanent", an animation outlasts the cleanup as it
+/// did then, so the save is the one of a game from before #1574.
+#[test]
+fn ultima_stops_an_older_save_whose_cleanup_kept_a_temporary_animation() {
+    for actor in [P0, P1] {
+        let (mut s, stage, _) = hidden_animation(actor, "Creeping Tar Pit", &[U, B], 1);
+        reload_with_recorded_duration(&mut s, false);
+        ultima_ends_the_turn(&mut s, actor, stage);
+        assert!(s.objects.get(stage).v4.animation_timestamp.is_some());
+        reload_with_recorded_duration(&mut s, true);
+        // An answer is refused, and the error names no card.
+        assert!(engine::step(&mut s.clone(), Action::Pass).is_err());
+        assert_eq!(
+            engine::advance_until_decision(&mut s),
+            Decision::Halted {
+                mechanic: engine::UnsupportedMechanic::InvalidEffectContinuation,
+                source: ObjectId(0),
+            }
+        );
+
+        let (mut s, stage, land) = hidden_animation(actor, "Soulstone Sanctuary", &[], 4);
+        ultima_ends_the_turn(&mut s, actor, stage);
+        s = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(matches!(next(&mut s), Decision::CastSpellOrPass { .. }));
+        assert_eq!(s.priority_player, actor.opponent());
+        act(&mut s, Action::Pass);
+        stage_copy(&mut s, actor, stage, land);
+        assert!(is_creature(&s, stage));
+    }
+}
+
 const ADVERSARY: &str = "Ob Nixilis, the Adversary";
 
 #[test]

@@ -53,6 +53,15 @@ pub struct StageV1 {
     end_step: u64,
     phase: PhaseV1,
 }
+impl StageV1 {
+    /// Whether the "until end of turn" effects have ended before this stage.
+    pub(super) fn follows_expiration(&self) -> bool {
+        matches!(
+            self.phase,
+            PhaseV1::Priority | PhaseV1::Finished | PhaseV1::GameOver
+        )
+    }
+}
 fn terminal(phase: PhaseV1) -> bool {
     matches!(
         phase,
@@ -303,12 +312,12 @@ pub(super) fn needs_stages(state: &GameState) -> bool {
                     // Vinestalk's 3/3 effect can outlast the attacking land.
                     .any(|object| {
                         object.v4.temporary_base_pt_v1.is_some()
-                            || animation_expires_at_cleanup(object)
                             // Tough Cookie stores its animation on the target artifact.
                             || object.v4.creature_upgrade.as_ref().is_some_and(|upgrade| {
                                 upgrade.temporary_creature.is_some()
                             })
-                    }));
+                    })
+                || !expiring_animations_v1(state, battlefield_objects(state)).is_empty());
     }
     // Standard and its successors also keep temporary effects and
     // discard observers in catalog-specific records (Crew, Woodland).
