@@ -1896,7 +1896,8 @@ fn export_versioned(
     // The rows of a delayed trigger will name their spells like a live
     // reference, so they take the same tests in the same order (#1691).
     // Whether V followed the spells comes after all of these. An error in the
-    // rows is reported there too.
+    // rows is reported there too. The hand epoch in such a row is the spell's
+    // own cast, as in the receipt of a waiting spell.
     let trigger_rows = delayed_trigger_rows_v1(state);
     let row_spells: BTreeSet<(usize, ObjectId)> = trigger_rows
         .iter()
@@ -1910,7 +1911,11 @@ fn export_versioned(
             ClassV1::Event(e) => row_spells.contains(&(e, r.object)),
             _ => *region == "live" && detached_paid(r).is_none(),
         })
-        .map(|(r, _)| (r.clone(), "live"))
+        .map(|(r, _)| {
+            let cast_receipt = r.cast_receipt || matches!(r.class, ClassV1::Event(_));
+            let r = r.clone();
+            (RefV1 { cast_receipt, ..r }, "live")
+        })
         .collect();
     let hand = same_name_hand_v1(state, &projection, &checked_refs, opp);
     if hand.seam.is_some() {
