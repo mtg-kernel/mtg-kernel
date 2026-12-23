@@ -1122,16 +1122,17 @@ fn order_two_auras(mut game: Game, other: &str) -> (Game, ObjectId, [ObjectId; 2
 
 /// SHA-256 of the real older saves, in the order of `games()`: live and
 /// reloaded for the first player, then for the second. Engine rules 95 (commit
-/// d60c9f82efdd) played `order_two_auras` with a Cub, saved each game at the
-/// question, loaded it again and went on with either order.
+/// d60c9f82efdd) played a copy of `order_two_auras` with a Cub, saved each game
+/// at the question, loaded it again and went on with either order. Live and
+/// reloaded games wrote the same bytes there.
 ///
 /// If a later version writes this scene differently, the model below isn't the
 /// older save any more. Then the test needs the real files, not new hashes.
 const OLDER_SAVES: [&str; 4] = [
-    "NOT FILLED IN YET: SHA-256 of 1619-p0-live.json",
-    "NOT FILLED IN YET: SHA-256 of 1619-p0-reloaded.json",
-    "NOT FILLED IN YET: SHA-256 of 1619-p1-live.json",
-    "NOT FILLED IN YET: SHA-256 of 1619-p1-reloaded.json",
+    "feb94800505ecf15b6a43926018a742ba0f0c004f703e867c85bf228d8f84a32",
+    "feb94800505ecf15b6a43926018a742ba0f0c004f703e867c85bf228d8f84a32",
+    "bf2efdff33cf0970c56befa7d9c0e377ab5bb3077f00879f8c551287ac0e1cef",
+    "bf2efdff33cf0970c56befa7d9c0e377ab5bb3077f00879f8c551287ac0e1cef",
 ];
 
 /// A question about the order of cards in a graveyard keeps the game from
@@ -1190,7 +1191,12 @@ fn issue1619_an_older_question_about_the_order_of_auras_stops_beside_a_cub() {
             let save = serde_json::to_vec(&load(&serde_json::to_vec(&save).unwrap())).unwrap();
             if stops {
                 let model = format!("{:x}", Sha256::digest(&save));
-                assert_eq!(model, real_save, "{label}: not the real older save");
+                assert_eq!(
+                    model, real_save,
+                    "{label}: the model isn't the save that rules 95 wrote. A hash in \
+                     OLDER_SAVES may only come from a file written by that version \
+                     (d60c9f82efdd), never from this test"
+                );
             }
             let mut older = load(&save);
             let made = pool(&[(ManaColor::W, 1)]);
