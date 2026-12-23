@@ -348,15 +348,19 @@ fn flat_matches() -> u64 {
     FLAT_MATCHES_FOR_TEST_V1.with(Cell::get)
 }
 
-/// A V4 fresh source with a GAE checkpoint, its FlatV8 conversion and a
-/// FlatV7 checkpoint of the same state: the two flat sources, each with the
-/// update inputs its checkpoint records.
+/// A V4 fresh source with a GAE checkpoint, its FlatV8 conversion, a FlatV7
+/// checkpoint of the same state and the FlatV8 checkpoint's FlatV9
+/// conversion: the three flat sources in that order, each with the update
+/// inputs its checkpoint records.
 fn flat_sources_v1(root: &Path) -> Vec<(ExpandedModelSourceV1, Vec<PinnedFileV1>)> {
     use crate::native_flat_tensorizer_v7::{
         FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7,
     };
     use crate::native_flat_tensorizer_v8::{
         FEATURE_CONTRACT_DIGEST_V8, FEATURE_ENCODING_DIGEST_V8,
+    };
+    use crate::native_flat_tensorizer_v9::{
+        FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9,
     };
     let v4 = fresh_source_with_v1(
         root,
@@ -367,6 +371,11 @@ fn flat_sources_v1(root: &Path) -> Vec<(ExpandedModelSourceV1, Vec<PinnedFileV1>
         resumed.checkpoint.as_ref().unwrap(),
         &root.join("v8").join("checkpoint.json"),
         7,
+    )
+    .unwrap();
+    let v9 = crate::expanded_deck_training_v1::flat_v9_conversion_v1::write_v9_checkpoint_v1(
+        &v8.pin,
+        &root.join("v9-from-v8").join("checkpoint.json"),
     )
     .unwrap();
     let v7_saved = ExpandedCheckpointV1 {
@@ -401,6 +410,14 @@ fn flat_sources_v1(root: &Path) -> Vec<(ExpandedModelSourceV1, Vec<PinnedFileV1>
                 v7_pin,
             ),
             saved.trajectories,
+        ),
+        (
+            flat(
+                FEATURE_CONTRACT_DIGEST_V9,
+                FEATURE_ENCODING_DIGEST_V9,
+                v9.pin,
+            ),
+            v9.parent.trajectories,
         ),
     ]
 }
@@ -467,16 +484,23 @@ fn a_changed_or_missing_file_fails_a_flat_hit_as_it_fails_a_full_load() {
         let descriptor: ExpandedFreshInitializationSourceV1 =
             serde_json::from_slice(&fs::read(&source.play_import.path).unwrap()).unwrap();
         let reference = initialize(&source).unwrap();
+        // The import itself is read and checked before any lookup.
         let files = [
-            source.checkpoint.as_ref().unwrap().path.clone(),
-            descriptor.parameters.path.clone(),
-            descriptor.initialization.path.clone(),
+            (source.play_import.path.clone(), 0),
+            (source.checkpoint.as_ref().unwrap().path.clone(), 1),
+            (descriptor.parameters.path.clone(), 1),
+            (descriptor.initialization.path.clone(), 1),
         ];
-        for path in files {
+        for (path, lookups) in files {
             let original = fs::read(&path).unwrap();
             let mut changed = original.clone();
             changed[original.len() / 2] ^= 1;
-            for (label, bytes) in [("changed", Some(changed)), ("missing", None)] {
+            let shortened = original[..original.len() - 1].to_vec();
+            for (label, bytes) in [
+                ("changed", Some(changed)),
+                ("shortened", Some(shortened)),
+                ("missing", None),
+            ] {
                 match bytes {
                     Some(bytes) => fs::write(&path, bytes).unwrap(),
                     None => fs::remove_file(&path).unwrap(),
@@ -484,7 +508,8 @@ fn a_changed_or_missing_file_fails_a_flat_hit_as_it_fails_a_full_load() {
                 let full = bypassed(|| initialize(&source)).err().unwrap();
                 let before = flat_matches();
                 let cached = initialize(&source).err().unwrap();
-                assert_eq!(flat_matches(), before + 1, "{label} {}", path.display());
+                let hits = before + lookups;
+                assert_eq!(flat_matches(), hits, "{label} {}", path.display());
                 assert_eq!(cached, full, "{label} {}", path.display());
                 fs::write(&path, &original).unwrap();
             }
@@ -525,6 +550,150 @@ fn flat_entries_serve_only_flat_lookups() {
     assert!(lookup_flat_checkpoint_v1(&without, &descriptor_bytes, None)
         .unwrap()
         .is_none());
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// The same files under another requested identity: each of the three flat
+/// checkpoints is refused as FlatV7, FlatV8 and FlatV9 unless it is one, with
+/// the full load's error, while the right entry is in the cache.
+#[test]
+fn a_flat_entry_never_answers_for_another_flat_identity() {
+    let root = temp_root("flat-identities");
+    let sources: Vec<ExpandedModelSourceV1> = flat_sources_v1(&root)
+        .into_iter()
+        .map(|(source, _)| source)
+        .collect();
+    let descriptor_bytes = fs::read(&sources[0].play_import.path).unwrap();
+    for (own, source) in sources.iter().enumerate() {
+        for (other, requested) in sources.iter().enumerate() {
+            let mixed = ExpandedModelSourceV1 {
+                feature_transfer: requested.feature_transfer.clone(),
+                ..source.clone()
+            };
+            clear_for_test_v1();
+            let (policy, state) = initialize(source).unwrap();
+            let before = flat_matches();
+            initialize(source).unwrap();
+            assert_eq!(flat_matches(), before + 1);
+            if own == other {
+                continue;
+            }
+            let full = bypassed(|| initialize(&mixed)).err().unwrap();
+            assert_eq!(initialize(&mixed).err().unwrap(), full, "{own} as {other}");
+            assert_eq!(flat_matches(), before + 1, "{own} as {other}");
+            // Even a caller that offers this network under the other identity
+            // keeps nothing.
+            let bytes = fs::read(&source.checkpoint.as_ref().unwrap().path).unwrap();
+            let saved: ExpandedCheckpointV1 = serde_json::from_slice(&bytes).unwrap();
+            let identity = inference_identity_v1(source, &policy, &state).unwrap();
+            remember_flat_checkpoint_v1(&mixed, &descriptor_bytes, &policy, &state, &saved);
+            remember_flat_checkpoint_policy_v1(
+                &mixed,
+                &descriptor_bytes,
+                &policy,
+                &identity,
+                &saved,
+            );
+            assert!(
+                lookup_flat_checkpoint_policy_v1(&mixed, &descriptor_bytes, None)
+                    .unwrap()
+                    .is_none(),
+                "{own} as {other}"
+            );
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// Two FlatV9 checkpoints over one import, loaded in turn: every load gives
+/// its own checkpoint's state, whether the cache still holds it or not.
+#[test]
+fn two_flat_v9_sources_in_turn_each_load_their_own_checkpoint() {
+    let root = temp_root("flat-v9-turns");
+    let (first, _) = flat_sources_v1(&root).remove(2);
+    let bytes = fs::read(&first.checkpoint.as_ref().unwrap().path).unwrap();
+    let mut saved: ExpandedCheckpointV1 = serde_json::from_slice(&bytes).unwrap();
+    let (_, state) = bypassed(|| initialize(&first)).unwrap();
+    let mut snapshot = state.snapshot_v1().unwrap();
+    snapshot.parameters[0].values[17] += 0.25;
+    snapshot.adam_step += 1;
+    saved.parameters[0] = ParameterBitsV1::from_native(&snapshot.parameters[0]);
+    saved.adam_step = snapshot.adam_step;
+    saved.state_sha256 = hex(&snapshot.state_sha256_v1().unwrap());
+    let second = ExpandedModelSourceV1 {
+        checkpoint: Some(publish_json(&root, "second-v9.json", &saved).unwrap()),
+        ..first.clone()
+    };
+    let sources = [&first, &second];
+    let full = sources.map(|source| bypassed(|| initialize(source)).unwrap());
+    assert_ne!(
+        full[0].1.state_sha256_v1().unwrap(),
+        full[1].1.state_sha256_v1().unwrap()
+    );
+    for round in 0..3 {
+        for (source, full) in sources.iter().zip(&full) {
+            for _ in 0..=round {
+                assert_same_load(&initialize(source).unwrap(), full, source);
+            }
+        }
+    }
+    fs::remove_dir_all(root).unwrap();
+}
+
+/// A FlatV9 policy served from the cache computes the output bits of a loaded
+/// one, through the plain forward and through the row cache.
+#[test]
+fn a_served_flat_v9_policy_scores_with_the_bits_of_a_loaded_one() {
+    use crate::expanded_deck_training_v1::load_expanded_inference_v1;
+    use crate::native_flat_tensorizer_v2::NativeFlatDecisionTensorV2;
+    use crate::native_flat_tensorizer_v9::schema_v9;
+    use crate::sideboard_play_policy_v1::{FreshLineageGenerationV1, ReplayForwardRowsV1};
+    let root = temp_root("flat-v9-scores");
+    let (source, _) = flat_sources_v1(&root).remove(2);
+    let (objects, actions) = (3, 4);
+    let schema = schema_v9();
+    let values = |count: usize| -> Vec<f32> {
+        (0..count)
+            .map(|i| ((i * 37 + 11) % 64) as f32 / 32.0 - 1.0)
+            .collect()
+    };
+    let tensor = NativeFlatDecisionTensorV2 {
+        state: values(schema.state_dim),
+        object_features: values(objects * schema.object_feature_dim),
+        object_card_ids: vec![1, 2, 700],
+        object_groups: vec![0, 1, 2],
+        object_node_ids: vec![0, 1, 2],
+        edge_features: values(2 * schema.edge_feature_dim),
+        edge_source_indices: vec![0, 1],
+        edge_target_indices: vec![2, 0],
+        action_features: values(actions * schema.action_feature_dim),
+        action_ref_features: values(2 * schema.action_ref_feature_dim),
+        action_ref_card_ids: vec![1, 700],
+        action_ref_action_indices: vec![0, 3],
+        action_ref_node_indices: vec![0, 2],
+    };
+    let score = |policy: &FrozenPlayPolicyV1, rows: Option<&mut ReplayForwardRowsV1>| {
+        let output = policy
+            .score_replay_tensor_ref_v1(FreshLineageGenerationV1::V4, &tensor, &[1, 2], rows)
+            .unwrap();
+        assert_eq!(output.logits.len(), actions);
+        let mut bits: Vec<u32> = output.logits.iter().map(|x| x.to_bits()).collect();
+        bits.push(output.value.to_bits());
+        bits
+    };
+    let (loaded, _) = bypassed(|| load_expanded_inference_v1(&source)).unwrap();
+    let expected = score(&loaded, None);
+    assert!(expected.windows(2).any(|pair| pair[0] != pair[1]));
+    load_expanded_inference_v1(&source).unwrap();
+    let before = flat_matches();
+    let (served, _) = load_expanded_inference_v1(&source).unwrap();
+    assert_eq!(flat_matches(), before + 1);
+    assert_eq!(served.training_math_v1(), loaded.training_math_v1());
+    assert_eq!(score(&served, None), expected);
+    let mut rows = ReplayForwardRowsV1::default();
+    for _ in 0..2 {
+        assert_eq!(score(&served, Some(&mut rows)), expected);
+    }
     fs::remove_dir_all(root).unwrap();
 }
 
@@ -734,7 +903,7 @@ fn policy_and_identity_lookups_copy_zero_state_bytes_and_upgrade_cleanly() {
         .unwrap()
         .is_some());
 
-    // FlatV8 and FlatV7 checkpoints obey the exact same policy/identity split.
+    // Flat checkpoints obey the exact same policy/identity split.
     let flat_root = root.join("flat");
     fs::create_dir_all(&flat_root).unwrap();
     for (flat_source, trajectories) in flat_sources_v1(&flat_root) {
