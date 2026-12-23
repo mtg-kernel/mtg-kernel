@@ -23008,7 +23008,11 @@ fn preflight_replay_v1(
 /// The halt the driver's preflight records for a world whose saved state
 /// fails validation, in the order the checks run (`None`: all pass). Read
 /// only; [`advance_historical_preflight`] runs it in a metered frame.
-fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId)> {
+/// `checked` receives the proof of its power and toughness check.
+fn preflight_halt_v1(
+    state: &GameState,
+    checked: &mut Option<BattlefieldPtCheckedV1>,
+) -> Option<(UnsupportedMechanic, ObjectId)> {
     if let Err(_error) = preflight_replay_v1(state, guarded_time_stop_validate_v1)
         .and_then(|_| ordinary_cleanup_v1::validate(state))
         .and_then(|()| effect::genesis_wave_v1::validate_state(state))
@@ -23043,8 +23047,9 @@ fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId
     if let Some(halt) = state.engine.halted {
         return Some(halt);
     }
-    if let Err(source) = validate_battlefield_pt(state) {
-        return Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+    match check_battlefield_pt_v1(state) {
+        Ok(proof) => *checked = Some(proof),
+        Err(source) => return Some((UnsupportedMechanic::InvalidEffectContinuation, source)),
     }
     if native_validation_stage(
         "drake",
@@ -23155,8 +23160,9 @@ fn advance_historical_preflight(
     // (Drake, Panda and Time Stop operations) are charged to this interval,
     // and a crossing inside one settles with its own source before any
     // validation halt is recorded.
+    let mut checked = None;
     let halt = match crate::step_bound_v1::validate_metered_v1(state, |state| {
-        Ok(preflight_halt_v1(state))
+        Ok(preflight_halt_v1(state, &mut checked))
     }) {
         Ok(halt) => halt,
         Err(crate::step_bound_v1::StopV1::Crossed(crossed)) => {
@@ -23202,7 +23208,10 @@ fn advance_historical_preflight(
             return Decision::Halted { mechanic, source };
         }
     }
-    linked_decision.unwrap_or_else(|| crate::linked_aura_operation_v1::advance(state))
+    // Since the preflight's power and toughness check only read-only checks
+    // ran, and the receipt check cleared its one-time flag.
+    linked_decision
+        .unwrap_or_else(|| crate::linked_aura_operation_v1::advance_checked_v1(state, checked))
 }
 
 /// The halt the advance records for a world whose saved state fails one of
@@ -23295,7 +23304,23 @@ fn advance_validation_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic,
 }
 
 pub(crate) fn advance_without_linked_aura_v1(state: &mut GameState) -> Decision {
-    if halt_on_invalid_battlefield_pt(state) {
+    advance_without_linked_aura_checked_v1(state, None)
+}
+
+/// [`advance_without_linked_aura_v1`], with the proof of a power and
+/// toughness check since which nothing changed `state`, if there is one.
+pub(crate) fn advance_without_linked_aura_checked_v1(
+    state: &mut GameState,
+    checked: Option<BattlefieldPtCheckedV1>,
+) -> Decision {
+    let refused = match checked {
+        Some(checked) if state.engine.halted.is_none() => {
+            checked.use_up(state);
+            false
+        }
+        _ => halt_on_invalid_battlefield_pt(state),
+    };
+    if refused {
         let (mechanic, source) = state.engine.halted.expect("PT refusal halted");
         return Decision::Halted { mechanic, source };
     }
@@ -36313,15 +36338,74 @@ fn validate_battlefield_pt_unframed(state: &GameState) -> Result<(), ObjectId> {
     Ok(())
 }
 
+/// Proof that [`validate_battlefield_pt`] passed. Only
+/// [`check_battlefield_pt_v1`] makes one. It is handed along by value while
+/// nothing changes the state, and the next check of that state uses it up
+/// instead of running again. It cannot be copied or kept in a state.
+pub(crate) struct BattlefieldPtCheckedV1(());
+
+/// [`validate_battlefield_pt`] with a proof of its success. The check only
+/// reads: it charges nothing to a step meter, so a repeat that is left out
+/// takes no charge with it.
+pub(crate) fn check_battlefield_pt_v1(
+    state: &GameState,
+) -> Result<BattlefieldPtCheckedV1, ObjectId> {
+    #[cfg(test)]
+    let meter = crate::step_bound_v1::frame_meter_v1(state);
+    let checked = validate_battlefield_pt(state);
+    #[cfg(test)]
+    assert_eq!(
+        meter,
+        crate::step_bound_v1::frame_meter_v1(state),
+        "the power and toughness check charged its frame"
+    );
+    checked.map(|()| BattlefieldPtCheckedV1(()))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The repeats that proofs replaced on this thread.
+    static PT_REPEATS_SKIPPED: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+}
+
+impl BattlefieldPtCheckedV1 {
+    /// Takes the place of a repeated check. Test builds run the repeat, so a
+    /// proof that outlived a change of the state fails there.
+    #[inline]
+    pub(crate) fn use_up(self, state: &GameState) {
+        #[cfg(test)]
+        {
+            assert_eq!(
+                validate_battlefield_pt(state),
+                Ok(()),
+                "a skipped power and toughness check would have failed"
+            );
+            PT_REPEATS_SKIPPED.set(PT_REPEATS_SKIPPED.get() + 1);
+        }
+        #[cfg(not(test))]
+        let _ = state;
+    }
+}
+
 pub(crate) fn halt_on_invalid_battlefield_pt(state: &mut GameState) -> bool {
+    check_battlefield_pt_or_halt_v1(state).is_none()
+}
+
+/// The proof of a passed check, or `None` for a state that is halted, by
+/// this check or before it.
+pub(crate) fn check_battlefield_pt_or_halt_v1(
+    state: &mut GameState,
+) -> Option<BattlefieldPtCheckedV1> {
     if state.engine.halted.is_some() {
-        return true;
+        return None;
     }
-    if let Err(source) = validate_battlefield_pt(state) {
-        state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
-        return true;
+    match check_battlefield_pt_v1(state) {
+        Ok(checked) => Some(checked),
+        Err(source) => {
+            state.engine.halted = Some((UnsupportedMechanic::InvalidEffectContinuation, source));
+            None
+        }
     }
-    false
 }
 
 /// Legacy scalar API cannot represent refusal. Current producers, ingress,
@@ -39168,7 +39252,7 @@ fn step_routed_v1(state: &mut GameState, action: Action) -> Result<(), String> {
     )
 }
 
-fn validate_driver_step_preflight(state: &GameState) -> Result<(), String> {
+fn validate_driver_step_preflight(state: &GameState) -> Result<BattlefieldPtCheckedV1, String> {
     #[cfg(feature = "eternal-fixtures")]
     crate::eternal_e5a_v1::permissions::validate_published_library_payments(state)?;
     guarded_time_stop_validate_v1(state)?;
@@ -39182,7 +39266,7 @@ fn validate_driver_step_preflight(state: &GameState) -> Result<(), String> {
     tinybones_v72::validate_state(state)?;
     crate::leyline_axe_v1::validate(state)?;
     crate::eternal_opening_v1::validate(state)?;
-    validate_battlefield_pt(state)
+    let checked = check_battlefield_pt_v1(state)
         .map_err(|id| format!("native PT envelope exceeded for {id:?}"))?;
     crate::drake_hatcher_v1::custody::validate(state)?;
     crate::fake_your_own_death_v50::spell_custody::validate_retained_grant_history(state)?;
@@ -39198,21 +39282,22 @@ fn validate_driver_step_preflight(state: &GameState) -> Result<(), String> {
     crate::krenko_v1::validate_state(state)?;
     crate::fishing_pole_v39::lifecycle::validate_state(state)?;
     crate::twinflame_tyrant_v1::combat::validate(state)?;
-    Ok(())
+    Ok(checked)
 }
 
 enum DriverStepRouteV1 {
     EternalOpening,
     Leyline,
     NativeCombat,
-    Linked,
+    /// With the proof of the preflight's power and toughness check.
+    Linked(BattlefieldPtCheckedV1),
 }
 
 /// Read-only refusals and route selection before an answer applies. With a
 /// linked checkpoint they run in its authenticated scope, which ends before
 /// the selected route changes the world.
 fn driver_step_route(state: &GameState) -> Result<DriverStepRouteV1, String> {
-    validate_driver_step_preflight(state)?;
+    let checked = validate_driver_step_preflight(state)?;
     if crate::eternal_opening_v1::owns_action(state) {
         return Ok(DriverStepRouteV1::EternalOpening);
     }
@@ -39226,7 +39311,7 @@ fn driver_step_route(state: &GameState) -> Result<DriverStepRouteV1, String> {
     }
     if crate::twinflame_tyrant_v1::combat::has_pending(state) {
         if crate::drake_hatcher_v1::custody::relevant(state) {
-            return Ok(DriverStepRouteV1::Linked);
+            return Ok(DriverStepRouteV1::Linked(checked));
         }
         crate::heraldic_banner_v1::validate_state(state)?;
         event::validate_exile_if_dies_replacements(state).map_err(|source| {
@@ -39237,7 +39322,7 @@ fn driver_step_route(state: &GameState) -> Result<DriverStepRouteV1, String> {
     }
     event::validate_exile_if_dies_replacements(state)
         .map_err(|source| format!("invalid exile-if-dies replacement authority for {source:?}"))?;
-    Ok(DriverStepRouteV1::Linked)
+    Ok(DriverStepRouteV1::Linked(checked))
 }
 
 /// [`driver_step_route`] in a metered frame (`step_bound_v1`): the
@@ -39271,8 +39356,8 @@ fn step_after_linked_validation(
             }
             _ => Err("only the actual combat replacement/allocation menu may be answered".into()),
         },
-        DriverStepRouteV1::Linked => {
-            crate::linked_aura_operation_v1::apply_step(state, action, linked)
+        DriverStepRouteV1::Linked(checked) => {
+            crate::linked_aura_operation_v1::apply_step(state, action, linked, checked)
         }
     }
 }
@@ -39281,6 +39366,16 @@ pub(crate) fn step_without_linked_aura_v1(
     state: &mut GameState,
     action: Action,
 ) -> Result<(), String> {
+    step_without_linked_aura_checked_v1(state, action, None)
+}
+
+/// [`step_without_linked_aura_v1`], with the proof of a power and toughness
+/// check since which nothing changed `state`, if there is one.
+pub(crate) fn step_without_linked_aura_checked_v1(
+    state: &mut GameState,
+    action: Action,
+    checked: Option<BattlefieldPtCheckedV1>,
+) -> Result<(), String> {
     // The answer's saved-state checks run in one metered frame (#1093), as
     // the step's route preflight does: the Time Stop journal replays they
     // reach (Hunter's and the pending effect's owners, Garruk's Uprising
@@ -39288,8 +39383,11 @@ pub(crate) fn step_without_linked_aura_v1(
     // interval. A crossing refuses with the crossing latched in the meter,
     // for the step's boundary to settle; every other refusal is unchanged.
     crate::step_bound_v1::validate_metered_on_driver_world_v1(state, |state| {
-        validate_battlefield_pt(state)
-            .map_err(|id| format!("native PT envelope exceeded for {id:?}"))?;
+        match checked {
+            Some(checked) => checked.use_up(state),
+            None => validate_battlefield_pt(state)
+                .map_err(|id| format!("native PT envelope exceeded for {id:?}"))?,
+        }
         crate::high_society_hunter_custody_v45::validate(state)?;
         crate::controlled_creature_grants_v1::validate_color_history(state)?;
         event::validate_exile_if_dies_replacements(state).map_err(|source| {
@@ -68114,6 +68212,10 @@ mod t17_r18_tests;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_r19_w_tests.rs"]
 mod t17_r19_w_tests;
+
+#[cfg(test)]
+#[path = "engine/battlefield_pt_checked_tests.rs"]
+mod battlefield_pt_checked_tests;
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
 #[path = "engine/t17_r21_copy_tests.rs"]
