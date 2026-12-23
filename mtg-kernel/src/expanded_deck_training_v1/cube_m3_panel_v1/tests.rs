@@ -212,6 +212,8 @@ struct ByHand {
     actions: Vec<u8>,
     /// The uniform chair's menus: how wide, and how many words it drew.
     uniform: Vec<(u64, usize)>,
+    /// Where both streams stand at the end.
+    streams: Vec<u8>,
 }
 
 /// Plays `episode` until its end or for `limit` decisions.
@@ -278,6 +280,7 @@ fn by_hand(
         }
         session.step(d.episode_id, d.step, selected).unwrap();
     }
+    hand.streams = serde_json::to_vec(&streams).unwrap();
     hand
 }
 
@@ -1039,6 +1042,12 @@ fn a_changed_row_is_refused() {
     assert_eq!(Some(&good.terminal), hand.terminal.as_ref());
     let drawn: Vec<_> = good.decisions.iter().filter(|row| row.actor == 1).collect();
     assert_eq!(drawn.len(), hand.uniform.len());
+    // A rejected word moves its own chair's stream and not the other one.
+    let streams = table
+        .candidate
+        .policy
+        .sampling_stream_snapshot_for_test_v1();
+    assert_eq!(streams, hand.streams);
     check_uniform_game_v1(&good, 1, seeds).unwrap();
 
     // Both chairs begin with a London prompt, which has two answers.
