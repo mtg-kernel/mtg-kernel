@@ -4384,6 +4384,57 @@ fn cube_copies_aegis_and_saheeli_copies_end_in_either_order() {
     }
 }
 
+/// Shifting Woodland is a Baleful Strix from the graveyard and then a Myr
+/// Enforcer through Assimilation Aegis. At cleanup Woodland's older copy ends,
+/// and the Aegis copy stays. Without the Aegis it is only a Woodland.
+#[test]
+fn cube_copies_woodland_copy_ends_beneath_an_aegis_copy() {
+    for actor in [P0, P1] {
+        let (mut state, _, woodland) = woodland_as_strix(actor);
+        let opponent = actor.opponent();
+        let enforcer = put(&mut state, opponent, "Myr Enforcer", Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, enforcer);
+        equip_aegis(&mut state, actor, aegis, woodland, enforcer);
+        assert_eq!(
+            saved_orders(&state),
+            [(woodland, vec!["Woodland".to_owned(), "Aegis".to_owned()])]
+        );
+        live_and_reloaded(state, |state| {
+            to_next_main(state, actor);
+            shows(state, actor, woodland, "Myr Enforcer");
+            assert!(saved_orders(state).is_empty());
+            assert!(state.objects.get(woodland).attachments.contains(&aegis));
+            disenchant_by(state, actor, aegis);
+            is_only_a_woodland(state, woodland);
+        });
+    }
+}
+
+/// Baleful Strix is a Myr Enforcer through Assimilation Aegis, and Saheeli
+/// makes it a Sol Ring. That is no creature, so the Aegis falls off and its
+/// older copy ends. The Strix stays a Sol Ring until cleanup.
+#[test]
+fn cube_copies_aegis_falls_off_beneath_a_saheeli_copy() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let (host, own) = copy_host(&mut state, actor, false);
+        let opponent = actor.opponent();
+        let enforcer = put(&mut state, opponent, "Myr Enforcer", Zone::Battlefield);
+        let aegis = aegis_exiling(&mut state, actor, enforcer);
+        equip_aegis(&mut state, actor, aegis, host, enforcer);
+        let ring = put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, host, ring);
+        assert!(state.objects.get(host).attachments.is_empty());
+        assert_eq!(zone(&state, aegis), Zone::Battlefield);
+        live_and_reloaded(state, |state| {
+            shows(state, actor, host, "Sol Ring");
+            assert!(saved_orders(state).is_empty());
+            to_next_main(state, actor);
+            shows(state, actor, host, own);
+        });
+    }
+}
+
 /// Saheeli makes Baleful Strix a Gurmag Angler, Assimilation Aegis makes it a
 /// Myr Enforcer, and a second Saheeli makes it Llanowar Elves. The new Saheeli
 /// copy is the newest one, so the Aegis copy shows after cleanup.
