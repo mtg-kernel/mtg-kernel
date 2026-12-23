@@ -13,6 +13,11 @@
 //! 3. the supervisor accepts only the certified pin and config digest, then
 //!    sends ordinary attempt requests (`worker.rs`).
 //!
+//! `--d9-by-name-attempt-worker` starts the same worker under the by-name hand
+//! rule. Its init line and answer are the same, its requests and replies are
+//! those of a by-name uniform worker (`worker.rs`), and each reply proves what
+//! its own reset selected. Nothing selects it yet ([`SupervisedD9Pilot::new`]).
+//!
 //! Startup has its own bound and never counts against the game watchdog: the
 //! pod runner readies the worker (`GamePilot::prepare_attempt`) before it starts
 //! watching the game, so a slow load cannot turn a decision-zero refusal into a
@@ -38,7 +43,7 @@ use mtg_kernel::cube_draft_v1::GameCaps;
 use mtg_kernel::cube_pilot_adapter_v1::{
     load_certified_pilot, D9AdapterError, D9ExportV1, D9PilotConfig, FastSessionCollector,
 };
-use mtg_kernel::cube_seat_v1::{AttemptOutcome, AttemptSpec, GamePilot};
+use mtg_kernel::cube_seat_v1::{AttemptOutcome, AttemptSpec, ByNameReset, GamePilot, HandRule};
 use mtg_kernel::cube_training_driver_v1::{PilotPin, TrainingDriverError};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
@@ -48,7 +53,28 @@ use std::process::Command;
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::time::{Duration, Instant};
 
-pub(super) const D9_FLAG: &str = "--d9-attempt-worker";
+const D9_FLAG: &str = "--d9-attempt-worker";
+const D9_BY_NAME_FLAG: &str = "--d9-by-name-attempt-worker";
+
+/// What a by-name reset of a D9 worker can select. A deal over the work bound
+/// fails that reset, so it never reports [`ByNameReset::OpeningWorkBound`].
+pub(super) const D9_RESETS: &[ByNameReset] =
+    &[ByNameReset::ConfirmedByNameV2, ByNameReset::Unconfirmed];
+
+/// The flag of the D9 worker with this hand rule.
+fn d9_flag(rule: HandRule) -> &'static str {
+    match rule {
+        HandRule::Legacy => D9_FLAG,
+        HandRule::ByNameV2 => D9_BY_NAME_FLAG,
+    }
+}
+
+/// The hand rule that `flag` fixes for a D9 worker, if it is one's flag.
+pub(super) fn d9_worker(flag: &str) -> Option<HandRule> {
+    [HandRule::Legacy, HandRule::ByNameV2]
+        .into_iter()
+        .find(|&rule| d9_flag(rule) == flag)
+}
 
 /// The supervisor's first line to a D9 worker.
 #[derive(Serialize, Deserialize)]
@@ -124,12 +150,13 @@ impl D9Binding {
     }
 }
 
-/// Worker process entry for [`D9_FLAG`].
-pub(super) fn run_d9_worker(path: PathBuf, interval: Duration) -> Fallible<()> {
+/// Worker process entry for the flag of `rule` ([`d9_worker`]).
+pub(super) fn run_d9_worker(path: PathBuf, interval: Duration, rule: HandRule) -> Fallible<()> {
     worker::on_worker_stack(move || {
         serve_d9(
             &path,
             interval,
+            rule,
             worker::stdin_lines()?,
             &mut io::stdout().lock(),
         )
@@ -137,10 +164,11 @@ pub(super) fn run_d9_worker(path: PathBuf, interval: Duration) -> Fallible<()> {
 }
 
 /// Reads the init line, loads and verifies the pilot, answers, then plays
-/// attempt requests.
+/// attempt requests under `rule`.
 pub(super) fn serve_d9(
     path: &Path,
     interval: Duration,
+    rule: HandRule,
     requests: Receiver<io::Result<String>>,
     output: &mut dyn Write,
 ) -> Fallible<()> {
@@ -168,7 +196,12 @@ pub(super) fn serve_d9(
                     config_sha256,
                 },
             )?;
-            worker::serve(path, interval, &pilot, requests, output)
+            match rule {
+                HandRule::Legacy => worker::serve(path, interval, &pilot, requests, output),
+                HandRule::ByNameV2 => {
+                    worker::serve_by_name(path, interval, &pilot, requests, output)
+                }
+            }
         }
         Err(reason) => {
             worker::write_line(output, &D9Hello::Refused(reason.clone()))?;
@@ -177,8 +210,12 @@ pub(super) fn serve_d9(
     }
 }
 
+/// What a held worker was started for: a certified config's digest and a hand
+/// rule.
+type WorkerKey = (String, HandRule);
+
 thread_local! {
-    static D9_WORKER: RefCell<Option<(String, AttemptWorker)>> = const { RefCell::new(None) };
+    static D9_WORKER: RefCell<Option<(WorkerKey, AttemptWorker)>> = const { RefCell::new(None) };
 }
 
 /// The certified D9 pilot, played in supervised attempt workers.
@@ -190,6 +227,7 @@ pub(super) struct SupervisedD9Pilot {
     /// is not waited for.
     pub(super) startup_limit: Duration,
     binding: D9Binding,
+    rule: HandRule,
     #[cfg(test)]
     pub(super) worker_command: Option<Box<dyn Fn() -> Command + Send + Sync>>,
 }
@@ -213,14 +251,22 @@ fn rejected(mut worker: AttemptWorker, message: String) -> Box<AttemptOutcome> {
 
 impl SupervisedD9Pilot {
     /// Startup has a bound of one watchdog period, separate from the game's.
-    pub(super) fn new(limit: Duration, binding: D9Binding) -> Self {
+    /// `rule` is the hand rule every attempt must play. No command line
+    /// selects [`HandRule::ByNameV2`], and no caller passes it yet: by-name
+    /// pods can't be stored (#1342).
+    pub(super) fn new(limit: Duration, binding: D9Binding, rule: HandRule) -> Self {
         Self {
             limit,
             startup_limit: limit,
             binding,
+            rule,
             #[cfg(test)]
             worker_command: None,
         }
+    }
+
+    fn key(&self) -> WorkerKey {
+        (self.binding.config_sha256.clone(), self.rule)
     }
 
     fn command(&self) -> io::Result<Command> {
@@ -253,7 +299,8 @@ impl SupervisedD9Pilot {
         let command = self
             .command()
             .map_err(|error| io_failure(error.to_string()))?;
-        let mut worker = AttemptWorker::launch(self.limit, command, D9_FLAG)
+        let flag = d9_flag(self.rule);
+        let mut worker = AttemptWorker::launch(self.limit, command, flag, self.rule, D9_RESETS)
             .map_err(|error| io_failure(error.to_string()))?;
         let init = D9Init {
             config: self.binding.config.clone(),
@@ -328,10 +375,10 @@ impl SupervisedD9Pilot {
         sample_pilot_path: bool,
     ) -> AttemptOutcome {
         D9_WORKER.with_borrow_mut(|held| {
-            let key = &self.binding.config_sha256;
+            let key = self.key();
             let mut slot = held
                 .take()
-                .filter(|(held_key, _)| held_key == key)
+                .filter(|(held_key, _)| *held_key == key)
                 .map(|(_, worker)| worker);
             // Normally `prepare_attempt` has started it, outside the game watchdog.
             if slot.is_none() {
@@ -341,13 +388,17 @@ impl SupervisedD9Pilot {
                 }
             }
             let outcome = play_on_worker(&mut slot, spec, caps, self.limit, sample_pilot_path);
-            *held = slot.map(|worker| (key.clone(), worker));
+            *held = slot.map(|worker| (key, worker));
             outcome
         })
     }
 }
 
 impl GamePilot for SupervisedD9Pilot {
+    fn hand_rule(&self) -> HandRule {
+        self.rule
+    }
+
     fn play(&self, spec: &AttemptSpec<'_>, caps: &GameCaps) -> AttemptOutcome {
         self.play_inner(spec, caps, false)
     }
@@ -360,14 +411,14 @@ impl GamePilot for SupervisedD9Pilot {
     /// worker's startup counts only against its own bound.
     fn prepare_attempt(&self) -> Option<AttemptOutcome> {
         D9_WORKER.with_borrow_mut(|held| {
-            let key = &self.binding.config_sha256;
-            if held.as_ref().is_some_and(|(held_key, _)| held_key == key) {
+            let key = self.key();
+            if held.as_ref().is_some_and(|(held_key, _)| *held_key == key) {
                 return None;
             }
             *held = None;
             match self.start() {
                 Ok(worker) => {
-                    *held = Some((key.clone(), worker));
+                    *held = Some((key, worker));
                     None
                 }
                 Err(failure) => Some(*failure),

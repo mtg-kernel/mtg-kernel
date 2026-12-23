@@ -258,6 +258,16 @@ pub(crate) fn sanitize_observation_for_encode_v1(
     hideaway_v1::drop_departed_hideaway_links_v1(observation, &links);
 }
 
+/// A copy of `observation` (raw) as the relaxed V4 pass reads it.
+fn sanitized_observation_for_encode_v1(
+    state: &GameState,
+    observation: &ObservationV6,
+) -> ObservationV6 {
+    let mut sanitized = observation.clone();
+    sanitize_observation_for_encode_v1(state, &mut sanitized);
+    sanitized
+}
+
 /// The raw observation with the V7 history seen by the Python reference:
 /// the V6 stack and effect sources plus the actor's frozen pending sources.
 fn observation_json_with_v7_history_v1(
@@ -852,7 +862,15 @@ impl crate::rl_session::FastActorSessionV1 {
         let mut columns = columns_v1(&observation, &extension)?;
         let mut v4 = {
             let _relaxed = relaxed_scope_v1();
-            self.encode_current_flat_scoring_decision_owned_v4(expected, encoder, buffers)?
+            // A Cube session's V4 pass reads this same observation, sanitized.
+            // Any other session may score its Pauper cleanup view there
+            // (`observe_validated_flat_decision`), so it builds its own.
+            let sanitized = self
+                .is_cube_v1()
+                .then(|| sanitized_observation_for_encode_v1(state, &observation));
+            self.encode_observed_flat_scoring_decision_owned_v4(
+                expected, sanitized, encoder, buffers,
+            )?
         };
         // Rule H and the canonical order (design v8 B20): only under the B2
         // decision flag, on a decision A4 admits for S.

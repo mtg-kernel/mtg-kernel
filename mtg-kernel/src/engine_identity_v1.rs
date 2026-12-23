@@ -18,6 +18,61 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 96 corrects cards that enter together or as a copy, in builds with the
+/// Eternal cards. With Stronghold Gambit, the owner of a revealed Phyrexian
+/// Metamorph is asked what it copies, where the game stopped before. The land
+/// for a copy of Mox Diamond is discarded only if the copy enters (#1636).
+/// Exhume no longer stops the game when Containment Priest exiles the
+/// caster's creature beside such a copy (#1703). A Containment Priest that
+/// enters together with other cards no longer exiles them, and one that
+/// leaves in the same event still does (#1718). A Phyrexian Metamorph that
+/// Metamorphosis Fanatic returns never becomes the hidden card of a face-down
+/// permanent. It becomes a 2/2 without a name, or the game stops if the card
+/// catalog has no such form (#1635).
+///
+/// 95 changes two things in builds with the Eternal cards. The waiting copy
+/// trigger of Chandra, Hope's Beacon now follows its spell: the copy gets the
+/// last targets that Misdirection or Commandeer gave the spell, even if the
+/// spell has left the stack, and the player who cast the spell keeps the copy
+/// (#1331). When a response resolves above a printed draw spell such as
+/// Brainstorm, what it draws no longer counts as that spell's own draws,
+/// which could halt the game (#1177).
+///
+/// 94 lets Absorbing Man trigger in his controller's first main phase only
+/// from the battlefield and only while he has his printed abilities. He no
+/// longer triggers from the library, hand, graveyard or exile, or as an Elk.
+/// Thousand Moons Smithy follows the same rule, and no longer triggers with
+/// its back face up (#1534).
+///
+/// 93 makes day and night follow the turn that was really taken last, not a
+/// turn skipped with Time Vault. Daybound permanents turn over before Winter
+/// Orb or Winter Moon asks for a land and as they phase in, and what triggers
+/// then waits for the upkeep (#1559). In builds with the Eternal cards,
+/// Skateboard no longer taps a tapped permanent again (#1490).
+///
+/// 92 ends the effect of Tishana's Tidebinder for good when it phases out
+/// (#1214), and accepts a life payment that was right when it was made even
+/// if the Tidebinder that held Bloodletter of Aclazotz has gone since
+/// (#1501). While Stasis skips a player's untap step, nothing of theirs
+/// phases in (#1503), and whether it skips the step is settled once for all
+/// of it (#1531). An activated draw counts Quantum Riddler once (#1504).
+/// Iron-Shield Elf, which only builds with the Eternal cards have, no
+/// longer taps itself again while tapped (#1547). In those builds Bind the
+/// Monster, Floodpits Drowner and Braided Net no longer tap a tapped
+/// permanent again either; other builds still record that tap (#1548).
+///
+/// 91 stops Mana Short, Gigadrowse and the tap effect that Rishadan Port
+/// shares with five other cards from tapping a tapped permanent again
+/// (#1479). That shared effect is corrected only in builds with the Eternal
+/// cards; other builds still record the extra tap.
+/// Dispatch, Sewer-veillance Cam, Rejoinder and Greatsword of Tyr
+/// no longer tap a tapped creature again (#1492). Disruptor Flute and
+/// Anointed Peacekeeper compare the chosen name with the spell being cast
+/// (#1484). Omniscience and Aluren no longer offer to waive a bestow cost
+/// (#1485). A Replicate copy of Consign to Memory may target its original
+/// while the original is colorless (#1454). Storm copies belong to the
+/// player who cast the spell (#1216).
+///
 /// 90 stops Debt to the Deathless, Last Breath, Return to Dust, Suspend,
 /// Overencumbered and Ghost Vacuum at the event that crosses the step
 /// limit, before their next operation (#1133).
@@ -310,7 +365,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 90;
+pub const ENGINE_RULES_VERSION_V1: u32 = 96;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 

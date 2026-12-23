@@ -6362,7 +6362,10 @@ fn triggers_from_events(
                 // SBA and chapter-matching sites).
                 // Leave triggers check the face that left (per event, below).
                 let printed_face = def.face_index;
-                if !uses_leave_lki && obj.v4.face_index != printed_face {
+                // "Transforms into" its front face looks at the turn itself:
+                // the permanent may have turned over again since then.
+                let turns_to_front = def.condition == TriggerCondition::TransformsIntoFrontFace;
+                if !uses_leave_lki && !turns_to_front && obj.v4.face_index != printed_face {
                     continue;
                 }
                 for (i, ev) in events.iter().enumerate() {
@@ -6381,6 +6384,15 @@ fn triggers_from_events(
                         live_obj.card_def
                     };
                     if definition != event_definition {
+                        continue;
+                    }
+                    // A permanent that left after it turned over is not the one
+                    // that is here now.
+                    if turns_to_front
+                        && events[i + 1..].iter().any(|later| {
+                            matches!(later, CommittedEvent::ZoneChange { object, .. } if *object == id)
+                        })
+                    {
                         continue;
                     }
                     if let TriggerCondition::StandardV1(condition) = def.condition {

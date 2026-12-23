@@ -5421,10 +5421,14 @@ impl FlatDecisionEncoderV2 {
     /// reused unmodified: it cross-checks `self.action_objects` against
     /// `self.objects`/`self.v3_action_objects` generically, with no V3-only
     /// assumption baked in.
+    ///
+    /// `observation` is this decision's `flat_policy_observation_v4` if the
+    /// caller already has it.
     pub(crate) fn build_scoring_owned_v4(
         &mut self,
         session: &FastActorSessionV1,
         expected: FastActorDecisionV1,
+        observation: Option<crate::policy_observation_v6::ObservationV6>,
         buffers: &mut FlatScoringOwnedBuffersV2<'_>,
     ) -> Result<crate::flat_policy_v4::FlatDecisionV4, FlatDecisionErrorV2> {
         self.clear_typed_cache(session.game_state());
@@ -5467,7 +5471,7 @@ impl FlatDecisionEncoderV2 {
         // V3-only layer this module never calls). See
         // `rl_session::flat_action_v4::flat_policy_observation_v4`'s doc
         // comment for the full explanation.
-        let observation = session.flat_policy_observation_v4(expected)?;
+        let observation = session.scorer_observation_v4(expected, observation)?;
         if observation.schema_version != 6
             || observation.acting_player != expected.acting_player
             || observation.step_index != expected.step

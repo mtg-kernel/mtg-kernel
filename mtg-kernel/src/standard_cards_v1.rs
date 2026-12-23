@@ -2717,7 +2717,10 @@ pub(crate) fn try_execute(op: &StandardOpV1, ctx: &ExecCtx, state: &mut GameStat
             {
                 return Ok(());
             }
-            event::propose_and_commit(state, ProposedEvent::tap(object));
+            // A tapped permanent can't become tapped again (Eternal builds).
+            if !(cfg!(feature = "eternal-fixtures") && state.objects.get(object).tapped) {
+                event::propose_and_commit(state, ProposedEvent::tap(object));
+            }
             let live = state.objects.get(object);
             if live.tapped && live.zone == Zone::Battlefield {
                 let incarnation = (object, live.zone_change_count);
@@ -4623,6 +4626,10 @@ fn controller_end_step(
         && crate::continuous_characteristics_v1::printed_abilities_active(state, source)
 }
 
+#[cfg(all(test, feature = "standard-magezero-fixtures"))]
+#[path = "controlled_boost_tests.rs"]
+mod controlled_boost_tests;
+
 /// Power and toughness this module's static abilities give `object`:
 /// Warleader's Call's and a solved Case of the Gateway Express's anthems,
 /// and the Construct token's "+1/+1 for each artifact you control".
@@ -4635,17 +4642,20 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
         return (0, 0);
     }
     let controller = live.controller;
-    let emblem_boost = if crate::engine::has_effective_subtype(state, object, Subtype::Ninja)
-        || crate::engine::has_effective_subtype(state, object, Subtype::NinjaAllCaps)
+    let emblems = ninja_emblems(state).map_or(0, |counts| counts[controller.index()]);
+    let emblem_boost = if emblems != 0
+        && (crate::engine::has_effective_subtype(state, object, Subtype::Ninja)
+            || crate::engine::has_effective_subtype(state, object, Subtype::NinjaAllCaps))
     {
-        i128::from(ninja_emblems(state).map_or(0, |counts| counts[controller.index()]))
+        i128::from(emblems)
     } else {
         0
     };
+    let construct = CARD_DEFS[live.card_def as usize].name == KARN_CONSTRUCT_TOKEN;
     let mut boost = (emblem_boost, emblem_boost);
     let mut artifacts = 0_i128;
     for &id in &state.players[controller.index()].battlefield {
-        if crate::engine::object_has_type(state, id, CardType::Artifact) {
+        if construct && crate::engine::object_has_type(state, id, CardType::Artifact) {
             artifacts += 1;
         }
         let name = CARD_DEFS[state.objects.get(id).card_def as usize].name;
@@ -4669,9 +4679,7 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
             boost.0 += 1;
         }
     }
-    if CARD_DEFS[live.card_def as usize].name == KARN_CONSTRUCT_TOKEN
-        && crate::continuous_characteristics_v1::printed_abilities_active(state, object)
-    {
+    if construct && crate::continuous_characteristics_v1::printed_abilities_active(state, object) {
         boost.0 += artifacts;
         boost.1 += artifacts;
     }
@@ -7486,17 +7494,21 @@ mod cauldron_payment_tests {
                 Pip::Colored(ManaColor::C)
             ]
         );
+        // The planner the engine uses for an activation of `source`.
+        let plan_for = |state: &GameState| {
+            crate::mana::plan_activation_mana_v1(&transformed, 0, PlayerId::P0, state, source, &[])
+        };
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 3;
-        assert!(crate::mana::can_pay(&transformed, 0, PlayerId::P0, &state).is_none());
+        assert!(plan_for(&state).is_none());
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 2;
         state.players[0].mana_pool[ManaColor::C.pool_index()] = 1;
-        let plan = crate::mana::can_pay(&transformed, 0, PlayerId::P0, &state).unwrap();
+        let plan = plan_for(&state).unwrap();
         assert_eq!(plan.life_paid, 0);
         state.players[0].mana_pool[ManaColor::R.pool_index()] = 1;
         state.players[0].life = 2;
-        let plan = crate::mana::can_pay(&transformed, 0, PlayerId::P0, &state).unwrap();
+        let plan = plan_for(&state).unwrap();
         assert_eq!(plan.life_paid, 2);
         state.players[0].life = 1;
-        assert!(crate::mana::can_pay(&transformed, 0, PlayerId::P0, &state).is_none());
+        assert!(plan_for(&state).is_none());
     }
 }

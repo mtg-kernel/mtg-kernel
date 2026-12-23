@@ -2926,7 +2926,18 @@ fn load_learner_from_source_bytes_v1(
             .checkpoint
             .as_ref()
             .ok_or("a FlatV9 source requires its V9 checkpoint")?;
-        return load_flat_v9_uncached_v1(source, pin, bytes, inputs);
+        if let Some((policy, state, identity, kind)) =
+            loaded_source_cache_v1::lookup_flat_checkpoint_with_kind_v1(source, bytes, inputs)?
+        {
+            return Ok(UncachedLearnerLoadV1 {
+                policy,
+                state,
+                identity,
+                transfer: None,
+                verifiable_kind: Some(kind),
+            });
+        }
+        return load_flat_v9_uncached_v1(source, pin, bytes, inputs, remember);
     }
     if flat_v8_requested_v1(source)? {
         let pin = source
@@ -2992,7 +3003,13 @@ fn load_train_policy_and_identity_v1(
             .checkpoint
             .as_ref()
             .ok_or("a FlatV9 source requires its V9 checkpoint")?;
-        let loaded = load_flat_v9_uncached_v1(source, pin, bytes, None)?;
+        if let Some((policy, identity)) =
+            loaded_source_cache_v1::lookup_flat_checkpoint_policy_v1(source, bytes, None)?
+        {
+            return Ok((policy, identity, None));
+        }
+        let loaded =
+            load_flat_v9_uncached_v1(source, pin, bytes, None, CacheRememberV1::PolicyOnly)?;
         return Ok((loaded.policy, loaded.identity, loaded.transfer));
     }
     if flat_v8_requested_v1(source)? {
@@ -3068,7 +3085,18 @@ fn load_update_identity_from_source_bytes_v1(
             .checkpoint
             .as_ref()
             .ok_or("a FlatV9 source requires its V9 checkpoint")?;
-        load_flat_v9_uncached_v1(source, pin, bytes, Some(inputs))?
+        if let Some(hit) =
+            loaded_source_cache_v1::lookup_flat_checkpoint_identity_v1(source, bytes, Some(inputs))?
+        {
+            return Ok(hit);
+        }
+        load_flat_v9_uncached_v1(
+            source,
+            pin,
+            bytes,
+            Some(inputs),
+            CacheRememberV1::PolicyOnly,
+        )?
     } else if flat_v8_requested_v1(source)? {
         let pin = source
             .checkpoint
@@ -3105,14 +3133,17 @@ fn load_update_identity_from_source_bytes_v1(
 
 /// A FlatV9 checkpoint: the V4 import, converted to the V8 inclusion net and
 /// then the FlatV9 net with zero new columns, then the checkpoint's own
-/// parameters, moments and step restored over it. The source cache is not
-/// used for FlatV9 (its identity key is FlatV8's).
+/// parameters, moments and step restored over it. The result is kept for the
+/// flat lookups, as FlatV8's is: both depend on the same files, which a hit
+/// checks again, and an entry is kept only under the feature identity its own
+/// network has and without resident reads (`classify_flat_checkpoint_v1`).
 #[inline(never)]
 fn load_flat_v9_uncached_v1(
     source: &ExpandedModelSourceV1,
     pin: &PinnedFileV1,
     bytes: &[u8],
     inputs: Option<&CheckpointInputExpectationV1<'_>>,
+    remember: CacheRememberV1,
 ) -> Result<UncachedLearnerLoadV1, String> {
     use crate::flat_policy_v6::{FLAT_V9_OBJECT_EXTRA_DIM_V1, FLAT_V9_STATE_EXTRA_DIM_V1};
     use crate::native_policy_value_net_v1::HIDDEN_DIM_V1;
@@ -3150,12 +3181,27 @@ fn load_flat_v9_uncached_v1(
     }
     let state = restore_checkpoint_state_v1(&saved, &mut policy, model)?;
     let identity = inference_identity_v1(source, &policy, &state)?;
+    let verifiable_kind =
+        loaded_source_cache_v1::classify_flat_checkpoint_v1(source, bytes, &policy, &saved)
+            .map(|(kind, _)| kind);
+    match remember {
+        CacheRememberV1::WithState => {
+            loaded_source_cache_v1::remember_flat_checkpoint_v1(
+                source, bytes, &policy, &state, &saved,
+            );
+        }
+        CacheRememberV1::PolicyOnly => {
+            loaded_source_cache_v1::remember_flat_checkpoint_policy_v1(
+                source, bytes, &policy, &identity, &saved,
+            );
+        }
+    }
     Ok(UncachedLearnerLoadV1 {
         policy,
         state,
         identity,
         transfer: None,
-        verifiable_kind: None,
+        verifiable_kind,
     })
 }
 
@@ -8673,8 +8719,15 @@ fn execute_update_inner_v1(
         |resumed: &ExpandedModelSourceV1| -> Result<(Arc<Vec<u8>>, UncachedLearnerLoadV1), String> {
             loaded_source_profile_v1::scoped_v1(LoadRoleV1::UpdateReadback, || {
                 let resumed_bytes = read_pinned_shared_v1(&resumed.play_import)?;
-                let loaded =
-                    load_learner_from_source_bytes_v1(resumed, &resumed_bytes, None, remember)?;
+                // A FlatV9 checkpoint is decoded and restored here every
+                // time, without a lookup: this load is the check of the file
+                // just written.
+                let loaded = if flat_v9_requested_v1(resumed)? {
+                    let bytes = &resumed_bytes;
+                    load_flat_v9_uncached_v1(resumed, &checkpoint_pin, bytes, None, remember)?
+                } else {
+                    load_learner_from_source_bytes_v1(resumed, &resumed_bytes, None, remember)?
+                };
                 Ok((resumed_bytes, loaded))
             })
         };
@@ -14833,6 +14886,10 @@ pub(crate) mod tests {
     /// tensors and arithmetic are V4's, so the state equals the V4 sibling's
     /// pinned state bit for bit.
     #[test]
+    #[cfg_attr(
+        feature = "limited-fdn-fixtures",
+        ignore = "pins games of the default catalog (#1171)"
+    )]
     fn flat_v7_training_without_london_equals_v4_and_resumes_as_v7() {
         use crate::native_flat_tensorizer_v7::{
             FEATURE_CONTRACT_DIGEST_V7, FEATURE_ENCODING_DIGEST_V7,
@@ -16353,6 +16410,10 @@ pub(crate) mod tests {
     /// telemetry. Control, reverse and forward start from the same source and
     /// trajectory; seed entries that do not match the batch are refused.
     #[test]
+    #[cfg_attr(
+        feature = "limited-fdn-fixtures",
+        ignore = "pins games of the default catalog (#1171)"
+    )]
     fn line_b_teacher_update_publishes_packet_and_telemetry() {
         assert_line_b_teacher_update_v1("cpu", ExpandedUpdateBackendV1::Cpu);
     }

@@ -47,11 +47,13 @@ class TableTests(unittest.TestCase):
 
     def test_the_whole_set_jobs_run_for_all_and_never_for_an_unrelated_scope(self):
         jobs = workflow()["jobs"]
-        for job in ("rust-test-groups", "rust-tests", "eternal-integration-build", "rust-eternal-integration-parts",
+        for job in ("rust-test-groups", "rust-tests", "eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest",
+                    "eternal-lib-inventory", "eternal-integration-build", "rust-eternal-integration-parts",
                     "eternal-integration-inventory", "workspace-lib-build", "rust-workspace-lib-parts",
-                    "workspace-lib-inventory"):
+                    "workspace-lib-inventory", "workspace-lib-build-linux", "rust-workspace-lib-parts-linux",
+                    "workspace-lib-inventory-linux"):
             self.assertIn("needs.detect-changes.outputs.checks == 'all'", jobs[job]["if"])
-        for job in ("python-env-build", "python-tests"):
+        for job in ("python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"):
             self.assertIn("""contains(fromJSON('["all", "python"]'), needs.detect-changes.outputs.checks)""", jobs[job]["if"])
         for job in ("limited-build", "rust-limited-groups"):
             self.assertIn("""contains(fromJSON('["all", "rules-limited"]'), needs.detect-changes.outputs.checks)""", jobs[job]["if"])
@@ -235,12 +237,14 @@ SAME_CHANGE = [WEBSITE + ["tools/ci/hosted_fallback.py"], ["tools/ci/hosted_fall
                WEBSITE + [".github/workflows/ci.yml"], WEBSITE + [".github/workflows/s-transformer-v1.yml"],
                WEBSITE + ["data/eternal_v1/cards.json"]] + [WEBSITE + other for other in OTHERS] + OTHERS
 RUST_SET = {"rust-quality", "rust-test-groups", "limited-build", "rust-limited-groups", "rust-tests",
+            "eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest", "eternal-lib-inventory",
             "eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory",
-            "workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory"}
-PYTHON_SET = {"python-env-build", "python-tests"}
-# The workspace library jobs (build once, four parts, inventory): in the pull request set they run Linux and
+            "workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory",
+            "workspace-lib-build-linux", "rust-workspace-lib-parts-linux", "workspace-lib-inventory-linux"}
+PYTHON_SET = {"python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"}
+# The workspace library jobs (build once, parts, inventory): in the pull request set they run Linux and
 # Windows, which is all their rows, and the complement does not run them.
-LIBRARY_SET = {"workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory"}
+LIBRARY_SET = {job for job in RUST_SET if "workspace-lib" in job}
 FULL_PR = {(job, "pr") for job in RUST_SET | PYTHON_SET}
 # Files outside viewer/ that name a path under it today (a few only as message text). A new reader of a website
 # file must be added here, and then its files must leave the viewer scope.
@@ -286,26 +290,19 @@ def coverage(scheduled):
 
 
 class CoverageModelTests(unittest.TestCase):
-    def test_the_workspace_library_jobs_have_all_their_rows_in_the_pull_request_set(self):
+    def test_library_and_python_jobs_have_all_their_rows_in_the_pull_request_set(self):
         text = WORKFLOW.read_text(encoding="utf-8")
-        for job in sorted(LIBRARY_SET):
+        for job in sorted(LIBRARY_SET | PYTHON_SET):
             block = text[text.index(f"\n  {job}:\n"):]
-            block = block[:block.index("\n    steps:\n")]
+            block = block[:block.index("\n    steps:")]
             with self.subTest(job=job):
-                self.assertIn("""os: ${{ fromJSON(contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) """
-                              """&& '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}""", block)
                 self.assertNotIn("exclude:", block)
-                self.assertIn("needs.detect-changes.outputs.scope != 'windows-complement'", block)
-
-    def test_the_python_jobs_have_the_same_rows_in_the_pull_request_and_full_sets(self):
-        text = WORKFLOW.read_text(encoding="utf-8")
-        for job in sorted(PYTHON_SET):
-            block = text[text.index(f"\n  {job}:\n"):]
-            block = block[:block.index("\n    steps:\n")]
-            with self.subTest(job=job):
-                self.assertIn("""os: ${{ fromJSON(contains(fromJSON('["full", "pr"]'), needs.detect-changes.outputs.scope) """
-                              """&& '["ubuntu-24.04", "windows-2025"]' || '["windows-2025"]') }}""", block)
-                self.assertNotIn("exclude: ${{", block)
+                if job.endswith("-linux"):
+                    self.assertIn("os: [ubuntu-24.04]", block)
+                    self.assertIn("""contains(fromJSON('["pr", "full"]'), needs.detect-changes.outputs.scope)""", block)
+                else:
+                    self.assertIn("os: [windows-2025]", block)
+                    self.assertIn("needs.detect-changes.outputs.scope != 'windows-complement'", block)
 
 
 class Classifier:
@@ -556,7 +553,7 @@ class ViewerScopeTests(unittest.TestCase):
         self.assertEqual(new.scheduled("workflow_dispatch", pr_paths=WEBSITE), full)
         self.assertEqual(new.scheduled("workflow_dispatch", input_scope="viewer"), full)   # not a dispatch scope
         self.assertEqual(new.scheduled("workflow_dispatch", input_scope="python"),
-                         {("python-env-build", "full"), ("python-tests", "full")})
+                         {(job, "full") for job in PYTHON_SET})
         # The complement: no lint (Linux only) and no workspace library jobs (the pull request set ran all
         # their rows).
         self.assertEqual({job for job, _ in new.scheduled("workflow_dispatch", pr_paths=["mtg-kernel/src/engine.rs"])},
@@ -786,9 +783,11 @@ class DispatchCompositionTests(unittest.TestCase):
 # website files runs. The base ran the whole Rust set in every row with a website file only because the website
 # path had no scope; the reductions are intended.
 R = frozenset({"rust-quality", "rust-test-groups", "limited-build", "rust-limited-groups", "rust-tests",
+               "eternal-lib-build", "rust-eternal-lib-parts", "rust-eternal-lib-rest", "eternal-lib-inventory",
                "eternal-integration-build", "rust-eternal-integration-parts", "eternal-integration-inventory",
-               "workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory"})
-P = frozenset({"python-env-build", "python-tests"})
+               "workspace-lib-build", "rust-workspace-lib-parts", "workspace-lib-inventory",
+               "workspace-lib-build-linux", "rust-workspace-lib-parts-linux", "workspace-lib-inventory-linux"})
+P = frozenset({"python-env-build", "python-tests", "python-env-build-linux", "python-tests-linux"})
 NONE = frozenset()
 WEBSITE_SCHEDULES = [
     # (name, other files, jobs now, base jobs for website plus the other files)
@@ -834,7 +833,8 @@ class ShardTests(unittest.TestCase):
         job = job[:job.index("\n    steps:\n")]
         self.assertIn(f"shard: {list(range(len(ci_scope.TRAINER_SHARDS)))}", job)
         self.assertEqual(len(ci_scope.TRAINER_SHARD_FEATURES), len(ci_scope.TRAINER_SHARDS))
-        self.assertIn("check_filters_select.py", WORKFLOW.read_text(encoding="utf-8"))
+        trainer = text.split("\n  trainer-tests:\n", 1)[1].split("\n  python-tools-tests:", 1)[0]
+        self.assertIn('run_rust_lib_filters.py --features "$features" "${filters[@]}"', trainer)
 
     def test_cuda_only_modules_run_in_the_cuda_shard(self):
         # Modules lib.rs compiles only with the CUDA features must sit in a shard built with them.
@@ -914,6 +914,8 @@ FROZEN_RELEVANCE = [
     ("python/tools/rust_case_seconds.json", True, True, "pr"),
     ("python/tools/rust_case_timeout_seconds.json", True, True, "pr"),
     ("python/tools/rust_limited_only_known_failures.json", True, True, "pr"),
+    ("python/tools/rust_eternal_only_known_failures.json", True, True, "pr"),
+    ("python/tools/run_rust_eternal_lib.py", True, True, "pr"),
     ("python/tools/rust_limited_shared_known_failures.json", True, True, "pr"),
     ("python/tools/run_rust_integration_tests.py", True, True, "pr"),
     ("python/tools/rust_integration_module_seconds.json", True, True, "pr"),
@@ -1284,6 +1286,45 @@ class MonitorTests(unittest.TestCase):
                               "started_at": None if conclusion == "skipped" else "t"}] if conclusion else []}
         self.assertEqual([r["id"] for r in red.red_runs(runs, ["main", "release/"], get, "o/r")], [1])
 
+    def test_the_last_of_many_jobs_is_read_too(self):
+        # A run of main has more than 100 jobs, and the report job is the last one.
+        import post_merge_report as report
+        jobs = [{"name": f"job {number}", "conclusion": "success", "started_at": "t"} for number in range(117)]
+        jobs += [{"name": "late", "conclusion": "timed_out", "started_at": "t"},
+                 {"name": "Report a red post-merge run", "conclusion": "success", "started_at": "t"}]
+
+        paths = []
+
+        def get(path):
+            paths.append(path)
+            query = dict(part.split("=") for part in path.split("?")[1].split("&"))
+            size, page = int(query["per_page"]), int(query.get("page", 1))
+            return {"jobs": jobs[size * (page - 1):size * page]}
+        # A rerun that starts between two pages must not mix the lists of two attempts.
+        self.assertTrue(report.is_monitor(get, "o/r", {"id": 8, "run_attempt": 2}))
+        self.assertEqual({path.split("?")[0] for path in paths}, {"/repos/o/r/actions/runs/8/attempts/2/jobs"})
+        self.assertTrue(report.is_monitor(get, "o/r", {"id": 8}))
+        self.assertEqual(report.failed_jobs(get, "o/r", 8), ["late"])
+        jobs.pop()
+        self.assertFalse(report.is_monitor(get, "o/r", {"id": 8}))
+
+    def test_a_rerun_never_changes_the_failures_a_report_names(self):
+        # The run failed in its first attempt. A rerun then lists its own jobs as the run's newest ones.
+        import post_merge_report as report
+        import red_push_runs as red
+        api = self.fake_api(["c1", "c2", "c3"], [(8, "c2", "success", "2026-11-21T11:00:00Z")], {"c3": (837, "x")})
+        first = [{"name": "Rust tests (ubuntu-24.04, limited)", "conclusion": "failure", "started_at": "t"},
+                 {"name": "Report a red post-merge run", "conclusion": "success", "started_at": "t"}]
+
+        def get(path):
+            if "/runs/9/" in path:
+                return {"jobs": first if "/runs/9/attempts/1/jobs?" in path else [{"name": "new", "conclusion": "failure"}]}
+            return api(path)
+        run = {"id": 9, "run_attempt": 1, "head_sha": "c3", "head_branch": "main", "event": "push",
+               "conclusion": "failure", "html_url": "https://x/runs/9"}
+        self.assertEqual(red.red_runs([run], ["main"], get, "o/r"), [run])
+        self.assertIn("\n\nFailed jobs:\n- Rust tests (ubuntu-24.04, limited)\n\n", report.report(get, "o/r", run)[0])
+
     def test_exhausted_history_is_incomplete_not_a_range_of_one(self):
         import post_merge_report as report
         get = self.fake_api(["c1", "c2", "c3"], [], {"c3": (837, "x")})
@@ -1366,10 +1407,10 @@ class MonitorTests(unittest.TestCase):
     def test_later_jobs_page_is_judged_at_the_first_attempt_cutoff(self):
         import post_merge_report as report
         cutoff = "2026-11-21T12:30:00Z"
-        path = "/repos/o/r/actions/runs/8/jobs?per_page=100&filter=all&page="
+        path = "/repos/o/r/actions/runs/8/jobs?filter=all&per_page=30&page="
         for started, expected in [("2026-11-21T11:00:00Z", True), (cutoff, False)]:
             pages = {
-                path + "1": {"jobs": [{"conclusion": "cancelled"}] * 100},
+                path + "1": {"jobs": [{"conclusion": "cancelled"}] * 30},
                 path + "2": {"jobs": [{"conclusion": "success", "started_at": started}]},
             }
             with self.subTest(started=started):

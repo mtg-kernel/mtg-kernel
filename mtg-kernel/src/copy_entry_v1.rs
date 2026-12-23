@@ -86,6 +86,11 @@ pub(crate) fn registered_route(definition: u16) -> Option<Route> {
             targeted: false,
             under_owner: true,
         }),
+        "Stronghold Gambit" => Some(Route::ResolvingSpell {
+            from: Zone::Hand,
+            targeted: false,
+            under_owner: true,
+        }),
         "Flash" => Some(Route::ResolvingSpell {
             from: Zone::Hand,
             targeted: false,

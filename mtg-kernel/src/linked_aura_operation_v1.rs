@@ -3652,17 +3652,21 @@ pub(crate) fn advance(state: &mut GameState) -> Decision {
     }
 }
 pub(crate) fn needs_event_owner(state: &GameState) -> bool {
+    // Only the catalog fallback is independent of the current game.
+    static CATALOG_OWNER: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     !locally_owned(state)
         && (has_pending(state)
             || potential_operation(state)
-            || crate::card_def::CARD_DEFS
-                .iter()
-                .enumerate()
-                .any(|(id, _)| {
-                    crate::heraldic_banner_v1::owns_definition(id as u16)
-                        || crate::banner_of_kinship_v1::entry::owns_entry_definition(id as u16)
-                        || mage_entry::owns_definition(id as u16)
-                }))
+            || *CATALOG_OWNER.get_or_init(|| {
+                crate::card_def::CARD_DEFS
+                    .iter()
+                    .enumerate()
+                    .any(|(id, _)| {
+                        crate::heraldic_banner_v1::owns_definition(id as u16)
+                            || crate::banner_of_kinship_v1::entry::owns_entry_definition(id as u16)
+                            || mage_entry::owns_definition(id as u16)
+                    })
+            }))
 }
 
 /// Whole-resolution ownership follows the same actual selection as outer
@@ -4348,6 +4352,18 @@ pub(crate) fn with_copy_resolution<T>(
     result
 }
 
+/// Whether the resolution of `ctx` asks what an entering Metamorph copies. A copy of a spell
+/// doesn't, because it has no paid cast that the saved answer could name.
+pub(crate) fn asks_copy_questions(state: &GameState, ctx: &crate::effect::ExecCtx) -> bool {
+    state
+        .engine
+        .linked_aura_operation_v1
+        .runtime
+        .as_ref()
+        .and_then(|runner| runner.copy_resolution.as_ref())
+        .is_some_and(|scope| scope.ctx.stack_item_id == ctx.stack_item_id)
+}
+
 /// Keep the legacy refusal for a synthetic invocation of the paid Reanimate
 /// effect. Only the native resolving stack row authorizes its copy entrant.
 pub(crate) fn paid_return_authorized(
@@ -4378,6 +4394,12 @@ pub(crate) fn paid_return_authorized(
 /// Prepare the whole roster before replacement effects inspect any member (CR 614.12).
 /// Returning false suspends the enclosing replay without committing the proposal.
 pub(crate) fn prepare_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]) -> bool {
+    ask_copy_batch(state, events) && pay_copy_batch(state, events)
+}
+
+/// The questions of `prepare_copy_batch`: what each entrant copies, and that permanent's own
+/// entry choice. A caller that decides the destinations itself does it after this.
+pub(crate) fn ask_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]) -> bool {
     use crate::state::Zone;
     if !cfg!(feature = "eternal-fixtures") || !events.iter().any(|event|
         matches!(event, ProposedEvent::ZoneChange(change) if change.to_zone == Zone::Battlefield)) {
@@ -4434,40 +4456,54 @@ pub(crate) fn prepare_copy_batch(state: &mut GameState, events: &mut [ProposedEv
             Ok(true) => {}
         }
     }
-    // CR 614.12: pay copy-entry discard costs only after every simultaneous
-    // entrant in the batch has finished its pre-entry choices.
-    for event in events.iter() {
+    true
+}
+
+/// The payments of `prepare_copy_batch`: the land that a copy of Mox Diamond discards. It is due
+/// after the copy choices of every simultaneous entrant, and only for a card that enters.
+/// Containment Priest exiles a copy that would be a creature. It never enters (CR 614.6, 614.12),
+/// so its owner keeps the land.
+pub(crate) fn pay_copy_batch(state: &mut GameState, events: &mut [ProposedEvent]) -> bool {
+    use crate::{copy_entry_v1::EntryAnswer, state::Zone};
+    for event in events {
         let ProposedEvent::ZoneChange(change) = event else {
             continue;
         };
         if change.to_zone != Zone::Battlefield {
             continue;
         }
-        if let Some(mut copy) = metamorph_mage_copy(state, change.object) {
-            // Round 22: a crossing string arrives latched (the guard).
-            if copy.discarded_at.is_none()
-                && (crate::step_bound_v1::is_err_latched_v1(
-                    pay_copy_entry_cost(state, &mut copy),
-                    state,
-                ) || crate::state::AbilitySourceContractV4::capture(state, copy.copied.source)
-                    != copy.copied
-                    || crate::step_bound_v1::is_err_latched_v1(
-                        update_staged_metamorph_mage_copy(state, copy),
-                        state,
-                    ))
-            {
-                // A crossing in the copy's discard or its payment receipt
-                // (Mox Diamond) ends the batch at the latch, which the batch
-                // adapter returns: no invalid-continuation halt after it.
-                if crate::step_bound_v1::work_exceeded_v1(state) {
-                    return false;
-                }
-                state.engine.halted = Some((
-                    crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
-                    scope.ctx.source,
-                ));
+        let Some(mut copy) = metamorph_mage_copy(state, change.object) else {
+            continue;
+        };
+        if copy.discarded_at.is_some()
+            || !matches!(copy.entry_answer, Some(EntryAnswer::Discard(Some(_))))
+        {
+            continue;
+        }
+        crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, change);
+        if change.to_zone != Zone::Battlefield {
+            continue;
+        }
+        let copied = copy.copied;
+        // Round 22: a crossing string arrives latched (the guard).
+        if crate::step_bound_v1::is_err_latched_v1(pay_copy_entry_cost(state, &mut copy), state)
+            || crate::state::AbilitySourceContractV4::capture(state, copied.source) != copied
+            || crate::step_bound_v1::is_err_latched_v1(
+                update_staged_metamorph_mage_copy(state, copy),
+                state,
+            )
+        {
+            // A crossing in the copy's discard or its payment receipt
+            // (Mox Diamond) ends the batch at the latch, which the batch
+            // adapter returns: no invalid-continuation halt after it.
+            if crate::step_bound_v1::work_exceeded_v1(state) {
                 return false;
             }
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                copied.source,
+            ));
+            return false;
         }
     }
     true
@@ -4713,7 +4749,6 @@ fn prepare_copy_entry(
         if matches!(checkpoint, GeneralChoiceV36::VialMetamorphV1 { .. }) {
             mage_entry::vial::record_hand_answer(state, &copy)?;
             hook_crossed(state)?;
-            pay_copy_entry_cost(state, &mut copy)?;
         }
         // Validate against the unmodified battlefield before any simultaneous move.
         if crate::state::AbilitySourceContractV4::capture(state, copy.copied.source) != copy.copied
@@ -6251,6 +6286,34 @@ mod runner_serde_tests {
     use super::*;
 
     #[test]
+    fn catalog_check_owner_matches_plain_walk_across_threads() {
+        let state = GameState::new_from_libraries(&[], &[], |_| String::new(), 1);
+        assert!(!locally_owned(&state) && !has_pending(&state) && !potential_operation(&state));
+        let start = std::sync::Barrier::new(4);
+        let results = std::thread::scope(|scope| {
+            let handles = [(); 4].map(|_| {
+                scope.spawn(|| {
+                    start.wait();
+                    needs_event_owner(&state)
+                })
+            });
+            handles.map(|handle| handle.join().unwrap())
+        });
+        let expected = crate::card_def::CARD_DEFS
+            .iter()
+            .enumerate()
+            .any(|(id, _)| {
+                crate::heraldic_banner_v1::owns_definition(id as u16)
+                    || crate::banner_of_kinship_v1::entry::owns_entry_definition(id as u16)
+                    || mage_entry::owns_definition(id as u16)
+            });
+        assert_eq!(results, [expected; 4]);
+        assert_eq!(needs_event_owner(&state), expected);
+        #[cfg(not(feature = "limited-fdn-fixtures"))]
+        assert!(!expected);
+    }
+
+    #[test]
     fn row_departure_binds_to_the_row_and_history_range() {
         use crate::ids::{ObjectId, StackItemId};
         use crate::state::{CastMethodV4, StackItem, StackItemKind, StackStateV4};
@@ -6435,6 +6498,10 @@ mod runner_serde_tests {
                 choice: Box::new(choice),
                 used_banner: false,
             }));
+        assert!(needs_event_owner(&state));
+        state.engine.linked_aura_operation_v1.runtime = Some(Box::new(runner(true)));
+        assert!(!needs_event_owner(&state));
+        state.engine.linked_aura_operation_v1.runtime = None;
         let restored: GameState =
             serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
         // Restored, the padded checkpoint is a legacy checkpoint: the answer

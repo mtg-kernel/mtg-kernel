@@ -39,6 +39,24 @@
 //! in the full converted load's order (`reverify_converted_v1`), and must
 //! match the full load's per-forward check setting. Every other source loads
 //! in full as before.
+//!
+//! A FlatV7, FlatV8 or FlatV9 checkpoint over a fresh-initialization import
+//! has its own kind of entry (`FlatCheckpoint`), which only the flat lookups
+//! serve. The three share it because their full loads read the same files in
+//! the same order: the checkpoint, the import's two files and the checkpoint
+//! again. They never answer for each other: a lookup compares the whole
+//! requested source, feature digests included, and an entry is kept only if
+//! the network it holds has the requested feature identity. The update's
+//! readback of a FlatV9 checkpoint it just published does no lookup.
+//! With resident reads (`verified_bytes_cache_v1`), from the admission of the
+//! run that turns them on, FlatV9 always loads in full and keeps no entry: a
+//! full read adds the file's bytes to those the process holds and a hit's
+//! check does not, so a hit would change which files later reads take from
+//! memory. The training program runs once per process, so its resident runs
+//! read every file as they would without FlatV9 entries. A process that hit
+//! FlatV9 entries before such an admission may hold other files when the mode
+//! turns on. The mode allows that: it no longer notices a rewrite of the same
+//! length for any file the process has verified.
 //! Duplicates come from `FrozenPlayPolicyV1::duplicate_loaded_v1`, which only
 //! accepts a policy in its as-loaded state, and (for state-serving hits only)
 //! from cloning the train state.
@@ -49,9 +67,10 @@
 use super::fresh_initialization_source::{self, ExpandedFreshInitializationSourceV1};
 use super::loaded_source_profile_v1 as profile;
 use super::{
-    check_pinned_v1, ensure, inference_identity_v1, no_state_digest_v1, CardSemanticsSectionV1,
-    CheckpointInputExpectationV1, ExpandedCheckpointV1, ExpandedInferenceIdentityV1,
-    ExpandedModelSourceV1, FrozenPlayPolicyV1, NativePolicyValueTrainStateV1, PinnedFileV1,
+    check_pinned_v1, ensure, flat_v9_requested_v1, inference_identity_v1, no_state_digest_v1,
+    verified_bytes_cache_v1, CardSemanticsSectionV1, CheckpointInputExpectationV1,
+    ExpandedCheckpointV1, ExpandedInferenceIdentityV1, ExpandedModelSourceV1, FrozenPlayPolicyV1,
+    NativePolicyValueTrainStateV1, PinnedFileV1,
 };
 use std::collections::VecDeque;
 use std::sync::Arc;
@@ -80,8 +99,8 @@ pub(super) enum VerifiableSourceKindV1 {
     /// checkpoint is the conversion's base checkpoint. `check`: the
     /// per-forward check setting it loaded under.
     Converted { run_start: bool, check: bool },
-    /// A FlatV7 or FlatV8 source whose checkpoint has that identity, over a
-    /// fresh-initialization import (`initialize_from_source_bytes_v1`'s
+    /// A FlatV7, FlatV8 or FlatV9 source whose checkpoint has that identity,
+    /// over a fresh-initialization import (`initialize_from_source_bytes_v1`'s
     /// flat branches): served only by the flat checkpoint lookups.
     FlatCheckpoint(ExpandedFreshInitializationSourceV1),
 }
@@ -189,13 +208,27 @@ pub(super) fn classify_converted_v1(
     ))
 }
 
+/// Whether `source` is a FlatV9 source in a process with resident reads on or
+/// about to turn on, which always loads in full (module docs). Strict-read
+/// guards do not matter: a full read adds its bytes under one as well.
+fn resident_flat_v9_v1(source: &ExpandedModelSourceV1) -> bool {
+    verified_bytes_cache_v1::global_v1().resident_or_admitted_v1()
+        && matches!(flat_v9_requested_v1(source), Ok(true))
+}
+
 pub(super) fn classify_flat_checkpoint_v1<T>(
     source: &ExpandedModelSourceV1,
     descriptor_bytes: &[u8],
     policy: &FrozenPlayPolicyV1,
     saved: &ExpandedCheckpointV1<T>,
 ) -> Option<(VerifiableSourceKindV1, Option<RecordedInputsV1>)> {
+    let identity = policy.feature_identity_v1();
     if source.checkpoint.is_none()
+        || resident_flat_v9_v1(source)
+        || source.feature_transfer.expected_feature_contract_digest
+            != identity.feature_contract_digest
+        || source.feature_transfer.expected_feature_encoding_digest
+            != identity.feature_encoding_digest
         || saved.archive_distillation.is_some()
         || policy.input_contract_v1().is_some()
     {
@@ -263,6 +296,12 @@ thread_local! {
 #[cfg(test)]
 pub(super) fn matches_for_test_v1() -> u64 {
     MATCHES_FOR_TEST_V1.with(std::cell::Cell::get)
+}
+
+/// Test-only: flat lookups on this thread that found an entry.
+#[cfg(test)]
+pub(super) fn flat_matches_for_test_v1() -> u64 {
+    FLAT_MATCHES_FOR_TEST_V1.with(std::cell::Cell::get)
 }
 
 /// Test-only: whether this thread's caches are switched off, which also
@@ -344,7 +383,7 @@ fn find_verified_flat_entry_v1(
     if BYPASS_FOR_TEST_V1.with(std::cell::Cell::get) {
         return Ok(None);
     }
-    if source.checkpoint.is_none() {
+    if source.checkpoint.is_none() || resident_flat_v9_v1(source) {
         return Ok(None);
     }
     profile::record_lookup_v1();
@@ -437,9 +476,9 @@ pub(super) fn lookup_identity_v1(
     serve_identity_v1(&entry, inputs)
 }
 
-/// The cached policy and mutable train state for a FlatV7 or FlatV8 source
-/// whose checkpoint has that identity, after the full flat loader's file checks
-/// and input binding, or `None` when the source must load in full.
+/// The cached policy and mutable train state for a FlatV7, FlatV8 or FlatV9
+/// source whose checkpoint has that identity, after the full flat loader's
+/// file checks and input binding, or `None` when the source must load in full.
 #[cfg(test)]
 pub(super) fn lookup_flat_checkpoint_v1(
     source: &ExpandedModelSourceV1,
@@ -475,8 +514,8 @@ pub(super) fn lookup_flat_checkpoint_with_kind_v1(
         .map(|(policy, state)| (policy, state, entry.identity.clone(), entry.kind.clone())))
 }
 
-/// Policy-only lookup for a FlatV7 or FlatV8 checkpoint source, copying zero
-/// train-state bytes.
+/// Policy-only lookup for a FlatV7, FlatV8 or FlatV9 checkpoint source,
+/// copying zero train-state bytes.
 pub(super) fn lookup_flat_checkpoint_policy_v1(
     source: &ExpandedModelSourceV1,
     descriptor_bytes: &[u8],
@@ -488,9 +527,9 @@ pub(super) fn lookup_flat_checkpoint_policy_v1(
     serve_policy_v1(&entry, inputs)
 }
 
-/// Identity-only lookup for a FlatV7 or FlatV8 checkpoint source, with its
-/// checkpoint's card-semantics section, copying neither train-state nor
-/// policy buffers.
+/// Identity-only lookup for a FlatV7, FlatV8 or FlatV9 checkpoint source,
+/// with its checkpoint's card-semantics section, copying neither train-state
+/// nor policy buffers.
 pub(super) fn lookup_flat_checkpoint_identity_v1(
     source: &ExpandedModelSourceV1,
     descriptor_bytes: &[u8],
@@ -714,9 +753,9 @@ pub(super) fn remember_converted_policy_v1(
     }));
 }
 
-/// Keep a full flat load's result (`initialize_from_source_bytes_v1`'s FlatV7
-/// or FlatV8 branch with a checkpoint of that identity). Never inlined: its
-/// policy template stays out of the loader's frame.
+/// Keep a full flat load's result (`initialize_from_source_bytes_v1`'s
+/// FlatV7, FlatV8 or FlatV9 branch with a checkpoint of that identity). Never
+/// inlined: its policy template stays out of the loader's frame.
 #[inline(never)]
 pub(super) fn remember_flat_checkpoint_v1<T>(
     source: &ExpandedModelSourceV1,

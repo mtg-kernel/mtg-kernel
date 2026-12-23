@@ -745,7 +745,9 @@ pub(crate) fn applying_mage_names(state: &GameState) -> Vec<(ObjectId, &'static 
     names
 }
 
-fn selected_spell_name(def: &CardDef, method: CastMethodV4) -> Option<&'static str> {
+/// The name of the spell `def` becomes when cast as `method`'s form. `None`
+/// face down, which has no name (CR 708.2a).
+pub(crate) fn selected_spell_name(def: &CardDef, method: CastMethodV4) -> Option<&'static str> {
     if method == CastMethodV4::Alternative
         && def
             .alt_cost

@@ -1117,6 +1117,19 @@ pub(crate) fn anonymous_metamorph_is_exact(card_def: u16) -> bool {
         )
 }
 
+/// What Metamorph copies of a face-down permanent (CR 707.2, 708.2a): the
+/// form without a name, never the hidden card. Without that form in the
+/// catalog, the game stops for the returned reason.
+pub(crate) fn anonymous_metamorph_def() -> Result<u16, crate::engine::UnsupportedMechanic> {
+    use crate::engine::UnsupportedMechanic;
+    let def = crate::card_def::card_id_by_name(ANONYMOUS_METAMORPH)
+        .ok_or(UnsupportedMechanic::AnonymousMetamorphOutsideCatalogV1)?;
+    if !anonymous_metamorph_is_exact(def) {
+        return Err(UnsupportedMechanic::InvalidEffectContinuation);
+    }
+    Ok(def)
+}
+
 /// Recover the base printing for Bargain's token consistency check. The
 /// anonymous form can cover a permanent copy, Absorbing Man, or a temporary
 /// Saheeli copy. Read the innermost layer for this incarnation first.
@@ -1178,14 +1191,14 @@ pub(crate) fn anonymous_copy_is_token(state: &GameState, object: ObjectId) -> bo
 /// CR 707.2 and 708.2. Stage just the public copiable values so that entry
 /// observers never see the hidden printing. The original stays face down.
 fn enter_anonymous_metamorph(state: &mut GameState, ctx: &ExecCtx) {
-    let Some(def) = crate::card_def::card_id_by_name(ANONYMOUS_METAMORPH) else {
-        state.engine.halted = Some((
-            crate::engine::UnsupportedMechanic::AnonymousMetamorphOutsideCatalogV1,
-            ctx.source,
-        ));
-        return;
+    let def = match anonymous_metamorph_def() {
+        Ok(def) => def,
+        Err(mechanic) => {
+            state.engine.halted = Some((mechanic, ctx.source));
+            return;
+        }
     };
-    if !anonymous_metamorph_is_exact(def) || state.objects.get(ctx.source).zone != Zone::Stack {
+    if state.objects.get(ctx.source).zone != Zone::Stack {
         halt(state, ctx.source);
         return;
     }

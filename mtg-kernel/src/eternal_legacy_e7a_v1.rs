@@ -1635,7 +1635,10 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             }
         }
         E7aOpV1::TapTargetV1 => {
-            if let Some(object) = bound_target_in(ctx, state, 0, Zone::Battlefield) {
+            // A tapped permanent stays a legal target, but can't become tapped.
+            if let Some(object) = bound_target_in(ctx, state, 0, Zone::Battlefield)
+                .filter(|&object| !state.objects.get(object).tapped)
+            {
                 event::propose_and_commit(state, ProposedEvent::tap(object));
             }
         }

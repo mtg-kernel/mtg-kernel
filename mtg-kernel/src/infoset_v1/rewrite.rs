@@ -10,6 +10,7 @@
 use super::{ExportErrorV1, RefusalCodeV1};
 use crate::ids::{ObjectId, ObjectIdTaggingV1, OBJECT_ID_TAG_PREFIX_V1};
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 
 /// Where a reference sits.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -123,6 +124,20 @@ const FINGERPRINTS_V1: &[&str] = &[
 /// Fields whose value is a `(value, timestamp)` pair.
 const TIMESTAMP_PAIRS_V1: &[&str] = &["added_subtype_v1"];
 
+/// The generation in a tuple of the copy records, by name and by position:
+/// `aegis` and `host` hold `(object, generation)`, and `copied_card_defs`
+/// holds `(object, generation, card)`. Every other tuple of an object and
+/// numbers has no meaning here, so the walk refuses it.
+fn tuple_generation(parent: &str, items: &[Value]) -> Option<u32> {
+    let (object, generation) = match (parent, items) {
+        ("aegis" | "host", [object, generation]) => (object, generation),
+        ("copied_card_defs", [object, generation, card]) if card.is_u64() => (object, generation),
+        _ => return None,
+    };
+    parse_tag(object)?;
+    u32::try_from(generation.as_u64()?).ok()
+}
+
 pub(crate) fn generation_partner(id_key: &str, map: &Map<String, Value>) -> Option<String> {
     let stem = id_key.strip_suffix("_id").unwrap_or(id_key);
     [
@@ -225,10 +240,14 @@ impl WalkerV1<'_> {
             Value::Array(items) => {
                 let tagged = items.iter().filter(|x| parse_tag(x).is_some()).count();
                 let numbers = items.iter().filter(|x| x.is_u64() || x.is_i64()).count();
+                let mut generation = None;
                 if tagged > 0 && numbers > 0 {
-                    return Err(r2(format!(
-                        "an unregistered tuple holds an object and numbers under `{parent}`"
-                    )));
+                    generation = tuple_generation(parent, items);
+                    if generation.is_none() {
+                        return Err(r2(format!(
+                            "an unregistered tuple holds an object and numbers under `{parent}`"
+                        )));
+                    }
                 }
                 if TIMESTAMP_PAIRS_V1.contains(&parent) && items.len() == 2 {
                     if let Some(t) = items[1].as_u64() {
@@ -238,13 +257,14 @@ impl WalkerV1<'_> {
                     }
                     return self.walk(&mut items[0], class, parent);
                 }
+                let mut new_generation = None;
                 for item in items.iter_mut() {
                     if let Some(object) = parse_tag(item) {
                         let r = RefV1 {
                             class,
                             slot: self.next_slot(),
                             object,
-                            generations: Vec::new(),
+                            generations: generation.into_iter().collect(),
                             paid_cost: false,
                             detached_paid_v4: None,
                             cast_receipt: false,
@@ -256,12 +276,16 @@ impl WalkerV1<'_> {
                             announcing: self.announcing,
                             discarded: parent == "discarded",
                         };
-                        if let Some((id, _)) = (self.resolve)(r)? {
+                        if let Some((id, generations)) = (self.resolve)(r)? {
                             *item = Value::from(id);
+                            new_generation = generations.first().copied();
                         }
                     } else {
                         self.walk(item, class, parent)?;
                     }
+                }
+                if let Some(generation) = new_generation {
+                    items[1] = Value::from(generation);
                 }
                 Ok(())
             }
@@ -404,7 +428,7 @@ impl WalkerV1<'_> {
                         | "LibraryPermissionV1"
                 ));
         for (k, object, gens) in pairs {
-            let generations = gens
+            let mut generations = gens
                 .iter()
                 .map(|g| {
                     map[g]
@@ -413,6 +437,12 @@ impl WalkerV1<'_> {
                         .ok_or_else(|| r2(format!("generation `{g}` is not a u32")))
                 })
                 .collect::<Result<Vec<u32>, _>>()?;
+            // The retarget prompt names the freshly allocated copy, whose
+            // generation is implicit in expected_spell_copy_source_object.
+            // There is no serialized field to rewrite for this epoch.
+            if parent == "pending_spell_copy" && k.as_deref() == Some("copy_source") {
+                generations.push(0);
+            }
             let paid_cost = parent == "paid_cost_refs" && k.as_deref() == Some("object");
             let r = RefV1 {
                 class,
@@ -439,7 +469,10 @@ impl WalkerV1<'_> {
                 }
             }
         }
-        // Object-keyed maps.
+        // Object-keyed maps (planeswalkers' loyalty, a copy choice's values).
+        // Each value is walked here and nowhere else: a resolved id is a plain
+        // number, which a second walk could not pair with its generation.
+        let mut keyed: BTreeSet<String> = BTreeSet::new();
         let tagged_keys: Vec<String> = map
             .keys()
             .filter(|k| parse_tag_str(k).is_some())
@@ -447,11 +480,18 @@ impl WalkerV1<'_> {
             .collect();
         for k in tagged_keys {
             let object = parse_tag_str(&k).expect("filtered");
+            // A loyalty entry links its planeswalker with the generation. The
+            // key names that same permanent, not a card that was in a hand.
+            let link = &map[&k]["permanent"];
+            let generation = (parse_tag(&link["object"]) == Some(object))
+                .then(|| link["zone_change_count"].as_u64())
+                .flatten()
+                .and_then(|g| u32::try_from(g).ok());
             let r = RefV1 {
                 class,
                 slot: self.next_slot(),
                 object,
-                generations: Vec::new(),
+                generations: generation.into_iter().collect(),
                 paid_cost: false,
                 detached_paid_v4: None,
                 cast_receipt: false,
@@ -465,17 +505,16 @@ impl WalkerV1<'_> {
             };
             let mut inner = map.remove(&k).expect("present");
             self.walk(&mut inner, class, parent)?;
-            match (self.resolve)(r)? {
-                Some((id, _)) => {
-                    map.insert(id.to_string(), inner);
-                }
-                None => {
-                    map.insert(k, inner);
-                }
-            }
+            let k = (self.resolve)(r)?.map_or(k, |(id, _)| id.to_string());
+            map.insert(k.clone(), inner);
+            keyed.insert(k);
         }
         // Timestamps and nested values.
-        let keys: Vec<String> = map.keys().cloned().collect();
+        let keys: Vec<String> = map
+            .keys()
+            .filter(|k| !keyed.contains(*k))
+            .cloned()
+            .collect();
         for k in keys {
             let v = map.get_mut(&k).expect("present");
             if parse_tag(v).is_some() || (v.is_number() && is_generation_key(&k)) {
