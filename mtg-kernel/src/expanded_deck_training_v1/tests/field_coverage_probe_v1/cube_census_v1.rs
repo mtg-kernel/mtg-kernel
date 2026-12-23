@@ -67,6 +67,8 @@
 
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod hand_confirmation;
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod survey_v2;
 
 use super::*;
 use crate::cube_seed_guard_v1::{AdmittedSeed, CUBE_SEED_LOCK_V1};

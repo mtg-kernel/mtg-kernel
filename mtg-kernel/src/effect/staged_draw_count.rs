@@ -409,7 +409,8 @@ pub(super) fn restored_balance(
 /// (`enter_printed_choice`). An unmarked printed journal therefore starts
 /// with an ordinary attempt, and with Riddler only a first Miracle draw
 /// pauses it (a possible dredge starts the native instruction). Earlier
-/// attempts at this site before the journal also prove a released start.
+/// attempts at this site before the journal also prove a released start,
+/// unless a resolved response charged them.
 /// A released Miracle stop marks its item and is resumed by its own count.
 #[cfg(feature = "eternal-fixtures")]
 fn resumed_released_choice(
@@ -434,7 +435,7 @@ fn resumed_released_choice(
         pending,
         path,
         first,
-        staged::AttemptScope::ReplacementOffer,
+        staged::AttemptScope::BeforeFirstCharge,
         |_| {},
     )
     .1 > 0

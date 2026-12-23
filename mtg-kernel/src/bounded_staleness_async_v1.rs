@@ -39,6 +39,7 @@
 //! StalenessLedgerV1`] independently re-checks every consumed batch as a
 //! defensive, fail-closed second gate.
 
+use crate::async_rollout_v2::wall_limit_v2;
 use std::collections::VecDeque;
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
@@ -423,7 +424,7 @@ where
         let guard = self.ready.lock().unwrap();
         let (mut guard, wait_result) = self
             .ready_cv
-            .wait_timeout_while(guard, timeout, |queue| queue.is_empty())
+            .wait_timeout_while(guard, wall_limit_v2(timeout), |queue| queue.is_empty())
             .unwrap();
         let Some(ready_batch) = guard.pop_front() else {
             if wait_result.timed_out() {
@@ -869,7 +870,7 @@ mod tests {
                 |target_update, _version, _weights| (target_update, Vec::new()),
             );
         let first = scheduler
-            .next_batch_v1(Duration::from_secs(5))
+            .next_batch_v1(Duration::from_secs(600))
             .expect("first batch should be ready without any publish");
         assert_eq!(first.consuming_update_version, 1);
         let second = scheduler.next_batch_v1(Duration::from_millis(150));

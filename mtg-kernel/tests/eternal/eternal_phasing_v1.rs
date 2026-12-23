@@ -2495,7 +2495,7 @@ mod skipped_untap_steps {
     use mtg_kernel::event::CommittedEvent;
     use mtg_kernel::state::DayNightV1;
 
-    const SEATS: [PlayerId; 2] = [P0, P1];
+    pub(super) const SEATS: [PlayerId; 2] = [P0, P1];
 
     /// Stasis's two answers at its controller's upkeep: pay {U}, or
     /// sacrifice it.
@@ -2542,7 +2542,7 @@ mod skipped_untap_steps {
     }
 
     /// `player`'s first main phase.
-    fn turn_of(player: PlayerId) -> GameState {
+    pub(super) fn turn_of(player: PlayerId) -> GameState {
         let mut state = game(true);
         if state.active_player != player {
             to_main_of(&mut state, player);
@@ -2635,7 +2635,7 @@ mod skipped_untap_steps {
     }
 
     /// How many upkeeps of `player` the game has recorded.
-    fn upkeeps(state: &GameState, player: PlayerId) -> usize {
+    pub(super) fn upkeeps(state: &GameState, player: PlayerId) -> usize {
         state
             .engine
             .event_history
@@ -2856,7 +2856,7 @@ mod skipped_untap_steps {
 
     /// Goes on to the end step of `player`'s turn, the last stop before the
     /// next turn begins.
-    fn to_end_step(state: &mut GameState, player: PlayerId) {
+    pub(super) fn to_end_step(state: &mut GameState, player: PlayerId) {
         run_until(state, |state, decision| {
             matches!(decision, Decision::CastSpellOrPass { .. })
                 && state.step == Step::End
@@ -3140,5 +3140,669 @@ mod skipped_untap_steps {
     fn day_and_night_still_change_without_stasis() {
         the_next_turn_begins(false, DayNightV1::Day, 0, DayNightV1::Night);
         the_next_turn_begins(false, DayNightV1::Night, 2, DayNightV1::Day);
+    }
+}
+
+/// #1559. Whether it becomes day or night as a turn begins depends on the
+/// spells cast by the player whose turn it was before (502.2). A turn that was
+/// skipped is not a turn. Permanents with daybound or nightbound turn over at
+/// once, before anything untaps (702.145), so Winter Orb's and Winter Moon's
+/// choice is made with the new faces on the battlefield.
+mod day_and_night_as_a_turn_begins {
+    use super::skipped_untap_steps::{in_step, to_end_step, turn_of, upkeep_of, upkeeps, SEATS};
+    use super::*;
+    use mtg_kernel::event::CommittedEvent;
+    use mtg_kernel::state::DayNightV1::{self, Day, Night};
+
+    /// It is `time`, and every daybound permanent shows the face for it.
+    fn make_it(state: &mut GameState, time: DayNightV1) {
+        state.day_night_v1 = Some(time);
+        mtg_kernel::trigger::sba_fixed_point(state);
+    }
+
+    fn shows(state: &GameState, werewolf: ObjectId, time: DayNightV1) {
+        assert_eq!(state.day_night_v1, Some(time));
+        let face = u8::from(time == Night);
+        assert_eq!(state.objects.get(werewolf).v4.face_index, face, "{time:?}");
+    }
+
+    /// How often `werewolf` has turned over in this game.
+    fn transforms(state: &GameState, werewolf: ObjectId) -> usize {
+        state
+            .engine
+            .event_history
+            .iter()
+            .filter(|event| {
+                matches!(event, CommittedEvent::Transformed { object, .. } if *object == werewolf)
+            })
+            .count()
+    }
+
+    /// `player` casts `spells` Sol Rings, one after the other.
+    fn cast_rings(state: &mut GameState, player: PlayerId, spells: u16) {
+        for _ in 0..spells {
+            let ring = put(state, player, "Sol Ring", Zone::Hand);
+            run_until(state, priority_for(player));
+            pool(state, player, &[], 1);
+            act(state, Action::CastSpell(ring));
+            settle(state);
+        }
+    }
+
+    /// `player` casts `spells` Lightning Bolts at their opponent, whose turn
+    /// it is.
+    fn cast_bolts(state: &mut GameState, player: PlayerId, spells: u16) {
+        let target = Target::Player(player.opponent());
+        for _ in 0..spells {
+            let bolt = put(state, player, "Lightning Bolt", Zone::Hand);
+            run_until(state, priority_for(player));
+            pool(state, player, &[ManaColor::R], 0);
+            act(state, Action::CastSpell(bolt));
+            match next(state) {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&target), "{legal_targets:?}");
+                    act(state, Action::ChooseTarget(target));
+                }
+                other => panic!("expected the Bolt's target, got {other:?}"),
+            }
+            settle(state);
+        }
+    }
+
+    /// `player` takes an extra turn after this one with Time Vault.
+    fn takes_an_extra_turn(state: &mut GameState, player: PlayerId, vault: ObjectId) {
+        run_until(state, priority_for(player));
+        act(state, Action::ActivateAbility(vault, 0));
+        settle(state);
+        assert!(state.objects.get(vault).tapped);
+        assert!(state.extra_turn_v1.is_some());
+    }
+
+    /// How play goes on after a player's turn. The opponent's turn comes next
+    /// unless something is scheduled or skipped.
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum After {
+        /// The opponent's turn.
+        Regular,
+        /// An extra turn of the same player.
+        Extra,
+        /// The opponent skips their turn, so the same player has the next one.
+        Skip,
+        /// The opponent skips an extra turn, and then has their regular one.
+        SkippedExtra,
+    }
+
+    /// By day or night, the player whose turn it is casts so many spells and
+    /// their opponent so many. What it is in the next turn depends only on the
+    /// first number.
+    const CASES: [(DayNightV1, u16, u16, DayNightV1); 9] = [
+        (Day, 0, 0, Night),
+        (Day, 1, 0, Day),
+        (Day, 2, 0, Day),
+        (Day, 0, 2, Night),
+        (Night, 0, 0, Night),
+        (Night, 1, 0, Night),
+        (Night, 2, 0, Day),
+        (Night, 0, 2, Night),
+        (Night, 1, 2, Night),
+    ];
+
+    /// Plays every case for both seats. With `stasis` the next untap step is
+    /// skipped, and nothing changes.
+    fn every_case(order: After, stasis: bool) {
+        for owner in SEATS {
+            for (before, own, theirs, after) in CASES {
+                let other = owner.opponent();
+                let case = (order, owner, before, own, theirs);
+                let mut state = turn_of(owner);
+                let vault_of = if order == After::Extra { owner } else { other };
+                let vault = put(&mut state, vault_of, "Time Vault", Zone::Battlefield);
+                let liberator = put(&mut state, owner, "Outland Liberator", Zone::Battlefield);
+                if stasis {
+                    put(&mut state, other, "Stasis", Zone::Battlefield);
+                }
+                make_it(&mut state, before);
+                match order {
+                    After::Regular => {}
+                    After::Skip => state.objects.get_mut(vault).tapped = true,
+                    After::Extra | After::SkippedExtra => {
+                        takes_an_extra_turn(&mut state, vault_of, vault);
+                    }
+                }
+                cast_rings(&mut state, owner, own);
+                cast_bolts(&mut state, other, theirs);
+                if order == After::Extra {
+                    // Time Vault asks about the extra turn as well: take it.
+                    run_until(&mut state, |_, decision| {
+                        matches!(decision, Decision::ChooseEffectOption { .. })
+                    });
+                    act(&mut state, Action::ChooseEffectOption(1));
+                }
+                // Otherwise the routine answer is to skip the turn.
+                to_end_step(&mut state, owner);
+                let cast = |player: PlayerId| state.players[player.index()].spells_cast_this_turn;
+                assert_eq!((cast(owner), cast(other)), (own, theirs), "{case:?}");
+                shows(&state, liberator, before);
+                let turned = transforms(&state, liberator);
+                let begun = SEATS.map(|player| upkeeps(&state, player));
+                let next_player = match order {
+                    After::Extra | After::Skip => owner,
+                    After::Regular | After::SkippedExtra => other,
+                };
+                let after = if stasis { before } else { after };
+
+                in_step(&mut state, |game| {
+                    run_until(game, upkeep_of(next_player));
+                    for player in SEATS {
+                        let expected = begun[player.index()] + usize::from(player == next_player);
+                        assert_eq!(upkeeps(game, player), expected, "{case:?}");
+                    }
+                    if matches!(order, After::Skip | After::SkippedExtra) {
+                        assert!(!game.objects.get(vault).tapped, "a turn was skipped");
+                    }
+                    assert_eq!(game.day_night_v1, Some(after), "{case:?}");
+                    shows(game, liberator, after);
+                    let expected = turned + usize::from(before != after);
+                    assert_eq!(transforms(game, liberator), expected, "{case:?}");
+                    for player in &game.players {
+                        assert_eq!(player.spells_cast_this_turn, 0);
+                    }
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn a_regular_turn_looks_at_the_turn_before_it() {
+        every_case(After::Regular, false);
+    }
+
+    #[test]
+    fn an_extra_turn_looks_at_the_same_players_turn() {
+        every_case(After::Extra, false);
+    }
+
+    /// Without the fix it looks at the player who skipped. In the second case
+    /// they cast nothing, so it is night there instead of day.
+    #[test]
+    fn a_skipped_turn_does_not_count_as_the_turn_before() {
+        every_case(After::Skip, false);
+    }
+
+    /// The same with an extra turn: without the fix the second case is night.
+    #[test]
+    fn a_skipped_extra_turn_does_not_count_either() {
+        every_case(After::SkippedExtra, false);
+    }
+
+    /// `owner` takes an extra turn, and then the opponent skips their regular
+    /// one. So `owner` has the next turn as well, and it looks at the extra
+    /// turn, not at the player who skipped.
+    #[test]
+    fn an_extra_turn_before_a_skipped_one_counts() {
+        for owner in SEATS {
+            for (before, own, theirs, after) in CASES {
+                let other = owner.opponent();
+                let case = (owner, before, own, theirs);
+                let mut state = turn_of(owner);
+                let extra = put(&mut state, owner, "Time Vault", Zone::Battlefield);
+                let skipped = put(&mut state, other, "Time Vault", Zone::Battlefield);
+                state.objects.get_mut(skipped).tapped = true;
+                let liberator = put(&mut state, owner, "Outland Liberator", Zone::Battlefield);
+                let begun = SEATS.map(|player| upkeeps(&state, player));
+                takes_an_extra_turn(&mut state, owner, extra);
+                run_until(&mut state, |_, decision| {
+                    matches!(decision, Decision::ChooseEffectOption { .. })
+                });
+                act(&mut state, Action::ChooseEffectOption(1));
+
+                // The extra turn.
+                run_until(&mut state, |state, decision| {
+                    priority_for(owner)(state, decision) && state.step == Step::Main1
+                });
+                assert_eq!(state.active_player, owner);
+                assert_eq!(upkeeps(&state, owner), begun[owner.index()] + 1);
+                make_it(&mut state, before);
+                cast_rings(&mut state, owner, own);
+                cast_bolts(&mut state, other, theirs);
+                // The routine answer is to skip the turn.
+                to_end_step(&mut state, owner);
+                let cast = |player: PlayerId| state.players[player.index()].spells_cast_this_turn;
+                assert_eq!((cast(owner), cast(other)), (own, theirs), "{case:?}");
+                let turned = transforms(&state, liberator);
+
+                in_step(&mut state, |game| {
+                    run_until(game, upkeep_of(owner));
+                    assert!(!game.objects.get(skipped).tapped, "a turn was skipped");
+                    assert_eq!(upkeeps(game, owner), begun[owner.index()] + 2, "{case:?}");
+                    assert_eq!(upkeeps(game, other), begun[other.index()], "{case:?}");
+                    // Without the fix this is what the other player's spells
+                    // would make it.
+                    assert_eq!(game.day_night_v1, Some(after), "{case:?}");
+                    shows(game, liberator, after);
+                    let expected = turned + usize::from(before != after);
+                    assert_eq!(transforms(game, liberator), expected, "{case:?}");
+                });
+            }
+        }
+    }
+
+    /// The turn after the skipped one has no untap step. It stays as it was.
+    #[test]
+    fn stasis_keeps_day_or_night_after_a_skipped_turn() {
+        every_case(After::Skip, true);
+    }
+
+    /// Goes on to the choice of the one land that untaps for `player`, asked
+    /// by `lock` in their untap step, with nothing waiting on the stack.
+    fn land_choice(state: &mut GameState, player: PlayerId, lock: ObjectId) {
+        let decision = run_until(state, |_, decision| {
+            matches!(decision, Decision::ChooseEffectOption { .. })
+        });
+        assert_eq!((state.active_player, state.step), (player, Step::Untap));
+        assert!(
+            matches!(
+                decision,
+                Decision::ChooseEffectOption { player: asked, source, option_count: 2 }
+                    if asked == player && source == lock
+            ),
+            "{decision:?}"
+        );
+        assert!(state.stack.is_empty());
+        assert!(state.engine.pending_triggers.is_empty());
+    }
+
+    /// Two tapped nonbasic lands, so that both locks ask about them.
+    fn two_tapped_lands(state: &mut GameState, player: PlayerId) -> [ObjectId; 2] {
+        ["Ancient Tomb", "Wasteland"].map(|name| {
+            let land = put(state, player, name, Zone::Battlefield);
+            state.objects.get_mut(land).tapped = true;
+            land
+        })
+    }
+
+    /// The face of `object` in the public view at the current decision.
+    fn public_face(state: &GameState, object: ObjectId) -> Value {
+        let view = public_view(state);
+        let sides = view["projection"]["battlefield"].as_array().unwrap();
+        let card = sides
+            .iter()
+            .flat_map(|side| side.as_array().unwrap())
+            .find(|card| card["stable"]["arena_id"] == object.0)
+            .unwrap_or_else(|| panic!("{object:?} is not in {sides:?}"));
+        card["face_index"].clone()
+    }
+
+    /// Both ways, for both seats: Outland Liberator has turned over, once,
+    /// when `lock` asks its controller for a land. The game is reloaded at the
+    /// choice, and nothing turns over again after it.
+    fn faces_agree_at_the_choice(lock: &str) {
+        for player in SEATS {
+            for (before, spells, after) in [(Day, 0, Night), (Night, 2, Day), (Day, 1, Day)] {
+                let other = player.opponent();
+                let mut state = turn_of(other);
+                let lock = put(&mut state, other, lock, Zone::Battlefield);
+                let lands = two_tapped_lands(&mut state, player);
+                let liberator = put(&mut state, player, "Outland Liberator", Zone::Battlefield);
+                make_it(&mut state, before);
+                cast_rings(&mut state, other, spells);
+                to_end_step(&mut state, other);
+                shows(&state, liberator, before);
+                let expected = transforms(&state, liberator) + usize::from(before != after);
+
+                in_step(&mut state, |game| {
+                    land_choice(game, player, lock);
+                    // Without the fix the old face still shows here.
+                    shows(game, liberator, after);
+                    assert_eq!(public_face(game, liberator), u8::from(after == Night));
+                    assert_eq!(transforms(game, liberator), expected);
+                    assert_eq!(game.players[other.index()].spells_cast_this_turn, 0);
+                    for land in lands {
+                        assert!(game.objects.get(land).tapped);
+                    }
+                });
+                in_step(&mut state, |game| {
+                    act(game, Action::ChooseEffectOption(1));
+                    run_until(game, upkeep_of(player));
+                    let tapped = lands.map(|land| game.objects.get(land).tapped);
+                    assert_eq!(tapped, [true, false], "the chosen land");
+                    shows(game, liberator, after);
+                    assert_eq!(transforms(game, liberator), expected);
+                });
+            }
+        }
+    }
+
+    #[test]
+    fn faces_agree_at_winter_orbs_choice() {
+        faces_agree_at_the_choice("Winter Orb");
+    }
+
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn popular_faces_agree_at_winter_moons_choice() {
+        faces_agree_at_the_choice("Winter Moon");
+    }
+
+    /// With Stasis the step is skipped: no land is chosen, and nothing turns
+    /// over.
+    #[test]
+    fn stasis_skips_the_land_choice_and_the_change() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(other);
+            for lock in ["Winter Orb", "Stasis"] {
+                put(&mut state, other, lock, Zone::Battlefield);
+            }
+            let lands = two_tapped_lands(&mut state, player);
+            let liberator = put(&mut state, player, "Outland Liberator", Zone::Battlefield);
+            make_it(&mut state, Day);
+            to_end_step(&mut state, other);
+            let turned = transforms(&state, liberator);
+            in_step(&mut state, |game| {
+                let decision = run_until(game, |state, decision| {
+                    matches!(decision, Decision::ChooseEffectOption { .. })
+                        || upkeep_of(player)(state, decision)
+                });
+                assert_eq!(game.step, Step::Upkeep, "{decision:?}");
+                shows(game, liberator, Day);
+                assert_eq!(transforms(game, liberator), turned);
+                for land in lands {
+                    assert!(game.objects.get(land).tapped);
+                }
+            });
+        }
+    }
+
+    /// `player`'s opponent has two creatures for Brutal Cathar to choose from,
+    /// so that a second trigger would ask as well.
+    fn two_victims(state: &mut GameState, player: PlayerId) -> [ObjectId; 2] {
+        ["Thraben Inspector", "Llanowar Elves"]
+            .map(|name| put(state, player.opponent(), name, Zone::Battlefield))
+    }
+
+    /// Goes on from `player`'s untap step to their first main phase. Brutal
+    /// Cathar triggers exactly once, in the upkeep, and exiles the first of
+    /// `victims`.
+    fn cathar_exiles_one(state: &mut GameState, player: PlayerId, victims: [ObjectId; 2]) {
+        let decision = run_until(state, |state, decision| {
+            matches!(decision, Decision::ChooseTargets { .. }) || upkeep_of(player)(state, decision)
+        });
+        // Nothing is put on the stack in an untap step (502.4).
+        assert_eq!((state.active_player, state.step), (player, Step::Upkeep));
+        let Decision::ChooseTargets { legal_targets, .. } = decision else {
+            panic!("Brutal Cathar did not trigger");
+        };
+        assert_eq!(legal_targets.len(), 2, "{legal_targets:?}");
+        for victim in victims {
+            assert!(legal_targets.contains(&Target::Object(victim)));
+        }
+        act(state, Action::ChooseTarget(Target::Object(victims[0])));
+        nothing_triggers_until_the_main_phase(state, player);
+        assert_eq!(state.objects.get(victims[0]).zone, Zone::Exile);
+        assert_eq!(state.objects.get(victims[1]).zone, Zone::Battlefield);
+    }
+
+    /// Goes on to `player`'s first main phase, and nothing asks for a target
+    /// on the way.
+    fn nothing_triggers_until_the_main_phase(state: &mut GameState, player: PlayerId) {
+        let decision = run_until(state, |state, decision| {
+            matches!(decision, Decision::ChooseTargets { .. })
+                || (priority_for(player)(state, decision)
+                    && state.active_player == player
+                    && state.step == Step::Main1
+                    && state.stack.is_empty())
+        });
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { .. }),
+            "{decision:?}"
+        );
+    }
+
+    /// Brutal Cathar turns back to its front face before Winter Orb's choice.
+    /// Its trigger waits for the upkeep. Without the fix the choice comes with
+    /// the back face still showing.
+    #[test]
+    fn brutal_cathars_trigger_waits_for_the_upkeep() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(other);
+            let orb = put(&mut state, other, "Winter Orb", Zone::Battlefield);
+            let victims = two_victims(&mut state, player);
+            two_tapped_lands(&mut state, player);
+            let cathar = put(&mut state, player, "Brutal Cathar", Zone::Battlefield);
+            make_it(&mut state, Night);
+            cast_rings(&mut state, other, 2);
+            to_end_step(&mut state, other);
+            shows(&state, cathar, Night);
+            in_step(&mut state, |game| {
+                land_choice(game, player, orb);
+                shows(game, cathar, Day);
+            });
+            in_step(&mut state, |game| {
+                act(game, Action::ChooseEffectOption(0));
+                cathar_exiles_one(game, player, victims);
+                shows(game, cathar, Day);
+            });
+        }
+    }
+
+    /// At night `player` has Moonrage Brute, Delver of Secrets and an
+    /// Undiscovered Paradise that returns in their next untap step. That step
+    /// also makes it day. Nothing goes on the stack in it, so in the upkeep
+    /// `player` puts Brutal Cathar's trigger and Delver's in order. No land
+    /// choice is needed. With `after_a_skip` the turn before was their own, and
+    /// the opponent skipped one in between.
+    fn cathar_and_delver_wait_together(after_a_skip: bool) {
+        for player in SEATS {
+            let other = player.opponent();
+            let before = if after_a_skip { player } else { other };
+            let mut state = turn_of(before);
+            let paradise = put(
+                &mut state,
+                player,
+                "Undiscovered Paradise",
+                Zone::Battlefield,
+            );
+            let [cathar, delver] = ["Brutal Cathar", "Delver of Secrets"]
+                .map(|name| put(&mut state, player, name, Zone::Battlefield));
+            let victims = two_victims(&mut state, player);
+            if after_a_skip {
+                let vault = put(&mut state, other, "Time Vault", Zone::Battlefield);
+                state.objects.get_mut(vault).tapped = true;
+            }
+            make_it(&mut state, Night);
+            cast_rings(&mut state, before, 2);
+            run_until(&mut state, priority_for(player));
+            act(
+                &mut state,
+                Action::ActivateManaAbilityChoice(paradise, ManaColor::R),
+            );
+            to_end_step(&mut state, before);
+            shows(&state, cathar, Night);
+            assert_eq!(state.objects.get(paradise).zone, Zone::Battlefield);
+            let begun = upkeeps(&state, player);
+
+            in_step(&mut state, |game| {
+                let decision = run_until(game, |state, decision| {
+                    matches!(
+                        decision,
+                        Decision::OrderTriggers { .. } | Decision::ChooseTargets { .. }
+                    ) || upkeep_of(player)(state, decision)
+                });
+                assert_eq!(game.objects.get(paradise).zone, Zone::Hand);
+                shows(game, cathar, Day);
+                // Without the fix Brutal Cathar asks for its target in the
+                // untap step.
+                assert_eq!((game.active_player, game.step), (player, Step::Upkeep));
+                assert_eq!(upkeeps(game, player), begun + 1);
+                let Decision::OrderTriggers {
+                    player: asked,
+                    pending,
+                } = decision
+                else {
+                    panic!("expected both triggers, got {decision:?}");
+                };
+                assert_eq!(asked, player);
+                let sources = pending
+                    .iter()
+                    .map(|trigger| trigger.source)
+                    .collect::<Vec<_>>();
+                assert_eq!(sources.len(), 2, "{sources:?}");
+                assert!(sources.contains(&cathar) && sources.contains(&delver));
+            });
+            in_step(&mut state, |game| {
+                act(game, Action::OrderTriggers(vec![1, 0]));
+                cathar_exiles_one(game, player, victims);
+            });
+        }
+    }
+
+    /// Two spells in the opponent's turn make it day. No turn is skipped.
+    #[test]
+    fn brutal_cathar_waits_when_undiscovered_paradise_returns() {
+        cathar_and_delver_wait_together(false);
+    }
+
+    /// `player`'s own two spells make it day, because the turn in between was
+    /// skipped.
+    #[test]
+    fn brutal_cathar_waits_when_paradise_returns_after_a_skipped_turn() {
+        cathar_and_delver_wait_together(true);
+    }
+
+    /// It is `time` when `player`'s Brutal Cathar phases out. While it is away
+    /// that changes, and the step in which it phases in changes it back. So it
+    /// turns over as it phases in, and once more in the same step. One of the
+    /// two is the turn to its front face, which triggers once.
+    fn turns_over_twice_as_it_phases_in(time: DayNightV1) {
+        for player in SEATS {
+            for with_orb in [false, true] {
+                let other = player.opponent();
+                let (away, own, theirs) = match time {
+                    Day => (Night, 0, 2),
+                    Night => (Day, 2, 0),
+                };
+                let mut state = turn_of(player);
+                let cathar = put(&mut state, player, "Brutal Cathar", Zone::Battlefield);
+                make_it(&mut state, time);
+                shows(&state, cathar, time);
+                phase_out_with_gates(&mut state, player, cathar);
+                settle(&mut state);
+                cast_rings(&mut state, player, own);
+                to_end_step(&mut state, player);
+                run_until(&mut state, upkeep_of(other));
+                assert_eq!(state.day_night_v1, Some(away));
+                assert!(phased_out(&state, cathar));
+                let face = state.objects.get(cathar).v4.face_index;
+                assert_eq!(face, u8::from(time == Night), "nothing turns it over");
+
+                let victims = two_victims(&mut state, player);
+                let orb = with_orb.then(|| {
+                    two_tapped_lands(&mut state, player);
+                    put(&mut state, other, "Winter Orb", Zone::Battlefield)
+                });
+                run_until(&mut state, |state, decision| {
+                    priority_for(other)(state, decision) && state.step == Step::Main1
+                });
+                cast_rings(&mut state, other, theirs);
+                to_end_step(&mut state, other);
+                let turned = transforms(&state, cathar);
+
+                if let Some(orb) = orb {
+                    in_step(&mut state, |game| {
+                        land_choice(game, player, orb);
+                        shows(game, cathar, time);
+                        // Without the fix it has not turned over at all.
+                        assert_eq!(transforms(game, cathar), turned + 2);
+                    });
+                    in_step(&mut state, |game| {
+                        act(game, Action::ChooseEffectOption(0));
+                        cathar_exiles_one(game, player, victims);
+                    });
+                } else {
+                    in_step(&mut state, |game| cathar_exiles_one(game, player, victims));
+                }
+                shows(&state, cathar, time);
+                assert_eq!(transforms(&state, cathar), turned + 2);
+            }
+        }
+    }
+
+    /// Front, back, front.
+    #[test]
+    fn brutal_cathar_turns_over_twice_as_it_phases_in() {
+        turns_over_twice_as_it_phases_in(Day);
+    }
+
+    /// Back, front, back. It triggers although its back face shows again by
+    /// the time the trigger goes on the stack.
+    #[test]
+    fn moonrage_brute_turns_over_twice_as_it_phases_in() {
+        turns_over_twice_as_it_phases_in(Night);
+    }
+
+    /// Phasing in is not entering the battlefield, and nothing turns over
+    /// here, so Brutal Cathar does not trigger.
+    #[test]
+    fn brutal_cathar_phases_in_without_a_trigger() {
+        for player in SEATS {
+            let other = player.opponent();
+            let mut state = turn_of(player);
+            let cathar = put(&mut state, player, "Brutal Cathar", Zone::Battlefield);
+            make_it(&mut state, Day);
+            two_victims(&mut state, player);
+            phase_out_with_gates(&mut state, player, cathar);
+            settle(&mut state);
+            cast_rings(&mut state, player, 1);
+            to_end_step(&mut state, player);
+            run_until(&mut state, |state, decision| {
+                priority_for(other)(state, decision)
+                    && state.active_player == other
+                    && state.step == Step::Main1
+            });
+            cast_rings(&mut state, other, 1);
+            to_end_step(&mut state, other);
+            assert!(phased_out(&state, cathar));
+            let turned = transforms(&state, cathar);
+            in_step(&mut state, |game| {
+                nothing_triggers_until_the_main_phase(game, player);
+                assert_eq!(game.objects.get(cathar).zone, Zone::Battlefield);
+                shows(game, cathar, Day);
+                assert_eq!(transforms(game, cathar), turned);
+            });
+        }
+    }
+
+    /// Moonrage Brute turns to its front face, leaves and comes back, all by
+    /// hand and before anything looks for triggers. It is night, so it comes
+    /// back with its back face up. The new permanent never turned over, and it
+    /// does not trigger for the old one.
+    #[test]
+    fn a_new_permanent_does_not_trigger_for_the_old_one() {
+        for player in SEATS {
+            let mut state = turn_of(player);
+            let cathar = put(&mut state, player, "Brutal Cathar", Zone::Battlefield);
+            two_victims(&mut state, player);
+            make_it(&mut state, Night);
+            settle(&mut state);
+            shows(&state, cathar, Night);
+            let old = tidebinder_incarnation(&state, cathar);
+            for event in [
+                ProposedEvent::transform_in_place(cathar, 0),
+                ProposedEvent::zone_change(cathar, Zone::Exile),
+                ProposedEvent::zone_change(cathar, Zone::Battlefield),
+            ] {
+                propose_and_commit(&mut state, event);
+            }
+            assert_ne!(tidebinder_incarnation(&state, cathar), old);
+            shows(&state, cathar, Night);
+            let decision = next(&mut state);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "{decision:?}"
+            );
+            assert!(state.stack.is_empty());
+        }
     }
 }

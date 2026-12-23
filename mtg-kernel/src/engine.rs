@@ -82,6 +82,8 @@ pub(crate) use activation_rules_v1::immediate_mana_payment;
 use activation_rules_v1::Modifiers;
 use activation_rules_v1::{nonmana_allowed, Activation};
 
+mod chandra_copy_v1;
+
 // Shared selected-cost collection is prepared separately from route wiring.
 mod compound_cast_cost_v1;
 pub(crate) mod x_choices;
@@ -9315,8 +9317,10 @@ fn targeting_fits_play_v1(
 /// because it is such a copy itself. A spell or copy with no record of its own
 /// proves nothing.
 ///
-/// A trigger that stored a spell at its cast (Chandra, Hope's Beacon) copies
-/// the targets that the spell had then, even if they changed since (#1331).
+/// A trigger that stored a spell at its cast can copy the targets that the
+/// spell had then, even if they changed since: Casualty, Replicate,
+/// Thousand-Year Storm, and Chandra, Hope's Beacon in a save from before
+/// #1331.
 fn inherits_ceased_prepare_target_v1(
     state: &GameState,
     mut origin: SpellCopyOriginV4,
@@ -12395,33 +12399,51 @@ fn activation_target_prefix_can_complete(
     targets_chosen: &[Target],
     state: &GameState,
 ) -> bool {
+    activation_target_prefix_valid(source, ability, targets_chosen, state)
+        && payable_prefix_can_complete(source, ability, targets_chosen, state)
+}
+
+fn activation_target_prefix_valid(
+    source: ObjectId,
+    ability: &ActivatedAbilityDef,
+    targets_chosen: &[Target],
+    state: &GameState,
+) -> bool {
     #[cfg(feature = "popular-202612-fixtures")]
     if !crate::popular_w07_v1::activation_allowed(state, source, ability) {
         return false;
     }
-    let max = usize::from(target_count(ability.target_spec));
-    if targets_chosen.len() > max {
-        return false;
-    }
-    let mut validated_prefix = Vec::with_capacity(targets_chosen.len());
-    for &target in targets_chosen {
-        if !payable_activation_legal_targets_for(source, ability, &validated_prefix, state)
-            .contains(&target)
-        {
-            return false;
-        }
-        validated_prefix.push(target);
-    }
-    if targets_chosen.len() >= usize::from(target_min_count(ability.target_spec)) {
+    targets_chosen.len() <= usize::from(target_count(ability.target_spec))
+        && targets_chosen.iter().enumerate().all(|(i, target)| {
+            payable_activation_legal_targets_for(source, ability, &targets_chosen[..i], state)
+                .contains(target)
+        })
+}
+
+// Only extend a validated prefix with a member of its own payable roster.
+// Nothing here changes the state, so that lookup already proved the new slot.
+fn payable_prefix_can_complete(
+    source: ObjectId,
+    ability: &ActivatedAbilityDef,
+    targets_chosen: &[Target],
+    state: &GameState,
+) -> bool {
+    let min = usize::from(target_min_count(ability.target_spec));
+    if targets_chosen.len() >= min {
         return true;
     }
-    payable_activation_legal_targets_for(source, ability, targets_chosen, state)
-        .into_iter()
-        .any(|candidate| {
-            let mut next = targets_chosen.to_vec();
-            next.push(candidate);
-            activation_target_prefix_can_complete(source, ability, &next, state)
-        })
+    if targets_chosen.len() >= usize::from(target_count(ability.target_spec)) {
+        return false;
+    }
+    let candidates = payable_activation_legal_targets_for(source, ability, targets_chosen, state);
+    if targets_chosen.len() + 1 == min {
+        return !candidates.is_empty();
+    }
+    candidates.into_iter().any(|candidate| {
+        let mut next = targets_chosen.to_vec();
+        next.push(candidate);
+        payable_prefix_can_complete(source, ability, &next, state)
+    })
 }
 
 fn completable_next_activation_targets_for(
@@ -12467,14 +12489,22 @@ fn ordinary_next_activation_targets(
     targets_chosen: &[Target],
     state: &GameState,
 ) -> Vec<Target> {
-    payable_activation_legal_targets_for(source, ability, targets_chosen, state)
-        .into_iter()
-        .filter(|candidate| {
+    let mut candidates =
+        payable_activation_legal_targets_for(source, ability, targets_chosen, state);
+    if candidates.is_empty()
+        || targets_chosen.len() >= usize::from(target_count(ability.target_spec))
+        || !activation_target_prefix_valid(source, ability, targets_chosen, state)
+    {
+        return Vec::new();
+    }
+    if targets_chosen.len() + 1 < usize::from(target_min_count(ability.target_spec)) {
+        candidates.retain(|candidate| {
             let mut next = targets_chosen.to_vec();
             next.push(*candidate);
-            activation_target_prefix_can_complete(source, ability, &next, state)
-        })
-        .collect()
+            payable_prefix_can_complete(source, ability, &next, state)
+        });
+    }
+    candidates
 }
 
 /// Printed modal indices whose target requirements can be completed in the
@@ -23892,6 +23922,24 @@ fn collect_and_queue_triggers(state: &mut GameState) {
     if crate::step_bound_v1::work_exceeded_v1(state) {
         return;
     }
+    // Nothing is put on the stack in an untap step (502.4). What a permanent
+    // causes by turning over there waits in the event log, and is collected
+    // with the upkeep's own triggers. Something else that happened in the step
+    // can bring us here before daybound permanents have turned over. The state
+    // check below would do that too late to wait, so it is done first.
+    if state.step == Step::Untap && state.stack.is_empty() {
+        #[cfg(feature = "standard-magezero-fixtures")]
+        crate::standard_keywords_v1::sync_day_night(state);
+        if crate::step_bound_v1::work_exceeded_v1(state)
+            || state
+                .engine
+                .event_log
+                .iter()
+                .any(|event| matches!(event, CommittedEvent::Transformed { .. }))
+        {
+            return;
+        }
+    }
     if resolution_cast_v1::defer_triggers(state) {
         return;
     }
@@ -30415,9 +30463,7 @@ fn triggered_stack_item_expected_target_spec(
             {
                 return Err("casualty trigger lost its paid source spell".into());
             }
-        } else if card_def::CARD_DEFS[source_card_def as usize].name != "Chandra, Hope's Beacon"
-            || item.controller != spell.controller
-            || ability_source_contract.is_none_or(|source| source.zone != Zone::Battlefield)
+        } else if !chandra_copy_v1::matches_cast(state, item, spell)?
             || !(stack_spell_has_type(state, spell, CardType::Instant)
                 || stack_spell_has_type(state, spell, CardType::Sorcery))
         {
@@ -34240,6 +34286,8 @@ fn advance_step(state: &mut GameState) {
         .position(|&s| s == state.step)
         .expect("state.step is always a STEP_ORDER member");
     let mut next_idx = cur_idx + 1;
+    // Whose turn it still is. Turns that are skipped below never happen.
+    let last_active = state.active_player;
 
     if next_idx >= STEP_ORDER.len() {
         loop {
@@ -34343,7 +34391,7 @@ fn advance_step(state: &mut GameState) {
     state.players[1].restricted_mana_pool.0.clear();
     #[cfg(feature = "popular-202612-fixtures")]
     crate::popular_w03_v1::after_pool_clear(state, next);
-    run_step_entry_action(state, next);
+    run_step_entry_action_after(state, next, last_active);
     reset_priority(state);
 }
 
@@ -34397,7 +34445,20 @@ fn attachment_prevents_untap(state: &GameState, host: ObjectId) -> bool {
     })
 }
 
+/// `run_step_entry_action_after` where no new turn begins.
 fn run_step_entry_action(state: &mut GameState, step: Step) {
+    let last_active = state.active_player.opponent();
+    run_step_entry_action_after(state, step, last_active);
+}
+
+/// Enters `step`. If a turn begins with it, `last_active` is the player whose
+/// turn was the last one that was not skipped.
+fn run_step_entry_action_after(
+    state: &mut GameState,
+    step: Step,
+    #[cfg_attr(not(feature = "standard-magezero-fixtures"), allow(unused_variables))]
+    last_active: PlayerId,
+) {
     // A crossed interval enters no step: no turn bookkeeping, marker,
     // trigger, draw or sweep runs; the advance loop's next pass returns the
     // terminal (`step_bound_v1`).
@@ -34427,6 +34488,9 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
             #[cfg(feature = "eternal-fixtures")]
             if !untap_step_skipped {
                 crate::eternal_e5a_v1::phasing::phase_in(state, p);
+                if crate::step_bound_v1::work_exceeded_v1(state) {
+                    return;
+                }
             }
             // Battlefield zone vectors are ownership-oriented. Untap is
             // controller-oriented, so inspect live objects to cover control
@@ -34512,16 +34576,11 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                     };
                 }
             }
-            #[cfg(feature = "standard-magezero-fixtures")]
-            let previous_active = state
-                .extra_turn_v1
-                .as_ref()
-                .map_or(p.opponent(), |turn| turn.previous_player);
             // Day and night are checked in the untap step (502.2), so not in one
             // that is skipped.
             #[cfg(feature = "standard-magezero-fixtures")]
             if !untap_step_skipped {
-                crate::standard_keywords_v1::advance_day_night(state, previous_active);
+                crate::standard_keywords_v1::advance_day_night(state, last_active);
             }
             // Each turn receipt may be the crossing: the step entry stops
             // there, with no later receipt, counter reset or object sweep.
@@ -34583,6 +34642,15 @@ fn run_step_entry_action(state: &mut GameState, step: Step) {
                         *holder_turn_started = true;
                     }
                 }
+            }
+            // Winter Orb or Winter Moon asks for a land before the upkeep, and
+            // daybound permanents turn over at once when day or night changes
+            // (702.145c, 702.145f). They must show the right face at that
+            // choice. Without a choice nobody can act before the upkeep's
+            // state check, which turns them over.
+            #[cfg(feature = "eternal-fixtures")]
+            if crate::eternal_cards_v1::e3::entry_choice_pending(state) {
+                crate::standard_keywords_v1::sync_day_night(state);
             }
         }
         Step::Upkeep => {
@@ -35401,6 +35469,16 @@ fn bestow_host_counter_bonus(state: &GameState, host: ObjectId) -> i128 {
 /// Effective card-type query for one live object face. Nonbattlefield cards
 /// are always front-face objects because every zone change resets the face.
 pub fn object_has_type(state: &GameState, id: ObjectId, card_type: CardType) -> bool {
+    #[cfg(feature = "eternal-fixtures")]
+    if card_type == CardType::Creature {
+        return crate::continuous_source_frame_v1::is_creature(state, id, || {
+            object_has_type_uncached(state, id, card_type)
+        });
+    }
+    object_has_type_uncached(state, id, card_type)
+}
+
+fn object_has_type_uncached(state: &GameState, id: ObjectId, card_type: CardType) -> bool {
     // Unable to Scream adds both types, including to a face-down host,
     // only while no later layer 4 setter has replaced them.
     #[cfg(feature = "eternal-fixtures")]
@@ -41266,6 +41344,7 @@ pub(crate) fn gain_control_of_spell_v1(
             }
             return None;
         }
+        chandra_copy_v1::follow_original(state, &before);
     }
     Some(id)
 }
@@ -41340,7 +41419,7 @@ pub(crate) fn retarget_spell_targets_v1(
     }
     let paid_portent =
         crate::eternal_cards_v1::owned_draws_v1::portent::retarget_binding(state, stack_item);
-    let denial_before = item.clone();
+    let before = item.clone();
     let item = state
         .stack
         .iter_mut()
@@ -41354,7 +41433,7 @@ pub(crate) fn retarget_spell_targets_v1(
     {
         retire_unused_storm_cast_v1(state, cast);
     }
-    crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &denial_before)
+    crate::eternal_cards_v1::owned_draws_v1::denial::record_rebind(state, &before)
         .map_err(StopV1::into_native_v1)?;
     log_final_targeting_events(state, stack_item)?;
     // Even a player target can cross on a crime marker. The paid binding
@@ -41366,7 +41445,9 @@ pub(crate) fn retarget_spell_targets_v1(
         state,
         stack_item,
         paid_portent,
-    )
+    )?;
+    chandra_copy_v1::follow_original(state, &before);
+    Ok(())
 }
 
 /// The legal targets `player` could choose for `spec`, with `source` as the
@@ -46473,6 +46554,7 @@ fn finish_crew(state: &mut GameState) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    mod activation_target_tests;
     #[cfg(feature = "eternal-fixtures")]
     mod ceased_prepared_recall_tests;
     mod manual_payment_v1_tests;

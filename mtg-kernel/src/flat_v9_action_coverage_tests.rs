@@ -17,7 +17,7 @@
 //! menu and, when FlatV9 encodes it, every tensor. The Python half is
 //! `python/tests/test_features_v12_action_coverage.py`.
 
-use super::{decision_v1, OwnedV1};
+use super::{assert_shared_observation_v1, decision_v1, OwnedV1};
 use crate::engine::{self, Action, Decision};
 use crate::event::{propose_and_commit, propose_and_commit_batch, ProposedEvent};
 use crate::flat_policy_v2::FlatDecisionErrorV2;
@@ -67,6 +67,7 @@ thread_local! {
 fn encode_v1(
     session: &FastActorSessionV1,
 ) -> Result<(NativeFlatDecisionTensorV2, Vec<i64>), OutcomeV1> {
+    assert_shared_observation_v1(session);
     let mut owned = OwnedV1::default();
     let decision = session
         .encode_current_flat_scoring_decision_owned_v9(
@@ -8571,3 +8572,6 @@ mod hand_knowledge;
 
 #[path = "flat_v9_storm_history_tests.rs"]
 mod storm_history;
+
+#[path = "flat_v9_brainstorm_draw_count_tests.rs"]
+mod brainstorm_draw_count;

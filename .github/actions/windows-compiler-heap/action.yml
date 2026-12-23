@@ -1,0 +1,20 @@
+name: Give the Windows compiler a faster heap
+description: Switch rustc.exe to the segment heap on a hosted Windows runner
+runs:
+  using: composite
+  steps:
+    # On Windows rustc takes all its memory from the process heap. With the
+    # newer segment heap the library's test program compiled in 21% and 24%
+    # less time on two types of processor, with a page file of 8 to 12 GB
+    # instead of 15 GB (measured 2026-12-22, PR #1744). This is the switch
+    # Windows has for one program, by its file name. It changes how memory is
+    # handed out, not what the compiler writes. A hosted machine runs one job,
+    # so nothing is left behind. On a self-hosted one the setting would stay,
+    # so the step does nothing there.
+    - name: Switch rustc.exe to the segment heap
+      if: runner.environment == 'github-hosted' && runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        $key = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Image File Execution Options\rustc.exe'
+        New-Item -Path $key -Force | Out-Null
+        New-ItemProperty -Path $key -Name FrontEndHeapDebugOptions -PropertyType DWord -Value 8 -Force | Out-Null
