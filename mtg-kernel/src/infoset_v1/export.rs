@@ -1897,24 +1897,28 @@ fn export_versioned(
     // reference, so they take the same tests in the same order (#1691).
     // Whether V followed the spells comes after all of these. An error in the
     // rows is reported there too. The hand epoch in such a row is the spell's
-    // own cast, as in the receipt of a waiting spell.
+    // own cast, as in the receipt of a waiting spell, and a row without an
+    // epoch names the spell on the stack.
     let trigger_rows = delayed_trigger_rows_v1(state);
-    let row_spells: BTreeSet<(usize, ObjectId)> = trigger_rows
+    let row_spells: BTreeMap<(usize, ObjectId), u32> = trigger_rows
         .iter()
         .flatten()
-        .filter(|row| row.spell.is_some())
-        .map(|row| (row.at, row.object))
+        .filter_map(|row| Some(((row.at, row.object), row.spell?)))
         .collect();
     let checked_refs: Vec<(RefV1, &'static str)> = refs
         .iter()
-        .filter(|(r, region)| match r.class {
-            ClassV1::Event(e) => row_spells.contains(&(e, r.object)),
-            _ => *region == "live" && detached_paid(r).is_none(),
-        })
-        .map(|(r, _)| {
-            let cast_receipt = r.cast_receipt || matches!(r.class, ClassV1::Event(_));
-            let r = r.clone();
-            (RefV1 { cast_receipt, ..r }, "live")
+        .filter_map(|(r, region)| {
+            let mut r = r.clone();
+            if let ClassV1::Event(e) = r.class {
+                let g = row_spells.get(&(e, r.object))?;
+                if r.generations.is_empty() {
+                    r.generations.push(*g);
+                }
+                r.cast_receipt = true;
+            } else if *region != "live" || detached_paid(&r).is_some() {
+                return None;
+            }
+            Some((r, "live"))
         })
         .collect();
     let hand = same_name_hand_v1(state, &projection, &checked_refs, opp);
