@@ -788,14 +788,19 @@ def run_round(folder, place, round_, binary, cause):
     c.check(survey_launch.file_sha256(binary) == round_["executable_sha256"], "digest", "program")
     check_others(folder, round_["round"], receipts(folder, round_["purpose"]))
     charged = Counter(row["run"] for row in plays_of(folder, round_))
-    for name in [run["name"] for run in round_["runs"]]:
-        own = place / name
+    for run in round_["runs"]:
+        name, own = run["name"], place / run["name"]
         # This script ended between the row of a start and its folder.
         if not os.path.lexists(own) and len(starts_of(place, name)) + 1 == charged[name]:
             make_start(own)
         check_starts(place, name, charged[name])
         # This script ended before that start was over.
         if os.path.lexists(own) and not os.path.lexists(own / "end.json"):
+            # The files of a finished program are checked after any end, and their damage counts once.
+            if survey_launch.is_finished(own / "run") and "damaged" not in codes_of(own):
+                _, permit = read_permit(place, round_, run)
+                if damage := find_damage(own, run, permit):
+                    add_error(own, "damaged", damage)
             write_end(own, "broken_off")
     if cause:
         name, text = cause

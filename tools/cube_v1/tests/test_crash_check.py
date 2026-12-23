@@ -1246,6 +1246,35 @@ crash_check.check_worker(Path(sys.argv[2]), sys.argv[3], lines(), say)
         self.assertEqual(self.read("round-1/RECEIPT-1.json")["again"],
                          [dict(run="compare-one.1", cause="a test killed it")])
 
+    def test_a_script_that_dies_after_the_program_has_finished(self):
+        """The next call checks the files that the program left. Only if they are right, a cause can help."""
+        wrong = "change('start_checks.json', pool={}); "
+        own = self.folder / "round-1/compare-one"
+        for change, state, codes, answer in (
+            ("", "waits for its cause", [], "round 1, compare-one: running"),
+            (wrong, "error", ["damaged"], "refused: mismatch: compare-one waits for no cause"),
+        ):
+            with self.subTest(state):
+                sha256 = self.prepare()
+                script = [sys.executable, "-I", "-B", TOOLS / "crash_check.py", "run", self.folder, "1", sha256,
+                          self.program]
+                does = f"play_all(); {change}finish(); os.kill(os.getppid(), signal.SIGKILL); wait()"
+                done = subprocess.run(script, env=os.environ | {"STAND_IN": does}, stdout=subprocess.DEVNULL)
+                self.assertEqual((done.returncode, crash_check.codes_of(own)), (-9, []))
+                cause = ("--cause", "compare-one", "a test killed it")
+                said = [self.run_round(sha256, *options)[1].split("\n")[0] for options in ((), cause)]
+                self.assertEqual(said, [f"round 1, compare-one: {state}", answer])
+                self.assertEqual(crash_check.codes_of(own), codes)
+                shutil.rmtree(self.folder)
+                self.folder.mkdir()
+
+        # This time the script had written the damage down before it could not go on.
+        sha256 = self.prepare()
+        with patch.object(survey_launch, "write_exit", side_effect=FULL):
+            self.assertEqual(self.run_round(sha256, does=f"play_all(); {wrong}finish()")[0], 3)
+        self.assertEqual(self.run_round(sha256)[0], 1)
+        self.assertEqual(crash_check.codes_of(own), ["damaged"])
+
     def test_a_script_that_ends_between_a_charge_and_its_folder(self):
         sha256 = self.prepare()
         cause = ()
