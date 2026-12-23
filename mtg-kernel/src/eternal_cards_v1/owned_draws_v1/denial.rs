@@ -287,25 +287,6 @@ fn binding(state: &GameState, row: &StackItem) -> Option<(usize, usize)> {
     (original == source && row.v4.target_contracts == [target] && digest(row) == Some(hash))
         .then_some((paid_at, current_at))
 }
-/// The target in the last history row of a waiting Denial, with that row's
-/// place. For a spell copy the row names its parent too. Empty unless the row
-/// agrees with the waiting Denial (`binding`).
-pub(crate) fn target_rows(state: &GameState, row: &StackItem) -> Vec<(usize, ObjectId)> {
-    let Some((_, at)) = binding(state, row) else {
-        return Vec::new();
-    };
-    let StackTargetContractV4::Object {
-        object,
-        spell_copy_origin,
-        ..
-    } = row.v4.target_contracts[0]
-    else {
-        return Vec::new();
-    };
-    let parent = spell_copy_origin.map(|origin| origin.parent);
-    let named = [Some(object), parent].into_iter().flatten();
-    named.map(|id| (at, id)).collect()
-}
 fn paid(state: &GameState, pending: &EffectContinuation) -> Option<(usize, StackSourceContractV4)> {
     let row = &pending.resolving_item;
     let source = cast_source(row)?;
