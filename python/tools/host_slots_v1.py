@@ -116,6 +116,7 @@ import hashlib
 import json
 import os
 import platform
+import random
 import re
 import shutil
 import signal
@@ -145,6 +146,7 @@ CANONICAL_ROOT = "C:/mtg-node/host-lock" if os.name == "nt" else "/mnt/c/mtg-nod
 PRIORITIES = ("normal", "below_normal", "idle")
 EXIT_OK, EXIT_USAGE, EXIT_HELD, EXIT_REFUSED = 0, 2, 3, 6
 MUTEX_TIMEOUT_SECONDS = 30.0
+FILE_RETRY_SECONDS = 1.0  # how long a read or write waits for a file that another process has open
 MUTEX_STALE_SECONDS = 30.0
 TIMED_VACATE_SECONDS = 60.0
 BACKFILL_MAX_RUNNING = 12
@@ -578,37 +580,46 @@ def token_hash(token: str) -> str:
     return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
+def retry_pause() -> None:
+    """Between two tries for a file that another process has open. The length varies, because a fixed
+    pause can stay in step with a process that polls the file at the same interval. Then every try fails."""
+    time.sleep(random.uniform(0.01, 0.05))
+
+
 def write_json(path: Path, value: dict) -> None:
     """Write through a temp file and a rename. On Windows a reader that has the file open
     briefly blocks the rename, so it is retried for up to a second."""
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     tmp.write_text(json.dumps(value, indent=1, sort_keys=True) + "\n", encoding="utf-8")
-    for attempt in range(20):
+    deadline = time.monotonic() + FILE_RETRY_SECONDS
+    while True:
         try:
             os.replace(tmp, path)
             return
         except PermissionError:
-            if attempt == 19:
+            if time.monotonic() >= deadline:
                 os.remove(tmp)
                 raise
-            time.sleep(0.05)
+            retry_pause()
 
 
 def read_json(path: Path) -> dict | None:
     """A JSON object, or None when the file is absent or not one. A read that a concurrent
     rename blocks is retried for up to a second."""
-    for attempt in range(20):
+    deadline = time.monotonic() + FILE_RETRY_SECONDS
+    while True:
         try:
             value = json.loads(read_shared(path).decode("utf-8"))
         except FileNotFoundError:
             return None
         except PermissionError:
-            time.sleep(0.05)
+            if time.monotonic() >= deadline:
+                return None
+            retry_pause()
             continue
         except (OSError, ValueError):
             return None
         return value if isinstance(value, dict) else None
-    return None
 
 
 def load_config() -> dict:
