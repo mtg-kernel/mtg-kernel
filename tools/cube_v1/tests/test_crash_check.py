@@ -1047,7 +1047,12 @@ crash_check.check_worker(Path(sys.argv[2]), sys.argv[3], lines(), say)
                 self.assertEqual((found["end"], found["running"]), end)
 
     def test_a_program_that_has_ended(self):
-        """Its last line still counts, and so does the time that ran out after the last look of the loop."""
+        """Its last line still counts, and so does the time that ran out after the last look of the loop.
+
+        But a STOP is not its end any more, whatever ended it.
+        """
+        stop = self.folder / "STOP"
+        stop.touch()
         for line, seconds, codes in ((b"thread 'x' panicked at src/a.rs:1:2:", 0, ["panicked"]),
                                      (b"", crash_check.LONGEST + 1, ["too_long"])):
             clock, (out, end) = SetClock(), os.pipe()
@@ -1064,8 +1069,8 @@ crash_check.check_worker(Path(sys.argv[2]), sys.argv[3], lines(), say)
                     patch.object(crash_check, "time", clock), \
                     patch.object(crash_check, "STANDSTILL", crash_check.LONGEST * 9):
                 watch = crash_check.Watch(own, io.BytesIO(), {})
-                watch.until_over(Mock(stdout=stdout, poll=poll), [], self.folder / "STOP")
-                self.assertEqual(crash_check.codes_of(own), codes)
+                watch.until_over(Mock(stdout=stdout, poll=poll), [], stop)
+                self.assertEqual((crash_check.codes_of(own), watch.stopped), (codes, False))
 
     def test_a_time_limit_and_a_stop(self):
         """At the first look both are there. The run has failed then, and no cause lets it be played again."""
@@ -1101,10 +1106,6 @@ crash_check.check_worker(Path(sys.argv[2]), sys.argv[3], lines(), say)
         for does, end in (("begin_run(); play(0); sys.exit(1)", "broken_off"), (ALL_GAMES, "finished")):
             with self.subTest(end), patch.object(subprocess.Popen, "poll", late):
                 self.assertEqual(found(self.start(does)), ([], end))
-        # Somebody else has killed it, and the STOP comes while the script still hears the checks.
-        stop = "Path(sys.argv[2]).parents[1].joinpath('STOP').touch(); time.sleep(0.5)"
-        with self.checker(ends=stop):
-            self.assertEqual(found(self.start("begin_run(); play(0); end_by('SIGKILL')")), ([], "broken_off"))
 
     def test_a_stop_before_the_start_is_counted(self):
         sha256 = self.prepare()
