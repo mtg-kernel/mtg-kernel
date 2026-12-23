@@ -764,6 +764,13 @@ static INJECTED_PANICS_FOR_TEST_V1: std::sync::Mutex<BTreeSet<u64>> =
     std::sync::Mutex::new(BTreeSet::new());
 
 #[cfg(test)]
+thread_local! {
+    /// How many refusals this thread has recorded, or begun to.
+    pub(super) static RECORDED_FOR_TEST_V1: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
 pub(crate) fn inject_refusal_for_test_v1(
     seed: u64,
     step: u64,

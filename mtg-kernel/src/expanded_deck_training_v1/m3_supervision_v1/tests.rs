@@ -6,7 +6,7 @@ use super::super::encoder_refusal_voids_v1::{
     inject_failure_after_ledgers_for_test_v1, inject_panic_for_test_v1,
     tests::{both_kinds_v1, fixture_v1, halt_at_v1, void_at_v1, FixtureV1},
     CollectionStopReasonV1::{FatalRefusal, NonNaturalCap, OtherFatal, RetryExhausted},
-    EncoderRefusalVoidsCommandV1,
+    EncoderRefusalVoidsCommandV1, RECORDED_FOR_TEST_V1,
 };
 use super::super::m3_progress_v1::{
     tests::{halt, refusal},
@@ -2201,11 +2201,11 @@ fn a_fatal_slot_stops_the_batch_while_another_game_stands_still() {
     }
 }
 
-/// Slot 0's third refusal is there, but the collector still has the rows of that
-/// game. Slot 1's worker is ready for slot 2 and has to wait for what follows.
-#[test]
-fn no_game_starts_while_the_rows_of_a_failed_one_are_dropped() {
-    let games = Games::new("m3-cleanup", 2_026_122_500, 4);
+/// Slot 0's third refusal is there, so that game is over. Its worker is held as
+/// soon as it has made `recorded` records. Slot 1's worker is ready for slot 2
+/// and has to wait for what follows.
+fn no_game_starts_after_a_refusal(label: &str, first_seed: u64, recorded: usize) {
+    let games = Games::new(label, first_seed, 4);
     games.refuse_slot_0(3);
     let (gate, held, release) = Gate::new();
     let (tell, next) = mpsc::channel();
@@ -2216,7 +2216,7 @@ fn no_game_starts_while_the_rows_of_a_failed_one_are_dropped() {
             Moment::GameOver(0) => {
                 let batch = lock(&current).batch.clone().unwrap();
                 let attempts = lock(&batch.state).slots[0].attempts.len();
-                if attempts == 3 {
+                if attempts == 3 && RECORDED_FOR_TEST_V1.get() == recorded {
                     gate.wait();
                 }
             }
@@ -2241,6 +2241,19 @@ fn no_game_starts_while_the_rows_of_a_failed_one_are_dropped() {
     let expected = ["failed", "completed", "cancelled", "not_started"];
     assert_eq!(games.outcomes(), expected);
     assert_eq!(games.last()["slots"][2]["attempts"], json!([]));
+}
+
+/// The third refusal has no record yet. That takes time, because the collector
+/// reads the whole menu for it.
+#[test]
+fn no_game_starts_while_a_refusal_is_recorded() {
+    no_game_starts_after_a_refusal("m3-record", 2_026_122_510, 2);
+}
+
+/// The collector still has the rows of the refused game.
+#[test]
+fn no_game_starts_while_the_rows_of_a_failed_one_are_dropped() {
+    no_game_starts_after_a_refusal("m3-cleanup", 2_026_122_500, 3);
 }
 
 /// What the batch knows when the worker comes back from slot 0's last game is

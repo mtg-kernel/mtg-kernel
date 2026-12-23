@@ -279,7 +279,8 @@ pub(super) struct Leaving {
 
 #[cfg(feature = "eternal-fixtures")]
 impl Leaving {
-    /// The session is at its end. `natural`: the collector checks it now.
+    /// The session is at its end, or its next decision was refused.
+    /// `natural`: the collector checks the game now.
     pub(super) fn game_over(&self, natural: bool) {
         self.handle.game_over(natural);
         #[cfg(test)]

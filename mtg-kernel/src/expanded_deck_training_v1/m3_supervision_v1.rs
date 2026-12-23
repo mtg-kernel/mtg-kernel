@@ -13,6 +13,11 @@
 //! - `permit-U.json`, before update U may play: `play` or `end`, for this
 //!   run, start and update and the last published `complete.json`.
 //!
+//! The launcher also gives the trainer a file each for stdout and stderr,
+//! never a pipe. If nobody emptied a full pipe, every worker would stand still
+//! in its next message. That can be before it has a game whose time could run
+//! out, so no gap would show it.
+//!
 //! The trainer writes the rest. Only `progress.json` is ever replaced, the
 //! others are synced before anything follows from them:
 //!
@@ -36,19 +41,26 @@
 //! cause. The files after the first one are called `fatal-U-S.2.json` and so on.
 //!
 //! After a gap the trainer can't end as usual, so the judge ends the process.
-//! It waits until every worker has put on file what it has in hand, at most
-//! 30 s from the stop. Whatever a game brings by then counts. A game that is
-//! still open holds no outcome and stays open in `final`. After any other
-//! stop the judge ends the process only if a game is still open after 30 s.
-//! Its codes are:
+//! It waits until every worker has put on file what it has in hand, and it
+//! gives them 30 s from the stop. That is a time to wait and no date for
+//! evidence: what is on file when the judge looks counts, also if it came
+//! later. A game that is still open holds no outcome and stays open in
+//! `final`. After any other stop the judge ends the process only if a game is
+//! still open after 30 s. Its codes are:
 //!
 //! - 75: a gap, and nothing else was wrong. Every outcome of the batch is in
 //!   `final`. Only this can lead to a repeat;
 //! - 76: there is a cause, and because of a gap or an open game the trainer
 //!   can't end as usual;
 //! - 77: a fault. Evidence can't be written or is incomplete: a game was over,
-//!   and 30 s after the stop its outcome was not on file. This is also the
-//!   code without a gap or an open game, and no update is published.
+//!   and its outcome was not on file when the judge looked after the 30 s.
+//!   This is also the code without a gap or an open game, and no update is
+//!   published.
+//!
+//! A game that sees the stop may have to wait while the judge syncs a file,
+//! and its end is dated after that. So `final` can show a `first_expiry` for
+//! it too. That decides nothing: another gap was first, or a cause ends the
+//! run in any case.
 //!
 //! U counts the updates of a run over all its config files. Times are
 //! nanoseconds of the monotonic clock since `origin_unix_ms`.
@@ -216,7 +228,8 @@ pub(crate) enum Moment<'a> {
     /// An action in this slot is counted, and the game hasn't gone on yet.
     Counted(usize),
     /// The game in this slot is over. The collector still has all its rows,
-    /// and checks a natural end.
+    /// and checks a natural end. A refused game gets here twice: before the
+    /// refusal is recorded, and when the collector leaves the game.
     GameOver(usize),
     /// The collector knows the outcome, and the batch doesn't.
     Returned(usize),
