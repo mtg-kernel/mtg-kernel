@@ -68,6 +68,12 @@ jobs:
     outputs:
       sha: ${{ steps.find.outputs.sha }}
     steps:
+      - name: Require a branch
+        if: github.ref_type != 'branch'
+        run: |
+          echo "::error::start this workflow from a branch, not from a tag"
+          exit 1
+
       - name: Read the branch
         id: find
         env:
@@ -222,11 +228,13 @@ jobs:
           path: ${{ runner.temp }}/programs
 
       - name: Train in turns and compare the result files
+        env:
+          # The others are compared with the first one. A missing one is an error.
+          PROGRAMS: ${{ (inputs.portable && inputs.target_cpu != 'none') && 'portable plain guided' || 'plain guided' }}
         run: |
           programs=()
-          for name in portable plain guided; do
-            folder="$RUNNER_TEMP/programs/trainer-$name"
-            if [ -d "$folder" ]; then programs+=(--program "$name=$folder"); fi
+          for name in $PROGRAMS; do
+            programs+=(--program "$name=$RUNNER_TEMP/programs/trainer-$name")
           done
           status=0
           python3 tools/trainer-profile/trainer_profile.py compare "${programs[@]}" \

@@ -1,9 +1,8 @@
-"""Record which code the Cube trainer uses, and check a trainer built with that profile. See README.md.
+"""Record which code the Cube trainer uses, and build a trainer guided by that profile. See README.md.
 
-build      build the trainer and the input writer: plain, recording or guided
-record     play made-up games with the recording trainer, merge, filter and describe the profile
-check-fit  prove from the log of a guided build that the compiler found the profile's functions
-compare    let two or three trainers train in turns and require the same result files
+build    build the trainer and the input writer: plain, recording, or guided by a profile that fits
+record   play made-up games with the recording trainer, merge, filter and describe the profile
+compare  let plain and guided trainers train in turns and require the same result files
 """
 import argparse
 import hashlib
@@ -34,7 +33,11 @@ CASES = ("basic", "table")
 # processor with AVX-512 counts the AVX2 versions as never used, and the
 # compiler would then not optimize them for speed.
 LEFT_OUT = ("native_policy_train_step_v1", "native_policy_value_net_v1", "deterministic_math_v1", "sha512_multi_v1")
-QUIET_SECONDS = 300.0
+# A game that never ends prints nothing. A training takes minutes, even while
+# it records.
+QUIET_SECONDS, MOST_SECONDS = 300.0, 3600.0
+# How the trainer reports a game that did not end by the rules.
+NOT_ENDED = "only naturally completed games may become training trajectories"
 
 
 def digest(path):
@@ -83,32 +86,49 @@ def source_of(repository):
             "changed_files": len(output_of("git", "status", "--porcelain", cwd=repository).splitlines())}
 
 
-def build(kind, target_cpu, profile, repository, target, output):
-    """Builds one trainer and keeps it with its log and a receipt. `profile` is the output folder of a recording."""
+def programs_of(command):
+    """The programs that a Cargo command builds: name to place in the release folder."""
+    return {name: Path("examples" if option == "--example" else "", name)
+            for option, name in zip(command, command[1:]) if option in ("--bin", "--example")}
+
+
+def same_command(built):
+    """The names of the functions depend on this. Further programs at the end change no name."""
+    return built["command"][:len(COMMAND)] == list(COMMAND) and built["settings"] == SETTINGS
+
+
+def build(kind, target_cpu, profile, more, repository, target, output):
+    """Builds a trainer, the input writer and the programs in `more`, and keeps them with the log and a receipt.
+
+    `profile` is the output folder of a recording. The tool runs Cargo itself, in a new target folder: a log
+    or a program of another build would prove nothing about this one."""
+    command = [*COMMAND, *more]
     source, rustc = source_of(repository), output_of("rustc", "-vV", cwd=repository)
     manifest = read_profile(profile, source, rustc, target_cpu) if profile else None
     flags = compiler_flags(kind, target_cpu, profile / manifest["profile"]["file"] if profile else None)
     environment = {key: value for key, value in os.environ.items() if key != "RUSTFLAGS"}
     # The encoded form allows spaces in a path. C dependencies can embed the
     # build time, so it is the commit's time.
-    environment.update(SETTINGS, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags), CARGO_TARGET_DIR=str(Path(target).resolve()),
+    target = Path(target).resolve()
+    environment.update(SETTINGS, CARGO_ENCODED_RUSTFLAGS="\x1f".join(flags), CARGO_TARGET_DIR=str(target),
                        CARGO_TERM_COLOR="never",
                        SOURCE_DATE_EPOCH=output_of("git", "log", "-1", "--format=%ct", cwd=repository))
+    target.mkdir(parents=True)
     output.mkdir(parents=True)
     started = time.monotonic()
     with open(output / "build-log.txt", "wb") as log:
-        status = subprocess.run(COMMAND, cwd=repository, env=environment, stdout=log, stderr=subprocess.STDOUT).returncode
+        status = subprocess.run(command, cwd=repository, env=environment, stdout=log, stderr=subprocess.STDOUT).returncode
     if status:
         lines = (output / "build-log.txt").read_text(encoding="utf-8", errors="replace").splitlines()
         shown = [line for line in lines if not NO_PROFILE.search(line)]
         raise RuntimeError(f"the {kind} build failed with {status}:\n" + "\n".join(shown[-60:]))
     fit = check_fit(output / "build-log.txt", profile) if profile else None
-    release = Path(target).resolve() / TARGET / "release"
-    shutil.copy2(release / TRAINER, output / "trainer")
-    shutil.copy2(release / "examples" / WRITER, output / "writer")
-    receipt = {"kind": kind, "command": list(COMMAND), "settings": SETTINGS, "flags": flags, "source": source,
-               "rustc": rustc, "cargo": output_of("cargo", "--version", cwd=repository),
-               "trainer_sha256": digest(output / "trainer"), "writer_sha256": digest(output / "writer"),
+    programs = {}
+    for name, place in programs_of(command).items():
+        shutil.copy2(target / TARGET / "release" / place, output / name)
+        programs[name] = digest(output / name)
+    receipt = {"kind": kind, "command": command, "settings": SETTINGS, "flags": flags, "source": source,
+               "rustc": rustc, "cargo": output_of("cargo", "--version", cwd=repository), "programs": programs,
                "profile_sha256": manifest["profile"]["sha256"] if profile else None, "fit": fit,
                "minutes": round((time.monotonic() - started) / 60, 1)}
     write_json(output / "build.json", receipt)
@@ -116,13 +136,13 @@ def build(kind, target_cpu, profile, repository, target, output):
 
 
 def read_program(folder):
-    """The receipt of a built program, after a check that it describes the files next to it."""
+    """The receipt of a built trainer, after a check that it describes the files next to it."""
     receipt = read_json(folder / "build.json")
-    for name in ("trainer", "writer"):
-        if digest(folder / name) != receipt[f"{name}_sha256"]:
+    for name in (TRAINER, WRITER):
+        if digest(folder / name) != receipt["programs"][name]:
             raise ValueError(f"{folder / name} is not the file that its receipt names")
         (folder / name).chmod(0o755)
-    if receipt["command"] != list(COMMAND) or receipt["settings"] != SETTINGS:
+    if not same_command(receipt):
         raise ValueError(f"{folder} was built with another command")
     if receipt["source"]["changed_files"]:
         raise ValueError(f"{folder} was built from a changed checkout")
@@ -155,22 +175,25 @@ def write_inputs(writer, repository, half, updates, left_out, folder, environmen
     return folder / "inputs"
 
 
-def play(trainer, config, environment, log, quiet_seconds=QUIET_SECONDS):
+def play(trainer, config, environment, log, quiet_seconds=QUIET_SECONDS, most_seconds=MOST_SECONDS):
     """Runs one training. True if it ended well, False if it stopped, None if it printed nothing for too long."""
     with open(log, "wb") as output:
         child = subprocess.Popen([str(trainer), str(config)], stdout=subprocess.DEVNULL, stderr=output, env=environment)
-        size, since = 0, time.monotonic()
+        size, started = 0, time.monotonic()
+        since = started
         while True:
             try:
                 return child.wait(timeout=0.5) == 0
             except subprocess.TimeoutExpired:
                 pass
-            now = os.path.getsize(log)
-            if now != size:
-                size, since = now, time.monotonic()
-            elif time.monotonic() - since > quiet_seconds:
+            printed, now = os.path.getsize(log), time.monotonic()
+            if printed != size:
+                size, since = printed, now
+            if now - since > quiet_seconds or now - started > most_seconds:
                 child.kill()
                 child.wait()
+                if now - started > most_seconds:
+                    raise RuntimeError(f"the training did not end within {most_seconds:.0f} s")
                 return None
 
 
@@ -191,8 +214,11 @@ def stopped_games(config, log, ended):
         found = {game["seed"]: "did not end in time" for place, game in enumerate(games)
                  if game["id"] in begun and place not in kept}
     else:
-        found = {games[int(place)]["seed"]: message.split("; decision=")[0]
-                 for place, message in re.findall(r"collector \d+, episode (\d+): (.*)", text)}
+        # A full disk or a panic during a game looks the same up to here. Only
+        # these two kinds of messages say that the game itself stopped.
+        stops = re.findall(r"collector \d+, episode (\d+): (.*)", text)
+        no_fault = all("; decision=" in message or message.startswith(NOT_ENDED) for _, message in stops)
+        found = {games[int(place)]["seed"]: message.split("; decision=")[0] for place, message in stops if no_fault}
     if not found:
         raise RuntimeError("the trainer stopped, but not in a game:\n" + text[-3000:])
     return found
@@ -201,8 +227,9 @@ def stopped_games(config, log, ended):
 def play_all(trainer, writer, repository, half, updates, work, most_left_out, environment, quiet_seconds=QUIET_SECONDS):
     """Plays both cases until no game stops early. Returns the games left out and the folder of the last try.
 
-    Later updates depend on all games before them, so each try starts from the first update."""
-    left_out = {}
+    Later updates depend on all games before them, so each try starts from the first update. Two games in a
+    row are a pair with the same decks in swapped seats, and the writer leaves out both or none."""
+    left_out, first = {}, half["first_number"]
     for attempt in range(most_left_out + 1):
         folder = work / f"try-{attempt}"
         inputs = write_inputs(writer, repository, half, updates, left_out, folder,
@@ -223,11 +250,11 @@ def play_all(trainer, writer, repository, half, updates, work, most_left_out, en
         if not found:
             return left_out, folder
         print("left out: " + json.dumps(found), flush=True)
-        left_out.update(found)
+        left_out |= {first + ((number - first) ^ 1): "the other game of its pair stopped" for number in found} | found
         shutil.rmtree(folder)
         if len(left_out) > most_left_out:
             break
-    raise RuntimeError(f"more than {most_left_out} games stopped early: {json.dumps(left_out)}")
+    raise RuntimeError(f"more than {most_left_out} games would be left out: {json.dumps(left_out)}")
 
 
 def settle(trainer, folder, aside):
@@ -289,9 +316,9 @@ def record(program, repository, work, output, updates, most_left_out):
     if built["kind"] != "recording" or built["source"] != source_of(repository):
         raise ValueError("the recording trainer needs to come from this checkout")
     tool = profile_tool()
-    trainer, half = program / "trainer", read_cards()["recording"]
+    trainer, half = program / TRAINER, read_cards()["recording"]
     environment = settle(trainer, work / "tanh", work / "aside")
-    left_out, last = play_all(trainer, program / "writer", repository, half, updates, work, most_left_out, environment)
+    left_out, last = play_all(trainer, program / WRITER, repository, half, updates, work, most_left_out, environment)
     recorded, profile = merge(tool, [last / f"{case}.profraw" for case in CASES], output)
     all_names, all_ran = functions(tool, recorded)
     names, ran = functions(tool, profile)
@@ -305,7 +332,7 @@ def record(program, repository, work, output, updates, most_left_out):
         "recorded": {"file": recorded.name, "sha256": digest(recorded), "functions": len(all_names), "ran": len(all_ran)},
         "function_lists": {"file": "functions.json", "sha256": digest(output / "functions.json")},
         "source": built["source"],
-        "build": {key: built[key] for key in ("command", "settings", "flags", "rustc", "cargo", "trainer_sha256")},
+        "build": {key: built[key] for key in ("command", "settings", "flags", "rustc", "cargo", "programs")},
         "features": FEATURES,
         "profile_tool": output_of(tool, "--version").splitlines(),
         "cards": {"sha256": digest(HERE / "cards.json"), "used": len(half["cards"])},
@@ -322,7 +349,7 @@ def record(program, repository, work, output, updates, most_left_out):
 
 
 def read_profile(folder, source, rustc, target_cpu):
-    """The manifest of a recording, after a check of its files, the source, the compiler and the processor type."""
+    """The manifest of a recording, after a check of its files and of all that has to be the same in a guided build."""
     manifest = read_json(folder / "manifest.json")
     for part in ("profile", "function_lists"):
         if digest(folder / manifest[part]["file"]) != manifest[part]["sha256"]:
@@ -331,6 +358,8 @@ def read_profile(folder, source, rustc, target_cpu):
         raise ValueError("the profile was recorded with another source")
     if rustc != manifest["build"]["rustc"]:
         raise ValueError("the profile was recorded with another compiler")
+    if not same_command(manifest["build"]):
+        raise ValueError("the profile was recorded with another Cargo command")
     recorded_for = [flag.partition("=")[2] for flag in manifest["build"]["flags"] if flag.startswith("-Ctarget-cpu=")]
     if recorded_for != ([target_cpu] if target_cpu else []):
         raise ValueError(f"the profile was recorded for processor type {recorded_for or 'none'}, not {target_cpu or 'none'}")
@@ -382,45 +411,61 @@ def check_fit(log, profile):
 
 # Receipts that hold times, so their own hashes differ from run to run too.
 TIMED = {"collection.json", "update.json", "update-input.json", "complete.json", "completion.json"}
-WORKER_LISTS = {"worker_timings", "collection_worker_timings"}
-# The field that names the program which wrote a file. The source is the same,
-# so nothing else about the program may differ.
-PROGRAM = {"executable_sha256"}
 
 
-def normalize(value, name, excepted, where=""):
-    """Drops times, blanks the program's name, and notes every such field."""
+def all_workers(records):
+    """What all workers did together. The times decide which worker does which job."""
+    together = defaultdict(list)
+    for record in records:
+        for key, value in record.items():
+            if key == "episode_seconds":
+                together["episodes"] += [number for number, _ in value]
+            elif not key.endswith("_seconds"):
+                together[key].append(value)
+    return {key: sum(values) if key.startswith("completed_") else sorted(values) for key, values in together.items()}
+
+
+def normalize(value, name, program, excepted, where=""):
+    """Replaces what may differ from training to training, and notes each such field.
+
+    Only times are taken as they are. The hash of the program, the hashes of other receipts and the jobs of
+    the workers are checked here, because the comparison with another training can no longer do it."""
     if isinstance(value, dict):
         out = {}
         for key, child in value.items():
             field = f"{where}.{key}" if where else key
-            if key in WORKER_LISTS or (key.endswith(("_seconds", "_ns", "_nanos")) and isinstance(child, (int, float))):
+            if key in ("worker_timings", "collection_worker_timings"):
+                excepted.add((name, field, "share of each worker"))
+                out[key] = all_workers(child)
+            elif key.endswith(("_seconds", "_ns", "_nanos")) and isinstance(child, (int, float)):
                 excepted.add((name, field, "time"))
-            elif key in PROGRAM and isinstance(child, str):
+                out[key] = "time"
+            elif key == "executable_sha256":
+                if child != program:
+                    raise ValueError(f"{name} names another program than the one that wrote it: {child}")
                 excepted.add((name, field, "program"))
                 out[key] = "program"
             else:
-                out[key] = normalize(child, name, excepted, field)
+                out[key] = normalize(child, name, program, excepted, field)
         if set(out) == {"path", "sha256"} and Path(out["path"]).name in TIMED:
+            if digest(out["path"]) != out["sha256"]:
+                raise ValueError(f"{name}: {where} names another hash than the one of {out['path']}")
             excepted.add((name, f"{where}.sha256", "hash of a receipt that holds times"))
             out["sha256"] = "timed receipt"
         return out
     if isinstance(value, list):
-        return [normalize(child, name, excepted, f"{where}[]") for child in value]
+        return [normalize(child, name, program, excepted, f"{where}[]") for child in value]
     return value
 
 
-def fingerprint(root):
-    """Every result file: receipts field by field, all others by their hash."""
+def fingerprint(root, program):
+    """Every result file: receipts field by field, all others by their hash. `program` is the trainer's hash."""
     files, excepted = {}, set()
     for path in sorted(root.rglob("*")):
-        # The lock file is empty and only shows that a run is active.
-        if not path.is_file() or path.name == "run.lock":
-            continue
         name = path.relative_to(root).as_posix()
-        if path.name in TIMED or name == "run.json":
-            files[name] = normalize(read_json(path), path.name, excepted)
-        else:
+        if path.is_file() and (path.name in TIMED or name == "run.json"):
+            files[name] = normalize(read_json(path), path.name, program, excepted)
+        elif path.is_file():
             files[name] = digest(path)
     return files, excepted
 
@@ -451,18 +496,23 @@ def compare(programs, repository, work, results, updates, rounds, most_left_out)
     """`programs`: name to folder. The first program is the one that the others are compared with."""
     results.mkdir(parents=True)
     receipts = {name: read_program(folder) for name, folder in programs.items()}
-    if len(programs) < 2 or len({json.dumps(receipt["source"]) for receipt in receipts.values()}) != 1:
-        raise ValueError("compare two or more programs of the same source")
-    names = list(programs)
-    environments = {name: settle(folder / "trainer", work / f"tanh-{name}", work / "aside")
+    names, hashes = list(programs), {name: receipt["programs"][TRAINER] for name, receipt in receipts.items()}
+    kinds = [receipt["kind"] for receipt in receipts.values()]
+    if kinds[0] != "plain" or "guided" not in kinds or "recording" in kinds:
+        raise ValueError(f"compare a guided trainer with a plain one, the plain one first, not {kinds}")
+    if len({json.dumps(receipt["source"]) for receipt in receipts.values()}) != 1:
+        raise ValueError("the trainers need the same source")
+    if len(set(hashes.values())) != len(names):
+        raise ValueError(f"two of the trainers are the same file: {hashes}")
+    environments = {name: settle(folder / TRAINER, work / f"tanh-{name}", work / "aside")
                     for name, folder in programs.items()}
     # This first training finds games that stop early and is not timed.
-    left_out, last = play_all(programs[names[0]] / "trainer", programs[names[0]] / "writer", repository,
+    left_out, last = play_all(programs[names[0]] / TRAINER, programs[names[0]] / WRITER, repository,
                               read_cards()["timing"], updates, work, most_left_out, environments[names[0]])
     report = {"source": receipts[names[0]]["source"], "processor": processor(), "updates": updates,
               "games_left_out": {str(number): message for number, message in sorted(left_out.items())},
               "flags": {name: receipt["flags"] for name, receipt in receipts.items()},
-              "trainer_sha256": {name: receipt["trainer_sha256"] for name, receipt in receipts.items()},
+              "trainer_sha256": hashes,
               "seconds_per_update": {}, "ratio_to_" + names[0]: {}, "result_files": {}, "differences": {}}
     excepted, output = set(), last / "inputs/run"
     for case in CASES:
@@ -471,11 +521,11 @@ def compare(programs, repository, work, results, updates, rounds, most_left_out)
             for name in names if turn % 2 == 0 else names[::-1]:
                 label = f"{case}-{turn + 1}-{name}"
                 shutil.rmtree(output, ignore_errors=True)
-                if not play(programs[name] / "trainer", last / f"inputs/{case}.json", environments[name],
+                if not play(programs[name] / TRAINER, last / f"inputs/{case}.json", environments[name],
                             results / f"{label}.txt"):
                     raise RuntimeError(f"{label} stopped:\n" + (results / f"{label}.txt").read_text(errors="replace")[-3000:])
                 seconds[name].append(seconds_per_update(output))
-                files, found = fingerprint(output)
+                files, found = fingerprint(output, hashes[name])
                 excepted |= found
                 if first is None:
                     first = files
@@ -500,50 +550,43 @@ def add_commands(parser):
     one = commands.add_parser("build")
     one.add_argument("--kind", choices=("plain", "recording", "guided"), required=True)
     one.add_argument("--profile", type=Path, help="output folder of the recording, for a guided build")
-    one.add_argument("--target-dir", type=Path, required=True)
+    one.add_argument("--target-cpu", default="", help="for example x86-64-v3, empty for every x86-64 processor; "
+                     "the same for the recording and the guided build")
+    for option in ("--bin", "--example"):
+        one.add_argument(option, action="append", default=[], metavar="NAME", help="build this program too")
+    one.add_argument("--target-dir", type=Path, required=True, help="new folder for Cargo")
     two = commands.add_parser("record")
     two.add_argument("--program", type=Path, required=True, help="output folder of the recording build")
     two.add_argument("--updates", type=int, default=10)
-    fit = commands.add_parser("check-fit")
-    fit.add_argument("--log", type=Path, required=True)
-    fit.add_argument("--profile", type=Path, required=True, help="output folder of the recording")
     three = commands.add_parser("compare")
     three.add_argument("--program", action="append", required=True, metavar="NAME=FOLDER", help="give two or more")
     three.add_argument("--updates", type=int, default=15)
     three.add_argument("--rounds", type=int, default=2, help="runs of each program and case")
-    for command in (one, fit):
-        command.add_argument("--target-cpu", default="", help="for example x86-64-v3, empty for every x86-64 processor; "
-                             "the same for the recording and the guided build")
-    for command in (one, two, fit, three):
-        command.add_argument("--repository", type=Path, default=HERE.parents[1])
     for command in (one, two, three):
+        command.add_argument("--repository", type=Path, default=HERE.parents[1])
         command.add_argument("--output", type=Path, required=True, help="new folder")
     for command in (two, three):
         command.add_argument("--work", type=Path, required=True, help="new folder for the runs")
-        command.add_argument("--most-left-out", type=int, default=12, help="fail if more games stop early")
+        command.add_argument("--most-left-out", type=int, default=24, help="fail if more games would be left out")
 
 
 def main(arguments=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     add_commands(parser)
     given = parser.parse_args(arguments)
-    repository = given.repository.resolve()
-    if given.command == "check-fit":
-        profile = given.profile.resolve()
-        read_profile(profile, source_of(repository), output_of("rustc", "-vV", cwd=repository), given.target_cpu)
-        report = check_fit(given.log, profile)
+    repository, output = given.repository.resolve(), given.output.resolve()
+    if given.command == "build":
+        more = [part for name in given.bin for part in ("--bin", name)]
+        more += [part for name in given.example for part in ("--example", name)]
+        report = build(given.kind, given.target_cpu, given.profile and given.profile.resolve(), more, repository,
+                       given.target_dir, output)
+    elif given.command == "record":
+        report = record(given.program.resolve(), repository, given.work.resolve(), output, given.updates,
+                        given.most_left_out)
     else:
-        output = given.output.resolve()
-        if given.command == "build":
-            report = build(given.kind, given.target_cpu, given.profile and given.profile.resolve(), repository,
-                           given.target_dir, output)
-        elif given.command == "record":
-            report = record(given.program.resolve(), repository, given.work.resolve(), output, given.updates,
-                            given.most_left_out)
-        else:
-            programs = {name: Path(folder).resolve() for name, _, folder in (one.partition("=") for one in given.program)}
-            report = compare(programs, repository, given.work.resolve(), output, given.updates, given.rounds,
-                             given.most_left_out)
+        programs = {name: Path(folder).resolve() for name, _, folder in (one.partition("=") for one in given.program)}
+        report = compare(programs, repository, given.work.resolve(), output, given.updates, given.rounds,
+                         given.most_left_out)
     print(json.dumps(report, indent=1))
     if report.get("differences"):
         sys.exit("the trainers wrote different results")
