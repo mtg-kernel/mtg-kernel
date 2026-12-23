@@ -1,10 +1,11 @@
 name: Compare two trainers
 
-# Second comparison. The usual program, the input writer and the recorded
-# profile come from the first one. Only the guided program is new: its profile
-# no longer holds the functions with processor-specific number loops. The
-# recording ran on a processor with AVX-512, so the AVX2 versions of those
-# loops counted as never used and were not optimized for speed.
+# Third comparison: the profile is recorded with one half of the made-up cards
+# and the programs are timed with the other half. The halves share no card
+# (tools/ci/two_trainers_cards.json). The usual program and the recording
+# program come from the first run. The profile leaves out the functions with
+# processor-specific number loops: a recording on a processor with AVX-512
+# counts their AVX2 versions as never used.
 
 on:
   pull_request:
@@ -14,6 +15,7 @@ on:
       - .github/actions/build-trainer/action.yml
       - tools/ci/compare_two_trainers.py
       - tools/ci/two_trainers.json
+      - tools/ci/two_trainers_cards.json
       - mtg-kernel/examples/cube_update_profile_inputs_v1.rs
 
 permissions:
@@ -27,13 +29,183 @@ defaults:
 env:
   CARGO_TERM_COLOR: never
   FIRST_RUN: "51207157507"
-  PROFILE_SHA256: 3ef8266f39925b8812f17b8cbafcec561b2b2f14ccbbb100c11d46a2a6939815
   LEFT_OUT: native_policy_train_step_v1|native_policy_value_net_v1|deterministic_math_v1|sha512_multi_v1
 
 jobs:
+  inputs:
+    name: Build the input writer
+    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'speed-lead/two-trainers-probe-20261223'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_PROFILE_RELEASE_LTO: "false"
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Add swap space for the heavy builds
+        uses: ./.github/actions/zram-swap
+
+      - name: Guard the hosted Linux runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Install the pinned Rust toolchain
+        env:
+          RUSTUP_HOME: ${{ runner.temp }}/fdn-rustup
+        run: |
+          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --no-self-update
+
+      - name: Cache cargo registry
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+          key: cargo-registry-tests-ubuntu-24.04-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          restore-keys: |
+            cargo-registry-tests-ubuntu-24.04-
+
+      - name: Build the input writer
+        run: cargo build --locked --release -p mtg-kernel --features eternal-fixtures --example cube_update_profile_inputs_v1
+
+      - name: Keep the input writer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: input-writer
+          path: target/release/examples/cube_update_profile_inputs_v1
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Report the hosted Linux runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report
+
+  record:
+    name: Record the profile
+    needs: inputs
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - name: Make the fixed folder of the probe
+        run: |
+          sudo mkdir /opt/probe
+          sudo chown "$USER" /opt/probe
+
+      - name: Check out repository
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          persist-credentials: false
+
+      - name: Guard the hosted Linux runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Install the profile tool of the pinned toolchain
+        env:
+          RUSTUP_HOME: ${{ runner.temp }}/fdn-rustup
+        run: |
+          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
+          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
+          test -n "$channel"
+          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --component llvm-tools-preview --no-self-update
+
+      - name: Fetch the input writer
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: input-writer
+          path: /opt/probe/writer
+
+      - name: Fetch the recording program
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: program-recording-1
+          path: /opt/probe/program
+          run-id: ${{ env.FIRST_RUN }}
+          github-token: ${{ github.token }}
+
+      - name: Train with the recording half of the cards and record
+        timeout-minutes: 60
+        env:
+          MTG_KERNEL_VECTOR_TANH_DIR: /opt/probe/tanh
+        run: |
+          chmod +x /opt/probe/writer/* /opt/probe/program/trainer
+          mkdir results /opt/probe/raw /opt/probe/aside /opt/probe/recorded /opt/probe/profile "$MTG_KERNEL_VECTOR_TANH_DIR"
+          /opt/probe/writer/cube_update_profile_inputs_v1 "$PWD" /opt/probe/inputs recording | tee results/cards.txt
+          # The one-time activation proof would swamp the counts: set it aside.
+          export LLVM_PROFILE_FILE=/opt/probe/aside/proof.profraw
+          /opt/probe/program/trainer --settle-vector-tanh
+          test -n "$(ls "$MTG_KERNEL_VECTOR_TANH_DIR")"
+          for case in plain table; do
+            rm -rf /opt/probe/inputs/run
+            export LLVM_PROFILE_FILE="/opt/probe/raw/$case.profraw"
+            log="results/record-$case-stderr.txt"
+            if ! time /opt/probe/program/trainer "/opt/probe/inputs/$case.json" --max-new-iterations 5 \
+              > "results/record-$case.txt" 2> "$log"; then
+              grep -v '^phase-' "$log" | tail -n 20
+              exit 1
+            fi
+            test "$(grep -c '^phase-mark collect ' "$log")" = 5
+          done
+
+      - name: Merge the two recordings and leave the number loops out
+        run: |
+          tool=$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f)
+          recorded=/opt/probe/recorded/trainer.profdata
+          profile=/opt/probe/profile/trainer.profdata
+          "$tool" merge --num-threads=1 -o "$recorded" /opt/probe/raw/plain.profraw /opt/probe/raw/table.profraw
+          "$tool" merge --num-threads=1 --no-function="$LEFT_OUT" -o "$profile" "$recorded"
+          total() { "$tool" show "$1" | sed -n 's/^Total functions: //p'; }
+          ran() { "$tool" show --covered "$1" | wc -l; }
+          {
+            echo "functions that ran in the recording: $(ran "$recorded") of $(total "$recorded")"
+            echo "without the number loops: $(ran "$profile") of $(total "$profile")"
+          } | tee results/functions.txt | tee -a "$GITHUB_STEP_SUMMARY"
+          {
+            "$tool" --version
+            ls -l /opt/probe/raw /opt/probe/recorded /opt/probe/profile
+            sha256sum /opt/probe/program/trainer /opt/probe/raw/* "$recorded" "$profile"
+            "$tool" show --topn=20 "$recorded"
+          } | tee results/profile.txt
+
+      - name: Keep the profile
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: profile
+          path: /opt/probe/profile/trainer.profdata
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Keep the reports of the recording
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: recording-reports-${{ github.run_attempt }}
+          path: results/*.txt
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Report the hosted Linux runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report
+
   guided:
     name: Build guided (${{ matrix.copy }})
-    if: github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'speed-lead/two-trainers-probe-20261223'
+    needs: record
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
@@ -59,32 +231,14 @@ jobs:
         id: memory_guard
         uses: ./.github/actions/memory-guard
 
-      - name: Install the profile tool of the pinned toolchain
-        env:
-          RUSTUP_HOME: ${{ runner.temp }}/fdn-rustup
-        run: |
-          printf 'RUSTUP_HOME=%s\n' "$RUSTUP_HOME" >> "$GITHUB_ENV"
-          channel=$(sed -n 's/^channel = "\([^"]*\)".*$/\1/p' rust-toolchain.toml)
-          test -n "$channel"
-          rustup toolchain install "$channel" --profile minimal --component clippy --component rustfmt --component llvm-tools-preview --no-self-update
-
-      - name: Fetch the recorded profile
+      - name: Fetch the profile
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
           name: profile
-          path: /opt/probe/recorded
-          run-id: ${{ env.FIRST_RUN }}
-          github-token: ${{ github.token }}
+          path: /opt/probe/profile
 
-      - name: Leave the number loops out of the profile
-        run: |
-          echo "$PROFILE_SHA256  /opt/probe/recorded/trainer.profdata" | sha256sum -c -
-          mkdir /opt/probe/profile
-          tool=$(find "$(rustc --print sysroot)/lib/rustlib" -name llvm-profdata -type f)
-          "$tool" merge --num-threads=1 --no-function="$LEFT_OUT" \
-            -o /opt/probe/profile/trainer.profdata /opt/probe/recorded/trainer.profdata
-          "$tool" show /opt/probe/profile/trainer.profdata
-          sha256sum /opt/probe/profile/trainer.profdata
+      - name: Show the profile
+        run: sha256sum /opt/probe/profile/trainer.profdata
 
       - name: Build the program
         uses: ./.github/actions/build-trainer
@@ -103,7 +257,7 @@ jobs:
 
   compare:
     name: Compare on one machine (${{ matrix.copy }})
-    needs: guided
+    needs: [inputs, guided]
     runs-on: ubuntu-24.04
     timeout-minutes: 75
     strategy:
@@ -131,8 +285,6 @@ jobs:
         with:
           name: input-writer
           path: /opt/probe/writer
-          run-id: ${{ env.FIRST_RUN }}
-          github-token: ${{ github.token }}
 
       - name: Fetch the usual program
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -165,7 +317,7 @@ jobs:
             df -h /opt/probe
             cat /opt/probe/programs/*/build.txt
           } | tee results/host.txt
-          /opt/probe/writer/cube_update_profile_inputs_v1 "$PWD" /opt/probe/inputs 2026122200001
+          /opt/probe/writer/cube_update_profile_inputs_v1 "$PWD" /opt/probe/inputs timing | tee results/cards.txt
 
       - name: Run both programs in turns and compare their results
         timeout-minutes: 60

@@ -334,7 +334,8 @@ def compare(arguments):
     for case, order in ORDER.items():
         # A short run of each program shows that it works and sets the length.
         warm = [comparison.run(name, case, 2, "warmup")[1]["whole update"][0] for name in names]
-        updates = max(3, min(64, round(arguments.seconds / statistics.mean(warm))))
+        most = len(json.loads((comparison.inputs / f"{case}.json").read_text())["iterations"])
+        updates = max(3, min(most, round(arguments.seconds / statistics.mean(warm))))
         comparison.say("", f"{case}: {updates} updates per run")
         for index, letter in enumerate(order, 1):
             program = names["AB".index(letter)]
