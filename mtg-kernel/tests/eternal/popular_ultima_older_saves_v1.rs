@@ -20,8 +20,9 @@
 //! which that version wrote, never from a save that one of these tests makes.
 //!
 //! The files aren't an export of a registered match. A program built the raw
-//! game, put the first permanents onto the battlefield and played the rest,
-//! with the mana for each payment put in by hand. No save was edited.
+//! game, put the first permanents, hands and graveyards into place and played
+//! the rest. It put the mana for the payments in by hand, except for the {G} of
+//! the tapped Arbor in `Board::Shield`. No save was edited.
 //!
 //! One test compares the older saves place by place with those that this
 //! version makes. An intended change to card numbers, events, object numbers,
@@ -937,7 +938,7 @@ fn respond_return(
 }
 
 /// The same play that made the older saves, up to the first menu after the turn
-/// of the Ultima. Only the mana is put in by hand.
+/// of the Ultima. The header says what is put in by hand.
 fn play(board: Board, caster: PlayerId) -> GameState {
     let name = |id: u16| CARD_DEFS[id as usize].object_name.into();
     let library = [id(LIBRARY)];
@@ -1055,6 +1056,8 @@ fn goes_on(running: &GameState, saved: &[u8], caster: PlayerId, label: &str) {
         answer(game, Action::Pass);
         steps_since_decision_v1(game)
     });
+    // It plays the Ultima again.
+    assert!(after_asking > 0, "{label}: an answer is counted");
     assert_eq!(in_play, after_asking, "{label}: the work of the answer");
     let mut direct = load(saved);
     let taken = engine::step(&mut direct, Action::Pass);
@@ -1107,6 +1110,15 @@ fn number(value: &Value) -> usize {
 fn game_in(world: &Value) -> Value {
     let bytes: Vec<u8> = serde_json::from_value(world["bytes"].clone()).expect("the bytes");
     json_of(&bytes)
+}
+
+/// The rest of `world`: how many rows of history the game has, and the step
+/// around it. The engine compares these too.
+fn beside_the_game(world: &Value) -> Value {
+    let mut rest = world.clone();
+    let bytes = rest.as_object_mut().and_then(|rest| rest.remove("bytes"));
+    assert!(bytes.is_some(), "a game without its bytes");
+    rest
 }
 
 /// A step of an Ultima.
@@ -1473,8 +1485,8 @@ fn issue1519_the_older_ultima_saves_are_the_recorded_files() {
 /// differently now, every row of the history before the changed step is equal,
 /// also the game from right before it. In that step either the first event
 /// differs, or all events are equal and the game after it differs in the named
-/// places and nowhere else. The saves of the other eight scenes are equal in
-/// every place.
+/// places. Nothing else in the record of the step differs then. The saves of the
+/// other eight scenes are equal in every place.
 ///
 /// With one Yavimaya of the opponent and no land left, Bloom-Kin is a 0/0. So it
 /// goes to the graveyard in the second step, after a first one that is equal.
@@ -1515,11 +1527,21 @@ fn issue1519_an_older_ultima_save_differs_first_where_the_land_rule_counts() {
                 }
                 First::GameAfter(places) => {
                     assert_eq!(our_events, older_events, "{label}");
-                    let [our_game, older_game] =
-                        [&ours, &theirs].map(|step| game_in(&step.record["output"]));
+                    let outputs = [&ours, &theirs].map(|step| &step.record["output"]);
+                    let [our_rest, older_rest] = outputs.map(beside_the_game);
+                    assert_eq!(our_rest, older_rest, "{label}: beside the game");
+                    let [our_game, older_game] = outputs.map(game_in);
                     let mut found = Vec::new();
                     differences(&our_game, &older_game, "", &mut found);
                     assert_eq!(found, places, "{label}");
+                    if matches!(board, Board::Shield { .. }) {
+                        // That place is new, and only the shield is in it.
+                        let [_, left] = outcome(board, Rules::Now, &own, caster).shields;
+                        let [new, old] =
+                            [&our_game, &older_game].map(|game| game["eternal_v1"].get("e7b"));
+                        assert_eq!(new, Some(&json!({ "shields": left })), "{label}");
+                        assert_eq!(old, None, "{label}");
+                    }
                 }
                 First::BeforeCleanup => {
                     let bloom_kin = numbered(&own, BLOOM_KIN, 0);
