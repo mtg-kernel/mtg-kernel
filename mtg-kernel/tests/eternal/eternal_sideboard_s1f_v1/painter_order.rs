@@ -451,18 +451,28 @@ fn cast_teferi(state: &mut GameState) {
     settled(state);
 }
 
-/// Activates the creature land and leaves the ability on the stack.
-fn start_animation(state: &mut GameState, land: ObjectId, colored: &[ManaColor]) {
-    let player = state.active_player;
-    pool(state, player, colored, 2);
-    activate(state, land, 0, &[]);
+/// The last activation took all the mana that `player` had put into the pool for it.
+fn check_paid(state: &GameState, player: PlayerId) {
+    assert_eq!(state.players[player.index()].mana_pool, [0; 6]);
 }
 
-/// Replenish puts Witness Protection on `land`, while everything that was already on
-/// the stack waits.
-fn witness_in_response(state: &mut GameState, land: ObjectId) {
+/// Activates the creature land and leaves the paid ability on the stack.
+fn start_animation(state: &mut GameState, land: ObjectId, colored: &[ManaColor]) {
     let player = state.active_player;
-    let waiting = state.stack.len();
+    check_paid(state, player);
+    pool(state, player, colored, 2);
+    activate(state, land, 0, &[]);
+    next(state);
+    check_paid(state, player);
+}
+
+/// Replenish puts Witness Protection on `land`, while `waiting` activations are
+/// already on the stack. The last of them may still have to be paid.
+fn witness_in_response(state: &mut GameState, land: ObjectId, waiting: usize) {
+    let player = state.active_player;
+    next(state);
+    check_paid(state, player);
+    assert_eq!(state.stack.len(), waiting);
     let aura = put(state, player, "Witness Protection", Zone::Graveyard);
     let spell = put(state, player, "Replenish", Zone::Hand);
     pool(state, player, &[W], 3);
@@ -488,8 +498,7 @@ fn animate_over_witness(state: &mut GameState, land: ObjectId, colored: &[ManaCo
     replay(state, settled);
     assert!(has_type(state, land, CardType::Creature));
     start_animation(state, land, colored);
-    witness_in_response(state, land);
-    assert_eq!(state.stack.len(), 1);
+    witness_in_response(state, land, 1);
     replay(state, settled);
 }
 
@@ -640,8 +649,8 @@ fn issue1442_a_source_that_changes_while_its_activation_waits_gets_no_deathtouch
         let copy_again = def(COTTAGE).activated_abilities.len() as u8;
         pool(&mut state, player, &[], 2);
         activate(&mut state, stage, copy_again, &[Target::Object(reef)]);
-        witness_in_response(&mut state, stage);
-        assert_eq!(state.stack.len(), 2);
+        // The Cottage's activation and the copy ability.
+        witness_in_response(&mut state, stage, 2);
 
         replay(&mut state, |game| {
             pass_until(game, |s| s.stack.len() == 1);
