@@ -212,10 +212,12 @@ fn active_with_id<'a>(
     id: Option<u16>,
     name: &'a str,
 ) -> impl Iterator<Item = ObjectId> + 'a {
-    battlefield(state).filter(move |&object| {
-        id.is_some_and(|id| state.objects.get(object).card_def == id)
-            && active_named(state, object, name)
-    })
+    battlefield(state)
+        .take_while(move |_| !crate::continuous_source_frame_v1::absent(state, name))
+        .filter(move |&object| {
+            id.is_some_and(|id| state.objects.get(object).card_def == id)
+                && active_named(state, object, name)
+        })
 }
 
 /// Target `index` of the resolving spell or ability if it is still the
@@ -359,6 +361,7 @@ fn spheres(state: &GameState) -> usize {
 /// payment planner and mana activations apply the replacement.
 pub(crate) fn damps(state: &GameState, source: ObjectId) -> bool {
     cfg!(feature = "eternal-fixtures")
+        && !crate::continuous_source_frame_v1::absent(state, DAMPING_SPHERE)
         && state
             .objects
             .try_get(source)

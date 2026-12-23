@@ -71,6 +71,9 @@ pub(crate) fn painter_mask_after(state: &GameState, after: Option<u64>) -> u8 {
     let Some(id) = painter_id() else {
         return 0;
     };
+    if crate::continuous_source_frame_v1::absent(state, PAINTERS_SERVANT) {
+        return 0;
+    }
     let mut mask = 0;
     for live in painter_or_lattice_sources(state, id) {
         if after.is_some_and(|setter| live.v4.layer_timestamp.unwrap_or(0) < setter) {
@@ -229,6 +232,7 @@ pub(crate) fn must_attack(state: &GameState, object: ObjectId) -> bool {
         return false;
     };
     live.zone == Zone::Battlefield
+        && !crate::continuous_source_frame_v1::absent(state, GOBLIN_RABBLEMASTER)
         && crate::engine::object_has_type(state, object, CardType::Creature)
         && crate::engine::has_effective_subtype(state, object, Subtype::Goblin)
         && active_permanents(state, GOBLIN_RABBLEMASTER, Some(live.controller))

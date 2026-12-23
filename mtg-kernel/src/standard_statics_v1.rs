@@ -8,12 +8,20 @@ use crate::ids::ObjectId;
 use crate::state::{GameState, Zone};
 
 fn battlefield_definition_name(state: &GameState, id: ObjectId) -> Option<&'static str> {
+    permanent_definition_name(state, id)
+        .filter(|_| crate::continuous_characteristics_v1::printed_abilities_active(state, id))
+}
+
+/// The name above even if the permanent lost its printed abilities, for
+/// callers that ask about them only once the name matters. A face-down
+/// permanent has none, and its definition is not read.
+fn permanent_definition_name(state: &GameState, id: ObjectId) -> Option<&'static str> {
     let object = state.objects.try_get(id)?;
+    if object.v4.face_down_v1.is_some() {
+        return None;
+    }
     let definition = CARD_DEFS.get(object.card_def as usize)?;
-    (object.zone == Zone::Battlefield
-        && definition.is_executable()
-        && crate::continuous_characteristics_v1::printed_abilities_active(state, id))
-    .then_some(definition.name)
+    (object.zone == Zone::Battlefield && definition.is_executable()).then_some(definition.name)
 }
 
 fn total_counters(state: &GameState, id: ObjectId) -> i64 {
@@ -33,6 +41,21 @@ fn total_counters(state: &GameState, id: ObjectId) -> i64 {
 
 /// Keywords a permanent grants itself while a printed condition holds.
 pub(crate) fn conditional_self_keywords(state: &GameState, id: ObjectId) -> Keywords {
+    // Few permanents have such a condition, and a name is cheap to ask. The
+    // abilities still come before any condition: a permanent that lost them
+    // reads none.
+    if !permanent_definition_name(state, id).is_some_and(|name| {
+        matches!(
+            name,
+            "Djeru and Hazoret"
+                | "Razorkin Needlehead"
+                | "Essence Channeler"
+                | "Teething Wurmlet"
+                | "Warden of the Inner Sky"
+        )
+    }) {
+        return Keywords::NONE;
+    }
     let Some(name) = battlefield_definition_name(state, id) else {
         return Keywords::NONE;
     };
@@ -167,9 +190,11 @@ pub(crate) fn apply_conditional_entry_counters(
 
 /// Power/toughness a permanent's own static gives itself from its counters.
 pub(crate) fn self_counter_boost(state: &GameState, id: ObjectId) -> (i32, i32) {
-    match battlefield_definition_name(state, id) {
+    match permanent_definition_name(state, id) {
         // "This creature gets +1/+1 for each oil counter on it."
-        Some("Evolving Adaptive") => {
+        Some("Evolving Adaptive")
+            if crate::continuous_characteristics_v1::printed_abilities_active(state, id) =>
+        {
             let oil = i32::from(state.objects.get(id).counters.oil);
             (oil, oil)
         }
@@ -384,6 +409,11 @@ pub(crate) fn spell_cost_generic_modifiers(
     types: &[CardType],
     caster: crate::ids::PlayerId,
 ) -> (u8, u8) {
+    if crate::continuous_source_frame_v1::absent(state, "Thalia, Guardian of Thraben")
+        && crate::continuous_source_frame_v1::absent(state, "Haughty Djinn")
+    {
+        return (0, 0);
+    }
     let mut increase = 0u8;
     let mut reduction = 0u8;
     for seat in &state.players {

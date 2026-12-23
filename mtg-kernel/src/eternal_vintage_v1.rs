@@ -2082,6 +2082,7 @@ fn active_permanents<'a>(
 ) -> impl Iterator<Item = ObjectId> + 'a {
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
+        .filter(move |_| !crate::continuous_source_frame_v1::absent(state, name))
         .flat_map(move |player| state.players[player.index()].battlefield.iter().copied())
         .filter(move |&object| {
             active_named(state, object, name)
@@ -2431,8 +2432,12 @@ pub(crate) fn activations_prohibited(state: &GameState, object: ObjectId) -> boo
         return false;
     }
     let has = |card_type| crate::engine::object_has_type(state, object, card_type);
-    let artifact = has(CardType::Artifact);
-    if (artifact || has(CardType::Creature) || has(CardType::Planeswalker))
+    let clarion = !crate::continuous_source_frame_v1::absent(state, CLARION_CONQUEROR);
+    // The type matters only to these two cards.
+    let artifact = (clarion || !crate::continuous_source_frame_v1::absent(state, KARN))
+        && has(CardType::Artifact);
+    if clarion
+        && (artifact || has(CardType::Creature) || has(CardType::Planeswalker))
         && active_permanents(state, CLARION_CONQUEROR, None)
             .next()
             .is_some()

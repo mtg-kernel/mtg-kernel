@@ -133,7 +133,8 @@ fn active_named(state: &GameState, object: ObjectId, name: &str) -> bool {
 }
 
 fn any_active(state: &GameState, name: &str) -> bool {
-    battlefield(state).any(|object| active_named(state, object, name))
+    !crate::continuous_source_frame_v1::absent(state, name)
+        && battlefield(state).any(|object| active_named(state, object, name))
 }
 
 /// Target `index` if it still names its announced incarnation, in `zone`.
@@ -592,14 +593,16 @@ pub(crate) mod statics {
     /// Urborg, Tomb of Yawgmoth: "Each land is a Swamp in addition to its
     /// other land types."
     pub(crate) fn is_extra_swamp(state: &GameState, object: ObjectId) -> bool {
-        state.objects.try_get(object).is_some_and(|live| {
-            live.zone == Zone::Battlefield
-                && live.v4.face_down_v1.is_none()
-                && CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
-                    def.types_for_face(live.v4.face_index)
-                        .contains(&CardType::Land)
-                })
-        }) && any_active(state, URBORG)
+        !crate::continuous_source_frame_v1::absent(state, URBORG)
+            && state.objects.try_get(object).is_some_and(|live| {
+                live.zone == Zone::Battlefield
+                    && live.v4.face_down_v1.is_none()
+                    && CARD_DEFS.get(live.card_def as usize).is_some_and(|def| {
+                        def.types_for_face(live.v4.face_index)
+                            .contains(&CardType::Land)
+                    })
+            })
+            && any_active(state, URBORG)
     }
 
     /// The timestamp of the latest Urborg, Tomb of Yawgmoth whose ability

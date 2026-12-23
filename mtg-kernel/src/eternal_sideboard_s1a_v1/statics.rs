@@ -40,10 +40,12 @@ fn active_with_id<'a>(
     id: Option<u16>,
     name: &'a str,
 ) -> impl Iterator<Item = ObjectId> + 'a {
-    battlefield(state).filter(move |&object| {
-        id.is_some_and(|id| state.objects.get(object).card_def == id)
-            && active_named(state, object, name)
-    })
+    battlefield(state)
+        .take_while(move |_| !crate::continuous_source_frame_v1::absent(state, name))
+        .filter(move |&object| {
+            id.is_some_and(|id| state.objects.get(object).card_def == id)
+                && active_named(state, object, name)
+        })
 }
 
 // ---- Choke -------------------------------------------------------------------------
@@ -120,6 +122,7 @@ pub(crate) fn pt_modifier(state: &GameState, object: ObjectId) -> i32 {
         return 0;
     };
     if live.zone != Zone::Battlefield
+        || crate::continuous_source_frame_v1::absent(state, DREAD_OF_NIGHT)
         || crate::engine::object_color_mask(state, object)
             & crate::card_def::mana_color_mask(crate::mana::ManaColor::W)
             == 0
@@ -140,9 +143,10 @@ fn any_active_controlled_by(
     name: &str,
     wanted: impl Fn(PlayerId) -> bool,
 ) -> bool {
-    battlefield(state).any(|object| {
-        active_named(state, object, name) && wanted(state.objects.get(object).controller)
-    })
+    !crate::continuous_source_frame_v1::absent(state, name)
+        && battlefield(state).any(|object| {
+            active_named(state, object, name) && wanted(state.objects.get(object).controller)
+        })
 }
 
 /// Rest in Peace: "If a card or token would be put into a graveyard from

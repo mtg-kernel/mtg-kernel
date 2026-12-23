@@ -415,6 +415,7 @@ pub(crate) fn granted_keywords(state: &GameState, object: ObjectId) -> Keywords 
         return Keywords::NONE;
     };
     if live.zone != Zone::Battlefield
+        || crate::continuous_source_frame_v1::absent(state, TUKTUK_RUBBLEFORT)
         || !crate::engine::object_has_type(state, object, CardType::Creature)
     {
         return Keywords::NONE;

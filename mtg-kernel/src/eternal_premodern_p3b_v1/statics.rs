@@ -43,6 +43,7 @@ pub(crate) fn gloom_matching_tax(state: &GameState, colors: u8) -> u32 {
 /// including when a white enchantment borrows a mana ability.
 pub(crate) fn gloom_activation_tax(state: &GameState, source: ObjectId) -> u8 {
     if gloom_id().is_none()
+        || crate::continuous_source_frame_v1::absent(state, GLOOM)
         || !state
             .objects
             .try_get(source)

@@ -20137,6 +20137,7 @@ fn castable_spells_metered(
     state: &GameState,
     meter: &crate::step_bound_v1::PreviewMeterV1,
 ) -> Result<Vec<ObjectId>, ObjectId> {
+    let _frame = crate::continuous_source_frame_v1::open_frame(state);
     let mut out = Vec::new();
     for &id in &state.players[player.index()].hand {
         let castable = is_castable_now_metered(player, id, CastMethodV4::Normal, state, meter)
@@ -20432,6 +20433,7 @@ fn plot_action_candidates(player: PlayerId, state: &GameState) -> Vec<ObjectId> 
 }
 
 fn available_mana_abilities(player: PlayerId, state: &GameState) -> Vec<ObjectId> {
+    let _frame = crate::continuous_source_frame_v1::open_frame(state);
     state.players[player.index()]
         .battlefield
         .iter()
@@ -20974,6 +20976,7 @@ pub(crate) fn available_mana_ability_choices_into(
     state: &GameState,
     out: &mut ManaColorSetV1,
 ) -> Vec<ReplacedManaChoiceV1> {
+    let _frame = crate::continuous_source_frame_v1::open_frame(state);
     available_mana_ability_choices_unreplaced_into(player, source, state, out);
     #[cfg(feature = "eternal-fixtures")]
     if let Some(menu) = replaced_mana_v1::menu(state, player, source, out) {
@@ -20991,6 +20994,7 @@ fn available_mana_ability_choices_unreplaced_into(
     state: &GameState,
     out: &mut ManaColorSetV1,
 ) {
+    let _frame = crate::continuous_source_frame_v1::open_frame(state);
     *out = ManaColorSetV1::new();
     let Some(object) = state.objects.try_get(source) else {
         return;
@@ -22260,6 +22264,7 @@ fn turn_face_up_scoped(
 }
 
 fn available_activatable_abilities(player: PlayerId, state: &GameState) -> Vec<(ObjectId, u8)> {
+    let _frame = crate::continuous_source_frame_v1::open_frame(state);
     let mut out = Vec::new();
     // Preserve the historical battlefield and hand ordering, then append
     // graveyard actions in graveyard order. A definition's activation zone
@@ -23009,6 +23014,7 @@ fn preflight_replay_v1(
 /// fails validation, in the order the checks run (`None`: all pass). Read
 /// only; [`advance_historical_preflight`] runs it in a metered frame.
 fn preflight_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId)> {
+    let _frame = crate::continuous_source_frame_v1::open_frame(state);
     if let Err(_error) = preflight_replay_v1(state, guarded_time_stop_validate_v1)
         .and_then(|_| ordinary_cleanup_v1::validate(state))
         .and_then(|()| effect::genesis_wave_v1::validate_state(state))
@@ -23209,6 +23215,7 @@ fn advance_historical_preflight(
 /// its validations, in the order they run (`None`: all pass). Read only;
 /// [`advance_without_linked_aura_v1`] runs it in a metered frame.
 fn advance_validation_halt_v1(state: &GameState) -> Option<(UnsupportedMechanic, ObjectId)> {
+    let _frame = crate::continuous_source_frame_v1::open_frame(state);
     let invalid = |source| Some((UnsupportedMechanic::InvalidEffectContinuation, source));
     if crate::bloodthirsty_conqueror_v49::validate(state).is_err()
         || crate::snack_wide_life_v59::validate(state).is_err()
@@ -35193,7 +35200,8 @@ fn controlled_subtype_boost(state: &GameState, recipient: ObjectId) -> (i128, i1
     if object.zone != Zone::Battlefield || !object_has_type(state, recipient, CardType::Creature) {
         return (0, 0);
     }
-    let subtypes = effective_subtype_ids(state, recipient);
+    // Read only once a lord applies: most battlefields have none.
+    let subtypes = std::cell::OnceCell::new();
     let battlefield = &state.players[object.controller.index()].battlefield;
     let lord = |source: ObjectId| {
         let definition = &card_def::CARD_DEFS[state.objects.get(source).card_def as usize];
@@ -35210,7 +35218,9 @@ fn controlled_subtype_boost(state: &GameState, recipient: ObjectId) -> (i128, i1
             return None;
         }
         ((!boost.exclude_source || source != recipient)
-            && boost.subtype.is_in_subtype_ids(&subtypes))
+            && boost.subtype.is_in_subtype_ids(
+                subtypes.get_or_init(|| effective_subtype_ids(state, recipient)),
+            ))
         .then_some((boost.power, boost.toughness))
     };
     let add = |(power, toughness): (i128, i128), (p, t): (i32, i32)| {
@@ -36383,7 +36393,12 @@ fn live_plus_one_counter_characteristics(
     id: ObjectId,
 ) -> Option<(Keywords, card_def::Subtype)> {
     let object = state.objects.try_get(id)?;
+    if object.v4.face_down_v1.is_some() {
+        return None;
+    }
     let definition = card_def::CARD_DEFS.get(object.card_def as usize)?;
+    let (minimum, keywords, subtype) =
+        static_plus_one_counter_characteristics_for(definition.name)?;
     if object.zone != Zone::Battlefield
         || object.v4.face_index != 0
         || !definition.is_executable()
@@ -36391,8 +36406,6 @@ fn live_plus_one_counter_characteristics(
     {
         return None;
     }
-    let (minimum, keywords, subtype) =
-        static_plus_one_counter_characteristics_for(definition.name)?;
     (object.counters.plus1_plus1 >= i32::from(minimum)).then_some((keywords, subtype))
 }
 
@@ -39212,6 +39225,7 @@ enum DriverStepRouteV1 {
 /// linked checkpoint they run in its authenticated scope, which ends before
 /// the selected route changes the world.
 fn driver_step_route(state: &GameState) -> Result<DriverStepRouteV1, String> {
+    let _frame = crate::continuous_source_frame_v1::open_frame(state);
     validate_driver_step_preflight(state)?;
     if crate::eternal_opening_v1::owns_action(state) {
         return Ok(DriverStepRouteV1::EternalOpening);

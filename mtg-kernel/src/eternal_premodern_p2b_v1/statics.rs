@@ -91,6 +91,7 @@ pub(crate) fn controlled_boost(state: &GameState, object: ObjectId) -> (i128, i1
         return (0, 0);
     };
     if live.zone != Zone::Battlefield
+        || crate::continuous_source_frame_v1::absent(state, DERANGED_HERMIT)
         || !crate::engine::object_has_type(state, object, CardType::Creature)
         || !crate::engine::has_effective_subtype(state, object, Subtype::Squirrel)
     {

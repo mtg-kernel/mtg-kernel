@@ -161,6 +161,7 @@ pub(crate) fn activations_prohibited(state: &GameState, object: ObjectId) -> boo
         return false;
     };
     if live.zone == Zone::Battlefield
+        && !crate::continuous_source_frame_v1::absent(state, COLLECTOR_OUPHE)
         && crate::engine::object_has_type(state, object, CardType::Artifact)
         && active_permanents(state, COLLECTOR_OUPHE, None)
             .next()

@@ -1160,6 +1160,7 @@ pub(crate) fn requires_successor(state: &GameState, actor: Option<crate::ids::Pl
     state
         .engine
         .event_history
+        .scan_for_v1(&[EventKindV1::FaebloomJournalV43])
         .iter()
         .any(|e| journal(e).is_some())
         || state.objects.iter().any(|(_, o)| {
