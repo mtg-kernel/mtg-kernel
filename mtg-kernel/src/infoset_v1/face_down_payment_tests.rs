@@ -235,7 +235,9 @@ fn issue1622_a_waiting_reckoners_bargain_keeps_the_right_mana_value() {
     }
 }
 
-/// A copy of the spell gains no life for the face-down permanent either.
+/// A copy of the spell gains no life for the face-down permanent either. The copy
+/// that `copy_spell_for` makes here drops the payment, so it gains nothing either
+/// way; Chandra's copy keeps it and is tested in `popular_held_face_down_tests`.
 #[test]
 fn issue1622_a_copied_reckoners_bargain_gains_nothing_for_a_face_down_permanent() {
     for me in SEATS {
@@ -397,8 +399,9 @@ fn issue1622_a_returned_face_down_permanent_is_not_marked() {
     }
 }
 
-/// `card` is in the graveyard. Agatha's Soul Cauldron exiles it and lends its
-/// ability to `host`, which gets the +1/+1 counter from the Cauldron's trigger.
+/// Puts `card` into the graveyard. Agatha's Soul Cauldron exiles it from there and
+/// lends its ability to `host`, which gets the +1/+1 counter from the Cauldron's
+/// trigger.
 fn lend(state: &mut GameState, cauldron: ObjectId, card: ObjectId, host: ObjectId) {
     propose_and_commit(state, ProposedEvent::zone_change(card, Zone::Graveyard));
     advance_until_decision(state);

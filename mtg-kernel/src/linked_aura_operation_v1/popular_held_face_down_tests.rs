@@ -387,8 +387,8 @@ enum Route {
 /// Both seats, each question and each answer, in the running game and in an
 /// older save, with and without Chandra's trigger, which copies the spell. When
 /// the operation is over, the payment is marked on the spell or ability and in
-/// Chandra's snapshot. The Bargain gains no life. Neither does its copy, but that
-/// proves nothing: copies don't carry a payment yet (#1688).
+/// Chandra's snapshot. The Bargain gains no life. Neither does its copy, because
+/// the payment it carries is marked too.
 #[test]
 fn issue1622_a_question_after_a_payment_keeps_an_older_saves_form() {
     for player in SEATS {
@@ -522,19 +522,46 @@ fn issue1622_a_copy_that_waits_behind_the_legend_rule_is_marked() {
 
 /// The original is countered before Chandra's trigger resolves. The copy is made
 /// from her snapshot, which must be a valid one on its own, and draws two cards.
-/// It gains no life, live and loaded. It wouldn't for a face-up creature either
-/// until copies carry a payment (#1688).
+/// It carries the payment, live and loaded: it gains no life for a creature that
+/// was face down, and the printed mana value for the same creature face up.
 #[test]
 fn issue1622_the_copy_of_a_countered_original_gains_nothing() {
-    for player in SEATS {
+    let printed = CARD_DEFS[usize::from(id("Nantuko Vigilante"))].mana_value;
+    assert!(printed > 0);
+    for (player, face_down) in SEATS
+        .into_iter()
+        .flat_map(|seat| [(seat, true), (seat, false)])
+    {
         let other = player.opponent();
-        let mut paid = payment(player, Play::Bargain, &BOTH, true);
-        let counterspell = put(&mut paid.ready, other, "Counterspell", Zone::Hand);
-        float(&mut paid.ready, other, &[(ManaColor::U, 2)]);
-        let mut game = paid.ready;
+        let (mut game, vigilante) = if face_down {
+            let paid = payment(player, Play::Bargain, &BOTH, true);
+            (paid.ready, paid.vigilante)
+        } else {
+            // The same choices as in `payment`, with the creature cast face up.
+            let mut game = world(player);
+            let mana = [(ManaColor::G, 1), (ManaColor::C, 3)];
+            let name = "Nantuko Vigilante";
+            let vigilante = cast(&mut game, player, name, &mana, CastMode::Normal, None);
+            assert!(game.objects.get(vigilante).v4.face_down_v1.is_none());
+            for name in BOTH {
+                put(&mut game, other, name, Zone::Battlefield);
+            }
+            chandra(&mut game, player);
+            put(&mut game, player, "Llanowar Elves", Zone::Battlefield);
+            float(&mut game, player, &[(ManaColor::B, 1), (ManaColor::C, 1)]);
+            let spell = put(&mut game, player, BARGAIN, Zone::Hand);
+            act(&mut game, Action::CastSpell(spell));
+            let _ = advance_until_decision(&mut game);
+            act(&mut game, Action::ChooseCostTarget(vigilante));
+            (game, vigilante)
+        };
+        let gained = if face_down { 0 } else { i32::from(printed) };
+        let counterspell = put(&mut game, other, "Counterspell", Zone::Hand);
+        float(&mut game, other, &[(ManaColor::U, 2)]);
         let _ = advance_until_decision(&mut game);
-        let item = paid_item(&game, paid.vigilante);
-        check_marked(&game, item, 1, "before the counterspell");
+        let item = paid_item(&game, vigilante);
+        // The original and Chandra's snapshot of it.
+        assert_eq!(state_marks(&game, item), [face_down; 2], "{player:?}");
         let bargain = game
             .stack
             .iter()
@@ -561,14 +588,15 @@ fn issue1622_the_copy_of_a_countered_original_gains_nothing() {
             settle(&mut game);
             assert_eq!(game.objects.get(bargain).zone, Zone::Exile);
             let after = (life(&game, player), game.players[player.index()].hand.len());
-            assert_eq!(after, (before.0, before.1 + 2), "{player:?}");
+            let expected = (before.0 + gained, before.1 + 2);
+            assert_eq!(after, expected, "{player:?}, face down: {face_down}");
         }
     }
 }
 
 /// The opponent's own Reckoner's Bargain and Chandra's copy of it wait already,
-/// paid with a face-up creature. Both records stay as they are, and the spell
-/// counts the printed mana value. Its copy counts none yet (#1688).
+/// paid with a face-up creature. Both records stay as they are. The spell and its
+/// copy count the same payment (707.10), so each gains the printed mana value.
 #[test]
 fn issue1622_another_spell_and_its_waiting_copy_stay_as_they_are() {
     for player in SEATS {
@@ -612,7 +640,8 @@ fn issue1622_another_spell_and_its_waiting_copy_stay_as_they_are() {
         let before = SEATS.map(|seat| life(&game, seat));
         settle(&mut game);
         let gained = |seat: PlayerId| life(&game, seat) - before[seat.index()];
-        assert_eq!(gained(other), i32::from(printed), "{player:?}");
+        // Once for the spell and once for Chandra's copy.
+        assert_eq!(gained(other), 2 * i32::from(printed), "{player:?}");
         assert_eq!(gained(player), 0, "{player:?}");
     }
 }
@@ -693,9 +722,9 @@ fn issue1622_the_step_limit_leaves_no_mark_and_nothing_held() {
 }
 
 /// A face-down Head of the Hunt makes the driver run the payment as such an
-/// operation, although nobody may see it. Another face-down card doesn't. Both
-/// games end the same way at every step limit, and otherwise in the same world
-/// but for that card.
+/// operation. Its controller may look at it, the other player may not (708.5).
+/// Another face-down card doesn't start one. Both games end the same way at every
+/// step limit, and otherwise in the same world but for that card.
 #[test]
 fn issue1622_a_hidden_card_that_starts_an_operation_changes_nothing() {
     for player in SEATS {
