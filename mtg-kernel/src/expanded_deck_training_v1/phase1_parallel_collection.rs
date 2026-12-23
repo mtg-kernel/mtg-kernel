@@ -11,6 +11,15 @@ use std::sync::Mutex;
 use std::thread;
 use std::time::Instant;
 
+/// An answer to a question inside a payment plays the whole step again, so a
+/// game with the cards of `eternal-fixtures` can nest deeper than any other.
+/// An overflow would end the whole process.
+const COLLECTOR_STACK_BYTES: usize = if cfg!(feature = "eternal-fixtures") {
+    64 * 1024 * 1024
+} else {
+    8 * 1024 * 1024
+};
+
 pub(crate) fn validate_collection_workers_v1(workers: usize) -> Result<(), String> {
     ensure(
         (1..=1024).contains(&workers),
@@ -90,7 +99,7 @@ where
             let on_idle = &on_idle;
             let spawned = thread::Builder::new()
                 .name(format!("expanded-collector-{worker}"))
-                .stack_size(8 * 1024 * 1024)
+                .stack_size(COLLECTOR_STACK_BYTES)
                 .spawn_scoped(scope, move || {
                     // Policy forwards on this thread may use the exact GPU
                     // service when the run installed one (same bits).

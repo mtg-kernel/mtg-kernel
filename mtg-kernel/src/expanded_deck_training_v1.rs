@@ -4474,6 +4474,11 @@ fn collect_episode_hooked_with_options_v1(
                             match selection {
                                 Ok(selected) => selected,
                                 Err(refusal @ SelectionErrorV1::Encoding { .. }) => {
+                                    #[cfg(feature = "eternal-fixtures")]
+                                    if let Some(leaving) = &leaving {
+                                        // Before the record, which reads the whole menu.
+                                        leaving.game_over(false);
+                                    }
                                     return Err(CollectEpisodeErrorV1::EncoderRefusal(Box::new(
                                         encoder_refusal_record_v1(
                                             &session,
@@ -4613,6 +4618,9 @@ fn encoder_refusal_record_v1(
     submitted_actions: u64,
     last_action: Option<(Option<u16>, u8)>,
 ) -> encoder_refusal_voids_v1::EncoderRefusalV1 {
+    #[cfg(test)]
+    encoder_refusal_voids_v1::RECORDED_FOR_TEST_V1
+        .with(|recorded| recorded.set(recorded.get() + 1));
     let kind = refusal
         .encoder_refusal_kind()
         .unwrap_or_default()
