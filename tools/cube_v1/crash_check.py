@@ -102,6 +102,7 @@ def save(path, data):
     part.write_bytes(data)
     sync()
     part.rename(path)
+    sync()  # A power failure cannot take back what is printed after this.
 
 
 def append(path, row):
@@ -204,14 +205,14 @@ def receipts(folder, purpose):
 
 
 def check_others(folder, number, judged):
-    """Refuses while another round is open, and everything more after an end that only the owner can judge."""
+    """Refuses while another round is open, and everything more after the last round."""
     for other in range(1, 11):
         place = folder / f"round-{other}"
         if other != number and os.path.lexists(place):
             c.check(os.path.lexists(place / f"RECEIPT-{other}.json"), "open", f"{place.name} is not judged yet")
     for other, receipt in judged.items():
-        # Round 9 or 10 ended before all its games were played, or round 10 failed.
-        over = (other > 8 and receipt["due"]) or (other == 10 and receipt["result"] == "failed")
+        # Repairs and round 10 can follow only on a round 9 that failed and was played to its end.
+        over = other == 10 or (other == 9 and (receipt["result"] == "passed" or receipt["due"]))
         c.check(not over, "owner", f"after this end of round {other} only the owner can decide what is played")
 
 
@@ -241,9 +242,11 @@ def prepare(folder, plan_path):
         c.check(9 in judged and judged[9]["result"] == "failed", "mismatch", "round 9 did not fail")
         for key in ("source_commit", "executable_sha256"):
             c.check(plan[key] != judged[9][key], "mismatch", f"round 9 had the same {key}")
-    failed = [f"r{other}-{name}" for other, receipt in judged.items() for name in receipt["failed"]]
+    failed = {f"r{other}-{name}": receipt for other, receipt in judged.items() for name in receipt["failed"]}
     for name in c.array(plan["again"]):
         c.check(name in failed, "mismatch", f"{name} did not fail in another round")
+        _, old = read_round(folder, failed[name]["round"], failed[name]["round_sha256"])
+        c.check(plan["rehearsal"] == old["rehearsal"], "mismatch", f"{name} had other sizes")
     out = folder / f"round-{number}"
     c.check(not os.path.lexists(out), "file_set", f"{out.name} exists")
     with tempfile.TemporaryDirectory(dir=folder, prefix=".") as parent:
@@ -252,6 +255,7 @@ def prepare(folder, plan_path):
         sha256 = write_round(stage, plan, plan_path.parent)
         sync()
         stage.rename(out)
+        sync()
     return sha256
 
 
@@ -493,12 +497,12 @@ class Watch:
 
     def go_on(self):
         """A game began or ended. Nothing else sets the clock of the standstill back."""
-        self.check_time()
-        self.last = time.monotonic()
-
-    def check_time(self):
-        """Whether one of the two time limits is over. Then the run has failed, whatever else ends it."""
         now = time.monotonic()
+        self.check_time(now)
+        self.last = now
+
+    def check_time(self, now):
+        """Whether one of the two time limits is over. Then the run has failed, whatever else ends it."""
         for code, since, limit, detail in (
             ("standstill", self.last, STANDSTILL, "no game began or ended for too long"),
             ("too_long", self.started, LONGEST, "the run did not end in time"),
@@ -525,14 +529,14 @@ class Watch:
                     *lines, key.data[0] = (key.data[0] + data).split(b"\n")
                     for line in lines:
                         key.data[1](line)
-                if self.check_time():
+                if self.check_time(time.monotonic()):
                     for process in processes:
                         process.kill()
                 elif program.poll() is None:
                     self.stopped |= os.path.lexists(stop)
                     if self.stopped or self.log_error:
                         program.kill()
-        self.check_time()  # They can have ended since the last look.
+        self.check_time(time.monotonic())  # They can have ended since the last look.
 
 
 def die_with_parent():
@@ -558,6 +562,7 @@ def verify(own, run, permit):
     c.check((checks["pool_sha256"], checks["decks_sha256"], checks["games"], checks["difference"])
             == (permit["pool"]["sha256"], permit["decks"]["sha256"], run["count"], None),
             "digest", "start_checks.json")
+    c.check(c.digest(c.encode(checks["pool"])) == permit["pool"]["sha256"], "digest", "the pool in start_checks.json")
     c.keys(timing, "elapsed_ns games workers", "timing")
     c.check((timing["games"], timing["workers"]) == (run["count"], run["workers"]), "count", "timing.json")
 
@@ -755,18 +760,24 @@ def forbid_dumps():
 
 
 @contextlib.contextmanager
+def lock(folder):
+    """Keeps every other command for this folder out. Not on Windows, where no game is played."""
+    with (folder / "LOCK").open("ab") as file:
+        if os.name == "posix":
+            import fcntl
+            try:
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                raise c.Refusal("lock", "another run is going on") from None
+        yield
+
+
 def open_round(folder, number, sha256):
-    """The folder and the file of a round that is not judged yet, for one process at a time."""
+    """The folder and the file of a round that is not judged yet."""
     c.check((sys.platform, platform.machine()) == ("linux", "x86_64"), "mismatch", "only Linux on x86-64 runs it")
-    import fcntl
-    with (folder / "LOCK").open("ab") as lock:
-        try:
-            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            raise c.Refusal("lock", "another run is going on") from None
-        place, round_ = read_round(folder, number, sha256)
-        c.check(not os.path.lexists(place / f"RECEIPT-{number}.json"), "file_set", "the round is judged already")
-        yield place, round_
+    place, round_ = read_round(folder, number, sha256)
+    c.check(not os.path.lexists(place / f"RECEIPT-{number}.json"), "file_set", "the round is judged already")
+    return place, round_
 
 
 def run_round(folder, place, round_, binary, cause):
@@ -906,10 +917,11 @@ def main(arguments=None):
             check_worker(options.permit, options.sha256, sys.stdin.buffer, say)
             return 0
         folder = options.folder.absolute()
-        if options.command == "prepare":
-            print(f"SHA256 {prepare(folder, options.plan)}")
-            return 0
-        with open_round(folder, options.round, options.sha256) as (place, round_):
+        with lock(folder):
+            if options.command == "prepare":
+                print(f"SHA256 {prepare(folder, options.plan)}")
+                return 0
+            place, round_ = open_round(folder, options.round, options.sha256)
             if options.command == "judge":
                 return judge(folder, place, round_, options.sha256, options.unfinished)
             cause = options.cause or (options.unclear and (options.unclear, None))

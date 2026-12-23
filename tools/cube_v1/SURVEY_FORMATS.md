@@ -299,11 +299,11 @@ A `crash_check` plays games on the real card list before a survey, only to find 
 
 The script also reads all that the program prints, because in test builds the engine's own lines can name cards. The log keeps only the place of a panic, the message of an abort, the program's last line, and what the test harness prints before and after the test. The harness's line `test ... ok` is left out. It looks different if the engine printed something during a game, so it would show that a game stopped. Before the first game the script switches memory dumps off, and a small test crash shows that none is left. If the script ends, the program ends with it.
 
-**What the script is built for:** errors of the program, and one event from outside at a time. Such an event is a STOP, a restart, a power failure, a full disk or a signal. The files of a round come from `prepare`, and only the script writes into the round's folder. Two independent events in the same moment are outside of this, and so are files that somebody changed by hand and recorded anew. One thing can still be lost: an error that the script was just finding when the power failed. The repeat plays the same games again. Before a run is played again, a person names the cause why its start did not finish, and the receipt shows it.
+**What the script is built for:** errors of the program, and one event from outside at a time. Such an event is a STOP, a restart, a power failure, a full disk or a signal. The files of a round come from `prepare`, and only the script writes into the round's folder. Two independent events in the same moment are outside of this, and so are files that somebody changed by hand and recorded anew. One thing can still be lost: what the script had not written down yet when it or the machine was ended. An error that is written down counts, whatever ended the start. The script works nothing out later from the files that such a start left, because the repeat plays the same games and has to pass every check. Before a run is played again, a person names the cause why its start did not finish, and the receipt shows it.
 
 **A round** has one deal for the comparison: 500 games, played as a `screen` with 1 worker and again with the round's worker count. Both must give the same digests, and the script compares them while the second run goes on. Then come the main deals of 2,500 games, each played once as a `final`. Let `B` be the first number of the crash check (section 3). In round `r` the comparison starts at `B + (r - 1) * 2^18`. The first main deal starts 2^17 numbers later, and each further one right after the one before it. The script starts at most 90,000 games in the rounds 1 to 8 together, at most 110,000 in round 9, and at most 110,000 in round 10. Every start counts in full, whatever became of it. A row of `PLAYS.jsonl` that nobody can read counts as 2,500 games.
 
-Only one round is open at a time: while a round has no receipt, the script prepares and plays no other round in the same folder. If round 10 failed, or if round 9 or 10 was judged before all its runs were over, the script prepares and plays nothing more of this purpose.
+Only one round is open at a time: while a round has no receipt, the script prepares and plays no other round in the same folder. Once round 10 is judged, the script prepares and plays nothing more of this purpose, whatever the result is. The same goes for round 9 if it passed, or if it was judged before all its runs were over. After a round 9 that failed and was played to its end, rounds from 1 to 8 and round 10 can still follow.
 
 **The plan** of a round is written by hand, in any JSON layout. Schema `cube_survey_crash_plan/v1`:
 
@@ -314,7 +314,7 @@ Only one round is open at a time: while a round has no receipt, the script prepa
 | `machine` | The computer's name, as Python's `platform.node()` gives it |
 | `workers` | 2 to 64 |
 | `mains` | The number of new main deals. Together with `again` 1 to 16 in the rounds 1 to 8, and exactly 38 in the rounds 9 and 10 |
-| `again` | The names of deals that failed in another round, each with the number of its first round in front, such as `r1-main-00`. They keep their numbers. Empty in the rounds 9 and 10 |
+| `again` | The names of deals that failed in another round, each with the number of its first round in front, such as `r1-main-00`. They keep their numbers, so `rehearsal` has to be the same as in that round. Empty in the rounds 9 and 10 |
 | `source_commit`, `executable_sha256`, `policy` | As in a permit, and never null |
 | `inputs` | File references for `cube_list`, `gaps`, `removals`, `card_ids` and `reference_card_ids`. The last may be null. A path is relative to the plan's folder, or absolute |
 | `approvals` | The three rows that only a crash check has (section 2.5). A rehearsal may have others or none |
@@ -328,8 +328,8 @@ For a `crash_check` the script knows the digests of the approvals, of `approval_
 | File | Content |
 |---|---|
 | `PLAYS.jsonl` | One row for each start, written right before its folder: `{purpose, round, run, games, permit_sha256, utc}`. A run must have as many folders as rows. If only the newest folder is missing, the next `run` makes it, and that start broke off |
-| `STOP` | Made by a person. The running program is ended at once, and nothing starts while the file is there |
-| `LOCK` | Keeps out a second script |
+| `STOP` | Made by a person. The script looks for this file about ten times a second, and ends the program as soon as it finds it. Nothing new starts while the file is there |
+| `LOCK` | `prepare`, `run` and `judge` hold it while they work, so a second command is refused |
 | `round-N/ROUND-N.json`, schema `cube_survey_crash_round/v1` | All that is fixed before the first game: from the plan `purpose`, `round`, `machine`, `workers`, `mains`, `again`, `source_commit`, `executable_sha256`, `approvals` and `rehearsal`, then `rules_sha256`, and `runs` with the numbers of each run and the digests of its deal and permit. The numbers follow from the plan's values. The script works them out again each time and refuses the file if they differ, or if a run does not fit its permit |
 | `round-N/RUN.permit.json` | A permit. The files that it names are in the same folder |
 | `round-N/RUN/` | The newest start of a run. Older ones are renamed `RUN.1`, `RUN.2` and so on |

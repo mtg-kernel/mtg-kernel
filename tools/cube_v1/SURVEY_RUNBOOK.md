@@ -126,11 +126,15 @@ The order of steps from the deal file to the verdict. [SURVEY_FORMATS.md](SURVEY
 | `error` | Nothing. The round has failed, but its other runs are still played, to find more errors |
 | `waits for its cause` | The run did not finish. Find out what ended the program. If it was something outside, such as a STOP, a power failure or a full disk, call `run` again with `--cause RUN "WHAT IT WAS"`. The run then starts again from its beginning. If nobody knows, use `--unclear RUN`, and it counts as an error |
 | `waits for the end of the STOP` | The file `STOP` is in `$C`. Remove it when its reason is over, and call `run` again |
-| `broken off` and a reason | The script itself could not go on, for example because the disk is full. Remove the reason and call `run` again. It then prints `error` or `waits for its cause` |
+| `broken off` and a reason | The script itself could not go on, for example because the disk is full. Remove the reason and call `run` again. It then prints `error` or `waits for its cause`, or it starts the run if no start had been counted yet |
 
-**To stop a round,** make a file with the name `STOP` in `$C`. The running program ends at once, and its run then waits for its cause like any other.
+**To stop a round,** make a file with the name `STOP` in `$C`. The script looks for this file about ten times a second, and ends the program as soon as it finds it. The run then waits for its cause like any other. Nothing new starts while the file is there.
 
-If a round cannot go on, `judge` with `--unfinished` closes it as it is. No other round is prepared or played before that. If it was round 9 or 10, or if round 10 failed, nothing more of its purpose is prepared or played at all, and the owner has to decide. No command repeats a run that finished. The only files that a command deletes are the digests of a start that did not finish, and the empty file `clean` at the first error.
+If a round cannot go on, `judge` with `--unfinished` closes it as it is. No other round is prepared or played before that. After a break, such as a power failure, call `run` once before `judge`, also before `judge --unfinished`. It closes what was left open, and with a `STOP` in `$C` it starts nothing.
+
+Nothing more of a purpose is prepared or played after its round 10, or after a round 9 that passed or was judged before all its runs were over. Then only the owner can decide on more games. After a round 9 that failed and was played to its end, a repair and round 10 can follow.
+
+No command repeats a run that finished. The only files that a command deletes are the digests of a start that did not finish, and the empty file `clean` at the first error.
 
 **An error:** `errors.jsonl` in the folder of the run says what was found. If there is no such file, or if a row is cut off, the script could not write it down. Open it only to repair the error. No row, number or deck of a real round goes into an issue, a test or a pull request.
 
