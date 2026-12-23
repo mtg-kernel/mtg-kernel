@@ -2225,7 +2225,7 @@ fn no_game_starts_after_a_refusal(label: &str, first_seed: u64, recorded: usize)
             Moment::Start(2) => {
                 // Before that, slot 2 could start rightly.
                 wait_until("slot 0's last game is over", || over.load(Ordering::SeqCst));
-                drop(tell.send(()));
+                let _ = tell.send(());
             }
             _ => {}
         });
