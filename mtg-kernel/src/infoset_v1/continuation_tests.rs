@@ -4003,9 +4003,10 @@ mod row_hashes {
     }
 
     /// Arcane Denial's history row names the original of the copy too. That
-    /// card was back in the hand when the row was written.
+    /// card was back in the hand when the row was written. If the second card is
+    /// cast before that, the two games still differ (#1860).
     #[test]
-    fn issue1691_a_waiting_denial_on_a_storm_copy_does_not_say_which_card_was_cast() {
+    fn issue1691_a_waiting_denial_on_a_storm_copy_does_not_say_which_card_was_cast_later() {
         for me in [PlayerId::P0, PlayerId::P1] {
             let games = [0, 1].map(|which| denied_storm_copy(me, which));
             check_same_refusal(games, me, &format!("{me:?}"), in_a_hidden_row);
@@ -4083,9 +4084,10 @@ mod row_hashes {
     }
 
     /// Remand returned the Bolt before the row was written. Then the opponent
-    /// casts the other Bolt (0) or the returned one (1).
+    /// casts the other Bolt (0) or the returned one (1). If they do so before the
+    /// row is written, the two games still differ (#1860).
     #[test]
-    fn issue1691_a_stolen_denial_does_not_say_which_card_was_cast() {
+    fn issue1691_a_stolen_denial_does_not_say_which_card_was_cast_later() {
         for me in [PlayerId::P0, PlayerId::P1] {
             let games = [0, 1].map(|which| {
                 let (mut state, lists, first) = stolen_denial(me, "Remand", false);
@@ -4102,7 +4104,8 @@ mod row_hashes {
 
     /// The row keeps what the viewer followed: a countered Bolt, a countered
     /// copy and its countered original, and a Bolt that is back in the viewer's
-    /// own hand.
+    /// own hand. The copy itself would stay in the row without the link. The
+    /// Bolts need it.
     #[test]
     fn issue1691_a_stolen_denial_whose_target_left_before_plays_on() {
         for me in [PlayerId::P0, PlayerId::P1] {
