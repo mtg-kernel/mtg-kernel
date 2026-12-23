@@ -21112,7 +21112,7 @@ fn tapped_land_bindings(state: &GameState) -> Vec<EffectObjectBinding> {
         .filter_map(|(object, live)| {
             (live.zone == Zone::Battlefield
                 && live.tapped
-                && crate::card_def::CARD_DEFS[live.card_def as usize].has_type(CardType::Land))
+                && crate::engine::object_has_type(state, object, CardType::Land))
             .then_some(EffectObjectBinding {
                 object,
                 expected_zone: Zone::Battlefield,
