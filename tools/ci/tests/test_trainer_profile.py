@@ -182,6 +182,12 @@ class CardTests(Case):
         self.assertEqual(sum(len(half["cards"]) for half in halves.values()) + len(data["cannot_play_yet"]), 540)
         self.assertEqual([half["first_number"] for half in halves.values()], [2026122400001, 2026122500001])
 
+    def test_no_card_is_on_the_real_cube_list(self):
+        real = tool.read_json(tool.HERE.parents[1] / "data/cube_v1/mtgo_vintage_cube_20261007.json")["cards"]
+        data = tool.read_json(tool.HERE / "cards.json")
+        for half in ("recording", "timing"):
+            self.assertFalse({card["name"] for card in real} & set(data[half]["cards"]), half)
+
     def test_a_bad_card_file_is_refused(self):
         def data(**change):
             return {"cannot_play_yet": {"B": "reason"}, "recording": {"first_number": 1, "cards": ["A", "B"]},
