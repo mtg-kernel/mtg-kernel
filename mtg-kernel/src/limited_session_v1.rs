@@ -2104,6 +2104,244 @@ mod tests {
         }
     }
 
+    /// Reckoner's Bargain sacrifices Gurmag Angler, and Sanctifier en-Vec and
+    /// Dauthi Voidwalker both want to exile it. The public session asks for the
+    /// order in the middle of the payment, when the spell has no receipt yet. Both
+    /// players can see that position, in the running game and in the loaded one,
+    /// and each answer goes on to the end of the spell.
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[test]
+    fn issue1837_popular_session_asks_in_the_middle_of_a_payment() {
+        use crate::engine::{advance_until_decision, step, Action};
+        use crate::event::popular_exile_v1::PublicOutcomeV1;
+        use crate::ids::{ObjectId, PlayerId};
+        use crate::mana::ManaColor;
+        use crate::policy_observation_v6::tests::{put, ready_state_for};
+        use crate::policy_surface_v5::PolicySurfaceV5;
+        use crate::rl::{ActionSemanticV1, ObservationV5, PlayerSeatV1};
+        use crate::state::{GameState, Zone};
+
+        const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+
+        fn reload(state: &GameState) -> GameState {
+            let mut loaded: GameState =
+                serde_json::from_str(&serde_json::to_string(state).unwrap()).unwrap();
+            // The saved game leaves these two out.
+            loaded.observation_journal = state.observation_journal.clone();
+            loaded.reveal_meaning_v3 = state.reveal_meaning_v3.clone();
+            loaded
+        }
+
+        /// What each player sees at the open question.
+        fn views(state: &GameState) -> [ObservationV5; 2] {
+            let mut state = state.clone();
+            let mut surface = PolicySurfaceV5::new_with_engine_priority_v1();
+            surface.next_decision(&mut state).unwrap();
+            SEATS.map(|viewer| {
+                crate::rl::observe_policy_v5(&state, &surface, viewer, 0, 0, 0, 1)
+                    .unwrap_or_else(|error| panic!("{viewer:?}: {}", error.0))
+            })
+        }
+
+        fn install(server: &mut LimitedJsonlServerV1, state: GameState) {
+            server
+                .active
+                .as_mut()
+                .unwrap()
+                .install_fixture_state_preserving_limits_for_test(
+                    state,
+                    PriorityModeV1::EngineWindowsV1,
+                );
+        }
+
+        fn current(server: &LimitedJsonlServerV1) -> RlSessionDecisionV1 {
+            match server.active.as_ref().unwrap().current_response() {
+                RlSessionResponseV1::Decision(decision) => decision,
+                other => panic!("expected a public decision, got {other:?}"),
+            }
+        }
+
+        fn submit(
+            server: &mut LimitedJsonlServerV1,
+            matches: impl Fn(&ActionSemanticV1) -> bool,
+        ) -> RlSessionDecisionV1 {
+            let before = current(server);
+            let action = before
+                .legal_actions
+                .iter()
+                .find(|action| matches(&action.semantic))
+                .unwrap_or_else(|| panic!("unexpected actions {:?}", before.legal_actions));
+            let request = LimitedRequestV1::Step {
+                schema_version: LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+                request_id: format!("payment-{}", before.step),
+                episode_id: before.episode_id,
+                expected_step: before.step,
+                selected_index: action.selected_index,
+                selected_action_id: action.stable_id.clone(),
+            };
+            // A loaded game counts its steps from zero again.
+            server.last_exchange = None;
+            let reply: LimitedReplyV1 = serde_json::from_str(
+                &server.handle_line(&serde_json::to_string(&request).unwrap()),
+            )
+            .unwrap();
+            match reply.body {
+                LimitedReplyBodyV1::Decision { decision } => *decision,
+                other => panic!("expected a public decision, got {other:?}"),
+            }
+        }
+
+        fn answer(
+            server: &mut LimitedJsonlServerV1,
+            index: u16,
+            object: ObjectId,
+        ) -> RlSessionDecisionV1 {
+            submit(server, |action| {
+                matches!(action, ActionSemanticV1::ChooseEffectOption {
+                    source, option_index, option_count: 2, ..
+                } if *option_index == index && source.arena_id == object.0)
+            })
+        }
+
+        for player in SEATS {
+            let opponent = player.opponent();
+            let mut ready = ready_state_for(player);
+            crate::rl::enable_public_shroud_v1(&mut ready);
+            for _ in 0..3 {
+                put(&mut ready, player, "Island", Zone::Library);
+            }
+            let angler = put(&mut ready, player, "Gurmag Angler", Zone::Battlefield);
+            // A second creature, so the player has to choose.
+            put(&mut ready, player, "Llanowar Elves", Zone::Battlefield);
+            put(&mut ready, opponent, "Sanctifier en-Vec", Zone::Battlefield);
+            put(&mut ready, opponent, "Dauthi Voidwalker", Zone::Battlefield);
+            let bargain = put(&mut ready, player, "Reckoner's Bargain", Zone::Hand);
+            let pool = &mut ready.players[player.index()].mana_pool;
+            pool[ManaColor::B.pool_index()] = 1;
+            pool[ManaColor::C.pool_index()] = 1;
+
+            // The views first: without the repair they name the missing receipt.
+            let mut asked = ready.clone();
+            for action in [Action::CastSpell(bargain), Action::ChooseCostTarget(angler)] {
+                advance_until_decision(&mut asked);
+                step(&mut asked, action).unwrap();
+            }
+            advance_until_decision(&mut asked);
+            let seen = views(&asked);
+            assert_eq!(views(&reload(&asked)), seen, "{player:?}");
+            for (viewer, view) in SEATS.into_iter().zip(&seen) {
+                let what = format!("{player:?} seen by {viewer:?}");
+                let menu = view.projection.exile_order.as_ref();
+                assert_eq!(menu.is_some(), viewer == player, "{what}");
+                let [row] = view.projection.surface.stack.as_slice() else {
+                    panic!("{what}: {:?}", view.projection.surface.stack);
+                };
+                assert_eq!(row.source.arena_id, bargain.0, "{what}");
+                assert_eq!(row.controller, PlayerSeatV1::from(player), "{what}");
+                assert!(row.targets.is_empty(), "{what}");
+                assert!(row.paid_cost_refs.is_empty(), "{what}");
+            }
+
+            for index in [0u16, 1] {
+                let mut ends = Vec::new();
+                for loaded in [false, true] {
+                    let what = format!("{player:?} option {index}, loaded: {loaded}");
+                    let mut server = LimitedJsonlServerV1::new_with_public_shroud_v1();
+                    let reset = serde_json::json!({
+                        "request_type": "reset",
+                        "schema_version": LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+                        "request_id": "reset",
+                        "episode_id": 1837,
+                        "env_seed": 603,
+                        "max_physical_decisions": 4096,
+                        "max_policy_steps": 4096,
+                        "decks": [
+                            {"cards": [{"name": "Forest", "count": 40}]},
+                            {"cards": [{"name": "Forest", "count": 40}]}
+                        ]
+                    });
+                    let reply: LimitedReplyV1 =
+                        serde_json::from_str(&server.handle_line(&reset.to_string())).unwrap();
+                    assert!(matches!(reply.body, LimitedReplyBodyV1::Decision { .. }));
+
+                    install(&mut server, ready.clone());
+                    submit(
+                        &mut server,
+                        |action| matches!(action, ActionSemanticV1::CastSpell { source, .. } if source.arena_id == bargain.0),
+                    );
+                    let mut question = submit(
+                        &mut server,
+                        |action| matches!(action, ActionSemanticV1::ChooseCostTarget { candidate, .. } if candidate.arena_id == angler.0),
+                    );
+                    if loaded {
+                        let saved = reload(server.active.as_ref().unwrap().game_state());
+                        install(&mut server, saved);
+                        question = current(&server);
+                    }
+
+                    assert_eq!(question.acting_player, PlayerSeatV1::from(player), "{what}");
+                    let projection = &question.observation.projection;
+                    assert_eq!(
+                        projection.surface.stack,
+                        seen[player.index()].projection.surface.stack,
+                        "{what}"
+                    );
+                    let menu = projection.exile_order.as_ref().unwrap();
+                    assert_eq!((menu.player, menu.source), (player, angler), "{what}");
+                    assert_eq!(
+                        menu.outcomes,
+                        [
+                            PublicOutcomeV1::Exile,
+                            PublicOutcomeV1::ExileWithVoidCounter
+                        ],
+                        "{what}"
+                    );
+                    let options = question
+                        .legal_actions
+                        .iter()
+                        .map(|action| match &action.semantic {
+                            ActionSemanticV1::ChooseEffectOption {
+                                source,
+                                option_index,
+                                option_count: 2,
+                                ..
+                            } if source.arena_id == angler.0 => *option_index,
+                            other => panic!("{what}: {other:?}"),
+                        })
+                        .collect::<Vec<_>>();
+                    assert_eq!(options, [0, 1], "{what}");
+
+                    let paid = answer(&mut server, index, angler);
+                    assert_eq!(paid.acting_player, PlayerSeatV1::from(player), "{what}");
+                    assert!(paid.observation.projection.exile_order.is_none(), "{what}");
+                    let game = server.active.as_ref().unwrap().game_state();
+                    assert_eq!(game.objects.get(angler).zone, Zone::Exile, "{what}");
+                    assert_eq!(
+                        crate::eternal_e9b_v1::has_void_counter(game, angler),
+                        index == 1,
+                        "{what}"
+                    );
+
+                    // The Bargain is black too, so it asks again as it leaves the
+                    // stack.
+                    for _ in 0..2 {
+                        submit(&mut server, |action| {
+                            matches!(action, ActionSemanticV1::Pass { .. })
+                        });
+                    }
+                    answer(&mut server, 0, bargain);
+                    let game = server.active.as_ref().unwrap().game_state();
+                    assert!(game.stack.is_empty(), "{what}");
+                    // Two cards, and life equal to the Angler's mana value.
+                    assert_eq!(game.players[player.index()].hand.len(), 2, "{what}");
+                    assert_eq!(game.players[player.index()].life, 27, "{what}");
+                    ends.push(serde_json::to_string(game).unwrap());
+                }
+                assert_eq!(ends[0], ends[1], "{player:?} option {index}");
+            }
+        }
+    }
+
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn tear_asunder_with_only_enchantment_land_skips_kicker_in_limited_session() {
