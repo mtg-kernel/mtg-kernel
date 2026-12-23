@@ -37,25 +37,25 @@ const OLDER_SAVES: [OlderSave; 4] = [
     OlderSave {
         caster: PlayerId::P0,
         tapped: true,
-        sha256: "PENDING",
+        sha256: "e0f08fb1fa8f05fb6b3248dd82cde9c3c5f4f01001070d367e411a3bbc5cc365",
         bytes: include_bytes!("../fixtures/older_saves_v1/1492-tapped-p0.json"),
     },
     OlderSave {
         caster: PlayerId::P1,
         tapped: true,
-        sha256: "PENDING",
+        sha256: "9a2e9a2a9d60a4efa1d41a3d146d89ac1ea37fdcf849203a9e5c13f756c47d6c",
         bytes: include_bytes!("../fixtures/older_saves_v1/1492-tapped-p1.json"),
     },
     OlderSave {
         caster: PlayerId::P0,
         tapped: false,
-        sha256: "PENDING",
+        sha256: "1b003974cd1544106eac52a2147cd4a6c1dbd3bcaae14ffaf639c15516e8b8ea",
         bytes: include_bytes!("../fixtures/older_saves_v1/1492-untapped-p0.json"),
     },
     OlderSave {
         caster: PlayerId::P1,
         tapped: false,
-        sha256: "PENDING",
+        sha256: "56ad85bae79126f5ee5526e331bfa4a6dd71cf678e4de01f386a763f41109054",
         bytes: include_bytes!("../fixtures/older_saves_v1/1492-untapped-p1.json"),
     },
 ];
@@ -67,6 +67,21 @@ const AURA: &str = "Sheltered by Ghosts";
 const SPELL: &str = "Dispatch";
 const LETTER: &str = "L";
 const NAME: &str = "Lightning Bolt";
+/// How many letters the older version offered, in each save.
+const LETTERS: usize = 26;
+
+/// Where things are in the older saves, counted from zero. The step that ends
+/// at the question began with `BEFORE` rows in the history, so its first row
+/// is the tap. The row that opens the question is the last one.
+const BEFORE: usize = 11;
+const TAP: usize = BEFORE;
+const QUESTION: usize = 15;
+/// The creature is the fifth object.
+const CREATURE_AT: usize = 4;
+/// The place that says which row opened the question. In the present version's
+/// save of the tapped creature that is one row earlier.
+const QUESTION_PATH: &str =
+    "/engine/linked_aura_operation_v1/pending_meddling_mage_v1/operation_history_index";
 
 /// The refusals that a player's program gets to see.
 const NOT_AT_ITS_DECISION: &str =
@@ -237,6 +252,7 @@ fn letters(decision: Option<Decision>, caster: PlayerId) -> Vec<String> {
             ..
         }) => {
             assert_eq!(player, caster, "who names a card");
+            assert_eq!(options.len(), LETTERS, "{options:?}");
             assert!(options.iter().any(|option| option == LETTER), "{options:?}");
             options
         }
@@ -315,26 +331,36 @@ fn pending(game: &Value) -> &Value {
     &game["engine"]["linked_aura_operation_v1"]["pending_meddling_mage_v1"]
 }
 
-/// Every place where the two saves differ, with both values. Where only one
-/// of them has something, the other value is `null`.
-fn differences(path: &str, one: &Value, other: &Value, found: &mut Vec<(String, Value, Value)>) {
+/// A place in two saves, with the value of each. `None` means that a save
+/// doesn't have the place at all, which isn't the same as `null`.
+type Difference = (String, Option<Value>, Option<Value>);
+
+/// Every place where the two saves differ.
+fn differences(one: &Value, other: &Value) -> Vec<Difference> {
+    let mut found = Vec::new();
+    compare("", Some(one), Some(other), &mut found);
+    found
+}
+
+fn compare(path: &str, one: Option<&Value>, other: Option<&Value>, found: &mut Vec<Difference>) {
     match (one, other) {
-        (Value::Object(one), Value::Object(other)) => {
+        (Some(Value::Object(one)), Some(Value::Object(other))) => {
             let keys: BTreeSet<&String> = one.keys().chain(other.keys()).collect();
             for key in keys {
-                let value = |object: &serde_json::Map<String, Value>| {
-                    object.get(key).cloned().unwrap_or(Value::Null)
-                };
-                let path = format!("{path}/{key}");
-                differences(&path, &value(one), &value(other), found);
+                compare(
+                    &format!("{path}/{key}"),
+                    one.get(key),
+                    other.get(key),
+                    found,
+                );
             }
         }
-        (Value::Array(one), Value::Array(other)) if one.len() == other.len() => {
+        (Some(Value::Array(one)), Some(Value::Array(other))) if one.len() == other.len() => {
             for (at, (one, other)) in one.iter().zip(other).enumerate() {
-                differences(&format!("{path}/{at}"), one, other, found);
+                compare(&format!("{path}/{at}"), Some(one), Some(other), found);
             }
         }
-        _ if one != other => found.push((path.to_string(), one.clone(), other.clone())),
+        _ if one != other => found.push((path.to_string(), one.cloned(), other.cloned())),
         _ => {}
     }
 }
@@ -347,38 +373,39 @@ fn issue1492_the_older_saves_are_the_recorded_files() {
         let digest = format!("{:x}", Sha256::digest(older.bytes));
         assert_eq!(digest, older.sha256, "tapped {}", older.tapped);
         let saved = json_of(older.bytes);
+        let engine = &saved["engine"];
+        assert_eq!(engine.get("halted"), Some(&Value::Null));
         let question = pending(&saved);
         assert_eq!(question["operation"], json!("Advance"));
         assert_eq!(question["answers"], json!([]), "nothing answered yet");
-        assert_eq!(saved["engine"]["halted"], Value::Null);
+        assert_eq!(question["operation_history_index"], json!(QUESTION));
+
+        // The step began with this creature and these rows. Then all four
+        // saves record one tap of it, and the question is the last row.
+        let start = &question["original"];
+        let creature = &start["objects"]["items"][CREATURE_AT];
+        assert_eq!(creature["card_def"], json!(id(CREATURE)));
+        assert_eq!(creature["tapped"], json!(older.tapped));
+        let rows = history(&saved);
+        assert_eq!(*history(start), rows[..BEFORE]);
+        assert_eq!(rows[TAP], json!({ "Tap": { "object": CREATURE_AT } }));
+        assert_eq!(rows.len(), QUESTION + 1);
+        assert!(rows[QUESTION].get("MeddlingMageEntryV1").is_some());
     }
 }
 
-/// The rule that changed is all that separates the versions here: without the
-/// older version's second tap the saves are the same, apart from the places
-/// in the history that lie behind it.
+/// The rule that changed is all that separates the versions here. Without the
+/// older version's second tap the saves are the same, except that the question
+/// is one row earlier in the history.
 #[test]
 fn issue1492_an_older_save_differs_by_the_tap_of_a_tapped_creature() {
     for older in older_saves(true) {
         let old = json_of(older.bytes);
         let new = json_of(&save(&play(true, older.caster)));
-        let start = &pending(&old)["original"];
-        assert_eq!(*start, pending(&new)["original"], "the step starts alike");
-
-        let mut same = history(&old).iter().zip(history(&new));
-        let tap = same
-            .position(|(old, new)| old != new)
-            .expect("the histories differ");
-        assert!(tap >= history(start).len(), "the tap belongs to the step");
-        let objects = start["objects"]["items"].as_array().expect("the objects");
-        let creature = objects
-            .iter()
-            .position(|object| object["card_def"] == json!(id(CREATURE)))
-            .expect(CREATURE);
-        assert_eq!(objects[creature]["tapped"], json!(true));
+        assert_eq!(history(&old)[..TAP], history(&new)[..TAP]);
         assert_eq!(
-            history(&old)[tap],
-            json!({ "Tap": { "object": creature } }),
+            history(&old)[TAP],
+            json!({ "Tap": { "object": CREATURE_AT } }),
             "the first difference"
         );
 
@@ -386,17 +413,15 @@ fn issue1492_an_older_save_differs_by_the_tap_of_a_tapped_creature() {
         without["engine"]["event_history"]
             .as_array_mut()
             .unwrap()
-            .remove(tap);
-        assert_eq!(history(&without).len(), history(&new).len());
-        let mut found = Vec::new();
-        differences("", &without, &new, &mut found);
-        for (path, old, new) in found {
-            let places = old.as_u64().zip(new.as_u64());
-            assert!(
-                places.is_some_and(|(old, new)| new >= tap as u64 && old == new + 1),
-                "{path} is {old} in the older save and {new} now"
-            );
-        }
+            .remove(TAP);
+        assert_eq!(
+            differences(&without, &new),
+            [(
+                QUESTION_PATH.to_string(),
+                Some(json!(QUESTION)),
+                Some(json!(QUESTION - 1)),
+            )]
+        );
     }
 }
 
@@ -473,10 +498,9 @@ fn issue1492_the_refusals_name_no_card() {
 #[test]
 fn issue1492_an_older_save_of_an_untapped_creature_goes_on() {
     for older in older_saves(false) {
-        let mut found = Vec::new();
+        let old = json_of(older.bytes);
         let own = json_of(&save(&play(false, older.caster)));
-        differences("", &json_of(older.bytes), &own, &mut found);
-        assert!(found.is_empty(), "{found:?}");
+        assert!(old == own, "{:?}", differences(&old, &own));
         goes_on(|| load(older.bytes), older.caster);
     }
 }
