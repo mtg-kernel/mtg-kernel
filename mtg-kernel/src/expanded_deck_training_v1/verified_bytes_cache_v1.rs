@@ -444,6 +444,13 @@ impl VerifiedBytesCacheV1 {
         self.resident.load(Ordering::SeqCst)
     }
 
+    /// Whether resident reads are on or an admitted run will turn them on
+    /// (`enter_run_v1`).
+    pub(crate) fn resident_or_admitted_v1(&self) -> bool {
+        let runs = self.runs.lock().unwrap_or_else(PoisonError::into_inner);
+        runs.resident_pending > 0 || self.resident_v1()
+    }
+
     /// Whether a reader may take a resident shortcut now: resident reads are
     /// on and no strict-read guard is held (`strict_reads_v1`).
     pub(crate) fn serves_resident_v1(&self) -> bool {

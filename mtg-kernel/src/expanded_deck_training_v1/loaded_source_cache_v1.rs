@@ -48,10 +48,15 @@
 //! requested source, feature digests included, and an entry is kept only if
 //! the network it holds has the requested feature identity. The update's
 //! readback of a FlatV9 checkpoint it just published does no lookup.
-//! With resident reads on (`verified_bytes_cache_v1`) FlatV9 always loads in
-//! full and keeps no entry: a full read adds the file's bytes to those the
-//! process holds and a hit's check does not, so a hit would change which files
-//! later reads take from memory.
+//! With resident reads (`verified_bytes_cache_v1`), from the admission of the
+//! run that turns them on, FlatV9 always loads in full and keeps no entry: a
+//! full read adds the file's bytes to those the process holds and a hit's
+//! check does not, so a hit would change which files later reads take from
+//! memory. The training program runs once per process, so its resident runs
+//! read every file as they would without FlatV9 entries. A process that hit
+//! FlatV9 entries before such an admission may hold other files when the mode
+//! turns on. The mode allows that: it no longer notices a rewrite of the same
+//! length for any file the process has verified.
 //! Duplicates come from `FrozenPlayPolicyV1::duplicate_loaded_v1`, which only
 //! accepts a policy in its as-loaded state, and (for state-serving hits only)
 //! from cloning the train state.
@@ -203,11 +208,11 @@ pub(super) fn classify_converted_v1(
     ))
 }
 
-/// Whether `source` is a FlatV9 source in a process with resident reads on,
-/// which always loads in full (module docs). Strict-read guards do not
-/// matter: a full read adds its bytes under one as well.
+/// Whether `source` is a FlatV9 source in a process with resident reads on or
+/// about to turn on, which always loads in full (module docs). Strict-read
+/// guards do not matter: a full read adds its bytes under one as well.
 fn resident_flat_v9_v1(source: &ExpandedModelSourceV1) -> bool {
-    verified_bytes_cache_v1::global_v1().resident_v1()
+    verified_bytes_cache_v1::global_v1().resident_or_admitted_v1()
         && matches!(flat_v9_requested_v1(source), Ok(true))
 }
 

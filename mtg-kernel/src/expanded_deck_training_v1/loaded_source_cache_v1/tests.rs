@@ -1273,10 +1273,31 @@ fn resident_flat_v9_child_v1() {
     let (checkpoint, parameters) = resident_flat_v9_files_v1(&source);
     let cache = verified_bytes_cache_v1::global_v1();
     let held = |pin: &PinnedFileV1| cache.peek_held_v1(&pin.path, &pin.sha256).is_some();
-    cache.enable_resident_for_test_v1();
+    let flat_entries = || {
+        with_entries_v1(|entries| {
+            entries
+                .iter()
+                .filter(|entry| matches!(entry.kind, VerifiableSourceKindV1::FlatCheckpoint(_)))
+                .count()
+        })
+        .unwrap()
+    };
+    clear_for_test_v1();
+    load_expanded_inference_v1(&source).unwrap();
+    assert_eq!(flat_entries(), 1, "without resident reads the load is kept");
     clear_for_test_v1();
 
+    // A run may load its source between its admission and its acceptance,
+    // which turns resident reads on (`line_b_frozen_sha256_v1`).
+    let mut run = cache.enter_run_v1(true).unwrap();
     load_expanded_inference_v1(&source).unwrap();
+    assert!(!cache.resident_v1());
+    assert_eq!(flat_entries(), 0);
+    run.accept_v1();
+    assert!(cache.resident_v1());
+
+    load_expanded_inference_v1(&source).unwrap();
+    assert_eq!(flat_entries(), 0);
     assert!(held(&checkpoint) && !held(&parameters));
     let length = fs::metadata(&parameters.path).unwrap().len();
     fresh_initialization_source::read_actual_in_v1(cache, &parameters, length as usize).unwrap();

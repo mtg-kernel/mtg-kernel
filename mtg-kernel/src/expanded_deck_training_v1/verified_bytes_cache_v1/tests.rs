@@ -644,9 +644,11 @@ fn a_cache_serves_one_read_mode() {
 
     // Admitted and not accepted: the mode is still off, and a run without
     // resident reads is refused already.
+    assert!(!cache.resident_or_admitted_v1());
     let pending = cache.enter_run_v1(true).unwrap();
     let beside = cache.enter_run_v1(true).unwrap();
     assert!(!cache.resident_v1());
+    assert!(cache.resident_or_admitted_v1());
     let refused = cache.enter_run_v1(false).err().unwrap();
     assert!(refused.contains("needs its own process"), "{refused}");
     // Both rejected before acceptance: nothing turned on, rereads run again.
@@ -654,6 +656,7 @@ fn a_cache_serves_one_read_mode() {
     assert!(cache.enter_run_v1(false).is_err());
     drop(beside);
     assert!(!cache.resident_v1());
+    assert!(!cache.resident_or_admitted_v1());
     drop(cache.enter_run_v1(false).unwrap());
 
     // Accepted: on, for good.
@@ -661,6 +664,7 @@ fn a_cache_serves_one_read_mode() {
     assert!(!cache.resident_v1());
     resident.accept_v1();
     assert!(cache.resident_v1());
+    assert!(cache.resident_or_admitted_v1());
     resident.accept_v1();
     assert!(cache.enter_run_v1(false).is_err());
     drop(resident);
