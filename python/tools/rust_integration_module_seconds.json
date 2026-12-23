@@ -1,5 +1,5 @@
 {
- "note": "Median seconds per plan unit of eternal_integration on hosted Linux runners, eight parts each in runs 51015198766, 51028518101 and 51031953703 (2026-12-22). Time from each 'Running integration module' line to the next or the part's inventory line, rounded to the nearest second with a minimum of one. The two isolated tests are separate units. Modules without compiled tests retain one second.",
+ "note": "Median seconds per plan unit of eternal_integration on hosted Linux runners, eight parts each in runs 51015198766, 51028518101 and 51031953703 (2026-12-22). Time from each 'Running integration module' line to the next or the part's inventory line, rounded to the nearest second with a minimum of one. The two isolated tests are separate units. Modules without compiled tests retain one second. The rows of eternal_cub_sacrifice_mana_v1, eternal_full_pool_taps_v1 and eternal_paid_mana_room_v1 are upper limits instead: the seconds of all focused runs with their tests (51131247697, 51149124060 and 51150687776, 2026-12-22), added up and rounded up.",
  "eternal_integration": {
   "bonder_owned_draws_v1": 1,
   "card_semantics_e1_cube_v1": 1,
@@ -15,6 +15,7 @@
   "eternal_bo3_v1::playable_75_decks_play_best_of_three_with_random_sideboarding": 265,
   "eternal_catalog_v1": 36,
   "eternal_catalog_v1::playable_snapshot_decks_finish_and_replay_through_public_sessions": 118,
+  "eternal_cub_sacrifice_mana_v1": 64,
   "eternal_cube_c1a_v1": 16,
   "eternal_cube_c1b_v1": 17,
   "eternal_cube_c1c_v1": 10,
@@ -44,6 +45,7 @@
   "eternal_cube_c9b_v1": 19,
   "eternal_cube_c9c_v1": 30,
   "eternal_e9b_v1": 1,
+  "eternal_full_pool_taps_v1": 20,
   "eternal_kindred_v1": 1,
   "eternal_legacy_e2_v1": 1,
   "eternal_legacy_e3_v1": 1,
@@ -54,6 +56,7 @@
   "eternal_moon_payment_v1": 116,
   "eternal_opening_v1": 1,
   "eternal_outside_game_v1": 1,
+  "eternal_paid_mana_room_v1": 9,
   "eternal_pauper_e1_v1": 1,
   "eternal_pauper_e6a_v1": 1,
   "eternal_pauper_e6b_v1": 1,
