@@ -481,7 +481,7 @@ fn issue1827_an_older_save_plays_on_only_with_the_same_lands() {
                 }
                 let mut same = older_save(&state, &now);
                 assert_eq!(same, state);
-                untap(&mut same, if picked { &[b] } else { &[a, b] });
+                untap(&mut same, &[a, b][usize::from(picked)..]);
                 assert_eq!(tapped(&same, [a, b, c]), [false, false, true]);
 
                 let mut answered = older_save(&state, &then);
