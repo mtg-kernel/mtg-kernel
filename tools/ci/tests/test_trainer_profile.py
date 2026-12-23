@@ -35,8 +35,10 @@ class Case(unittest.TestCase):
 
 
 class BuildTests(Case):
-    def build(self, kind, target_cpu="x86-64-v3", profile=None, status=0, log="", more=()):
-        """Runs `build` with a made-up Cargo. Returns the call and the receipt."""
+    INSIDE = {name("loops", 1), name("hot", 2)}
+
+    def build(self, kind, target_cpu="x86-64-v3", profile=None, status=0, log="", more=(), comparison=None):
+        """Runs `build` with a made-up Cargo, whose trainer contains the functions in INSIDE."""
         calls = []
 
         def cargo(command, cwd, env, stdout, stderr):
@@ -48,11 +50,16 @@ class BuildTests(Case):
                     (release / ("examples" if option == "--example" else ".") / one).write_text(f"{one} {kind}")
             stdout.write(log.encode())
             return SimpleNamespace(returncode=status)
+        def functions_in(trainer):
+            self.assertEqual(trainer.read_text(), f"{tool.TRAINER} {kind}")
+            return self.INSIDE
         with patch.object(tool.subprocess, "run", cargo), patch.object(tool, "source_of", return_value=dict(SOURCE)), \
+                patch.object(tool, "functions_in", functions_in), \
                 patch.object(tool, "output_of", side_effect=lambda *command, **_: " ".join(map(str, command))), \
                 patch.dict(tool.os.environ, {"RUSTFLAGS": "-Cdebuginfo=2"}):
             output = self.folder / f"out-{kind}-{target_cpu}-{status}"
-            receipt = tool.build(kind, target_cpu, profile, more, self.folder, self.folder / f"target-{output.name}", output)
+            receipt = tool.build(kind, target_cpu, profile, comparison, more, self.folder,
+                                 self.folder / f"target-{output.name}", output)
         (call,) = calls
         return call, receipt, output
 
@@ -68,10 +75,11 @@ class BuildTests(Case):
             "function_lists": {"file": "functions.json", "sha256": tool.digest(folder / "functions.json")}})
         return folder
 
+    FITS = f"warning: no profile data available for function {name('loops', 1)}\n"
+
     def test_all_builds_share_one_command_and_differ_only_in_the_compiler_flags(self):
         profile = self.profile()
-        fits = f"warning: no profile data available for function {name('loops', 1)}\n"
-        calls = {kind: self.build(kind, profile=profile if kind == "guided" else None, log=fits)[0]
+        calls = {kind: self.build(kind, profile=profile if kind == "guided" else None, log=self.FITS)[0]
                  for kind in ("plain", "recording", "guided")}
         calls["portable"] = self.build("plain", target_cpu="")[0]
         self.assertEqual({command for command, _ in calls.values()}, {tool.COMMAND})
@@ -87,7 +95,7 @@ class BuildTests(Case):
             self.assertEqual(env, calls["plain"][1])
             self.assertLessEqual(tool.SETTINGS.items(), env.items())
 
-    def test_the_command_builds_what_the_final_build_builds(self):
+    def test_the_command_and_the_release_settings_are_the_known_ones(self):
         self.assertEqual(" ".join(tool.COMMAND), "cargo build --release --locked -p mtg-kernel --target "
                          "x86_64-unknown-linux-gnu --features eternal-fixtures --bin native_expanded_training_run_v1 "
                          "--example cube_made_up_training_inputs_v1")
@@ -106,8 +114,8 @@ class BuildTests(Case):
         self.assertEqual(tool.read_program(output), receipt)
         with patch.object(tool, "build", return_value={}) as build:
             tool.main(["build", "--kind", "plain", "--target-dir", "t", "--output", "o", "--bin", "a", "--example", "b",
-                       "--bin", "c"])
-        self.assertEqual(build.call_args.args[3], ["--bin", "a", "--bin", "c", "--example", "b"])
+                       "--bin", "c", "--comparison", "file"])
+        self.assertEqual(build.call_args.args[3:5], (Path("file"), ["--bin", "a", "--bin", "c", "--example", "b"]))
 
     def test_nothing_of_an_earlier_build_gets_in(self):
         for old in ("target-out-plain-x86-64-v3-0", "out-plain-x86-64-v3-0"):
@@ -127,6 +135,35 @@ class BuildTests(Case):
         with self.assertRaisesRegex(ValueError, "left out on purpose"):
             self.build("guided", profile=self.profile())
         self.assertEqual([path.name for path in self.folder.glob("out-*/*")], ["build-log.txt"])
+
+    def test_the_proof_uses_the_lists_that_the_manifest_names(self):
+        profile = self.profile()
+        manifest = tool.read_json(profile / "manifest.json")
+        (profile / "functions.json").rename(profile / "lists.json")
+        manifest["function_lists"]["file"] = "lists.json"
+        tool.write_json(profile / "manifest.json", manifest)
+        # Nobody has checked this file.
+        tool.write_json(profile / "functions.json", {"left_out": [], "ran": []})
+        _, receipt, _ = self.build("guided", profile=profile, log=self.FITS)
+        self.assertEqual((receipt["fit"]["left_out_on_purpose"], receipt["fit"]["of_them_guided"]), (1, 1))
+
+    def test_a_final_build_takes_only_a_profile_that_changed_no_result_file(self):
+        profile, file = self.profile(), self.folder / "comparison.json"
+        good = {"source": SOURCE, "differences": {}, "result_files": {"basic": 40, "table": 40},
+                "profile_sha256": {"plain": None, "guided": tool.digest(profile / "trainer.profdata")}}
+        tool.write_json(file, good)
+        _, receipt, _ = self.build("guided", profile=profile, log=self.FITS, comparison=file)
+        self.assertEqual(receipt["comparison_sha256"], tool.digest(file))
+        for message, bad in (("other result files", {"differences": {"basic-1-guided": ["x"]}}),
+                             ("other result files", {"result_files": {"basic": 40}}),
+                             ("another profile", {"source": dict(SOURCE, commit="e" * 40)}),
+                             ("another profile", {"profile_sha256": {"plain": None, "guided": "0" * 64}})):
+            tool.write_json(file, good | bad)
+            with self.subTest(bad=bad), self.assertRaisesRegex(ValueError, message):
+                self.build("guided", target_cpu="x86-64-v3", profile=profile, log=self.FITS, comparison=file)
+        tool.write_json(file, good)
+        with self.assertRaisesRegex(ValueError, "another profile"):
+            self.build("plain", comparison=file)
 
     def test_a_profile_of_another_source_compiler_or_file_is_refused(self):
         profile = self.profile(cpu="")
@@ -175,33 +212,60 @@ class FitTests(Case):
              "ran": [name(f"part{n}", 100 + n, "mtg_kernel.1a2b-cgu.0;") for n in range(100)]
              + [name("generic", 1), name("generic", 2), "mtg_kernel.1a2b-cgu.0;_ZN4core3fmt17h0000000000000001E"]}
 
-    def fit(self, missing, extra=""):
-        tool.write_json(self.folder / "functions.json", self.LISTS)
+    def fit(self, without, inside=None, extra=""):
+        """The proof for a build whose log names the functions in `without` and whose trainer contains `inside`."""
+        tool.write_json(self.folder / "lists.json", self.LISTS)
         log = self.folder / "log.txt"
-        log.write_text("".join(f"warning: x.rs: no profile data available for function {one}\n" for one in missing) + extra)
-        return tool.check_fit(log, self.folder)
+        log.write_text("".join(f"warning: x.rs: no profile data available for function {one}\n" for one in without) + extra)
+        with patch.object(tool, "functions_in", return_value=set(self.INSIDE if inside is None else inside)):
+            return tool.check_fit(log, self.folder / "lists.json", "trainer")
 
-    def test_a_profile_fits_if_only_the_left_out_and_new_functions_are_missing(self):
-        report = self.fit(self.LISTS["left_out"] + [name("generic", 3), name("never_linked", 4),
-                                                  "_ZN4core3fmt17h0000000000000009E"])
-        self.assertEqual((report["of_them_reported_missing"], report["of_them_under_another_name"]), (20, 0))
-        self.assertEqual(report["ran_in_the_recording"], 100)
+    # The compiler puts some functions into their callers, so the trainer lacks them.
+    HOT = [name(f"part{n}", 100 + n) for n in range(80)]
+    INSIDE = LISTS["left_out"][:10] + HOT + [name("generic", 1), name("new", 1)]
+
+    def test_a_profile_fits_if_the_compiler_names_only_the_left_out_and_new_functions(self):
+        report = self.fit(self.LISTS["left_out"] + [name("generic", 3), name("new", 1), "_ZN4core3fmt17h0000000000000009E"])
+        self.assertEqual({key: report[key] for key in report if key != "not_guided"}, {
+            "left_out_on_purpose": 10, "of_them_without_counts": 10, "ran_in_the_recording": 100,
+            "of_them_in_the_trainer": 80, "of_them_guided": 80})
 
     def test_a_compiler_that_says_nothing_proves_nothing(self):
         with self.assertRaisesRegex(ValueError, "left out on purpose"):
             self.fit([])
 
-    def test_a_profile_of_another_cargo_command_fails(self):
+    def test_the_names_of_another_cargo_command_do_not_fit(self):
         # Another command changes every hash.
-        other = [name("loops", 500 + n) for n in range(20)] + [name(f"part{n}", 900 + n) for n in range(100)]
+        loops, hot = [name("loops", 500 + n) for n in range(20)], [name(f"part{n}", 900 + n) for n in range(80)]
         with self.assertRaisesRegex(ValueError, "left out on purpose"):
-            self.fit(other)
-        with self.assertRaisesRegex(ValueError, "other names"):
-            self.fit(self.LISTS["left_out"] + other)
+            self.fit(loops + hot, loops + hot)
+        # A log can name the left out functions for another program of the same build.
+        with self.assertRaisesRegex(ValueError, "left out on purpose"):
+            self.fit(self.LISTS["left_out"] + loops + hot, loops + hot)
+        for hot in (hot, [name(f"moved{n}", n) for n in range(80)]):
+            for named in (hot, []):
+                with self.subTest(hot=hot[0], named=len(named)), self.assertRaisesRegex(ValueError, "did not reach"):
+                    self.fit(self.LISTS["left_out"] + named, self.LISTS["left_out"] + hot)
 
-    def test_a_changed_source_fails(self):
+    def test_a_function_that_ran_and_has_no_counts_does_not_fit(self):
+        self.fit(self.LISTS["left_out"] + self.HOT[:4])
+        with self.assertRaisesRegex(ValueError, "did not reach"):
+            self.fit(self.LISTS["left_out"] + self.HOT[:5])
+
+    def test_a_program_with_only_a_part_of_the_functions_proves_nothing(self):
+        self.fit(self.LISTS["left_out"], self.LISTS["left_out"] + self.HOT[:50])
+        with self.assertRaisesRegex(ValueError, "did not reach"):
+            self.fit(self.LISTS["left_out"], self.LISTS["left_out"] + self.HOT[:49])
+
+    def test_a_changed_source_does_not_fit(self):
         with self.assertRaisesRegex(ValueError, "another version of the source"):
-            self.fit(self.LISTS["left_out"], "warning: function control flow change detected (hash mismatch) f\n")
+            self.fit(self.LISTS["left_out"], extra="warning: function control flow change detected (hash mismatch) f\n")
+
+    def test_the_functions_of_a_program_come_from_its_symbols(self):
+        listing = "_ZN1a17h1E T 1000 20\n_ZN1b17h2E t 1020 20\nweak W 1040 20\ndata D 2000 8\nend_mark B 3000\nzero r 0\n"
+        with patch.object(tool, "output_of", return_value=listing) as call:
+            self.assertEqual(tool.functions_in("trainer"), {"_ZN1a17h1E", "_ZN1b17h2E", "weak"})
+        self.assertEqual(call.call_args.args[0], "nm")
 
 
 class CardTests(Case):
@@ -264,38 +328,53 @@ class PlayTests(Case):
         (collect / "episode-0001.json").write_text("")
         return config
 
-    def test_the_stopped_game_is_named(self):
+    def test_the_refused_game_is_named(self):
         config, log = self.run_files(), self.folder / "log.txt"
-        log.write_text("collect parallel episode 1/4 u0-g0\n"
-                       "native expanded training: collector 2, episode 3: refused; decision=Long { step: 1 }\n")
-        self.assertEqual(tool.stopped_games(config, log, False), {13: "refused"})
-        log.write_text(f"native expanded training: collector 0, episode 2: {tool.NOT_ENDED}\n")
-        self.assertEqual(tool.stopped_games(config, log, False), {12: tool.NOT_ENDED})
-        source = (ROOT / "mtg-kernel/src/expanded_deck_training_v1.rs").read_text(encoding="utf-8")
-        self.assertIn(f'"{tool.NOT_ENDED}"', source)
+        log.write_text("collect parallel episode 1/4 u0-g0\nnative expanded training: collector 2, episode 3: "
+                       "V9 actor-visible encoding: ObservationContract; decision=Long { step: 1 }\n")
+        self.assertEqual(tool.refused_games(config, log, False), {13: "V9 actor-visible encoding: ObservationContract"})
+        not_ended = tool.REFUSALS[1]
+        log.write_text(f"native expanded training: collector 0, episode 2: {not_ended}\n")
+        self.assertEqual(tool.refused_games(config, log, False), {12: not_ended})
+        source = ROOT / "mtg-kernel/src"
+        self.assertIn(f'"{not_ended}"', (source / "expanded_deck_training_v1.rs").read_text(encoding="utf-8"))
+        policy = (source / "sideboard_play_policy_v1.rs").read_text(encoding="utf-8")
+        self.assertIn('format!("{generation} actor-visible encoding: {error:?}; decision={decision:?}")', policy)
+        self.assertIn('SelectionErrorV1::encoding_v1(error, "V9", decision)', policy)
 
-    def test_a_fault_during_a_game_is_not_the_game(self):
+    def test_a_fault_during_a_game_is_not_a_refusal(self):
         config, log = self.run_files(), self.folder / "log.txt"
+        refused = "collector 1, episode 2: V9 actor-visible encoding: ObservationContract; decision=Long"
         for fault in ("disk full", "collector 2, episode 3: No space left on device (os error 28)",
                       "collector 2, episode 3: worker panicked",
-                      "collector 1, episode 2: refused; decision=Long\ncollector 2, episode 3: worker panicked"):
+                      "collector 2, episode 3: V9 visible tensorization: Shape; decision=Long",
+                      "collector 2, episode 3: invalid native output; decision=Long",
+                      f"{refused}\ncollector 2, episode 3: worker panicked"):
             log.write_text(f"native expanded training: {fault}\n")
             with self.subTest(fault=fault), self.assertRaises(RuntimeError) as raised:
-                tool.stopped_games(config, log, False)
-            self.assertIn("not in a game:\n", str(raised.exception))
+                tool.refused_games(config, log, False)
+            self.assertIn("not because it refused a game:\n", str(raised.exception))
             self.assertIn(fault, str(raised.exception))
 
-    def test_a_hanging_game_is_one_that_began_and_left_no_file(self):
+    def test_a_game_that_never_ends_is_a_fault_and_the_open_games_are_named(self):
         config, log = self.run_files(), self.folder / "log.txt"
         log.write_text("".join(f"collect parallel episode {game + 1}/4 u{update}-g{game}\n"
-                               for update, game in ((0, 0), (0, 3), (1, 1), (1, 2))))
-        self.assertEqual(tool.stopped_games(config, log, None), {12: "did not end in time"})
+                               for update, game in ((0, 0), (0, 3), (1, 1), (1, 2), (1, 3))))
+        with self.assertRaisesRegex(RuntimeError, r"these games are open: \[12, 13\]\. .*cannot_play_yet"):
+            tool.refused_games(config, log, None)
+
+    def test_every_program_has_a_time_limit(self):
+        with patch.object(tool.subprocess, "run") as run:
+            tool.write_inputs("writer", ".", {"cards": [], "first_number": 1}, 2, {}, self.folder / "try", {})
+            with self.assertRaisesRegex(RuntimeError, "no proof of its vector code"):
+                tool.settle("trainer", self.folder / "tanh", self.folder / "aside")
+        self.assertEqual([call.kwargs["timeout"] for call in run.call_args_list], [tool.MOST_SECONDS] * 2)
 
     def test_a_failure_after_the_last_update_is_not_a_game(self):
         config, log = self.run_files(complete=2), self.folder / "log.txt"
         log.write_text("collector 0, episode 1: late\n")
         with self.assertRaisesRegex(RuntimeError, "after its last update"):
-            tool.stopped_games(config, log, False)
+            tool.refused_games(config, log, False)
 
     def play_all(self, bad, most):
         """Every run stops at the first game of `bad` that is not left out yet."""
@@ -306,27 +385,27 @@ class PlayTests(Case):
             (folder / "inputs").mkdir(parents=True)
             return folder / "inputs"
 
-        def play(trainer, config, environment, log, quiet):
+        def play(trainer, config, environment, log):
             Path(environment["LLVM_PROFILE_FILE"]).write_text("counts")
             return not set(bad) - set(asked[-1])
 
-        def stopped(config, log, ended):
+        def refused(config, log, ended):
             return {min(set(bad) - set(asked[-1])): "refused"}
         with patch.object(tool, "write_inputs", write_inputs), patch.object(tool, "play", play), \
-                patch.object(tool, "stopped_games", stopped):
-            left_out, last = tool.play_all("trainer", "writer", ".", {"first_number": 1}, 2, self.folder / "work", most, {})
+                patch.object(tool, "refused_games", refused), patch.object(tool, "MOST_LEFT_OUT", most):
+            left_out, last = tool.play_all("trainer", "writer", ".", {"first_number": 1}, 2, self.folder / "work", {})
         return asked, left_out, sorted(path.name for path in last.glob("*.profraw")), last
 
-    def test_stopped_games_are_left_out_and_the_recording_starts_again(self):
+    def test_refused_games_are_left_out_and_the_recording_starts_again(self):
         asked, left_out, raw, last = self.play_all([5, 8], 4)
         self.assertEqual(asked, [[], [5, 6], [5, 6, 7, 8]])
-        other = "the other game of its pair stopped"
+        other = "the other game of its pair was refused"
         self.assertEqual(left_out, {5: "refused", 6: other, 7: other, 8: "refused"})
         # Only the raw profiles of the last, complete try are left.
         self.assertEqual(raw, ["basic.profraw", "table.profraw"])
         self.assertEqual([path.name for path in last.parent.iterdir()], ["try-2"])
 
-    def test_too_many_stopped_games_are_an_error(self):
+    def test_too_many_refused_games_are_an_error(self):
         with self.assertRaisesRegex(RuntimeError, "more than 3 games"):
             self.play_all([5, 8], 3)
 
@@ -357,7 +436,7 @@ class RecordTests(Case):
                 patch.object(tool, "profile_tool", return_value="profdata"), patch.object(tool, "settle", return_value={}), \
                 patch.object(tool, "play_all", return_value=({8: "refused"}, self.folder / "try-1")), \
                 patch.object(tool, "output_of", self.output_of), patch.object(tool.subprocess, "run", run):
-            manifest = tool.record(self.folder / "program", self.folder, self.folder / "work", self.folder / "out", 10, 12)
+            manifest = tool.record(self.folder / "program", self.folder, self.folder / "work", self.folder / "out", 10)
         return commands, manifest
 
     def test_the_two_recordings_are_merged_and_the_number_loops_left_out(self):
@@ -409,7 +488,8 @@ class CompareTests(Case):
                 games = [[number, salt + number] for number in range(4)]
                 workers = [{"worker": one, "completed_episodes": len(own), "busy_seconds": salt, "episode_seconds": own}
                            for one, own in enumerate((games[:salt % 5], games[salt % 5:]))]
-                files = {"run.json": {"executable_sha256": program, "git_commit": "c", "config": {"rate": 1}},
+                files = {"run.json": {"executable_sha256": program, "git_commit": "c",
+                                      "config": {"rate": 1, "postboard": False, "step": 0}},
                          "run.lock": "",
                          base + "attempt-000000/collect/collection.json": {"collection_worker_timings": workers},
                          base + "attempt-000000/update/update.json": {
@@ -434,18 +514,20 @@ class CompareTests(Case):
             write_run(config.parent / "run", program)
             return True
 
-        def play_all(trainer, writer, repository, half, updates, work, most, environment):
+        def play_all(trainer, writer, repository, half, updates, work, environment):
             (work / "last/inputs").mkdir(parents=True)
             return {7: "refused"}, work / "last"
 
         def read_program(folder):
-            return {"kind": "guided" if folder.name == "guided" else "plain", "source": SOURCE, "flags": [],
+            guided = folder.name == "guided"
+            return {"kind": "guided" if guided else "plain", "source": SOURCE, "flags": [],
+                    "profile_sha256": "counts" if guided else None,
                     "programs": {tool.TRAINER: folder.name}} | (receipts or {}).get(folder.name, {})
         with patch.object(tool, "play", play), patch.object(tool, "play_all", play_all), \
                 patch.object(tool, "settle", return_value={}), patch.object(tool, "read_program", read_program):
             results = self.folder / f"results-{len(list(self.folder.iterdir()))}"
             report = tool.compare({one: self.folder / one for one in programs}, self.folder, results.with_name(results.name + "-work"),
-                                  results, 3, 2, 12)
+                                  results, 3, 2)
         return report, order
 
     def test_programs_take_turns_and_only_times_and_program_names_may_differ(self):
@@ -457,6 +539,7 @@ class CompareTests(Case):
         self.assertEqual(report["ratio_to_portable"]["basic"], {"plain": 0.8, "guided": 0.6})
         self.assertEqual(report["seconds_per_update"]["table"]["guided"], [6.0, 6.0])
         self.assertEqual(report["games_left_out"], {"7": "refused"})
+        self.assertEqual(report["profile_sha256"], {"portable": None, "plain": None, "guided": "counts"})
         self.assertEqual(report["fields_not_compared"], [
             "collection.json: collection_worker_timings (share of each worker)",
             "complete.json: update.sha256 (hash of a receipt that holds times)", "run.json: executable_sha256 (program)",
@@ -483,6 +566,18 @@ class CompareTests(Case):
                 elif kind == "same game twice" and path.endswith("collection.json"):
                     for worker in files[path]["collection_worker_timings"]:
                         worker["episode_seconds"] = [[max(1, number), 1] for number, _ in worker["episode_seconds"]]
+                elif kind == "no time of a worker" and path.endswith("collection.json"):
+                    del files[path]["collection_worker_timings"][1]["busy_seconds"]
+                elif kind == "no number as time" and path.endswith(update + "update.json"):
+                    files[path]["worker_timings"][0]["busy_wall_seconds"] = None
+                elif kind == "true as time" and path.endswith(update + "update.json"):
+                    files[path]["input_read_seconds"] = True
+                elif kind == "0 for false" and path == "run.json":
+                    files[path]["config"]["postboard"] = 0
+                elif kind == "false for 0" and path == "run.json":
+                    files[path]["config"]["step"] = False
+                elif kind == "1.0 for 1" and path == "run.json":
+                    files[path]["config"]["rate"] = 1.0
                 elif kind == "setting" and path == "run.json":
                     files[path]["config"]["rate"] = 2
                 elif kind == "commit" and path == "run.json":
@@ -500,7 +595,8 @@ class CompareTests(Case):
         return change
 
     def test_a_real_difference_is_found(self):
-        for kind in ("bytes", "loss", "no time", "fewer jobs", "fewer games", "same game twice", "setting", "commit",
+        for kind in ("bytes", "loss", "no time", "fewer jobs", "fewer games", "same game twice", "no time of a worker",
+                     "no number as time", "true as time", "0 for false", "false for 0", "1.0 for 1", "setting", "commit",
                      "missing", "no lock", "second lock"):
             with self.subTest(kind=kind):
                 report, _ = self.compare(self.altered(kind))
@@ -577,14 +673,20 @@ class WorkflowTests(unittest.TestCase):
         lookup = (ROOT / ".github/workflows/focused-tests.yml").read_text(encoding="utf-8")
         branch_only, script = found["commit"].split("        run: |\n")[1:]
         self.assertIn("exit 1", branch_only)
-        self.assertIn("        if: github.ref_type != 'branch'\n", found["commit"])
+        self.assertIn("        if: github.ref_type != 'branch' || github.run_attempt != 1\n", found["commit"])
         self.assertIn(script.strip(), lookup)
         for job, body in found.items():
             if job != "commit":
                 with self.subTest(job=job):
-                    self.assertEqual(body.count("ref: ${{ needs.commit.outputs.sha }}\n"), body.count("uses: actions/checkout@"))
-                    self.assertEqual(body.count("uses: actions/checkout@"), 1)
                     self.assertRegex(body, r"needs: (commit|\[commit, .*\])\n")
+                    self.assertIn("    env:\n      COMMIT: ${{ needs.commit.outputs.sha }}\n", body)
+                    # The first step gets the code, and the second one checks it before any of it runs.
+                    first, second = re.split(r"^ {6}- name: ", body.split("    steps:\n")[1], flags=re.M)[1:3]
+                    self.assertIn("uses: actions/checkout@", first)
+                    self.assertIn("ref: ${{ env.COMMIT }}\n", first)
+                    self.assertIn('run: |\n          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || {', second)
+                    self.assertIn("exit 1; }", second)
+                    self.assertEqual(body.count("uses: actions/checkout@"), 1)
 
 
 if __name__ == "__main__":

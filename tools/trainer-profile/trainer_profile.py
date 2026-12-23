@@ -36,8 +36,10 @@ LEFT_OUT = ("native_policy_train_step_v1", "native_policy_value_net_v1", "determ
 # A game that never ends prints nothing. A training takes minutes, even while
 # it records.
 QUIET_SECONDS, MOST_SECONDS = 300.0, 3600.0
-# How the trainer reports a game that did not end by the rules.
-NOT_ENDED = "only naturally completed games may become training trajectories"
+# How the trainer refuses a game: its encoder has no words for something in it,
+# or the game did not end by the rules. At most this many games are left out.
+REFUSALS = ("V9 actor-visible encoding: ", "only naturally completed games may become training trajectories")
+MOST_LEFT_OUT = 24
 
 
 def digest(path):
@@ -97,14 +99,17 @@ def same_command(built):
     return built["command"][:len(COMMAND)] == list(COMMAND) and built["settings"] == SETTINGS
 
 
-def build(kind, target_cpu, profile, more, repository, target, output):
+def build(kind, target_cpu, profile, comparison, more, repository, target, output):
     """Builds a trainer, the input writer and the programs in `more`, and keeps them with the log and a receipt.
 
-    `profile` is the output folder of a recording. The tool runs Cargo itself, in a new target folder: a log
-    or a program of another build would prove nothing about this one."""
+    `profile` is the output folder of a recording, and `comparison` the report of the comparison that followed
+    it. The tool runs Cargo itself, in a new target folder: a log or a program of another build would prove
+    nothing about this one."""
     command = [*COMMAND, *more]
     source, rustc = source_of(repository), output_of("rustc", "-vV", cwd=repository)
     manifest = read_profile(profile, source, rustc, target_cpu) if profile else None
+    if comparison:
+        check_comparison(comparison, manifest)
     flags = compiler_flags(kind, target_cpu, profile / manifest["profile"]["file"] if profile else None)
     environment = {key: value for key, value in os.environ.items() if key != "RUSTFLAGS"}
     # The encoded form allows spaces in a path. C dependencies can embed the
@@ -122,14 +127,16 @@ def build(kind, target_cpu, profile, more, repository, target, output):
         lines = (output / "build-log.txt").read_text(encoding="utf-8", errors="replace").splitlines()
         shown = [line for line in lines if not NO_PROFILE.search(line)]
         raise RuntimeError(f"the {kind} build failed with {status}:\n" + "\n".join(shown[-60:]))
-    fit = check_fit(output / "build-log.txt", profile) if profile else None
-    programs = {}
+    release, programs = target / TARGET / "release", {}
+    fit = check_fit(output / "build-log.txt", profile / manifest["function_lists"]["file"],
+                    release / TRAINER) if profile else None
     for name, place in programs_of(command).items():
-        shutil.copy2(target / TARGET / "release" / place, output / name)
+        shutil.copy2(release / place, output / name)
         programs[name] = digest(output / name)
     receipt = {"kind": kind, "command": command, "settings": SETTINGS, "flags": flags, "source": source,
                "rustc": rustc, "cargo": output_of("cargo", "--version", cwd=repository), "programs": programs,
                "profile_sha256": manifest["profile"]["sha256"] if profile else None, "fit": fit,
+               "comparison_sha256": digest(comparison) if comparison else None,
                "minutes": round((time.monotonic() - started) / 60, 1)}
     write_json(output / "build.json", receipt)
     return receipt
@@ -171,7 +178,7 @@ def write_inputs(writer, repository, half, updates, left_out, folder, environmen
     write_json(folder / "request.json", {
         "repository": str(Path(repository).resolve()), "output": str(folder / "inputs"), "cards": half["cards"],
         "first_number": half["first_number"], "updates": updates, "left_out": sorted(left_out)})
-    subprocess.run([str(writer), str(folder / "request.json")], check=True, env=environment)
+    subprocess.run([str(writer), str(folder / "request.json")], check=True, env=environment, timeout=MOST_SECONDS)
     return folder / "inputs"
 
 
@@ -197,8 +204,12 @@ def play(trainer, config, environment, log, quiet_seconds=QUIET_SECONDS, most_se
                 return None
 
 
-def stopped_games(config, log, ended):
-    """The games that ended a run early: number to message. `ended` is what `play` returned."""
+def refused_games(config, log, ended):
+    """The games that ended a run because the trainer refused them: number to reason. `ended` is what `play` returned.
+
+    Every other end is a fault and fails here. If another worker has a fault at the same moment, the trainer
+    reports only one of the two. Nothing of such a run is used: the next try starts from the first update and
+    has to end well."""
     run = read_json(config)
     iterations = Path(run["output_directory"]) / "iterations"
     update = len(list(iterations.glob("*/complete.json")))
@@ -207,30 +218,25 @@ def stopped_games(config, log, ended):
     games = [game["episode"] for game in run["iterations"][update]["episodes"]]
     text = Path(log).read_text(encoding="utf-8", errors="replace")
     if ended is None:
-        # Each game leaves a file when it ends. If several are open, nobody
-        # can tell which one hangs, so all of them are left out.
+        # Each game leaves a file when it ends.
         begun = set(re.findall(r"^collect parallel episode \d+/\d+ (\S+)$", text, re.M))
         kept = {int(path.stem.split("-")[1]) for path in iterations.glob(f"{update:06}/attempt-*/collect/episode-*")}
-        found = {game["seed"]: "did not end in time" for place, game in enumerate(games)
-                 if game["id"] in begun and place not in kept}
-    else:
-        # A full disk or a panic during a game looks the same up to here. Only
-        # these two kinds of messages say that the game itself stopped.
-        stops = re.findall(r"collector \d+, episode (\d+): (.*)", text)
-        no_fault = all("; decision=" in message or message.startswith(NOT_ENDED) for _, message in stops)
-        found = {games[int(place)]["seed"]: message.split("; decision=")[0] for place, message in stops if no_fault}
-    if not found:
-        raise RuntimeError("the trainer stopped, but not in a game:\n" + text[-3000:])
-    return found
+        still = [game["seed"] for place, game in enumerate(games) if game["id"] in begun and place not in kept]
+        raise RuntimeError(f"the trainer printed nothing for too long, and these games are open: {still}. If one of "
+                           f"them never ends, its card belongs in cannot_play_yet.\n{text[-3000:]}")
+    stops = re.findall(r"collector \d+, episode (\d+): (.*)", text)
+    if not stops or not all(message.startswith(REFUSALS) for _, message in stops):
+        raise RuntimeError("the trainer stopped, but not because it refused a game:\n" + text[-3000:])
+    return {games[int(place)]["seed"]: message.split("; decision=")[0] for place, message in stops}
 
 
-def play_all(trainer, writer, repository, half, updates, work, most_left_out, environment, quiet_seconds=QUIET_SECONDS):
-    """Plays both cases until no game stops early. Returns the games left out and the folder of the last try.
+def play_all(trainer, writer, repository, half, updates, work, environment):
+    """Plays both cases until no game is refused. Returns the games left out and the folder of the last try.
 
     Later updates depend on all games before them, so each try starts from the first update. Two games in a
     row are a pair with the same decks in swapped seats, and the writer leaves out both or none."""
     left_out, first = {}, half["first_number"]
-    for attempt in range(most_left_out + 1):
+    for attempt in range(MOST_LEFT_OUT + 1):
         folder = work / f"try-{attempt}"
         inputs = write_inputs(writer, repository, half, updates, left_out, folder,
                               dict(environment, LLVM_PROFILE_FILE=str(work / "aside" / "writer-%p.profraw")))
@@ -239,22 +245,22 @@ def play_all(trainer, writer, repository, half, updates, work, most_left_out, en
             shutil.rmtree(inputs / "run", ignore_errors=True)
             started = time.monotonic()
             ended = play(trainer, inputs / f"{case}.json",
-                         dict(environment, LLVM_PROFILE_FILE=str(folder / f"{case}.profraw")), folder / f"{case}.log",
-                         quiet_seconds)
+                         dict(environment, LLVM_PROFILE_FILE=str(folder / f"{case}.profraw")), folder / f"{case}.log")
             print(f"try {attempt}, {case}: {'ended' if ended else 'stopped'} after {time.monotonic() - started:.0f} s",
                   flush=True)
             if not ended:
-                found = stopped_games(inputs / f"{case}.json", folder / f"{case}.log", ended)
+                found = refused_games(inputs / f"{case}.json", folder / f"{case}.log", ended)
                 break
         shutil.rmtree(inputs / "run", ignore_errors=True)
         if not found:
             return left_out, folder
         print("left out: " + json.dumps(found), flush=True)
-        left_out |= {first + ((number - first) ^ 1): "the other game of its pair stopped" for number in found} | found
+        others = {first + ((number - first) ^ 1): "the other game of its pair was refused" for number in found}
+        left_out |= others | found
         shutil.rmtree(folder)
-        if len(left_out) > most_left_out:
+        if len(left_out) > MOST_LEFT_OUT:
             break
-    raise RuntimeError(f"more than {most_left_out} games would be left out: {json.dumps(left_out)}")
+    raise RuntimeError(f"more than {MOST_LEFT_OUT} games would be left out: {json.dumps(left_out)}")
 
 
 def settle(trainer, folder, aside):
@@ -262,7 +268,7 @@ def settle(trainer, folder, aside):
     folder.mkdir(parents=True)
     aside.mkdir(parents=True, exist_ok=True)
     environment = dict(os.environ, MTG_KERNEL_VECTOR_TANH_DIR=str(folder))
-    subprocess.run([str(trainer), "--settle-vector-tanh"], check=True,
+    subprocess.run([str(trainer), "--settle-vector-tanh"], check=True, timeout=MOST_SECONDS,
                    env=dict(environment, LLVM_PROFILE_FILE=str(aside / "settle.profraw")))
     if not list(folder.iterdir()):
         raise RuntimeError("the trainer kept no proof of its vector code, so every run would repeat the check")
@@ -311,14 +317,14 @@ def processor():
     return {"name": name[1] if name else platform.machine(), "avx512": bool(re.search(r"\bavx512f\b", text))}
 
 
-def record(program, repository, work, output, updates, most_left_out):
+def record(program, repository, work, output, updates):
     built = read_program(program)
     if built["kind"] != "recording" or built["source"] != source_of(repository):
         raise ValueError("the recording trainer needs to come from this checkout")
     tool = profile_tool()
     trainer, half = program / TRAINER, read_cards()["recording"]
     environment = settle(trainer, work / "tanh", work / "aside")
-    left_out, last = play_all(trainer, program / WRITER, repository, half, updates, work, most_left_out, environment)
+    left_out, last = play_all(trainer, program / WRITER, repository, half, updates, work, environment)
     recorded, profile = merge(tool, [last / f"{case}.profraw" for case in CASES], output)
     all_names, all_ran = functions(tool, recorded)
     names, ran = functions(tool, profile)
@@ -366,6 +372,16 @@ def read_profile(folder, source, rustc, target_cpu):
     return manifest
 
 
+def check_comparison(file, manifest):
+    """Refuses a profile unless a trainer guided by it wrote the same result files as one without it."""
+    report = read_json(file)
+    if (not manifest or report["source"] != manifest["source"]
+            or manifest["profile"]["sha256"] not in report["profile_sha256"].values()):
+        raise ValueError("the comparison belongs to another profile")
+    if report["differences"] or set(report["result_files"]) != set(CASES):
+        raise ValueError("the trainer with this profile wrote other result files")
+
+
 NO_PROFILE = re.compile(r"no profile data available for function (\S+)")
 
 
@@ -379,31 +395,42 @@ def path_of(name):
     return re.sub(r"17h[0-9a-f]{16}E.*$", "", plain_name(name))
 
 
-def check_fit(log, profile):
-    """Proves that the compiler of a guided build knew the functions of the profile by name.
+def functions_in(program):
+    """The names of the functions that a finished program contains."""
+    lines = output_of("nm", "--defined-only", "--format=posix", program).splitlines()
+    return {line.split()[0] for line in lines if line.split()[1] in "tTwW"}
 
-    The log names each function without a profile. Two things must hold:
-    - the functions left out on purpose are named there exactly as in the
-      recording. So the flag worked and both builds use the same names.
-    - hardly any function that ran in the recording is named there with the
-      same path and another hash."""
-    log, lists = Path(log).read_text(encoding="utf-8", errors="replace"), read_json(profile / "functions.json")
+
+def check_fit(log, lists, trainer):
+    """Proves that the counts of the recording guided the compiler when it built this trainer.
+
+    The compiler looks up each function by its name, and its log names each one without counts. Three things
+    must hold for the functions that the finished trainer contains:
+    - the log names those that were left out on purpose. Otherwise its silence about others would say nothing.
+    - those that ran in the recording have exactly the recorded name.
+    - the log names none of these."""
+    log, lists = Path(log).read_text(encoding="utf-8", errors="replace"), read_json(lists)
+    inside = functions_in(trainer)
     if re.search(r"hash mismatch", log, re.I):
         raise ValueError("the profile belongs to another version of the source")
-    missing = {plain_name(name) for name in NO_PROFILE.findall(log)}
-    left_out = {plain_name(name) for name in lists["left_out"]}
+    without = {plain_name(name) for name in NO_PROFILE.findall(log)}
+    left_out = {plain_name(name) for name in lists["left_out"]} & inside
     # A generic function has one path and many hashes, so it proves nothing,
     # and neither do the generic functions of other crates.
-    paths = Counter(path_of(name) for name in lists["ran"] if "mtg_kernel" in plain_name(name))
-    ran = {path for path, count in paths.items() if count == 1}
-    renamed = ran & {path_of(name) for name in missing}
-    report = {"left_out_on_purpose": len(left_out), "of_them_reported_missing": len(left_out & missing),
-              "ran_in_the_recording": len(ran), "of_them_under_another_name": len(renamed),
-              "reported_missing": len(missing), "examples": sorted(renamed)[:5]}
-    if not left_out or len(left_out & missing) < 0.9 * len(left_out):
+    ran = {plain_name(name) for name in lists["ran"]}
+    versions = Counter(path_of(name) for name in ran if "mtg_kernel" in name)
+    ran = {name for name in ran if versions[path_of(name)] == 1}
+    paths = {path_of(name) for name in inside}
+    built = {name for name in ran if path_of(name) in paths}
+    guided = (built & inside) - without
+    report = {"left_out_on_purpose": len(left_out), "of_them_without_counts": len(left_out & without),
+              "ran_in_the_recording": len(ran), "of_them_in_the_trainer": len(built), "of_them_guided": len(guided),
+              "not_guided": sorted(built - guided)[:5]}
+    if not left_out or len(left_out & without) < 0.9 * len(left_out):
         raise ValueError(f"the compiler does not name the functions that were left out on purpose: {report}")
-    if not ran or len(renamed) > 0.05 * len(ran):
-        raise ValueError(f"the profile's functions have other names in this build: {report}")
+    # The compiler puts many functions into their callers, so not all of them are in the trainer.
+    if len(built) < 0.5 * len(ran) or not guided or len(guided) < 0.95 * len(built):
+        raise ValueError(f"the counts of the recording did not reach the trainer's functions: {report}")
     return report
 
 
@@ -414,7 +441,8 @@ TIMED = {"collection.json", "update.json", "update-input.json", "complete.json",
 
 
 def all_workers(records):
-    """What all workers did together. The times decide which worker does which job."""
+    """What all workers did together. The times decide which worker does which job, so only their kinds stay."""
+    kinds = sorted(sorted(f"{key}: {type(value).__name__}" for key, value in record.items()) for record in records)
     together = defaultdict(list)
     for record in records:
         for key, value in record.items():
@@ -422,7 +450,8 @@ def all_workers(records):
                 together["episodes"] += [number for number, _ in value]
             elif not key.endswith("_seconds"):
                 together[key].append(value)
-    return {key: sum(values) if key.startswith("completed_") else sorted(values) for key, values in together.items()}
+    return {"fields": kinds, **{key: sum(values) if key.startswith("completed_") else sorted(values)
+                                for key, values in together.items()}}
 
 
 def normalize(value, name, program, excepted, where=""):
@@ -437,7 +466,7 @@ def normalize(value, name, program, excepted, where=""):
             if key in ("worker_timings", "collection_worker_timings"):
                 excepted.add((name, field, "share of each worker"))
                 out[key] = all_workers(child)
-            elif key.endswith(("_seconds", "_ns", "_nanos")) and isinstance(child, (int, float)):
+            elif key.endswith(("_seconds", "_ns", "_nanos")) and type(child) in (int, float):
                 excepted.add((name, field, "time"))
                 out[key] = "time"
             elif key == "executable_sha256":
@@ -480,8 +509,8 @@ def differences(left, right, where=""):
     elif isinstance(left, list) and isinstance(right, list) and len(left) == len(right):
         for index, pair in enumerate(zip(left, right)):
             yield from differences(*pair, f"{where}[{index}]")
-    elif left != right:
-        yield f"{where}: {str(left)[:120]} != {str(right)[:120]}"
+    elif json.dumps(left) != json.dumps(right):  # for Python, False == 0 and 1 == 1.0
+        yield f"{where}: {json.dumps(left)[:120]} != {json.dumps(right)[:120]}"
 
 
 def seconds_per_update(output):
@@ -492,7 +521,7 @@ def seconds_per_update(output):
     return (ends[-1] - ends[0]) / 1e9 / (len(ends) - 1)
 
 
-def compare(programs, repository, work, results, updates, rounds, most_left_out):
+def compare(programs, repository, work, results, updates, rounds):
     """`programs`: name to folder. The first program is the one that the others are compared with."""
     results.mkdir(parents=True)
     receipts = {name: read_program(folder) for name, folder in programs.items()}
@@ -506,13 +535,14 @@ def compare(programs, repository, work, results, updates, rounds, most_left_out)
         raise ValueError(f"two of the trainers are the same file: {hashes}")
     environments = {name: settle(folder / TRAINER, work / f"tanh-{name}", work / "aside")
                     for name, folder in programs.items()}
-    # This first training finds games that stop early and is not timed.
+    # This first training finds the games that the trainer refuses and is not timed.
     left_out, last = play_all(programs[names[0]] / TRAINER, programs[names[0]] / WRITER, repository,
-                              read_cards()["timing"], updates, work, most_left_out, environments[names[0]])
+                              read_cards()["timing"], updates, work, environments[names[0]])
     report = {"source": receipts[names[0]]["source"], "processor": processor(), "updates": updates,
               "games_left_out": {str(number): message for number, message in sorted(left_out.items())},
               "flags": {name: receipt["flags"] for name, receipt in receipts.items()},
               "trainer_sha256": hashes,
+              "profile_sha256": {name: receipt["profile_sha256"] for name, receipt in receipts.items()},
               "seconds_per_update": {}, "ratio_to_" + names[0]: {}, "result_files": {}, "differences": {}}
     excepted, output = set(), last / "inputs/run"
     for case in CASES:
@@ -550,6 +580,7 @@ def add_commands(parser):
     one = commands.add_parser("build")
     one.add_argument("--kind", choices=("plain", "recording", "guided"), required=True)
     one.add_argument("--profile", type=Path, help="output folder of the recording, for a guided build")
+    one.add_argument("--comparison", type=Path, help="comparison.json of the same run: a final build has to give it")
     one.add_argument("--target-cpu", default="", help="for example x86-64-v3, empty for every x86-64 processor; "
                      "the same for the recording and the guided build")
     for option in ("--bin", "--example"):
@@ -567,7 +598,6 @@ def add_commands(parser):
         command.add_argument("--output", type=Path, required=True, help="new folder")
     for command in (two, three):
         command.add_argument("--work", type=Path, required=True, help="new folder for the runs")
-        command.add_argument("--most-left-out", type=int, default=24, help="fail if more games would be left out")
 
 
 def main(arguments=None):
@@ -578,15 +608,13 @@ def main(arguments=None):
     if given.command == "build":
         more = [part for name in given.bin for part in ("--bin", name)]
         more += [part for name in given.example for part in ("--example", name)]
-        report = build(given.kind, given.target_cpu, given.profile and given.profile.resolve(), more, repository,
-                       given.target_dir, output)
+        report = build(given.kind, given.target_cpu, given.profile and given.profile.resolve(), given.comparison, more,
+                       repository, given.target_dir, output)
     elif given.command == "record":
-        report = record(given.program.resolve(), repository, given.work.resolve(), output, given.updates,
-                        given.most_left_out)
+        report = record(given.program.resolve(), repository, given.work.resolve(), output, given.updates)
     else:
         programs = {name: Path(folder).resolve() for name, _, folder in (one.partition("=") for one in given.program)}
-        report = compare(programs, repository, given.work.resolve(), output, given.updates, given.rounds,
-                         given.most_left_out)
+        report = compare(programs, repository, given.work.resolve(), output, given.updates, given.rounds)
     print(json.dumps(report, indent=1))
     if report.get("differences"):
         sys.exit("the trainers wrote different results")

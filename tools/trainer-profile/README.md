@@ -32,21 +32,22 @@ Functions with a separate version per processor type are left out of the profile
 
 ## Use it in a final build
 
-1. Fetch the artifact `trainer-profile` by the number of its run, and compare the SHA-256 of `manifest.json` with the one in the run's summary. All folders here lie outside the checkout, which has to stay clean:
+1. Fetch both artifacts by the number of their run, and compare the SHA-256 of `manifest.json` with the one in the run's summary. All folders here lie outside the checkout, which has to stay clean:
 
    ```sh
    gh run download RUN --name trainer-profile --dir ../profile
+   gh run download RUN --name trainer-comparison --dir ../comparison
    echo "SHA256  ../profile/manifest.json" | sha256sum -c -
    ```
 
-2. Let the tool build. `--bin` and `--example` add further programs. If the recording had a processor type, add the same `--target-cpu`. `CARGO_BUILD_JOBS` limits the number of jobs.
+2. Let the tool build. `--comparison` makes sure that a trainer with this profile wrote the same result files as one without it. `--bin` and `--example` add further programs. If the recording had a processor type, add the same `--target-cpu`. `CARGO_BUILD_JOBS` limits the number of jobs.
 
    ```sh
    python3 tools/trainer-profile/trainer_profile.py build --kind guided --profile ../profile \
-     --target-dir ../target --output ../guided --bin expanded_deck_training_v1
+     --comparison ../comparison/comparison.json --target-dir ../target --output ../guided --bin expanded_deck_training_v1
    ```
 
-The tool first compares the files of the profile, the source, the compiler, the Cargo command and the processor type with the manifest. Then it builds in a new folder and proves from the compiler's own log that the profile fits. The output folder has the programs, the log and `build.json` with the SHA-256 of each program and of the profile. Without the proof there are no programs.
+The tool first compares the files of the profile, the source, the compiler, the Cargo command and the processor type with the manifest. Then it builds in a new folder and proves that the profile guided the compiler. The output folder has the programs, the log and `build.json` with the SHA-256 of each program, of the profile and of the comparison. Without the proof there are no programs.
 
 Don't run Cargo with the profile by hand: by default the compiler says nothing if a profile does not fit, and the log of another build would prove nothing.
 
@@ -60,13 +61,13 @@ The compiler looks up each function by its name, and the name contains a hash. B
 
 A changed source can keep the names and still make the counts wrong. So record again after each of these changes. The compiler flags change no name.
 
-The proof after a guided build: with `-pgo-warn-missing-function` the compiler names each function without a profile. The functions left out on purpose must be among them under exactly the names of the recording, and hardly any function that ran may appear there with another hash.
+The proof after a guided build: with `-pgo-warn-missing-function` the compiler names each function without counts. The tool looks at the functions that the finished trainer contains. The compiler must have named those that were left out on purpose. Those that ran in the recording must have exactly the recorded names, and the compiler must not have named them. In a real build that held for 3,729 of 3,739 functions. The proof covers the trainer. The other programs of a build share its library, but have code of their own too.
 
 ## Made-up games
 
 `cards.json` has a recording half and a timing half without a common card. Each pair of games gets two decks of its own from its game number. `cannot_play_yet` names the cards whose games often stop early, with the reason. Delete a line there once the trainer can play the card.
 
-If a game stops early or never ends, it is left out together with the second game of its pair, and the recording starts again without them. The manifest names both. More than 24 games left out are an error, and so is every stop that does not come from a game, such as a full disk or a panic.
+If the trainer refuses a game, the tool leaves it out together with the second game of its pair and starts again without them. The manifest names both. A refusal means that the encoder has no words for something in the game, or that the game did not end by the rules. More than 24 games left out are an error, and so is every other end of a training: an error of the network, a full disk, a panic, or a game that never ends. The message then names the open games, and the card of an endless one belongs in `cannot_play_yet`.
 
 No game uses a card of the real Cube list. The training with the card table reads the Cube's own table (`data/card_semantics_v1/cube_table_v1_full.json`), because the trainer accepts no other.
 

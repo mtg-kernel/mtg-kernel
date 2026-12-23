@@ -8,8 +8,9 @@ name: Record a trainer profile
 #
 # The games are made up: fresh synthetic weights and decks from a list of
 # cards. The first job looks up the branch's commit. All other jobs use that
-# commit, and so does a rerun of any of them. The branch needs
-# tools/trainer-profile, the actions used here and the input writer.
+# commit, and so does a rerun of any of them. The first job refuses a rerun, so
+# a run never stands for two commits. The branch needs tools/trainer-profile,
+# the actions used here and the input writer.
 #
 # The artifact trainer-profile holds the profile and its manifest. The check
 # trains with the timing half of the cards, which shares no card with the
@@ -68,10 +69,11 @@ jobs:
     outputs:
       sha: ${{ steps.find.outputs.sha }}
     steps:
-      - name: Require a branch
-        if: github.ref_type != 'branch'
+      # In a second attempt the branch may have moved.
+      - name: Require a branch and a first attempt
+        if: github.ref_type != 'branch' || github.run_attempt != 1
         run: |
-          echo "::error::start this workflow from a branch, not from a tag"
+          echo "::error::start a new run of this workflow, and from a branch, not from a tag"
           exit 1
 
       - name: Read the branch
@@ -95,6 +97,8 @@ jobs:
     needs: commit
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    env:
+      COMMIT: ${{ needs.commit.outputs.sha }}
     strategy:
       matrix:
         # Without a processor type the plain trainer is the portable one.
@@ -103,19 +107,17 @@ jobs:
           (inputs.portable && inputs.target_cpu != 'none') && '["recording", "plain", "portable"]' ||
           '["recording", "plain"]') }}
     steps:
-      # Without a commit the checkout would take the branch this run started
-      # from.
-      - name: Require the commit that was looked up
-        env:
-          COMMIT: ${{ needs.commit.outputs.sha }}
-        run: |
-          [ -n "$COMMIT" ] || { echo "::error::no commit was looked up"; exit 1; }
-
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
-          ref: ${{ needs.commit.outputs.sha }}
+          ref: ${{ env.COMMIT }}
           persist-credentials: false
+
+      # Before any code from the checkout runs. Without a commit the checkout
+      # would have taken the branch this run started from.
+      - name: Check that it is that commit
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
 
       - name: Build and keep the program
         uses: ./.github/actions/trainer-program
@@ -129,12 +131,18 @@ jobs:
     needs: [commit, programs]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      COMMIT: ${{ needs.commit.outputs.sha }}
     steps:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
-          ref: ${{ needs.commit.outputs.sha }}
+          ref: ${{ env.COMMIT }}
           persist-credentials: false
+
+      - name: Check that it is that commit
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
 
       - name: Guard the hosted Linux runner's memory
         uses: ./.github/actions/memory-guard
@@ -184,12 +192,18 @@ jobs:
     needs: [commit, record]
     runs-on: ubuntu-24.04
     timeout-minutes: 150
+    env:
+      COMMIT: ${{ needs.commit.outputs.sha }}
     steps:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
-          ref: ${{ needs.commit.outputs.sha }}
+          ref: ${{ env.COMMIT }}
           persist-credentials: false
+
+      - name: Check that it is that commit
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
 
       - name: Fetch the profile
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
@@ -211,12 +225,18 @@ jobs:
     needs: [commit, programs, guided]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      COMMIT: ${{ needs.commit.outputs.sha }}
     steps:
       - name: Check out repository
         uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
         with:
-          ref: ${{ needs.commit.outputs.sha }}
+          ref: ${{ env.COMMIT }}
           persist-credentials: false
+
+      - name: Check that it is that commit
+        run: |
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is not the commit that was looked up"; exit 1; }
 
       - name: Guard the hosted Linux runner's memory
         uses: ./.github/actions/memory-guard
