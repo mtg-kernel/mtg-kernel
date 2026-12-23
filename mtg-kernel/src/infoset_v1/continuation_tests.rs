@@ -551,8 +551,8 @@ fn issue1127_a_ceased_copy_is_not_confused_with_an_unrelated_spell() {
 /// turns later. `Through` also answers every other choice, after it uses the
 /// card of the given name. `PassTurn` passes until the other player's first main
 /// phase. `Aim` chooses the card of the given name wherever a spell can be aimed
-/// at it, and otherwise plays as `PassTurn`. Only Eternal builds have the cards
-/// for the last eight.
+/// at it, and otherwise passes until the first main phase of the given player.
+/// Only Eternal builds have the cards for the last eight.
 #[derive(Clone, Copy, Debug)]
 #[cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 pub(super) enum Next {
@@ -567,7 +567,7 @@ pub(super) enum Next {
     UntapLand,
     Through(Option<&'static str>),
     PassTurn,
-    Aim(&'static str),
+    Aim(&'static str, PlayerId),
 }
 
 /// Counts the turns of both players. `turn` counts rounds.
@@ -749,7 +749,7 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
             }
             panic!("{at}: the next turn never came");
         }
-        Next::Aim(name) => {
+        Next::Aim(name, player) => {
             let id = card_id_by_name(name).unwrap();
             let aimed = |a: &Semantic| match a {
                 Semantic::ChooseTarget { target, .. }
@@ -760,10 +760,9 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 },
                 _ => false,
             };
-            let player = session.game_state().active_player;
             for _ in 0..64 {
                 let state = session.game_state();
-                let there = state.active_player != player
+                let there = state.active_player == player
                     && state.step == crate::state::Step::Main1
                     && state.stack.is_empty();
                 let menu = session
@@ -777,7 +776,7 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 let index = index.unwrap_or(menu.len() - 1) as u32;
                 resume_with(session, index).unwrap_or_else(|error| panic!("{at}: {error}"));
             }
-            panic!("{at}: the next turn never came");
+            panic!("{at}: the turn of {player:?} never came");
         }
         Next::BoltToken => {
             let state = session.game_state();
@@ -836,7 +835,7 @@ fn public_outcome(state: &GameState) -> Vec<Vec<String>> {
 /// be forced or not with the hidden cards, and a game may already draw again.
 fn outcome_after(next: Next, state: &GameState) -> Vec<Vec<String>> {
     let mut seen = public_outcome(state);
-    if matches!(next, Next::Aim(_)) {
+    if matches!(next, Next::Aim(..)) {
         let cards = state.players.iter().map(|player| player.library.len());
         seen.push(cards.map(|count| count.to_string()).collect());
     }
@@ -3873,7 +3872,8 @@ mod row_hashes {
                     0,
                     None,
                 );
-                play(&mut original, Next::Aim(next), &at);
+                let next = Next::Aim(next, me.opponent());
+                play(&mut original, next, &at);
                 let end = original.game_state();
                 assert_eq!(end.players[me.index()].life, life, "{at}");
                 let drawn = [me, me.opponent()].map(|player| {
@@ -3881,7 +3881,7 @@ mod row_hashes {
                     cards(&state) - cards(end)
                 });
                 assert_eq!(drawn, draws, "{at}");
-                check(&state, &lists, &at, Next::Aim(next));
+                check(&state, &lists, &at, next);
             }
         }
     }
@@ -3895,7 +3895,9 @@ mod row_hashes {
             for change in [Change::Nothing, Change::Misdirection, Change::Commandeer] {
                 let (state, lists) = gone_target(me, "Remand", change);
                 let at = format!("{me:?}, {change:?}");
-                check_views(&state, &lists, &at, Next::Aim(BOLT), &[me.opponent()]);
+                let opponent = me.opponent();
+                let next = Next::Aim(BOLT, opponent);
+                check_views(&state, &lists, &at, next, &[opponent]);
                 for (mode, export) in EXPORT_MODES {
                     let (code, detail) = after_a_reveal(mode);
                     let result = export(&token_input(&state, me, &lists));
@@ -3937,22 +3939,24 @@ mod row_hashes {
         }
     }
 
-    /// Two Ragavans meet when one of them phases in, and the choice between them
-    /// comes before the trigger of the same upkeep is put on the stack. That
-    /// trigger is the initiative's, and the Hunter that gave it has died.
+    /// Ragavan phases in while a Phantasmal Image is a copy of the other
+    /// player's Ragavan. The choice between the two comes before the trigger of
+    /// the same upkeep is put on the stack. That trigger is the initiative's,
+    /// and the Hunter that gave it has died.
     #[test]
     fn issue1713_a_trigger_behind_the_legend_rule_plays_on() {
         const RAGAVAN: &str = "Ragavan, Nimble Pilferer";
         const HUNTER: &str = "Avenging Hunter";
         const GATES: &str = "Talon Gates of Madara";
+        const IMAGE: &str = "Phantasmal Image";
         let mine = [
-            RAGAVAN, RAGAVAN, HUNTER, GATES, "Forest", "Mountain", "Forest", "Island", "Island",
+            RAGAVAN, HUNTER, GATES, IMAGE, "Forest", "Mountain", "Forest", "Island", "Island",
             "Island",
         ];
         let theirs = [
+            RAGAVAN,
             "Snuff Out",
             BOLT,
-            "Island",
             "Island",
             "Mountain",
             "Island",
@@ -3960,9 +3964,15 @@ mod row_hashes {
         ];
         for me in [PlayerId::P0, PlayerId::P1] {
             let opponent = me.opponent();
-            let (mut state, lists) = game(me, &mine, &theirs);
-            propose_and_commit(&mut state, ProposedEvent::draw(me));
-            let first = cast(&mut state, me, (RAGAVAN, 0), &RED, None);
+            let (mut state, lists) = game(opponent, &theirs, &mine);
+            cast(&mut state, opponent, (RAGAVAN, 0), &RED, None);
+            settle(&mut state);
+            step_until(&mut state, |state| {
+                state.priority_player == me
+                    && state.step == Step::Main1
+                    && state.active_player == me
+            });
+            let ragavan = cast(&mut state, me, (RAGAVAN, 0), &RED, None);
             settle(&mut state);
             let mana = [(ManaColor::G, 1), (ManaColor::C, 4)];
             let hunter = cast(&mut state, me, (HUNTER, 0), &mana, None);
@@ -3976,12 +3986,14 @@ mod row_hashes {
             let gates = hand_card(&state, me, card_id_by_name(GATES).unwrap());
             act(&mut state, Action::PlayLand(gates)).unwrap();
             advance_until_decision(&mut state);
-            act(&mut state, Action::ChooseTarget(Target::Object(first))).unwrap();
+            act(&mut state, Action::ChooseTarget(Target::Object(ragavan))).unwrap();
             advance_until_decision(&mut state);
             settle(&mut state);
-            assert_eq!(state.objects.get(first).zone, Zone::Command);
-            cast(&mut state, me, (RAGAVAN, 0), &RED, None);
+            assert_eq!(state.objects.get(ragavan).zone, Zone::Command);
+            let image = cast(&mut state, me, (IMAGE, 0), &BLUE_AND_ONE, None);
             settle(&mut state);
+            let copied = state.objects.get(image).card_def;
+            assert_eq!(copied, card_id_by_name(RAGAVAN).unwrap());
             for _ in 0..100 {
                 if state.pending_legend_rule_v1.is_some() {
                     break;
@@ -3996,7 +4008,11 @@ mod row_hashes {
             assert!(state.stack.is_empty() && state.engine.pending_triggers.is_empty());
             assert_eq!(engine::queued_triggers_v1(&state).count(), 1);
             float(&mut state, opponent, &RED);
-            check(&state, &lists, &format!("{me:?}"), Next::Through(None));
+            let at = format!("{me:?}");
+            let known = modes(&state, &lists, &at);
+            check_exports(&state, &lists, &at, Next::Through(None), |mode, _| {
+                known.iter().any(|(name, _)| *name == mode)
+            });
         }
     }
 
