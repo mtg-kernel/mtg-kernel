@@ -3,7 +3,10 @@
 use super::*;
 use mtg_kernel::card_def::{mana_colors_mask, TargetSpec};
 use mtg_kernel::combat_damage_v1::enable_foundations_combat_v1;
+use mtg_kernel::priority_action_windows_v1::SeatPriorityWindowsV1;
 use mtg_kernel::state::StackItemKind;
+use mtg_kernel::surface::{SurfaceAction, SurfaceDecision};
+use mtg_kernel::surface_v2::{HarnessSurfaceV2, PriorityModeV1, SuppressionAuditMode};
 use ManaColor::{B, C, G, R, U, W};
 
 // Float exactly the printed cost for each activation. C pays generic costs.
@@ -383,17 +386,17 @@ fn reef_pending_under_witness(state: GameState, player: PlayerId, waiting: usize
     land_pending_under_witness(
         state,
         player,
-        ("Restless Reef", REEF_MANA, &[U, B]),
+        ("Restless Reef", REEF_MANA, &[U, B], 4),
         waiting,
     )
 }
 
 /// The land called `name` costs `cost` to animate, which gives it `colors` and
-/// power 4. `waiting` of those activations are on the stack.
+/// `power`. `waiting` of those activations are on the stack.
 fn land_pending_under_witness(
     mut state: GameState,
     player: PlayerId,
-    (name, cost, colors): (&str, &[ManaColor], &[ManaColor]),
+    (name, cost, colors, power): (&str, &[ManaColor], &[ManaColor], i32),
     waiting: usize,
 ) -> PendingLand {
     let land = put(&mut state, player, name, Zone::Battlefield);
@@ -435,7 +438,7 @@ fn land_pending_under_witness(
     game.pass_both();
     assert_eq!(
         [one, two, land].map(|id| engine::effective_power(&game.live, id)),
-        [1, 2, 4]
+        [1, 2, power]
     );
     assert!(
         matches!(game.decision, Decision::ChooseEffectBoolean { source, .. } if source == cage)
@@ -929,7 +932,7 @@ fn issue1442_kellans_later_types_replace_an_animation_over_witness_protection() 
         } = land_pending_under_witness(
             state,
             player,
-            ("Soulstone Sanctuary", &[C, C, C, C], &[]),
+            ("Soulstone Sanctuary", &[C, C, C, C], &[], 4),
             1,
         );
         let check = |game: &Replay, subtypes: &[Subtype], size: i32| {
@@ -980,6 +983,135 @@ fn issue1442_kellans_later_types_replace_an_animation_over_witness_protection() 
         game.resolve_spell(burst);
         for state in [&game.live, &game.restored] {
             assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+        }
+    }
+}
+
+/// A surface on which both players use `mode`.
+fn surface_with(mode: SeatPriorityWindowsV1) -> HarnessSurfaceV2 {
+    if mode == SeatPriorityWindowsV1::EngineWindowsV1 {
+        return HarnessSurfaceV2::new_with_priority_mode_v1(
+            PriorityModeV1::EngineWindowsV1,
+            SuppressionAuditMode::Full,
+        );
+    }
+    let mut surface = HarnessSurfaceV2::new();
+    surface.set_action_window_seats_v1([mode; 2]).unwrap();
+    surface
+}
+
+/// `player` has Shoot the Sheriff and Spinewoods Paladin in hand and {B}{G}{C}{C}
+/// floating: enough to shoot, or to plot the Paladin for {3}{G}, but not to cast it.
+/// Soulstone Sanctuary has every creature type from an activation over Witness
+/// Protection, so it is an outlaw and Shoot the Sheriff can't target it. `main` left it
+/// a Citizen only, offered the spell and asked. Two modes never look at a plot (#1708).
+/// They pass now, as they do without a creature. With the opponent's Llanowar Elves as
+/// a right target every mode asks.
+#[test]
+fn issue1442_two_modes_pass_over_a_plot_as_a_spell_loses_its_wrong_target() {
+    use SeatPriorityWindowsV1::{
+        ActionWindowsEndStepV1, ActionWindowsV1, EngineWindowsV1, HarnessV2,
+    };
+    let modes = [
+        HarnessV2,
+        ActionWindowsEndStepV1,
+        ActionWindowsV1,
+        EngineWindowsV1,
+    ];
+    for player in [PlayerId::P0, PlayerId::P1] {
+        for (with_sanctuary, with_elves) in [(true, false), (false, false), (true, true)] {
+            let mut state = ready_at(player, Step::Main1);
+            let sheriff = put(&mut state, player, "Shoot the Sheriff", Zone::Hand);
+            let paladin = put(&mut state, player, "Spinewoods Paladin", Zone::Hand);
+            let mut targets = Vec::new();
+            if with_elves {
+                let opponent = player.opponent();
+                let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+                targets.push(Target::Object(elves));
+            }
+            let mut game = if with_sanctuary {
+                let PendingLand { mut game, land, .. } = land_pending_under_witness(
+                    state,
+                    player,
+                    ("Soulstone Sanctuary", &[C, C, C, C], &[], 3),
+                    1,
+                );
+                game.pass_both();
+                assert!(game.live.stack.is_empty());
+                assert!(engine::object_has_type(
+                    &game.live,
+                    land,
+                    CardType::Creature
+                ));
+                // The Gingerbrutes would be targets, and their abilities a reason to ask.
+                let brutes: Vec<ObjectId> = game.live.players[player.index()]
+                    .battlefield
+                    .iter()
+                    .copied()
+                    .filter(|&id| game.live.objects.get(id).name == "Gingerbrute")
+                    .collect();
+                assert_eq!(brutes.len(), 2);
+                for brute in brutes {
+                    game.activate(brute, 1, &[C, C], None);
+                    game.pass_both();
+                    assert_eq!(game.live.objects.get(brute).zone, Zone::Graveyard);
+                }
+                game
+            } else {
+                Replay::new(state)
+            };
+            game.float(player, &[B, G, C, C]);
+
+            // Nothing else is on the menu.
+            assert_eq!(
+                game.decision,
+                Decision::CastSpellOrPass {
+                    player,
+                    castable_spells: if with_elves { vec![sheriff] } else { vec![] },
+                    mana_abilities: vec![],
+                    land_drops: vec![],
+                    activatable_abilities: vec![],
+                    plot_actions: vec![paladin],
+                }
+            );
+            for state in [&game.live, &game.restored] {
+                assert_eq!(
+                    engine::legal_targets_for(TargetSpec::NonOutlawCreature, &[], state),
+                    targets
+                );
+                let asked = modes.map(|mode| {
+                    let mut surface = surface_with(mode);
+                    let decision = surface.next_decision(&mut state.clone());
+                    let asked = surface.suppressions().is_empty();
+                    if asked {
+                        assert!(matches!(
+                            decision,
+                            SurfaceDecision::Decision(Decision::CastSpellOrPass { player: p, .. })
+                                if p == player
+                        ));
+                    }
+                    asked
+                });
+                assert_eq!(asked, [with_elves, with_elves, true, true]);
+
+                // The plot stays: by the engine alone and through `EngineWindowsV1`.
+                let plot = Action::PlotSpell(paladin);
+                let mut by_engine = state.clone();
+                engine::step(&mut by_engine, plot.clone()).unwrap();
+                next(&mut by_engine);
+                let mut by_surface = state.clone();
+                let mut surface = surface_with(EngineWindowsV1);
+                surface.next_decision(&mut by_surface);
+                surface
+                    .apply(&mut by_surface, SurfaceAction::Action(plot))
+                    .unwrap_or_else(|error| panic!("{error}"));
+                surface.next_decision(&mut by_surface);
+                assert_eq!(by_engine.state_hash(), by_surface.state_hash());
+                let card = by_engine.objects.get(paladin);
+                assert_eq!(card.zone, Zone::Exile);
+                assert_eq!(card.plotted_turn, Some(by_engine.turn));
+                assert_eq!(pool(&by_engine, player), [0; 6]);
+            }
         }
     }
 }
