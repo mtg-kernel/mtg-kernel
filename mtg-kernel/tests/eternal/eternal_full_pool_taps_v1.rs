@@ -2961,3 +2961,133 @@ fn issue1618_a_petal_without_room_opens_no_window_to_pay_for_echo() {
         }
     }
 }
+
+impl Game {
+    /// The player casts Harrier Strix, which taps `target` as it enters.
+    fn tap_with_strix(&mut self, target: ObjectId) {
+        let strix = self.put_for(self.player, "Harrier Strix", Zone::Hand);
+        self.set_mana(&[(U, 1)]);
+        self.act(Action::CastSpell(strix));
+        for _ in 0..10 {
+            let action = match self.next() {
+                Decision::CastSpellOrPass { .. } if self.state.stack.is_empty() => {
+                    assert!(self.state.objects.get(target).tapped);
+                    return;
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(target)),
+                other => panic!("{other:?}"),
+            };
+            self.act(action);
+        }
+        panic!("Harrier Strix never resolved");
+    }
+}
+
+/// The opponent's end step, with both players at 3 life. The opponent's
+/// Lightning Bolt at the player is on the stack, and they have passed. The
+/// player has tapped Gaea's Cradle for 254 green mana. They have a Bolt too, a
+/// plain Forest and one with Utopia Sprawl for {R}. Earlier in the turn the
+/// opponent's Harrier Strix tapped the player's Lotus Petal.
+///
+/// The mana test takes the two Forests for the same and tries only the one with
+/// the lower object number. If that is the plain one, its {G} fills the pool,
+/// and the other one has no room after it (#1708).
+///
+/// `ActionWindowsV1` and `ActionWindowsEndStepV1` asked here before #1618, only
+/// because the test counted {R} from the tapped Petal. It got there at the
+/// seventh try: the Petal's {W}, {U} and {B} came first, each with the plain
+/// Forest after it. Now they pass, and the player loses. Without a Petal they
+/// always passed. `HarnessV2` never asks in an end step. The engine and
+/// `EngineWindowsV1` ask, now as before, and the player can win by tapping the
+/// other Forest. What happened before #1618 comes from reading that code, not
+/// from a run.
+#[test]
+fn issue1618_a_tapped_petal_opens_no_window_for_a_second_forests_red() {
+    let all_others = [false, true, true, true];
+    for game in games() {
+        for (petal, sprawl_first, goblins, kept, tries) in [
+            // Only the plain Forest is tried.
+            (Some(true), false, 254, ENGINE_ONLY, 1),
+            (None, false, 254, ENGINE_ONLY, 1),
+            // The Forest with Sprawl is the one that is tried.
+            (Some(true), true, 254, all_others, 1),
+            // The plain Forest leaves room for the other one after it.
+            (Some(true), false, 253, all_others, 2),
+            // An untapped Petal really makes {R}, at the seventh try.
+            (Some(false), false, 254, all_others, 7),
+        ] {
+            let mut game = game.copy();
+            let player = game.player;
+            let opponent = player.opponent();
+            let petal = petal.map(|tapped| (game.put(PETAL), tapped));
+            game.state.active_player = opponent;
+            game.state.priority_player = opponent;
+            // `tap_with_strix` and `pass_until` play for `game.player`.
+            game.player = opponent;
+            if let Some((petal, true)) = petal {
+                game.tap_with_strix(petal);
+            }
+            game.pass_until(opponent, Step::End);
+            game.player = player;
+
+            for seat in &mut game.state.players {
+                seat.life = 3;
+            }
+            let forests = [0; 2].map(|_| game.put("Forest"));
+            let red = forests[usize::from(!sprawl_first)];
+            let plain = forests[usize::from(sprawl_first)];
+            game.sprawl(red, R);
+            let cradle = game.put("Gaea's Cradle");
+            for _ in 0..goblins {
+                game.put("Goblin Token");
+            }
+            let bolt = game.put_for(player, "Lightning Bolt", Zone::Hand);
+            game.put_for(opponent, "Mountain", Zone::Battlefield);
+            let their_bolt = game.put_for(opponent, "Lightning Bolt", Zone::Hand);
+            game.act(Action::CastSpell(their_bolt));
+            game.act(Action::ChooseTarget(Target::Player(player)));
+            game.act(Action::Pass);
+            game.act(Action::ActivateManaAbility(cradle));
+            game.next();
+            assert_eq!(game.state.stack.len(), 1);
+            let floating = [(G, goblins)];
+            assert_eq!(game.mana(), pool(&floating));
+
+            assert_eq!(plain < red, !sprawl_first);
+            check_single(&game, plain, &floating, Some(vec![(G, 1)]));
+            check_single(&game, red, &floating, Some(vec![(G, 1), (R, 1)]));
+            if let Some((petal, tapped)) = petal {
+                assert!(petal < plain && petal < red);
+                assert_eq!(game.state.objects.get(petal).tapped, tapped);
+                assert_eq!(game.copy().taps(petal).is_empty(), tapped);
+            }
+
+            game.check_mana_test(kept == all_others, tries);
+            let (asked, passed) = game.windows(kept);
+            if kept == all_others {
+                continue;
+            }
+            for mut table in asked {
+                let label = table.label.clone();
+                let decision = table.act(Action::ActivateManaAbility(red));
+                let floating = pool(&[(R, 1), (G, 255)]);
+                assert_eq!(table.mana(player), floating, "{label}");
+                assert!(table.asks(&game, &decision), "{label}: {decision:?}");
+                table.act(Action::CastSpell(bolt));
+                let decision = table.act(Action::ChooseTarget(Target::Player(opponent)));
+                assert_eq!(table.mana(player), pool(&[(G, 255)]), "{label}");
+                let decision = table.pass_on(decision);
+                let winner = Some(player);
+                assert_eq!(decision, Decision::GameOver { winner }, "{label}");
+                assert_eq!(table.zone(their_bolt), Zone::Stack, "{label}");
+            }
+            for (table, decision) in passed {
+                let label = &table.label;
+                let winner = Some(opponent);
+                assert_eq!(decision, Decision::GameOver { winner }, "{label}");
+                assert_eq!(table.zone(bolt), Zone::Hand, "{label}");
+            }
+        }
+    }
+}

@@ -10,7 +10,11 @@ use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::event::{self, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::{ManaColor, Pip};
+use mtg_kernel::priority_action_windows_v1::{mana_enables_action_v1, SeatPriorityWindowsV1};
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::surface_v2::{
+    HarnessSurfaceV2, PriorityModeV1, SuppressionAuditMode, SurfaceAction, SurfaceDecision,
+};
 
 fn ready() -> GameState {
     let island = card_id_by_name("Island").unwrap();
@@ -446,4 +450,221 @@ fn destroyed_creature_enables_the_controllers_prowler_end_step() {
     }
     drain(&mut state, None);
     assert_eq!(state.objects.get(prowler).counters.plus1_plus1, 1);
+}
+
+/// A game in the engine, or on a surface where both seats play by one rule for
+/// priority windows. With `reload`, it is saved and loaded before each decision.
+struct Table {
+    state: GameState,
+    surface: Option<HarnessSurfaceV2>,
+    reload: bool,
+    label: String,
+}
+
+impl Table {
+    /// This position under `rule`, or in the engine without one.
+    fn under(&self, rule: Option<SeatPriorityWindowsV1>) -> Table {
+        let surface = rule.map(|rule| {
+            if rule == SeatPriorityWindowsV1::EngineWindowsV1 {
+                return HarnessSurfaceV2::new_with_priority_mode_v1(
+                    PriorityModeV1::EngineWindowsV1,
+                    SuppressionAuditMode::Full,
+                );
+            }
+            let mut surface = HarnessSurfaceV2::new();
+            surface.set_action_window_seats_v1([rule; 2]).unwrap();
+            surface
+        });
+        Table {
+            state: self.state.clone(),
+            surface,
+            reload: self.reload,
+            label: format!("{rule:?}, {}", self.label),
+        }
+    }
+
+    fn next(&mut self) -> Decision {
+        if self.reload {
+            let saved = serde_json::to_vec(&self.state).unwrap();
+            self.state = serde_json::from_slice(&saved).unwrap();
+        }
+        let decision = match &mut self.surface {
+            None => return next(&mut self.state),
+            Some(surface) => surface.next_decision(&mut self.state),
+        };
+        match decision {
+            SurfaceDecision::Decision(decision) if !matches!(decision, Decision::Halted { .. }) => {
+                decision
+            }
+            other => panic!("{}: {other:?}", self.label),
+        }
+    }
+
+    /// Answers the open decision and returns the next one.
+    fn act(&mut self, action: Action) -> Decision {
+        let result = match &mut self.surface {
+            None => engine::step(&mut self.state, action.clone()),
+            Some(surface) => surface.apply(&mut self.state, SurfaceAction::Action(action.clone())),
+        };
+        result.unwrap_or_else(|error| panic!("{}: {action:?}: {error}", self.label));
+        self.next()
+    }
+
+    /// Whether `decision` gives `player` priority in the opponent's end step.
+    fn asks_in_end_step(&self, decision: &Decision, player: PlayerId) -> bool {
+        matches!(decision, Decision::CastSpellOrPass { player: asked, .. } if *asked == player)
+            && self.state.active_player == player.opponent()
+            && self.state.step == Step::End
+    }
+
+    fn zone(&self, object: ObjectId) -> Zone {
+        self.state.objects.get(object).zone
+    }
+
+    fn tapped(&self, object: ObjectId) -> bool {
+        self.state.objects.get(object).tapped
+    }
+}
+
+/// The opponent's end step, with an empty stack. The player has Luminous Rebuke
+/// ({4}{W}, or {3} less for a tapped creature), Llanowar Elves that can tap,
+/// a Plains and two Forests. That is four mana, and no creature is tapped. If
+/// the player taps the Elves by hand, {1}{W} destroys them. Nobody wants that
+/// play, but it is legal.
+///
+/// The mana test tries nothing, because automatic payment can use the Elves and
+/// all three lands. So it never sees the tapped Elves (#1708).
+///
+/// Before #1618 `ActionWindowsV1` and `ActionWindowsEndStepV1` asked here if the
+/// opponent's Harrier Strix had tapped the player's Lotus Petal, only because
+/// the test counted the Petal's {W} as the fifth mana. That was its first try.
+/// Now they pass. Without a Petal they always passed. `HarnessV2` never asks in
+/// an end step. The engine and `EngineWindowsV1` ask, now as before. What
+/// happened before #1618 comes from reading that code, not from a run.
+#[test]
+fn issue1618_a_petal_tapped_by_harrier_strix_opens_no_window_to_tap_a_rebukes_target() {
+    for (player, reload) in [
+        (PlayerId::P0, false),
+        (PlayerId::P0, true),
+        (PlayerId::P1, false),
+        (PlayerId::P1, true),
+    ] {
+        // No Petal, or one that the Strix taps or doesn't tap.
+        for petal_tapped in [Some(true), None, Some(false)] {
+            let opponent = player.opponent();
+            let mut state = ready();
+            state.active_player = opponent;
+            state.priority_player = opponent;
+            let petal = petal_tapped.map(|tapped| {
+                (
+                    put(&mut state, player, "Lotus Petal", Zone::Battlefield),
+                    tapped,
+                )
+            });
+            let elves = creature(&mut state, player, "Llanowar Elves", false);
+            let lands = ["Plains", "Forest", "Forest"]
+                .map(|name| put(&mut state, player, name, Zone::Battlefield));
+            let rebuke = put(&mut state, player, "Luminous Rebuke", Zone::Hand);
+            let island = put(&mut state, opponent, "Island", Zone::Battlefield);
+            let strix = put(&mut state, opponent, "Harrier Strix", Zone::Hand);
+            let mut game = Table {
+                state,
+                surface: None,
+                reload,
+                label: format!("{player:?}, reload {reload}, {petal_tapped:?}"),
+            };
+
+            // The Strix taps the Petal, or the Island that has paid for it.
+            let taps = match petal {
+                Some((petal, true)) => petal,
+                _ => island,
+            };
+            game.next();
+            let mut decision = game.act(Action::CastSpell(strix));
+            while !game.asks_in_end_step(&decision, player) {
+                let action = match decision {
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(taps)),
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                    other => panic!("{}: {other:?}", game.label),
+                };
+                decision = game.act(action);
+            }
+            assert!(game.state.stack.is_empty(), "{}", game.label);
+            assert_eq!(game.zone(strix), Zone::Battlefield, "{}", game.label);
+            assert!(!game.tapped(strix) && !game.tapped(elves), "{}", game.label);
+            if let Some((petal, tapped)) = petal {
+                assert_eq!(game.tapped(petal), tapped, "{}", game.label);
+            }
+
+            let Decision::CastSpellOrPass {
+                castable_spells,
+                mana_abilities,
+                activatable_abilities,
+                ..
+            } = decision
+            else {
+                panic!("{}: nobody has priority", game.label);
+            };
+            assert!(castable_spells.is_empty(), "{}", game.label);
+            assert!(activatable_abilities.is_empty(), "{}", game.label);
+            // An untapped Petal really is the fifth mana, at the first try.
+            let enables = petal_tapped == Some(false);
+            let test = mana_enables_action_v1(&game.state, player, &mana_abilities, false);
+            assert_eq!(
+                (test.enables, test.activations, test.cap_reached),
+                (enables, u32::from(enables), false),
+                "{}",
+                game.label
+            );
+
+            for (rule, asks) in [
+                (None, true),
+                (Some(SeatPriorityWindowsV1::HarnessV2), false),
+                (Some(SeatPriorityWindowsV1::ActionWindowsEndStepV1), enables),
+                (Some(SeatPriorityWindowsV1::ActionWindowsV1), enables),
+                (Some(SeatPriorityWindowsV1::EngineWindowsV1), true),
+            ] {
+                let mut table = game.under(rule);
+                let label = table.label.clone();
+                let decision = table.next();
+                let asked = table.asks_in_end_step(&decision, player);
+                assert_eq!(asked, asks, "{label}: {decision:?}");
+                if !asks {
+                    assert_eq!(table.state.active_player, player, "{label}");
+                    assert_eq!(table.zone(rebuke), Zone::Hand, "{label}");
+                    assert_eq!(table.zone(elves), Zone::Battlefield, "{label}");
+                    continue;
+                }
+                if enables {
+                    continue;
+                }
+                let decision = table.act(Action::ActivateManaAbility(elves));
+                let Decision::CastSpellOrPass {
+                    castable_spells, ..
+                } = &decision
+                else {
+                    panic!("{label}: {decision:?}");
+                };
+                assert_eq!(*castable_spells, [rebuke], "{label}");
+                let decision = table.act(Action::CastSpell(rebuke));
+                let Decision::ChooseTargets { legal_targets, .. } = &decision else {
+                    panic!("{label}: {decision:?}");
+                };
+                assert_eq!(*legal_targets, [Target::Object(elves)], "{label}");
+                table.act(Action::ChooseTarget(Target::Object(elves)));
+                // The Elves' {G} and the Plains.
+                let mana = table.state.players[player.index()].mana_pool;
+                assert_eq!(mana, [0; 6], "{label}");
+                let tapped = lands.map(|land| table.tapped(land));
+                assert_eq!(tapped, [true, false, false], "{label}");
+                while !table.state.stack.is_empty() {
+                    table.act(Action::Pass);
+                }
+                assert_eq!(table.zone(elves), Zone::Graveyard, "{label}");
+                assert_eq!(table.zone(rebuke), Zone::Graveyard, "{label}");
+                assert_eq!(table.zone(strix), Zone::Battlefield, "{label}");
+            }
+        }
+    }
 }

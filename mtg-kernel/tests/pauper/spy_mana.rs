@@ -659,10 +659,9 @@ const WINDOW_RULES: [SeatPriorityWindowsV1; 4] = [
     SeatPriorityWindowsV1::EngineWindowsV1,
 ];
 
-/// The player's first main phase, in the engine or on a surface where both
-/// seats play by the same rule. With `reload`, the game is saved and loaded
-/// before each decision.
-struct PlotTable {
+/// One position, in the engine or on a surface where both seats play by the same
+/// rule. With `reload`, the game is saved and loaded before each decision.
+struct PriorityTable {
     state: GameState,
     surface: Option<HarnessSurfaceV2>,
     player: PlayerId,
@@ -670,10 +669,10 @@ struct PlotTable {
     label: String,
 }
 
-impl PlotTable {
-    /// Every seat, live and reloaded, in the engine. Each library has twenty
-    /// Islands.
-    fn all() -> impl Iterator<Item = PlotTable> {
+impl PriorityTable {
+    /// Every seat's first main phase, live and reloaded, in the engine. Each
+    /// library has twenty Islands.
+    fn all() -> impl Iterator<Item = PriorityTable> {
         [PlayerId::P0, PlayerId::P1]
             .into_iter()
             .flat_map(|player| [false, true].map(|reload| (player, reload)))
@@ -684,7 +683,7 @@ impl PlotTable {
                 state.step = Step::Main1;
                 state.active_player = player;
                 state.priority_player = player;
-                PlotTable {
+                PriorityTable {
                     state,
                     surface: None,
                     player,
@@ -695,7 +694,7 @@ impl PlotTable {
     }
 
     /// The same position under `rule`.
-    fn under(&self, rule: SeatPriorityWindowsV1) -> PlotTable {
+    fn under(&self, rule: SeatPriorityWindowsV1) -> PriorityTable {
         let surface = if rule == SeatPriorityWindowsV1::EngineWindowsV1 {
             HarnessSurfaceV2::new_with_priority_mode_v1(
                 PriorityModeV1::EngineWindowsV1,
@@ -706,7 +705,7 @@ impl PlotTable {
             surface.set_action_window_seats_v1([rule; 2]).unwrap();
             surface
         };
-        PlotTable {
+        PriorityTable {
             surface: Some(surface),
             label: format!("{rule:?}, {:?}, reload {}", self.player, self.reload),
             ..self.copy()
@@ -714,8 +713,8 @@ impl PlotTable {
     }
 
     /// The same position in the engine.
-    fn copy(&self) -> PlotTable {
-        PlotTable {
+    fn copy(&self) -> PriorityTable {
+        PriorityTable {
             state: self.state.clone(),
             surface: None,
             player: self.player,
@@ -768,7 +767,19 @@ impl PlotTable {
         self.next()
     }
 
-    /// Whether `decision` gives the player priority in this main phase.
+    /// Whose turn it is, the step, and how many objects are on the stack.
+    fn window(&self) -> (PlayerId, Step, usize) {
+        let state = &self.state;
+        (state.active_player, state.step, state.stack.len())
+    }
+
+    /// Whether `decision` gives the player priority in `window`.
+    fn asks_in(&self, decision: &Decision, window: (PlayerId, Step, usize)) -> bool {
+        matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == self.player)
+            && self.window() == window
+    }
+
+    /// Whether `decision` gives the player priority in their main phase.
     fn asks(&self, decision: &Decision) -> bool {
         matches!(decision, Decision::CastSpellOrPass { player, .. } if *player == self.player)
             && self.state.active_player == self.player
@@ -803,14 +814,24 @@ impl PlotTable {
         panic!("{}: Harrier Strix never resolved", self.label);
     }
 
-    /// The mana test takes exactly `tries` activations and doesn't reach its
-    /// limit of 64.
+    /// The player can't cast a spell or use another ability here. The mana test
+    /// takes exactly `tries` activations and doesn't reach its limit of 64.
     #[track_caller]
     fn check_mana_test(&self, enables: bool, tries: u32) {
         let mut table = self.copy();
-        let Decision::CastSpellOrPass { mana_abilities, .. } = table.next() else {
+        let Decision::CastSpellOrPass {
+            player,
+            castable_spells,
+            mana_abilities,
+            activatable_abilities,
+            ..
+        } = table.next()
+        else {
             panic!("nobody has priority");
         };
+        assert_eq!(player, self.player, "{}", self.label);
+        assert!(castable_spells.is_empty(), "{}", self.label);
+        assert!(activatable_abilities.is_empty(), "{}", self.label);
         let test = mana_enables_action_v1(&table.state, self.player, &mana_abilities, false);
         assert_eq!(
             (test.enables, test.activations, test.cap_reached),
@@ -824,14 +845,15 @@ impl PlotTable {
     /// `WINDOW_RULES`. `kept` says which of them ask. Returns the games where
     /// the player is asked now, and the others.
     #[track_caller]
-    fn windows(&self, kept: [bool; 4]) -> (Vec<PlotTable>, Vec<PlotTable>) {
+    fn windows(&self, kept: [bool; 4]) -> (Vec<PriorityTable>, Vec<PriorityTable>) {
         let mut asked = Vec::new();
         let mut passed = Vec::new();
         let rules = WINDOW_RULES.map(|rule| self.under(rule));
         let expected = [true].into_iter().chain(kept);
         for (mut table, kept) in [self.copy()].into_iter().chain(rules).zip(expected) {
             let decision = table.next();
-            assert_eq!(table.asks(&decision), kept, "{}: {decision:?}", table.label);
+            let asks = table.asks_in(&decision, self.window());
+            assert_eq!(asks, kept, "{}: {decision:?}", table.label);
             if kept {
                 asked.push(table);
             } else {
@@ -870,10 +892,10 @@ impl PlotTable {
     }
 }
 
-/// What Harrier Strix does as it enters in the two tests below.
+/// What Harrier Strix does as it enters in the tests below.
 #[derive(Clone, Copy, PartialEq)]
 enum StrixTaps {
-    /// The player's own Lotus Petal.
+    /// The player's Lotus Petal.
     Petal,
     /// Itself. There is no Petal.
     ItselfAlone,
@@ -882,11 +904,14 @@ enum StrixTaps {
 }
 
 impl StrixTaps {
-    /// Casts the Strix, beside a Petal or without one.
-    fn play(self, table: &mut PlotTable) {
-        let petal =
-            (self != StrixTaps::ItselfAlone).then(|| table.put("Lotus Petal", Zone::Battlefield));
+    /// `table.player` casts the Strix. If there is a Petal, it is `owner`'s.
+    fn play(self, table: &mut PriorityTable, owner: PlayerId) -> Option<ObjectId> {
+        let petal = (self != StrixTaps::ItselfAlone).then(|| {
+            let state = &mut table.state;
+            put_object_for(state, owner, "Lotus Petal", Zone::Battlefield, false, false)
+        });
         table.cast_strix(petal.filter(|_| self == StrixTaps::Petal));
+        petal
     }
 }
 
@@ -907,8 +932,9 @@ fn issue1618_a_petal_tapped_by_harrier_strix_keeps_no_window_open_for_a_plot() {
         StrixTaps::ItselfAlone,
         StrixTaps::ItselfBesideThePetal,
     ] {
-        for mut table in PlotTable::all() {
-            strix.play(&mut table);
+        for mut table in PriorityTable::all() {
+            let player = table.player;
+            strix.play(&mut table, player);
             let paladin = table.put("Spinewoods Paladin", Zone::Hand);
             table.set_mana(ManaColor::G, 4);
             let real_source = strix == StrixTaps::ItselfBesideThePetal;
@@ -921,7 +947,7 @@ fn issue1618_a_petal_tapped_by_harrier_strix_keeps_no_window_open_for_a_plot() {
                 let saved = serde_json::to_vec(&state).unwrap();
                 state = serde_json::from_slice(&saved).unwrap();
             }
-            let mut older = PlotTable {
+            let mut older = PriorityTable {
                 state,
                 ..table.copy()
             };
@@ -973,8 +999,9 @@ fn issue1618_a_petal_tapped_by_harrier_strix_opens_no_window_to_plot_with_tinder
         StrixTaps::ItselfAlone,
         StrixTaps::ItselfBesideThePetal,
     ] {
-        for mut table in PlotTable::all() {
-            strix.play(&mut table);
+        for mut table in PriorityTable::all() {
+            let player = table.player;
+            strix.play(&mut table, player);
             let wall = table.put("Tinder Wall", Zone::Battlefield);
             let paladin = table.put("Spinewoods Paladin", Zone::Hand);
             table.set_mana(ManaColor::G, 2);
@@ -1003,6 +1030,223 @@ fn issue1618_a_petal_tapped_by_harrier_strix_opens_no_window_to_plot_with_tinder
                 table.check_plot_is_lost(paladin);
                 let zone = table.state.objects.get(wall).zone;
                 assert_eq!(zone, Zone::Battlefield, "{}", table.label);
+            }
+        }
+    }
+}
+
+/// A mana pool in the engine's order.
+fn pool(mana: &[(ManaColor, u8)]) -> [u8; 6] {
+    let mut pool = [0; 6];
+    for &(color, amount) in mana {
+        pool[color.pool_index()] = amount;
+    }
+    pool
+}
+
+/// The cards in the two tests below.
+struct Defense {
+    lands: [ObjectId; 3],
+    counterspell: ObjectId,
+    /// The opponent's Lightning Bolt.
+    bolt: ObjectId,
+}
+
+impl PriorityTable {
+    /// `self.player`'s turn. They cast Harrier Strix, which does what `strix`
+    /// says. The other player may have the Petal. They have 3 life, `lands` and
+    /// Counterspell. In the end step `self.player` casts Lightning Bolt at them
+    /// and passes. From then on `self.player` is the one with the Counterspell.
+    fn await_bolt(&mut self, strix: StrixTaps, lands: [&str; 3]) -> Defense {
+        let opponent = self.player;
+        let player = opponent.opponent();
+        let petal = strix.play(self, player);
+        self.put("Mountain", Zone::Battlefield);
+        let bolt = self.put("Lightning Bolt", Zone::Hand);
+        let state = &mut self.state;
+        let lands =
+            lands.map(|name| put_object_for(state, player, name, Zone::Battlefield, false, false));
+        let counterspell = put_object_for(state, player, "Counterspell", Zone::Hand, false, false);
+        state.players[player.index()].life = 3;
+
+        let mut decision = self.next();
+        while !self.asks_in(&decision, (opponent, Step::End, 0)) {
+            let action = match decision {
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                other => panic!("{}: {other:?}", self.label),
+            };
+            decision = self.act(action);
+        }
+        self.act(Action::CastSpell(bolt));
+        self.act(Action::ChooseTarget(Target::Player(player)));
+        let decision = self.act(Action::Pass);
+        self.player = player;
+        *self = self.copy();
+        let asks = self.asks_in(&decision, (opponent, Step::End, 1));
+        assert!(asks, "{}: {decision:?}", self.label);
+
+        // The mana test goes by the object numbers, and the Petal has the
+        // lowest. Automatic payment goes by the order on the battlefield.
+        assert!(petal.is_none_or(|petal| lands.iter().all(|&land| petal < land)));
+        let battlefield = &self.state.players[player.index()].battlefield;
+        assert!(battlefield.ends_with(&lands), "{}", self.label);
+        Defense {
+            lands,
+            counterspell,
+            bolt,
+        }
+    }
+
+    /// Counterspell is all that can be cast at `decision`. It takes the last of
+    /// the player's mana and counters the Bolt.
+    fn check_bolt_is_countered(&mut self, decision: &Decision, cards: &Defense) {
+        let Decision::CastSpellOrPass {
+            castable_spells, ..
+        } = decision
+        else {
+            panic!("{}: {decision:?}", self.label);
+        };
+        assert_eq!(*castable_spells, [cards.counterspell], "{}", self.label);
+        self.act(Action::CastSpell(cards.counterspell));
+        self.act(Action::ChooseTarget(Target::Object(cards.bolt)));
+        assert_eq!(self.mana(), [0; 6], "{}", self.label);
+        while !self.state.stack.is_empty() {
+            self.act(Action::Pass);
+        }
+        for spell in [cards.counterspell, cards.bolt] {
+            let zone = self.state.objects.get(spell).zone;
+            assert_eq!(zone, Zone::Graveyard, "{}", self.label);
+        }
+        let life = self.state.players[self.player.index()].life;
+        assert_eq!(life, 3, "{}", self.label);
+    }
+
+    /// The Bolt has killed the player, with Counterspell still in hand.
+    fn check_bolt_has_won(&self, cards: &Defense) {
+        let life = self.state.players[self.player.index()].life;
+        assert_eq!(life, 0, "{}", self.label);
+        let zone = self.state.objects.get(cards.counterspell).zone;
+        assert_eq!(zone, Zone::Hand, "{}", self.label);
+    }
+}
+
+/// The opponent's end step, with their Lightning Bolt at the player, who has 3
+/// life, Counterspell and untapped Island, Mountain and Conduit Pylons. The
+/// Pylons make {U} for {1}. The player taps the Mountain first and pays that {1}
+/// with its {R}. The Island makes the other {U}, and the Bolt is countered.
+///
+/// The mana test skips the Mountain, because automatic payment can use it. So
+/// it only tries the Pylons, once for each color. Automatic payment then takes
+/// the first land on the battlefield for the {1}. That is the Island, and only
+/// one {U} is left (#1708). With the Mountain in front of the Island, the test
+/// finds the Counterspell at the Pylons' {U}.
+///
+/// Before #1618 `ActionWindowsV1` and `ActionWindowsEndStepV1` asked here if
+/// Harrier Strix had tapped the player's Lotus Petal, only because the test
+/// counted the Petal's {W} and paid the {1} with it. That took three tries. Now
+/// they pass, and the Bolt kills the player. Without a Petal they always passed.
+/// `HarnessV2` never asks in an end step. The engine and `EngineWindowsV1` ask,
+/// now as before. What happened before #1618 comes from reading that code, not
+/// from a run.
+#[test]
+#[cfg_attr(
+    feature = "eternal-fixtures",
+    ignore = "with the Eternal cards the mana test tries every land"
+)]
+fn issue1618_a_petal_tapped_by_harrier_strix_opens_no_window_to_filter_a_mountains_red() {
+    let island_first = ["Island", "Mountain", "Conduit Pylons"];
+    let mountain_first = ["Mountain", "Island", "Conduit Pylons"];
+    for (strix, lands, enables, tries) in [
+        (StrixTaps::Petal, island_first, false, 5),
+        (StrixTaps::ItselfAlone, island_first, false, 5),
+        // The Petal's {W}, and then the Pylons' {W} and {U}.
+        (StrixTaps::ItselfBesideThePetal, island_first, true, 3),
+        // The Pylons' {W} and {U}.
+        (StrixTaps::Petal, mountain_first, true, 2),
+        (StrixTaps::ItselfAlone, mountain_first, true, 2),
+    ] {
+        for mut table in PriorityTable::all() {
+            let cards = table.await_bolt(strix, lands);
+            table.check_mana_test(enables, tries);
+            let (asked, passed) = table.windows([false, enables, enables, true]);
+            for table in passed {
+                table.check_bolt_has_won(&cards);
+            }
+            if enables {
+                continue;
+            }
+            let [island, mountain, pylons] = cards.lands;
+            for mut table in asked {
+                table.act(Action::ActivateManaAbility(mountain));
+                assert_eq!(table.mana(), pool(&[(ManaColor::R, 1)]), "{}", table.label);
+                let blue = Action::ActivateManaAbilityChoice(pylons, ManaColor::U);
+                let decision = table.act(blue);
+                assert_eq!(table.mana(), pool(&[(ManaColor::U, 1)]), "{}", table.label);
+                assert!(!table.state.objects.get(island).tapped, "{}", table.label);
+                table.check_bolt_is_countered(&decision, &cards);
+            }
+        }
+    }
+}
+
+/// The same with a Swamp in the Mountain's place, first on the battlefield. At
+/// first automatic payment takes the Swamp for the Pylons' {1}, so the two
+/// `ActionWindows` rules ask. Then the player taps the Island, and its {U} is
+/// floating. Now they tap the Swamp for {B}. Generic costs take {B} before {U},
+/// so the Pylons' {U} costs the {B}, and {U}{U} pays for Counterspell.
+///
+/// The mana test skips the Swamp. It tries each color of the Pylons, and each
+/// time the floating {U} pays (#1708). Before #1618 the two rules asked here if
+/// Harrier Strix had tapped the player's Petal, only because the test counted
+/// the Petal's own {U}, at its seventh try. Now they pass, and the Bolt kills the
+/// player. Without a Petal they always passed. `HarnessV2` never asks in an end
+/// step. The engine and `EngineWindowsV1` ask, now as before. What happened
+/// before #1618 comes from reading that code, not from a run.
+#[test]
+#[cfg_attr(
+    feature = "eternal-fixtures",
+    ignore = "with the Eternal cards the mana test tries every land"
+)]
+fn issue1618_a_petal_tapped_by_harrier_strix_opens_no_window_to_filter_a_swamps_black() {
+    for (strix, enables, first_tries, tries) in [
+        (StrixTaps::Petal, false, 2, 5),
+        (StrixTaps::ItselfAlone, false, 2, 5),
+        // At first the Petal's {W}, and then the Pylons' {W} and {U}. With {U}
+        // floating the Petal's {W}, the Pylons' five colors after it, and then
+        // the Petal's {U}.
+        (StrixTaps::ItselfBesideThePetal, true, 3, 7),
+    ] {
+        for mut table in PriorityTable::all() {
+            let cards = table.await_bolt(strix, ["Swamp", "Island", "Conduit Pylons"]);
+            let [swamp, island, pylons] = cards.lands;
+            let window = table.window();
+            table.check_mana_test(true, first_tries);
+            let (asked, _) = table.windows([false, true, true, true]);
+            // The engine, the two `ActionWindows` rules and `EngineWindowsV1`.
+            for (mut table, still_asks) in asked.into_iter().zip([true, enables, enables, true]) {
+                let decision = table.act(Action::ActivateManaAbility(island));
+                let asks = table.asks_in(&decision, window);
+                assert_eq!(asks, still_asks, "{}: {decision:?}", table.label);
+                if !asks {
+                    table.check_bolt_has_won(&cards);
+                    continue;
+                }
+                table.act(Action::ActivateManaAbility(swamp));
+                let both = pool(&[(ManaColor::U, 1), (ManaColor::B, 1)]);
+                assert_eq!(table.mana(), both, "{}", table.label);
+                let blue = Action::ActivateManaAbilityChoice(pylons, ManaColor::U);
+                let decision = table.act(blue);
+                // The {B} paid, not the {U}.
+                assert_eq!(table.mana(), pool(&[(ManaColor::U, 2)]), "{}", table.label);
+                table.check_bolt_is_countered(&decision, &cards);
+            }
+
+            table.act(Action::ActivateManaAbility(island));
+            table.check_mana_test(enables, tries);
+            let (_, passed) = table.windows([false, enables, enables, true]);
+            for table in passed {
+                table.check_bolt_has_won(&cards);
             }
         }
     }
