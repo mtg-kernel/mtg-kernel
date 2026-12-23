@@ -52,6 +52,25 @@ struct RowV1 {
     vector: Vec<i32>,
 }
 
+/// The last table parsed: its file's SHA-256 and its state, weight zero.
+type KeptTableV1 = Option<(String, CardSemanticsV1)>;
+
+/// `None` if the lock is poisoned, which callers treat as no kept table.
+#[cfg(not(test))]
+fn with_kept_table_v1<R>(f: impl FnOnce(&mut KeptTableV1) -> R) -> Option<R> {
+    static KEPT: std::sync::Mutex<KeptTableV1> = std::sync::Mutex::new(None);
+    Some(f(&mut *KEPT.lock().ok()?))
+}
+
+/// Unit tests run in parallel threads, so each test thread keeps its own.
+#[cfg(test)]
+fn with_kept_table_v1<R>(f: impl FnOnce(&mut KeptTableV1) -> R) -> Option<R> {
+    thread_local! {
+        static KEPT: std::cell::RefCell<KeptTableV1> = const { std::cell::RefCell::new(None) };
+    }
+    KEPT.with(|kept| Some(f(&mut kept.borrow_mut())))
+}
+
 impl CardSemanticsConfigV1 {
     pub(crate) fn load_v1(&self) -> Result<CardSemanticsV1, String> {
         use std::io::Read;
@@ -78,6 +97,22 @@ impl CardSemanticsConfigV1 {
         if digest != self.table_sha256 {
             return Err("card semantics table sha256 differs".into());
         }
+        // The state depends on these bytes and on the card database compiled
+        // into this program, nothing else, so the same digest gives the same
+        // state. Only a table that passed every check below is kept.
+        let kept = with_kept_table_v1(|kept| {
+            let (kept_digest, state) = kept.as_ref()?;
+            (*kept_digest == digest).then(|| state.clone())
+        });
+        if let Some(state) = kept.flatten() {
+            return Ok(state);
+        }
+        let state = Self::parse_v1(bytes, &digest)?;
+        with_kept_table_v1(|kept| *kept = Some((digest, state.clone())));
+        Ok(state)
+    }
+
+    fn parse_v1(bytes: &[u8], digest: &str) -> Result<CardSemanticsV1, String> {
         let table: TableV1 = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
         if table.schema != "card_semantics_table/v1"
             || table.kernel_carddb_hash != format!("{:016x}", crate::card_def::KERNEL_CARDDB_HASH)
@@ -310,6 +345,58 @@ mod tests {
             .unwrap_err()
             .contains("kernel_carddb_hash"));
     }
+    /// A kept table gives the state a parse gives, untouched by what callers
+    /// did to theirs, and the file is read and checked every time.
+    #[test]
+    fn a_kept_table_equals_a_parsed_one_and_never_hides_a_changed_file() {
+        let root = crate::test_temp_dir_v1::TempTestDir::new_v1("card-table-kept");
+        let kept_digest = || with_kept_table_v1(|kept| Some(kept.as_ref()?.0.clone())).flatten();
+        let write = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::write(&path, bytes).unwrap();
+            CardSemanticsConfigV1 {
+                table_path: path,
+                ..config(bytes)
+            }
+        };
+        let bytes = table_bytes(format!("{:016x}", crate::card_def::KERNEL_CARDDB_HASH));
+        let mut other: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        other["cards"][0]["vector"][0] = 96.into();
+        let other = serde_json::to_vec(&other).unwrap();
+        let first = write("first.json", &bytes);
+        let second = write("second.json", &other);
+        with_kept_table_v1(|kept| *kept = None);
+        for _ in 0..2 {
+            for (table, bytes) in [(&first, &bytes), (&second, &other)] {
+                let parsed = CardSemanticsConfigV1::parse_v1(bytes, &table.table_sha256).unwrap();
+                for _ in 0..2 {
+                    let mut state = table.load_v1().unwrap();
+                    assert_eq!(kept_digest().as_ref(), Some(&table.table_sha256));
+                    assert_eq!(state.pathway, parsed.pathway);
+                    assert_eq!(state.section_v1(), parsed.section_v1());
+                    state.pathway.set_weight_v1(vec![1.0; 32]);
+                    state.p_step = 7;
+                }
+            }
+        }
+        // The second table is the kept one. Its file still has to match.
+        for changed in [&bytes[..], &other[..other.len() - 1], &[]] {
+            std::fs::write(&second.table_path, changed).unwrap();
+            assert_eq!(
+                second.load_v1().unwrap_err(),
+                "card semantics table sha256 differs"
+            );
+        }
+        std::fs::remove_file(&second.table_path).unwrap();
+        assert!(second.load_v1().is_err());
+        // A refused table is not kept, so it is refused again.
+        let wrong = write("wrong.json", &table_bytes("0000000000000000".into()));
+        let refusal = wrong.load_v1().unwrap_err();
+        assert!(refusal.contains("kernel_carddb_hash"));
+        assert_eq!(wrong.load_v1().unwrap_err(), refusal);
+        assert_eq!(kept_digest(), Some(second.table_sha256));
+    }
+
     #[test]
     fn rejects_invalid_table_schema_ids_dimensions_and_inexact_integers() {
         let bytes = table_bytes(format!("{:016x}", crate::card_def::KERNEL_CARDDB_HASH));
