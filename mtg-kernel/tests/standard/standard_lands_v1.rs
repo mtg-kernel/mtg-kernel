@@ -10,7 +10,9 @@ use mtg_kernel::engine::{self, Action, Decision};
 use mtg_kernel::event::{self, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
+use mtg_kernel::rl::legal_action_candidates_v1;
 use mtg_kernel::state::{GameObject, GameState, ObjectStateV4, Step, Target, Zone};
+use mtg_kernel::surface_v2::{SurfaceAction, SurfaceDecision};
 use mtg_kernel::trigger;
 
 #[path = "standard_lands_v1/animation_colors.rs"]
@@ -397,6 +399,65 @@ fn painlands_tap_for_colorless_freely_and_deal_one_damage_for_a_color() {
             "{name}"
         );
     }
+}
+
+/// A pool holds 255 mana of a color. A painland's color that is full is not
+/// offered, and the other mana keeps the action that names its color, even if
+/// it is the last one (#1684).
+#[test]
+fn issue1684_a_painland_leaves_out_a_color_that_is_full() {
+    for player in [PlayerId::P0, PlayerId::P1] {
+        for (name, [first, second]) in PAINLANDS {
+            // The colors that are full, and the ones that fit.
+            let positions: [(&[ManaColor], &[ManaColor]); 4] = [
+                (&[], &[ManaColor::C, first, second]),
+                (&[first], &[ManaColor::C, second]),
+                (&[second], &[ManaColor::C, first]),
+                (&[first, second], &[ManaColor::C]),
+            ];
+            for (full, fits) in positions {
+                let mut state = ready_at(player, Step::Main1);
+                let land = put(&mut state, player, name, Zone::Battlefield);
+                let seat = &mut state.players[player.index()];
+                seat.mana_pool = [254; 6];
+                for color in full {
+                    seat.mana_pool[color.pool_index()] = 255;
+                }
+                let floating = seat.mana_pool;
+                next(&mut state);
+                for color in [ManaColor::C, first, second] {
+                    let label = format!("{name}, {player:?}, {full:?}, {color:?}");
+                    let mut tapped = state.clone();
+                    let action = Action::ActivateManaAbilityChoice(land, color);
+                    assert_eq!(
+                        offered(&state).contains(&action),
+                        fits.contains(&color),
+                        "{label}"
+                    );
+                    let stepped = engine::step(&mut tapped, action);
+                    assert_eq!(stepped.is_ok(), fits.contains(&color), "{label}");
+                    let mut left = floating;
+                    left[color.pool_index()] = 255;
+                    assert_eq!(pool(&tapped, player), left, "{label}");
+                    assert_eq!(tapped.objects.get(land).tapped, stepped.is_ok(), "{label}");
+                }
+            }
+        }
+    }
+}
+
+/// The actions of the current decision, as the menu lists them.
+fn offered(state: &GameState) -> Vec<Action> {
+    let mut state = state.clone();
+    let decision = SurfaceDecision::Decision(next(&mut state));
+    legal_action_candidates_v1(&decision, &state)
+        .unwrap()
+        .into_iter()
+        .filter_map(|row| match row.surface_action {
+            SurfaceAction::Action(action) => Some(action),
+            _ => None,
+        })
+        .collect()
 }
 
 #[test]

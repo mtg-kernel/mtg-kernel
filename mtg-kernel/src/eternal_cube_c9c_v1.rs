@@ -696,7 +696,15 @@ pub(crate) fn nissa_mana(state: &GameState, land: ObjectId) -> usize {
     {
         return 0;
     }
-    count_active_controlled(state, live.controller, NISSA)
+    // The mana menu asks this near a full pool, so it counts the permanents
+    // without a list of them. The Forest check above can build a short list
+    // of the land's subtypes.
+    let battlefields = state.players.iter().flat_map(|seat| &seat.battlefield);
+    battlefields
+        .filter(|&&id| {
+            state.objects.get(id).controller == live.controller && active_named(state, id, NISSA)
+        })
+        .count()
 }
 
 /// Nissa, Who Shakes the World: "Whenever you tap a Forest for mana, add an
