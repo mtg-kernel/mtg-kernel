@@ -18,6 +18,32 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 97 puts the copy effects on one permanent into their right order and lets a
+/// copy have more of what a copy effect added to the original, in builds with
+/// the Eternal cards. When one of several copies ends, the newest of the
+/// others shows, or the card itself (#1211, #1212, #1215). A copy that
+/// Thespian's Stage makes has no end, also when Stage's ability was used under
+/// a Shifting Woodland copy or by Absorbing Man, and Woodland's own copy no
+/// longer keeps Stage's ability (#1217, #1535). Curie's combat draw belongs to
+/// the copy her ability makes, and is no longer lost when that creature leaves
+/// or an Assimilation Aegis does (#1213). A newer copy hides what an older one
+/// had added: the sacrifice of Phantasmal Image, the artifact type of
+/// Phyrexian Metamorph, the 4/4 of Superior Spider-Man, the haste of
+/// Reflection of Kiki-Jiki's token and the values of a prototyped
+/// Boulderbranch Golem (#1576). Copies now have that haste (#1609), and token
+/// copies have the other additions named here, all creature types of a
+/// changeling, and the back face from the start if they copy one (#1644).
+/// Reflection's token of a prototyped Golem is prototyped (#1610), and so is
+/// Absorbing Man as a copy of one (#1577). Reflection and Blue Sun's Twilight
+/// no longer turn a face-down creature into a token of its hidden card: the
+/// game stops there, in Standard builds too (#1672). A creature cast face down
+/// with morph has no ward (#1599), and a copy, or a creature turned face up,
+/// has the ward of the card it shows (#1537, #1594). A card that is a copy
+/// still offers its own creature types for Cavern of Souls, Secluded Courtyard
+/// and Shared Triumph (#1310). Many legal games no longer stop when a returned
+/// Phyrexian Metamorph copies a permanent that has several copies; a few still
+/// do (#1766, #1767).
+///
 /// 96 corrects cards that enter together or as a copy, in builds with the
 /// Eternal cards. With Stronghold Gambit, the owner of a revealed Phyrexian
 /// Metamorph is asked what it copies, where the game stopped before. The land
@@ -365,7 +391,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 96;
+pub const ENGINE_RULES_VERSION_V1: u32 = 97;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
