@@ -22,8 +22,9 @@ const TREASURE: &str = "Treasure Token";
 
 /// Artifacts that are tapped and sacrificed for mana of any color: name,
 /// generic mana to pay, and amount made.
-const SOURCES: [(&str, u8, u8); 3] = [
+const SOURCES: [(&str, u8, u8); 4] = [
     (TREASURE, 0, 1),
+    ("Lotus Petal", 0, 1),
     ("Black Lotus", 0, 3),
     ("Chromatic Star", 1, 1),
 ];

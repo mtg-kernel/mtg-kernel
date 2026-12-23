@@ -20564,9 +20564,12 @@ fn rich_mana_ability_is_payable(
                     state.players[player.index()].life,
                 )
         }
-        ManaAbilityCostDef::SacrificeSelf
-        | ManaAbilityCostDef::PutMinus0Minus1CounterOnSelf
-        | ManaAbilityCostDef::None => true,
+        // Tinder Wall's and the Eldrazi tokens' costs have no tap symbol.
+        ManaAbilityCostDef::SacrificeSelf => {
+            !is_lotus_petal_cost(def, rich.cost)
+                || !(object.tapped || creature_summoning_sick(state, source, def))
+        }
+        ManaAbilityCostDef::PutMinus0Minus1CounterOnSelf | ManaAbilityCostDef::None => true,
         ManaAbilityCostDef::DiscardHandAndSacrificeSelfV1 => {
             crate::eternal_cards_v1::e3::instant_speed_mana_ability_allowed(state, player)
         }
@@ -21264,6 +21267,7 @@ fn available_mana_ability_choices_unreplaced_into(
                     && mana_payment_with_room(
                         player,
                         source,
+                        def,
                         rich,
                         &Cost::zero(),
                         &mana::PaymentPlan::default(),
@@ -21380,6 +21384,7 @@ fn available_mana_ability_choices_unreplaced_into(
                     || mana_payment_with_room(
                         player,
                         source,
+                        def,
                         additional.ability,
                         &mana_cost,
                         &payment,
@@ -21623,6 +21628,12 @@ fn tap_output_will_be_replaced(
     }
 }
 
+/// Lotus Petal's cost is "{T}, Sacrifice this artifact". Its definition
+/// leaves out the {T}, so the checks for a tap symbol add it by name.
+fn is_lotus_petal_cost(def: &card_def::CardDef, cost: ManaAbilityCostDef) -> bool {
+    cost == ManaAbilityCostDef::SacrificeSelf && def.name == "Lotus Petal"
+}
+
 /// The payment for the mana cost of `ability` that leaves room in the pool
 /// for all the mana it makes for `color`: `usual`, or if that leaves too
 /// little, one that spends more floating mana of the full color. None if
@@ -21631,9 +21642,11 @@ fn tap_output_will_be_replaced(
 /// It covers free abilities (#1683, #1684), a source that is tapped and
 /// sacrificed for its own mana, where Badgermole Cub adds {G} for a creature
 /// (#1619), and paid abilities like Prophetic Prism's or Heap Gate's (#1661).
+#[allow(clippy::too_many_arguments)]
 fn mana_payment_with_room<'a>(
     player: PlayerId,
     source: ObjectId,
+    def: &card_def::CardDef,
     ability: ManaAbilityDef,
     mana_cost: &Cost,
     usual: &'a mana::PaymentPlan,
@@ -21641,7 +21654,8 @@ fn mana_payment_with_room<'a>(
     state: &GameState,
 ) -> Option<std::borrow::Cow<'a, mana::PaymentPlan>> {
     let usual = std::borrow::Cow::Borrowed(usual);
-    let sacrificed = ability.cost == ManaAbilityCostDef::TapAndSacrificeSelf;
+    let sacrificed = ability.cost == ManaAbilityCostDef::TapAndSacrificeSelf
+        || is_lotus_petal_cost(def, ability.cost);
     let paid = mana_cost.generic != 0;
     // The menu for a creature cost checks each creature by itself.
     let free = *mana_cost == Cost::zero()
@@ -21766,6 +21780,12 @@ fn mana_ability_cost_taps_source(cost: ManaAbilityCostDef) -> bool {
             | ManaAbilityCostDef::TapSelfSacrificeControlledCreatureV1
             | ManaAbilityCostDef::TapSelfSacrificeControlledWithSubtypeV1(_)
     )
+}
+
+/// `mana_ability_cost_taps_source` for an ability of `def`.
+#[cfg(feature = "eternal-fixtures")]
+fn mana_ability_taps_source(def: &card_def::CardDef, cost: ManaAbilityCostDef) -> bool {
+    mana_ability_cost_taps_source(cost) || is_lotus_petal_cost(def, cost)
 }
 
 fn tap_output_fits(
@@ -21949,6 +21969,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
                     || mana_payment_with_room(
                         player,
                         source,
+                        definition,
                         additional.ability,
                         &Cost::zero(),
                         &mana::PaymentPlan::default(),
@@ -22109,6 +22130,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
                 mana_payment_with_room(
                     player,
                     source,
+                    definition,
                     ability.ability,
                     &cost,
                     &usual,
@@ -22257,7 +22279,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
         #[cfg(feature = "eternal-fixtures")]
         if amount > 0 || bundle.as_ref().is_some_and(|colors| !colors.is_empty()) {
             creature_tapped = !without_cubs
-                && mana_ability_cost_taps_source(rich.cost)
+                && mana_ability_taps_source(definition, rich.cost)
                 && object_has_type(state, source, CardType::Creature);
         }
 
@@ -22476,7 +22498,7 @@ fn activate_mana_ability_for_with_checkpoint_scoped(
     #[cfg(feature = "eternal-fixtures")]
     if !empty_tap
         && cost_targets.len() != 2
-        && rich.is_none_or(|r| mana_ability_cost_taps_source(r.cost))
+        && rich.is_none_or(|r| mana_ability_taps_source(definition, r.cost))
     {
         crate::eternal_e5a_v1::note_tapped_for_mana(state, player, source);
         // Each tap observer may itself be the crossing: no use record, trigger,
