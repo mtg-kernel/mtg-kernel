@@ -153,6 +153,9 @@ pub(crate) fn absent(state: &GameState, name: &str) -> bool {
             .any(|bit| names.bits[bit / 64].get() & (1 << (bit % 64)) == 0);
         #[cfg(test)]
         if absent {
+            if SEARCH_ALL.get() {
+                return false;
+            }
             check_absent(state, name);
         }
         absent
@@ -163,6 +166,8 @@ pub(crate) fn absent(state: &GameState, name: &str) -> bool {
 thread_local! {
     /// The names whose absence the open frame has already checked.
     static CHECKED: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
+    /// Set while a test wants every search to run, inside frames too.
+    static SEARCH_ALL: Cell<bool> = const { Cell::new(false) };
 }
 
 /// Test builds compare each "not there" with the full search, once per frame
@@ -586,6 +591,65 @@ mod tests {
         assert_eq!(ask(&state), [false, false]);
     }
 
+    /// A permanent that lost its abilities reads no condition of its own. A
+    /// damaged saved state can hold a controller outside the two seats, which
+    /// would stop two of the conditions.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn a_suppressed_permanent_reads_no_condition_of_its_own() {
+        use crate::card_def::Keywords;
+        use crate::standard_statics_v1::conditional_self_keywords;
+        for (name, keyword) in [
+            ("Djeru and Hazoret", Keywords::HASTE),
+            ("Essence Channeler", Keywords::FLYING),
+            ("Razorkin Needlehead", Keywords::FIRST_STRIKE),
+            ("Teething Wurmlet", Keywords::DEATHTOUCH),
+            ("Warden of the Inner Sky", Keywords::VIGILANCE),
+        ] {
+            // Every condition holds.
+            let mut state = ready_state();
+            let id = put(&mut state, PlayerId::P0, name, Zone::Battlefield);
+            for _ in 0..3 {
+                put(&mut state, PlayerId::P0, "Mox Pearl", Zone::Battlefield);
+            }
+            let source = put(&mut state, PlayerId::P1, OTHER, Zone::Battlefield);
+            state.players[0].hand.clear();
+            state.active_player = PlayerId::P0;
+            state.record_life_loss_v1(PlayerId::P0);
+            state.objects.get_mut(id).counters.plus1_plus1 = 3;
+            let ask = |state: &GameState| {
+                let searched = conditional_self_keywords(state, id);
+                assert!(with_frame(state, || conditional_self_keywords(state, id)) == searched);
+                searched
+            };
+            assert!(ask(&state).has(keyword), "{name}");
+            let source = crate::state::ObjectLinkV4 {
+                object: source,
+                zone_change_count: state.objects.get(source).zone_change_count,
+            };
+            state.objects.get_mut(id).v4.creature_upgrade =
+                Some(crate::standard_creatures_v1::CreatureUpgradeV1 {
+                    suppressed_by: vec![crate::standard_creatures_v1::TidebinderSuppressionV1 {
+                        source,
+                        timestamp: 8,
+                    }],
+                    ..Default::default()
+                });
+            assert!(ask(&state) == Keywords::NONE, "{name}");
+            state.objects.get_mut(id).controller = PlayerId(2);
+            assert!(ask(&state) == Keywords::NONE, "{name}");
+        }
+    }
+
+    /// `run`'s result with every search done in full, inside frames too.
+    #[cfg(feature = "eternal-fixtures")]
+    fn searching_all<T>(run: impl FnOnce() -> T) -> T {
+        SEARCH_ALL.set(true);
+        let result = run();
+        SEARCH_ALL.set(false);
+        result
+    }
+
     /// Everything the shortened searches feed, for every object.
     #[cfg(feature = "eternal-fixtures")]
     fn layer_answers(state: &GameState) -> Vec<String> {
@@ -610,7 +674,7 @@ mod tests {
                     "{types:?} {:?} {} {:?} {keywords:?} {} {} {} {:?} {:?}",
                     engine::effective_subtype_ids(state, id),
                     engine::object_color_mask(state, id),
-                    engine::checked_effective_pt(state, id).ok(),
+                    engine::checked_effective_pt(state, id),
                     crate::eternal_vintage_v1::activations_prohibited(state, id),
                     crate::eternal_legacy_e9a_v1::statics::must_attack(state, id),
                     crate::eternal_sideboard_s1g_v1::damps(state, id),
@@ -621,12 +685,28 @@ mod tests {
             .collect()
     }
 
+    /// The answers of the full searches, after comparing them with those of
+    /// the shortened ones: in frames the asked functions open themselves, and
+    /// in one frame around them all.
+    #[cfg(feature = "eternal-fixtures")]
+    fn compared_answers(state: &GameState, what: &str) -> Vec<String> {
+        let full = searching_all(|| layer_answers(state));
+        assert_eq!(layer_answers(state), full, "{what}");
+        assert_eq!(
+            with_frame(state, || layer_answers(state)),
+            full,
+            "{what}, in one frame"
+        );
+        full
+    }
+
     /// Each special card, alone and beside the others, gives the same types,
-    /// subtypes, colors, power, keywords and mana with a frame as without one.
+    /// subtypes, colors, power, keywords and mana with shortened searches as
+    /// with full ones.
     #[cfg(feature = "eternal-fixtures")]
     #[test]
     fn every_shortened_search_answers_the_same_with_and_without_a_frame() {
-        let cards = [
+        let named = [
             "Yavimaya, Cradle of Growth",
             "Urborg, Tomb of Yawgmoth",
             "Mycosynth Lattice",
@@ -669,39 +749,39 @@ mod tests {
             }
         }
         let recipients = board.objects.len();
-        let plain = layer_answers(&board);
-        assert_eq!(with_frame(&board, || layer_answers(&board)), plain);
+        let plain = compared_answers(&board, "no special card");
+        let away = |name| with_frame(&board, || absent(&board, name));
+        assert!(away("Null Rod"));
+        assert!(!searching_all(|| away("Null Rod")));
+        // Also every card of this build whose search these answers skipped.
+        let mut cards = with_frame(&board, || {
+            layer_answers(&board);
+            CHECKED.with_borrow(Vec::clone)
+        });
+        cards.retain(|name| card_id_by_name(name).is_some());
+        assert!(cards.iter().any(|name| name == "Null Rod"), "{cards:?}");
+        cards.extend(named.map(String::from));
+        cards.sort();
+        cards.dedup();
         let mut crowded = board.clone();
         let mut changing = Vec::new();
-        for name in cards {
+        for name in &cards {
             for owner in [PlayerId::P0, PlayerId::P1] {
                 let mut state = board.clone();
                 put(&mut state, owner, name, Zone::Battlefield);
-                let searched = layer_answers(&state);
-                assert_eq!(
-                    with_frame(&state, || layer_answers(&state)),
-                    searched,
-                    "{name}"
-                );
-                if searched[..recipients] != plain[..] {
-                    changing.push(name);
+                let answers = compared_answers(&state, name);
+                if answers[..recipients] != plain[..] {
+                    changing.push(name.as_str());
                 }
             }
             put(&mut crowded, PlayerId::P0, name, Zone::Battlefield);
         }
-        assert_eq!(
-            with_frame(&crowded, || layer_answers(&crowded)),
-            layer_answers(&crowded)
-        );
+        compared_answers(&crowded, "every special card");
         for hidden in ["Mycosynth Lattice", "Goblin Warchief", "Mountain"] {
             let mut state = crowded.clone();
             let id = put(&mut state, PlayerId::P1, hidden, Zone::Battlefield);
             turn_face_down(&mut state, id);
-            assert_eq!(
-                with_frame(&state, || layer_answers(&state)),
-                layer_answers(&state),
-                "face-down {hidden}"
-            );
+            compared_answers(&state, &format!("face-down {hidden}"));
         }
         // The board is not a vacuous witness: these change other permanents.
         for name in [

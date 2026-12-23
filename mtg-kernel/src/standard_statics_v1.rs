@@ -41,11 +41,26 @@ fn total_counters(state: &GameState, id: ObjectId) -> i64 {
 
 /// Keywords a permanent grants itself while a printed condition holds.
 pub(crate) fn conditional_self_keywords(state: &GameState, id: ObjectId) -> Keywords {
-    let Some(name) = permanent_definition_name(state, id) else {
+    // Few permanents have such a condition, and a name is cheap to ask. The
+    // abilities still come before any condition: a permanent that lost them
+    // reads none.
+    if !permanent_definition_name(state, id).is_some_and(|name| {
+        matches!(
+            name,
+            "Djeru and Hazoret"
+                | "Razorkin Needlehead"
+                | "Essence Channeler"
+                | "Teething Wurmlet"
+                | "Warden of the Inner Sky"
+        )
+    }) {
+        return Keywords::NONE;
+    }
+    let Some(name) = battlefield_definition_name(state, id) else {
         return Keywords::NONE;
     };
     let controller = state.objects.get(id).controller;
-    let keywords = match name {
+    match name {
         "Djeru and Hazoret" if state.players[controller.index()].hand.len() <= 1 => {
             Keywords(Keywords::VIGILANCE.0 | Keywords::HASTE.0)
         }
@@ -73,12 +88,7 @@ pub(crate) fn conditional_self_keywords(state: &GameState, id: ObjectId) -> Keyw
         "Warden of the Inner Sky" if total_counters(state, id) >= 3 => {
             Keywords(Keywords::FLYING.0 | Keywords::VIGILANCE.0)
         }
-        _ => return Keywords::NONE,
-    };
-    if crate::continuous_characteristics_v1::printed_abilities_active(state, id) {
-        keywords
-    } else {
-        Keywords::NONE
+        _ => Keywords::NONE,
     }
 }
 
