@@ -99,18 +99,11 @@ fn harbinger_timestamp(state: &GameState, object: ObjectId) -> Option<u64> {
 /// Moon ("Nonbasic lands are Mountains."), the later effect winning
 /// (613.7), with that effect's timestamp and the color of the mana ability
 /// it gives. Vision Charm, Spreading Seas and Multiversal Passage set land
-/// types too. A land card that stopped being a land has no land type to set
-/// (205.3d). It drops the setter only if it gets no printed ability back with
-/// that, see `regains_no_ability`. By the rules any other one should drop it
-/// too and have its abilities. It doesn't yet: Valgavoth's Lair would then ask
-/// for its color long after it entered (614.12a), and Urborg would add Swamps.
-///
-/// A permanent that shows a nonland card now can still have the type of
-/// Vision Charm or Passage from when it was a land. It should lose that too
-/// and have its abilities. It doesn't yet: as a copy of Agatha's Soul Cauldron
-/// or Assimilation Aegis it could then use cards that another ability of the
-/// same permanent exiled (607.2a, 607.5).
-fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype, ManaColor)> {
+/// types too.
+fn latest_land_type_setter(
+    state: &GameState,
+    object: ObjectId,
+) -> Option<(u64, Subtype, ManaColor)> {
     let islands = harbinger_timestamp(state, object)
         .map(|timestamp| (timestamp, Subtype::Island, ManaColor::U));
     let mountains = crate::eternal_legacy_e9a_v1::statics::moon_timestamp(state, object)
@@ -127,11 +120,29 @@ fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype
         .into_iter()
         .flatten()
         .max_by_key(|(timestamp, _, _)| *timestamp)
-        .filter(|_| {
-            shows_nonland_card(state, object)
-                || !regains_no_ability(state, object)
-                || crate::engine::object_has_type(state, object, CardType::Land)
-        })
+}
+
+/// Whether `object` has the type that `latest_land_type_setter` sets. A land card
+/// that stopped being a land has no land type to set (205.3d). It drops the
+/// setter only if it gets no printed ability back with that, see
+/// `regains_no_ability`. By the rules any other one should drop it too and have
+/// its abilities. It doesn't yet: Valgavoth's Lair would then ask for its color
+/// long after it entered (614.12a), and Urborg would add Swamps.
+///
+/// A permanent that shows a nonland card now can still have the type of
+/// Vision Charm or Passage from when it was a land. It should lose that too
+/// and have its abilities. It doesn't yet: as a copy of Agatha's Soul Cauldron
+/// or Assimilation Aegis it could then use cards that another ability of the
+/// same permanent exiled (607.2a, 607.5).
+fn keeps_set_land_type(state: &GameState, object: ObjectId) -> bool {
+    shows_nonland_card(state, object)
+        || !regains_no_ability(state, object)
+        || crate::engine::object_has_type(state, object, CardType::Land)
+}
+
+/// The latest land type setter, unless `object` drops it.
+fn land_type_setter(state: &GameState, object: ObjectId) -> Option<(u64, Subtype, ManaColor)> {
+    latest_land_type_setter(state, object).filter(|_| keeps_set_land_type(state, object))
 }
 
 /// Whether `object` would have no printed ability without a land type setter
@@ -251,10 +262,15 @@ pub(crate) fn granted_ability_removal_timestamp(
 /// "in addition to its other land types" by an effect later than both
 /// (Yavimaya, Cradle of Growth; Urborg, Tomb of Yawgmoth; Navigator's
 /// Compass) is added again; an earlier one stays removed.
+///
+/// A permanent that drops its setter because it is no land has no land type at
+/// all. Kellan, Planar Trailblazer's ability can leave it the printed ones, and
+/// the setter still takes those. Nothing adds one to it, see `takes_land_types`.
 pub(crate) fn adjust_subtypes(state: &GameState, object: ObjectId, subtype_ids: &mut Vec<u16>) {
-    let setter = land_type_setter(state, object);
+    let latest = latest_land_type_setter(state, object);
+    let setter = latest.filter(|_| keeps_set_land_type(state, object));
     let alpine = crate::eternal_sideboard_s1g_v1::alpine_timestamp(state, object);
-    if setter.is_none() && alpine.is_none() {
+    if latest.is_none() && alpine.is_none() {
         return;
     }
     subtype_ids.retain(|&id| LAND_TYPES.iter().all(|land| land.stable_id() != id));

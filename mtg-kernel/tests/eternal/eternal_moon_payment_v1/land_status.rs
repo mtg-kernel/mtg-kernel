@@ -86,6 +86,20 @@ fn check_subtypes(state: &GameState, object: ObjectId, expected: &[Subtype], wha
     );
 }
 
+/// The basic land types that `object` has, in WUBRG order.
+fn basic_types(state: &GameState, object: ObjectId) -> Vec<Subtype> {
+    [
+        Subtype::Plains,
+        Subtype::Island,
+        Subtype::Swamp,
+        Subtype::Mountain,
+        Subtype::Forest,
+    ]
+    .into_iter()
+    .filter(|&subtype| engine::has_effective_subtype(state, object, subtype))
+    .collect()
+}
+
 /// An untapped land of the priority player's that is exactly `subtypes` and
 /// taps for exactly one mana of one of `colors`.
 fn check_land(
@@ -2132,6 +2146,15 @@ const KATILDA: &str = "Katilda, Dawnhart Prime";
 /// makes it a Scout, and Kellan's first ability makes that a Human. Painter's Servant
 /// makes everything blue. Returns the Vehicle and the Aura.
 fn human_vehicle(actor: PlayerId, name: &str) -> (GameState, ObjectId, ObjectId) {
+    human_vehicle_under(actor, name, None)
+}
+
+/// The same, with a `setter` that `actor` casts before Swift Reconfiguration.
+fn human_vehicle_under(
+    actor: PlayerId,
+    name: &str,
+    setter: Option<&str>,
+) -> (GameState, ObjectId, ObjectId) {
     let mut state = game(actor);
     let land = put(&mut state, actor, name, Zone::Battlefield);
     if !engine::object_has_type(&state, land, CardType::Creature) {
@@ -2140,6 +2163,9 @@ fn human_vehicle(actor: PlayerId, name: &str) -> (GameState, ObjectId, ObjectId)
     let cauldron = "Agatha's Soul Cauldron";
     let cauldron = put(&mut state, actor, cauldron, Zone::Battlefield);
     let figure = borrow_from_cauldron(&mut state, actor, cauldron, land, "Figure of Fable");
+    if let Some(setter) = setter {
+        cast_setter(&mut state, actor, setter);
+    }
     let targets = [Target::Object(land)];
     let swift = cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
 
@@ -2212,7 +2238,14 @@ fn with_katilda(state: &GameState, actor: PlayerId) -> GameState {
 }
 
 /// The events since `start` tapped `vehicle` once and added one {U}, nothing else.
-fn check_one_blue_tap(state: &GameState, actor: PlayerId, vehicle: ObjectId, start: usize) {
+/// Only `green` {G} is left in the pool.
+fn check_one_blue_tap(
+    state: &GameState,
+    actor: PlayerId,
+    vehicle: ObjectId,
+    start: usize,
+    green: u8,
+) {
     let events = state.engine.event_history.range_v2(start..);
     let mana: Vec<CommittedEvent> = events
         .iter()
@@ -2226,7 +2259,9 @@ fn check_one_blue_tap(state: &GameState, actor: PlayerId, vehicle: ObjectId, sta
         .collect();
     let blue = added(actor, ManaColor::U);
     assert_eq!(mana, [CommittedEvent::Tap { object: vehicle }, blue]);
-    assert_eq!(state.players[actor.index()].mana_pool, [0; 6]);
+    let mut left = [0; 6];
+    left[ManaColor::G.pool_index()] = green;
+    assert_eq!(state.players[actor.index()].mana_pool, left);
 }
 
 /// `actor`'s crewed `vehicle` has exactly one mana of one of `colors` from Katilda, by
@@ -2253,7 +2288,7 @@ fn check_katildas_mana(
         let start = paid.engine.event_history.len();
         cast(&mut paid, spells[0], &[]);
         assert!(!castable(&mut paid, spells[1]), "{what}");
-        check_one_blue_tap(&paid, actor, vehicle, start);
+        check_one_blue_tap(&paid, actor, vehicle, start, 0);
         settled_choosing_first(&mut paid);
         assert_eq!(paid.objects.get(spells[0]).zone, Zone::Graveyard);
     }
@@ -2298,16 +2333,28 @@ fn issue1519_a_crewed_dryad_arbor_pays_with_katildas_mana() {
 /// The Vehicle has nothing but Katilda's mana: no {G} of the Arbor and no {U} or {R}
 /// of a Volcanic Island, and none of Blood Moon's {R}. Without Katilda it has none at
 /// all. Blood Moon doesn't make it a Mountain, so Katilda's mana is there as well.
+/// Kellan's ability leaves the printed land types, as on `main`. Blood Moon takes them.
 #[test]
 fn issue1519_a_human_vehicle_has_only_katildas_mana() {
     use ManaColor::{G, U};
     for actor in [P0, P1] {
-        for (name, colors) in [(ARBOR, &[U, G][..]), ("Volcanic Island", &[U][..])] {
+        for (name, colors, printed) in [
+            (ARBOR, &[U, G][..], &[Subtype::Forest][..]),
+            (
+                "Volcanic Island",
+                &[U][..],
+                &[Subtype::Island, Subtype::Mountain][..],
+            ),
+        ] {
             let (mut state, vehicle, _) = human_vehicle(actor, name);
             for moon in [false, true] {
                 let what = format!("{name}, Blood Moon: {moon}");
                 if moon {
                     cast_setter(&mut state, actor, MOON);
+                }
+                let printed: &[Subtype] = if moon { &[] } else { printed };
+                for branch in [&state, &reload_mana_game(&state)] {
+                    assert_eq!(basic_types(branch, vehicle), printed, "{what}");
                 }
                 check_katildas_mana(&state, actor, vehicle, &[], &what);
                 let state = with_katilda(&state, actor);
@@ -2321,29 +2368,55 @@ fn issue1519_a_human_vehicle_has_only_katildas_mana() {
 /// type and its mana as a land, and has them again without the Aura, so the effect is
 /// still in force. As a Vehicle it has neither. On `main` it keeps that mana, and
 /// Katilda's is missing. Now her mana is all it has, unless Clarion Conqueror locks
-/// it. From the effect on, everything happens in one main phase, because Vision Charm
-/// and Navigator's Compass last for a turn.
+/// it. Kellan's ability leaves the printed land types, as on `main`, unless the effect
+/// sets the type. Then the Vehicle has none. The effect and all after it happen in one
+/// main phase, because Vision Charm and Navigator's Compass last for a turn. Only the
+/// Passage chose its type before that, as it entered.
 #[test]
 fn issue1519_katildas_mana_replaces_that_of_each_land_type_effect() {
     use ManaColor::{B, G, R, U};
     use Subtype::{Forest, Island, Mountain, Swamp};
     const PASSAGE: &str = "Multiversal Passage";
     const VOLCANIC: &str = "Volcanic Island";
-    // The effect, the land, the type it gets, the colors as a land and Katilda's.
+    const NONE: &[Subtype] = &[];
+    let volcanic = &[Island, Mountain, Forest][..];
+    // The effect and the land, its basic types and colors as a land, and its basic
+    // types and Katilda's colors as a Human Vehicle.
     let rows = [
-        (MOON, ARBOR, Mountain, &[R][..], &[U, G][..]),
-        (MAGUS, ARBOR, Mountain, &[R][..], &[U, G][..]),
-        (HARBINGER, ARBOR, Island, &[U][..], &[U, G][..]),
-        (CHARM, ARBOR, Mountain, &[R][..], &[U, G][..]),
-        (URBORG, ARBOR, Swamp, &[B, G][..], &[U, G][..]),
+        (MOON, ARBOR, &[Mountain][..], &[R][..], NONE, &[U, G][..]),
+        (MAGUS, ARBOR, &[Mountain][..], &[R][..], NONE, &[U, G][..]),
+        (HARBINGER, ARBOR, &[Island][..], &[U][..], NONE, &[U, G][..]),
+        (CHARM, ARBOR, &[Mountain][..], &[R][..], NONE, &[U, G][..]),
+        (
+            URBORG,
+            ARBOR,
+            &[Swamp, Forest][..],
+            &[B, G][..],
+            &[Forest][..],
+            &[U, G][..],
+        ),
         // A Dryad Arbor is a Forest already.
-        (YAVIMAYA, VOLCANIC, Forest, &[U, R, G][..], &[U][..]),
-        (COMPASS, ARBOR, Mountain, &[R, G][..], &[U, G][..]),
-        // It sets its own type.
-        (PASSAGE, PASSAGE, Mountain, &[R][..], &[U][..]),
+        (
+            YAVIMAYA,
+            VOLCANIC,
+            volcanic,
+            &[U, R, G][..],
+            &volcanic[..2],
+            &[U][..],
+        ),
+        (
+            COMPASS,
+            ARBOR,
+            &[Mountain, Forest][..],
+            &[R, G][..],
+            &[Forest][..],
+            &[U, G][..],
+        ),
+        // It sets its own type, and has none printed.
+        (PASSAGE, PASSAGE, &[Mountain][..], &[R][..], NONE, &[U][..]),
     ];
     for actor in [P0, P1] {
-        for (effect, name, land_type, as_land, katildas) in rows {
+        for (effect, name, land_types, as_land, kept, katildas) in rows {
             let (mut state, land) = if name == PASSAGE {
                 animated_passage_with(actor, 3, (Mountain, R))
             } else {
@@ -2375,7 +2448,7 @@ fn issue1519_katildas_mana_replaces_that_of_each_land_type_effect() {
             }
             let turn = state.turn;
             assert!(engine::object_has_type(&state, land, CardType::Land));
-            assert!(engine::has_effective_subtype(&state, land, land_type));
+            assert_eq!(basic_types(&state, land), land_types, "{effect}");
             assert_offers(&mut state, land, as_land, effect);
             if name == VOLCANIC {
                 cast_life(&mut state, actor);
@@ -2392,7 +2465,9 @@ fn issue1519_katildas_mana_replaces_that_of_each_land_type_effect() {
             for other in others {
                 state.objects.get_mut(other).tapped = other != land;
             }
-            assert!(!engine::has_effective_subtype(&state, land, land_type));
+            for branch in [&state, &reload_mana_game(&state)] {
+                assert_eq!(basic_types(branch, land), kept, "{effect}");
+            }
             check_katildas_mana(&state, actor, land, &[], effect);
             let mut granted = with_katilda(&state, actor);
             check_katildas_mana(&granted, actor, land, katildas, effect);
@@ -2408,9 +2483,154 @@ fn issue1519_katildas_mana_replaces_that_of_each_land_type_effect() {
             for mut back in [state.clone(), reload_mana_game(&state)] {
                 remove_setter(&mut back, actor, swift);
                 assert!(engine::object_has_type(&back, land, CardType::Land));
-                assert!(engine::has_effective_subtype(&back, land, land_type));
+                assert_eq!(basic_types(&back, land), land_types, "{effect}");
                 assert_offers(&mut back, land, as_land, effect);
             }
+        }
+    }
+}
+
+/// Nissa adds {G} when her controller taps a Forest. A Dryad Arbor that is a Human
+/// Vehicle keeps its printed Forest, as on `main`, and she adds to Katilda's mana.
+/// Under Harbinger of the Seas it is no Forest and no Island, so she adds nothing.
+#[test]
+fn issue1519_nissa_adds_nothing_for_a_human_vehicle_under_harbinger() {
+    use ManaColor::{G, U};
+    for actor in [P0, P1] {
+        for setter in [None, Some(HARBINGER)] {
+            let (state, arbor, _) = human_vehicle_under(actor, ARBOR, setter);
+            let mut state = with_katilda(&state, actor);
+            cast_from_pool(&mut state, actor, NISSA, &[G; 2], 3, &[]);
+            if setter.is_some() {
+                assert!(basic_types(&state, arbor).is_empty());
+                check_katildas_mana(&state, actor, arbor, &[U, G], "Harbinger");
+                continue;
+            }
+            assert_eq!(basic_types(&state, arbor), [Subtype::Forest]);
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                let events = tap_events(&mut branch, Action::ActivateManaAbilityChoice(arbor, U));
+                let tap = CommittedEvent::Tap { object: arbor };
+                assert_eq!(events, [tap, added(actor, U), added(actor, G)]);
+            }
+        }
+    }
+}
+
+/// Daze returns an Island and costs {1} more beside Thorn of Amethyst. A Volcanic
+/// Island that is a Human Vehicle has one mana from Katilda for that. Without Blood
+/// Moon it is also an Island to return, as on `main`. Under Blood Moon it is none, and
+/// Daze needs a real one. The Vehicle still pays the {1}, and stays.
+#[test]
+fn issue1519_daze_cannot_return_a_human_vehicle_under_blood_moon() {
+    for actor in [P0, P1] {
+        let opponent = opponent_of(actor);
+        for moon in [false, true] {
+            let (mut state, vehicle, _) = human_vehicle(actor, "Volcanic Island");
+            if moon {
+                cast_setter(&mut state, actor, MOON);
+            }
+            let mut state = with_katilda(&state, actor);
+            put(&mut state, actor, "Thorn of Amethyst", Zone::Battlefield);
+            let daze = put(&mut state, actor, "Daze", Zone::Hand);
+            let bolt = put(&mut state, opponent, "Lightning Bolt", Zone::Hand);
+            act(&mut state, Action::Pass);
+            pool(&mut state, opponent, &[ManaColor::R], 1);
+            cast(&mut state, bolt, &[Target::Player(actor)]);
+            act(&mut state, Action::Pass);
+            next(&mut state);
+            assert_eq!(state.priority_player, actor);
+            assert_eq!(state.stack.len(), 1);
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                assert_eq!(castable(&mut branch, daze), !moon);
+            }
+            if !moon {
+                continue;
+            }
+
+            let island = put(&mut state, actor, "Island", Zone::Battlefield);
+            state.objects.get_mut(island).tapped = true;
+            for mut branch in [state.clone(), reload_mana_game(&state)] {
+                cast(&mut branch, daze, &[Target::Object(bolt)]);
+                let now = next(&mut branch);
+                assert!(matches!(now, Decision::CastSpellOrPass { .. }), "{now:?}");
+                assert_eq!(branch.stack.last().unwrap().source, daze);
+                assert_eq!(branch.objects.get(island).zone, Zone::Hand);
+                let live = branch.objects.get(vehicle);
+                assert_eq!((live.zone, live.tapped), (Zone::Battlefield, true));
+                assert_eq!(branch.players[actor.index()].mana_pool, [0; 6]);
+            }
+        }
+    }
+}
+
+/// `actor`'s Volcanic Island is a Human Vehicle, and Blood Moon may come after that.
+/// Beside it are `count` Mountains, and Fireblast is in hand. Returns the Vehicle, the
+/// Moon, the Mountains and Fireblast.
+fn fireblast_board(
+    actor: PlayerId,
+    moon: bool,
+    count: usize,
+) -> (
+    GameState,
+    ObjectId,
+    Option<ObjectId>,
+    Vec<ObjectId>,
+    ObjectId,
+) {
+    let (mut state, vehicle, _) = human_vehicle(actor, "Volcanic Island");
+    let moon = moon.then(|| cast_setter(&mut state, actor, MOON));
+    let mountains = (0..count)
+        .map(|_| put(&mut state, actor, "Mountain", Zone::Battlefield))
+        .collect();
+    let fireblast = put(&mut state, actor, "Fireblast", Zone::Hand);
+    (state, vehicle, moon, mountains, fireblast)
+}
+
+/// What Fireblast can sacrifice now, with `left` Mountains still to choose.
+fn fireblast_choice(state: &mut GameState, left: u8) -> Vec<ObjectId> {
+    match next(state) {
+        Decision::ChooseCostTargets {
+            remaining,
+            candidates,
+            ..
+        } => {
+            assert_eq!(remaining, left);
+            candidates
+        }
+        other => panic!("expected the Mountains for Fireblast, got {other:?}"),
+    }
+}
+
+/// Fireblast resolved, and `sacrificed` paid for it.
+fn check_fireblast(state: &mut GameState, actor: PlayerId, sacrificed: &[ObjectId]) {
+    settled(state);
+    for &land in sacrificed {
+        assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+    }
+    assert_eq!(state.players[opponent_of(actor).index()].life, 16);
+}
+
+/// On `main` a Volcanic Island that is a Human Vehicle is a Mountain under Blood Moon,
+/// and Fireblast can sacrifice it. It is no land, so that payment was wrong and is
+/// gone. Without Blood Moon it keeps its printed Mountain, as on `main`. Fireblast can
+/// sacrifice it there, also in a game saved during that choice.
+#[test]
+fn issue1519_fireblast_cannot_sacrifice_a_human_vehicle_under_blood_moon() {
+    for actor in [P0, P1] {
+        let opponent = Target::Player(opponent_of(actor));
+        let (state, _, _, _, fireblast) = fireblast_board(actor, true, 1);
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            assert!(!castable(&mut branch, fireblast));
+        }
+
+        let (mut state, vehicle, _, mountains, fireblast) = fireblast_board(actor, false, 1);
+        cast(&mut state, fireblast, &[opponent]);
+        let both = [vehicle, mountains[0]];
+        assert_eq!(fireblast_choice(&mut state, 2), both);
+        for mut branch in [state.clone(), reload_mana_game(&state)] {
+            assert_eq!(fireblast_choice(&mut branch, 2), both);
+            act(&mut branch, Action::ChooseCostTarget(vehicle));
+            check_fireblast(&mut branch, actor, &both);
         }
     }
 }
@@ -2711,17 +2931,28 @@ fn issue1519_daze_cannot_return_a_multiversal_passage_that_is_a_vehicle() {
 /// Runs `cast` in a game with the older rule for the Vehicle that `swift`
 /// makes, or with `new` in the game as it is, and returns its reload.
 fn saved_during_a_cast(
-    mut state: GameState,
+    state: GameState,
     swift: ObjectId,
     new: bool,
     cast: impl FnOnce(&mut GameState),
 ) -> GameState {
-    let swift_card = state.objects.get(swift).card_def;
-    if !new {
-        state.objects.get_mut(swift).card_def = card_id_by_name("Rancor").unwrap();
+    saved_with_stand_in(state, swift, (!new).then_some("Rancor"), cast)
+}
+
+/// Runs `cast` while `permanent` has the definition of `stand_in`, if there is one,
+/// and returns the reload with its own definition.
+fn saved_with_stand_in(
+    mut state: GameState,
+    permanent: ObjectId,
+    stand_in: Option<&str>,
+    cast: impl FnOnce(&mut GameState),
+) -> GameState {
+    let card = state.objects.get(permanent).card_def;
+    if let Some(name) = stand_in {
+        state.objects.get_mut(permanent).card_def = card_id_by_name(name).unwrap();
     }
     cast(&mut state);
-    state.objects.get_mut(swift).card_def = swift_card;
+    state.objects.get_mut(permanent).card_def = card;
     reload_mana_game(&state)
 }
 
@@ -3126,41 +3357,115 @@ fn issue1519_an_old_save_that_counts_on_the_mana_of_a_vehicle_stops() {
     }
 }
 
+/// Fireblast is choosing its two Mountains, saved when a Human Vehicle under Blood
+/// Moon was still one. While Blood Moon has another definition, the Vehicle has its
+/// printed Mountain, and the choice is the same one. That is a fixture as above. With
+/// one real Mountain the cast is taken back and nothing is paid. With two the choice
+/// goes on without the Vehicle, as in a new game. If the Vehicle is already chosen,
+/// the game stops with nothing sacrificed.
+#[test]
+fn issue1519_an_old_save_while_fireblast_sacrifices_mountains() {
+    for actor in [P0, P1] {
+        let opponent = Target::Player(opponent_of(actor));
+        for (count, vehicle_chosen, new) in [
+            (1, false, false),
+            (2, false, false),
+            (2, false, true),
+            (2, true, false),
+        ] {
+            let (state, vehicle, moon, mountains, fireblast) = fireblast_board(actor, true, count);
+            let stand_in = (!new).then_some(COMPASS);
+            let mut loaded = saved_with_stand_in(state, moon.unwrap(), stand_in, |state| {
+                cast(state, fireblast, &[opponent]);
+                let offered = fireblast_choice(state, 2);
+                assert_eq!(offered.contains(&vehicle), !new);
+                if vehicle_chosen {
+                    act(state, Action::ChooseCostTarget(vehicle));
+                    assert_eq!(fireblast_choice(state, 1), mountains);
+                }
+            });
+            let before = loaded.clone();
+            let pick = Action::ChooseCostTarget(mountains[0]);
+            if vehicle_chosen {
+                assert_eq!(
+                    engine::advance_until_decision(&mut loaded),
+                    Decision::Halted {
+                        mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                        source: fireblast,
+                    }
+                );
+                assert!(engine::step(&mut loaded, pick).is_err());
+                check_nothing_happened(&before, &loaded);
+                continue;
+            }
+            if count == 1 {
+                assert!(!castable(&mut loaded, fireblast));
+                assert_eq!(loaded.objects.get(fireblast).zone, Zone::Hand);
+                assert!(loaded.stack.is_empty());
+                for land in [vehicle, mountains[0]] {
+                    let live = loaded.objects.get(land);
+                    assert_eq!((live.zone, live.tapped), (Zone::Battlefield, false));
+                }
+                continue;
+            }
+            assert_eq!(fireblast_choice(&mut loaded, 2), mountains);
+            reject_tap(&loaded, Action::ChooseCostTarget(vehicle));
+            act(&mut loaded, pick);
+            check_fireblast(&mut loaded, actor, &mountains);
+            assert_eq!(loaded.objects.get(vehicle).zone, Zone::Battlefield);
+        }
+    }
+}
+
 /// Kiora's Dismissal is choosing its targets, and only Katilda's mana on a crewed
 /// Dryad Arbor can pay for it. The saved game has nothing about that payment, so the
 /// older version writes this position too. That comes from the code. No save of the
 /// older version was read. The answer counts at once after loading, and also when the
-/// game has looked at its decision first. The Vehicle pays once.
+/// game has looked at its decision first. The Vehicle pays once. The same goes beside
+/// Nissa and Harbinger of the Seas, also with 255 {G} in the pool. The Arbor is no
+/// Forest there, and Nissa's {G} would have no room.
 #[test]
 fn issue1519_an_old_save_that_counts_on_katildas_mana_goes_on() {
     for actor in [P0, P1] {
-        let (state, arbor, swift) = human_vehicle(actor, ARBOR);
-        let mut state = with_katilda(&state, actor);
-        let dismissal = put(&mut state, actor, "Kiora's Dismissal", Zone::Hand);
-        act(&mut state, Action::CastSpell(dismissal));
-        let target = Target::Object(swift);
-        match next(&mut state) {
-            Decision::ChooseTargets { legal_targets, .. } => assert_eq!(legal_targets, [target]),
-            other => panic!("expected the targets, got {other:?}"),
-        }
-        for at_once in [true, false] {
-            let mut loaded = reload_mana_game(&state);
-            let start = loaded.engine.event_history.len();
-            if !at_once {
+        for (setter, green) in [(None, 0), (Some(HARBINGER), 0), (Some(HARBINGER), 255)] {
+            let (state, arbor, swift) = human_vehicle_under(actor, ARBOR, setter);
+            let mut state = with_katilda(&state, actor);
+            if setter.is_some() {
+                cast_from_pool(&mut state, actor, NISSA, &[ManaColor::G; 2], 3, &[]);
+            }
+            state.players[actor.index()].mana_pool[ManaColor::G.pool_index()] = green;
+            let dismissal = put(&mut state, actor, "Kiora's Dismissal", Zone::Hand);
+            act(&mut state, Action::CastSpell(dismissal));
+            let target = Target::Object(swift);
+            match next(&mut state) {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert_eq!(legal_targets, [target]);
+                }
+                other => panic!("expected the targets, got {other:?}"),
+            }
+            for (reload, at_once) in [(true, true), (true, false), (false, false)] {
+                let mut loaded = if reload {
+                    reload_mana_game(&state)
+                } else {
+                    state.clone()
+                };
+                let start = loaded.engine.event_history.len();
+                if !at_once {
+                    next(&mut loaded);
+                }
+                engine::step(&mut loaded, Action::ChooseTarget(target)).unwrap();
+                if matches!(next(&mut loaded), Decision::ChooseTargets { .. }) {
+                    act(&mut loaded, Action::FinishEffectSelection);
+                }
                 next(&mut loaded);
+                assert_eq!(loaded.stack.len(), 1);
+                assert!(loaded.objects.get(arbor).tapped);
+                check_one_blue_tap(&loaded, actor, arbor, start, green);
+                settled(&mut loaded);
+                assert_eq!(loaded.objects.get(swift).zone, Zone::Hand);
+                assert_eq!(loaded.objects.get(dismissal).zone, Zone::Graveyard);
+                assert!(engine::object_has_type(&loaded, arbor, CardType::Land));
             }
-            engine::step(&mut loaded, Action::ChooseTarget(target)).unwrap();
-            if matches!(next(&mut loaded), Decision::ChooseTargets { .. }) {
-                act(&mut loaded, Action::FinishEffectSelection);
-            }
-            next(&mut loaded);
-            assert_eq!(loaded.stack.len(), 1);
-            assert!(loaded.objects.get(arbor).tapped);
-            check_one_blue_tap(&loaded, actor, arbor, start);
-            settled(&mut loaded);
-            assert_eq!(loaded.objects.get(swift).zone, Zone::Hand);
-            assert_eq!(loaded.objects.get(dismissal).zone, Zone::Graveyard);
-            assert!(engine::object_has_type(&loaded, arbor, CardType::Land));
         }
     }
 }
