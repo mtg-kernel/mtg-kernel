@@ -2315,7 +2315,7 @@ pub(crate) fn absorbing_form_at_payment(
 ) -> bool {
     before <= state.engine.event_history.len()
         && has_unexpired_absorbing_before(state, host, before)
-        && donor_form_matches(state, host, before, card_def, 0, 0, false)
+        && donor_form_matches(state, host, before, card_def, 0, 0, true)
 }
 
 fn donor_def_and_face_match(
