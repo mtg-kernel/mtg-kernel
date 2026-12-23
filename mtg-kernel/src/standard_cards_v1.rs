@@ -5990,8 +5990,10 @@ pub(crate) fn has_battlefield_copy_origin_v1(state: &GameState, selected: fn(u16
 }
 
 /// End expired copy effects before state-based actions. Starting one is a
-/// separate mandatory attachment trigger, resolved by the controller.
-pub(crate) fn refresh_aegis_copies(state: &mut GameState) {
+/// separate mandatory attachment trigger, resolved by the controller. Returns
+/// whether it ended one; without that the state is unchanged.
+pub(crate) fn refresh_aegis_copies(state: &mut GameState) -> bool {
+    let mut ended = false;
     while let Some(index) = state.standard_v1.as_ref().and_then(|standard| {
         standard.aegis_copies.iter().position(|copy| {
             state.objects.try_get(copy.aegis.0).is_none_or(|live| {
@@ -6007,7 +6009,9 @@ pub(crate) fn refresh_aegis_copies(state: &mut GameState) {
         })
     }) {
         end_aegis_copy(state, index);
+        ended = true;
     }
+    ended
 }
 
 pub(crate) fn aegis_attached(
@@ -7159,6 +7163,69 @@ impl StandardStateV1 {
                 .iter()
                 .any(|&(id, generation, _)| same(id, generation))
             || self.ninjutsu_targets.iter().any(|(_, target)| link(target))
+    }
+}
+
+#[cfg(all(test, feature = "standard-magezero-fixtures"))]
+mod aegis_refresh_tests {
+    use super::*;
+    use crate::policy_observation_v6::tests::{put, ready_state};
+
+    /// A creature that was a copy of a land becomes a creature again inside
+    /// the sweep, after the sweep's first power and toughness check passed.
+    /// The second check comes before the legend rule asks which of two
+    /// permanents stays, so a halt leaves that choice unasked.
+    #[test]
+    fn a_sweep_that_ends_a_copy_checks_power_and_toughness_again() {
+        use crate::card_def::{CardType, Supertype, CARD_DEFS};
+        // No legend is in every build that compiles this test.
+        let legend = CARD_DEFS
+            .iter()
+            .find(|card| {
+                card.supertypes.contains(&Supertype::Legendary)
+                    && !card.types.contains(&CardType::Creature)
+                    && !card.types.contains(&CardType::Planeswalker)
+            })
+            .expect("a legend that is no creature or planeswalker");
+        for (counters, halts) in [(0, false), (i32::MAX, true)] {
+            let mut state = ready_state();
+            put(&mut state, PlayerId::P1, "Island", Zone::Library);
+            let aegis = put(&mut state, PlayerId::P0, "Island", Zone::Battlefield);
+            let host = put(&mut state, PlayerId::P0, "Island", Zone::Battlefield);
+            state.objects.get_mut(host).counters.plus1_plus1 = counters;
+            for _ in 0..2 {
+                put(&mut state, PlayerId::P0, legend.name, Zone::Battlefield);
+            }
+            let own = crate::card_def::card_id_by_name("Llanowar Elves").unwrap();
+            let base = crate::state::ObjectStateV4::from_card_def(own);
+            // The Aegis is attached to nothing, so its copy has expired.
+            state
+                .standard_v1
+                .get_or_insert_with(Default::default)
+                .aegis_copies
+                .push(AegisCopyV1 {
+                    aegis: (aegis, 0),
+                    host: (host, 0),
+                    card_def: own,
+                    name: "Llanowar Elves".into(),
+                    face_index: 0,
+                    color_mask: base.effective_color_mask,
+                    subtype_ids: base.effective_subtype_ids,
+                    ward_generic: 0,
+                    copied_nightmare_v1: false,
+                    attachment_timestamp: 0,
+                });
+            assert_eq!(crate::engine::validate_battlefield_pt(&state), Ok(()));
+            crate::trigger::sba_fixed_point(&mut state);
+            assert_eq!(state.objects.get(host).card_def, own);
+            let halt = (
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                host,
+            );
+            assert_eq!(state.engine.halted, halts.then_some(halt));
+            assert_eq!(state.pending_legend_rule_v1.is_some(), !halts);
+            assert!(!refresh_aegis_copies(&mut state));
+        }
     }
 }
 
