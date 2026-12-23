@@ -1,7 +1,9 @@
 //! Writes made-up training runs for the Cube trainer: fresh synthetic weights
 //! and two-color decks from a given list of cards. No trained model, real card
-//! pool or schedule goes in. The runs serve to record which code a trainer
-//! uses and to time two trainers (`tools/trainer-profile/README.md`).
+//! pool or schedule goes in. The second run also reads the Cube's table of
+//! card descriptions, because the trainer accepts no other. The runs serve to
+//! record which code a trainer uses and to time two trainers
+//! (`tools/trainer-profile/README.md`).
 #![recursion_limit = "512"]
 
 #[cfg(feature = "eternal-fixtures")]
@@ -16,6 +18,8 @@ mod writer {
     use std::path::{Path, PathBuf};
 
     const PAIRS: usize = 8;
+    /// Game numbers from here on are not for made-up games.
+    const NUMBERS_END: u64 = 1 << 63;
 
     const BASICS: [(ManaColor, &str); 5] = [
         (ManaColor::W, "Plains"),
@@ -194,6 +198,9 @@ mod writer {
             .map(|update| {
                 let mut games = Vec::new();
                 for (pair, number) in numbers.by_ref().take(PAIRS).enumerate() {
+                    if number as u64 >= NUMBERS_END - 1 {
+                        return Err("made-up games need numbers below 2^63".into());
+                    }
                     let decks = random_decks(half, number)?;
                     let learner_deck = (number - request.first_number) / 2 % 2;
                     games.extend([0, 1].map(|side| {
