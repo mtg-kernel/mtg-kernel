@@ -16,6 +16,8 @@ use crate::expanded_deck_training_v1::ex1_update_v1::{
     continuation_identity as ex1_continuation_identity_v1, Ex1UpdateOptionsV1, W5UpdateOptionsV1,
 };
 use crate::expanded_deck_training_v1::loaded_source_profile_v1::{scoped_v1, LoadRoleV1};
+#[cfg(feature = "eternal-fixtures")]
+use crate::expanded_deck_training_v1::m3_supervision_v1::{self, AfterV1, SupervisionV1};
 use crate::expanded_deck_training_v1::no_state_digest_v1::is_converted_source_v1;
 use crate::expanded_deck_training_v1::search_targets_v1::{
     continuation_identity as search_targets_continuation_identity_v1, SearchTargetsOpponentV1,
@@ -2429,9 +2431,46 @@ pub fn run_native_expanded_training_v1(
     run_native_expanded_training_noting_v1(config, max_new_iterations, &mut std::io::stderr())
 }
 
+/// [`run_native_expanded_training_v1`] as one supervised start
+/// (`m3_supervision_v1`), whose caller also finishes `supervision`. A
+/// completed run writes what the unsupervised run writes, and its marker.
+#[cfg(feature = "eternal-fixtures")]
+pub fn run_native_expanded_training_supervised_v1(
+    config: &NativeExpandedTrainingRunV1,
+    max_new_iterations: Option<usize>,
+    supervision: &SupervisionV1,
+) -> Result<Value, String> {
+    run_native_expanded_training_observed_v1(
+        config,
+        max_new_iterations,
+        &mut std::io::stderr(),
+        None,
+        Some(supervision),
+    )
+}
+
 /// [`run_native_expanded_training_v1`] observed by an opt-in
 /// [`interval_clock_v1::IntervalClockV1`]. The run, its stdout and every
 /// artifact are those of the unobserved run; the clock only reads time.
+#[cfg(feature = "eternal-fixtures")]
+pub fn run_native_expanded_training_timed_v1(
+    config: &NativeExpandedTrainingRunV1,
+    max_new_iterations: Option<usize>,
+    clock: &mut interval_clock_v1::IntervalClockV1,
+) -> Result<Value, String> {
+    run_native_expanded_training_observed_v1(
+        config,
+        max_new_iterations,
+        &mut std::io::stderr(),
+        Some(clock),
+        None,
+    )
+}
+
+/// [`run_native_expanded_training_v1`] observed by an opt-in
+/// [`interval_clock_v1::IntervalClockV1`]. The run, its stdout and every
+/// artifact are those of the unobserved run; the clock only reads time.
+#[cfg(not(feature = "eternal-fixtures"))]
 pub fn run_native_expanded_training_timed_v1(
     config: &NativeExpandedTrainingRunV1,
     max_new_iterations: Option<usize>,
@@ -2448,6 +2487,19 @@ pub fn run_native_expanded_training_timed_v1(
 /// [`run_native_expanded_training_v1`] with its operator notes written to
 /// `notes`, one whole line per write, so tests can read exactly what the run
 /// prints. A note that cannot be written never stops the run.
+#[cfg(feature = "eternal-fixtures")]
+fn run_native_expanded_training_noting_v1(
+    config: &NativeExpandedTrainingRunV1,
+    max_new_iterations: Option<usize>,
+    notes: &mut dyn Write,
+) -> Result<Value, String> {
+    run_native_expanded_training_observed_v1(config, max_new_iterations, notes, None, None)
+}
+
+/// [`run_native_expanded_training_v1`] with its operator notes written to
+/// `notes`, one whole line per write, so tests can read exactly what the run
+/// prints. A note that cannot be written never stops the run.
+#[cfg(not(feature = "eternal-fixtures"))]
 fn run_native_expanded_training_noting_v1(
     config: &NativeExpandedTrainingRunV1,
     max_new_iterations: Option<usize>,
@@ -2456,11 +2508,81 @@ fn run_native_expanded_training_noting_v1(
     run_native_expanded_training_observed_v1(config, max_new_iterations, notes, None)
 }
 
+/// Binds an output to supervised or to plain starts for good. The caller
+/// holds the writer lock.
+#[cfg(feature = "eternal-fixtures")]
+fn bind_supervision_v1(
+    config: &NativeExpandedTrainingRunV1,
+    supervision: Option<&SupervisionV1>,
+) -> Result<(), String> {
+    let root = &config.output_directory;
+    let path = root.join(m3_supervision_v1::MARKER_FILE_V1);
+    let marked = path.try_exists().map_err(err)?;
+    let Some(supervision) = supervision else {
+        return check(
+            !marked,
+            "this output belongs to supervised starts and needs --supervision-v1",
+        );
+    };
+    check(
+        config.encoder_refusal_voids.is_some(),
+        "--supervision-v1 needs encoder_refusal_voids",
+    )?;
+    for iteration in &config.iterations {
+        let episodes = iteration.episodes.iter().map(|item| &item.episode);
+        m3_supervision_v1::check_schedule_v1(episodes)?;
+    }
+    let marker = supervision.marker_v1();
+    if marked {
+        return check(
+            read_json(&path, SMALL_CAP)? == marker,
+            "this output belongs to another supervised run",
+        );
+    }
+    for name in ["run.json", "iterations", "completion.json"] {
+        check(
+            !root.join(name).try_exists().map_err(err)?,
+            "this output was started without --supervision-v1",
+        )?;
+    }
+    publish(root, m3_supervision_v1::MARKER_FILE_V1, &marker).map(|_| ())
+}
+
+/// What the permission for the next batch has to name: the last published
+/// `complete.json`, also one of an earlier config file, or `run.json` before
+/// the run's first update.
+#[cfg(feature = "eternal-fixtures")]
+fn last_published_v1(
+    config: &NativeExpandedTrainingRunV1,
+    receipts: &[PinnedFileV1],
+) -> Result<AfterV1, String> {
+    let earlier = config.encoder_refusal_previous_iteration.as_ref();
+    Ok(match receipts.last().or(earlier) {
+        Some(complete) => AfterV1::Complete(complete.sha256.clone()),
+        None => AfterV1::Genesis(pin(&config.output_directory.join("run.json"))?.sha256),
+    })
+}
+
+/// Takes back an attempt that was not allowed to play. It holds only this
+/// start's command and an empty folder.
+#[cfg(feature = "eternal-fixtures")]
+fn withdraw_attempt_v1(directory: &Path, attempt: &Path) -> Result<(), String> {
+    fs::remove_dir(attempt.join("collect")).map_err(err)?;
+    fs::remove_file(attempt.join("collect-command.json")).map_err(err)?;
+    fs::remove_dir(attempt).map_err(err)?;
+    match fs::remove_dir(directory) {
+        // Attempts that were moved aside stay.
+        Err(error) if error.kind() != std::io::ErrorKind::DirectoryNotEmpty => Err(err(error)),
+        _ => Ok(()),
+    }
+}
+
 fn run_native_expanded_training_observed_v1(
     config: &NativeExpandedTrainingRunV1,
     max_new_iterations: Option<usize>,
     notes: &mut dyn Write,
     mut clock: Option<&mut interval_clock_v1::IntervalClockV1>,
+    #[cfg(feature = "eternal-fixtures")] supervision: Option<&SupervisionV1>,
 ) -> Result<Value, String> {
     let mut projection = config.validate_with_projection_v1()?;
     config.update_backend.require_compiled_v1()?;
@@ -2497,6 +2619,8 @@ fn run_native_expanded_training_observed_v1(
     lock.try_lock().map_err(|e| {
         format!("run already has an active writer or archive reader, or cannot lock: {e}")
     })?;
+    #[cfg(feature = "eternal-fixtures")]
+    bind_supervision_v1(config, supervision)?;
     // A light archive prunes only where its receipts' directory entries can
     // be made durable first (`trajectory_archive_v1`).
     config.trajectory_archive.admit_v1(root)?;
@@ -2791,6 +2915,10 @@ fn run_native_expanded_training_observed_v1(
         if stopped_at_ledger || max_new_iterations.is_some_and(|limit| newly_completed >= limit) {
             break;
         }
+        #[cfg(feature = "eternal-fixtures")]
+        if let (Some(supervision), Some(voids)) = (supervision, &voids) {
+            supervision.prepare_v1(index, voids.context.iteration);
+        }
         let mut pending_carried: Option<PendingCarriedLearnerV1> = None;
         // Invocation telemetry stays outside immutable iteration receipts. It
         // measures wall time, including verification, and never claims CPU use.
@@ -2819,6 +2947,12 @@ fn run_native_expanded_training_observed_v1(
             }
         }
         attempts.sort_by_key(|entry| entry.0);
+        // A repeat has to play again, so nothing of an earlier try is reused.
+        #[cfg(feature = "eternal-fixtures")]
+        check(
+            supervision.is_none() || attempts.is_empty(),
+            "a supervised batch still has an earlier attempt; move it aside first",
+        )?;
         if let Some(clock) = clock.as_deref_mut().filter(|_| !attempts.is_empty()) {
             clock.prior_attempts_v1(index);
         }
@@ -2954,7 +3088,24 @@ fn run_native_expanded_training_observed_v1(
                 if let Some(clock) = clock.as_deref_mut() {
                     clock.collect_dispatch_v1(index, started);
                 }
+                #[cfg(not(feature = "eternal-fixtures"))]
                 execute_collect_with_carried_v1(collect_command, carried.as_ref())?;
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(supervision) = supervision {
+                    let played = supervision.collect_v1(
+                        collect_command,
+                        carried.as_ref(),
+                        &episodes,
+                        last_published_v1(config, &receipts)?,
+                        &attempt.join("collect"),
+                    )?;
+                    if !played {
+                        withdraw_attempt_v1(&directory, &attempt)?;
+                        break;
+                    }
+                } else {
+                    execute_collect_with_carried_v1(collect_command, carried.as_ref())?;
+                }
                 collection_execution_seconds += started.elapsed().as_secs_f64();
                 collection_pin = Some(pin(&attempt.join("collect/collection.json"))?);
             }
@@ -3260,6 +3411,8 @@ mod tests {
     use super::*;
 
     mod cube_hand_tests;
+    #[cfg(feature = "eternal-fixtures")]
+    mod m3_supervision_tests;
     mod trajectory_archive_tests;
 
     /// The final state of `portable_math_run_trains_one_state_on_every_system_and_worker_count`,

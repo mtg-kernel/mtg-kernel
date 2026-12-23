@@ -24,20 +24,24 @@ fn command_v1(eligible: &[&str], per_update: u32, union: u32) -> EncoderRefusalV
     }
 }
 
-fn both_kinds_v1() -> EncoderRefusalVoidsCommandV1 {
+pub(in crate::expanded_deck_training_v1) fn both_kinds_v1() -> EncoderRefusalVoidsCommandV1 {
     command_v1(&RETRY_ELIGIBLE_ENCODER_REFUSAL_KINDS_V1, 8, 8)
 }
 
-struct FixtureV1 {
-    root: crate::test_temp_dir_v1::TempTestDir,
-    source: ExpandedModelSourceV1,
-    episodes: Vec<ExpandedEpisodeV1>,
+pub(in crate::expanded_deck_training_v1) struct FixtureV1 {
+    pub(in crate::expanded_deck_training_v1) root: crate::test_temp_dir_v1::TempTestDir,
+    pub(in crate::expanded_deck_training_v1) source: ExpandedModelSourceV1,
+    pub(in crate::expanded_deck_training_v1) episodes: Vec<ExpandedEpisodeV1>,
 }
 
 /// A synthetic FlatV4 learner (self-play, learner seat 0) and `count`
 /// Pauper episodes whose seeds start at `base_seed`; each test uses its own
 /// seeds because the injections are process-wide.
-fn fixture_v1(label: &str, base_seed: u64, count: u64) -> FixtureV1 {
+pub(in crate::expanded_deck_training_v1) fn fixture_v1(
+    label: &str,
+    base_seed: u64,
+    count: u64,
+) -> FixtureV1 {
     let identity = crate::sideboard_play_policy_v1::FRESH_FEATURE_IDENTITY_V4;
     let root = crate::test_temp_dir_v1::TempTestDir::new_v1(label);
     let source_struct =
@@ -186,7 +190,7 @@ fn trajectory_seed_v1(directory: &Path, slot: usize) -> u64 {
     value["episode"]["seed"].as_u64().unwrap()
 }
 
-fn void_at_v1(slot: usize) -> EncoderRefusalVoidEntryV1 {
+pub(in crate::expanded_deck_training_v1) fn void_at_v1(slot: usize) -> EncoderRefusalVoidEntryV1 {
     EncoderRefusalVoidEntryV1 {
         slot,
         attempt: 1,
@@ -216,7 +220,7 @@ fn void_at_v1(slot: usize) -> EncoderRefusalVoidEntryV1 {
     }
 }
 
-fn halt_at_v1(slot: usize) -> NonNaturalLedgerEntryV1 {
+pub(in crate::expanded_deck_training_v1) fn halt_at_v1(slot: usize) -> NonNaturalLedgerEntryV1 {
     NonNaturalLedgerEntryV1 {
         slot,
         attempt: 1,

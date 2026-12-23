@@ -141,6 +141,8 @@ where
                 Ok(handle) => handles.push(handle),
                 Err(error) => {
                     cancelled.store(true, Ordering::Release);
+                    #[cfg(feature = "eternal-fixtures")]
+                    m3_supervision_v1::worker_not_started(&error);
                     failure = Some(format!("could not start collector {worker}: {error}"));
                     break;
                 }
@@ -600,10 +602,21 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
+    #[cfg(feature = "eternal-fixtures")]
+    let batch = observer.and_then(m3_progress_v1::Observer::batch);
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(batch) = batch {
+        batch.wait_to_play()?;
+    }
     let collection_result = ordered_parallel_jobs_scheduled_v1(
         workers_state,
         schedule,
         |worker: &mut VoidingCollectorV1, index| {
+            #[cfg(feature = "eternal-fixtures")]
+            let _job = match batch.map(|batch| batch.job(index)) {
+                Some(None) => return Ok(None),
+                job => job.flatten(),
+            };
             let episode = &episodes[index];
             eprintln!(
                 "collect parallel episode {}/{} {}",
@@ -663,6 +676,10 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                     panicked: true,
                 },
             };
+            #[cfg(feature = "eternal-fixtures")]
+            if let Some(batch) = batch {
+                batch.played(index, &slot.result);
+            }
             if slot.panicked {
                 // The worker continues from its pristine fork and a new cache.
                 match worker.pristine.fork_for_collection_v3() {
@@ -700,6 +717,24 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
                 };
                 publish().map_err(fatal)
             });
+            #[cfg(feature = "eternal-fixtures")]
+            if let Some(batch) = batch {
+                match &published {
+                    Ok(pin) => batch.published(index, &pin.sha256),
+                    // Another slot's outcome stands for this one.
+                    Err(_) if batch.cancelled(index) => return Ok(None),
+                    Err(failure) => batch.fatal(
+                        index,
+                        failure,
+                        &non_natural
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                        &void_entries
+                            .lock()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner),
+                    ),
+                }
+            }
             match published {
                 Ok(pin) => Ok(Some(pin)),
                 Err(failure) => {

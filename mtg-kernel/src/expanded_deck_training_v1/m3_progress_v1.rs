@@ -3,6 +3,8 @@
 //! Each start gives the reader a distinct handle, retained through the end
 //! even if the worker immediately starts another attempt.
 
+#[cfg(feature = "eternal-fixtures")]
+use super::m3_supervision_v1::Batch;
 use super::{encoder_refusal_voids_v1::card_name_v1, CollectEpisodeErrorV1, ExpandedEpisodeV1};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -11,6 +13,9 @@ pub(super) struct Observer {
     /// The declared update, which can differ from a local iteration number.
     update: u64,
     starts: mpsc::Sender<Arc<Attempt>>,
+    /// Keeps every start and can end a game (`m3_supervision_v1`).
+    #[cfg(feature = "eternal-fixtures")]
+    batch: Option<Arc<Batch>>,
 }
 
 /// The command consumes the only sender. Even an identical-seed rerun
@@ -18,7 +23,26 @@ pub(super) struct Observer {
 #[cfg_attr(not(test), allow(dead_code, reason = "no supervisor wired yet"))]
 pub(super) fn channel(update: u64) -> (Observer, mpsc::Receiver<Arc<Attempt>>) {
     let (starts, reader) = mpsc::channel();
-    (Observer { update, starts }, reader)
+    (
+        Observer {
+            update,
+            starts,
+            #[cfg(feature = "eternal-fixtures")]
+            batch: None,
+        },
+        reader,
+    )
+}
+
+#[cfg(feature = "eternal-fixtures")]
+impl Observer {
+    pub(super) fn supervise(&mut self, batch: Arc<Batch>) {
+        self.batch = Some(batch);
+    }
+
+    pub(super) fn batch(&self) -> Option<&Batch> {
+        self.batch.as_deref()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -48,6 +72,9 @@ pub(super) enum End {
     EncoderRefusal,
     Error,
     Panicked,
+    /// The batch stopped, so the game ended before its next decision.
+    #[cfg(feature = "eternal-fixtures")]
+    Cancelled,
 }
 
 /// The first full gap, with the count before any late step or finish.
@@ -66,6 +93,12 @@ pub(super) struct Sample {
     pub(super) first_expiry: Option<Expiry>,
     last_action: Option<(Option<u16>, u8)>,
     pub(super) expired: bool,
+    /// When the game itself was over. The collector's check of it comes later.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) terminal_at: Option<Instant>,
+    /// `last_action` at the first expiry.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) expiry_action: Option<(Option<u16>, u8)>,
 }
 
 impl Sample {
@@ -77,10 +110,19 @@ impl Sample {
             .map(|(source, seat)| (source.and_then(card_name_v1), seat))
     }
 
+    /// The last submission's source and seat. A supervised game shows it
+    /// while it runs, any other game only after its end.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) fn last_action(&self) -> Option<(Option<u16>, u8)> {
+        self.last_action
+    }
+
     // Check the previous gap before accepting progress or an end. A late
     // report cannot erase a full interval between two reader samples.
     fn at(mut self, now: Instant) -> Self {
         const LIMIT: Duration = Duration::from_secs(600);
+        #[cfg(feature = "eternal-fixtures")]
+        let now = self.terminal_at.map_or(now, |over| now.min(over));
         if self.end.is_none()
             && self.first_expiry.is_none()
             && now.saturating_duration_since(self.last_progress) >= LIMIT
@@ -90,6 +132,10 @@ impl Sample {
                 physical_decisions: self.physical_decisions,
             });
             self.expired = true;
+            #[cfg(feature = "eternal-fixtures")]
+            {
+                self.expiry_action = self.last_action;
+            }
         }
         self
     }
@@ -125,12 +171,28 @@ impl Attempt {
     }
 }
 
+/// One look at many attempts, all at the same time: it holds every lock while
+/// it reads the clock, so no step can come in between.
+#[cfg(feature = "eternal-fixtures")]
+pub(super) fn look(
+    attempts: &[Arc<Attempt>],
+    now: impl FnOnce() -> Instant,
+) -> (Instant, Vec<Sample>) {
+    let states: Vec<_> = attempts.iter().map(|attempt| attempt.state()).collect();
+    let now = now();
+    (now, states.iter().map(|state| state.at(now)).collect())
+}
+
 /// Only the attempt's stack frame owns a writer. No lookup by worker,
 /// episode or seed can redirect an old writer to a new game.
 pub(super) struct ActiveAttempt {
     handle: Arc<Attempt>,
     end: End,
     last_action: Option<(Option<u16>, u8)>,
+    #[cfg(feature = "eternal-fixtures")]
+    batch: Option<Arc<Batch>>,
+    #[cfg(feature = "eternal-fixtures")]
+    cancelled: bool,
 }
 
 pub(super) fn begin(
@@ -140,6 +202,20 @@ pub(super) fn begin(
     attempt: u32,
     attempt_seed: u64,
 ) -> Option<ActiveAttempt> {
+    // A supervised game that can't be recorded must not play unwatched.
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(batch) = observer.and_then(Observer::batch) {
+        return batch.begin(slot, || {
+            begin_at(
+                observer?,
+                slot,
+                scheduled,
+                attempt,
+                attempt_seed,
+                Instant::now(),
+            )
+        });
+    }
     begin_at(
         observer?,
         slot,
@@ -179,6 +255,10 @@ fn begin_at(
             first_expiry: None,
             last_action: None,
             expired: false,
+            #[cfg(feature = "eternal-fixtures")]
+            terminal_at: None,
+            #[cfg(feature = "eternal-fixtures")]
+            expiry_action: None,
         }),
     });
     observer.starts.send(Arc::clone(&handle)).ok()?;
@@ -186,6 +266,10 @@ fn begin_at(
         handle,
         end: End::Error, // early return, including failed hook setup
         last_action: None,
+        #[cfg(feature = "eternal-fixtures")]
+        batch: observer.batch.clone(),
+        #[cfg(feature = "eternal-fixtures")]
+        cancelled: false,
     })
 }
 
@@ -194,12 +278,36 @@ impl ActiveAttempt {
     // Even a failed step has a submission, but it cannot renew progress.
     pub(super) fn submitted(&mut self, action: (Option<u16>, u8)) {
         self.last_action = Some(action);
+        // Supervision has to name it while a step stands still.
+        #[cfg(feature = "eternal-fixtures")]
+        if self.batch.is_some() {
+            let mut state = self.handle.state();
+            *state = state.at(Instant::now());
+            state.last_action = Some(action);
+        }
     }
 
     pub(super) fn after_step(&self, initial: u64, physical: u64) {
         self.handle
             .state()
             .advance(physical.saturating_sub(initial), Instant::now());
+    }
+
+    /// The game is over. Its clock ends here, before the collector checks it.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) fn game_over(&self) {
+        let mut state = self.handle.state();
+        let now = Instant::now();
+        *state = state.at(now);
+        state.terminal_at.get_or_insert(now);
+    }
+
+    /// Whether the batch has stopped, so that this game ends here.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(super) fn ends_here(&mut self) -> bool {
+        let slot = self.handle.game.slot;
+        self.cancelled = self.batch.as_ref().is_some_and(|batch| batch.cancels(slot));
+        self.cancelled
     }
 }
 
@@ -222,6 +330,8 @@ pub(super) fn finish<T>(active: Option<ActiveAttempt>, result: &Result<T, Collec
             Ok(_) => End::Natural,
             Err(CollectEpisodeErrorV1::NonNatural(_)) => End::NonNatural,
             Err(CollectEpisodeErrorV1::EncoderRefusal(_)) => End::EncoderRefusal,
+            #[cfg(feature = "eternal-fixtures")]
+            Err(CollectEpisodeErrorV1::Other(_)) if active.cancelled => End::Cancelled,
             Err(CollectEpisodeErrorV1::Other(_)) => End::Error,
         };
     }
@@ -413,6 +523,47 @@ impl<'a> Receiver<'a> {
             attempt: first.attempt,
             expiry,
         }
+    }
+}
+
+/// Tests give a supervised game the times that the methods above read from
+/// the clock.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(super) mod timed {
+    use super::*;
+
+    pub(in super::super) fn begin(
+        observer: &Observer,
+        slot: usize,
+        scheduled: &ExpandedEpisodeV1,
+        attempt: u32,
+        attempt_seed: u64,
+        now: Instant,
+    ) -> Option<ActiveAttempt> {
+        observer.batch()?.begin(slot, || {
+            begin_at(observer, slot, scheduled, attempt, attempt_seed, now)
+        })
+    }
+
+    /// Starts a game that the batch never hears of.
+    pub(in super::super) fn begin_unseen(
+        observer: &Observer,
+        slot: usize,
+        game: &ExpandedEpisodeV1,
+    ) {
+        begin_at(observer, slot, game, 1, game.seed, Instant::now()).unwrap();
+    }
+
+    pub(in super::super) fn step(active: &ActiveAttempt, count: u64, now: Instant) {
+        active.handle.state().advance(count, now);
+    }
+
+    pub(in super::super) fn game_over(active: &ActiveAttempt, now: Instant) {
+        active.handle.state().terminal_at = Some(now);
+    }
+
+    pub(in super::super) fn end(active: ActiveAttempt, end: End, now: Instant) {
+        active.handle.state().finish(end, active.last_action, now);
     }
 }
 

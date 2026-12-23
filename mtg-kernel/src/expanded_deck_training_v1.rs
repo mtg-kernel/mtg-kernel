@@ -116,6 +116,9 @@ pub mod cube_t13_panel_v1;
 #[cfg(feature = "eternal-fixtures")]
 mod m3_halt_charge_v1;
 mod m3_progress_v1;
+/// Supervision of one training start (`--supervision-v1`, issue #1342).
+#[cfg(feature = "eternal-fixtures")]
+pub mod m3_supervision_v1;
 mod phase1_parallel_collection;
 #[cfg(feature = "experimental-burn-net8-packed-cuda-v1")]
 pub mod public_features;
@@ -4355,6 +4358,10 @@ fn collect_episode_hooked_with_options_v1(
     loop {
         match session.current_response() {
             FastActorResponseV1::Terminal(terminal) => {
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(attempt) = physical_progress.as_deref() {
+                    attempt.game_over();
+                }
                 if terminal.terminal_classification != TerminalClassificationV1::Natural {
                     return Err(CollectEpisodeErrorV1::NonNatural(Box::new(terminal)));
                 }
@@ -4397,6 +4404,13 @@ fn collect_episode_hooked_with_options_v1(
                 return Ok(result);
             }
             FastActorResponseV1::Decision(d) => {
+                #[cfg(feature = "eternal-fixtures")]
+                if physical_progress
+                    .as_deref_mut()
+                    .is_some_and(m3_progress_v1::ActiveAttempt::ends_here)
+                {
+                    return Err(m3_supervision_v1::CANCELLED.to_owned().into());
+                }
                 if let Some(play) = play.as_deref_mut() {
                     play.before_decision_v1()?;
                 }
@@ -5022,9 +5036,19 @@ fn collect_slot_voiding_v1(
         Ok(())
     };
     let mut attempt_episode = episode.clone();
+    #[cfg(feature = "eternal-fixtures")]
+    let batch = observer.and_then(m3_progress_v1::Observer::batch);
+    // The batch refused this start, or ended the game before a decision.
+    #[cfg(feature = "eternal-fixtures")]
+    let cancelled = || batch.is_some_and(|batch| batch.cancelled(slot));
     for attempt in 1..=NON_NATURAL_RETRY_LIMIT {
         let mut active =
             m3_progress_v1::begin(observer, slot, episode, attempt, attempt_episode.seed);
+        #[cfg(feature = "eternal-fixtures")]
+        if cancelled() {
+            out.result = fail(Reason::OtherFatal, m3_supervision_v1::CANCELLED.into());
+            return out;
+        }
         #[cfg(feature = "eternal-fixtures")]
         let last_submission = std::cell::Cell::new(None);
         let played = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -5067,6 +5091,11 @@ fn collect_slot_voiding_v1(
             other => other,
         };
         m3_progress_v1::finish(active, &outcome);
+        #[cfg(feature = "eternal-fixtures")]
+        if cancelled() {
+            out.result = fail(Reason::OtherFatal, m3_supervision_v1::CANCELLED.into());
+            return out;
+        }
         let last = attempt == NON_NATURAL_RETRY_LIMIT;
         match outcome {
             Ok(trajectory) => {
@@ -5113,6 +5142,11 @@ fn collect_slot_voiding_v1(
                     (true, true) => (VoidOutcomeV1::Exhausted, Some(Reason::RetryExhausted)),
                     (false, _) => (VoidOutcomeV1::Fatal, Some(Reason::FatalRefusal)),
                 };
+                // Fatal: nothing else may start while this worker reforks.
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(batch) = batch.filter(|_| reason.is_some()) {
+                    batch.stop();
+                }
                 let text = refusal.text.clone();
                 let entry = void_entry_v1(
                     episode,
@@ -5139,6 +5173,10 @@ fn collect_slot_voiding_v1(
                 }
             }
             Err(error) => {
+                #[cfg(feature = "eternal-fixtures")]
+                if let Some(batch) = batch {
+                    batch.stop();
+                }
                 let text = match refork(policy, opponent.as_deref_mut()) {
                     Ok(()) => error.to_string(),
                     Err(refork_error) => format!("{error}; {refork_error}"),

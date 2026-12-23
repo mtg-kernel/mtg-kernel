@@ -842,4 +842,4 @@ pub(crate) fn fail_after_ledgers_for_test_v1(_directory: &Path) -> Result<(), St
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
