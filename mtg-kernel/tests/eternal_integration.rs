@@ -25,6 +25,8 @@ mod cube_training_driver_v1;
 mod eternal_bo3_v1;
 #[path = "eternal/eternal_catalog_v1.rs"]
 mod eternal_catalog_v1;
+#[path = "eternal/eternal_cub_sacrifice_mana_v1.rs"]
+mod eternal_cub_sacrifice_mana_v1;
 #[path = "eternal/eternal_cube_c1a_v1.rs"]
 mod eternal_cube_c1a_v1;
 #[path = "eternal/eternal_cube_c1b_v1.rs"]
@@ -83,6 +85,8 @@ mod eternal_cube_c9b_v1;
 mod eternal_cube_c9c_v1;
 #[path = "eternal/eternal_e9b_v1.rs"]
 mod eternal_e9b_v1;
+#[path = "eternal/eternal_full_pool_taps_v1.rs"]
+mod eternal_full_pool_taps_v1;
 #[path = "eternal/eternal_kindred_v1.rs"]
 mod eternal_kindred_v1;
 #[path = "eternal/eternal_legacy_e2_v1.rs"]
@@ -97,12 +101,16 @@ mod eternal_legacy_e7a_v1;
 mod eternal_legacy_e8a_v1;
 #[path = "eternal/eternal_legacy_e9a_v1.rs"]
 mod eternal_legacy_e9a_v1;
+#[path = "eternal/eternal_lotus_petal_v1.rs"]
+mod eternal_lotus_petal_v1;
 #[path = "eternal/eternal_moon_payment_v1.rs"]
 mod eternal_moon_payment_v1;
 #[path = "eternal/eternal_opening_v1.rs"]
 mod eternal_opening_v1;
 #[path = "eternal/eternal_outside_game_v1.rs"]
 mod eternal_outside_game_v1;
+#[path = "eternal/eternal_paid_mana_room_v1.rs"]
+mod eternal_paid_mana_room_v1;
 #[path = "eternal/eternal_pauper_e1_v1.rs"]
 mod eternal_pauper_e1_v1;
 #[path = "eternal/eternal_pauper_e6a_v1.rs"]

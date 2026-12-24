@@ -6,14 +6,19 @@ use crate::{
     state::{GameState, Zone},
 };
 
-pub(crate) fn colors(state: &GameState, player: PlayerId) -> Vec<ManaColor> {
-    let mask = state
+/// The colors among `player`'s permanents, one bit for each pool index.
+pub(crate) fn color_mask(state: &GameState, player: PlayerId) -> u8 {
+    state
         .objects
         .iter()
         .filter(|(_, object)| object.zone == Zone::Battlefield && object.controller == player)
         .fold(0, |mask, (id, _)| {
             mask | engine::object_color_mask(state, id)
-        });
+        })
+}
+
+pub(crate) fn colors(state: &GameState, player: PlayerId) -> Vec<ManaColor> {
+    let mask = color_mask(state, player);
     [
         ManaColor::W,
         ManaColor::U,
