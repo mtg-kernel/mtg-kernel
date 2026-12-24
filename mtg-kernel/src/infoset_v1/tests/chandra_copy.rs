@@ -782,6 +782,7 @@ fn stolen_under_standstill() -> (GameState, [Vec<u16>; 2]) {
     // The Mite's own trigger resolves first.
     pass_both(&mut state);
     pass_both(&mut state);
+    advance_until_decision(&mut state);
     assert_eq!(state.objects.get(standstill).zone, Zone::Exile);
     issue_and_step_for_test(&mut state, Action::Pass).unwrap();
     let seven = [(ManaColor::U, 2), (ManaColor::C, 5)];
@@ -794,6 +795,7 @@ fn stolen_under_standstill() -> (GameState, [Vec<u16>; 2]) {
     let blue = [(ManaColor::U, 2)];
     cast(&mut state, P0, "Counterspell", &blue, bolt_row);
     pass_both(&mut state);
+    advance_until_decision(&mut state);
     assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
     use_ability(&mut state, relic, Target::Player(P0));
     pass_both(&mut state);
