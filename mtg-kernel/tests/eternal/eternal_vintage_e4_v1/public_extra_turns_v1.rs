@@ -52,7 +52,7 @@ fn time_vaults_extra_turn_is_on_the_public_schedule() {
         pool(&mut state, P0, &[], 2);
         cast(&mut state, vault, &[]);
         settled(&mut state);
-        // P1's end step: P0 skips their next turn, which untaps the Vault.
+        // After P1's turn P0 skips theirs, which untaps the Vault.
         pass_until_answered(&mut state, |state, decision| {
             if !matches!(decision, Decision::ChooseEffectOption { .. }) {
                 return false;

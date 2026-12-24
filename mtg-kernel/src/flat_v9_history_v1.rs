@@ -33,6 +33,8 @@
 //!
 //! Draws since placement count the owner's draws (`GameState::draw_card`).
 
+use crate::event::CommittedEvent;
+use crate::event_history_v1::EventKindV1;
 use crate::ids::PlayerId;
 use crate::state::{GameState, ObservationNoteKindV1, Zone};
 use serde::{Deserialize, Serialize};
@@ -88,47 +90,98 @@ pub struct FlatV9HistoryV1 {
     pub tutor: [TutorMarkerV1; 2],
 }
 
-/// Actual turns begun so far, from the engine's own counters, when the
-/// record starts mid-game (fixtures, imported states).
-fn turns_begun_now_v1(state: &GameState) -> [u32; 2] {
-    if crate::london_mulligan_v1::has_pending(state) {
-        return [0, 0];
-    }
-    if let Some(turn) = &state.extra_turn_v1 {
-        return turn.own_turns_started;
-    }
-    let round = state.turn;
-    if round == 0 {
-        return [0, 0];
+/// The last turn that began when the record starts mid-game (fixtures,
+/// imported states), from the engine's own counters.
+struct LastTurnV1 {
+    /// Its `turn_key_v1`.
+    key: u32,
+    active: PlayerId,
+    /// The player of the turn before it, if there was one.
+    previous: PlayerId,
+    /// Turns begun by each seat, this one included.
+    begun: [u32; 2],
+}
+
+fn last_turn_v1(state: &GameState) -> LastTurnV1 {
+    // While Time Vault asks, the game has already moved on to the turn that
+    // would begin. That turn hasn't begun yet, and may never.
+    let asked = crate::eternal_vintage_v1::turn_question(state);
+    let active = asked.map_or(state.active_player, |question| question.last_active);
+    let schedule = match asked {
+        Some(_) => schedule_before_the_question_v1(state),
+        None => state.extra_turn_v1.as_ref(),
+    };
+    if let Some(turn) = schedule {
+        return LastTurnV1 {
+            key: turn.occurrence,
+            active,
+            previous: turn.previous_player,
+            begun: turn.own_turns_started,
+        };
     }
     let starter = state.starting_player;
+    let mut round = state.turn;
+    // Without scheduled turns the players take turns, so the last turn was the
+    // one before the turn in question, or the one before that if the same
+    // player took it. The question comes in the next round in the second case
+    // and when the starting player is asked.
+    if asked.is_some() && (state.active_player == starter || state.active_player == active) {
+        round = round.saturating_sub(1);
+    }
     // A Time Vault skip before the record starts is counted here; the live
-    // record never counts one.
-    let mut begun = [0; 2];
-    begun[starter.index()] = round;
-    begun[starter.opponent().index()] = if state.active_player == starter {
-        round - 1
-    } else {
-        round
-    };
-    begun
+    // record never counts one. While Time Vault asks, that is only so for a
+    // player who skipped a turn, and is asked about another, since the last
+    // turn that began.
+    let mut begun = [round; 2];
+    if active == starter {
+        begun[starter.opponent().index()] = round.saturating_sub(1);
+    }
+    LastTurnV1 {
+        key: round,
+        active,
+        previous: active.opponent(),
+        begun,
+    }
+}
+
+/// The schedule of extra turns as it was in the last turn that began, while
+/// Time Vault asks about a later one. The first turn chosen since then kept it.
+fn schedule_before_the_question_v1(
+    state: &GameState,
+) -> Option<&crate::extra_turn_v1::ExtraTurnStateV1> {
+    state.extra_turn_v1.as_ref()?;
+    let mut before = None;
+    for (_, event) in state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::ExtraTurnBeganV1, EventKindV1::UpkeepBegan])
+    {
+        match event {
+            CommittedEvent::UpkeepBegan { .. } => before = None,
+            CommittedEvent::ExtraTurnBeganV1 { previous, .. } if before.is_none() => {
+                before = Some(previous);
+            }
+            _ => {}
+        }
+    }
+    before
 }
 
 /// Starts the record. Every incarnation already on the battlefield or
 /// plotted gets stamp 0 (before the record).
 pub fn enable_v1(state: &mut GameState) {
-    let turns_begun = turns_begun_now_v1(state);
-    let turn_sequence = turns_begun[0] + turns_begun[1];
-    let active = state.active_player;
-    let previous_active = match &state.extra_turn_v1 {
-        Some(turn) if turn_sequence > 1 => Some(turn.previous_player),
-        _ if turn_sequence > 1 => Some(active.opponent()),
-        _ => None,
+    let last = last_turn_v1(state);
+    let turns_begun = if crate::london_mulligan_v1::has_pending(state) {
+        [0, 0]
+    } else {
+        last.begun
     };
+    let turn_sequence = turns_begun[0] + turns_begun[1];
+    let previous_active = (turn_sequence > 1).then_some(last.previous);
     let mut history = FlatV9HistoryV1 {
         turn_sequence,
         turns_begun,
-        current_active: (turn_sequence > 0).then_some(active),
+        current_active: (turn_sequence > 0).then_some(last.active),
         previous_active,
         ..FlatV9HistoryV1::default()
     };
@@ -136,7 +189,7 @@ pub fn enable_v1(state: &mut GameState) {
     // An incarnation whose legacy stamp is the current turn key entered (or
     // was plotted) this turn as far as the record can tell: leave it
     // unstamped.
-    let key = Some(state.turn_key_v1());
+    let key = Some(last.key);
     history.entries.retain(|stamp| {
         state
             .objects

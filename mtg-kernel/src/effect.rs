@@ -17432,6 +17432,9 @@ fn drive_resumable_in_departure_scope_v1(
                 mut options,
             } => match options.len() {
                 0 => {}
+                // Time Vault asks when the turn would begin. An ability from an
+                // older save, which would ask before that, does nothing.
+                2 if crate::eternal_vintage_v1::is_early_turn_question(&options) => {}
                 #[cfg(feature = "popular-202612-fixtures")]
                 2 if crate::popular_w01_v1::skip_unpayable_sacrifice(
                     &options,

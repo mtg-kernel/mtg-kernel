@@ -2193,7 +2193,7 @@ fn time_vault_enters_tapped_skips_a_turn_to_untap_and_takes_an_extra_turn() {
     cast(&mut state, vault, &[]);
     settled(&mut state);
     assert!(state.objects.get(vault).tapped, "it enters tapped");
-    // P1's end step: P0 may skip their next turn.
+    // P1's turn is over: P0 may skip the one that would begin.
     pass_until_answered(&mut state, |state, decision| {
         let Decision::ChooseEffectOption {
             player,
@@ -2204,12 +2204,12 @@ fn time_vault_enters_tapped_skips_a_turn_to_untap_and_takes_an_extra_turn() {
             return false;
         };
         assert_eq!(*player, P0);
-        assert_eq!(state.active_player, P1);
+        assert_eq!((state.active_player, state.step), (P0, Step::Cleanup));
         assert_eq!(*option_count, 2);
+        assert!(state.objects.get(vault).tapped, "untapped only by the skip");
         act(state, Action::ChooseEffectOption(0));
         true
     });
-    assert!(state.objects.get(vault).tapped, "untapped only by the skip");
     pass_until(&mut state, |state| state.step == Step::Main1);
     assert_eq!(state.active_player, P1, "P0's turn was skipped");
     assert!(!state.objects.get(vault).tapped, "the skip untapped it");
