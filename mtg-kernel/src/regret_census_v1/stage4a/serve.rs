@@ -29,6 +29,8 @@ use sha2::{Digest, Sha256};
 use std::io::{BufRead, Write};
 use std::time::Instant;
 
+pub(super) mod paired;
+
 pub(super) const SERVE_MODE: &str = "s4a-serve";
 pub(super) const WORKER_MODE: &str = "s4a-serve-worker";
 /// RootSeeds' namespace for every W1 entrant search.

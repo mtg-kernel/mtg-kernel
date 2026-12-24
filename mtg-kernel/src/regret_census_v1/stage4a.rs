@@ -173,6 +173,7 @@ pub(super) fn is_mode(mode: &str) -> bool {
             | "s4a-serve"
             | "s4a-serve-worker"
             | "s4a-serve-ac2"
+            | "s4a-paired-serve"
     )
 }
 
@@ -182,9 +183,15 @@ const DIGEST_MEMO_DEFAULT_MIB: usize = 64;
 
 /// The fixed-work play modes that get the exact cost defaults: the searched
 /// budget player (the seat-clock games) and the two paths that check its
-/// records. Their searches stop on transitions, never on CPU time. Every
-/// other mode, the profile modes included, runs exactly as before.
-const EXACT_COST_DEFAULT_MODES: [&str; 3] = ["s4a-budget", "s4a-budget-replay", "s4a-root-rebuild"];
+/// records, and the paired-search server. Their searches stop on
+/// transitions, never on CPU time. Every other mode, the profile modes
+/// included, runs exactly as before.
+const EXACT_COST_DEFAULT_MODES: [&str; 4] = [
+    "s4a-budget",
+    "s4a-budget-replay",
+    "s4a-root-rebuild",
+    "s4a-paired-serve",
+];
 
 /// Whether `mode` gets the exact cost defaults.
 pub(super) fn exact_cost_defaults_apply_v1(mode: &str) -> bool {
@@ -1705,6 +1712,13 @@ fn run_bank_parity(cfg: &CensusConfigV1, policy: &FrozenPlayPolicyV1) -> Result<
         .map_err(|e| e.to_string())?;
     }
     Ok(())
+}
+
+/// `s4a-paired-serve` (`serve/paired.rs`) loads its own policy: its ready
+/// line names the state it loaded.
+pub(super) const PAIRED_SERVE_MODE: &str = serve::paired::PAIRED_SERVE_MODE;
+pub(super) fn run_paired_serve(cfg: &CensusConfigV1) -> Result<(), String> {
+    serve::paired::run(cfg)
 }
 
 /// Validate even non-Stage4a modes before loading their source policy.

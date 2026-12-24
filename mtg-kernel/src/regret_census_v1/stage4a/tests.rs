@@ -29,7 +29,12 @@ fn rollout_opponent_is_refused_outside_the_budget_player_and_its_checks() {
 /// stop on CPU time) and every other mode keep their base behavior.
 #[test]
 fn exact_cost_defaults_cover_only_the_fixed_work_play_modes() {
-    for mode in ["s4a-budget", "s4a-budget-replay", "s4a-root-rebuild"] {
+    for mode in [
+        "s4a-budget",
+        "s4a-budget-replay",
+        "s4a-root-rebuild",
+        "s4a-paired-serve",
+    ] {
         assert!(exact_cost_defaults_apply_v1(mode), "{mode}");
     }
     for mode in [
