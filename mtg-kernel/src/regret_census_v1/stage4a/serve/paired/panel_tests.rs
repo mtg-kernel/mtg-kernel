@@ -1,4 +1,5 @@
 use super::*;
+use crate::regret_census_v1::stage4a::world::sample;
 
 fn arm(name: &str, rule: Option<RuleV1>) -> ArmV1 {
     ArmV1 {
@@ -152,4 +153,115 @@ fn arms_share_a_deal_up_to_their_first_change() {
     }
     eprintln!("{changed} changed moves, {won} of 8 games won");
     assert!(changed > 8, "{changed}");
+}
+
+/// Cards the searcher has not seen cannot inform it: with the hidden cards,
+/// the library orders and the engine's randomness of the live game replaced,
+/// a search gives the same answer and the same receipt. In every sampled
+/// world the menu means the same, index for index, and the cards the searcher
+/// knows stay what and where they are.
+#[test]
+fn hidden_cards_cannot_inform_a_search() {
+    let policy = Policy::training_fixture_v4();
+    let mut searcher = SearcherV1::new(&policy, eager()).unwrap();
+    let mut players = [
+        policy.fork_for_collection_v3().unwrap(),
+        policy.fork_for_collection_v3().unwrap(),
+    ];
+    let hand = |s: &Session, owner: PlayerId| {
+        let st = s.game_state();
+        let cards = st.players[owner.index()].hand.iter();
+        let mut cards: Vec<u16> = cards.map(|&o| st.objects.get(o).card_def).collect();
+        cards.sort_unstable();
+        cards
+    };
+    let (mut compared, mut searched, mut redrawn, mut hands, mut known) = (0, 0, 0, 0, 0);
+    for i in [28, 38] {
+        let deal = deal("hidden", i);
+        let mut s = open(&deal).unwrap();
+        for p in &mut players {
+            p.reset_sampling_v1(deal.streams);
+        }
+        let mut at = 0_u64;
+        while let Some(d) = decision(&s) {
+            let who = acting(&d);
+            let raw = if d.legal_action_count < 2 {
+                0
+            } else {
+                let p = &mut players[who.index()];
+                p.select_fast_session_v1(&s).unwrap()
+            };
+            if d.legal_action_count >= 2 && at.is_multiple_of(11) {
+                let prior = DeckPrior::new(&[deal.decks[who.opponent().index()]]);
+                let mut ask = |root: &Session, id: &str| {
+                    let named = [String::new(), String::new()];
+                    let answer = searcher.search_at(root, who, &prior, named, id, raw, 0);
+                    answer.unwrap()
+                };
+                let id = format!("hidden/{i}/{at}");
+                let answer = ask(&s, &id);
+                searched += u32::from(answer.worlds > 0);
+                redrawn += u32::from(ask(&s, "another name").totals != answer.totals);
+                let mut others = vec![s.diagnostic_certificate_perturbed_clone_v1(None, true)];
+                for owner in 0..2 {
+                    others.push(s.diagnostic_certificate_perturbed_clone_v1(Some(owner), false));
+                }
+                for seed in 0..2 {
+                    others.push(sample(&s, 1000 * at + seed, &prior).map(|x| x.world));
+                }
+                for other in others.into_iter().flatten() {
+                    assert_ne!(other.diagnostic_state_hash(), s.diagnostic_state_hash());
+                    let unlike = hand(&other, who.opponent()) != hand(&s, who.opponent());
+                    hands += u32::from(unlike);
+                    assert_eq!(ask(&other, &id), answer, "{id}");
+                    compared += 1;
+                }
+                known += known_cards_stay(&s, who, &prior, at);
+            }
+            s.step(d.episode_id, d.step, raw).unwrap();
+            at += 1;
+        }
+    }
+    eprintln!(
+        "{compared} other worlds, {hands} with another hand; {searched} searches, {redrawn} \
+         change with their name; {known} known cards"
+    );
+    assert!(compared > 60 && hands > 20 && searched > 15 && redrawn > 5 && known > 0);
+}
+
+/// Samples three worlds; returns how many cards of the opponent's hand or of
+/// either library the searcher knew.
+fn known_cards_stay(s: &Session, who: PlayerId, prior: &DeckPrior, at: u64) -> u32 {
+    let (menu, live) = (s.diagnostic_current_action_semantics(), s.game_state());
+    let mut worlds = PreparedRootSampler::new(s, prior);
+    let mut known = 0;
+    for seed in 0..3 {
+        let Ok(x) = worlds.sample_recorded(s, 1000 * at + seed, prior, &mut None) else {
+            continue;
+        };
+        assert_eq!(x.world.diagnostic_current_action_semantics(), menu);
+        let st = x.world.game_state();
+        for owner in [who, who.opponent()] {
+            let (was, is) = (&live.players[owner.index()], &st.players[owner.index()]);
+            let same = |o, moves| {
+                assert_eq!(st.objects.get(o).card_def, live.objects.get(o).card_def);
+                live.objects.get(o).zone_change_count == moves
+            };
+            for k in live.known_hand_cards(who, owner) {
+                if was.hand.contains(&k.object) && same(k.object, k.zone_change_count) {
+                    assert!(is.hand.contains(&k.object));
+                    known += u32::from(owner != who);
+                }
+            }
+            for k in live.known_library_cards(who, owner) {
+                let place = k.position as usize;
+                if was.library.get(place) == Some(&k.object) && same(k.object, k.zone_change_count)
+                {
+                    assert_eq!(is.library.get(place), Some(&k.object));
+                    known += 1;
+                }
+            }
+        }
+    }
+    known
 }
