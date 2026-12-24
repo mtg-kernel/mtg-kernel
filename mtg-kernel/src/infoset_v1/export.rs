@@ -2419,22 +2419,15 @@ fn export_versioned(
         if refused.any(|r| r.class == row && r.object == object) {
             continue;
         }
-        let path = projection
-            .tracked_at(object, g)
-            .and_then(|span| projection.public_path_from_stack(state, object, span));
-        let Some(path) = path else {
+        let followed = projection.tracked_at(object, g).is_some_and(|span| {
+            projection
+                .public_path_from_stack(state, object, span)
+                .is_some()
+        });
+        if !followed {
             return Err(refuse(RefusalCodeV1::R1, R1_DELAYED_TRIGGER_DETAIL));
-        };
-        trigger_spells.insert((at, object));
-        // Chandra's trigger looks for the row in which the spell left the
-        // stack. That row may name a stand-in only if the cast receipt does.
-        let receipt = matches!(
-            state.engine.event_history[at],
-            crate::event::CommittedEvent::PublishedCastIdentityV1 { .. }
-        );
-        if let Some(left) = path.get(1).filter(|_| receipt) {
-            trigger_spells.insert((left.start_event, object));
         }
+        trigger_spells.insert((at, object));
     }
     continuation.extend(trigger_spells);
     let linkable = |r: &RefV1| -> bool {
