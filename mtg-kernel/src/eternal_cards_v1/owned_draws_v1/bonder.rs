@@ -1,4 +1,5 @@
 //! The paid physical Bonder activation owns both APNAP draw instructions.
+use super::row_hashes::{rebuilt, WorldsV1};
 use super::{
     completed_attempts, has_started, record, start_instruction, InstructionV1, JournalV1, SourceV1,
     StartedV1,
@@ -6,7 +7,8 @@ use super::{
 use crate::card_def::{CostComponent, TargetSpec, CARD_DEFS};
 use crate::effect::{EffectContinuation, EffectFrame, EffectOp};
 use crate::event::{self, CommittedEvent};
-use crate::ids::{PlayerId, StackItemId};
+use crate::event_history_v1::EventKindV1;
+use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::mana::Cost;
 use crate::state::{AbilitySourceContractV4, GameState, StackItem, StackItemKind, Zone};
 use serde::{Deserialize, Serialize};
@@ -46,6 +48,13 @@ fn original_source(state: &GameState, source: AbilitySourceContractV4) -> Option
     {
         return None;
     }
+    recorded_source(state, source)
+}
+
+/// The part of [`original_source`] that only reads the Metamorph's copy record.
+/// The record stays while the permanent is phased out or another copy covers
+/// this one, and it goes when the permanent leaves.
+fn recorded_source(state: &GameState, source: AbilitySourceContractV4) -> Option<OriginalSourceV1> {
     let mut copies = state
         .eternal_v1
         .iter()
@@ -108,6 +117,55 @@ fn recipe(item: &StackItem) -> Option<AbilitySourceContractV4> {
 
 fn fingerprint(item: &StackItem) -> Option<[u8; 32]> {
     Some(Sha256::digest(serde_json::to_vec(item).ok()?).into())
+}
+
+/// `selected` reads the row's hash while the ability waits, and the copy
+/// record's only as long as the Ornament hasn't left either. The exported hash
+/// fits the exported record exactly if the original hash fits the original
+/// record. The game may go on without that comparison, so a record that is gone
+/// or doesn't fit is no reason to refuse. No record has the hash zero.
+pub(super) fn rebuild_hashes(
+    worlds: &WorldsV1,
+    paid: &PaidV1,
+    new: &mut PaidV1,
+) -> Result<(), String> {
+    let waiting = worlds.waiting(paid.item);
+    new.stack_sha256 = match waiting {
+        Some(waiting) => rebuilt(paid.stack_sha256, waiting.map(fingerprint))?,
+        None => [0; 32],
+    };
+    if let OriginalSourceV1::Metamorph { copy_sha256, .. } = &mut new.original {
+        if waiting.is_some() && recorded_source(worlds.native, paid.source) == Some(paid.original) {
+            new.original = recorded_source(worlds.out, new.source)
+                .filter(|original| *original != OriginalSourceV1::Printed)
+                .ok_or("an exported Ornament lost its copy record")?;
+        } else {
+            *copy_sha256 = [0; 32];
+        }
+    }
+    Ok(())
+}
+
+/// The history rows that the waiting `row` is checked against, its payment and
+/// its tap, and the Ornament that both name. `None` if they don't agree, and
+/// for every other row.
+pub(crate) fn payment_rows(state: &GameState, row: &StackItem) -> Option<([usize; 2], ObjectId)> {
+    let source = recipe(row)?;
+    let history = &state.engine.event_history;
+    let (at, paid) = history
+        .of_kinds_v2(&[EventKindV1::EternalOwnedDrawV1])
+        .find_map(|(at, event)| {
+            let CommittedEvent::EternalOwnedDrawV1 { journal } = event else {
+                return None;
+            };
+            let JournalV1::BonderPaidV1(paid) = **journal else {
+                return None;
+            };
+            (paid.item == row.v4.stack_item_id).then_some((at, paid))
+        })?;
+    let tapped = matches!(history.get(paid.tap_at),
+        Some(CommittedEvent::Tap { object }) if *object == source.source);
+    (paid.source == source && tapped).then_some(([at, paid.tap_at], source.source))
 }
 
 /// Called only after the actual activation has paid and published its stack row.

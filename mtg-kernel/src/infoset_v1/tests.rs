@@ -323,6 +323,82 @@ fn limited_refuses_every_export_before_reading_history_or_reveal_evidence() {
     );
 }
 
+/// Some history rows hold a whole object as text, with its zone change count
+/// and the numbers of its attachments. The export doesn't renumber text
+/// (#1624). Only cards of the Limited file can write such rows, and Limited
+/// builds refuse every export. The engine knows three of them by name. The
+/// others show in their effects, or in the fields that make each departure
+/// store the object that left. No other build may load that file. The back face
+/// of a card has no effect of its own to look at.
+/// Involuntary Employment beside Eternal cards also makes #1588 (phasing) and
+/// #1642 (echo and suspend) real.
+#[test]
+fn issue1624_no_card_in_an_exporting_build_stores_an_object_as_text() {
+    use crate::card_def::CARD_DEFS;
+    use crate::effect::EffectOp;
+    let by_name = [
+        "Frenzied Goblin",
+        "Involuntary Employment",
+        "Sower of Chaos",
+    ];
+    let control = EffectOp::GainControlOfTargetCreatureUntilEndOfTurn { target_index: 0 };
+    let ops = [control, EffectOp::BindAuthorityEntryGainLifeV1]
+        .map(|op| format!("{op:?}").replace(" { target_index: 0 }", ""));
+    let mut writers = Vec::new();
+    for (id, def) in (0u16..)
+        .zip(CARD_DEFS.iter())
+        .filter(|(_, def)| def.is_executable())
+    {
+        let modes = 0..3 + def.additional_modes.len();
+        let modes = modes.filter_map(|mode| def.printed_mode_effect(mode as u8));
+        let abilities = def.activated_abilities.iter().map(|a| (a.effect)());
+        let triggers = crate::trigger::triggers_for(id)
+            .iter()
+            .map(|t| (t.effect)());
+        let omen = def.omen.iter().map(|omen| (omen.effect)());
+        let adventure = def.adventure.iter().map(|adventure| (adventure.effect)());
+        let sagas = def.saga.iter().flat_map(|saga| saga.chapter_effects);
+        let equipment = def.equipment.iter();
+        let granted = equipment.filter_map(|equipment| equipment.granted_activated_ability);
+        let effects: Vec<_> = modes
+            .chain(abilities)
+            .chain(triggers)
+            .chain(omen)
+            .chain(adventure)
+            .chain(sagas.map(|chapter| chapter()))
+            .chain(granted.map(|ability| (ability.effect)()))
+            .collect();
+        let effects = format!("{effects:?}");
+        if by_name.contains(&def.name)
+            || ops.iter().any(|op| effects.contains(op))
+            || def.controlled_creature_grant.is_some()
+            || def.source_type_hexproof_v1.is_some()
+        {
+            writers.push(def.name);
+        }
+    }
+    writers.sort_unstable();
+    if cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) {
+        for name in by_name.into_iter().chain([
+            "Akroma's Memorial",
+            "Authority of the Consuls",
+            "Elenda, Saint of Dusk",
+        ]) {
+            assert!(writers.contains(&name), "{name} is not found: {writers:?}");
+        }
+    } else {
+        assert!(
+            writers.is_empty(),
+            "#1624: {writers:?} can store an object as text in the history. First make the \
+             export renumber that text, or refuse it, and show it in a test. Involuntary \
+             Employment also needs #1588 and #1642."
+        );
+    }
+}
+
 /// The export input of `viewer` at `state`, without decision marks.
 fn token_input<'a>(
     state: &'a crate::state::GameState,
