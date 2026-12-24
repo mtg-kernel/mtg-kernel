@@ -139,7 +139,11 @@ type Model = LoadedOpponentV1;
 /// Plays the read that `folder` orders. When this returns without an error,
 /// every game has its result on file.
 pub fn play_read_v1(folder: &Path) -> Result<(), String> {
-    let supervision = SupervisionV1::open_v1(folder)?;
+    play_supervised(SupervisionV1::open_v1(folder)?, folder)
+}
+
+/// Plays the read under `supervision` and finishes that with the result.
+fn play_supervised(supervision: SupervisionV1, folder: &Path) -> Result<(), String> {
     let result = play_order(&supervision, folder);
     supervision.finish_v1(result.as_ref().err().map(String::as_str));
     result

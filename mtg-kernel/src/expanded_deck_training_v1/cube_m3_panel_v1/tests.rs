@@ -320,6 +320,16 @@ impl ByHand {
 
 // ---- Whole reads ---------------------------------------------------------------------
 
+/// `play_read_v1`, but an end by the judge wouldn't end this process, because
+/// every other test runs in it too. No read here may bring such an end.
+fn play_read(folder: &Path) -> Result<(), String> {
+    let supervision = SupervisionV1::open_for_test_v1(folder)?;
+    let exit_code = supervision.exit_watch_for_test_v1();
+    let result = play_supervised(supervision, folder);
+    assert_eq!(exit_code(), None, "{result:?}");
+    result
+}
+
 /// Both executions of one read, from the launcher's files to the final record.
 /// Every game is compared with the same game by hand.
 fn play_twice(label: &str, tag: &str) -> Vec<ByHand> {
@@ -363,7 +373,7 @@ fn play_twice(label: &str, tag: &str) -> Vec<ByHand> {
             "opponent": frozen.as_ref().map(|(export, _)| export),
         });
         write_json(&folder.join("read.json"), &order);
-        play_read_v1(&folder).unwrap();
+        play_read(&folder).unwrap();
 
         let identity = json!({
             "request_sha256": pinned["sha256"],
@@ -742,14 +752,14 @@ fn an_order_is_checked_before_a_checkpoint_opens() {
         let mut order = good.clone();
         edit(&mut order);
         write_json(&folder.join("read.json"), &order);
-        let error = play_read_v1(&folder).unwrap_err();
+        let error = play_read(&folder).unwrap_err();
         assert!(error.contains(expected), "{expected}: {error}");
         let fatal = read_json(&folder.join("fatal-start.json"));
         assert_eq!(fatal["error"], error);
         assert!(!folder.join("final-5.json").exists());
     }
     let folder = new_folder(&root, 100);
-    let error = play_read_v1(&folder).unwrap_err();
+    let error = play_read(&folder).unwrap_err();
     assert_eq!(error, "read.json: missing");
 }
 
@@ -928,7 +938,9 @@ fn a_failed_game_ends_the_read_and_stays_on_file() {
             let digest = hex(&Sha256::digest(&hand.actions));
             assert_eq!(result["actions_sha256"], digest);
         }
+        let exit_code = table.supervision.exit_watch_for_test_v1();
         table.supervision.finish_v1(Some(&error));
+        assert_eq!(exit_code(), None);
         assert!(!table.folder.join("fatal-5.json").exists());
     }
 }

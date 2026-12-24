@@ -1482,7 +1482,9 @@ fn a_failed_batch_leaves_its_final_record() {
         let causes = last["causes"].as_array().unwrap();
         assert_eq!(causes.len(), expected.len(), "{error}");
         // The end of the trainer adds no other file.
+        let code = table.supervision.exit_watch_for_test_v1();
         table.supervision.finish_v1(Some(error));
+        assert_eq!(code(), None, "{error}");
         let mut files = 0;
         for (cause, (reason, text, own)) in causes.iter().zip(expected) {
             assert_eq!(cause["slot"], Value::Null, "{error}");
@@ -1608,7 +1610,9 @@ fn an_end_with_an_error_leaves_one_file_that_says_so() {
     assert!(fatal_files(&folder).is_empty());
 
     let (supervision, folder) = started("early");
+    let code = supervision.exit_watch_for_test_v1();
     supervision.finish_v1(Some("the config"));
+    assert_eq!(code(), None);
     assert_eq!(fatal_files(&folder), ["fatal-start.json"]);
     let fatal = read_json(&folder.join("fatal-start.json"));
     assert_eq!(fatal["error"], "the config");
@@ -1617,12 +1621,16 @@ fn an_end_with_an_error_leaves_one_file_that_says_so() {
 
     let (supervision, folder) = started("learning");
     supervision.prepare_v1(4, 254);
+    let code = supervision.exit_watch_for_test_v1();
     supervision.finish_v1(Some("the update"));
+    assert_eq!(code(), None);
     assert_eq!(fatal_files(&folder), ["fatal-254.json"]);
 
     // Dropped without a word, for example by a refused option.
     let (supervision, folder) = started("dropped");
+    let code = supervision.exit_watch_for_test_v1();
     drop(supervision);
+    assert_eq!(code(), None);
     assert_eq!(fatal_files(&folder), ["fatal-start.json"]);
 
     // A panic is a crash and leaves nothing.
@@ -1636,10 +1644,22 @@ fn an_end_with_an_error_leaves_one_file_that_says_so() {
 
     // An error that can't be written is a fault.
     let (supervision, folder) = started("unwritten");
-    let start = Arc::clone(&supervision.start);
+    let code = supervision.exit_watch_for_test_v1();
     fs::create_dir(folder.join("fatal-start.json")).unwrap();
     supervision.finish_v1(Some("the config"));
-    assert_eq!(*lock(&start.test.exit), Some(77));
+    assert_eq!(code(), Some(77));
+
+    // Its name is there, and then its sync fails. No test has refused it, so in
+    // tests this has a code of its own.
+    let (supervision, folder) = started("unsynced");
+    let code = supervision.exit_watch_for_test_v1();
+    let canonical = fs::canonicalize(&folder).unwrap();
+    let crash = Some((0, CrashPointV1::AfterFinal));
+    let ((), _, crashed) = with_crash_point_v1(&canonical, crash, || {
+        supervision.finish_v1(Some("the config"));
+    });
+    assert!(crashed && folder.join("fatal-start.json").exists());
+    assert_eq!(code(), Some(UNREFUSED_EXIT));
 }
 
 #[test]
@@ -2092,8 +2112,8 @@ fn a_batch_plays_only_after_its_permission() {
     assert!(ns(&last["asked_ns"]) <= allowed);
     assert_eq!(last["stopped_ns"], Value::Null);
     assert_eq!(last["after"], json!({"genesis_sha256": "cd".repeat(32)}));
+    assert_eq!(outcomes(&last), ["completed", "completed"]);
     for (slot, record) in last["slots"].as_array().unwrap().iter().enumerate() {
-        assert_eq!(record["outcome"], "completed");
         let pin = &collection["trajectories"][slot];
         assert_eq!(record["trajectory_sha256"], pin["sha256"]);
         let game = read_json(&games.output.join(format!("episode-{slot:04}.json")));
@@ -2399,6 +2419,8 @@ fn a_fatal_end_is_what_the_collector_says() {
         assert_in_full(&last["causes"][0], &own);
         // Every failed attempt says why, as typed as the two ledgers.
         let attempts = last["slots"][0]["attempts"].as_array().unwrap();
+        let failed = if reason == "retry_exhausted" { 3 } else { 1 };
+        assert_eq!(attempts.len(), failed, "{error}");
         attempts.iter().for_each(assert_typed);
         let typed = |member: &str| -> Vec<Value> {
             let failures = attempts.iter().map(|attempt| &attempt["failure"][member]);

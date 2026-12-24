@@ -168,8 +168,8 @@ impl<'a> Launch<'a> {
         }
     }
 
-    /// Runs the trainer. Returns its result, and the code if the judge would
-    /// have ended the process.
+    /// Runs the trainer and finishes its start. Returns its result, and the code
+    /// if one of the two would have ended the process.
     fn run(&self, prepare: impl FnOnce(&SupervisionV1)) -> (Result<Value, String>, Option<i32>) {
         let supervision = SupervisionV1::open_for_test_v1(&self.folder).unwrap();
         prepare(&supervision);
@@ -180,9 +180,9 @@ impl<'a> Launch<'a> {
             over.store(true, Ordering::Release);
             result
         });
-        let code = supervision.exit_code_for_test_v1();
+        let code = supervision.exit_watch_for_test_v1();
         supervision.finish_v1(result.as_ref().err().map(String::as_str));
-        (result, code)
+        (result, code())
     }
 
     fn file(&self, name: &str) -> Value {
@@ -411,9 +411,10 @@ fn a_supervised_output_takes_only_supervised_starts_and_new_batches() {
     }
     // Now it is moved aside, but the output still belongs to its run ID.
     let before = files_under_v1(output);
-    let (result, _) = Launch::of(&root, &run, 5, "another-run").run(|_| {});
+    let (result, code) = Launch::of(&root, &run, 5, "another-run").run(|_| {});
     let error = result.unwrap_err();
     assert!(error.contains("another supervised run"), "{error}");
+    assert_eq!(code, None);
     assert_eq!(files_under_v1(output), before);
     let (result, code) = Launch::new(&root, &run, 6).run(|_| {});
     assert_eq!(result.unwrap()["complete"], true);
@@ -425,9 +426,10 @@ fn a_supervised_output_takes_only_supervised_starts_and_new_batches() {
     let mut plain = run.clone();
     plain.output_directory = root.join("plain-run");
     run_native_expanded_training_v1(&plain, None).unwrap();
-    let (result, _) = Launch::new(&root, &plain, 7).run(|_| {});
+    let (result, code) = Launch::new(&root, &plain, 7).run(|_| {});
     let error = result.unwrap_err();
     assert!(error.contains("without --supervision-v1"), "{error}");
+    assert_eq!(code, None);
 
     // A config that supervision can't cover leaves no marker behind.
     let mut unpaired = run.clone();
@@ -441,9 +443,10 @@ fn a_supervised_output_takes_only_supervised_starts_and_new_batches() {
         (9, &without_voids, "needs encoder_refusal_voids"),
     ] {
         let launch = Launch::new(&root, config, start);
-        let (result, _) = launch.run(|_| {});
+        let (result, code) = launch.run(|_| {});
         let error = result.unwrap_err();
         assert!(error.contains(reason), "{error}");
+        assert_eq!(code, None);
         assert_eq!(launch.file("fatal-start.json")["error"], error);
         assert!(!config.output_directory.join("supervision.json").exists());
         assert!(!config.output_directory.join("run.json").exists());

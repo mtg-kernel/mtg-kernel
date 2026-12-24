@@ -261,6 +261,11 @@ pub(crate) enum Moment<'a> {
 #[cfg(test)]
 type Hold = Arc<dyn Fn(Moment<'_>) + Send + Sync>;
 
+/// The exit code in tests if a file also failed that no test has refused.
+/// Neither the program nor a test has it for anything else.
+#[cfg(test)]
+const UNREFUSED_EXIT: i32 = 79;
+
 /// Tests set the judge's clock, read the exit code and hold a thread.
 #[cfg(test)]
 #[derive(Default)]
@@ -269,6 +274,8 @@ struct TestControls {
     now: Mutex<Option<(Instant, Instant)>>,
     exit: Mutex<Option<i32>>,
     hold: Mutex<Option<Hold>>,
+    /// A file could not be written, and no test has refused it.
+    unrefused: AtomicBool,
 }
 
 #[cfg(test)]
@@ -278,6 +285,25 @@ impl TestControls {
     /// to the end of its 30 s, and a test that has failed can end.
     fn set_clock(&self, now: Instant) {
         *lock(&self.now) = Some((now, Instant::now()));
+    }
+
+    /// `file` could not be written. A test refuses a file by a directory with
+    /// its name. Only the claim of a folder also fails on purpose after it has
+    /// got its name, and `open` looks for that itself.
+    fn not_written(&self, file: &Path) {
+        if !file.is_dir() && !file.ends_with("trainer.json") {
+            self.unrefused.store(true, Ordering::Release);
+        }
+    }
+
+    /// `code`, unless a file failed that no test has refused. A test that
+    /// expects another fault could not tell the two apart.
+    fn exit_code(&self, code: i32) -> i32 {
+        if self.unrefused.load(Ordering::Acquire) {
+            UNREFUSED_EXIT
+        } else {
+            code
+        }
     }
 }
 
@@ -324,12 +350,18 @@ impl Start {
                 publish_new_bytes_v1(&parent, format!(".{name}.stage"), name, &bytes)
             })
             .map(|_| hex(&Sha256::digest(&bytes)))
-            .map_err(|error| format!("{name} not written: {error}"))
+            .map_err(|error| {
+                #[cfg(test)]
+                self.test.not_written(&self.folder.join(name));
+                format!("{name} not written: {error}")
+            })
     }
 
     /// Ends this process. A game can stand still inside a write to stderr, so
     /// the message gets one second and no more.
     fn end(&self, code: i32, reason: &str) {
+        #[cfg(test)]
+        let code = self.test.exit_code(code);
         let text = format!(
             "native expanded training: supervision ends this process with code {code}: {reason}"
         );
@@ -784,6 +816,13 @@ impl SupervisionV1 {
 
     pub(crate) fn exit_code_for_test_v1(&self) -> Option<i32> {
         *lock(&self.start.test.exit)
+    }
+
+    /// Reads the exit code also after `finish_v1` or the drop, because both can
+    /// end the process too.
+    pub(crate) fn exit_watch_for_test_v1(&self) -> impl Fn() -> Option<i32> {
+        let start = Arc::clone(&self.start);
+        move || *lock(&start.test.exit)
     }
 
     /// Calls `pause` with the slot before every decision.
