@@ -1649,16 +1649,12 @@ fn an_end_with_an_error_leaves_one_file_that_says_so() {
     supervision.finish_v1(Some("the config"));
     assert_eq!(code(), Some(77));
 
-    // Its name is there, and then its sync fails. No test has refused it, so in
-    // tests this has a code of its own.
-    let (supervision, folder) = started("unsynced");
+    // A plain file already has the name. Where a test refuses a file, a
+    // directory has it, so in tests this has a code of its own.
+    let (supervision, folder) = started("taken");
     let code = supervision.exit_watch_for_test_v1();
-    let canonical = fs::canonicalize(&folder).unwrap();
-    let crash = Some((0, CrashPointV1::AfterFinal));
-    let ((), _, crashed) = with_crash_point_v1(&canonical, crash, || {
-        supervision.finish_v1(Some("the config"));
-    });
-    assert!(crashed && folder.join("fatal-start.json").exists());
+    fs::write(folder.join("fatal-start.json"), "").unwrap();
+    supervision.finish_v1(Some("the config"));
     assert_eq!(code(), Some(UNREFUSED_EXIT));
 }
 
