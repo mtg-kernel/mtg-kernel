@@ -142,7 +142,7 @@ No command repeats a run that finished. The only files that a command deletes ar
 
 ## The committed sample run
 
-`tests/fixtures/survey_run_v1` is one finished run with made-up cards. The test `issue1342_survey_rehearsal_remakes_the_committed_run` makes it again. If a file differs, it fails and prints the new files. Four kinds of change do that:
+`tests/fixtures/survey_run_v1` is one finished run with a made-up list of real cards. The test `issue1342_survey_rehearsal_remakes_the_committed_run` makes it again. If a file differs, it fails and prints the new files. Four kinds of change do that:
 
 - **Any change to the Eternal card table,** also a new card at its end, because the files hold the table's hash. Whoever changes `EXPECTED_ETERNAL` in `card_def.rs` renews the sample too.
 - **A changed value in `survey_rules_draft.json`,** except `final_count`, which the test sets itself. Give that pull request the label `ci:full`, because files under `tools/` alone start no Rust test before the merge.
