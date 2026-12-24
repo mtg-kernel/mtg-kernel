@@ -11,6 +11,7 @@ use crate::flat_policy_v2::FlatDecisionErrorV2::UnsupportedVisibleObservation;
 use crate::rl_session::FastActorResponseV1;
 use crate::test_temp_dir_v1::TempTestDir;
 use std::collections::BTreeMap;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
@@ -650,16 +651,20 @@ fn a_halt_after_a_refusal_is_charged_to_its_own_game() {
 const CHILD: &str = "MTG_TEST_SUPERVISED_CHILD_V1";
 
 /// A process that a test has started. If the test fails, this ends it through
-/// its own handle, so that none is left. For one that has ended it does nothing.
-struct OwnChild(std::process::Child);
+/// its own handle and waits for its end, half a minute at most. It may not panic
+/// then, so it leaves a note if it has not seen the end.
+struct OwnChild<'a> {
+    process: std::process::Child,
+    left: &'a AtomicBool,
+}
 
-impl OwnChild {
-    /// The child ends itself within five minutes. If it doesn't, the test fails
-    /// here, and the guard ends the child.
+impl OwnChild<'_> {
+    /// Waits for the end, six minutes at most. The child's own limit is shorter.
+    /// A status counts whenever it is seen, because a late look is no late end.
     fn end(&mut self) -> std::process::ExitStatus {
         let started = Instant::now();
         loop {
-            if let Some(status) = self.0.try_wait().unwrap() {
+            if let Some(status) = self.process.try_wait().unwrap() {
                 return status;
             }
             assert!(
@@ -671,10 +676,26 @@ impl OwnChild {
     }
 }
 
-impl Drop for OwnChild {
+impl Drop for OwnChild<'_> {
     fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
+        let started = Instant::now();
+        loop {
+            match self.process.try_wait() {
+                // It has ended by itself or by this, and its status stays.
+                Ok(Some(_)) => return,
+                // Success only means that its end has begun, and a failure may
+                // pass. The next look tells.
+                Ok(None) => {
+                    let _ = self.process.kill();
+                }
+                Err(_) => {}
+            }
+            if started.elapsed() > Duration::from_secs(30) {
+                self.left.store(true, Ordering::SeqCst);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
 
@@ -684,6 +705,19 @@ fn the_process_ends_with_the_code_of_the_reason() {
     if let Ok(case) = std::env::var(CHILD) {
         supervised_child(Path::new(&case));
     }
+    // This thread looks at the note once every guard is through.
+    let left = AtomicBool::new(false);
+    let result = catch_unwind(AssertUnwindSafe(|| three_processes(&left)));
+    assert!(
+        !left.load(Ordering::SeqCst),
+        "nobody has seen the end of a child"
+    );
+    if let Err(panic) = result {
+        resume_unwind(panic);
+    }
+}
+
+fn three_processes(left: &AtomicBool) {
     let cases = [("gap", 75), ("stuck", 76), ("fault", 77)];
     let prepared: Vec<_> = (0u64..)
         .zip(cases)
@@ -714,7 +748,7 @@ fn the_process_ends_with_the_code_of_the_reason() {
                 .stdout(std::process::Stdio::null())
                 .stderr(File::create(root.join("stderr.txt")).unwrap())
                 .spawn()
-                .map(OwnChild)
+                .map(|process| OwnChild { process, left })
                 .unwrap();
             (launch, child, *code)
         })
@@ -722,13 +756,13 @@ fn the_process_ends_with_the_code_of_the_reason() {
     std::thread::scope(|scope| {
         for (launch, mut child, code) in children {
             scope.spawn(move || {
-                launch.answer(|| child.0.try_wait().unwrap().is_some());
+                launch.answer(|| child.process.try_wait().unwrap().is_some());
                 let status = child.end();
                 let stderr = launch.folder.with_file_name("stderr.txt");
                 let stderr = fs::read_to_string(stderr).unwrap_or_else(|error| error.to_string());
                 assert_eq!(status.code(), Some(code), "{status}\n{stderr}");
                 assert!(stderr.contains(&format!("with code {code}")), "{stderr}");
-                assert_eq!(launch.file("trainer.json")["pid"], child.0.id());
+                assert_eq!(launch.file("trainer.json")["pid"], child.process.id());
                 let output = &launch.run.output_directory;
                 assert!(!output.join("iterations/000000/complete.json").exists());
                 assert_eq!(launch.has("gap-0.json"), code == 75);
@@ -761,30 +795,45 @@ fn the_process_ends_with_the_code_of_the_reason() {
     });
 }
 
-/// Ends this process at once, without exit handlers: one could wait for a thread
-/// that stands still. The judge does the same. This is a copy, because the limit
-/// of the child may not depend on the code under test.
-fn exit_at_once(code: i32) {
+/// Ends this process at once with code 78, without handlers and without a word,
+/// because both could wait for a thread that stands still. Only the child calls
+/// it, which has its process to itself. It is a copy of what the judge does on
+/// Unix, because the limit of the child may not depend on the code under test.
+fn end_child_at_once() -> ! {
     #[cfg(unix)]
     {
         unsafe extern "C" {
             fn _exit(status: std::ffi::c_int) -> !;
         }
         // SAFETY: `_exit` takes any status and doesn't return.
-        unsafe { _exit(code) }
+        unsafe { _exit(78) }
     }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn TerminateProcess(process: *mut std::ffi::c_void, code: u32) -> i32;
+        }
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no
+        // closing, and any code is allowed. If it works, it doesn't return.
+        unsafe { TerminateProcess(GetCurrentProcess(), 78) };
+    }
+    // Only if that has failed. This runs no handler either.
     #[cfg(not(unix))]
-    std::process::exit(code);
+    std::process::abort()
 }
 
 /// Never returns, unless something is wrong.
 fn supervised_child(case: &Path) -> ! {
-    // The one limit of this process. Code 78 means that nothing else has ended it
-    // within five minutes. This thread waits for no lock and writes nothing,
-    // because a thread that stands still could hold what it needs.
+    // The one limit of this process, in every mode and also without its parent.
+    // Once this thread runs, it ends the process after five minutes. It waits for
+    // no lock and writes nothing. Only a normal exit that has already begun can
+    // stop it: on Windows that ends the other threads first. Then the parent's
+    // limit is left.
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(300));
-        exit_at_once(78);
+        end_child_at_once();
     });
     let case = read_json(case, SMALL_CAP).unwrap();
     let path = |member: &str| PathBuf::from(case[member].as_str().unwrap());
