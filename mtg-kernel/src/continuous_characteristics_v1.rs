@@ -353,12 +353,18 @@ pub(crate) fn granted_ability_survives(state: &GameState, host: ObjectId, timest
 /// blocked this turn" (Creeping Tar Pit) is a rule effect of the resolved
 /// ability, not an ability: neither a removal nor an Aura creature override
 /// that replaces the animation takes it away. Other builds keep every
-/// keyword of the active animation.
+/// keyword of the active animation, except that one over an Aura creature
+/// override loses them all to a later removal (Tishana's Tidebinder).
 pub(crate) fn animation_keywords(state: &GameState, id: ObjectId) -> crate::card_def::Keywords {
     use crate::card_def::Keywords;
     let active = animation(state, id);
     if !cfg!(feature = "eternal-fixtures") {
-        return active.map_or(Keywords::NONE, |(animation, _)| animation.keywords);
+        return active
+            .filter(|&(_, timestamp)| {
+                creature_override(state, id).is_none()
+                    || granted_ability_survives(state, id, timestamp)
+            })
+            .map_or(Keywords::NONE, |(animation, _)| animation.keywords);
     }
     let rule_effects = Keywords::CANT_BE_BLOCKED;
     let granted = active.map_or(Keywords::NONE, |(animation, timestamp)| {
@@ -384,17 +390,33 @@ pub(crate) fn animation_keywords(state: &GameState, id: ObjectId) -> crate::card
 }
 
 /// The active `CardDef::animation` of a battlefield incarnation and the
-/// timestamp of the ability that applied it. An Aura
-/// creature override replaces it entirely while one applies.
+/// timestamp of the ability that applied it. An Aura creature override
+/// replaces every earlier animation. An activation that resolves after the
+/// Aura attached applies over it (613.7). Animations from other Auras still
+/// yield to the override in either order.
+///
+/// Under the Aura there is no animation at all, not even a real later one, if
+/// `standard_cards_v1::copies_leave_its_card_open` says so: a copy was recorded
+/// for this permanent in this stay, or the card it shows now differs from the
+/// first one recorded for it, in this stay or an earlier one. That doesn't tell
+/// which copy it was, or whether it came before the activation or after it.
 pub(crate) fn animation(
     state: &GameState,
     id: ObjectId,
 ) -> Option<(crate::card_def::AnimationDef, u64)> {
     let candidates = animation_candidates(state, id)?;
-    if creature_override(state, id).is_some() {
+    let Some((_, overridden_at)) = creature_override(state, id) else {
+        return candidates.max_by_key(|(_, timestamp)| *timestamp);
+    };
+    // A copy effect may have changed the definition since the activation (CR 707.4).
+    // What is read here is the current one (#1211), so the Aura stays alone.
+    if crate::standard_cards_v1::copies_leave_its_card_open(state, id) {
         return None;
     }
-    candidates.max_by_key(|(_, timestamp)| *timestamp)
+    let activated = state.objects.get(id).v4.animation_timestamp;
+    candidates
+        .filter(|&(_, timestamp)| timestamp > overridden_at && Some(timestamp) == activated)
+        .max_by_key(|(_, timestamp)| *timestamp)
 }
 
 /// An animation without listed colors, such as Zoetic Glyph, leaves colors intact.
@@ -441,12 +463,15 @@ fn animation_candidates(
             return None;
         }
         let def = CARD_DEFS.get(source.card_def as usize)?;
-        if !def.is_executable() || !printed_abilities_active(state, *aura) {
-            return None;
-        }
+        // Which Aura this is comes before whether it has its abilities. The
+        // second question can ask for the types of an attached land, so only a
+        // real animation Aura gets that far.
         let AttachmentDef::AuraArtifactAnimation(animation) = def.attachment? else {
             return None;
         };
+        if !def.is_executable() || !printed_abilities_active(state, *aura) {
+            return None;
+        }
         Some((animation, source.v4.layer_timestamp.unwrap_or(0)))
     });
     Some(own.into_iter().chain(attached))
