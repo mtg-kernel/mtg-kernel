@@ -6910,7 +6910,7 @@ fn storm_trigger_queue_metadata_v1(trigger: &PendingTrigger) -> bool {
 /// 3): pending; deferred by a resolution's play; waiting for placement;
 /// held by the legend rule, as a pass's pending triggers or behind its
 /// choice; Wildwood's and raid's captures; dredge's; and Garruk's.
-fn queued_triggers_v1(state: &GameState) -> impl Iterator<Item = &PendingTrigger> {
+pub(crate) fn queued_triggers_v1(state: &GameState) -> impl Iterator<Item = &PendingTrigger> {
     let deferred = state
         .standard_v1
         .as_ref()
@@ -22231,7 +22231,7 @@ fn turn_face_up_scoped(
     }
     let object = state.objects.get_mut(id);
     object.v4.face_down_v1 = None;
-    object.v4.ward_generic = 0;
+    crate::eternal_cube_c8b_v1::show_copied_ward(object);
     let event = CommittedEvent::TurnedFaceUp {
         object: id,
         zone_change_count: object.zone_change_count,
@@ -30839,6 +30839,7 @@ fn validated_stack_item_target_metadata_with_denial(
                 item.v4.granted_by,
                 item.v4.cauldron_grant,
                 item.v4.full_text_activation_v1,
+                item.inline_effect.as_ref(),
             )?;
             let ability = &ability;
             if item.inline_effect.as_ref() != Some(&(ability.effect)()) {
@@ -31386,6 +31387,7 @@ pub(crate) fn stack_target_legalities(
                     item.v4.granted_by,
                     item.v4.cauldron_grant,
                     item.v4.full_text_activation_v1,
+                    item.inline_effect.as_ref(),
                 )?;
                 let source_departed = state.objects.try_get(item.source).is_none_or(|live| {
                     live.zone_change_count != source_contract.zone_change_count
@@ -35613,7 +35615,12 @@ fn object_has_type_uncached(state: &GameState, id: ObjectId, card_type: CardType
         return true;
     }
     if crate::continuous_characteristics_v1::creature_override(state, id).is_some() {
-        return card_type == CardType::Creature;
+        // Only an animation later than the Aura is active here. It adds
+        // Artifact for Mishra's Foundry, but not the land's lost Land type.
+        return card_type == CardType::Creature
+            || (card_type == CardType::Artifact
+                && crate::continuous_characteristics_v1::animation(state, id)
+                    .is_some_and(|(animation, _)| animation.artifact));
     }
     if card_type == CardType::Creature && crate::standard_cards_v1::is_crewed_creature(state, id) {
         return true;
@@ -36451,6 +36458,10 @@ pub fn has_effective_keyword(state: &GameState, id: ObjectId, kw: Keywords) -> b
     {
         return true;
     }
+    if printed_active && kw == Keywords::HASTE && crate::eternal_cube_c8b_v1::adds_haste(state, id)
+    {
+        return true;
+    }
     let bestow_mask = if cfg!(feature = "eternal-fixtures") {
         Keywords(Keywords::REACH.0 | Keywords::TRAMPLE.0 | Keywords::FLYING.0 | Keywords::HASTE.0)
     } else {
@@ -36823,6 +36834,10 @@ fn effective_keywords_unchecked(state: &GameState, id: ObjectId, wanted: Keyword
             || crate::eternal_cube_c8b_v1::adds_vigilance(state, id))
     {
         found = found | Keywords::VIGILANCE;
+    }
+    if printed_active && asks(Keywords::HASTE) && crate::eternal_cube_c8b_v1::adds_haste(state, id)
+    {
+        found = found | Keywords::HASTE;
     }
     let bestowed = if cfg!(feature = "eternal-fixtures") {
         Keywords(Keywords::REACH.0 | Keywords::TRAMPLE.0 | Keywords::FLYING.0 | Keywords::HASTE.0)
@@ -37555,6 +37570,9 @@ pub(crate) fn resolved_activated_ability(
 /// Equipment needs to still exist or still be attached now -- a response
 /// that destroys the Equipment (Ancient Grudge, Smash to Smithereens) or
 /// the host creature (Snuff Out) must not stop the ability from resolving.
+/// Thespian's Stage's kept ability and the one Avatar of Burgeoning Echoes
+/// gives a planeswalker can share an index; `effect`, the item's own, tells
+/// which of the two it is.
 fn resolved_stack_activated_ability(
     state: &GameState,
     host_contract: AbilitySourceContractV4,
@@ -37562,6 +37580,7 @@ fn resolved_stack_activated_ability(
     granted_by: Option<AbilitySourceContractV4>,
     cauldron: crate::cauldron_grants_v1::CauldronGrantRecordV1,
     full_text: crate::full_text_v1::FullTextActivationRecordV1,
+    effect: Option<&EffectOp>,
 ) -> Result<card_def::ActivatedAbilityDef, String> {
     if let Some(ability) =
         full_text.resolve(state, host_contract, ability_index, granted_by, cauldron)?
@@ -37595,17 +37614,22 @@ fn resolved_stack_activated_ability(
         return Ok(*ability);
     }
     #[cfg(feature = "eternal-fixtures")]
-    if granted_by.is_none() {
-        if ability_index == crate::eternal_vintage_v1::SAGA_CONSTRUCT_INDEX {
-            return crate::eternal_vintage_v1::saga_construct_on_stack(state, host_contract)
-                .ok_or_else(|| "activated source never gained Saga's Construct ability".into());
-        }
+    if granted_by.is_none() && ability_index == crate::eternal_vintage_v1::SAGA_CONSTRUCT_INDEX {
+        return crate::eternal_vintage_v1::saga_construct_on_stack(state, host_contract)
+            .ok_or_else(|| "activated source never gained Saga's Construct ability".into());
+    }
+    if cfg!(feature = "eternal-fixtures") && granted_by.is_none() {
         if let Some(retained) = crate::eternal_legacy_e7a_v1::retained_stage_ability_on_stack(
             state,
             host_contract,
             ability_index,
         ) {
-            return Ok(retained);
+            let avatars = crate::eternal_vintage_e7b_v1::statics::granted_avatar_ability_on_stack(
+                host_contract,
+                ability_index,
+            )
+            .filter(|avatars| effect == Some(&(avatars.effect)()));
+            return Ok(avatars.unwrap_or(retained));
         }
     }
     // Avatar of Burgeoning Echoes' granted loyalty ability (eternal wave
@@ -37755,7 +37779,8 @@ fn effective_subtype_ids_inner(
     {
         // A later subtype replacement (including Swift or Oko) supersedes
         // this grant even if Crew subsequently restores the creature type.
-        if !cfg!(feature = "eternal-fixtures")
+        // Without Eternal cards that is only checked beside a creature Aura.
+        if (!cfg!(feature = "eternal-fixtures") && override_effect.is_none())
             || replacement_timestamp.is_none_or(|replacement| timestamp > replacement)
         {
             subtype_ids.extend(animation.subtypes.iter().map(|subtype| subtype.stable_id()));
@@ -37800,9 +37825,11 @@ fn effective_subtype_ids_inner(
         subtype_ids.push(card_def::Subtype::Aura.stable_id());
     }
     // Yavimaya, Cradle of Growth: "Each land is a Forest in addition to its
-    // other land types."
+    // other land types." Its reader looks at the printed land only.
     #[cfg(feature = "eternal-fixtures")]
-    if crate::eternal_legacy_e7a_v1::is_extra_forest(state, id) {
+    if crate::eternal_legacy_e7a_v1::is_extra_forest(state, id)
+        && crate::eternal_legacy_e8a_v1::statics::takes_land_types(state, id)
+    {
         subtype_ids.push(card_def::Subtype::Forest.stable_id());
     }
     // Navigator's Compass: a basic land type in addition to the others.
@@ -59297,6 +59324,61 @@ mod tests {
         });
     }
 
+    /// Thespian's Stage as a Shifting Woodland, and then through Woodland's
+    /// ability a Baleful Strix. The saved order follows the permanent to its
+    /// new number, and only the newer copy ends at cleanup.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn copy_order_renumbered_restore_ends_only_the_newer_copy() {
+        use crate::copy_order_v1::CopyKindV1;
+
+        let mut state = ready_game_with_libraries_in_main1(0);
+        let p = PlayerId::P0;
+        let stage = put_on_battlefield(&mut state, p, "Thespian's Stage");
+        let model = put_on_battlefield(&mut state, p, "Shifting Woodland");
+        let strix = put_in_graveyard(&mut state, p, "Baleful Strix");
+        put_in_graveyard(&mut state, p, "Lightning Bolt");
+        put_in_graveyard(&mut state, p, "Island");
+        let green = [ManaColor::G; 2];
+        for (colors, target) in [(&green[..0], model), (&green[..], strix)] {
+            fence_pool(&mut state, p, colors, 2);
+            advance_until_decision(&mut state);
+            issue_and_step_for_test(&mut state, Action::ActivateAbility(stage, 0)).unwrap();
+            issue_and_step_for_test(&mut state, Action::ChooseTarget(Target::Object(target)))
+                .unwrap();
+            // The ability goes on the stack at the next decision.
+            assert!(matches!(
+                pass_until_stack_resolves(&mut state),
+                Decision::CastSpellOrPass { .. }
+            ));
+            assert_eq!(
+                state.objects.get(stage).card_def,
+                state.objects.get(target).card_def
+            );
+        }
+        for_each_renumbered_restore_v1(&state, |restored, objects| {
+            let stage = ObjectId(objects[stage.0 as usize]);
+            let model = ObjectId(objects[model.0 as usize]);
+            let rows = &restored.eternal_v1.as_ref().unwrap().copy_order.rows;
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].host.object, stage);
+            assert_eq!(rows[0].copies, [CopyKindV1::Stage, CopyKindV1::Woodland]);
+            while restored.active_player == p {
+                let action = match advance_until_decision(restored) {
+                    Decision::CastSpellOrPass { .. } => Action::Pass,
+                    Decision::DeclareAttackers { .. } => Action::DeclareAttackers(vec![]),
+                    other => panic!("unexpected decision before the next turn: {other:?}"),
+                };
+                issue_and_step_for_test(restored, action).unwrap();
+            }
+            let land = restored.objects.get(model).card_def;
+            assert_eq!(restored.objects.get(stage).card_def, land);
+            let eternal = restored.eternal_v1.as_ref().unwrap();
+            assert!(eternal.copy_order.is_empty());
+            assert!(crate::eternal_legacy_e7a_v1::active_copy(restored, stage));
+        });
+    }
+
     /// Exchanges the arena objects `a` and `b` in every copy creation and
     /// departure record; returns how many records changed.
     fn exchange_copy_records(state: &mut GameState, a: ObjectId, b: ObjectId) -> usize {
@@ -61021,7 +61103,7 @@ mod tests {
 
     #[cfg(feature = "eternal-fixtures")]
     #[test]
-    fn resolved_sage_token_with_aegis_and_curie_copy_layers_restores_but_refuses_targeting() {
+    fn resolved_sage_token_with_a_curie_copy_over_an_aegis_copy_restores_as_a_legal_target() {
         let (mut state, token) = sage_token_equipped_with_aegis("Curie, Emergent Intelligence");
         let player = PlayerId::P0;
         let model = put_on_battlefield(&mut state, player, "Phyrexian Dreadnought");
@@ -61039,9 +61121,38 @@ mod tests {
             state.objects.get(token).card_def,
             state.objects.get(model).card_def
         );
-        assert!(crate::standard_cards_v1::active_aegis_copy(&state, token));
+        // Curie's copy has no end and replaced the Aegis copy, so the token's
+        // own printing is known.
+        assert!(!crate::standard_cards_v1::active_aegis_copy(&state, token));
         assert!(crate::eternal_legacy_e7a_v1::active_copy(&state, token));
-        assert_sage_token_restores_but_refuses_targeting(&state, token);
+        let live = state.objects.get(token);
+        let host = ObjectLinkV4 {
+            object: token,
+            zone_change_count: live.zone_change_count,
+        };
+        assert_eq!(
+            crate::standard_cards_v1::archived_copy_printing(&state, host, live.card_def),
+            Some(live.spell_copy_origin.unwrap().parent_card_def)
+        );
+
+        let mut restored = serde_round_trip(&state);
+        assert!(matches!(
+            advance_until_decision(&mut restored),
+            Decision::CastSpellOrPass {
+                player: PlayerId::P0,
+                ..
+            }
+        ));
+        let bolt = put_in_hand(&mut restored, player, "Lightning Bolt");
+        fence_pool(&mut restored, player, &[ManaColor::R], 0);
+        issue_and_step_for_test(&mut restored, Action::CastSpell(bolt)).unwrap();
+        issue_and_step_for_test(&mut restored, Action::ChooseTarget(Target::Object(token)))
+            .unwrap();
+        assert!(matches!(
+            pass_until_stack_resolves(&mut restored),
+            Decision::CastSpellOrPass { .. }
+        ));
+        assert_eq!(restored.objects.get(token).damage, 3);
     }
 
     #[cfg(feature = "eternal-fixtures")]

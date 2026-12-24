@@ -121,6 +121,17 @@ impl CreatureCopyRuleV1 {
     }
 }
 
+/// What the entry copies of the cards that are or were in the game add.
+pub(super) fn creature_grants_in_game(state: &GameState) -> Vec<CreatureGrantV1> {
+    CARD_DEFS
+        .iter()
+        .filter_map(|def| {
+            let rule = crate::popular_w08_v1::copy_entry_rule(def.name)?;
+            any_object_is(state, def.name).then(|| rule.grant())
+        })
+        .collect()
+}
+
 pub(crate) fn creature_grant(state: &GameState, object: ObjectId) -> CreatureGrantV1 {
     if read_state(state).is_none_or(|copies| copies.copy_mods.is_empty())
         || state.objects.get(object).v4.face_down_v1.is_some()

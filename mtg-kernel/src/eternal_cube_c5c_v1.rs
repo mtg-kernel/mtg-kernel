@@ -25,6 +25,7 @@
 #![cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 
 use crate::card_def::{CardDef, CardType, Keywords, TargetSpec, CARD_DEFS};
+use crate::copy_order_v1::CopyKindV1;
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, ExecCtx, ObjectRef, PlayerRef,
 };
@@ -421,6 +422,22 @@ pub(crate) fn invalid_necromancy_aura(state: &GameState, id: ObjectId) -> Option
     Some(!valid)
 }
 
+/// Whether `host` became a copy through Shifting Woodland's ability this
+/// turn and that copy has not ended.
+pub(crate) fn is_woodland_copy(state: &GameState, host: ObjectLinkV4) -> bool {
+    read_state(state).is_some_and(|c5c| c5c.woodland_copies.contains(&host))
+}
+
+/// A newer copy with no end replaced the Woodland copy on `host`, so cleanup
+/// has nothing to end there.
+pub(crate) fn retire_woodland_copy(state: &mut GameState, host: ObjectLinkV4) {
+    if is_woodland_copy(state, host) {
+        c5c_state(state)
+            .woodland_copies
+            .retain(|&link| link != host);
+    }
+}
+
 /// The beginning of a cleanup step: Shifting Woodland copies end ("until end
 /// of turn"), and a Necromancy cast at instant speed this turn is sacrificed
 /// by a trigger ("at the beginning of the next cleanup step").
@@ -432,7 +449,9 @@ pub(crate) fn begin_cleanup(state: &mut GameState) {
     for link in copies {
         // A phased-out Woodland's copy effect still ends (702.26e): it
         // phases in as its own card.
-        if crate::state::battlefield_incarnation_holds(state, link) {
+        if crate::state::battlefield_incarnation_holds(state, link)
+            && !crate::copy_order_v1::end(state, link, CopyKindV1::Woodland)
+        {
             crate::eternal_legacy_e7a_v1::end_copy_before_departure(state, link.object);
         }
     }
@@ -755,7 +774,7 @@ fn woodland_resolve_copy(ctx: &ExecCtx, state: &mut GameState) {
         return;
     };
     let copied = state.objects.get(card).card_def;
-    crate::eternal_legacy_e7a_v1::become_copy(state, host, copied, 0);
+    crate::eternal_legacy_e7a_v1::become_copy(state, host, CopyKindV1::Woodland, copied, 0);
     let link = live_link(state, host);
     let copies = &mut c5c_state(state).woodland_copies;
     if !copies.contains(&link) {
