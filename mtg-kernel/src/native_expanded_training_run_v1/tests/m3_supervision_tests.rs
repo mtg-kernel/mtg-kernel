@@ -653,6 +653,24 @@ const CHILD: &str = "MTG_TEST_SUPERVISED_CHILD_V1";
 /// its own handle, so that none is left. For one that has ended it does nothing.
 struct OwnChild(std::process::Child);
 
+impl OwnChild {
+    /// The child ends itself within five minutes. If it doesn't, the test fails
+    /// here, and the guard ends the child.
+    fn end(&mut self) -> std::process::ExitStatus {
+        let started = Instant::now();
+        loop {
+            if let Some(status) = self.0.try_wait().unwrap() {
+                return status;
+            }
+            assert!(
+                started.elapsed() < Duration::from_secs(360),
+                "the child has not ended"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
 impl Drop for OwnChild {
     fn drop(&mut self) {
         let _ = self.0.kill();
@@ -705,9 +723,9 @@ fn the_process_ends_with_the_code_of_the_reason() {
         for (launch, mut child, code) in children {
             scope.spawn(move || {
                 launch.answer(|| child.0.try_wait().unwrap().is_some());
-                let status = child.0.wait().unwrap();
+                let status = child.end();
                 let stderr = launch.folder.with_file_name("stderr.txt");
-                let stderr = fs::read_to_string(stderr).unwrap();
+                let stderr = fs::read_to_string(stderr).unwrap_or_else(|error| error.to_string());
                 assert_eq!(status.code(), Some(code), "{status}\n{stderr}");
                 assert!(stderr.contains(&format!("with code {code}")), "{stderr}");
                 assert_eq!(launch.file("trainer.json")["pid"], child.0.id());
@@ -743,6 +761,22 @@ fn the_process_ends_with_the_code_of_the_reason() {
     });
 }
 
+/// Ends this process at once, without exit handlers: one could wait for a thread
+/// that stands still. The judge does the same. This is a copy, because the limit
+/// of the child may not depend on the code under test.
+fn exit_at_once(code: i32) {
+    #[cfg(unix)]
+    {
+        unsafe extern "C" {
+            fn _exit(status: std::ffi::c_int) -> !;
+        }
+        // SAFETY: `_exit` takes any status and doesn't return.
+        unsafe { _exit(code) }
+    }
+    #[cfg(not(unix))]
+    std::process::exit(code);
+}
+
 /// Never returns, unless something is wrong.
 fn supervised_child(case: &Path) -> ! {
     // The one limit of this process. Code 78 means that nothing else has ended it
@@ -750,7 +784,7 @@ fn supervised_child(case: &Path) -> ! {
     // because a thread that stands still could hold what it needs.
     std::thread::spawn(|| {
         std::thread::sleep(Duration::from_secs(300));
-        std::process::exit(78);
+        exit_at_once(78);
     });
     let case = read_json(case, SMALL_CAP).unwrap();
     let path = |member: &str| PathBuf::from(case[member].as_str().unwrap());

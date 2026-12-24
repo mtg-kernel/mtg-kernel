@@ -2901,6 +2901,8 @@ fn the_last_write_of_progress_json_decides() {
             let fault = faults[0].as_str().unwrap();
             assert!(fault.starts_with("progress.json: "), "{case}: {fault}");
             assert!(!fault.contains("not written within"), "{case}: {fault}");
+            let ended = "progress.json: the thread that writes it has ended";
+            assert_eq!(fault == ended, case == "gone", "{case}: {fault}");
             let error = result.unwrap_err();
             assert!(error.contains(fault), "{case}: {error}");
             assert_eq!(exit_code(&games.supervision), Some(77), "{case}");
