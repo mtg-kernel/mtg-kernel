@@ -199,10 +199,12 @@ pub(crate) fn shows_its_own_front(state: &GameState, object: ObjectId) -> bool {
         && !may_be_another_card(state, object)
 }
 
-/// Whether `object` can be another card than the one it shows (#1211): a copy, a
-/// token, or a permanent that was a copy. A copy can show the wrong card while
-/// another one still runs, or because the permanent it copied did. So the rules for
-/// land cards that are no lands (#1519) don't count for these yet.
+/// Whether `object` can be another card than the one it shows: a copy, a token, or a
+/// permanent that was a copy. In a new game each of them shows the right card. But an
+/// older save has no order for two copies on one permanent (`copy_order_v1`). There it
+/// can show the wrong card while one of them still runs or after both, and so can a
+/// later copy of it (#1211). Nothing marks such a copy. So the rules for land cards
+/// that are no lands (#1519) don't count for any of these yet.
 fn may_be_another_card(state: &GameState, object: ObjectId) -> bool {
     state
         .objects
@@ -235,9 +237,12 @@ pub(crate) fn takes_land_types(state: &GameState, object: ObjectId) -> bool {
 /// Whether `object` keeps the types that Navigator's Compass gave it as a land. A
 /// permanent that can be another card also keeps them if it shows a nonland card by
 /// now, unless it has no abilities. Saheeli makes a copy of Myr Enforcer a Dryad
-/// Arbor, for example. When the first copy ends, the game shows the permanent's own
-/// card, although it still is that Arbor (#1211). Urborg and Yavimaya don't need
-/// this, because they only look for a land card.
+/// Arbor, for example. When the first copy ends in an older save without the order of
+/// the two, the game shows the permanent's own card, although it still is that Arbor
+/// (#1211). In a new game it stays the Arbor. There this only leaves the type on a
+/// permanent whose copy of a land has ended, as on `main`; by the rules it has none
+/// then (205.3d). Urborg and Yavimaya don't need this, because they only look for a
+/// land card.
 pub(crate) fn keeps_compass_types(state: &GameState, object: ObjectId) -> bool {
     takes_land_types(state, object)
         || (may_be_another_card(state, object) && !lost_all_abilities(state, object))

@@ -409,7 +409,7 @@ pub(crate) fn animation(
         return candidates.max_by_key(|(_, timestamp)| *timestamp);
     };
     // A copy effect may have changed the definition since the activation (CR 707.4).
-    // What is read here is the current one (#1211), so the Aura stays alone.
+    // What is read here is the current one, so the Aura stays alone.
     if crate::standard_cards_v1::copies_leave_its_card_open(state, id) {
         return None;
     }

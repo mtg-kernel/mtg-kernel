@@ -6013,15 +6013,19 @@ pub(crate) fn is_a_copy(state: &GameState, object: ObjectId) -> bool {
 }
 
 /// Whether the copies recorded for `object` leave open which card it is, although
-/// none runs now (#1211):
-/// - It was a copy in this stay. When Shifting Woodland's copy ends, a lasting copy
-///   made by Thespian's Stage's ability ends with it, although it shouldn't.
-/// - It shows another card than its own. When two copies overlap and the earlier one
-///   ends first, the later one puts back what the earlier one had made of the
-///   permanent. The game doesn't correct that, also not when the permanent leaves
-///   and comes back. The first definition recorded for `object`, in this stay or an
-///   earlier one, is its own card: each copy records what it replaces before what it
-///   brings.
+/// none runs now:
+/// - It was a copy in this stay. With the saved order of its copies (`copy_order_v1`)
+///   its card is known, but this still says "open". So a Vehicle that was a copy once
+///   keeps `main`'s behavior until it leaves, in new games too. The reason is a game
+///   from an older save without that order (#1211). There, when Shifting Woodland's
+///   copy ends, a lasting copy made by Thespian's Stage's ability ends with it,
+///   although it shouldn't, and afterwards nothing tells the two games apart.
+/// - It shows another card than its own. Only a game from an older save gets there.
+///   When two copies overlap in it and the earlier one ends first, the later one puts
+///   back what the earlier one had made of the permanent. The game doesn't correct
+///   that, also not when the permanent leaves and comes back. The first definition
+///   recorded for `object`, in this stay or an earlier one, is its own card: each copy
+///   records what it replaces before what it brings.
 ///
 /// This may only keep a new rule from applying. It never says what `object` has.
 pub(crate) fn copies_leave_its_card_open(state: &GameState, object: ObjectId) -> bool {
