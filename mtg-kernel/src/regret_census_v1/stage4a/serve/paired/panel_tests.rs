@@ -129,7 +129,7 @@ fn arms_share_a_deal_up_to_their_first_change() {
     };
     for i in [1, 30] {
         for seat in 0..2 {
-            let mut play = |t: &mut TableV1, a: &ArmV1| {
+            let play = |t: &mut TableV1, a: &ArmV1| {
                 let (g, moves) = t.play("shared", i, seat, a).unwrap();
                 (timeless(g), moves)
             };
