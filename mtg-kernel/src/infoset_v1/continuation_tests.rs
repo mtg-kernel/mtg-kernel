@@ -3362,13 +3362,12 @@ mod row_hashes {
         let its = abilities.iter().filter(|ability| ability.0 == metamorph);
         let lent = its.map(|ability| ability.1).max().unwrap();
         act(&mut state, Action::ActivateAbility(metamorph, lent)).unwrap();
-        let cost = advance_until_decision(&mut state);
-        assert!(
-            matches!(cost, Decision::ChooseCostTargets { .. }),
-            "{cost:?}"
-        );
-        act(&mut state, Action::ChooseCostTarget(enforcer)).unwrap();
-        advance_until_decision(&mut state);
+        // The engine still offers every artifact as the cost (#1587). Without
+        // that, the Enforcer pays and nobody is asked.
+        if let Decision::ChooseCostTargets { .. } = advance_until_decision(&mut state) {
+            act(&mut state, Action::ChooseCostTarget(enforcer)).unwrap();
+            advance_until_decision(&mut state);
+        }
         assert_eq!(state.objects.get(enforcer).zone, Zone::Exile);
         pass(&mut state, 2);
         let shown = state.objects.get(metamorph).card_def;
