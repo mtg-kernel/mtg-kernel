@@ -515,6 +515,13 @@ pub struct EternalStateV1 {
         skip_serializing_if = "crate::popular_w02_v1::StateV1::is_empty"
     )]
     pub popular_w02: crate::popular_w02_v1::StateV1,
+    /// Which copy effect came first, for permanents with two or more
+    /// (`copy_order_v1`).
+    #[serde(
+        default,
+        skip_serializing_if = "crate::copy_order_v1::CopyOrderV1::is_empty"
+    )]
+    pub copy_order: crate::copy_order_v1::CopyOrderV1,
 }
 
 fn is_no_emblem(emblems: &[bool; 2]) -> bool {

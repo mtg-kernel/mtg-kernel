@@ -1,4 +1,5 @@
 //! Native Standstill cast trigger, successful sacrifice, and owned draw attempts.
+use super::row_hashes::{rebuilt, WorldsV1};
 use super::{has_started, record, JournalV1 as DrawJournalV1};
 use crate::card_def::CARD_DEFS;
 use crate::effect::{EffectContinuation, EffectOp, ExecCtx};
@@ -262,6 +263,29 @@ fn published(state: &GameState, item: &StackItem, triggered_at: usize) -> Option
         && original_item == item.v4.stack_item_id
         && digest(item) == Some(stack_sha256))
     .then_some(at)
+}
+/// `published` reads the hash while the trigger waits.
+pub(super) fn rebuild_hash(
+    worlds: &WorldsV1,
+    row: &JournalV1,
+    new: &mut JournalV1,
+) -> Result<(), String> {
+    let JournalV1::Published {
+        item,
+        stack_sha256: stored,
+        ..
+    } = row
+    else {
+        return Ok(());
+    };
+    let JournalV1::Published { stack_sha256, .. } = new else {
+        return Err("an export changed a Standstill entry".into());
+    };
+    *stack_sha256 = match worlds.waiting(*item) {
+        Some(waiting) => rebuilt(*stored, waiting.map(digest))?,
+        None => [0; 32],
+    };
+    Ok(())
 }
 pub(crate) fn validate_trigger(
     state: &GameState,

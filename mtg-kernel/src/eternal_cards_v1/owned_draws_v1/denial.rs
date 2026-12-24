@@ -1,4 +1,5 @@
 //! The original paid Arcane Denial owns both next-turn delayed instructions.
+use super::row_hashes::{rebuilt, WorldsV1};
 use super::{
     has_started, record, start_instruction, InstructionV1, JournalV1 as DrawJournal, SourceV1,
     StartedV1,
@@ -197,6 +198,46 @@ pub(crate) fn record_cast(state: &mut GameState, item: StackItemId) -> Result<()
     );
     crate::step_bound_v1::crossed_native_v1(state)
 }
+/// Only the last hash of a waiting Denial counts (`binding`), and that of a
+/// delayed trigger while it waits.
+pub(super) fn rebuild_hash(
+    worlds: &WorldsV1,
+    at: usize,
+    row: &JournalV1,
+    new: &mut JournalV1,
+) -> Result<(), String> {
+    use JournalV1::{Paid, Published, Rebound};
+    let (paid_at, item, stored) = match row {
+        Paid {
+            item, stack_sha256, ..
+        } => (Some(at), item, stack_sha256),
+        Rebound {
+            paid_at,
+            item,
+            stack_sha256,
+            ..
+        } => (Some(*paid_at), item, stack_sha256),
+        Published {
+            item, stack_sha256, ..
+        } => (None, item, stack_sha256),
+        _ => return Ok(()),
+    };
+    let (Paid { stack_sha256, .. } | Rebound { stack_sha256, .. } | Published { stack_sha256, .. }) =
+        new
+    else {
+        return Err("an export changed a Denial entry".into());
+    };
+    let counts = paid_at.is_none_or(|paid_at| {
+        let rebinds = rows(worlds.native)
+            .filter(|(_, row)| matches!(row, Rebound { paid_at: paid, .. } if *paid == paid_at));
+        rebinds.map(|(at, _)| at).last().unwrap_or(paid_at) == at
+    });
+    *stack_sha256 = match worlds.waiting(*item).filter(|_| counts) {
+        Some(waiting) => rebuilt(*stored, waiting.map(digest))?,
+        None => [0; 32],
+    };
+    Ok(())
+}
 fn binding(state: &GameState, row: &StackItem) -> Option<(usize, usize)> {
     let source = cast_source(row)?;
     if row.is_copy {
@@ -245,6 +286,25 @@ fn binding(state: &GameState, row: &StackItem) -> Option<(usize, usize)> {
     }
     (original == source && row.v4.target_contracts == [target] && digest(row) == Some(hash))
         .then_some((paid_at, current_at))
+}
+/// The target in the last history row of a waiting Denial, with that row's
+/// place. For a spell copy the row names its parent too. Empty unless the row
+/// agrees with the waiting Denial (`binding`).
+pub(crate) fn target_rows(state: &GameState, row: &StackItem) -> Vec<(usize, ObjectId)> {
+    let Some((_, at)) = binding(state, row) else {
+        return Vec::new();
+    };
+    let StackTargetContractV4::Object {
+        object,
+        spell_copy_origin,
+        ..
+    } = row.v4.target_contracts[0]
+    else {
+        return Vec::new();
+    };
+    let parent = spell_copy_origin.map(|origin| origin.parent);
+    let named = [Some(object), parent].into_iter().flatten();
+    named.map(|id| (at, id)).collect()
 }
 fn paid(state: &GameState, pending: &EffectContinuation) -> Option<(usize, StackSourceContractV4)> {
     let row = &pending.resolving_item;

@@ -9,7 +9,9 @@ use super::{
 };
 use crate::card_def::card_id_by_name;
 use crate::effect::EffectOp;
-use crate::engine::{advance_until_decision, issue_and_step_for_test, Action, Decision};
+use crate::engine::{self, advance_until_decision, issue_and_step_for_test};
+use crate::engine::{Action, CastMode, Decision};
+use crate::eternal_cards_v1::owned_draws_v1::{standstill, JournalV1};
 use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
@@ -89,6 +91,13 @@ fn cast(
     }
     if let Some(target) = target {
         issue_and_step_for_test(state, Action::ChooseTarget(target)).unwrap();
+    }
+    // Misdirection and Force of Will can be cast for a blue card instead.
+    if matches!(
+        advance_until_decision(state),
+        Decision::ChooseCastMode { .. }
+    ) {
+        issue_and_step_for_test(state, Action::ChooseCastMode(CastMode::Normal)).unwrap();
     }
     spell
 }
@@ -424,9 +433,9 @@ fn check_exports(cases: &[(Theft, bool)], since: Since) {
                     .unwrap_or_else(|error| panic!("{at}: {error}"));
                 let restored = imported.game_state();
                 let spell = snapshot(restored.stack.last().unwrap());
-                if countered && viewer == P1 {
-                    // P1 never saw the Bolt in P0's hand, so its cast
-                    // receipt names a placeholder.
+                if countered {
+                    // The Bolt has left the stack, so its cast receipt names a
+                    // placeholder for both players.
                     assert!(
                         restored.engine.event_history.iter().any(|event| matches!(
                             event,
@@ -459,7 +468,7 @@ fn check_exports(cases: &[(Theft, bool)], since: Since) {
                             )
                         })
                         .expect("the Bolt's cast is recorded");
-                    let (placeholders, controllers): (Vec<_>, Vec<_>) = history
+                    let (objects, controllers): (Vec<_>, Vec<_>) = history
                         .iter()
                         .skip(cast_at)
                         .filter_map(|event| match event {
@@ -468,10 +477,7 @@ fn check_exports(cases: &[(Theft, bool)], since: Since) {
                                 from: Zone::Stack,
                                 controller_before,
                                 ..
-                            } => {
-                                let zone = restored.objects.get(*object).zone;
-                                Some((zone == Zone::Command, *controller_before))
-                            }
+                            } => Some((*object, *controller_before)),
                             _ => None,
                         })
                         .unzip();
@@ -487,7 +493,17 @@ fn check_exports(cases: &[(Theft, bool)], since: Since) {
                         (_, Some(_)) => vec![P1, P1, P0, P0, P0],
                     };
                     assert_eq!(controllers, left, "{at}");
-                    assert!(placeholders[1], "{at}");
+                    for (place, &object) in objects.iter().enumerate() {
+                        let placeholder = restored.objects.get(object).zone == Zone::Command;
+                        assert_eq!(placeholder, place == 1, "{at}, {place}");
+                    }
+                    assert_ne!(objects[1], spell.source, "{at}");
+                    let zone = if since == Since::BoltMoved {
+                        Zone::Exile
+                    } else {
+                        Zone::Graveyard
+                    };
+                    assert_eq!(restored.objects.get(spell.source).zone, zone, "{at}");
                 }
                 if theft.departed_creature().is_some() {
                     // The record of the last target names a placeholder.
@@ -518,6 +534,332 @@ fn check_exports(cases: &[(Theft, bool)], since: Since) {
                 }
                 check_copy(restored, theft, &at);
             }
+        }
+    }
+}
+
+/// Chandra's trigger waits, and P0's Counterspell, which it copies, has been
+/// countered. The last target of that Counterspell was a copy of P1's Lightning
+/// Bolt, and that copy is gone too. P0 cast it at the copy, or P1 redirected it
+/// there. The Bolt itself still waits below the trigger.
+fn gone_copy(redirected: bool, chandra_left: bool) -> (GameState, [Vec<u16>; 2]) {
+    let mut lists = [
+        vec![
+            id(CHANDRA),
+            id("Counterspell"),
+            id("Force of Will"),
+            id("Blue Elemental Blast"),
+        ],
+        vec![id("Lightning Bolt"), id("Counterspell"), id("Misdirection")],
+    ];
+    for list in &mut lists {
+        list.extend([id("Island"); 6]);
+    }
+    let mut state = copy_game(&lists, &[P0, P1, P0, P1, P0, P1, P0]);
+    let mana = [(ManaColor::R, 2), (ManaColor::C, 4)];
+    let chandra = cast(&mut state, P0, CHANDRA, &mana, None);
+    pass_until_stack_empty(&mut state);
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    let mana = [(ManaColor::R, 1)];
+    let aim = Some(Target::Player(P0));
+    let bolt = cast(&mut state, P1, "Lightning Bolt", &mana, aim);
+    let (copy, row) = engine::copy_spell_for(&mut state, bolt, P1).unwrap();
+    engine::finish_spell_copy_targets(&mut state, row, None).unwrap();
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    let blue = [(ManaColor::U, 2)];
+    let five = [(ManaColor::U, 2), (ManaColor::C, 3)];
+    let last = Target::Object(copy);
+    let first = if redirected {
+        Target::Object(bolt)
+    } else {
+        last
+    };
+    let counter = cast(&mut state, P0, "Counterspell", &blue, Some(first));
+    let counter_row = Some(Target::Object(counter));
+    if redirected {
+        issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+        cast(&mut state, P1, "Misdirection", &five, counter_row);
+        pass_both(&mut state);
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(&decision, Decision::ChooseEffectTargets { player: P1, legal_targets, .. }
+                if legal_targets.contains(&last)),
+            "{decision:?}"
+        );
+        issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(last)).unwrap();
+        advance_until_decision(&mut state);
+    }
+    cast(&mut state, P0, "Force of Will", &five, Some(last));
+    pass_both(&mut state);
+    advance_until_decision(&mut state);
+    assert!(state.stack.iter().all(|row| !row.is_copy));
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    cast(&mut state, P1, "Counterspell", &blue, counter_row);
+    pass_both(&mut state);
+    let decision = advance_until_decision(&mut state);
+    assert!(
+        matches!(decision, Decision::CastSpellOrPass { player: P0, .. }),
+        "{decision:?}"
+    );
+    assert_eq!(state.objects.get(counter).zone, Zone::Graveyard);
+    if chandra_left {
+        destroy_chandra(&mut state, chandra);
+    }
+    let [below, trigger] = state.stack.as_slice() else {
+        panic!("{:?}", state.stack);
+    };
+    assert_eq!(below.source, bolt);
+    let saved = snapshot(trigger);
+    assert_eq!((saved.source, &saved.targets[..]), (counter, &[last][..]));
+    (state, lists)
+}
+
+/// Resolves Chandra's trigger and then only the copy of Counterspell. If it
+/// keeps the last target, it does nothing. If P0 chooses the Bolt, it counters
+/// it.
+fn check_gone_copy(waiting: &GameState, chandra_left: bool, at: &str) {
+    let mut prompt = waiting.clone();
+    let bolt = prompt.stack[0].source;
+    // The import can already have passed priority windows with no action.
+    if matches!(
+        advance_until_decision(&mut prompt),
+        Decision::CastSpellOrPass { .. }
+    ) {
+        pass_both(&mut prompt);
+    }
+    let decision = advance_until_decision(&mut prompt);
+    assert!(
+        matches!(
+            &decision,
+            Decision::ChooseEffectTargets {
+                player: P0,
+                min_targets: 0,
+                max_targets: 1,
+                can_finish: true,
+                legal_targets,
+                ..
+            } if legal_targets[..] == [Target::Object(bolt)]
+        ),
+        "{at}: expected the copy's target choice, got {decision:?}"
+    );
+    let [below, trigger] = prompt.stack.as_slice() else {
+        panic!("{at}: {:?}", prompt.stack);
+    };
+    assert_eq!(below.source, bolt, "{at}");
+    let saved = snapshot(trigger).clone();
+    let [Target::Object(gone)] = saved.targets[..] else {
+        panic!("{at}: {:?}", saved.targets);
+    };
+    let counter = prompt.objects.get(saved.source);
+    assert_eq!(counter.card_def, id("Counterspell"), "{at}");
+    assert_eq!(counter.zone, Zone::Graveyard, "{at}");
+    let mine = &prompt.players[P0.index()];
+    let place = if chandra_left {
+        &mine.graveyard
+    } else {
+        &mine.battlefield
+    };
+    let chandra = place
+        .iter()
+        .copied()
+        .find(|&card| prompt.objects.get(card).card_def == id(CHANDRA))
+        .unwrap_or_else(|| panic!("{at}: Chandra is missing"));
+    if !chandra_left {
+        assert_eq!(loyalty(&prompt, chandra), Some(5), "{at}");
+    }
+    let origin = prompt.objects.get(gone).spell_copy_origin.unwrap();
+    assert_eq!(origin.parent, bolt, "{at}");
+    assert!(prompt.stack.iter().all(|row| row.source != gone), "{at}");
+    let choice = Action::ChooseEffectTarget(Target::Object(bolt));
+    for (action, target, zone) in [
+        (Action::FinishEffectSelection, gone, Zone::Stack),
+        (choice, bolt, Zone::Graveyard),
+    ] {
+        let mut state = prompt.clone();
+        issue_and_step_for_test(&mut state, action).unwrap();
+        advance_until_decision(&mut state);
+        let copy = state.stack.last().unwrap();
+        assert!(copy.is_copy, "{at}");
+        assert_eq!(copy.controller, P0, "{at}");
+        assert_eq!(copy.targets, [Target::Object(target)], "{at}");
+        let origin = state.objects.get(copy.source).spell_copy_origin.unwrap();
+        assert_eq!(origin.parent, saved.source, "{at}");
+        pass_both(&mut state);
+        let decision = advance_until_decision(&mut state);
+        assert!(
+            matches!(decision, Decision::CastSpellOrPass { .. }),
+            "{at}: {decision:?}"
+        );
+        assert!(state.stack.iter().all(|row| !row.is_copy), "{at}");
+        assert_eq!(state.objects.get(bolt).zone, zone, "{at}");
+    }
+}
+
+#[test]
+fn issue1585_a_waiting_chandra_trigger_keeps_a_gone_spell_copy_as_its_target() {
+    for redirected in [false, true] {
+        for chandra_left in [false, true] {
+            let (state, lists) = gone_copy(redirected, chandra_left);
+            check_gone_copy(&state, chandra_left, "the original game");
+            let live = FastActorSessionV1::from_v3_fixture_state(state.clone());
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [P0, P1] {
+                    let at = format!(
+                        "{mode}, {viewer:?}, redirected {redirected}, Chandra left {chandra_left}"
+                    );
+                    let exported = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let payload = PayloadV1::new(&exported, &live, viewer, 0)
+                        .unwrap_or_else(|| panic!("{at}: the position makes a payload"));
+                    let imported = PayloadV1::from_bytes(&payload.to_bytes())
+                        .unwrap()
+                        .import()
+                        .unwrap_or_else(|error| panic!("{at}: {error}"));
+                    check_gone_copy(imported.game_state(), chandra_left, &at);
+                }
+            }
+        }
+    }
+}
+
+/// P0 has priority with Chandra's trigger and, below it, a trigger of
+/// Standstill. Both came from P0's Lightning Bolt. Haywire Mite has exiled
+/// Standstill, Commandeer took the Bolt, Counterspell countered it, and Relic
+/// of Progenitus exiled it from the graveyard.
+fn stolen_under_standstill() -> (GameState, [Vec<u16>; 2]) {
+    let mut lists = [
+        [
+            CHANDRA,
+            "Lightning Bolt",
+            "Counterspell",
+            "Haywire Mite",
+            "Relic of Progenitus",
+            "Standstill",
+        ]
+        .map(id)
+        .to_vec(),
+        vec![id("Commandeer")],
+    ];
+    for list in &mut lists {
+        list.extend([id("Island"); 6]);
+    }
+    let mut state = copy_game(&lists, &[P0, P1, P0, P0, P0, P0, P0, P0]);
+    let one = [(ManaColor::C, 1)];
+    let six = [(ManaColor::R, 2), (ManaColor::C, 4)];
+    let two = [(ManaColor::U, 1), (ManaColor::C, 1)];
+    let [mite, relic, chandra, standstill] = [
+        ("Haywire Mite", &one[..]),
+        ("Relic of Progenitus", &one[..]),
+        (CHANDRA, &six[..]),
+        ("Standstill", &two[..]),
+    ]
+    .map(|(name, mana)| {
+        let card = cast(&mut state, P0, name, mana, None);
+        pass_until_stack_empty(&mut state);
+        assert_eq!(state.objects.get(card).zone, Zone::Battlefield, "{name}");
+        card
+    });
+    let red = [(ManaColor::R, 1)];
+    let aim = Some(Target::Player(P1));
+    let bolt = cast(&mut state, P0, "Lightning Bolt", &red, aim);
+    let decision = advance_until_decision(&mut state);
+    let Decision::OrderTriggers { pending, .. } = &decision else {
+        panic!("{decision:?}");
+    };
+    // The last one resolves first.
+    let order = [standstill, chandra].map(|source| {
+        let place = pending.iter().position(|trigger| trigger.source == source);
+        place.expect("both have triggered")
+    });
+    issue_and_step_for_test(&mut state, Action::OrderTriggers(order.to_vec())).unwrap();
+    let use_ability = |state: &mut GameState, source, target| {
+        issue_and_step_for_test(state, Action::ActivateAbility(source, 0)).unwrap();
+        issue_and_step_for_test(state, Action::ChooseTarget(target)).unwrap();
+    };
+    advance_until_decision(&mut state);
+    state.players[P0.index()].mana_pool[ManaColor::G.pool_index()] = 1;
+    use_ability(&mut state, mite, Target::Object(standstill));
+    // The Mite's own trigger resolves first.
+    pass_both(&mut state);
+    pass_both(&mut state);
+    advance_until_decision(&mut state);
+    assert_eq!(state.objects.get(standstill).zone, Zone::Exile);
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    let seven = [(ManaColor::U, 2), (ManaColor::C, 5)];
+    let bolt_row = Some(Target::Object(bolt));
+    cast(&mut state, P1, "Commandeer", &seven, bolt_row);
+    pass_both(&mut state);
+    let keep = Action::ChooseEffectTarget(Target::Player(P1));
+    issue_and_step_for_test(&mut state, keep).unwrap();
+    advance_until_decision(&mut state);
+    let blue = [(ManaColor::U, 2)];
+    cast(&mut state, P0, "Counterspell", &blue, bolt_row);
+    pass_both(&mut state);
+    advance_until_decision(&mut state);
+    assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+    use_ability(&mut state, relic, Target::Player(P0));
+    pass_both(&mut state);
+    let choice = Action::ChooseEffectTarget(Target::Object(bolt));
+    issue_and_step_for_test(&mut state, choice).unwrap();
+    let decision = advance_until_decision(&mut state);
+    assert!(
+        matches!(decision, Decision::CastSpellOrPass { player: P0, .. }),
+        "{decision:?}"
+    );
+    assert_eq!(state.objects.get(bolt).zone, Zone::Exile);
+    let [below, trigger] = state.stack.as_slice() else {
+        panic!("{:?}", state.stack);
+    };
+    assert_eq!(below.source, standstill);
+    let saved = snapshot(trigger);
+    assert_eq!((saved.source, saved.controller), (bolt, P1));
+    (state, lists)
+}
+
+/// Resolves everything. Standstill's trigger can't sacrifice it any more, so
+/// nobody draws.
+fn check_no_draw(waiting: &GameState, at: &str) {
+    let mut state = waiting.clone();
+    let hands = |state: &GameState| state.players.each_ref().map(|player| player.hand.len());
+    loop {
+        let action = match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::ChooseEffectTargets { .. } => Action::FinishEffectSelection,
+            other => panic!("{at}: {other:?}"),
+        };
+        issue_and_step_for_test(&mut state, action).unwrap();
+    }
+    assert_eq!(hands(&state), hands(waiting), "{at}");
+    let skipped = state.engine.event_history.iter().any(|event| {
+        matches!(event, CommittedEvent::EternalOwnedDrawV1 { journal }
+            if matches!(**journal, JournalV1::StandstillV1(standstill::JournalV1::Skipped { .. })))
+    });
+    assert!(skipped, "{at}");
+}
+
+/// The export keeps the stolen Bolt in its cast receipt for the trigger of
+/// Standstill. Chandra's trigger then needs it in the row in which the Bolt
+/// left the stack too, although the Bolt has moved again since.
+#[test]
+fn issue1691_a_waiting_standstill_trigger_keeps_how_the_stolen_spell_left() {
+    let (state, lists) = stolen_under_standstill();
+    check_copy(&state, Theft::KeepsTarget, "the original game");
+    check_no_draw(&state, "the original game");
+    let live = FastActorSessionV1::from_v3_fixture_state(state.clone());
+    for (mode, export) in EXPORT_MODES {
+        for viewer in [P0, P1] {
+            let at = format!("{mode}, {viewer:?}");
+            let exported = export(&token_input(&state, viewer, &lists))
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let payload = PayloadV1::new(&exported, &live, viewer, 0)
+                .unwrap_or_else(|| panic!("{at}: the position makes a payload"));
+            let imported = PayloadV1::from_bytes(&payload.to_bytes())
+                .unwrap()
+                .import()
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            check_copy(imported.game_state(), Theft::KeepsTarget, &at);
+            check_no_draw(imported.game_state(), &at);
         }
     }
 }

@@ -218,6 +218,8 @@ class ReaderTests(unittest.TestCase):
             ("game", lambda r: r.games[0]["opening"].update(library_sha256="b" * 64)),
             ("game", lambda r: r.games[0]["opening"].update(pregame_decisions=[2, 0])),
             ("game", lambda r: r.decks[0]["episode"].update(postboard=True)),
+            ("game", lambda r: r.decks[0]["episode"].update(max_stack_objects=129)),
+            ("game", lambda r: r.decks[0]["episode"].pop("max_stack_objects")),
             ("game", lambda r: r.checks.update(difference="decks")),
             ("format", lambda r: r.games[0].update(elapsed_ns=1)),
             ("format", lambda r: r.checks.update(workers=2)),
@@ -670,10 +672,45 @@ class ReaderTests(unittest.TestCase):
     def test_independent_approvals_and_repeat_bounds(self):
         c.BOUNDARY = 900
         run = synth.Run(self.root, purpose="confirmation", signed=True)
-        run.permit["approvals"] = [dict(name="permit", sha256="f" * 64)]
+        run.permit["approvals"] = [*synth.hand_profile(), dict(name="permit", sha256="f" * 64)]
         for count in (0, 64):
             run.rules["repeats"] = count
             self.check_runs([run])
+
+    def test_hand_profile(self):
+        c.BOUNDARY = 900
+        option = b'{"cube_hand_profile":"cube-hand/v2","hand_knowledge_by_name_v2":true}'
+        self.assertEqual(reader.HAND_PROFILE["hand-option"], synth.sha(option))
+        real = [synth.Run(self.root, "real", purpose="confirmation", signed=True)]
+        survey = self.batch(purpose="survey", signed=True)
+        self.check_runs(real)
+        self.check_runs(survey, mode="survey")
+        for index, row in enumerate(synth.hand_profile()):
+            for runs, mode in ((real, "confirmation"), (survey, "survey")):
+                rows = runs[-1].permit["approvals"]
+                for wrong in (rows[:index] + rows[index+1:],
+                              rows[:index] + [row | dict(sha256="b" * 64)] + rows[index+1:]):
+                    with self.subTest(mode=mode, wrong=wrong):
+                        runs[-1].permit["approvals"] = wrong
+                        obj = self.check_runs(runs, ["format"], mode)
+                        self.assertEqual(obj["reasons"][0]["detail"], f"approval {row['name']}")
+                runs[-1].permit["approvals"] = rows
+
+        c.BOUNDARY = 5000
+        run = synth.Run(self.root, "rehearsal")
+        for row in synth.hand_profile():
+            run.permit["approvals"] = [row]
+            self.check_runs([run])
+            run.permit["approvals"] = [row | dict(sha256="b" * 64)]
+            self.check_runs([run], ["format"])
+
+    def test_crash_checks(self):
+        for purpose in ("crash_check", "crash_check_rehearsal"):
+            runs = self.batch(purpose=purpose)
+            for mode, some in (("screen", runs[:3]), ("survey", runs), ("confirmation", runs[3:])):
+                with self.subTest(purpose=purpose, mode=mode):
+                    obj = self.check_runs(some, ["mismatch"] * len(some), mode)
+                    self.assertEqual({r["detail"] for r in obj["reasons"]}, {"purpose of a crash check"})
 
     def test_terminal_source_names(self):
         for kind in ("terminal_limit", "terminal_halted"):

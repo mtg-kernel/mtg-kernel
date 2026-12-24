@@ -124,6 +124,8 @@ mod fdn_nessian_hornbeetle_v1;
 mod fdn_offer_v1;
 #[path = "fdn/fdn_other_creature_sacrifice_v1.rs"]
 mod fdn_other_creature_sacrifice_v1;
+#[path = "fdn/fdn_panda_older_saves_v1.rs"]
+mod fdn_panda_older_saves_v1;
 #[path = "fdn/fdn_paradise_druid_v1.rs"]
 mod fdn_paradise_druid_v1;
 #[path = "fdn/fdn_pilfer_v1.rs"]

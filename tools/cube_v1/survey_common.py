@@ -14,6 +14,10 @@ KNOWN = {
     *range(13888764959167348736, 13888764959167348739 + 1),
     13888764959167348849, 13888764959167348952, 18446744073709551615,
 }
+# The numbers of the crash check. No other purpose may use one of them.
+CRASH_CHECK = range(4851011574577496064, 4851011574594273280)
+CRASH_CHECKS = ("crash_check", "crash_check_rehearsal")
+REHEARSALS = ("rehearsal", "crash_check_rehearsal")
 PUBLIC_LIST = Path(__file__).resolve().parents[2] / "data/cube_v1/mtgo_vintage_cube_20261007.json"
 BASICS = ["Plains", "Island", "Swamp", "Mountain", "Forest"]
 PAIRS = "WU WB WR WG UB UR UG BR BG RG".split()
@@ -23,6 +27,8 @@ COLOURS = dict(zip(
 ))
 INPUTS = "cube_list gaps removals card_ids reference_card_ids".split()
 LIMITS = ["max_physical_decisions", "max_policy_steps"]
+# The stack limit of the Cube training. Every game has it, and no deal can ask for another one.
+MAX_STACK_OBJECTS = 128
 
 
 class Refusal(ValueError):
@@ -148,10 +154,20 @@ def lock(deal, rows):
     first = number(deal["first"])
     last = first + number(deal["count"], 1, 100000) - 1
     check(last <= MAX, "lock", "range overflow")
-    if deal["purpose"] == "rehearsal":
+    purpose = deal["purpose"]
+    if purpose == "crash_check":
+        check(first in CRASH_CHECK and last in CRASH_CHECK, "lock", "outside the crash-check range")
+        check(sorted(rows) == sorted(card_list(read(PUBLIC_LIST, existing=True))),
+              "lock", "not the public list")
+        return
+    check(last < CRASH_CHECK.start or first >= CRASH_CHECK.stop, "lock", "crash-check range")
+    if purpose in REHEARSALS:
         check(last < BOUNDARY, "lock", "reserved range")
-        public = set(card_list(read(PUBLIC_LIST, existing=True)))
-        check(len(public.intersection(rows)) * 2 <= len(rows), "lock", "public list overlap")
+        public = card_list(read(PUBLIC_LIST, existing=True))
+        if purpose == "crash_check_rehearsal":
+            check({n for n, _ in public}.isdisjoint(n for n, _ in rows), "lock", "name on the public list")
+        else:
+            check(len(set(public).intersection(rows)) * 2 <= len(rows), "lock", "public list overlap")
     else:
         check(first >= BOUNDARY and not any(first <= n <= last for n in KNOWN),
               "lock", "unavailable range")
@@ -231,8 +247,10 @@ def inputs(path, sha, *, rebuild):
     deal = read(path, sha)
     keys(deal, "purpose first count max_physical_decisions max_policy_steps cube_list gaps "
          "removals card_ids reference_card_ids approvals", "deal")
-    check(deal["purpose"] in ("rehearsal", "survey", "confirmation"))
-    approvals(deal["approvals"], deal["purpose"] == "rehearsal")
+    check(deal["purpose"] in ("rehearsal", "survey", "confirmation", *CRASH_CHECKS))
+    # The reader never takes a crash check for a survey.
+    check(rebuild or deal["purpose"] not in CRASH_CHECKS, "mismatch", "purpose of a crash check")
+    approvals(deal["approvals"], deal["purpose"] in REHEARSALS)
     for key in LIMITS:
         number(deal[key], 1)
     files = {}
@@ -335,5 +353,5 @@ class Dealer:
                        opening="london-v1", mulligan_modes=["learned"] * 2,
                        deck_format="limited40-v1", priority_windows=["engine-windows-v1"] * 2,
                        cube_flat_action_contract=True, flat_v9=True, hand_knowledge_by_name_v2=True,
-                       **{k: self.deal[k] for k in LIMITS})
+                       max_stack_objects=MAX_STACK_OBJECTS, **{k: self.deal[k] for k in LIMITS})
         return dict(profile="cube-hand/v2", index=index, episode=episode)
