@@ -20,29 +20,37 @@ use serde_json::{json, Value};
 ///
 /// 97 puts the copy effects on one permanent into their right order and lets a
 /// copy have more of what a copy effect added to the original, in builds with
-/// the Eternal cards. When one of several copies ends, the newest of the
-/// others shows, or the card itself (#1211, #1212, #1215). A copy that
-/// Thespian's Stage makes has no end, also when Stage's ability was used under
-/// a Shifting Woodland copy or by Absorbing Man, and Woodland's own copy no
-/// longer keeps Stage's ability (#1217, #1535). Curie's combat draw belongs to
-/// the copy her ability makes, and is no longer lost when that creature leaves
-/// or an Assimilation Aegis does (#1213). A newer copy hides what an older one
-/// had added: the sacrifice of Phantasmal Image, the artifact type of
-/// Phyrexian Metamorph, the 4/4 of Superior Spider-Man, the haste of
-/// Reflection of Kiki-Jiki's token and the values of a prototyped
-/// Boulderbranch Golem (#1576). Copies now have that haste (#1609), and token
-/// copies have the other additions named here, all creature types of a
-/// changeling, and the back face from the start if they copy one (#1644).
+/// the Eternal cards. When one of several copies ends, the newest of the others
+/// shows, or the card itself (#1211, #1212, #1215). A copy that Thespian's
+/// Stage makes has no end, also when Stage's ability was used under a Shifting
+/// Woodland copy or by Absorbing Man, and Woodland's own copy no longer keeps
+/// Stage's ability (#1217, #1535). Curie's combat draw belongs to the copy her
+/// ability makes, and is no longer lost when that creature leaves or an
+/// Assimilation Aegis does (#1213). A newer copy hides what an older one had
+/// added: the sacrifice of Phantasmal Image, the artifact type of Phyrexian
+/// Metamorph, the 4/4 of Superior Spider-Man and the values of a prototyped
+/// Boulderbranch Golem (#1576). Token copies have these additions already as
+/// they enter (#1644), and a copy of a changeling with such an addition has
+/// every creature type. Most copies of Reflection of Kiki-Jiki's token have its
+/// haste (#1609), but not a Metamorph that Metamorphosis Fanatic returns.
 /// Reflection's token of a prototyped Golem is prototyped (#1610), and so is
-/// Absorbing Man as a copy of one (#1577). Reflection and Blue Sun's Twilight
-/// no longer turn a face-down creature into a token of its hidden card: the
-/// game stops there, in Standard builds too (#1672). A creature cast face down
-/// with morph has no ward (#1599), and a copy, or a creature turned face up,
-/// has the ward of the card it shows (#1537, #1594). A card that is a copy
-/// still offers its own creature types for Cavern of Souls, Secluded Courtyard
-/// and Shared Triumph (#1310). Many legal games no longer stop when a returned
-/// Phyrexian Metamorph copies a permanent that has several copies; a few still
-/// do (#1766, #1767).
+/// Absorbing Man as a copy of one (#1577). A phased-out Golem stays prototyped,
+/// and a phased-out Absorbing Man's copy ends on time. A creature cast face
+/// down with morph has no ward (#1599), and a copy shows the ward of the card
+/// it copies (#1537). A card that is a copy still offers its own creature types
+/// for Cavern of Souls, Secluded Courtyard and Shared Triumph (#1310). A
+/// permanent that was both an Aegis and an Agatha's Soul Cauldron keeps the
+/// cards that each ability exiled apart. Legal games no longer stop when a
+/// planeswalker that has used Stage's ability uses the one from Avatar of
+/// Burgeoning Echoes, and many no longer do when a returned Metamorph copies a
+/// permanent that has several copies, or Springheart Nantuko's token; a few
+/// still do (#1766, #1767). Four changes are in Standard builds too. Reflection
+/// and Blue Sun's Twilight no longer turn a face-down creature into a token of
+/// its hidden card: the game stops there (#1672). Reflection's token has no
+/// haste under a newer copy or without its abilities. A token copy of a back
+/// face has that face up from the start (#1644). A face-down creature keeps its
+/// own ward as a copy. Turned face up, it has the ward of the card it shows
+/// then (#1594).
 ///
 /// 96 corrects cards that enter together or as a copy, in builds with the
 /// Eternal cards. With Stronghold Gambit, the owner of a revealed Phyrexian
