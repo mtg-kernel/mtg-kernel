@@ -141,9 +141,14 @@ impl<'a> Launch<'a> {
             };
             let started = Instant::now();
             while !path.exists() {
-                if over() || started.elapsed() > Duration::from_secs(300) {
+                if over() {
                     return;
                 }
+                assert!(
+                    started.elapsed() < Duration::from_secs(300),
+                    "{} has not come",
+                    path.display()
+                );
                 std::thread::sleep(Duration::from_millis(5));
             }
             let update = self.earlier_updates + iteration as u64;
@@ -644,6 +649,17 @@ fn a_halt_after_a_refusal_is_charged_to_its_own_game() {
 
 const CHILD: &str = "MTG_TEST_SUPERVISED_CHILD_V1";
 
+/// A process that a test has started. If the test fails, this ends it through
+/// its own handle, so that none is left. For one that has ended it does nothing.
+struct OwnChild(std::process::Child);
+
+impl Drop for OwnChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 /// The real process ends, although one of its games stands still for good.
 #[test]
 fn the_process_ends_with_the_code_of_the_reason() {
@@ -680,6 +696,7 @@ fn the_process_ends_with_the_code_of_the_reason() {
                 .stdout(std::process::Stdio::null())
                 .stderr(File::create(root.join("stderr.txt")).unwrap())
                 .spawn()
+                .map(OwnChild)
                 .unwrap();
             (launch, child, *code)
         })
@@ -687,13 +704,13 @@ fn the_process_ends_with_the_code_of_the_reason() {
     std::thread::scope(|scope| {
         for (launch, mut child, code) in children {
             scope.spawn(move || {
-                launch.answer(|| child.try_wait().unwrap().is_some());
-                let status = child.wait().unwrap();
+                launch.answer(|| child.0.try_wait().unwrap().is_some());
+                let status = child.0.wait().unwrap();
                 let stderr = launch.folder.with_file_name("stderr.txt");
                 let stderr = fs::read_to_string(stderr).unwrap();
                 assert_eq!(status.code(), Some(code), "{status}\n{stderr}");
                 assert!(stderr.contains(&format!("with code {code}")), "{stderr}");
-                assert_eq!(launch.file("trainer.json")["pid"], child.id());
+                assert_eq!(launch.file("trainer.json")["pid"], child.0.id());
                 let output = &launch.run.output_directory;
                 assert!(!output.join("iterations/000000/complete.json").exists());
                 assert_eq!(launch.has("gap-0.json"), code == 75);
@@ -726,21 +743,15 @@ fn the_process_ends_with_the_code_of_the_reason() {
     });
 }
 
-/// How the child waits. Nobody outside ends it, so at the limit it ends itself,
-/// and its parent sees the code.
-fn wait_in_child(done: impl Fn() -> bool) {
-    let started = Instant::now();
-    while !done() {
-        if started.elapsed() > Duration::from_secs(240) {
-            eprintln!("nothing has ended this process");
-            std::process::exit(1);
-        }
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
 /// Never returns, unless something is wrong.
 fn supervised_child(case: &Path) -> ! {
+    // The one limit of this process. Code 78 means that nothing else has ended it
+    // within five minutes. This thread waits for no lock and writes nothing,
+    // because a thread that stands still could hold what it needs.
+    std::thread::spawn(|| {
+        std::thread::sleep(Duration::from_secs(300));
+        std::process::exit(78);
+    });
     let case = read_json(case, SMALL_CAP).unwrap();
     let path = |member: &str| PathBuf::from(case[member].as_str().unwrap());
     let input = fs::read_to_string(path("root").join("config.json")).unwrap();
@@ -751,11 +762,14 @@ fn supervised_child(case: &Path) -> ! {
     let asked = AtomicUsize::new(0);
     supervision.pause_for_test_v1(move |slot| {
         if slot == 0 {
-            wait_in_child(|| held.load(Ordering::Acquire));
+            while !held.load(Ordering::Acquire) {
+                std::thread::sleep(Duration::from_millis(5));
+            }
         } else if asked.fetch_add(1, Ordering::AcqRel) == 3 {
             held.store(true, Ordering::Release);
-            // The judge ends the process long before this wait does.
-            wait_in_child(|| false);
+            loop {
+                std::thread::park();
+            }
         }
     });
     // Slot 1 stands still. Time goes on once slot 0 is through.
@@ -776,14 +790,17 @@ fn supervised_child(case: &Path) -> ! {
     };
     std::thread::scope(|scope| {
         scope.spawn(|| {
+            let wait = |done: &dyn Fn() -> bool| {
+                while !done() {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            };
             for seconds in steps {
-                wait_in_child(|| supervision.is_done_for_test_v1(0));
+                wait(&|| supervision.is_done_for_test_v1(0));
                 supervision.set_clock_for_test_v1(Duration::from_secs(*seconds));
                 // The judge writes the gap down and waits for slot 1.
-                wait_in_child(|| *seconds != 600 || folder.join("gap-0.json").exists());
+                wait(&|| *seconds != 600 || folder.join("gap-0.json").exists());
             }
-            // So the child has a limit in every mode, also before its first game.
-            wait_in_child(|| false);
         });
         let result = run_native_expanded_training_supervised_v1(&run, None, &supervision);
         eprintln!("the trainer came back: {result:?}");

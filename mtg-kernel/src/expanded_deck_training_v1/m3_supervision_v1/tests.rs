@@ -2361,11 +2361,14 @@ fn a_fatal_end_is_what_the_collector_says() {
         let games = Games::new("m3-fatal-end", seed, 2);
         prepare(&games);
         let known = Arc::new(Mutex::new(Vec::new()));
+        let gave_up = Arc::new(AtomicBool::new(false));
         let (tell, current) = (Arc::clone(&known), Arc::clone(&games.supervision.current));
+        let note = Arc::clone(&gave_up);
         games.supervision.hold_for_test_v1(move |moment| {
             if moment == Moment::Over(0) {
                 let batch = lock(&current).batch.clone().unwrap();
                 let Some(state) = lock_within(&batch.state, HOLD) else {
+                    note.store(true, Ordering::SeqCst);
                     return;
                 };
                 *lock(&tell) = state
@@ -2380,6 +2383,8 @@ fn a_fatal_end_is_what_the_collector_says() {
         });
         games.answer("play");
         let error = games.collect().unwrap_err();
+        // Every look counts, also if a later one has seen what is expected.
+        assert!(!gave_up.load(Ordering::SeqCst), "a look has given up");
         assert_eq!(exit_code(&games.supervision), None, "{error}");
         let stop = read_json(&games.output.join(COLLECTION_STOP_FILE_V1));
         assert_eq!(stop["reason"], reason, "{error}");
@@ -2895,6 +2900,7 @@ fn the_last_write_of_progress_json_decides() {
             assert_eq!(faults.len(), 1, "{case}: {faults:?}");
             let fault = faults[0].as_str().unwrap();
             assert!(fault.starts_with("progress.json: "), "{case}: {fault}");
+            assert!(!fault.contains("not written within"), "{case}: {fault}");
             let error = result.unwrap_err();
             assert!(error.contains(fault), "{case}: {error}");
             assert_eq!(exit_code(&games.supervision), Some(77), "{case}");

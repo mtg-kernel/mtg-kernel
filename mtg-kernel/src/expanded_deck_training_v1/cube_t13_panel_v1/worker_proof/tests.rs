@@ -145,12 +145,19 @@ fn issue1342_t13_proof_inspector_reports_while_play_is_blocked() {
     assert!(files.read_gap(10).unwrap().is_none());
     let (wake, wait) = mpsc::channel();
     let (alive, done) = mpsc::channel::<()>();
+    let gave_up = AtomicBool::new(false);
+    let note = &gave_up;
     let result = run.watch(
         &progress,
         move |_| {
             // Disconnect done when the real inspector thread returns.
             let _keep_open = &alive;
-            wait.recv().is_ok()
+            let woken = wait.recv_timeout(Duration::from_secs(120));
+            // Sending can still succeed after the limit, so it leaves a note.
+            if woken == Err(mpsc::RecvTimeoutError::Timeout) {
+                note.store(true, Ordering::Relaxed);
+            }
+            woken.is_ok()
         },
         || {
             ms.store(600_000, Ordering::Relaxed);
@@ -171,6 +178,10 @@ fn issue1342_t13_proof_inspector_reports_while_play_is_blocked() {
             assert!(run.begin(11).is_err());
             Err::<(), _>("T13 key 10: encoder_refusal".into())
         },
+    );
+    assert!(
+        !gave_up.load(Ordering::Relaxed),
+        "nobody woke the inspector"
     );
     assert_eq!(result.unwrap_err(), "T13 key 10: encoder_refusal");
 }
