@@ -786,7 +786,14 @@ fn three_processes(left: &AtomicBool) {
                 assert_eq!(last["outcome"], outcome);
                 assert_eq!(last["slots"][0]["outcome"], slot_0);
                 assert_eq!(last["slots"][1]["outcome"], slot_1);
-                assert_eq!(last["faults"] == json!([]), code != 77);
+                let faults = last["faults"].as_array().unwrap();
+                assert_eq!(faults.len(), usize::from(code == 77), "{faults:?}");
+                if code == 77 {
+                    // The decision in the permission, and nothing else.
+                    let fault = faults[0].as_str().unwrap();
+                    assert!(fault.starts_with("permit-0.json: "), "{fault}");
+                    assert!(fault.contains("neither"), "{fault}");
+                }
                 let causes = last["causes"].as_array().unwrap();
                 assert_eq!(causes.len(), usize::from(code == 76));
                 if code == 75 {
@@ -794,11 +801,12 @@ fn three_processes(left: &AtomicBool) {
                     assert_eq!(last["gap"]["slot"], 1);
                 }
                 if code == 76 {
-                    let cause = &causes[0];
-                    assert_eq!(cause["slot"], 0);
-                    assert_eq!(cause["reason"], "retry_exhausted");
-                    assert_eq!(cause["failed_attempts"], 3);
-                    assert_eq!(cause["file"], "fatal-0-0.json");
+                    assert_eq!(causes[0]["file"], "fatal-0-0.json");
+                    for cause in [&causes[0], &launch.file("fatal-0-0.json")] {
+                        assert_eq!(cause["slot"], 0);
+                        assert_eq!(cause["reason"], "retry_exhausted");
+                        assert_eq!(cause["failed_attempts"], 3);
+                    }
                 }
             });
         }
@@ -869,6 +877,9 @@ fn supervised_child(case: &Path) -> ! {
     let steps: &[u64] = match case["mode"].as_str().unwrap() {
         "gap" => &[600, 630],
         "stuck" => {
+            // The judge's 30 s pass when this test says so. On a busy machine
+            // slot 0 can need longer until it is through.
+            supervision.set_clock_for_test_v1(Duration::ZERO);
             let first = &run.iterations[0].episodes[0].episode;
             for seed in [
                 first.seed,

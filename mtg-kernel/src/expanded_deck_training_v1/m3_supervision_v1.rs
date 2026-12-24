@@ -773,9 +773,13 @@ impl Drop for SupervisionV1 {
 /// For tests of a whole run.
 #[cfg(test)]
 impl SupervisionV1 {
-    /// `open_v1`, but this process goes on when the judge ends it.
+    /// `open_v1`, but this process goes on when the judge ends it, and the
+    /// judge's clock stands until the test sets it. So a busy machine can't use
+    /// up its 30 s.
     pub(crate) fn open_for_test_v1(folder: &Path) -> Result<Self, String> {
-        Self::open(folder, Box::new(|_| {}))
+        let supervision = Self::open(folder, Box::new(|_| {}))?;
+        supervision.set_clock_for_test_v1(Duration::ZERO);
+        Ok(supervision)
     }
 
     pub(crate) fn exit_code_for_test_v1(&self) -> Option<i32> {

@@ -2059,6 +2059,9 @@ impl Games {
 #[test]
 fn a_batch_plays_only_after_its_permission() {
     let games = Games::new("m3-permission", 2_026_122_310, 2);
+    // This test compares the judge's times with real ones. Nothing stops this
+    // batch, so the judge's 30 s never begin.
+    *lock(&games.supervision.start.test.now) = None;
     std::thread::scope(|scope| {
         let collecting = scope.spawn(|| games.collect());
         wait_until("the trainer asks", || {
