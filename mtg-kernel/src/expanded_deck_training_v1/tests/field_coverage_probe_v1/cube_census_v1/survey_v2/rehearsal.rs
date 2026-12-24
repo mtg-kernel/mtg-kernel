@@ -177,7 +177,7 @@ const SAMPLE_RUN: &str = "tools/cube_v1/tests/fixtures/survey_run_v1";
 /// Its first game, the number of games and the limits. The first game ends by
 /// itself. The last one is stopped right after a choice that had a source, so
 /// its stop row names cards.
-const SAMPLE_DEAL: (u64, u64, [u64; 2]) = (5295, 4, [238, 1000]);
+pub(super) const SAMPLE_DEAL: (u64, u64, [u64; 2]) = (5295, 4, [238, 1000]);
 
 /// The files of a run folder that depend only on the inputs.
 const INPUT_ONLY: [&str; 4] = [
@@ -252,7 +252,7 @@ impl Kit {
 
     /// The draft rules, but they ask for this deal in every phase, and for each
     /// worker count that a test has.
-    fn with_fitting_rules(mut self) -> Self {
+    pub(super) fn with_fitting_rules(mut self) -> Self {
         let mut rules = draft_rules();
         for key in ["screen_count", "final_count"] {
             rules[key] = self.deal["count"].clone();
@@ -265,7 +265,7 @@ impl Kit {
     /// A rehearsal with the draft rules as they are, and with these limits on
     /// the physical decisions and the policy steps. The pool and the decks are
     /// the ones that the program itself would write.
-    fn playable(
+    pub(super) fn playable(
         base: &FrozenPlayPolicyV1,
         first: u64,
         count: u64,
@@ -720,13 +720,20 @@ fn issue1342_survey_rehearsal_tools_name_the_real_entries() {
         "CUBE_SURVEY_V2_REHEARSAL_DIR".to_owned(),
         "tools/cube_v1/survey_launch.py".to_owned(),
     ];
+    // Its approvals, and the words that begin the program's lines.
+    let mut script = inputs::CRASH_CHECK_APPROVALS.to_vec();
+    let differ = "cube-crash-check: the given files differ: ";
+    script.extend([crash_check::PIPES, differ]);
+    script.extend(["begin", "ledger", "stop", "game"]);
+    let script: Vec<String> = script.iter().map(|name| format!("\"{name}")).collect();
     for (file, names) in [
-        ("survey_launch.py", launcher),
-        ("SURVEY_RUNBOOK.md", runbook),
+        ("survey_launch.py", &launcher[..]),
+        ("SURVEY_RUNBOOK.md", &runbook),
+        ("crash_check.py", &script),
     ] {
         let text = String::from_utf8(repo_file(&format!("tools/cube_v1/{file}"))).unwrap();
         for name in names {
-            assert!(text.contains(&name), "{file} does not name {name}");
+            assert!(text.contains(name), "{file} does not name {name}");
         }
     }
 }

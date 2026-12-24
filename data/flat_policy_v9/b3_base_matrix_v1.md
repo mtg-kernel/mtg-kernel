@@ -27,9 +27,29 @@ The candidate's fixtures then require, exactly:
 
 - FlatV4, FlatV7, FlatV8 and FlatV3 return the base's outcome at every
   visited decision (design v8 B3, B5);
-- every base success's live FlatV9 tensors equal the base's digest
+- every base success's live FlatV9 tensors equal the base's digest or, for a
+  row listed below, the digest of the rules version named there
   (refusal-only);
 - the base FlatV9 refusals of each run equal the refusals its test lists.
+
+## Rows that later rules changed
+
+When a later rules version shows a value differently on purpose, the row gets
+the new digest in `v9_digest` and is listed here with the base's. A
+regenerated file has the base's digests again, so these rows have to be put
+back.
+
+- **Rules 97** (#1537): a copy shows the ward of the card it copies. At step 5
+  of these four runs, Phantasmal Image or Superior Spider-Man is on the
+  battlefield as a copy of Kappa Cannoneer, so its ward is 4 and no longer 0.
+  Flash's sacrifice follows, and the later rows are as before. The new digests
+  are those that the two table tests compute with rules 97.
+  - `flash-image-both-p0` and `flash-image-both-p1`, step 5:
+    - base: `fd0adcf4296f6cd75bba8fcff7c4e6650fd9b9ebbd8c55d0a77642bdaeb3809b`
+    - rules 97: `34d603ac6eee3b1f0a1e559c57faf499f11efa6157744001d438d975ea756d93`
+  - `flash-spider-man-both-p0` and `flash-spider-man-both-p1`, step 5:
+    - base: `9718d841dbabcee0a1f3a346cfabca4adfc8a3b4cb80428751d09e5e989f4c61`
+    - rules 97: `20e767e08470482af26b0d33706cd8f9d9ed38785f9bbd38748e4e17d4df3064`
 
 ## Regenerating
 

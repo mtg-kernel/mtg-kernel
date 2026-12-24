@@ -2668,6 +2668,43 @@ fn council_of_reeds_copies_itself_after_a_noncreature_spell_and_ignores_the_lege
     assert!(engine::object_has_type(&state, copy, CardType::Creature));
 }
 
+/// The Council leaves in response to its trigger, and Memory Jar exiles it face down. The token
+/// still copies the Council as it last was on the battlefield (CR 608.2h).
+#[test]
+fn council_of_reeds_copies_itself_after_memory_jar_exiled_it_face_down() {
+    let mut tokens = Vec::new();
+    for actor in [P0, P1] {
+        for doubled in [false, true] {
+            let mut state = first_main(actor);
+            let council = put(&mut state, actor, "Council of Reeds", Zone::Battlefield);
+            let jar = put(&mut state, actor, "Memory Jar", Zone::Battlefield);
+            let truth = put(&mut state, actor, "Echoing Truth", Zone::Hand);
+            if doubled {
+                let elspeth = put(&mut state, actor, "Elspeth, Storm Slayer", Zone::Hand);
+                pool(&mut state, actor, &[ManaColor::W; 2], 3);
+                cast(&mut state, elspeth, &[]);
+                settled(&mut state);
+            }
+            resolve_key(&mut state, actor);
+            pass_until(&mut state, |state| {
+                state.step == Step::BeginCombat && !state.stack.is_empty()
+            });
+            pool(&mut state, actor, &[ManaColor::U], 1);
+            cast(&mut state, truth, &[Target::Object(council)]);
+            pass_until(&mut state, |state| zone(state, council) == Zone::Hand);
+            activate(&mut state, jar, 0, &[]);
+            pass_until(&mut state, |state| zone(state, council) == Zone::Exile);
+            assert!(state.objects.get(council).v4.face_down_v1.is_some());
+            settled(&mut state);
+            tokens.push((actor, doubled, controls(&state, actor, "Council of Reeds")));
+        }
+    }
+    assert_eq!(
+        tokens,
+        [(P0, false, 1), (P0, true, 2), (P1, false, 1), (P1, true, 2)]
+    );
+}
+
 fn first_main(actor: PlayerId) -> GameState {
     let mut state = islands();
     state.active_player = actor;
