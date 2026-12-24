@@ -91,7 +91,8 @@ fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
 }
 
 /// Where threads stand still until a sender is dropped. A receiver hears that
-/// one is there.
+/// one is there. Nobody stands here for good, because a test that stands still
+/// itself drops nothing.
 struct Gate {
     reached: mpsc::Sender<()>,
     released: Mutex<mpsc::Receiver<()>>,
@@ -107,17 +108,20 @@ impl Gate {
 
     fn wait(&self) {
         let _ = self.reached.send(());
-        let _ = lock(&self.released).recv();
+        let released = lock(&self.released).recv_timeout(PATIENCE * 2);
+        assert_eq!(released, Err(mpsc::RecvTimeoutError::Disconnected));
     }
 }
 
-/// Holds every thread that gets to `wanted` until the sender is dropped.
+/// Holds every thread that gets to `wanted` until the sender is dropped. No
+/// start has a reason to wait meanwhile.
 fn hold_at(
     supervision: &SupervisionV1,
     wanted: Moment<'static>,
 ) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (gate, held, release) = Gate::new();
     supervision.hold_for_test_v1(move |moment| {
+        assert!(!matches!(moment, Moment::Waits(_)), "{moment:?}");
         if moment == wanted {
             gate.wait();
         }
@@ -1322,20 +1326,24 @@ fn a_start_waits_until_a_failed_game_is_classified() {
                 }
                 _ => {}
             });
+        let (answer, started) = mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(move || m3_progress_v1::finish::<()>(Some(halted), &Err(halt())));
             held.recv_timeout(PATIENCE).unwrap();
-            let start = scope.spawn(|| table.begin(3, 1, 1.0).is_some());
+            scope.spawn(move || answer.send(table.begin(3, 1, 1.0).is_some()));
             waits.recv_timeout(PATIENCE).expect(case);
-            assert!(!start.is_finished(), "{case}");
-            if case == "the batch stops" {
+            // It has only waited so far.
+            assert_eq!(started.try_recv(), Err(mpsc::TryRecvError::Empty), "{case}");
+            // A failure below drops the sender too, so that the scope can end.
+            let _release = if case == "the batch stops" {
                 table.fail(1, 2.0);
-                assert!(!start.join().unwrap());
-                drop(release);
+                Some(release)
             } else {
                 drop(release);
-                assert_eq!(start.join().unwrap(), !fatal, "{case}");
-            }
+                None
+            };
+            let starts = case == "a retry follows";
+            assert_eq!(started.recv_timeout(PATIENCE), Ok(starts), "{case}");
         });
         assert!(table.faults().is_empty(), "{case}");
     }
@@ -1343,6 +1351,9 @@ fn a_start_waits_until_a_failed_game_is_classified() {
     let table = Table::new("m3-race-halt", 4);
     let natural = table.begin(0, 1, 0.0).unwrap();
     timed::game_over(&natural, true, table.at(1.0));
+    table
+        .supervision
+        .hold_for_test_v1(|moment| assert_ne!(moment, Moment::Waits(3)));
     assert!(table.begin(3, 1, 2.0).is_some());
 }
 
@@ -2688,6 +2699,8 @@ fn stands_at(games: &Games, comes: Comes, moment: Moment<'static>, goes_on: bool
     let [asked, stood] = [AtomicBool::new(false), AtomicBool::new(false)];
     let is_there = move || {
         let batch = lock(&current).batch.clone().unwrap();
+        // A worker that has the lock itself would stand still here for good.
+        wait_until("the lock", || batch.state.try_lock().is_ok());
         let state = lock(&batch.state);
         let attempts = &state.slots[0].attempts;
         attempts.len() == comes.started(moment)

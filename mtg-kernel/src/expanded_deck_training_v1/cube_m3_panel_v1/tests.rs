@@ -1194,11 +1194,14 @@ fn stands_at(table: &mut Table, comes: Comes, moment: Moment<'static>, goes_on: 
     let [(start_0, start), (go_0, go), (go_1, still)] = gates;
     let mut go_0 = Some(go_0);
     let times = [(); 3].map(|()| AtomicUsize::new(0));
-    // Holds the thread that gets to `moment` for the `nth` time.
+    // Holds the thread that gets to `moment` for the `nth` time, but not for
+    // good, because a look that stands still itself drops nothing.
     let hold = move |gate: usize, nth, released: &Mutex<mpsc::Receiver<()>>| {
         if times[gate].fetch_add(1, Ordering::SeqCst) == nth {
             let _ = reached.send(gate);
-            let _ = released.lock().unwrap().recv();
+            let limit = Duration::from_secs(240);
+            let released = released.lock().unwrap().recv_timeout(limit);
+            assert_eq!(released, Err(mpsc::RecvTimeoutError::Disconnected));
         }
     };
     table.supervision.hold_for_test_v1(move |now| {
@@ -1461,7 +1464,7 @@ fn a_decision_counts_once_the_game_has_accepted_it() {
 }
 
 /// Whole games under every counter at once. T13 and a read count each accepted
-/// step, and the trainer counts each completed decision. The two differ once a
+/// step, the trainer and a read each completed decision. The two differ once a
 /// decision takes several steps, as an attack with several creatures does, so
 /// the test plays the games of a read until that happens.
 #[test]
@@ -1502,10 +1505,11 @@ fn every_counter_sees_the_same_game() {
         .unwrap();
         let terminal = &trajectory.terminal;
         let (steps, decisions) = (terminal.policy_step_count, terminal.physical_decision_count);
-        assert_eq!([t13.into_inner(), told], [steps; 2]);
-        assert_eq!(account.counts.decisions.iter().sum::<u64>(), steps);
-        let shown = watched.sample(Instant::now());
-        assert_eq!(shown.physical_decisions, decisions);
+        let counts = &account.counts;
+        assert_eq!([t13.into_inner(), told, counts.policy_steps], [steps; 3]);
+        assert_eq!(counts.decisions.iter().sum::<u64>(), steps);
+        let shown = watched.sample(Instant::now()).physical_decisions;
+        assert_eq!([shown, counts.physical_decisions], [decisions; 2]);
         decisions < steps
     });
     assert!(

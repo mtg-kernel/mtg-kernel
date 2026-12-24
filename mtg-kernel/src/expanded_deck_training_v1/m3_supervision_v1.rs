@@ -94,7 +94,7 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, PoisonError, WaitTimeoutResult};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// In a run's output from its first supervised start on.
@@ -225,9 +225,9 @@ struct Start {
 pub(crate) enum Moment<'a> {
     /// The worker of this slot wants to start an attempt.
     Start(usize),
-    /// That start has to wait, because a game is over and the batch doesn't know
-    /// yet what follows. It gets here before each wait, and never under the
-    /// batch's lock.
+    /// That start has waited a whole second, because a game is over and the
+    /// batch doesn't know yet what follows. It gets here after each such wait,
+    /// and never under the batch's lock.
     Waits(usize),
     /// The game in this slot comes to its next decision.
     Decision(usize),
@@ -1092,23 +1092,30 @@ impl Batch {
     ) -> Option<ActiveAttempt> {
         #[cfg(test)]
         self.reached(Moment::Start(slot));
+        #[cfg(test)]
+        let asked = Instant::now();
         let mut state = lock(&self.state);
         while state.stopped_at.is_none() {
+            // No test waits this long. A start that never gives the lock back
+            // would keep its test from ever ending.
+            #[cfg(test)]
+            assert!(asked.elapsed().as_secs() < 300, "slot {slot} still waits");
             // Read before the look, so that no game can have ended earlier
             // than a start that doesn't know of it.
             let now = Instant::now();
             let (_, games) = self.look(&state);
             if games.iter().any(|(_, sample)| sample.unclassified()) {
+                // That end can be fatal. Its worker or a stop wakes this one.
+                let waited = self.wait(state);
+                state = waited.0;
+                // Only after a real wait, so that a test notices a program
+                // without one. The next look sees what changes meanwhile.
                 #[cfg(test)]
-                {
-                    // Without the lock. A change meanwhile wakes nobody, so it
-                    // is seen a second later.
+                if waited.1.timed_out() {
                     drop(state);
                     self.reached(Moment::Waits(slot));
                     state = lock(&self.state);
                 }
-                // That end can be fatal. Its worker or a stop wakes this one.
-                state = self.wait(state);
                 continue;
             }
             // Dated and kept under one lock: no look and no stop comes between.
@@ -1132,11 +1139,10 @@ impl Batch {
     }
 
     /// Waits for the next change, but at most for a second.
-    fn wait<'a>(&self, state: MutexGuard<'a, State>) -> MutexGuard<'a, State> {
+    fn wait<'a>(&self, state: MutexGuard<'a, State>) -> (MutexGuard<'a, State>, WaitTimeoutResult) {
         self.changed
             .wait_timeout(state, LOOK_INTERVAL)
             .unwrap_or_else(PoisonError::into_inner)
-            .0
     }
 
     fn keep_start(
@@ -1482,7 +1488,7 @@ impl Batch {
             if state.closed && state.gap.is_none() {
                 return;
             }
-            state = self.wait(state);
+            state = self.wait(state).0;
         }
     }
 
