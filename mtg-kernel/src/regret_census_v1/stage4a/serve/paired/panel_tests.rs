@@ -1,4 +1,5 @@
 use super::*;
+use crate::effect::library_choice_search_v2::plan_future_v3;
 use crate::regret_census_v1::stage4a::world::sample;
 
 fn arm(name: &str, rule: Option<RuleV1>) -> ArmV1 {
@@ -175,7 +176,8 @@ fn hidden_cards_cannot_inform_a_search() {
         cards.sort_unstable();
         cards
     };
-    let (mut compared, mut searched, mut redrawn, mut hands, mut known) = (0, 0, 0, 0, 0);
+    let (mut compared, mut searched, mut redrawn, mut hands) = (0, 0, 0, 0);
+    let (mut known, mut looks) = (0, 0);
     for i in [28, 38] {
         let deal = deal("hidden", i);
         let mut s = open(&deal).unwrap();
@@ -196,14 +198,17 @@ fn hidden_cards_cannot_inform_a_search() {
                 let mut ask = |root: &Session, id: &str| {
                     let named = [String::new(), String::new()];
                     let answer = searcher.search_at(root, who, &prior, named, id, raw, 0);
-                    answer.unwrap()
+                    answer.unwrap_or_else(|e| panic!("{id}: {e:?}"))
                 };
                 let id = format!("hidden/{i}/{at}");
                 let answer = ask(&s, &id);
                 searched += u32::from(answer.worlds > 0);
                 redrawn += u32::from(ask(&s, "another name").totals != answer.totals);
                 let mut others = vec![s.diagnostic_certificate_perturbed_clone_v1(None, true)];
-                for owner in 0..2 {
+                // A player searching a library sees its order: only then is it no hidden fact.
+                let seen = !matches!(plan_future_v3(s.game_state(), who), Ok(None));
+                looks += u32::from(seen);
+                for owner in (0..2).filter(|_| !seen) {
                     others.push(s.diagnostic_certificate_perturbed_clone_v1(Some(owner), false));
                 }
                 for seed in 0..2 {
@@ -224,7 +229,7 @@ fn hidden_cards_cannot_inform_a_search() {
     }
     eprintln!(
         "{compared} other worlds, {hands} with another hand; {searched} searches, {redrawn} \
-         change with their name; {known} known cards"
+         change with their name; {known} known cards; {looks} library searches"
     );
     assert!(compared > 60 && hands > 20 && searched > 15 && redrawn > 5 && known > 0);
 }
