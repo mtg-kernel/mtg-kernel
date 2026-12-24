@@ -266,10 +266,12 @@ pub(super) fn look(attempts: &[Arc<Attempt>], now: impl Fn() -> Instant) -> (Ins
     }
 }
 
-/// The collector holds it from its first step on, and in the loop of the game
-/// above everything that takes time to drop. However the game is left, by an
-/// error while it is set up, by a refusal, a later error or a panic, it is over
-/// from then on, before any row of it is dropped.
+/// The collector holds it from its first step on, below whatever has the rows:
+/// the rows themselves while the game goes on, and the finished game while it
+/// is checked. However the game is left, by an error while it is set up, by a
+/// refusal, a later error or a panic, it is over from then on, before the rows
+/// of its earlier decisions are dropped. Only the one row of a decision that
+/// fails can go first.
 #[cfg(feature = "eternal-fixtures")]
 pub(super) struct Leaving {
     handle: Arc<Attempt>,
@@ -293,6 +295,38 @@ impl Leaving {
     /// The check has passed.
     pub(super) fn naturally(mut self) {
         self.natural = true;
+    }
+
+    /// Stands between the finished game and this mark.
+    #[cfg(test)]
+    pub(super) fn rows(&self) -> Option<Rows> {
+        let slot = self.handle.game.slot;
+        let batch = self.batch.clone()?;
+        Some(Rows { batch, slot })
+    }
+}
+
+/// A test can let the check of a finished game panic, and hold the worker when
+/// the rows of the game are dropped next.
+#[cfg(all(test, feature = "eternal-fixtures"))]
+pub(super) struct Rows {
+    batch: Arc<Batch>,
+    slot: usize,
+}
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+impl Rows {
+    pub(super) fn check(&self) {
+        self.batch.reached(Moment::Check(self.slot));
+    }
+}
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+impl Drop for Rows {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.batch.reached(Moment::Rows(self.slot));
+        }
     }
 }
 

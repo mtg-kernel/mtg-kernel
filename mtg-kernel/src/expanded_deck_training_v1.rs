@@ -4431,6 +4431,16 @@ fn collect_episode_hooked_with_options_v1(
                     search_played: (!search_played.is_empty()).then_some(search_played),
                     opponent_tensors_omitted: omit_opponent_tensors,
                 };
+                #[cfg(all(test, feature = "eternal-fixtures"))]
+                let rows = leaving.as_ref().and_then(m3_progress_v1::Leaving::rows);
+                // Below the finished game from here on, because that has the
+                // rows now, and its check can panic.
+                #[cfg(feature = "eternal-fixtures")]
+                let leaving = leaving;
+                #[cfg(all(test, feature = "eternal-fixtures"))]
+                if let Some(rows) = &rows {
+                    rows.check();
+                }
                 // D9 deals from the episode seed but samples from the attempt's
                 // two physical-seat streams. Replay the pair used at reset.
                 let play_seeds = play.is_some().then_some(seeds);
@@ -13977,7 +13987,7 @@ pub(crate) mod tests {
         let null = publish_json(&root, "null.json", &ledger).unwrap();
         let error = ledgered_retry_seed_overrides_v1(&null, &episodes).unwrap_err();
         assert!(
-            error.contains("null, expected struct HaltCharge"),
+            error.contains("null, expected a `charge` object"),
             "{error}"
         );
     }

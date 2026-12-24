@@ -1116,12 +1116,11 @@ fn no_game_starts_before_a_failed_one_is_known() {
             }
             Moment::Returned(0) => {
                 see(0);
-                wait_until("two results and one more start", || {
+                wait_until("two results and a start that waits", || {
                     all(&[3]) && results.iter().all(|result| result.exists())
                 });
-                std::thread::sleep(Duration::from_millis(50));
             }
-            Moment::Start(3) => see(3),
+            Moment::Waits(3) => see(3),
             _ => {}
         }
     });
@@ -1461,52 +1460,58 @@ fn a_decision_counts_once_the_game_has_accepted_it() {
     assert_eq!(submitted.decisions, next.decisions);
 }
 
-/// One whole game under every counter at once. T13 and a read count each
-/// accepted step, and the trainer counts each completed decision. An attack
-/// with several creatures is one decision of several steps.
+/// Whole games under every counter at once. T13 and a read count each accepted
+/// step, and the trainer counts each completed decision. The two differ once a
+/// decision takes several steps, as an attack with several creatures does, so
+/// the test plays the games of a read until that happens.
 #[test]
 fn every_counter_sees_the_same_game() {
     let root = TempTestDir::new_v1("m3-read-counters");
     let mut model = open(&export(&root, false)).1;
-    // `a_read_against_the_uniform_player` plays this one too.
+    // `a_read_against_the_uniform_player` plays these games too.
     let read = checked(&request("x30", "uniform", &[LANDS, ["Burn", "Elves"]])).unwrap();
-    let game = &read.games[2];
-    let episode = &game.episode;
-    let mut account = account(game.policy_seeds);
     let (observer, starts) = m3_progress_v1::channel(UPDATE);
-    let mut active = m3_progress_v1::begin(Some(&observer), 0, episode, 1, episode.seed);
-    let watched = starts.try_recv().unwrap();
-    let t13 = AtomicU64::new(0);
-    let mut told = 0;
-    let mut accepted = |count: u64| {
-        assert_eq!(count, told + 1);
-        told = count;
-    };
-    let trajectory = collect_episode_hooked_with_options_v1(
-        &mut model.policy,
-        &model.behavior,
-        None,
-        episode,
-        None,
-        CollectionEpisodeOptionsV1 {
-            omit_opponent_tensors: true,
-            typed_refusals: true,
-            progress: Some(&t13),
-            accepted_policy_step: Some(&mut accepted),
-            physical_progress: active.as_mut(),
-            uniform_chair: Some(1),
-            play: Some(&mut account as &mut dyn CollectionPlayHookV1),
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    let terminal = &trajectory.terminal;
-    let (steps, decisions) = (terminal.policy_step_count, terminal.physical_decision_count);
-    assert!(decisions < steps, "{decisions} decisions, {steps} steps");
-    assert_eq!([t13.into_inner(), told], [steps; 2]);
-    assert_eq!(account.counts.decisions.iter().sum::<u64>(), steps);
-    let shown = watched.sample(Instant::now());
-    assert_eq!(shown.physical_decisions, decisions);
+    let differ = read.games.iter().enumerate().any(|(slot, game)| {
+        let episode = &game.episode;
+        let mut account = account(game.policy_seeds);
+        let mut active = m3_progress_v1::begin(Some(&observer), slot, episode, 1, episode.seed);
+        let watched = starts.try_recv().unwrap();
+        let t13 = AtomicU64::new(0);
+        let mut told = 0;
+        let mut accepted = |count: u64| {
+            assert_eq!(count, told + 1);
+            told = count;
+        };
+        let trajectory = collect_episode_hooked_with_options_v1(
+            &mut model.policy,
+            &model.behavior,
+            None,
+            episode,
+            None,
+            CollectionEpisodeOptionsV1 {
+                omit_opponent_tensors: true,
+                typed_refusals: true,
+                progress: Some(&t13),
+                accepted_policy_step: Some(&mut accepted),
+                physical_progress: active.as_mut(),
+                uniform_chair: Some(1 - episode.learner_seat),
+                play: Some(&mut account as &mut dyn CollectionPlayHookV1),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let terminal = &trajectory.terminal;
+        let (steps, decisions) = (terminal.policy_step_count, terminal.physical_decision_count);
+        assert_eq!([t13.into_inner(), told], [steps; 2]);
+        assert_eq!(account.counts.decisions.iter().sum::<u64>(), steps);
+        let shown = watched.sample(Instant::now());
+        assert_eq!(shown.physical_decisions, decisions);
+        decisions < steps
+    });
+    assert!(
+        differ,
+        "no game of this read has a decision of several steps"
+    );
 }
 
 // ---- The uniform chair in the collector ------------------------------------------------

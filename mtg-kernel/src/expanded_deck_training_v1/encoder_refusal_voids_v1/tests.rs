@@ -1337,7 +1337,7 @@ fn a_resume_refuses_a_null_charge() {
     ledger["entries"][0]["charge"] = Value::Null;
     let error = resume("null.json", &ledger).unwrap_err();
     assert!(
-        error.contains("null, expected struct HaltCharge"),
+        error.contains("null, expected a `charge` object"),
         "{error}"
     );
 }

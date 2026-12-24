@@ -225,6 +225,10 @@ struct Start {
 pub(crate) enum Moment<'a> {
     /// The worker of this slot wants to start an attempt.
     Start(usize),
+    /// That start has to wait, because a game is over and the batch doesn't know
+    /// yet what follows. It gets here before each wait, and never under the
+    /// batch's lock.
+    Waits(usize),
     /// The game in this slot comes to its next decision.
     Decision(usize),
     /// An action in this slot is counted, and the game hasn't gone on yet.
@@ -233,6 +237,10 @@ pub(crate) enum Moment<'a> {
     /// and checks a natural end. A refused game gets here twice: before the
     /// refusal is recorded, and when the collector leaves the game.
     GameOver(usize),
+    /// The collector has put a finished game together and checks it next.
+    Check(usize),
+    /// That check has panicked, and the rows of the game are dropped next.
+    Rows(usize),
     /// The trainer has an attempt in this slot back, with a game or an error,
     /// and hasn't looked at it yet.
     Back(usize),
@@ -1091,6 +1099,14 @@ impl Batch {
             let now = Instant::now();
             let (_, games) = self.look(&state);
             if games.iter().any(|(_, sample)| sample.unclassified()) {
+                #[cfg(test)]
+                {
+                    // Without the lock. A change meanwhile wakes nobody, so it
+                    // is seen a second later.
+                    drop(state);
+                    self.reached(Moment::Waits(slot));
+                    state = lock(&self.state);
+                }
                 // That end can be fatal. Its worker or a stop wakes this one.
                 state = self.wait(state);
                 continue;

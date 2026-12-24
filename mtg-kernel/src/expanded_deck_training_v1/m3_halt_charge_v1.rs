@@ -6,11 +6,12 @@
 //! census does. An action without a source, such as a pass, and a game
 //! without any action have values of their own. A row there without this
 //! object is an error, never "no source". Every other run keeps its rows as
-//! they were, and its ledgers refuse the object. No ledger takes `null` for a
-//! row without it.
+//! they were, and its ledgers refuse the object. No ledger takes `null` or an
+//! array in its place.
 
 use super::encoder_refusal_voids_v1::card_name_v1;
 use super::ensure;
+use serde::de::{value::MapAccessDeserializer, MapAccess, Visitor};
 use serde::{Deserialize, Deserializer, Serialize};
 
 const SCHEMA: &str = "mtg-kernel-m3-halt-charge/v1";
@@ -62,12 +63,26 @@ impl HaltChargeV1 {
     }
 }
 
-/// Reads the `charge` of a row that has one. By itself, serde would read
-/// `null` as a row without one.
+/// Reads the `charge` of a row that has one, and takes an object only. By
+/// itself, serde would read `null` as a row without one, and the members in an
+/// array too.
 pub(super) fn present<'de, D: Deserializer<'de>>(
     charge: D,
 ) -> Result<Option<HaltChargeV1>, D::Error> {
-    HaltChargeV1::deserialize(charge).map(Some)
+    struct Object;
+    impl<'de> Visitor<'de> for Object {
+        type Value = HaltChargeV1;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("a `charge` object")
+        }
+
+        /// The derived reader refuses a member that is unknown or comes twice.
+        fn visit_map<M: MapAccess<'de>>(self, members: M) -> Result<Self::Value, M::Error> {
+            HaltChargeV1::deserialize(MapAccessDeserializer::new(members))
+        }
+    }
+    charge.deserialize_map(Object).map(Some)
 }
 
 /// `required`: the ledger belongs to a run that charges its halts.
@@ -107,6 +122,8 @@ pub(super) fn check(
 
 #[cfg(test)]
 mod tests {
+    use super::super::encoder_refusal_voids_v1::tests::halt_at_v1;
+    use super::super::NonNaturalLedgerEntryV1;
     use super::*;
     use crate::card_def::card_id_by_name;
     use serde_json::{json, Value};
@@ -141,6 +158,35 @@ mod tests {
                 serde_json::from_value::<HaltChargeV1>(document).unwrap(),
                 charge
             );
+        }
+    }
+
+    /// Every ledger is read from text, as here.
+    #[test]
+    fn a_row_takes_its_charge_only_as_an_object() {
+        let mut row = halt_at_v1(1);
+        row.charge = Some(HaltChargeV1::new(None, 0));
+        let text = serde_json::to_string(&row).unwrap();
+        let good = serde_json::to_string(&row.charge).unwrap();
+        let read = |charge: &str| {
+            let text = text.replace(&good, charge);
+            let row = serde_json::from_str::<NonNaturalLedgerEntryV1>(&text);
+            row.map(|row| row.charge).map_err(|e| e.to_string())
+        };
+        assert_eq!(read(&good).unwrap(), row.charge);
+        let [twice, unknown] = [r#""physical_decisions":0"#, r#""note":0"#]
+            .map(|more| good.replace('}', &format!(",{more}}}")));
+        for (wrong, expected) in [
+            ("null", "null, expected a `charge` object"),
+            (
+                r#"["mtg-kernel-m3-halt-charge/v1","no_submission",0]"#,
+                "sequence, expected a `charge` object",
+            ),
+            (&*twice, "duplicate field `physical_decisions`"),
+            (&*unknown, "unknown field `note`"),
+        ] {
+            let error = read(wrong).unwrap_err();
+            assert!(error.contains(expected), "{wrong}: {error}");
         }
     }
 

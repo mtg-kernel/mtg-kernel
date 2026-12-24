@@ -28,7 +28,7 @@ use crate::rl_session::pauper_london_v1::counted_step_v1::BEFORE_ADVANCE;
 use crate::sideboard::DeckFormatV1::Limited40V1;
 use crate::test_temp_dir_v1::TempTestDir;
 use std::sync::atomic::AtomicUsize;
-use std::sync::Barrier;
+use std::sync::{Barrier, TryLockError};
 
 const RUN: &str = "made-up-run";
 const START: u64 = 3;
@@ -1283,13 +1283,13 @@ fn nothing_starts_once_the_judge_has_found_a_gap() {
         let judge = scope.spawn(|| table.look(600.0));
         held.recv_timeout(PATIENCE).unwrap();
         assert!(!table.has("gap-37.json"));
+        // A slot and a start need this lock, and the judge has it.
+        let taken = matches!(table.batch.state.try_lock(), Err(TryLockError::WouldBlock));
+        assert!(taken);
         let job = scope.spawn(|| table.batch.job(2).is_none());
         let starts = [(0, 2), (3, 1)].map(|(slot, attempt)| {
             scope.spawn(move || table.begin(slot, attempt, 600.0).is_none())
         });
-        std::thread::sleep(Duration::from_millis(50));
-        assert!(!job.is_finished());
-        assert!(starts.iter().all(|start| !start.is_finished()));
         drop(release);
         assert_eq!(judge.join().unwrap(), None);
         assert!(job.join().unwrap());
@@ -1311,12 +1311,22 @@ fn a_start_waits_until_a_failed_game_is_classified() {
         let mut halted = table.begin(0, 1, 0.0).unwrap();
         let fatal = case == "it is fatal";
         halted.failure = fatal.then(|| failure(RetryExhausted, "three failed attempts"));
-        let (held, release) = hold_at(&table.supervision, Moment::Returned(0));
+        let (gate, held, release) = Gate::new();
+        let (tell, waits) = mpsc::channel();
+        table
+            .supervision
+            .hold_for_test_v1(move |moment| match moment {
+                Moment::Returned(0) => gate.wait(),
+                Moment::Waits(3) => {
+                    let _ = tell.send(());
+                }
+                _ => {}
+            });
         std::thread::scope(|scope| {
             scope.spawn(move || m3_progress_v1::finish::<()>(Some(halted), &Err(halt())));
             held.recv_timeout(PATIENCE).unwrap();
             let start = scope.spawn(|| table.begin(3, 1, 1.0).is_some());
-            std::thread::sleep(Duration::from_millis(50));
+            waits.recv_timeout(PATIENCE).expect(case);
             assert!(!start.is_finished(), "{case}");
             if case == "the batch stops" {
                 table.fail(1, 2.0);
@@ -2227,36 +2237,52 @@ fn a_fatal_slot_stops_the_batch_while_another_game_stands_still() {
     }
 }
 
-/// A worker is held as soon as `failed` says that it is there with its failed
-/// game. The other worker asks for slot `next` only after that, and it has to
-/// wait for what follows.
+/// Slot `failed` ends badly, and its worker is held as soon as `held_at` says
+/// so. The other worker asks for slot `next` only after that, and it has to wait
+/// for what follows. Returns what the slot failed with.
 fn no_game_starts_after(
     games: &Games,
-    next: usize,
-    failed: impl Fn(Moment<'_>) -> bool + Send + Sync + 'static,
-) {
+    [failed, next]: [usize; 2],
+    held_at: impl Fn(Moment<'_>) -> bool + Send + Sync + 'static,
+) -> String {
     let (gate, held, release) = Gate::new();
+    let first = [(); 2].map(|()| AtomicBool::new(false));
     let over = AtomicBool::new(false);
-    let (tell, asked) = mpsc::channel();
+    let (tell, waits) = mpsc::channel();
     games.supervision.hold_for_test_v1(move |moment| {
-        if failed(moment) {
+        if held_at(moment) {
             over.store(true, Ordering::SeqCst);
             gate.wait();
         }
-        if moment == Moment::Start(next) {
+        match moment {
+            // Both first games have started before one can fail.
+            Moment::Decision(slot @ (0 | 1)) => {
+                first[slot].store(true, Ordering::SeqCst);
+                let other = &first[1 - slot];
+                wait_until("both first games", || other.load(Ordering::SeqCst));
+            }
             // Before that, this slot could start rightly.
-            wait_until("the failed game is over", || over.load(Ordering::SeqCst));
-            let _ = tell.send(());
+            Moment::Start(slot) if slot == next => {
+                wait_until("the failed game is over", || over.load(Ordering::SeqCst));
+            }
+            Moment::Waits(slot) if slot == next => {
+                let _ = tell.send(true);
+            }
+            Moment::Decision(slot) if slot == next => {
+                let _ = tell.send(false);
+            }
+            _ => {}
         }
     });
     games.answer("play");
     std::thread::scope(|scope| {
         let collecting = scope.spawn(|| games.collect());
         held.recv_timeout(PATIENCE).unwrap();
-        asked.recv_timeout(PATIENCE).unwrap();
-        std::thread::sleep(Duration::from_millis(50));
+        assert!(waits.recv_timeout(PATIENCE).unwrap(), "slot {next} plays");
         let batch = games.batch().unwrap();
         let state = lock(&batch.state);
+        let game = state.slots[failed].attempts.last().unwrap();
+        assert!(game.sample(Instant::now()).unclassified());
         assert!(state.stopped_at.is_none() && state.causes.is_empty());
         assert!(state.slots[next].attempts.is_empty());
         drop(state);
@@ -2264,7 +2290,12 @@ fn no_game_starts_after(
         assert!(collecting.join().unwrap().is_err());
     });
     assert_eq!(exit_code(&games.supervision), None);
-    assert_eq!(games.last()["slots"][next]["attempts"], json!([]));
+    let last = games.last();
+    assert_eq!(last["slots"][next]["attempts"], json!([]));
+    let causes = last["causes"].as_array().unwrap();
+    assert_eq!(causes.len(), 1);
+    assert_eq!(causes[0]["slot"], failed);
+    causes[0]["error"].as_str().unwrap().into()
 }
 
 /// Slot 0's third refusal is there, so that game is over. Its worker is held as
@@ -2273,7 +2304,7 @@ fn no_game_starts_after_a_refusal(label: &str, first_seed: u64, recorded: usize)
     let games = Games::new(label, first_seed, 4);
     games.refuse_slot_0(3);
     let current = Arc::clone(&games.supervision.current);
-    no_game_starts_after(&games, 2, move |moment| {
+    no_game_starts_after(&games, [0, 2], move |moment| {
         if moment != Moment::GameOver(0) || RECORDED_FOR_TEST_V1.get() != recorded {
             return false;
         }
@@ -2305,15 +2336,24 @@ fn no_game_starts_while_the_rows_of_a_failed_one_are_dropped() {
 fn no_game_starts_after_one_that_cannot_be_set_up() {
     let mut games = Games::flat_v9("m3-setup", 2_026_122_520, 4);
     games.fixture.episodes[2].flat_v9 = false;
-    no_game_starts_after(&games, 3, |moment| moment == Moment::Back(2));
+    let error = no_game_starts_after(&games, [2, 3], |moment| moment == Moment::Back(2));
+    assert!(error.starts_with("flat_v9 episodes require"), "{error}");
     let expected = ["completed", "completed", "failed", "cancelled"];
     assert_eq!(games.outcomes(), expected);
-    let last = games.last();
-    let causes = last["causes"].as_array().unwrap();
-    assert_eq!(causes.len(), 1);
-    assert_eq!(causes[0]["slot"], 2);
-    let error = causes[0]["error"].as_str().unwrap();
-    assert!(error.starts_with("flat_v9 episodes require"), "{error}");
+}
+
+/// The check of slot 0's finished game panics. Its worker is held when the rows
+/// are dropped next, so the game has to be marked before that.
+#[test]
+fn no_game_starts_after_a_panic_in_the_check() {
+    let games = Games::flat_v9("m3-check", 2_026_122_530, 4);
+    let error = no_game_starts_after(&games, [0, 2], |moment| {
+        assert!(moment != Moment::Check(0), "a made-up panic");
+        moment == Moment::Rows(0)
+    });
+    assert!(error.contains("a made-up panic"), "{error}");
+    let expected = ["failed", "completed", "cancelled", "not_started"];
+    assert_eq!(games.outcomes(), expected);
 }
 
 /// What the batch knows when the worker comes back from slot 0's last game is
