@@ -835,7 +835,8 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
 }
 
 /// What both players see after a step: the stack from the bottom up, each
-/// life total, and the names on each battlefield and in each graveyard.
+/// life total, the names on each battlefield, in each graveyard and in exile,
+/// the monarch, and who has the initiative.
 fn public_outcome(state: &GameState) -> Vec<Vec<String>> {
     let names = |ids: &[ObjectId]| -> Vec<String> {
         ids.iter()
@@ -853,19 +854,30 @@ fn public_outcome(state: &GameState) -> Vec<Vec<String>> {
             seen.push(cards);
         }
     }
+    let mut exile = names(&state.exile);
+    exile.sort_unstable();
+    seen.push(exile);
+    let designations = [state.monarch, state.initiative];
+    seen.push(designations.map(|player| format!("{player:?}")).to_vec());
     seen
 }
 
-/// [`public_outcome`], and after `Aim` also the size of each library. Those
-/// games stop where the player always has a land to play. Elsewhere a pass can
-/// be forced or not with the hidden cards, and a game may already draw again.
-fn outcome_after(next: Next, state: &GameState) -> Vec<Vec<String>> {
-    let mut seen = public_outcome(state);
-    if matches!(next, Next::Aim(..)) {
-        let cards = state.players.iter().map(|player| player.library.len());
-        seen.push(cards.map(|count| count.to_string()).collect());
+/// Both games have the same [`public_outcome`] after `next`. If they stopped in
+/// the same step of the same turn, each hand and library has the same size too.
+/// A pass can be forced or not with the hidden cards, so elsewhere one game may
+/// be further on and have drawn for a later turn. After `Aim` that can't be: the
+/// player always has a land to play there.
+fn assert_same_outcome(next: Next, game: &GameState, original: &GameState, at: &str) {
+    assert_eq!(public_outcome(game), public_outcome(original), "{at}");
+    let stop = |state: &GameState| (turns_begun(state), state.step);
+    if matches!(next, Next::Aim(..)) || stop(game) == stop(original) {
+        let counts = |state: &GameState| {
+            let players = state.players.iter();
+            let counts = players.map(|player| [player.hand.len(), player.library.len()]);
+            counts.collect::<Vec<_>>()
+        };
+        assert_eq!(counts(game), counts(original), "{at}: hands and libraries");
     }
-    seen
 }
 
 fn change_retarget(state: &mut GameState) {
@@ -928,7 +940,6 @@ pub(super) fn check_exports(
     let mut original =
         FastActorSessionV1::import_infoset_with_surface_v1(&template, native.clone(), 0, None);
     play(&mut original, next, label);
-    let expected = outcome_after(next, original.game_state());
     #[cfg(feature = "eternal-fixtures")]
     let mut renumbered = [false; 2];
     for (mode, export) in EXPORT_MODES {
@@ -945,7 +956,7 @@ pub(super) fn check_exports(
             let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
             let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
             play(&mut imported, next, &at);
-            assert_eq!(outcome_after(next, imported.game_state()), expected, "{at}");
+            assert_same_outcome(next, imported.game_state(), original.game_state(), &at);
             if matches!(next, Next::Retarget | Next::Target) {
                 let mut altered = native.clone();
                 change_retarget(&mut altered);
@@ -1006,12 +1017,9 @@ pub(super) fn check_exports(
                     let mut session = FastActorSessionV1::import_infoset_with_surface_v1(
                         &template, rebuilt, 0, None,
                     );
-                    play(&mut session, next, &format!("{at}, B21 {seed}"));
-                    assert_eq!(
-                        outcome_after(next, session.game_state()),
-                        expected,
-                        "{at}, B21 {seed}"
-                    );
+                    let at = format!("{at}, B21 {seed}");
+                    play(&mut session, next, &at);
+                    assert_same_outcome(next, session.game_state(), original.game_state(), &at);
                 }
             }
         }
@@ -1690,11 +1698,8 @@ mod departed {
                 let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
                 let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
                 play(&mut imported, Next::Priority, &at);
-                assert_eq!(
-                    public_outcome(imported.game_state()),
-                    public_outcome(original.game_state()),
-                    "{at}"
-                );
+                let [game, original] = [&imported, &original].map(|played| played.game_state());
+                assert_same_outcome(Next::Priority, game, original, &at);
             }
         }
     }
@@ -2947,6 +2952,7 @@ mod row_hashes {
     const DENIAL: &str = "Arcane Denial";
     const STANDSTILL: &str = "Standstill";
     const ORNAMENT: &str = "Bonder's Ornament";
+    const METAMORPH: &str = "Phyrexian Metamorph";
     const BOLT: &str = "Lightning Bolt";
     const INCINERATE: &str = "Incinerate";
     /// Returns an instant or sorcery card from the graveyard to the hand.
@@ -3025,6 +3031,10 @@ mod row_hashes {
             let action = match advance_until_decision(state) {
                 Decision::CastSpellOrPass { .. } => break,
                 Decision::ChooseCastMode { .. } => Action::ChooseCastMode(engine::CastMode::Normal),
+                // Only Vision Charm has modes here: the third one.
+                Decision::ChooseSpellMode { mode_count, .. } => {
+                    Action::ChooseSpellMode(mode_count - 1)
+                }
                 Decision::ChooseTargets { .. } if target.is_some() => {
                     Action::ChooseTarget(target.take().unwrap())
                 }
@@ -3228,15 +3238,13 @@ mod row_hashes {
         (vec![waits, again], lists)
     }
 
-    /// Phyrexian Metamorph is a copy of the Ornament. The opponent destroys it
-    /// while its ability waits.
-    fn metamorph_shots(me: PlayerId, _: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
-        const METAMORPH: &str = "Phyrexian Metamorph";
+    /// Phyrexian Metamorph is a copy of the Ornament, and its ability waits. The
+    /// first Ornament is still there.
+    fn copied_ornament(me: PlayerId, theirs: &[&str]) -> (GameState, [Vec<u16>; 2], ObjectId) {
         let mine = [
             ORNAMENT, METAMORPH, "Island", "Mountain", "Island", "Mountain", "Island",
         ];
-        let theirs = ["Disenchant", BOLT, "Island", "Island", "Mountain"];
-        let (mut state, lists) = game(me, &mine, &theirs);
+        let (mut state, lists) = game(me, &mine, theirs);
         let three = [(ManaColor::C, 3)];
         cast(&mut state, me, (ORNAMENT, 0), &three, None);
         settle(&mut state);
@@ -3246,6 +3254,13 @@ mod row_hashes {
         let ornament = card_id_by_name(ORNAMENT).unwrap();
         assert_eq!(state.objects.get(metamorph).card_def, ornament);
         activate(&mut state, me, metamorph);
+        (state, lists, metamorph)
+    }
+
+    /// The opponent destroys the copied Ornament while its ability waits.
+    fn metamorph_shots(me: PlayerId, _: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
+        let theirs = ["Disenchant", BOLT, "Island", "Island", "Mountain"];
+        let (mut state, lists, metamorph) = copied_ornament(me, &theirs);
         let stays = shot("the copy stays", &state, me, Next::Through(None));
         pass(&mut state, 1);
         let mana = [(ManaColor::W, 1), (ManaColor::C, 1)];
@@ -3261,6 +3276,113 @@ mod row_hashes {
         let mut again = shot("again", &state, me, Next::Through(Some(ORNAMENT)));
         again.3 = Other::Same;
         (vec![stays, left, again], lists)
+    }
+
+    /// The game after the stack has resolved. `me` has drawn `drawn` cards, and
+    /// the opponent none.
+    fn settle_drawing(state: &GameState, me: PlayerId, drawn: usize) -> GameState {
+        let mut after = state.clone();
+        settle(&mut after);
+        let cards = |state: &GameState| {
+            [me, me.opponent()].map(|player| state.players[player.index()].library.len())
+        };
+        let [mine, theirs] = cards(state);
+        assert_eq!(cards(&after), [mine - drawn, theirs]);
+        after
+    }
+
+    /// The copied Ornament phases out while its ability waits. Then the
+    /// opponent counters the ability, so nobody draws.
+    fn phased_shots(me: PlayerId, _: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
+        let theirs = ["Vision Charm", "Stifle", BOLT, "Island", "Mountain"];
+        let (mut state, lists, metamorph) = copied_ornament(me, &theirs);
+        let opponent = me.opponent();
+        let ability = Target::StackItem(state.stack[0].v4.stack_item_id);
+        let blue = [(ManaColor::U, 1)];
+        pass(&mut state, 1);
+        let aim = Some(Target::Object(metamorph));
+        cast(&mut state, opponent, ("Vision Charm", 0), &blue, aim);
+        pass(&mut state, 2);
+        assert!(crate::state::object_is_phased_out(&state, metamorph));
+        pass(&mut state, 1);
+        cast(&mut state, opponent, ("Stifle", 0), &blue, Some(ability));
+        assert_eq!(state.stack.len(), 2);
+        let after = settle_drawing(&state, me, 0);
+        assert!(crate::state::object_is_phased_out(&after, metamorph));
+        let countered = shot("phased out", &state, me, Next::Through(None));
+        (vec![countered], lists)
+    }
+
+    /// The copied Ornament is a creature through Karn, and Agatha's Soul
+    /// Cauldron lends it the ability of Curie. While its own ability waits, it
+    /// becomes a copy of a Myr Enforcer with that. Then the opponent destroys
+    /// it, and `me` draws for the first Ornament.
+    fn covered_shots(me: PlayerId, _: usize) -> (Vec<Shot>, [Vec<u16>; 2]) {
+        use super::copied_permanent::{self as copies, deal, pass_turns, play_copy, put};
+        const ENFORCER: &str = "Myr Enforcer";
+        let mine = [
+            ORNAMENT,
+            METAMORPH,
+            "Karn, the Great Creator",
+            "Agatha's Soul Cauldron",
+            "Curie, Emergent Intelligence",
+            ENFORCER,
+        ];
+        let (mut state, lists) = deal(me, &mine, &["Disenchant", BOLT]);
+        let in_hand =
+            |state: &GameState, name| hand_card(state, me, card_id_by_name(name).unwrap());
+        let [ornament, metamorph, karn, cauldron, curie] =
+            [mine[0], mine[1], mine[2], mine[3], mine[4]].map(|name| in_hand(&state, name));
+        copies::cast(&mut state, me, ornament, &[(ManaColor::C, 3)], &[]);
+        play_copy(&mut state, me, metamorph, ornament);
+        // A creature can't pay {T} in the turn it came.
+        pass_turns(&mut state, 2, &[]);
+        copies::cast(&mut state, me, karn, &[(ManaColor::C, 4)], &[]);
+        copies::activate(&mut state, me, karn, &[], &[metamorph]);
+        let enforcer = in_hand(&state, ENFORCER);
+        for (card, zone) in [
+            (curie, Zone::Graveyard),
+            (cauldron, Zone::Battlefield),
+            (enforcer, Zone::Battlefield),
+        ] {
+            put(&mut state, card, zone);
+        }
+        copies::activate(&mut state, me, cauldron, &[], &[curie, metamorph]);
+        assert_eq!(state.objects.get(metamorph).counters.plus1_plus1, 1);
+        activate(&mut state, me, metamorph);
+        float(&mut state, me, &BLUE_AND_ONE);
+        let abilities = match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass {
+                activatable_abilities,
+                ..
+            } => activatable_abilities,
+            other => panic!("{other:?}"),
+        };
+        // The lent ability comes after the Ornament's own.
+        let its = abilities.iter().filter(|ability| ability.0 == metamorph);
+        let lent = its.map(|ability| ability.1).max().unwrap();
+        act(&mut state, Action::ActivateAbility(metamorph, lent)).unwrap();
+        let cost = advance_until_decision(&mut state);
+        assert!(
+            matches!(cost, Decision::ChooseCostTargets { .. }),
+            "{cost:?}"
+        );
+        act(&mut state, Action::ChooseCostTarget(enforcer)).unwrap();
+        advance_until_decision(&mut state);
+        assert_eq!(state.objects.get(enforcer).zone, Zone::Exile);
+        pass(&mut state, 2);
+        let shown = state.objects.get(metamorph).card_def;
+        assert_eq!(shown, card_id_by_name(ENFORCER).unwrap());
+        assert_eq!(state.stack.len(), 1);
+        pass(&mut state, 1);
+        let mana = [(ManaColor::W, 1), (ManaColor::C, 1)];
+        let aim = Some(Target::Object(metamorph));
+        cast(&mut state, me.opponent(), ("Disenchant", 0), &mana, aim);
+        assert_eq!(state.stack.len(), 2);
+        let after = settle_drawing(&state, me, 1);
+        assert_eq!(after.objects.get(metamorph).zone, Zone::Graveyard);
+        let covered = shot("covered", &state, me, Next::Through(None));
+        (vec![covered], lists)
     }
 
     /// The Ornament is destroyed or returned while its ability waits.
@@ -4254,6 +4376,18 @@ mod row_hashes {
     }
 
     #[test]
+    fn issue1691_a_copied_ornament_that_phased_out_exports_and_resumes() {
+        check_shots(phased_shots, 0);
+        check_numbers(phased_shots, 0);
+    }
+
+    #[test]
+    fn issue1691_a_copied_ornament_under_another_copy_exports_and_resumes() {
+        check_shots(covered_shots, 0);
+        check_numbers(covered_shots, 0);
+    }
+
+    #[test]
     fn issue1691_a_stolen_knowledge_exports_and_resumes() {
         check_shots(changed_shots, 0);
     }
@@ -4961,7 +5095,7 @@ mod copied_permanent {
     /// Each player holds the first five cards of their list, and basic lands
     /// fill both lists up. `me` starts. With Absorbing Man the opponent does,
     /// because he has to enter before a main phase of `me` begins.
-    fn deal(me: PlayerId, mine: &[&str], theirs: &[&str]) -> (GameState, [Vec<u16>; 2]) {
+    pub(super) fn deal(me: PlayerId, mine: &[&str], theirs: &[&str]) -> (GameState, [Vec<u16>; 2]) {
         fn fill<'a>(names: &[&'a str], land: &'a str) -> Vec<&'a str> {
             let mut names = names.to_vec();
             names.resize(12, land);
@@ -4977,7 +5111,7 @@ mod copied_permanent {
         (copy_game_starting(&lists, &draws, starting), lists)
     }
 
-    fn put(state: &mut GameState, object: ObjectId, zone: Zone) {
+    pub(super) fn put(state: &mut GameState, object: ObjectId, zone: Zone) {
         propose_and_commit(state, ProposedEvent::zone_change(object, zone));
         assert_eq!(state.objects.get(object).zone, zone);
     }
@@ -5153,14 +5287,14 @@ mod copied_permanent {
     }
 
     /// Plays on to the main phase `turns` turns later.
-    fn pass_turns(state: &mut GameState, turns: u32, picks: &[ObjectId]) {
+    pub(super) fn pass_turns(state: &mut GameState, turns: u32, picks: &[ObjectId]) {
         let goal = turns_begun(state) + turns;
         reply_until(state, picks, |state| {
             turns_begun(state) >= goal && state.step == Step::Main1 && state.stack.is_empty()
         });
     }
 
-    fn cast(
+    pub(super) fn cast(
         state: &mut GameState,
         me: PlayerId,
         spell: ObjectId,
@@ -5173,7 +5307,7 @@ mod copied_permanent {
     }
 
     /// Uses the first ability of `source`.
-    fn activate(
+    pub(super) fn activate(
         state: &mut GameState,
         me: PlayerId,
         source: ObjectId,
@@ -5186,7 +5320,7 @@ mod copied_permanent {
     }
 
     /// `me` plays `card` from their hand, and it becomes a copy of `donor`.
-    fn play_copy(state: &mut GameState, me: PlayerId, card: ObjectId, donor: ObjectId) {
+    pub(super) fn play_copy(state: &mut GameState, me: PlayerId, card: ObjectId, donor: ObjectId) {
         match shown(state, card) {
             "Thespian's Stage" => {
                 act(state, Action::PlayLand(card)).unwrap();
@@ -5626,11 +5760,8 @@ mod copied_permanent {
                 let payload = PayloadV1::new(&out, &template, viewer, 0).expect("fresh surface");
                 let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
                 play(&mut imported, Next::Settle, &at);
-                assert_eq!(
-                    public_outcome(imported.game_state()),
-                    public_outcome(original.game_state()),
-                    "{at}"
-                );
+                let [game, original] = [&imported, &original].map(|played| played.game_state());
+                assert_same_outcome(Next::Settle, game, original, &at);
             }
         }
     }
