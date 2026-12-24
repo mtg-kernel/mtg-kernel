@@ -376,7 +376,7 @@ fn incubator_from_sunfall(state: &mut GameState) -> ObjectId {
 }
 
 #[test]
-fn chariot_copy_stops_at_creation_and_at_the_copied_face() {
+fn chariot_copy_stops_at_creation_with_the_copied_face() {
     for (token, doubled, transformed) in [
         ("Green Cat Token", false, false),
         ("Green Cat Token", true, false),
@@ -484,13 +484,12 @@ fn chariot_copy_stops_at_creation_and_at_the_copied_face() {
             state.stack.last().unwrap().targets,
             [Target::Object(original)]
         );
-        let (fits, crossed) = boundary(&state, source, resolve_top_of_stack, |e| {
-            if transformed {
-                matches!(e, CommittedEvent::Transformed { object, face_index: 1 } if *object != original)
-            } else {
-                matches!(e, CommittedEvent::CreateToken { token_def, .. } if *token_def == def)
-            }
-        });
+        let (fits, crossed) = boundary(
+            &state,
+            source,
+            resolve_top_of_stack,
+            |e| matches!(e, CommittedEvent::CreateToken { token_def, .. } if *token_def == def),
+        );
         assert!(fits.stack.is_empty());
         assert!(crossed.stack.is_empty());
         let copies = |s: &GameState| {
@@ -504,25 +503,14 @@ fn chariot_copy_stops_at_creation_and_at_the_copied_face() {
         assert_eq!(copies(&fits) - initial, if doubled { 2 } else { 1 });
         assert_eq!(copies(&crossed) - initial, 1);
         if transformed {
-            assert!(
-                fits.eternal_v1
-                    .unwrap()
-                    .c3c
-                    .staff_tokens
-                    .last()
-                    .unwrap()
-                    .creature
-            );
-            assert!(
-                !crossed
-                    .eternal_v1
-                    .unwrap()
-                    .c3c
-                    .staff_tokens
-                    .last()
-                    .unwrap()
-                    .creature
-            );
+            // The back face is part of the creation, so it is there at once.
+            for state in [fits, crossed] {
+                let copy = *state.players[0].battlefield.last().unwrap();
+                assert_ne!(copy, original);
+                assert_eq!(state.objects.get(copy).v4.face_index, 1);
+                let staffs = state.eternal_v1.unwrap().c3c.staff_tokens;
+                assert!(staffs.last().unwrap().creature);
+            }
         }
     }
 }

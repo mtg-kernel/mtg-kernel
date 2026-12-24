@@ -2366,12 +2366,15 @@ pub(crate) fn stack_spell_back_face(
 // ---- Cavern of Souls -------------------------------------------------------------
 
 /// Cavern, Secluded Courtyard and Shared Triumph offer the distinct creature
-/// types on the chooser's own castable faces, in stable subtype order.
+/// types on the chooser's own castable faces, in stable subtype order. A card
+/// that is a copy of something else still counts as itself.
 pub fn cavern_type_options(state: &GameState, player: PlayerId) -> Vec<Subtype> {
-    cavern_types_for_cards(state.objects.iter().filter_map(|(_, object)| {
-        (object.owner == player && !object.v4.is_token && object.spell_copy_origin.is_none())
-            .then_some(object.card_def)
-    }))
+    let own = state.objects.iter().filter(|(_, object)| {
+        object.owner == player && !object.v4.is_token && object.spell_copy_origin.is_none()
+    });
+    cavern_types_for_cards(
+        own.map(|(id, _)| crate::standard_cards_v1::printing_beneath_copies(state, id)),
+    )
 }
 
 /// The sealed actor supplies authenticated mainboard IDs here. It never

@@ -137,8 +137,8 @@ pub struct StaffTokenV1 {
     pub token: ObjectId,
     pub controller: PlayerId,
     pub staffs: Vec<AbilitySourceContractV4>,
-    /// Whether the token was a creature as it was created (with the face a
-    /// copy enters with, `token_face_initialized`).
+    /// Whether the token was a creature as it was created, with the face a
+    /// copy enters with.
     pub creature: bool,
 }
 
@@ -394,11 +394,8 @@ pub(crate) fn note_discard(state: &mut GameState, card: ObjectId) {
 /// and one that arrives later does not. Whether the token is a creature is
 /// recorded now too, as it was created, and never read again later: a token
 /// that becomes a creature afterwards, or stops being one (a copied back face
-/// lost in a zone change), keeps its creation status. The one creator that
-/// gives a token its entry face after committing it, the plain branch of
-/// `standard_cards_v1::create_token_copy_without_banner_owner` (a copy of a
-/// transformed permanent enters with its back face up, 707.8a), settles the
-/// status through `token_face_initialized`.
+/// lost in a zone change), keeps its creation status. A copy of a transformed
+/// permanent is created with its back face up (707.8a).
 pub(crate) fn note_token_created(state: &mut GameState, token: ObjectId, controller: PlayerId) {
     let staffs = sources_controlled_by(state, STAFF_OF_THE_STORYTELLER, controller);
     if staffs.is_empty() {
@@ -411,25 +408,6 @@ pub(crate) fn note_token_created(state: &mut GameState, token: ObjectId, control
         staffs,
         creature,
     });
-}
-
-/// Staff of the Storyteller: a token copy just took the face it enters with
-/// (part of its creation, 707.8a), so its noted creature status is read
-/// again from that face.
-pub(crate) fn token_face_initialized(state: &mut GameState, token: ObjectId) {
-    let Some(eternal) = state.eternal_v1.as_ref() else {
-        return;
-    };
-    let Some(index) = eternal
-        .c3c
-        .staff_tokens
-        .iter()
-        .rposition(|note| note.token == token)
-    else {
-        return;
-    };
-    let creature = creature_token(state, token, state.objects.get(token).card_def);
-    c3c_state(state).staff_tokens[index].creature = creature;
 }
 
 /// The ability sources of the active permanents named `name` that `player`

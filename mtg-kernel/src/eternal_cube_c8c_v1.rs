@@ -63,6 +63,7 @@ use crate::card_def::{
     card_id_by_name, mana_colors_mask, CardDef, CardType, DynamicValueDef, Keywords, Subtype,
     Supertype, TargetSpec, CARD_DEFS,
 };
+use crate::copy_order_v1::CopyKindV1;
 use crate::effect::{
     EffectContinuation, EffectObjectBinding, EffectOp, ExecCtx, ObjectRef, PlayerRef,
 };
@@ -122,7 +123,7 @@ pub struct LibrarianSearchTriggerV1 {
 
 /// Active Absorbing Man copy record, reverting at the start of `until_turn_of`'s
 /// next turn or when `host` leaves the battlefield.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct AbsorbingCopyV1 {
     pub host: ObjectLinkV4,
@@ -135,6 +136,35 @@ pub struct AbsorbingCopyV1 {
     pub orig_ward_generic: u16,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub added_artifact: bool,
+    /// The copied permanent was prototyped, so he has its prototype mana value
+    /// and color (718.3b-c).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copied_prototype: bool,
+    /// The copied permanent had the haste of Reflection of Kiki-Jiki's token.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub copied_haste: bool,
+}
+
+/// `copied_prototype` and `copied_haste` count only when they are set, so every
+/// other copy keeps its state hash.
+impl std::hash::Hash for AbsorbingCopyV1 {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        self.host.hash(state);
+        self.until_turn_of.hash(state);
+        self.orig_card_def.hash(state);
+        self.orig_name.hash(state);
+        self.orig_color_mask.hash(state);
+        self.orig_subtype_ids.hash(state);
+        self.orig_face_index.hash(state);
+        self.orig_ward_generic.hash(state);
+        self.added_artifact.hash(state);
+        if self.copied_prototype {
+            b"copied-prototype/v1".hash(state);
+        }
+        if self.copied_haste {
+            b"copied-haste/v1".hash(state);
+        }
+    }
 }
 
 /// Per-game state owned by wave C8c, kept inside
@@ -988,11 +1018,14 @@ fn absorbing_copy_index(state: &GameState, object: ObjectId) -> Option<usize> {
 }
 
 /// Whether `object` is currently on the battlefield under Absorbing Man's
-/// copy effect (not overwritten by a newer temporary Saheeli copy).
+/// copy effect and no newer copy covers it.
 pub(crate) fn is_absorbing_copy(state: &GameState, object: ObjectId) -> bool {
     cfg!(feature = "eternal-fixtures")
         && absorbing_copy_index(state, object).is_some()
-        && !crate::eternal_cube_c8b_v1::has_saheeli_copy(state, object)
+        && match crate::copy_order_v1::top(state, object) {
+            Some(top) => top == CopyKindV1::AbsorbingMan,
+            None => !crate::eternal_cube_c8b_v1::has_saheeli_copy(state, object),
+        }
 }
 
 /// Whether `object` is an Absorbing Man copy that inherited a Layer 1 added
@@ -1006,6 +1039,21 @@ pub(crate) fn absorbing_copy_adds_artifact(state: &GameState, object: ObjectId) 
         return false;
     };
     read_state(state).is_some_and(|c8c| c8c.absorbing_copies[index].added_artifact)
+}
+
+/// Whether `object` is an Absorbing Man copy of a prototyped permanent.
+pub(crate) fn absorbing_copy_is_prototyped(state: &GameState, object: ObjectId) -> bool {
+    absorbing_copy_index(state, object).is_some_and(|index| {
+        read_state(state).is_some_and(|c8c| c8c.absorbing_copies[index].copied_prototype)
+    }) && is_absorbing_copy(state, object)
+}
+
+/// Whether `object` is an Absorbing Man copy that copied the haste of
+/// Reflection of Kiki-Jiki's token.
+pub(crate) fn absorbing_copy_has_haste(state: &GameState, object: ObjectId) -> bool {
+    absorbing_copy_index(state, object).is_some_and(|index| {
+        read_state(state).is_some_and(|c8c| c8c.absorbing_copies[index].copied_haste)
+    }) && is_absorbing_copy(state, object)
 }
 
 /// Alias used by `event.rs` departure handling.
@@ -1060,9 +1108,12 @@ fn become_absorbing_copy(
     let copied_def = target_live.card_def;
     let copied_face = target_live.v4.face_index;
     let copied_card = &CARD_DEFS[usize::from(copied_def)];
-    let copied_color_mask = mana_colors_mask(copied_card.colors_for_face(copied_face));
+    let copied_prototype = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, target);
+    let copied_haste = crate::copy_entry_v1::copiable_haste(state, target);
+    let copied_color_mask = crate::eternal_pauper_pf2c_v1::prototype_color_mask(state, target)
+        .unwrap_or_else(|| mana_colors_mask(copied_card.colors_for_face(copied_face)));
     let copied_adds_artifact = crate::eternal_cube_c8b_v1::adds_artifact(state, target)
-        || crate::eternal_vintage_v1::active_copy(state, target)
+        || crate::eternal_vintage_v1::adds_artifact(state, target)
         || absorbing_copy_adds_artifact(state, target);
     let mut copied_subtypes: Vec<u16> = copied_card
         .subtypes_for_face(copied_face)
@@ -1088,11 +1139,14 @@ fn become_absorbing_copy(
     let target_link = live_link(state, target);
     let link = live_link(state, host);
     let own_def = state.objects.get(host).card_def;
-    let existing = absorbing_copy_index(state, host);
+    let kept = crate::copy_order_v1::start(state, link, CopyKindV1::AbsorbingMan);
+    let existing = absorbing_copy_index(state, host).filter(|_| kept);
     if let Some(index) = existing {
         let entry = &mut c8c_state(state).absorbing_copies[index];
         entry.until_turn_of = until_turn_of;
         entry.added_artifact = copied_adds_artifact;
+        entry.copied_prototype = copied_prototype;
+        entry.copied_haste = copied_haste;
     } else {
         let live = state.objects.get_mut(host);
         let record = AbsorbingCopyV1 {
@@ -1105,6 +1159,8 @@ fn become_absorbing_copy(
             orig_face_index: live.v4.face_index,
             orig_ward_generic: live.v4.ward_generic,
             added_artifact: copied_adds_artifact,
+            copied_prototype,
+            copied_haste,
         };
         c8c_state(state).absorbing_copies.push(record);
     }
@@ -1136,14 +1192,9 @@ fn become_absorbing_copy(
 }
 
 fn restore_absorbing_copy(state: &mut GameState, record: AbsorbingCopyV1) {
-    if state
-        .objects
-        .try_get(record.host.object)
-        .is_none_or(|live| {
-            live.zone != Zone::Battlefield
-                || live.zone_change_count != record.host.zone_change_count
-        })
-    {
+    // His copy also ends while he is phased out (702.26e): he phases in as
+    // himself.
+    if !crate::state::battlefield_incarnation_holds(state, record.host) {
         return;
     }
     let live = state.objects.get_mut(record.host.object);
@@ -1182,6 +1233,15 @@ pub(crate) fn begin_turn(state: &mut GameState, player: PlayerId) {
         return;
     }
     if !c8c.absorbing_copies.is_empty() {
+        let hosts: Vec<ObjectLinkV4> = c8c
+            .absorbing_copies
+            .iter()
+            .filter(|copy| copy.until_turn_of == player)
+            .map(|copy| copy.host)
+            .collect();
+        for host in hosts {
+            crate::copy_order_v1::end(state, host, CopyKindV1::AbsorbingMan);
+        }
         let expiring: Vec<AbsorbingCopyV1> = {
             let copies = &mut c8c_state(state).absorbing_copies;
             let mut out = Vec::new();
