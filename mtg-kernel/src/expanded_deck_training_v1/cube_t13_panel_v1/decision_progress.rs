@@ -445,7 +445,7 @@ mod tests {
         let busy = worker.history.lock().unwrap();
         let (answer, answered) = mpsc::channel();
         let live = std::thread::scope(|scope| {
-            scope.spawn(|| answer.send(worker.live(5)));
+            scope.spawn(|| answer.send(worker.live(5)).unwrap());
             let live = answered.recv_timeout(Duration::from_secs(120));
             drop(busy);
             live
