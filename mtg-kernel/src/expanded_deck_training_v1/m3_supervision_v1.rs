@@ -265,16 +265,27 @@ type Hold = Arc<dyn Fn(Moment<'_>) + Send + Sync>;
 #[cfg(test)]
 #[derive(Default)]
 struct TestControls {
-    now: Mutex<Option<Instant>>,
+    /// What the judge's clock shows, and when a test has set it.
+    now: Mutex<Option<(Instant, Instant)>>,
     exit: Mutex<Option<i32>>,
     hold: Mutex<Option<Hold>>,
+}
+
+#[cfg(test)]
+impl TestControls {
+    /// The judge's clock stands at `now` for ten minutes, which is longer than
+    /// a test waits. After that it goes on, so a judge that still waits comes
+    /// to the end of its 30 s, and a test that has failed can end.
+    fn set_clock(&self, now: Instant) {
+        *lock(&self.now) = Some((now, Instant::now()));
+    }
 }
 
 impl Start {
     fn now(&self) -> Instant {
         #[cfg(test)]
-        if let Some(now) = *lock(&self.test.now) {
-            return now;
+        if let Some((now, set)) = *lock(&self.test.now) {
+            return now + set.elapsed().saturating_sub(Duration::from_secs(600));
         }
         Instant::now()
     }
@@ -796,19 +807,19 @@ impl SupervisionV1 {
         })
     }
 
-    /// The judge's clock stands at `now` from here on, and it looks once. The
-    /// exit code if it ended the process.
+    /// Sets the judge's clock to `now`, and it looks once. The exit code if it
+    /// ended the process.
     pub(crate) fn look_for_test_v1(&self, now: Instant) -> Option<i32> {
         let batch = lock(&self.current).batch.clone()?;
         let mut state = lock(&batch.state);
-        *lock(&self.start.test.now) = Some(now);
+        self.start.test.set_clock(now);
         let ended = batch.look_and_decide(&mut state);
         self.exit_code_for_test_v1().filter(|_| ended)
     }
 
-    /// The judge's clock stands still from now on, `ahead` of the real one.
+    /// Sets the judge's clock `ahead` of the real one.
     pub(crate) fn set_clock_for_test_v1(&self, ahead: Duration) {
-        *lock(&self.start.test.now) = Some(Instant::now() + ahead);
+        self.start.test.set_clock(Instant::now() + ahead);
     }
 }
 
@@ -1032,7 +1043,13 @@ impl Batch {
         lock(&self.state).asked_at = Some(self.start.now());
         let name = format!("permit-{}.json", self.update);
         let path = self.start.folder.join(&name);
+        #[cfg(test)]
+        let asked = Instant::now();
         let answer = loop {
+            // No test waits this long. One that has failed before it answers
+            // would never end otherwise.
+            #[cfg(test)]
+            assert!(asked.elapsed().as_secs() < 300, "nobody answers");
             match read_input(&path) {
                 Ok(None) => std::thread::sleep(PERMISSION_INTERVAL),
                 Ok(Some(input)) => break self.read_permission(&input),
@@ -2029,5 +2046,7 @@ impl Slot {
     }
 }
 
+#[cfg(test)]
+pub(super) mod test_waits;
 #[cfg(test)]
 mod tests;

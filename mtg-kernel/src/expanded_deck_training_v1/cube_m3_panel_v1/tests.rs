@@ -5,7 +5,10 @@
 use super::super::cube_d9_collector_v1::D9_EXPORT_SCHEMA_V1;
 use super::super::cube_m3_dev_panel_v1::checkpoint;
 use super::super::encoder_refusal_voids_v1::inject_panic_for_test_v1;
-use super::super::m3_supervision_v1::Moment;
+use super::super::m3_supervision_v1::{
+    test_waits::{wait_until, Gate, Meeting, HOLD, PATIENCE},
+    Moment,
+};
 use super::super::{
     episode_session_for_test_v1, inject_refusal_for_test_v1,
     validate_trajectory_with_play_seeds_v1, CollectionSamplerV1, WideCategoricalScratchV1,
@@ -21,7 +24,6 @@ use crate::test_temp_dir_v1::TempTestDir;
 use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{mpsc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
 const PANEL: &str = "made-up-check";
@@ -931,15 +933,6 @@ fn a_failed_game_ends_the_read_and_stays_on_file() {
     }
 }
 
-/// Waits for something that another thread does soon.
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let started = Instant::now();
-    while !done() {
-        assert!(started.elapsed() < Duration::from_secs(120), "{what}");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
 /// Slot 0 stands before its third decision until slot 1 has failed. It then
 /// ends there, and that is no result.
 #[test]
@@ -949,16 +942,14 @@ fn a_failed_game_cancels_the_others() {
     inject_refusal_for_test_v1(seed, 1, UnsupportedVisibleObservation);
     let fatal = table.folder.join("fatal-5-1.json");
     let asked = [AtomicUsize::new(0), AtomicUsize::new(0)];
-    let together = Barrier::new(2);
+    let together = Meeting::new(HOLD);
     table.supervision.pause_for_test_v1(move |slot| {
         match (slot, asked[slot].fetch_add(1, Ordering::SeqCst)) {
             (0, 2) => {
                 together.wait();
                 wait_until("slot 1 fails", || fatal.exists());
             }
-            (1, 0) => {
-                together.wait();
-            }
+            (1, 0) => together.wait(),
             _ => {}
         }
     });
@@ -986,14 +977,11 @@ fn a_gap_keeps_the_results_that_are_on_file() {
         ("gap-counted", Moment::Counted(1), 4),
     ] {
         let mut table = Table::new(run, 2);
-        let (reached, held) = mpsc::channel();
-        let (release, released) = mpsc::channel::<()>();
-        let released = Mutex::new(released);
+        let (gate, held, release) = Gate::new(HOLD);
         let times = AtomicUsize::new(0);
         table.supervision.hold_for_test_v1(move |moment| {
             if moment == stop && times.fetch_add(1, Ordering::SeqCst) == 3 {
-                let _ = reached.send(BEFORE_ADVANCE.get());
-                let _ = released.lock().unwrap().recv();
+                gate.wait(BEFORE_ADVANCE.get());
             }
         });
         let folder = table.folder.clone();
@@ -1009,7 +997,7 @@ fn a_gap_keeps_the_results_that_are_on_file() {
             scope.spawn(move || {
                 // Dropped at the end, also after a failed check.
                 let _release = release;
-                let counted = held.recv_timeout(Duration::from_secs(120)).unwrap();
+                let counted = held.recv_timeout(PATIENCE).unwrap();
                 // The count comes before the way to the next decision.
                 assert_eq!(counted, stop == Moment::Counted(1));
                 wait_until("the other games end", || {
@@ -1065,20 +1053,17 @@ fn the_drivers_limit_ends_the_clock_of_its_game() {
         ..
     } = &mut table;
     let supervision = &*supervision;
-    let (reached, held) = mpsc::channel();
-    let (release, released) = mpsc::channel::<()>();
-    let released = Mutex::new(released);
+    let (gate, held, release) = Gate::new(HOLD);
     supervision.hold_for_test_v1(move |moment| {
         if moment == Moment::Returned(0) {
-            let _ = reached.send(());
-            let _ = released.lock().unwrap().recv();
+            gate.wait(());
         }
     });
     std::thread::scope(|scope| {
         scope.spawn(move || {
             // Dropped at the end, also after a failed check.
             let _release = release;
-            held.recv_timeout(Duration::from_secs(120)).unwrap();
+            held.recv_timeout(PATIENCE).unwrap();
             let late = Instant::now() + Duration::from_secs(5_000);
             assert_eq!(supervision.look_for_test_v1(late), None);
             // The next game starts by the real clock.
@@ -1186,33 +1171,22 @@ impl Comes {
 fn stands_at(table: &mut Table, comes: Comes, moment: Moment<'static>, goes_on: bool) {
     let case = format!("{comes:?} at {moment:?}, goes on: {goes_on}");
     let playing = matches!(moment, Moment::Decision(_) | Moment::Counted(_));
-    let (reached, stands) = mpsc::channel();
-    let gates = [(); 3].map(|()| {
-        let (release, released) = mpsc::channel::<()>();
-        (release, Mutex::new(released))
-    });
-    let [(start_0, start), (go_0, go), (go_1, still)] = gates;
-    let mut go_0 = Some(go_0);
+    let (first_start, at_first_start, go) = Gate::new(HOLD);
+    let (slot_1, stands_still, release_1) = Gate::new(HOLD);
+    let (slot_0, stands, release_0) = Gate::new(HOLD);
     let times = [(); 3].map(|()| AtomicUsize::new(0));
-    // Holds the thread that gets to `moment` for the `nth` time, but not for
-    // good, because a look that stands still itself drops nothing.
-    let hold = move |gate: usize, nth, released: &Mutex<mpsc::Receiver<()>>| {
-        if times[gate].fetch_add(1, Ordering::SeqCst) == nth {
-            let _ = reached.send(gate);
-            let limit = Duration::from_secs(240);
-            let released = released.lock().unwrap().recv_timeout(limit);
-            assert_eq!(released, Err(mpsc::RecvTimeoutError::Disconnected));
-        }
-    };
+    // How often a thread has come to this place before.
+    let earlier = move |place: usize| times[place].fetch_add(1, Ordering::SeqCst);
+    let before_moment = if playing { 2 } else { 0 };
     table.supervision.hold_for_test_v1(move |now| {
-        if now == Moment::Decision(1) {
-            hold(0, 3, &still);
+        if now == Moment::Decision(1) && earlier(0) == 3 {
+            slot_1.wait(());
         }
-        if now == Moment::Start(0) {
-            hold(1, 0, &start);
+        if now == Moment::Start(0) && earlier(1) == 0 {
+            first_start.wait(());
         }
-        if now == moment {
-            hold(2, if playing { 2 } else { 0 }, &go);
+        if now == moment && earlier(2) == before_moment {
+            slot_0.wait(());
         }
     });
     let [gap, result] = &["gap-5.json", "game-5-0.json"].map(|name| table.folder.join(name));
@@ -1224,17 +1198,10 @@ fn stands_at(table: &mut Table, comes: Comes, moment: Moment<'static>, goes_on: 
     } = &mut *table;
     let (supervision, case) = (&*supervision, &case);
     let code = std::thread::scope(|scope| {
-        // It drops the three senders at its end, also after a failed check.
+        // At its end it lets all three threads go, also after a failed check.
         let looking = scope.spawn(move || {
-            let wait_for = |gates: &[usize]| {
-                let there = gates.iter().map(|_| {
-                    let patience = Duration::from_secs(120);
-                    stands.recv_timeout(patience).expect(case)
-                });
-                let there: BTreeSet<usize> = there.collect();
-                assert!(there.iter().eq(gates), "{case}: {there:?}");
-            };
-            wait_for(&[0, 1]);
+            at_first_start.recv_timeout(PATIENCE).expect(case);
+            stands_still.recv_timeout(PATIENCE).expect(case);
             if comes == Comes::BlockedGame {
                 fs::create_dir(result).unwrap();
             }
@@ -1245,18 +1212,21 @@ fn stands_at(table: &mut Table, comes: Comes, moment: Moment<'static>, goes_on: 
                 supervision.look_for_test_v1(now)
             };
             assert_eq!(look(590.0), None, "{case}");
-            drop(start_0);
-            wait_for(&[2]);
+            drop(go);
+            stands.recv_timeout(PATIENCE).expect(case);
             assert!(!gap.exists(), "{case}");
             assert_eq!(look(600.0), None, "{case}");
             assert!(gap.exists(), "{case}");
             assert_eq!(look(619.9), None, "{case}");
-            if goes_on {
-                drop(go_0.take());
+            let release_0 = if goes_on {
+                drop(release_0);
                 wait_until(case, || supervision.is_done_for_test_v1(0));
-            }
+                None
+            } else {
+                Some(release_0)
+            };
             let code = look(630.0);
-            drop((go_0, go_1));
+            drop((release_0, release_1));
             code
         });
         let played = read.play(supervision, json!("made-up"), candidate, None, 2);

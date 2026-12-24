@@ -2,6 +2,8 @@
 
 use super::*;
 use crate::card_def::card_id_by_name;
+#[cfg(feature = "eternal-fixtures")]
+use crate::expanded_deck_training_v1::m3_supervision_v1::test_waits::{wait_until, PATIENCE};
 use crate::expanded_deck_training_v1::{
     derived_retry_seed_v1, encoder_refusal_voids_v1::EncoderRefusalV1, submitted_action_v1,
     tests::deck_format_tests, CollectionEpisodeOptionsV1, ExpandedDeckListV1,
@@ -83,9 +85,10 @@ fn a_count_that_waits_for_a_reader_keeps_its_own_time() {
     let reader = handle.state();
     let released = std::thread::scope(|scope| {
         let counting = scope.spawn(|| active.after_step(0, 1));
-        while !handle.changing.load(Ordering::SeqCst) {
-            std::thread::yield_now();
-        }
+        // A failure lets the lock go too, so that the count can end.
+        wait_until("the count has its time", || {
+            handle.changing.load(Ordering::SeqCst)
+        });
         std::thread::sleep(Duration::from_millis(200));
         assert!(!counting.is_finished());
         let released = Instant::now();
@@ -110,14 +113,17 @@ fn a_look_lets_a_step_through_that_has_its_time_already() {
     let handles: Vec<_> = starts.try_iter().collect();
     std::thread::scope(|scope| {
         let looks = std::cell::Cell::new(0);
+        let started = Instant::now();
+        // A failure in here lets every lock of the look go.
         let (now, samples) = look(&handles, || {
             looks.set(looks.get() + 1);
             if looks.get() == 1 {
                 scope.spawn(|| active.after_step(0, 1));
-                while !handles[0].changing.load(Ordering::SeqCst) {
-                    std::thread::yield_now();
-                }
+                wait_until("the step has its time", || {
+                    handles[0].changing.load(Ordering::SeqCst)
+                });
             }
+            assert!(started.elapsed() < PATIENCE, "the step never gets through");
             Instant::now()
         });
         assert!(looks.get() > 1);

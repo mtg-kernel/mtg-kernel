@@ -18,6 +18,7 @@ use super::super::{
     inject_refusal_for_test_v1, set_force_non_natural_seeds_for_test_v1, CollectionSamplerV1,
     ExpandedDeckListV1, TrainingMathV1,
 };
+use super::test_waits::{lock_within, wait_until, Gate, Meeting, Release, HOLD, PATIENCE};
 use super::*;
 use crate::card_def::card_id_by_name;
 use crate::durable_publication_v1::crash_points_for_test_v1::{with_crash_point_v1, CrashPointV1};
@@ -28,14 +29,12 @@ use crate::rl_session::pauper_london_v1::counted_step_v1::BEFORE_ADVANCE;
 use crate::sideboard::DeckFormatV1::Limited40V1;
 use crate::test_temp_dir_v1::TempTestDir;
 use std::sync::atomic::AtomicUsize;
-use std::sync::{Barrier, TryLockError};
+use std::sync::TryLockError;
 
 const RUN: &str = "made-up-run";
 const START: u64 = 3;
 /// The identity of a made-up development read.
 const READ: &str = "made-up read";
-/// More than any thread of these tests needs.
-const PATIENCE: Duration = Duration::from_secs(120);
 
 /// In one step, as a launcher writes.
 fn write_json(path: &Path, document: &Value) {
@@ -81,49 +80,14 @@ fn permission(update: u64, after: &AfterV1, decision: &str) -> Value {
     })
 }
 
-/// Waits for something that another thread does soon.
-fn wait_until(what: &str, mut done: impl FnMut() -> bool) {
-    let started = Instant::now();
-    while !done() {
-        assert!(started.elapsed() < PATIENCE, "{what}");
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-/// Where threads stand still until a sender is dropped. A receiver hears that
-/// one is there. Nobody stands here for good, because a test that stands still
-/// itself drops nothing.
-struct Gate {
-    reached: mpsc::Sender<()>,
-    released: Mutex<mpsc::Receiver<()>>,
-}
-
-impl Gate {
-    fn new() -> (Self, mpsc::Receiver<()>, mpsc::Sender<()>) {
-        let (reached, held) = mpsc::channel();
-        let (release, released) = mpsc::channel();
-        let released = Mutex::new(released);
-        (Self { reached, released }, held, release)
-    }
-
-    fn wait(&self) {
-        let _ = self.reached.send(());
-        let released = lock(&self.released).recv_timeout(PATIENCE * 2);
-        assert_eq!(released, Err(mpsc::RecvTimeoutError::Disconnected));
-    }
-}
-
-/// Holds every thread that gets to `wanted` until the sender is dropped. No
+/// Holds every thread that gets to `wanted` until `Release` is dropped. No
 /// start has a reason to wait meanwhile.
-fn hold_at(
-    supervision: &SupervisionV1,
-    wanted: Moment<'static>,
-) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-    let (gate, held, release) = Gate::new();
+fn hold_at(supervision: &SupervisionV1, wanted: Moment<'static>) -> (mpsc::Receiver<()>, Release) {
+    let (gate, held, release) = Gate::new(HOLD);
     supervision.hold_for_test_v1(move |moment| {
         assert!(!matches!(moment, Moment::Waits(_)), "{moment:?}");
         if moment == wanted {
-            gate.wait();
+            gate.wait(());
         }
     });
     (held, release)
@@ -239,7 +203,7 @@ impl Table {
     }
 
     fn set_clock(&self, seconds: f64) {
-        *lock(&self.batch.start.test.now) = Some(self.at(seconds));
+        self.batch.start.test.set_clock(self.at(seconds));
     }
 
     fn seed(&self, slot: usize, attempt: u32) -> u64 {
@@ -1315,12 +1279,12 @@ fn a_start_waits_until_a_failed_game_is_classified() {
         let mut halted = table.begin(0, 1, 0.0).unwrap();
         let fatal = case == "it is fatal";
         halted.failure = fatal.then(|| failure(RetryExhausted, "three failed attempts"));
-        let (gate, held, release) = Gate::new();
+        let (gate, held, release) = Gate::new(HOLD);
         let (tell, waits) = mpsc::channel();
         table
             .supervision
             .hold_for_test_v1(move |moment| match moment {
-                Moment::Returned(0) => gate.wait(),
+                Moment::Returned(0) => gate.wait(()),
                 Moment::Waits(3) => {
                     let _ = tell.send(());
                 }
@@ -1334,7 +1298,8 @@ fn a_start_waits_until_a_failed_game_is_classified() {
             waits.recv_timeout(PATIENCE).expect(case);
             // It has only waited so far.
             assert_eq!(started.try_recv(), Err(mpsc::TryRecvError::Empty), "{case}");
-            // A failure below drops the sender too, so that the scope can end.
+            // A failure below lets slot 0's worker go too, so that the scope can
+            // end.
             let _release = if case == "the batch stops" {
                 table.fail(1, 2.0);
                 Some(release)
@@ -2046,17 +2011,12 @@ impl Games {
     }
 
     /// Slot 1 stands still when it gets to `stop` for the fourth time, until
-    /// the sender is dropped. Slot 0 waits for that before its first decision.
+    /// `Release` is dropped. Slot 0 waits for that before its first decision.
     /// The receiver hears whether slot 1 has counted an action and not gone
     /// on, and when it was last asked for one.
-    fn hold_slot_1(
-        &self,
-        stop: Moment<'static>,
-    ) -> (mpsc::Receiver<(bool, Instant)>, mpsc::Sender<()>) {
-        let (reached, held) = mpsc::channel();
-        let (release, released) = mpsc::channel::<()>();
-        let released = Mutex::new(released);
-        let together = Barrier::new(2);
+    fn hold_slot_1(&self, stop: Moment<'static>) -> (mpsc::Receiver<(bool, Instant)>, Release) {
+        let (gate, held, release) = Gate::new(HOLD);
+        let together = Meeting::new(HOLD);
         let asked = Mutex::new(Instant::now());
         let [first, times] = [AtomicUsize::new(0), AtomicUsize::new(0)];
         self.supervision.hold_for_test_v1(move |moment| {
@@ -2068,8 +2028,8 @@ impl Games {
             }
             if moment == stop && times.fetch_add(1, Ordering::SeqCst) == 3 {
                 together.wait();
-                let _ = reached.send((BEFORE_ADVANCE.get(), *lock(&asked)));
-                let _ = lock(&released).recv();
+                let seen = (BEFORE_ADVANCE.get(), *lock(&asked));
+                gate.wait(seen);
             }
         });
         (held, release)
@@ -2256,14 +2216,14 @@ fn no_game_starts_after(
     [failed, next]: [usize; 2],
     held_at: impl Fn(Moment<'_>) -> bool + Send + Sync + 'static,
 ) -> String {
-    let (gate, held, release) = Gate::new();
+    let (gate, held, release) = Gate::new(HOLD);
     let first = [(); 2].map(|()| AtomicBool::new(false));
     let over = AtomicBool::new(false);
     let (tell, waits) = mpsc::channel();
     games.supervision.hold_for_test_v1(move |moment| {
         if held_at(moment) {
             over.store(true, Ordering::SeqCst);
-            gate.wait();
+            gate.wait(());
         }
         match moment {
             // Both first games have started before one can fail.
@@ -2320,8 +2280,8 @@ fn no_game_starts_after_a_refusal(label: &str, first_seed: u64, recorded: usize)
             return false;
         }
         let batch = lock(&current).batch.clone().unwrap();
-        let attempts = lock(&batch.state).slots[0].attempts.len();
-        attempts == 3
+        let state = lock_within(&batch.state, HOLD);
+        state.is_some_and(|state| state.slots[0].attempts.len() == 3)
     });
     let expected = ["failed", "completed", "cancelled", "not_started"];
     assert_eq!(games.outcomes(), expected);
@@ -2405,7 +2365,9 @@ fn a_fatal_end_is_what_the_collector_says() {
         games.supervision.hold_for_test_v1(move |moment| {
             if moment == Moment::Over(0) {
                 let batch = lock(&current).batch.clone().unwrap();
-                let state = lock(&batch.state);
+                let Some(state) = lock_within(&batch.state, HOLD) else {
+                    return;
+                };
                 *lock(&tell) = state
                     .causes
                     .iter()
@@ -2691,17 +2653,19 @@ impl Comes {
 /// does so in time.
 fn stands_at(games: &Games, comes: Comes, moment: Moment<'static>, goes_on: bool) {
     let case = format!("{comes:?} at {moment:?}, goes on: {goes_on}");
-    let (first_start, at_first_start, go) = Gate::new();
-    let (slot_1, stands_still, release_1) = Gate::new();
-    let (slot_0, stands, release_0) = Gate::new();
+    let (first_start, at_first_start, go) = Gate::new(HOLD);
+    let (slot_1, stands_still, release_1) = Gate::new(HOLD);
+    let (slot_0, stands, release_0) = Gate::new(HOLD);
     let current = Arc::clone(&games.supervision.current);
     let decisions = AtomicUsize::new(0);
     let [asked, stood] = [AtomicBool::new(false), AtomicBool::new(false)];
     let is_there = move || {
         let batch = lock(&current).batch.clone().unwrap();
-        // A worker that has the lock itself would stand still here for good.
-        wait_until("the lock", || batch.state.try_lock().is_ok());
-        let state = lock(&batch.state);
+        // A worker that has the lock itself never gets it here. The test
+        // misses this moment then.
+        let Some(state) = lock_within(&batch.state, HOLD) else {
+            return false;
+        };
         let attempts = &state.slots[0].attempts;
         attempts.len() == comes.started(moment)
             && match moment {
@@ -2714,14 +2678,14 @@ fn stands_at(games: &Games, comes: Comes, moment: Moment<'static>, goes_on: bool
     };
     games.supervision.hold_for_test_v1(move |now| {
         if now == Moment::Decision(1) && decisions.fetch_add(1, Ordering::SeqCst) == 3 {
-            slot_1.wait();
+            slot_1.wait(());
         }
         if now == Moment::Start(0) && !asked.swap(true, Ordering::SeqCst) {
-            first_start.wait();
+            first_start.wait(());
         }
         if now == moment && !stood.load(Ordering::SeqCst) && is_there() {
             stood.store(true, Ordering::SeqCst);
-            slot_0.wait();
+            slot_0.wait(());
         }
     });
     games.answer("play");
@@ -2906,7 +2870,8 @@ fn the_last_write_of_progress_json_decides() {
             let next = games.folder.join(".progress.json.next");
             wait_until("the free name", || fs::create_dir(&next).is_ok());
             let heartbeat = games.supervision.heartbeat.as_ref().unwrap();
-            assert!(heartbeat.beat(PATIENCE).is_err());
+            let error = heartbeat.beat(PATIENCE).unwrap_err();
+            assert!(!error.contains("not written within"), "{error}");
             if case == "healed" {
                 fs::remove_dir(&next).unwrap();
             }
@@ -2941,11 +2906,19 @@ fn the_last_write_of_progress_json_decides() {
 /// doesn't wait for good.
 #[test]
 fn a_question_without_an_answer_fails_within_its_limit() {
-    let (asks, _asked) = mpsc::channel();
+    let (asks, asked) = mpsc::channel();
     let heartbeat = Heartbeat {
         asks: Some(asks),
         thread: None,
     };
-    let error = heartbeat.beat(Duration::from_millis(50)).unwrap_err();
-    assert_eq!(error, "progress.json: not written within 0.05 s");
+    let (tell, told) = mpsc::channel();
+    let result = std::thread::scope(|scope| {
+        scope.spawn(|| tell.send(heartbeat.beat(Duration::from_millis(50))));
+        let result = told.recv_timeout(PATIENCE);
+        // The question goes with it. Whoever still waits hears that.
+        drop(asked);
+        result
+    });
+    let error = "progress.json: not written within 0.05 s";
+    assert_eq!(result, Ok(Err(error.into())));
 }

@@ -1,6 +1,6 @@
 use super::*;
 use crate::test_temp_dir_v1::TempTestDir;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 fn reader(root: &TempTestDir) -> FilesV1 {
     FilesV1::new(
@@ -89,11 +89,18 @@ fn issue1342_t13_proof_unwind_preserves_only_an_observed_gap() {
         let (root, run) = setup(&ms);
         let files = reader(&root);
         let progress = WorkerProgress::new(10);
+        let disconnected = AtomicBool::new(false);
         let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             run.watch::<()>(
                 &progress,
-                // Only disconnection wakes this reader. No live ticks.
-                |stop| stop.recv().is_ok(),
+                // Only disconnection wakes this reader. No live ticks. If
+                // nothing does, it ends at the limit, and the test says so.
+                |stop| {
+                    let woken = stop.recv_timeout(Duration::from_secs(120));
+                    let gone = woken == Err(mpsc::RecvTimeoutError::Disconnected);
+                    disconnected.store(gone, Ordering::Relaxed);
+                    woken.is_ok()
+                },
                 || {
                     let mut active = run.begin(10).unwrap();
                     ms.store(delay, Ordering::Relaxed);
@@ -108,6 +115,10 @@ fn issue1342_t13_proof_unwind_preserves_only_an_observed_gap() {
         assert_eq!(
             panic.downcast_ref::<&str>(),
             Some(&"synthetic failure after a step")
+        );
+        assert!(
+            disconnected.load(Ordering::Relaxed),
+            "nobody let the reader go"
         );
         assert!(files.read(&seal_name(10), 10).unwrap().is_none());
         assert!(files.read_live(10).unwrap().is_none());
@@ -145,7 +156,8 @@ fn issue1342_t13_proof_inspector_reports_while_play_is_blocked() {
             ms.store(600_000, Ordering::Relaxed);
             wake.send(()).unwrap();
             drop(wake);
-            assert!(done.recv().is_err());
+            let ended = done.recv_timeout(Duration::from_secs(120));
+            assert_eq!(ended, Err(mpsc::RecvTimeoutError::Disconnected));
             let first = files.read_gap(10).unwrap().unwrap();
             assert_eq!(first.event, EventV1::GapWhileLive);
             assert_eq!(first.accepted, 1);

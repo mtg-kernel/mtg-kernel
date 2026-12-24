@@ -726,6 +726,19 @@ fn the_process_ends_with_the_code_of_the_reason() {
     });
 }
 
+/// How the child waits. Nobody outside ends it, so at the limit it ends itself,
+/// and its parent sees the code.
+fn wait_in_child(done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        if started.elapsed() > Duration::from_secs(240) {
+            eprintln!("nothing has ended this process");
+            std::process::exit(1);
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 /// Never returns, unless something is wrong.
 fn supervised_child(case: &Path) -> ! {
     let case = read_json(case, SMALL_CAP).unwrap();
@@ -738,14 +751,11 @@ fn supervised_child(case: &Path) -> ! {
     let asked = AtomicUsize::new(0);
     supervision.pause_for_test_v1(move |slot| {
         if slot == 0 {
-            while !held.load(Ordering::Acquire) {
-                std::thread::sleep(Duration::from_millis(5));
-            }
+            wait_in_child(|| held.load(Ordering::Acquire));
         } else if asked.fetch_add(1, Ordering::AcqRel) == 3 {
             held.store(true, Ordering::Release);
-            loop {
-                std::thread::park();
-            }
+            // The judge ends the process long before this wait does.
+            wait_in_child(|| false);
         }
     });
     // Slot 1 stands still. Time goes on once slot 0 is through.
@@ -766,17 +776,14 @@ fn supervised_child(case: &Path) -> ! {
     };
     std::thread::scope(|scope| {
         scope.spawn(|| {
-            let wait = |done: &dyn Fn() -> bool| {
-                while !done() {
-                    std::thread::sleep(Duration::from_millis(5));
-                }
-            };
             for seconds in steps {
-                wait(&|| supervision.is_done_for_test_v1(0));
+                wait_in_child(|| supervision.is_done_for_test_v1(0));
                 supervision.set_clock_for_test_v1(Duration::from_secs(*seconds));
                 // The judge writes the gap down and waits for slot 1.
-                wait(&|| *seconds != 600 || folder.join("gap-0.json").exists());
+                wait_in_child(|| *seconds != 600 || folder.join("gap-0.json").exists());
             }
+            // So the child has a limit in every mode, also before its first game.
+            wait_in_child(|| false);
         });
         let result = run_native_expanded_training_supervised_v1(&run, None, &supervision);
         eprintln!("the trainer came back: {result:?}");

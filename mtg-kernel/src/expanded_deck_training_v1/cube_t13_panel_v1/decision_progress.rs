@@ -276,6 +276,7 @@ mod tests {
     use crate::expanded_deck_training_v1::{observe_policy_step_v1, CollectionEpisodeOptionsV1};
     use std::cell::Cell;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::mpsc;
 
     #[test]
     fn issue1342_t13_progress_first_step_and_zero_step_finish_are_inclusive() {
@@ -439,10 +440,17 @@ mod tests {
         assert!(worker.begin(5).is_none());
         assert!(worker.begin(6).is_none());
         assert!(worker.finished(5).is_none());
-        {
-            let _busy = worker.history.lock().unwrap();
-            assert!(worker.live(5).is_none());
-        }
+        // A reader never waits for the lock. One that did would get it before
+        // the check, so that its thread can end.
+        let busy = worker.history.lock().unwrap();
+        let (answer, answered) = mpsc::channel();
+        let live = std::thread::scope(|scope| {
+            scope.spawn(|| answer.send(worker.live(5)));
+            let live = answered.recv_timeout(Duration::from_secs(120));
+            drop(busy);
+            live
+        });
+        assert_eq!(live, Ok(None));
         drop(active);
         assert!(worker.finished(5).is_none());
         assert!(worker.live(5).is_none());
