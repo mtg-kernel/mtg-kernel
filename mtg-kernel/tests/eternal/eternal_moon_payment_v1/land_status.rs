@@ -1621,10 +1621,10 @@ fn check_only_source(
 }
 
 /// By the rules that land is a Great Furnace or a Treetop Village, and as a Vehicle
-/// it taps for its own {R} or {G}. In an older save the game takes it for a Dryad
-/// Arbor (#1211) and finds that color only by accident: the Furnace has it from Blood
-/// Moon's type, and the Village from the Arbor it isn't. It keeps it, as before #1519,
-/// also after the card has left and come back.
+/// it taps for its own {R} or {G}. In a modeled older save the game takes it for a
+/// Dryad Arbor (#1211) and finds that color only by accident: the Furnace has it from
+/// Blood Moon's type, and the Village from the Arbor it isn't. It keeps it, as before
+/// #1519, also after the card has left and come back.
 #[test]
 fn issue1519_a_land_that_two_copies_left_as_an_arbor_keeps_its_mana_as_a_vehicle() {
     for actor in [P0, P1] {
@@ -1799,8 +1799,9 @@ fn creature_vehicle(state: &mut GameState, actor: PlayerId, name: &str) -> Objec
 /// Saheeli makes a Vehicle a copy of Dryad Arbor this turn, and Assimilation Aegis
 /// makes it Llanowar Elves. By the rules it is what the later one says.
 /// - Aegis later: it is Llanowar Elves and taps for {G}, this turn and after it.
-///   In an older save the game puts its own card back when Saheeli's copy ends,
-///   although Aegis still makes it Llanowar Elves (#1211). Taiga then has {R} as well.
+///   In a modeled older save the game puts its own card back when Saheeli's copy
+///   ends, although Aegis still makes it Llanowar Elves (#1211). Taiga then has {R} as
+///   well.
 /// - Saheeli later: this turn it is an Arbor without mana. After that it is
 ///   Llanowar Elves again.
 ///
@@ -1863,7 +1864,7 @@ enum ArborCopy {
     /// Saheeli made a Gurmag Angler one.
     OfTheCard,
     /// The same, but the model is a Razorverge Thicket that two copies left as an
-    /// Arbor in an older save (#1211).
+    /// Arbor in a modeled older save (#1211).
     OfAThicket,
     /// Reflection of Kiki-Jiki made a token copy of that Thicket.
     TokenOfTheThicket,
@@ -2074,7 +2075,8 @@ fn issue1519_a_vehicle_that_can_be_another_card_keeps_added_land_types() {
 /// A Thespian's Stage that is a copy of Volcanic Island has no land type and no mana
 /// once Oko makes it an Elk or Witness Protection makes it a Citizen. Whatever card
 /// it is, it has no abilities. The same goes for a copy of Dryad Arbor that shows
-/// Gurmag Angler in an older save (#1211) and has a type from Navigator's Compass.
+/// Gurmag Angler in a modeled older save (#1211) and has a type from Navigator's
+/// Compass.
 #[test]
 fn issue1496_a_copy_without_abilities_has_no_added_land_type() {
     use ManaColor::{B, G, R, U, W};
@@ -2147,9 +2149,9 @@ fn angler_as_an_arbor(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
 }
 
 /// When Aegis leaves, the permanent is still the Arbor that Saheeli made it after
-/// that, with the Compass's {R}. In an older save the game shows the Angler instead
-/// (#1211). It keeps that {R} there, as before #1496. The effect ends with the turn,
-/// and when the permanent leaves.
+/// that, with the Compass's {R}. In a modeled older save the game shows the Angler
+/// instead (#1211). It keeps that {R} there, as before #1496. The effect ends with the
+/// turn, and when the permanent leaves.
 #[test]
 fn issue1496_a_copy_that_shows_a_nonland_card_keeps_the_compass_type() {
     use ManaColor::{G, R};

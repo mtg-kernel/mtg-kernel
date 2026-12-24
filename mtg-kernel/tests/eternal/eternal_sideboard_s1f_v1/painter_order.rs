@@ -344,8 +344,8 @@ const REAL_REEF: Shown = Shown {
     artifact: false,
 };
 
-/// A permanent that is or was a copy and shows a Restless Reef: the Aura alone,
-/// with that card's size and colors.
+/// A token, or a permanent that is or was a copy, that shows a Restless Reef: the
+/// Aura alone, with that card's size and colors.
 const COPIED_REEF: Shown = Shown {
     subtypes: &[Subtype::Citizen],
     deathtouch: false,
@@ -723,6 +723,34 @@ fn issue1442_a_later_activation_of_a_copy_still_misses_deathtouch() {
             check_shown(&state, land, &COPIED_REEF, &what);
             check_attack(&state, land, angler, &COPIED_REEF, &what);
         }
+    }
+}
+
+/// #1442 isn't repaired for a token either. This one is a copy of a real Restless
+/// Reef, so by the rules its own activation after Witness Protection gives it
+/// deathtouch. But in a game from an older save, the permanent that it copies can be a
+/// Restless Cottage that only shows a Reef (#1211). Nothing is recorded for the token,
+/// so the game can't tell the two apart.
+#[test]
+fn issue1442_a_later_activation_of_a_token_still_misses_deathtouch() {
+    for player in [P0, P1] {
+        let mut state = main_phase(player);
+        let reef = put(&mut state, player, REEF, Zone::Battlefield);
+        let fable = "Fable of the Mirror-Breaker";
+        let fable = put(&mut state, player, fable, Zone::Battlefield);
+        event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+        // Reflection of Kiki-Jiki copies a creature.
+        start_animation(&mut state, reef, &[U, B]);
+        settled(&mut state);
+        pool(&mut state, player, &[], 1);
+        activate(&mut state, fable, 0, &[Target::Object(reef)]);
+        settled(&mut state);
+        let mut reefs = named(&state, player, REEF).into_iter();
+        let token = reefs.find(|&land| state.objects.get(land).v4.is_token);
+        let token = token.expect("the token");
+
+        animate_over_witness(&mut state, token, &[U, B]);
+        check_shown(&state, token, &COPIED_REEF, "the token");
     }
 }
 

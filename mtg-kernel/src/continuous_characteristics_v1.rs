@@ -395,11 +395,14 @@ pub(crate) fn animation_keywords(state: &GameState, id: ObjectId) -> crate::card
 /// Aura attached applies over it (613.7). Animations from other Auras still
 /// yield to the override in either order.
 ///
-/// Under the Aura there is no animation at all, not even a real later one, if
-/// `standard_cards_v1::copies_leave_its_card_open` says so: a copy was recorded
-/// for this permanent in this stay, or the card it shows now differs from the
-/// first one recorded for it, in this stay or an earlier one. That doesn't tell
-/// which copy it was, or whether it came before the activation or after it.
+/// Under the Aura there is no animation at all, not even a real later one, in two
+/// cases. They stay as they were before #1442:
+/// - `standard_cards_v1::copies_leave_its_card_open` says so: a copy was recorded
+///   for this permanent in this stay, or the card it shows now differs from the
+///   first one recorded for it, in this stay or an earlier one. That doesn't tell
+///   which copy it was, or whether it came before the activation or after it.
+/// - It is a token. In a game from an older save it can be a copy of a permanent
+///   that shows the wrong card (#1211), and nothing is recorded for the token.
 pub(crate) fn animation(
     state: &GameState,
     id: ObjectId,
@@ -410,10 +413,11 @@ pub(crate) fn animation(
     };
     // A copy effect may have changed the definition since the activation (CR 707.4).
     // What is read here is the current one, so the Aura stays alone.
-    if crate::standard_cards_v1::copies_leave_its_card_open(state, id) {
+    let permanent = state.objects.get(id);
+    if permanent.v4.is_token || crate::standard_cards_v1::copies_leave_its_card_open(state, id) {
         return None;
     }
-    let activated = state.objects.get(id).v4.animation_timestamp;
+    let activated = permanent.v4.animation_timestamp;
     candidates
         .filter(|&(_, timestamp)| timestamp > overridden_at && Some(timestamp) == activated)
         .max_by_key(|(_, timestamp)| *timestamp)

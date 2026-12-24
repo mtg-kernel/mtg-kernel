@@ -49,7 +49,8 @@ const COLORS: [ManaColor; 5] = [
 ];
 
 /// Whether `object` is a nonbasic land on the battlefield, read from its
-/// printed face. Whether it is still a land is asked in `takes_land_types`.
+/// printed face. It can have stopped being a land. `keeps_set_land_type` asks
+/// that for a set land type. Back to Basics doesn't ask it yet (#1451).
 fn nonbasic_land(state: &GameState, object: ObjectId) -> bool {
     state.objects.try_get(object).is_some_and(|live| {
         live.zone == Zone::Battlefield
