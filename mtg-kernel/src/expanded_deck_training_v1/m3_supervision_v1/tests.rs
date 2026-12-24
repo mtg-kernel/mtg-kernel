@@ -1,7 +1,8 @@
 //! Games and times are made up first, so that the judge can be asked about any
 //! moment. The last tests play real games of a made-up model with checked-in
-//! lists.
+//! lists or nothing but lands.
 
+use super::super::cube_m3_dev_panel_v1::checkpoint;
 use super::super::encoder_refusal_voids_v1::{
     inject_failure_after_ledgers_for_test_v1, inject_panic_for_test_v1,
     tests::{both_kinds_v1, fixture_v1, halt_at_v1, void_at_v1, FixtureV1},
@@ -24,6 +25,7 @@ use crate::flat_policy_v2::FlatDecisionErrorV2::{
     ObservationContract, UnsupportedVisibleObservation,
 };
 use crate::rl_session::pauper_london_v1::counted_step_v1::BEFORE_ADVANCE;
+use crate::sideboard::DeckFormatV1::Limited40V1;
 use crate::test_temp_dir_v1::TempTestDir;
 use std::sync::atomic::AtomicUsize;
 use std::sync::Barrier;
@@ -1922,6 +1924,7 @@ struct Games {
     folder: PathBuf,
     output: PathBuf,
     voids: EncoderRefusalVoidsCommandV1,
+    math: TrainingMathV1,
     fixture: FixtureV1,
 }
 
@@ -1929,6 +1932,28 @@ impl Games {
     /// Seeds are process-wide, so each test has its own.
     fn new(label: &str, first_seed: u64, games: u64) -> Self {
         Self::with(fixture_v1(label, first_seed, games), "start")
+    }
+
+    /// Games of a FlatV9 learner. The decks are nothing but lands, so they are
+    /// short.
+    fn flat_v9(label: &str, first_seed: u64, games: u64) -> Self {
+        let mut fixture = fixture_v1(label, first_seed, games);
+        fixture.source = checkpoint(&fixture.root.join("flat-v9"), false).0;
+        let lands = ["Forest", "Island"].map(|name| ExpandedDeckListV1 {
+            label: name.into(),
+            mainboard: vec![card_id_by_name(name).unwrap(); 40],
+            sideboard: vec![],
+        });
+        for episode in &mut fixture.episodes {
+            episode.registered = lands.clone();
+            episode.selected = lands.clone();
+            episode.deck_format = Some(Limited40V1);
+            episode.cube_flat_action_contract = true;
+            episode.flat_v9 = true;
+        }
+        let mut games = Self::with(fixture, "start");
+        games.math = TrainingMathV1::PortableV1;
+        games
     }
 
     /// A start of its own in the folder `name`.
@@ -1944,6 +1969,7 @@ impl Games {
             folder,
             output,
             voids: both_kinds_v1(),
+            math: TrainingMathV1::PlatformLibm,
             fixture,
         }
     }
@@ -1964,7 +1990,7 @@ impl Games {
             workers: 2,
             max_non_natural_episode_fraction: 0.5,
             collection_sampler: CollectionSamplerV1::Legacy,
-            training_math: TrainingMathV1::PlatformLibm,
+            training_math: self.math,
             ex1: None,
             record_envelope: Default::default(),
             trajectory_format: Default::default(),
@@ -2201,52 +2227,62 @@ fn a_fatal_slot_stops_the_batch_while_another_game_stands_still() {
     }
 }
 
-/// Slot 0's third refusal is there, so that game is over. Its worker is held as
-/// soon as it has made `recorded` records. Slot 1's worker asks for slot 2 only
-/// after that, and it has to wait for what follows.
-fn no_game_starts_after_a_refusal(label: &str, first_seed: u64, recorded: usize) {
-    let games = Games::new(label, first_seed, 4);
-    games.refuse_slot_0(3);
+/// A worker is held as soon as `failed` says that it is there with its failed
+/// game. The other worker asks for slot `next` only after that, and it has to
+/// wait for what follows.
+fn no_game_starts_after(
+    games: &Games,
+    next: usize,
+    failed: impl Fn(Moment<'_>) -> bool + Send + Sync + 'static,
+) {
     let (gate, held, release) = Gate::new();
     let over = AtomicBool::new(false);
-    let (tell, next) = mpsc::channel();
-    let current = Arc::clone(&games.supervision.current);
-    games
-        .supervision
-        .hold_for_test_v1(move |moment| match moment {
-            Moment::GameOver(0) => {
-                let batch = lock(&current).batch.clone().unwrap();
-                let attempts = lock(&batch.state).slots[0].attempts.len();
-                if attempts == 3 && RECORDED_FOR_TEST_V1.get() == recorded {
-                    over.store(true, Ordering::SeqCst);
-                    gate.wait();
-                }
-            }
-            Moment::Start(2) => {
-                // Before that, slot 2 could start rightly.
-                wait_until("slot 0's last game is over", || over.load(Ordering::SeqCst));
-                let _ = tell.send(());
-            }
-            _ => {}
-        });
+    let (tell, asked) = mpsc::channel();
+    games.supervision.hold_for_test_v1(move |moment| {
+        if failed(moment) {
+            over.store(true, Ordering::SeqCst);
+            gate.wait();
+        }
+        if moment == Moment::Start(next) {
+            // Before that, this slot could start rightly.
+            wait_until("the failed game is over", || over.load(Ordering::SeqCst));
+            let _ = tell.send(());
+        }
+    });
     games.answer("play");
     std::thread::scope(|scope| {
         let collecting = scope.spawn(|| games.collect());
         held.recv_timeout(PATIENCE).unwrap();
-        next.recv_timeout(PATIENCE).unwrap();
+        asked.recv_timeout(PATIENCE).unwrap();
         std::thread::sleep(Duration::from_millis(50));
         let batch = games.batch().unwrap();
         let state = lock(&batch.state);
         assert!(state.stopped_at.is_none() && state.causes.is_empty());
-        assert!(state.slots[2].attempts.is_empty());
+        assert!(state.slots[next].attempts.is_empty());
         drop(state);
         drop(release);
         assert!(collecting.join().unwrap().is_err());
     });
     assert_eq!(exit_code(&games.supervision), None);
+    assert_eq!(games.last()["slots"][next]["attempts"], json!([]));
+}
+
+/// Slot 0's third refusal is there, so that game is over. Its worker is held as
+/// soon as it has made `recorded` records.
+fn no_game_starts_after_a_refusal(label: &str, first_seed: u64, recorded: usize) {
+    let games = Games::new(label, first_seed, 4);
+    games.refuse_slot_0(3);
+    let current = Arc::clone(&games.supervision.current);
+    no_game_starts_after(&games, 2, move |moment| {
+        if moment != Moment::GameOver(0) || RECORDED_FOR_TEST_V1.get() != recorded {
+            return false;
+        }
+        let batch = lock(&current).batch.clone().unwrap();
+        let attempts = lock(&batch.state).slots[0].attempts.len();
+        attempts == 3
+    });
     let expected = ["failed", "completed", "cancelled", "not_started"];
     assert_eq!(games.outcomes(), expected);
-    assert_eq!(games.last()["slots"][2]["attempts"], json!([]));
 }
 
 /// The third refusal has no record yet. That takes time, because the collector
@@ -2260,6 +2296,24 @@ fn no_game_starts_while_a_refusal_is_recorded() {
 #[test]
 fn no_game_starts_while_the_rows_of_a_failed_one_are_dropped() {
     no_game_starts_after_a_refusal("m3-cleanup", 2_026_122_500, 3);
+}
+
+/// Slot 2 alone isn't scheduled for a FlatV9 learner, and nobody sees that
+/// before its game is set up. Its worker is held right after that error, with
+/// nothing told to the batch.
+#[test]
+fn no_game_starts_after_one_that_cannot_be_set_up() {
+    let mut games = Games::flat_v9("m3-setup", 2_026_122_520, 4);
+    games.fixture.episodes[2].flat_v9 = false;
+    no_game_starts_after(&games, 3, |moment| moment == Moment::Back(2));
+    let expected = ["completed", "completed", "failed", "cancelled"];
+    assert_eq!(games.outcomes(), expected);
+    let last = games.last();
+    let causes = last["causes"].as_array().unwrap();
+    assert_eq!(causes.len(), 1);
+    assert_eq!(causes[0]["slot"], 2);
+    let error = causes[0]["error"].as_str().unwrap();
+    assert!(error.starts_with("flat_v9 episodes require"), "{error}");
 }
 
 /// What the batch knows when the worker comes back from slot 0's last game is

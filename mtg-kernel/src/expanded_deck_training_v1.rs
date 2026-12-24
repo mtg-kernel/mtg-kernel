@@ -4287,6 +4287,12 @@ fn collect_episode_hooked_with_options_v1(
         uniform_chair,
         mut play,
     } = options;
+    // Before the first step that can fail, because a game that can't be set up
+    // is over too.
+    #[cfg(feature = "eternal-fixtures")]
+    let guard = physical_progress
+        .as_deref()
+        .map(m3_progress_v1::ActiveAttempt::leaving);
     let configs = episode.configurations()?;
     ensure(
         episode.opponent.is_some() == opponent.is_some(),
@@ -4382,11 +4388,9 @@ fn collect_episode_hooked_with_options_v1(
     let fixture = crate::spellbench_scorer_v1::fixture_transport_v1::begin_episode_v1()?;
     // T15 keeps its own copy for a subsequent typed refusal.
     let mut last_action: Option<(Option<u16>, u8)> = None;
-    // Below the rows, so that it is dropped before them.
+    // From here on below the rows, so that it is dropped before them.
     #[cfg(feature = "eternal-fixtures")]
-    let leaving = physical_progress
-        .as_deref()
-        .map(m3_progress_v1::ActiveAttempt::leaving);
+    let leaving = guard;
     loop {
         match session.current_response() {
             FastActorResponseV1::Terminal(terminal) => {
@@ -4754,7 +4758,11 @@ struct NonNaturalLedgerEntryV1 {
     /// Whom the halt is charged to, in by-name runs with
     /// `encoder_refusal_voids` only.
     #[cfg(feature = "eternal-fixtures")]
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "m3_halt_charge_v1::present",
+        skip_serializing_if = "Option::is_none"
+    )]
     charge: Option<m3_halt_charge_v1::HaltChargeV1>,
 }
 
@@ -5153,6 +5161,10 @@ fn collect_slot_voiding_v1(
                 },
             )
         }));
+        #[cfg(all(test, feature = "eternal-fixtures"))]
+        if let Some(batch) = batch {
+            batch.reached(m3_supervision_v1::Moment::Back(slot));
+        }
         let outcome = match played {
             Ok(outcome) => outcome,
             Err(payload) => {
@@ -13946,6 +13958,28 @@ pub(crate) mod tests {
         assert!(ledgered_retry_seed_overrides_v1(&tampered, &episodes)
             .unwrap_err()
             .contains("SHA differs"));
+    }
+
+    /// A row without a `charge` is an ordinary one. `null` is no charge and
+    /// not left out either.
+    #[cfg(feature = "eternal-fixtures")]
+    #[test]
+    fn ledgered_retry_seed_overrides_refuse_a_null_charge() {
+        let root = crate::test_temp_dir_v1::TempTestDir::new_v1("ledger-null-charge");
+        let episodes = ledger_fixture_episodes();
+        let mut ledger = json!(NonNaturalLedgerV1 {
+            schema: NON_NATURAL_LEDGER_SCHEMA_V1.into(),
+            entries: vec![ledger_entry(&episodes[0], 0, 1, episodes[0].seed)],
+        });
+        let left_out = publish_json(&root, "left-out.json", &ledger).unwrap();
+        assert!(ledgered_retry_seed_overrides_v1(&left_out, &episodes).is_ok());
+        ledger["entries"][0]["charge"] = Value::Null;
+        let null = publish_json(&root, "null.json", &ledger).unwrap();
+        let error = ledgered_retry_seed_overrides_v1(&null, &episodes).unwrap_err();
+        assert!(
+            error.contains("null, expected struct HaltCharge"),
+            "{error}"
+        );
     }
 
     #[test]

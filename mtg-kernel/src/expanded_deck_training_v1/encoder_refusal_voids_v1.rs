@@ -14,7 +14,8 @@
 //! - any other refusal, a third failed attempt of either cause, and every
 //!   other collection error are fatal;
 //! - every slot runs to its end, so the ledgers and the stop do not depend on
-//!   the worker count, and the stop is the lowest failing slot's;
+//!   the worker count, and the stop is the lowest failing slot's. Only
+//!   supervision (`m3_supervision_v1`) ends a batch earlier;
 //! - the two ledgers are published first, then exactly one of
 //!   `collection-stop.json` or `collection.json`;
 //! - caps are separate (ruling on DECISIONS-1 T15 and M3.6): distinct voided

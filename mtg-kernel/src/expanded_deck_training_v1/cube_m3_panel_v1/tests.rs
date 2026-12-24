@@ -20,7 +20,7 @@ use crate::state::SplitMix64;
 use crate::test_temp_dir_v1::TempTestDir;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Barrier, Mutex};
 use std::time::{Duration, Instant};
 
@@ -595,6 +595,25 @@ fn a_request_is_checked_member_by_member() {
     assert_ne!(twice, text);
     let error = Read::check(twice.as_bytes()).err().unwrap();
     assert!(error.contains("duplicate"), "{error}");
+}
+
+/// The dealer and the player write exactly these characters the same way.
+#[test]
+fn a_name_is_printable_ascii() {
+    // Also from `seed` in `tools/cube_v1/deal.py`.
+    let every: String = (' '..='~').collect();
+    assert_eq!(dealer_seed(json!([every, 1])), 8_174_557_645_089_521_028);
+    let good = request("~ \"\\", "uniform", &[LANDS]);
+    assert!(checked(&good).is_ok());
+    for member in ["panel", "run", "opp_tag"] {
+        for wrong in ["", "caf\u{e9}", "a\nb", "a\u{7f}"] {
+            let mut request = good.clone();
+            request[member] = json!(wrong);
+            let error = checked(&request).err().expect(wrong);
+            let expected = format!("the request's {member} is not a name in printable ASCII");
+            assert_eq!(error, expected, "{wrong:?}");
+        }
+    }
 }
 
 /// Each value of a loaded checkpoint against the one that the request names.
@@ -1350,6 +1369,18 @@ fn a_result_that_cannot_be_written_ends_the_process() {
     assert_eq!(table.outcomes()[1], "not_started");
 }
 
+/// What the player counts, before a game with these streams.
+fn account(policy_seeds: [u64; 2]) -> Account {
+    Account {
+        policy_seeds,
+        max_decisions: MAX_DECISIONS,
+        start: Value::Null,
+        counts: Counts::default(),
+        submitted: None,
+        capped: false,
+    }
+}
+
 /// The player's own account, whose game fails while it applies decision `at`.
 struct Fails<'a> {
     account: &'a mut Account,
@@ -1387,14 +1418,7 @@ fn a_decision_counts_once_the_game_has_accepted_it() {
     let mut table = Table::new("accepted", 1);
     let game = &table.read.games[0];
     let (episode, policy_seeds) = (game.episode.clone(), game.policy_seeds);
-    let mut account = Account {
-        policy_seeds,
-        max_decisions: MAX_DECISIONS,
-        start: Value::Null,
-        counts: Counts::default(),
-        submitted: None,
-        capped: false,
-    };
+    let mut account = account(policy_seeds);
     let last_action = Cell::new(None);
     let (observer, starts) = m3_progress_v1::channel(UPDATE);
     let mut active = m3_progress_v1::begin(Some(&observer), 0, &episode, 1, episode.seed);
@@ -1435,6 +1459,54 @@ fn a_decision_counts_once_the_game_has_accepted_it() {
     assert_eq!(last_action.get(), next.last_action);
     let submitted = account.submitted.unwrap();
     assert_eq!(submitted.decisions, next.decisions);
+}
+
+/// One whole game under every counter at once. T13 and a read count each
+/// accepted step, and the trainer counts each completed decision. An attack
+/// with several creatures is one decision of several steps.
+#[test]
+fn every_counter_sees_the_same_game() {
+    let root = TempTestDir::new_v1("m3-read-counters");
+    let mut model = open(&export(&root, false)).1;
+    // `a_read_against_the_uniform_player` plays this one too.
+    let read = checked(&request("x30", "uniform", &[LANDS, ["Burn", "Elves"]])).unwrap();
+    let game = &read.games[2];
+    let episode = &game.episode;
+    let mut account = account(game.policy_seeds);
+    let (observer, starts) = m3_progress_v1::channel(UPDATE);
+    let mut active = m3_progress_v1::begin(Some(&observer), 0, episode, 1, episode.seed);
+    let watched = starts.try_recv().unwrap();
+    let t13 = AtomicU64::new(0);
+    let mut told = 0;
+    let mut accepted = |count: u64| {
+        assert_eq!(count, told + 1);
+        told = count;
+    };
+    let trajectory = collect_episode_hooked_with_options_v1(
+        &mut model.policy,
+        &model.behavior,
+        None,
+        episode,
+        None,
+        CollectionEpisodeOptionsV1 {
+            omit_opponent_tensors: true,
+            typed_refusals: true,
+            progress: Some(&t13),
+            accepted_policy_step: Some(&mut accepted),
+            physical_progress: active.as_mut(),
+            uniform_chair: Some(1),
+            play: Some(&mut account as &mut dyn CollectionPlayHookV1),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let terminal = &trajectory.terminal;
+    let (steps, decisions) = (terminal.policy_step_count, terminal.physical_decision_count);
+    assert!(decisions < steps, "{decisions} decisions, {steps} steps");
+    assert_eq!([t13.into_inner(), told], [steps; 2]);
+    assert_eq!(account.counts.decisions.iter().sum::<u64>(), steps);
+    let shown = watched.sample(Instant::now());
+    assert_eq!(shown.physical_decisions, decisions);
 }
 
 // ---- The uniform chair in the collector ------------------------------------------------

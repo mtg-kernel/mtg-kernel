@@ -234,9 +234,13 @@ impl Read {
             }
         }
         let update = head["update"].as_u64().ok_or("the request has no update")?;
+        // The dealer's JSON escapes every other character and this program's
+        // doesn't, so their game numbers would differ.
         let text = |member: &str| {
-            let text = head[member].as_str().filter(|text| !text.is_empty());
-            text.ok_or_else(|| format!("the request's {member} is not a name"))
+            let text = head[member].as_str().filter(|text| {
+                !text.is_empty() && text.bytes().all(|byte| (b' '..=b'~').contains(&byte))
+            });
+            text.ok_or_else(|| format!("the request's {member} is not a name in printable ASCII"))
         };
         let (panel, run, tag) = (text("panel")?, text("run")?, text("opp_tag")?);
         let opponent = match tag {

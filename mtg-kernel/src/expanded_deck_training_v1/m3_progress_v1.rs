@@ -266,9 +266,10 @@ pub(super) fn look(attempts: &[Arc<Attempt>], now: impl Fn() -> Instant) -> (Ins
     }
 }
 
-/// The collector holds it in the loop of a game, above everything that takes
-/// time to drop. However the loop is left, by a refusal, an error or a panic,
-/// the game is over from then on, before any row of it is dropped.
+/// The collector holds it from its first step on, and in the loop of the game
+/// above everything that takes time to drop. However the game is left, by an
+/// error while it is set up, by a refusal, a later error or a panic, it is over
+/// from then on, before any row of it is dropped.
 #[cfg(feature = "eternal-fixtures")]
 pub(super) struct Leaving {
     handle: Arc<Attempt>,
@@ -445,7 +446,7 @@ impl ActiveAttempt {
         }
     }
 
-    /// For the loop of this attempt's game.
+    /// For the collector of this attempt's game.
     #[cfg(feature = "eternal-fixtures")]
     pub(super) fn leaving(&self) -> Leaving {
         Leaving {
@@ -464,8 +465,10 @@ impl ActiveAttempt {
         self.cancelled
     }
 
-    /// The collector is back. An error before the first decision has told
-    /// nobody so far, and the batch's lock can be taken for a while.
+    /// The collector is back and has marked the end of its game. Two ends are
+    /// still news: a panic before its first step, and a natural end that turns
+    /// out wrong. They are marked before the batch's lock is asked for, because
+    /// that can take a while.
     #[cfg(feature = "eternal-fixtures")]
     pub(super) fn returned(&self, natural: bool) {
         self.handle.game_over(natural);

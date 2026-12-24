@@ -6,11 +6,12 @@
 //! census does. An action without a source, such as a pass, and a game
 //! without any action have values of their own. A row there without this
 //! object is an error, never "no source". Every other run keeps its rows as
-//! they were, and its ledgers refuse the object.
+//! they were, and its ledgers refuse the object. No ledger takes `null` for a
+//! row without it.
 
 use super::encoder_refusal_voids_v1::card_name_v1;
 use super::ensure;
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 const SCHEMA: &str = "mtg-kernel-m3-halt-charge/v1";
 
@@ -59,6 +60,14 @@ impl HaltChargeV1 {
             physical_decisions,
         }
     }
+}
+
+/// Reads the `charge` of a row that has one. By itself, serde would read
+/// `null` as a row without one.
+pub(super) fn present<'de, D: Deserializer<'de>>(
+    charge: D,
+) -> Result<Option<HaltChargeV1>, D::Error> {
+    HaltChargeV1::deserialize(charge).map(Some)
 }
 
 /// `required`: the ledger belongs to a run that charges its halts.

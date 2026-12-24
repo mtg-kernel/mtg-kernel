@@ -569,7 +569,9 @@ struct VoidingRunV1<'a> {
 /// published episodes and the stop are the same at every worker count. The
 /// ledgers are published first, then exactly one of `collection-stop.json`
 /// (the lowest failing slot, else the first cap crossed) or
-/// `collection.json`.
+/// `collection.json`. Under supervision (`m3_supervision_v1`) the first fatal
+/// outcome or gap stops the batch, and the other slots don't all get to their
+/// end.
 fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
     use super::encoder_refusal_voids_v1::{
         collection_stop_v1, publish_stop_v1, void_summary_v1, CollectionStopReasonV1,
@@ -728,6 +730,7 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
             }
             // Every outcome, publication included, is a value: a job never
             // cancels its siblings, so the stop does not depend on scheduling.
+            // Under supervision a fatal outcome does stop the batch.
             let published = slot.result.and_then(|trajectory| {
                 let name = format!("episode-{index:04}.json");
                 let publish = || -> Result<PinnedFileV1, String> {

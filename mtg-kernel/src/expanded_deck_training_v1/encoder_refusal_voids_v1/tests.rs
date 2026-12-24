@@ -1233,6 +1233,19 @@ fn write_halt_ledger_v1(
     )
 }
 
+/// The scheduled game in `slot` halted after one policy step.
+#[cfg(feature = "eternal-fixtures")]
+fn scheduled_halt_v1(fixture: &FixtureV1, slot: usize) -> NonNaturalLedgerEntryV1 {
+    let episode = &fixture.episodes[slot];
+    NonNaturalLedgerEntryV1 {
+        episode_id: episode.id.clone(),
+        seed: episode.seed,
+        starting_player: episode.starting_player,
+        decks: episode.selected.each_ref().map(|deck| deck.label.clone()),
+        ..halt_at_v1(slot)
+    }
+}
+
 /// A by-name run charges every halt to an action. A row without that is an
 /// error there, and a row with it is one everywhere else.
 #[cfg(feature = "eternal-fixtures")]
@@ -1244,13 +1257,7 @@ fn ledgers_name_a_charged_action_exactly_in_by_name_runs() {
     for episode in &mut by_name {
         episode.hand_knowledge_by_name_v2 = true;
     }
-    let mut plain = halt_at_v1(1);
-    let episode = &fixture.episodes[1];
-    plain.episode_id = episode.id.clone();
-    plain.seed = episode.seed;
-    plain.starting_player = episode.starting_player;
-    plain.decks = episode.selected.each_ref().map(|deck| deck.label.clone());
-    // Each of these games halted after one policy step.
+    let plain = scheduled_halt_v1(&fixture, 1);
     let with_charge = |last_action, physical_decisions| {
         let mut entry = plain.clone();
         entry.charge = Some(HaltChargeV1::new(last_action, physical_decisions));
@@ -1262,6 +1269,7 @@ fn ledgers_name_a_charged_action_exactly_in_by_name_runs() {
     let no_action = with_charge(None, 0);
     let kinds = both_kinds_v1().config.eligible_kinds;
     let (voids, _) = write_void_ledger_v1(&fixture, "no-voids", Vec::new());
+    let episode = &fixture.episodes[1];
     let second = derived_retry_seed_v1(&episode.id, episode.seed, 1);
     for (name, entry, in_by_name, elsewhere) in [
         ("plain", plain, false, true),
@@ -1294,6 +1302,44 @@ fn ledgers_name_a_charged_action_exactly_in_by_name_runs() {
             );
         }
     }
+}
+
+/// A resume reads the ledgers of a saved collection again. In a run that
+/// charges none of its halts it takes a row without a `charge`, but not one
+/// that says `null`.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_resume_refuses_a_null_charge() {
+    let fixture = fixture_v1("t15-null-charge", 2_026_122_395, 2);
+    let (command, episodes) = (both_kinds_v1(), &fixture.episodes);
+    let halts = vec![scheduled_halt_v1(&fixture, 1)];
+    let summary = void_summary_v1(&command, episodes, &[], &halts).unwrap();
+    let (voids, count) = write_void_ledger_v1(&fixture, "no-voids", Vec::new());
+    let mut ledger = json!(NonNaturalLedgerV1 {
+        schema: NON_NATURAL_LEDGER_SCHEMA_V1.into(),
+        entries: halts,
+    });
+    let resume = |name: &str, ledger: &Value| {
+        let saved = json!({
+            "encoder_refusal_voids": command,
+            "encoder_refusal_void_ledger": voids,
+            "encoder_refusal_attempts": count,
+            "encoder_refusal_void_summary": summary,
+            "non_natural_ledger": publish_json(&fixture.root, name, ledger).unwrap(),
+        });
+        validate_completed_void_collection_v1(&saved, &command, episodes, 0.5)
+    };
+    let second = derived_retry_seed_v1(&episodes[1].id, episodes[1].seed, 1);
+    assert_eq!(
+        resume("left-out.json", &ledger).unwrap(),
+        [None, Some(second)]
+    );
+    ledger["entries"][0]["charge"] = Value::Null;
+    let error = resume("null.json", &ledger).unwrap_err();
+    assert!(
+        error.contains("null, expected struct HaltCharge"),
+        "{error}"
+    );
 }
 
 #[test]

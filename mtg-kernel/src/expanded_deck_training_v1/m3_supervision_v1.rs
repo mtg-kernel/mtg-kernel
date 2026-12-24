@@ -70,8 +70,9 @@
 //! leaves the same files, with these differences: it needs no permission,
 //! every accepted decision renews a game's clock, no game is repeated, every
 //! refusal is a cause, and `game-U-S.json` holds the result of slot S. `gap`
-//! lists the results that are on file by then, `final` all of them. The
-//! result of a failed game is part of its cause.
+//! lists the results that the batch has registered by then, `final` all of
+//! them. A result is on file a moment before it is registered. The result of
+//! a failed game is part of its cause.
 
 use super::encoder_refusal_voids_v1::{
     CollectionStopReasonV1, EncoderRefusalVoidEntryV1, EncoderRefusalVoidsV1, SlotFailureV1,
@@ -232,6 +233,9 @@ pub(crate) enum Moment<'a> {
     /// and checks a natural end. A refused game gets here twice: before the
     /// refusal is recorded, and when the collector leaves the game.
     GameOver(usize),
+    /// The trainer has an attempt in this slot back, with a game or an error,
+    /// and hasn't looked at it yet.
+    Back(usize),
     /// The collector knows the outcome, and the batch doesn't.
     Returned(usize),
     /// An attempt in this slot is over, and the batch knows what follows.
@@ -1518,9 +1522,11 @@ impl Batch {
     }
 
     /// Writes down the first gap with everything that this look shows, and
-    /// stops the batch. The lock stays taken, so nothing starts, ends or fails
-    /// between the look and the file. The deciding game is the same for good:
-    /// whatever expires later has a later deadline.
+    /// stops the batch. The lock stays taken, so between the look and the file
+    /// the batch starts, classifies and registers nothing. A game can still
+    /// mark its own end meanwhile. The file shows the look and not that. The
+    /// deciding game is the same for good: whatever expires later has a later
+    /// deadline.
     fn keep_gap(
         &self,
         state: &mut State,
