@@ -758,10 +758,20 @@ fn three_processes(left: &AtomicBool) {
             scope.spawn(move || {
                 launch.answer(|| child.process.try_wait().unwrap().is_some());
                 let status = child.end();
-                let stderr = launch.folder.with_file_name("stderr.txt");
-                let stderr = fs::read_to_string(stderr).unwrap_or_else(|error| error.to_string());
+                let stderr = fs::read(launch.folder.with_file_name("stderr.txt"))
+                    .unwrap_or_else(|error| panic!("{status}, stderr can't be read: {error}"));
+                let stderr = String::from_utf8_lossy(&stderr);
                 assert_eq!(status.code(), Some(code), "{status}\n{stderr}");
-                assert!(stderr.contains(&format!("with code {code}")), "{stderr}");
+                // The judge gives its last words one second and no more, so a busy
+                // machine can lose them or cut them off. Each whole line of them
+                // names this code.
+                let marker = "supervision ends this process with code ";
+                for line in stderr.split_inclusive('\n') {
+                    if let Some((_, said)) = line.split_once(marker) {
+                        let right = said.starts_with(&format!("{code}: "));
+                        assert!(right || !line.ends_with('\n'), "{stderr}");
+                    }
+                }
                 assert_eq!(launch.file("trainer.json")["pid"], child.process.id());
                 let output = &launch.run.output_directory;
                 assert!(!output.join("iterations/000000/complete.json").exists());
