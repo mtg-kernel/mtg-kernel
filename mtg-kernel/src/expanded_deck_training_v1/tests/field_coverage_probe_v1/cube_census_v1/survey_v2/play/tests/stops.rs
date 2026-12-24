@@ -314,3 +314,63 @@ fn issue1342_survey_play_other_endings() {
     assert_eq!(seen.game["ending"], ending);
     assert_eq!(seen.rows.len(), 1);
 }
+
+/// Eight Nomads en-Kor of the starting player, and so many of their abilities
+/// on the stack. Each costs {0} and is aimed at one of them.
+fn nomads(abilities: usize) -> Option<GameState> {
+    let cards = position(0, |state, actor| {
+        for _ in 0..8 {
+            put(state, actor, "Nomads en-Kor", Zone::Battlefield);
+        }
+    });
+    let session = session(&game(0, json!({})));
+    let mut session = session.rebuilt_with_state_v1(cards.unwrap(), &Default::default());
+    for _ in 0..abilities {
+        answer(&mut session, 0);
+        answer(&mut session, 0);
+    }
+    assert_eq!(session.game_state().stack.len(), abilities);
+    Some(session.game_state().clone())
+}
+
+/// Random play puts such abilities on the stack faster than they resolve.
+/// Without the limit the stack grows on and on. With it the game is the same up
+/// to 128 objects, and the first decision with more is never shown.
+#[test]
+fn issue1342_survey_play_stack_limit() {
+    let base = flat_v9_policy();
+    let start = nomads(124);
+    let play = |limit: Option<u32>| {
+        let mut game = game(0, json!({"max_physical_decisions": 70}));
+        assert_eq!(game.episode.max_stack_objects, Some(128));
+        game.episode.max_stack_objects = limit;
+        // The source of every object on the stack, at each decision shown.
+        let mut stacks: Vec<Vec<u32>> = Vec::new();
+        let seen = watch(&base, &game, start.clone(), |stage, time, live| {
+            if stage == "menu" && time > 1 {
+                let stack = &live.session.game_state().stack;
+                stacks.push(stack.iter().map(|item| item.source.0).collect());
+            }
+        });
+        assert_eq!(seen.rows.len(), stacks.len());
+        (seen, stacks)
+    };
+    let (free, grown) = play(None);
+    let (limited, stacks) = play(Some(128));
+    free.stopped("terminal_limit", "terminal");
+    let sizes: Vec<usize> = grown.iter().map(Vec::len).collect();
+    let over = sizes.iter().position(|&size| size > 128);
+    let over = over.unwrap_or_else(|| panic!("{sizes:?}"));
+    assert!(sizes[sizes.len() - 1] > 145, "{sizes:?}");
+
+    assert!(stacks == grown[..over]);
+    assert!(stacks.iter().any(|stack| stack.len() == 128));
+    limited.stopped("terminal_halted", "terminal");
+    let source = grown[over][128];
+    let reason = format!("engine_halted:StackSizeCapExceeded:source:{source}");
+    let ending = unfinished("halted", "fail_closed", &reason);
+    assert_eq!(limited.game["ending"], ending);
+    let mut same = free.rows[..over].to_vec();
+    same[over - 1]["reply"] = json!("terminal");
+    assert!(limited.rows == same);
+}

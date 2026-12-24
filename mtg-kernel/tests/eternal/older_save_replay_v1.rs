@@ -7,12 +7,15 @@
 //! changed something earlier in the step, an older save at the question stops,
 //! even though the question is the same.
 //!
-//! The saves in `fixtures/older_saves_v1` were written by
+//! The `1492-*` saves in `fixtures/older_saves_v1` were written by
 //! `c75c24545e7c47217518d4f9b283d2005f4f50a8`. That version still recorded a
 //! tap when Dispatch resolved for a creature that was already tapped. The
 //! scene is Dispatch with metalcraft on a creature that wears Sheltered by
 //! Ghosts, which had exiled the caster's Meddling Mage. That version loaded
 //! all four saves again and went on with every letter.
+
+#[path = "older_save_replay_v1/popular_copies_v1.rs"]
+mod popular_copies_v1;
 
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision, UnsupportedMechanic};

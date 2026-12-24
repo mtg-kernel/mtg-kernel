@@ -142,13 +142,14 @@ No command repeats a run that finished. The only files that a command deletes ar
 
 ## The committed sample run
 
-`tests/fixtures/survey_run_v1` is one finished run with made-up cards. The test `issue1342_survey_rehearsal_remakes_the_committed_run` makes it again. If a file differs, it fails and prints the new files. Three kinds of change do that:
+`tests/fixtures/survey_run_v1` is one finished run with a made-up list of real cards. The test `issue1342_survey_rehearsal_remakes_the_committed_run` makes it again. If a file differs, it fails and prints the new files. Four kinds of change do that:
 
 - **Any change to the Eternal card table,** also a new card at its end, because the files hold the table's hash. Whoever changes `EXPECTED_ETERNAL` in `card_def.rs` renews the sample too.
 - **A changed value in `survey_rules_draft.json`,** except `final_count`, which the test sets itself. Give that pull request the label `ci:full`, because files under `tools/` alone start no Rust test before the merge.
 - **A change to the engine, the policy or its input that alters one of the four games.** A new engine rules number alone does not.
+- **A changed stack limit in `A2_CAPS`** (`cube_b_census_v1.rs`), because every deck row holds it. `MAX_STACK_OBJECTS` in `survey_common.py` and `decks.jsonl` in `tests/fixtures/survey_deal_v1` have to change with it.
 
-If the test names neither `run/ledger.jsonl` nor `run/games.jsonl`, the games are the same as before. If it shows `broken_check`, renew nothing: the program found a fault. If it names `SAMPLE_DEAL`, the games no longer end in both ways. Change that constant in `rehearsal.rs` until one game ends by itself and another reaches the limit, and run the test again.
+If the test names neither `run/ledger.jsonl` nor `run/games.jsonl`, the games are the same as before. If it shows `broken_check`, renew nothing: the program found a fault. If it names `SAMPLE_DEAL`, the games no longer end in both ways. Change that constant in `rehearsal.rs` until one game ends by itself and another reaches a decision limit, and run the test again.
 
 Save the log of a CI job on x86-64 Linux as `job.log`, and replace the whole folder:
 

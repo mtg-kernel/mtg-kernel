@@ -148,7 +148,7 @@ class Run:
         ending = None
         if kind in ("terminal_halted", "terminal_before_menu") or variant == "step_halted":
             ending = dict(classification="halted", outcome="halted", code="fail_closed",
-                          reward=[0, 0], winner=None, reason="engine_halted:test")
+                          reward=[0, 0], winner=None, reason="engine_halted:StackSizeCapExceeded:source:7")
         if kind == "terminal_limit":
             ending = dict(classification="truncated", outcome="truncated", code="decision_cap",
                           reward=[0, 0], winner=None, reason=f"policy_step_cap_reached:{ep['max_policy_steps']}")

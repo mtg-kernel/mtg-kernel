@@ -683,7 +683,8 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
 /// Wave E7a's copy swaps the definition until it leaves; the copy enters
 /// tapped and with the copied land's "enters with" counters.
 fn enter_as_copy(state: &mut GameState, deeps: ObjectId, copied: u16) {
-    crate::eternal_legacy_e7a_v1::become_copy(state, deeps, copied, 0);
+    let kind = crate::copy_order_v1::CopyKindV1::EchoingDeeps;
+    crate::eternal_legacy_e7a_v1::become_copy(state, deeps, kind, copied, 0);
     let cave = Subtype::Cave.stable_id();
     let live = state.objects.get_mut(deeps);
     if !live.v4.effective_subtype_ids.contains(&cave) {

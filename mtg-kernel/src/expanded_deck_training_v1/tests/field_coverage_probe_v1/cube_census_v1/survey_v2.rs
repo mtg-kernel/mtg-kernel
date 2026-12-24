@@ -13,8 +13,13 @@ mod stop_row;
 
 use super::super::super::uniform_selector_tests::flat_v9_policy;
 use super::*;
+use crate::cube_b_census_v1::A2_CAPS;
 use crate::cube_seed_guard_v1::CubeSeedLockV1;
 use std::cell::{Cell, RefCell};
+
+/// The stack limit of the Cube training. Every game has it, and no deal can ask
+/// for another one.
+const MAX_STACK_OBJECTS: u32 = A2_CAPS.max_stack_objects.expect("a limit");
 
 /// A game that passed every start check.
 #[derive(Debug)]

@@ -27,6 +27,8 @@ COLOURS = dict(zip(
 ))
 INPUTS = "cube_list gaps removals card_ids reference_card_ids".split()
 LIMITS = ["max_physical_decisions", "max_policy_steps"]
+# The stack limit of the Cube training. Every game has it, and no deal can ask for another one.
+MAX_STACK_OBJECTS = 128
 
 
 class Refusal(ValueError):
@@ -351,5 +353,5 @@ class Dealer:
                        opening="london-v1", mulligan_modes=["learned"] * 2,
                        deck_format="limited40-v1", priority_windows=["engine-windows-v1"] * 2,
                        cube_flat_action_contract=True, flat_v9=True, hand_knowledge_by_name_v2=True,
-                       **{k: self.deal[k] for k in LIMITS})
+                       max_stack_objects=MAX_STACK_OBJECTS, **{k: self.deal[k] for k in LIMITS})
         return dict(profile="cube-hand/v2", index=index, episode=episode)

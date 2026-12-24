@@ -6862,6 +6862,15 @@ fn halt_zone_pt_v1(state: &mut GameState, source: ObjectId) {
     ));
 }
 
+/// Whether none of the printed abilities of `object` works as it leaves the
+/// battlefield: an effect removed them, or it is a land card that is no land now and
+/// had nothing there but the mana of the land types it lost.
+fn leaves_without_printed_abilities(state: &GameState, object: ObjectId) -> bool {
+    !crate::continuous_characteristics_v1::printed_abilities_active(state, object)
+        || (cfg!(feature = "eternal-fixtures")
+            && crate::eternal_legacy_e8a_v1::statics::drops_land_type_setter(state, object))
+}
+
 /// The same native allocator/reset is used by commit and the final-scene check.
 /// Scene mode never publishes departure receipts or invokes event observers.
 struct NativeMaterializationInputV1<'a> {
@@ -7288,11 +7297,8 @@ fn materialize_event_v1(
                     return None;
                 }
                 if from == Zone::Battlefield
-                    && abilities_removed_before.unwrap_or_else(|| {
-                        !crate::continuous_characteristics_v1::printed_abilities_active(
-                            state, z.object,
-                        )
-                    })
+                    && abilities_removed_before
+                        .unwrap_or_else(|| leaves_without_printed_abilities(state, z.object))
                 {
                     let marker = CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
                         object: z.object,
@@ -7308,6 +7314,7 @@ fn materialize_event_v1(
                     crate::eternal_cube_c8b_v1::before_departure(state, z.object, z.to_zone);
                     crate::eternal_cube_c8c_v1::note_departure(state, z.object);
                     crate::eternal_cube_c9a_v1::before_departure(state, z.object, z.to_zone, true);
+                    crate::copy_order_v1::unwind_before_departure(state, z.object);
                 }
                 #[cfg(feature = "limited-fdn-fixtures")]
                 if from == Zone::Battlefield {
@@ -7366,6 +7373,7 @@ fn materialize_event_v1(
                     crate::eternal_cube_c8b_v1::before_departure(state, z.object, z.to_zone);
                     crate::eternal_cube_c8c_v1::note_departure(state, z.object);
                     crate::eternal_cube_c9a_v1::before_departure(state, z.object, z.to_zone, false);
+                    crate::copy_order_v1::unwind_before_departure(state, z.object);
                 }
                 #[cfg(feature = "limited-fdn-fixtures")]
                 if from == Zone::Battlefield {
@@ -7662,6 +7670,17 @@ fn materialize_event_v1(
             if let Some(init) = &t.initialization_v48 {
                 init.creature_grant_v1.install_on_copy(state, object);
             }
+            // What a copied permanent's own copy effect added is there before
+            // any rule reads how the token enters. A token that can itself enter
+            // as a copy gets it only afterwards, because that copy replaces it.
+            #[cfg(feature = "eternal-fixtures")]
+            let enters_as_a_copy = crate::eternal_cube_c8b_v1::enters_as_a_copy(t.token_def);
+            #[cfg(feature = "eternal-fixtures")]
+            if !enters_as_a_copy {
+                crate::eternal_cube_c8b_v1::apply_pending_token_mods(state, object);
+            }
+            #[cfg(feature = "eternal-fixtures")]
+            crate::eternal_pauper_pf2c_v1::apply_pending_token_prototyped(state, object);
             let tallies = &mut state.players[t.controller.index()].turn_tallies_v1;
             if tallies.enabled {
                 tallies.tokens_created = tallies.tokens_created.saturating_add(1);
@@ -7743,9 +7762,9 @@ fn materialize_event_v1(
                 }
             }
             #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_cube_c8b_v1::apply_pending_token_mods(state, object);
-            #[cfg(feature = "eternal-fixtures")]
-            crate::eternal_pauper_pf2c_v1::apply_pending_token_prototyped(state, object);
+            if enters_as_a_copy {
+                crate::eternal_cube_c8b_v1::apply_pending_token_mods(state, object);
+            }
             initialize_entry_counters(state, object, false, counter_input.as_ref());
             if season_entry_active {
                 crate::standard_cards_v1::initialize_entry_counters(
@@ -8933,10 +8952,7 @@ fn commit_batch_survivors_native(
             .iter()
             .map(|event| match event {
                 ProposedEvent::ZoneChange(change) => {
-                    !crate::continuous_characteristics_v1::printed_abilities_active(
-                        state,
-                        change.object,
-                    )
+                    leaves_without_printed_abilities(state, change.object)
                 }
                 _ => false,
             })

@@ -6107,10 +6107,14 @@ mod copied_permanent {
     }
 
     /// Saheeli makes a Thespian's Stage that is a copy of Great Furnace a copy
-    /// of Sol Ring as well. The saved copies don't tell which one came first,
-    /// so every export refuses until Saheeli's copy ends.
+    /// of Sol Ring as well. The game saves which copy came first, so it exports
+    /// and plays on, and the row follows the Stage to its new number. An older
+    /// save has no such row. Then every export refuses until Saheeli's copy
+    /// ends.
     #[test]
-    fn issue1560_two_copies_on_one_permanent_are_refused() {
+    fn issue1560_two_copies_on_one_permanent_export_with_their_order() {
+        use crate::copy_order_v1::CopyKindV1;
+
         let [stage, furnace] = By::Stage.cards();
         let mine = [stage, SAHEELI, "Sol Ring"];
         for me in BOTH {
@@ -6125,20 +6129,36 @@ mod copied_permanent {
             cast(&mut state, me, saheeli, &mana, &[]);
             activate(&mut state, me, saheeli, &[], &[stage, ring]);
             assert_eq!(shown(&state, stage), "Sol Ring");
+            float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+            check(&state, &lists, "two copies", Next::Turns(2));
+            check_records(&state, &lists, "two copies", stage, def(mine[0]));
+
+            let mut older = state.clone();
+            older.eternal_v1.as_mut().unwrap().copy_order = Default::default();
             for viewer in BOTH {
                 for &(mode, export) in modes(&state, &lists, "two copies") {
+                    let at = format!("two copies, {mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists)).unwrap();
+                    let rows = &out.state.eternal_v1.as_ref().unwrap().copy_order.rows;
+                    assert_eq!(rows.len(), 1, "{at}");
+                    assert_eq!(Some(rows[0].host.object), number(&out, stage), "{at}");
+                    let copies = [CopyKindV1::Stage, CopyKindV1::Saheeli];
+                    assert_eq!(rows[0].copies, copies, "{at}");
                     assert_export_refused(
-                        export(&token_input(&state, viewer, &lists)),
+                        export(&token_input(&older, viewer, &lists)),
                         RefusalCodeV1::R2,
                         "several copies on one permanent leave its own card open",
-                        &format!("two copies, {mode}, {viewer:?}"),
+                        &format!("{at}, older save"),
                     );
                 }
             }
-            pass_turns(&mut state, 1, &[]);
-            assert_eq!(shown(&state, stage), furnace);
-            float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
-            check(&state, &lists, "one copy left", Next::Turns(2));
+            for (label, mut state) in [("its row", state), ("no row", older)] {
+                let label = format!("one copy left, {label}");
+                pass_turns(&mut state, 1, &[]);
+                assert_eq!(shown(&state, stage), furnace, "{label}");
+                float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+                check(&state, &lists, &label, Next::Turns(2));
+            }
         }
     }
 

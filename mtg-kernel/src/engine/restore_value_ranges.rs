@@ -955,6 +955,11 @@ fn check_copy_layers(state: &GameState, ranges: &Ranges) -> RestoreCheck {
                 ranges.printing(copy.orig_card_def, "saved copy printing"),
             )?;
         }
+        for row in &eternal.copy_order.rows {
+            let host = row.host.object;
+            ranges.at(host, row.host.check(ranges, "permanent with a copy effect"))?;
+        }
+        crate::copy_order_v1::check_rows(state)?;
         for &(_, caster) in &eternal.e7b.casters {
             ranges.at(ObjectId(0), caster.check(ranges, "original spell caster"))?;
         }
