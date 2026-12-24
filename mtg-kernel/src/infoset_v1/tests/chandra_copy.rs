@@ -11,6 +11,7 @@ use crate::card_def::card_id_by_name;
 use crate::effect::EffectOp;
 use crate::engine::{self, advance_until_decision, issue_and_step_for_test};
 use crate::engine::{Action, CastMode, Decision};
+use crate::eternal_cards_v1::owned_draws_v1::{standstill, JournalV1};
 use crate::event::{propose_and_commit, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
@@ -687,6 +688,146 @@ fn issue1585_a_waiting_chandra_trigger_keeps_a_gone_spell_copy_as_its_target() {
                     check_gone_copy(imported.game_state(), &at);
                 }
             }
+        }
+    }
+}
+
+/// P0 has priority with Chandra's trigger and, below it, a trigger of
+/// Standstill. Both came from P0's Lightning Bolt. Haywire Mite has exiled
+/// Standstill, Commandeer took the Bolt, Counterspell countered it, and Relic
+/// of Progenitus exiled it from the graveyard.
+fn stolen_under_standstill() -> (GameState, [Vec<u16>; 2]) {
+    let mut lists = [
+        [
+            CHANDRA,
+            "Lightning Bolt",
+            "Counterspell",
+            "Haywire Mite",
+            "Relic of Progenitus",
+            "Standstill",
+        ]
+        .map(id)
+        .to_vec(),
+        vec![id("Commandeer")],
+    ];
+    for list in &mut lists {
+        list.extend([id("Island"); 6]);
+    }
+    let mut state = copy_game(&lists, &[P0, P1, P0, P0, P0, P0, P0, P0]);
+    let one = [(ManaColor::C, 1)];
+    let six = [(ManaColor::R, 2), (ManaColor::C, 4)];
+    let two = [(ManaColor::U, 1), (ManaColor::C, 1)];
+    let [mite, relic, chandra, standstill] = [
+        ("Haywire Mite", &one[..]),
+        ("Relic of Progenitus", &one[..]),
+        (CHANDRA, &six[..]),
+        ("Standstill", &two[..]),
+    ]
+    .map(|(name, mana)| {
+        let card = cast(&mut state, P0, name, mana, None);
+        pass_until_stack_empty(&mut state);
+        assert_eq!(state.objects.get(card).zone, Zone::Battlefield, "{name}");
+        card
+    });
+    let red = [(ManaColor::R, 1)];
+    let aim = Some(Target::Player(P1));
+    let bolt = cast(&mut state, P0, "Lightning Bolt", &red, aim);
+    let decision = advance_until_decision(&mut state);
+    let Decision::OrderTriggers { pending, .. } = &decision else {
+        panic!("{decision:?}");
+    };
+    // The last one resolves first.
+    let order = [standstill, chandra].map(|source| {
+        let place = pending.iter().position(|trigger| trigger.source == source);
+        place.expect("both have triggered")
+    });
+    issue_and_step_for_test(&mut state, Action::OrderTriggers(order.to_vec())).unwrap();
+    let use_ability = |state: &mut GameState, source, target| {
+        issue_and_step_for_test(state, Action::ActivateAbility(source, 0)).unwrap();
+        issue_and_step_for_test(state, Action::ChooseTarget(target)).unwrap();
+    };
+    advance_until_decision(&mut state);
+    state.players[P0.index()].mana_pool[ManaColor::G.pool_index()] = 1;
+    use_ability(&mut state, mite, Target::Object(standstill));
+    // The Mite's own trigger resolves first.
+    pass_both(&mut state);
+    pass_both(&mut state);
+    assert_eq!(state.objects.get(standstill).zone, Zone::Exile);
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    let seven = [(ManaColor::U, 2), (ManaColor::C, 5)];
+    let bolt_row = Some(Target::Object(bolt));
+    cast(&mut state, P1, "Commandeer", &seven, bolt_row);
+    pass_both(&mut state);
+    let keep = Action::ChooseEffectTarget(Target::Player(P1));
+    issue_and_step_for_test(&mut state, keep).unwrap();
+    advance_until_decision(&mut state);
+    let blue = [(ManaColor::U, 2)];
+    cast(&mut state, P0, "Counterspell", &blue, bolt_row);
+    pass_both(&mut state);
+    assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+    use_ability(&mut state, relic, Target::Player(P0));
+    pass_both(&mut state);
+    let choice = Action::ChooseEffectTarget(Target::Object(bolt));
+    issue_and_step_for_test(&mut state, choice).unwrap();
+    let decision = advance_until_decision(&mut state);
+    assert!(
+        matches!(decision, Decision::CastSpellOrPass { player: P0, .. }),
+        "{decision:?}"
+    );
+    assert_eq!(state.objects.get(bolt).zone, Zone::Exile);
+    let [below, trigger] = state.stack.as_slice() else {
+        panic!("{:?}", state.stack);
+    };
+    assert_eq!(below.source, standstill);
+    let saved = snapshot(trigger);
+    assert_eq!((saved.source, saved.controller), (bolt, P1));
+    (state, lists)
+}
+
+/// Resolves everything. Standstill's trigger can't sacrifice it any more, so
+/// nobody draws.
+fn check_no_draw(waiting: &GameState, at: &str) {
+    let mut state = waiting.clone();
+    let hands = |state: &GameState| state.players.each_ref().map(|player| player.hand.len());
+    loop {
+        let action = match advance_until_decision(&mut state) {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::ChooseEffectTargets { .. } => Action::FinishEffectSelection,
+            other => panic!("{at}: {other:?}"),
+        };
+        issue_and_step_for_test(&mut state, action).unwrap();
+    }
+    assert_eq!(hands(&state), hands(waiting), "{at}");
+    let skipped = state.engine.event_history.iter().any(|event| {
+        matches!(event, CommittedEvent::EternalOwnedDrawV1 { journal }
+            if matches!(**journal, JournalV1::StandstillV1(standstill::JournalV1::Skipped { .. })))
+    });
+    assert!(skipped, "{at}");
+}
+
+/// The export keeps the stolen Bolt in its cast receipt for the trigger of
+/// Standstill. Chandra's trigger then needs it in the row in which the Bolt
+/// left the stack too, although the Bolt has moved again since.
+#[test]
+fn issue1691_a_waiting_standstill_trigger_keeps_how_the_stolen_spell_left() {
+    let (state, lists) = stolen_under_standstill();
+    check_copy(&state, Theft::KeepsTarget, "the original game");
+    check_no_draw(&state, "the original game");
+    let live = FastActorSessionV1::from_v3_fixture_state(state.clone());
+    for (mode, export) in EXPORT_MODES {
+        for viewer in [P0, P1] {
+            let at = format!("{mode}, {viewer:?}");
+            let exported = export(&token_input(&state, viewer, &lists))
+                .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+            let payload = PayloadV1::new(&exported, &live, viewer, 0)
+                .unwrap_or_else(|| panic!("{at}: the position makes a payload"));
+            let imported = PayloadV1::from_bytes(&payload.to_bytes())
+                .unwrap()
+                .import()
+                .unwrap_or_else(|error| panic!("{at}: {error}"));
+            check_copy(imported.game_state(), Theft::KeepsTarget, &at);
+            check_no_draw(imported.game_state(), &at);
         }
     }
 }
