@@ -870,6 +870,18 @@ fn public_outcome(state: &GameState) -> Vec<Vec<String>> {
 fn assert_same_outcome(next: Next, game: &GameState, original: &GameState, at: &str) {
     assert_eq!(public_outcome(game), public_outcome(original), "{at}");
     let stop = |state: &GameState| (turns_begun(state), state.step);
+    {
+        // Only on this test branch: how many games stopped elsewhere. The test
+        // harness doesn't hold this output back.
+        use std::io::Write;
+        let place = if stop(game) == stop(original) {
+            "same"
+        } else {
+            "other"
+        };
+        let line = format!("STOPPED {place} | {next:?} | {at}\n");
+        std::io::stderr().write_all(line.as_bytes()).unwrap();
+    }
     if matches!(next, Next::Aim(..)) || stop(game) == stop(original) {
         let counts = |state: &GameState| {
             let players = state.players.iter();
