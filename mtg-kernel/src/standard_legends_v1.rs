@@ -447,10 +447,13 @@ fn granted_mana_colors(state: &GameState, object: ObjectId) -> Vec<crate::mana::
             return colors;
         }
         // Petrified Hamlet: 'Lands with the chosen name have "{T}: Add
-        // {C}."' Yavimaya, Cradle of Growth makes each land a Forest.
+        // {C}."' Yavimaya, Cradle of Growth makes each land a Forest. Its
+        // reader looks at the printed land only.
         let mut colors = crate::eternal_legacy_e5b_v1::granted_mana_colors(state, object);
         for color in crate::eternal_legacy_e7a_v1::granted_mana_colors(state, object) {
-            if !colors.contains(&color) {
+            if !colors.contains(&color)
+                && crate::eternal_legacy_e8a_v1::statics::takes_land_types(state, object)
+            {
                 colors.push(color);
             }
         }

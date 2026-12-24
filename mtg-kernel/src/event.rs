@@ -6862,6 +6862,15 @@ fn halt_zone_pt_v1(state: &mut GameState, source: ObjectId) {
     ));
 }
 
+/// Whether none of the printed abilities of `object` works as it leaves the
+/// battlefield: an effect removed them, or it is a land card that is no land now and
+/// had nothing there but the mana of the land types it lost.
+fn leaves_without_printed_abilities(state: &GameState, object: ObjectId) -> bool {
+    !crate::continuous_characteristics_v1::printed_abilities_active(state, object)
+        || (cfg!(feature = "eternal-fixtures")
+            && crate::eternal_legacy_e8a_v1::statics::drops_land_type_setter(state, object))
+}
+
 /// The same native allocator/reset is used by commit and the final-scene check.
 /// Scene mode never publishes departure receipts or invokes event observers.
 struct NativeMaterializationInputV1<'a> {
@@ -7288,11 +7297,8 @@ fn materialize_event_v1(
                     return None;
                 }
                 if from == Zone::Battlefield
-                    && abilities_removed_before.unwrap_or_else(|| {
-                        !crate::continuous_characteristics_v1::printed_abilities_active(
-                            state, z.object,
-                        )
-                    })
+                    && abilities_removed_before
+                        .unwrap_or_else(|| leaves_without_printed_abilities(state, z.object))
                 {
                     let marker = CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
                         object: z.object,
@@ -8946,10 +8952,7 @@ fn commit_batch_survivors_native(
             .iter()
             .map(|event| match event {
                 ProposedEvent::ZoneChange(change) => {
-                    !crate::continuous_characteristics_v1::printed_abilities_active(
-                        state,
-                        change.object,
-                    )
+                    leaves_without_printed_abilities(state, change.object)
                 }
                 _ => false,
             })

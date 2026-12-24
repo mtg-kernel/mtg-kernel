@@ -153,8 +153,9 @@ pub(crate) fn public_assignment_ids_v1(state: &GameState) -> Option<PublicCombat
     Some(PublicCombatAssignmentIdsV1 { phase, assignments })
 }
 
-pub(crate) fn start_first_wave(state: &mut GameState) {
-    let first_strikers = state
+/// The attacking and blocking creatures that deal first-strike damage now.
+fn first_strikers(state: &GameState) -> Vec<ObjectLinkV4> {
+    state
         .engine
         .combat
         .attackers
@@ -174,7 +175,11 @@ pub(crate) fn start_first_wave(state: &mut GameState) {
                     || engine::has_effective_keyword(state, id, Keywords::DOUBLE_STRIKE))
         })
         .map(|id| link(state, id))
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+pub(crate) fn start_first_wave(state: &mut GameState) {
+    let first_strikers = first_strikers(state);
     let phase = if first_strikers.is_empty() {
         DamagePhaseV1::Normal
     } else {
@@ -422,6 +427,45 @@ fn validate_pending(state: &GameState, pending: &PendingDamageV1) -> Result<(), 
                 }
             }
         }
+    }
+    if pending.range.is_some() {
+        validate_open_choice(state, pending)?;
+    }
+    Ok(())
+}
+
+/// Nothing in the game changes while a player assigns this damage. So the wave
+/// is still what it would be now, apart from the amounts. In a save from before
+/// a rules correction it may not be: a creature can deal other damage or none,
+/// need another amount for lethal damage, or be missing. Only a trampler's
+/// choices depend on that lethal amount, and trample itself changes nothing for
+/// a creature with one recipient, such as an unblocked attacker.
+fn validate_open_choice(state: &GameState, pending: &PendingDamageV1) -> Result<(), String> {
+    let rules = state
+        .engine
+        .combat
+        .foundations_v1
+        .as_ref()
+        .ok_or("combat rules disabled")?;
+    // After first-strike damage the list no longer has to match.
+    let first_strike_dealt =
+        rules.phase == DamagePhaseV1::Normal && !rules.first_strikers.is_empty();
+    let mut now = build_wave(state, rules.phase, &rules.first_strikers);
+    for (creature, saved) in now.creatures.iter_mut().zip(&pending.creatures) {
+        creature.amounts.clone_from(&saved.amounts);
+        if creature.recipients.len() == 1 {
+            creature.trample = saved.trample;
+        }
+        if !creature.trample {
+            for (recipient, saved) in creature.recipients.iter_mut().zip(&saved.recipients) {
+                recipient.lethal = saved.lethal;
+            }
+        }
+    }
+    if now.creatures != pending.creatures
+        || (!first_strike_dealt && first_strikers(state) != rules.first_strikers)
+    {
+        return Err("combat damage assignment changed".to_string());
     }
     Ok(())
 }

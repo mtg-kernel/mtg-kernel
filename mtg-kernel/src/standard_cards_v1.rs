@@ -3952,9 +3952,46 @@ pub(crate) fn activation_allowed(
     }
 }
 
+/// Whether `def` is a land card with a basic land type. All mana of such a card
+/// comes with its types (305.6), as a test checks for every one.
+pub(crate) fn has_basic_land_type(def: &CardDef) -> bool {
+    def.is_land
+        && def.subtypes.iter().any(|subtype| {
+            matches!(
+                subtype,
+                Subtype::Plains
+                    | Subtype::Island
+                    | Subtype::Swamp
+                    | Subtype::Mountain
+                    | Subtype::Forest
+            )
+        })
+}
+
+/// Whether the land card `object` lost the mana of its own abilities with its land
+/// types (305.6). Swift Reconfiguration made it a Vehicle (205.1a). That is all the
+/// mana such a card has, and no other rule in `mana_abilities_active` but the lock
+/// is about one. Mana that an effect grants it isn't part of this. The card is
+/// asked first, because that is cheap and enough for every other permanent. A copy
+/// keeps its mana for now, see `shows_its_own_front`.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn mana_left_with_land_types(
+    state: &GameState,
+    object: ObjectId,
+    def: &CardDef,
+) -> bool {
+    has_basic_land_type(def)
+        && !crate::engine::object_has_type(state, object, CardType::Land)
+        && crate::eternal_legacy_e8a_v1::statics::shows_its_own_front(state, object)
+}
+
 /// Whether `object`'s mana abilities exist on the face it shows.
 pub(crate) fn mana_abilities_active(state: &GameState, object: ObjectId, def: &CardDef) -> bool {
     if activations_locked(state, object) {
+        return false;
+    }
+    #[cfg(feature = "eternal-fixtures")]
+    if mana_left_with_land_types(state, object, def) {
         return false;
     }
     #[cfg(feature = "eternal-fixtures")]
@@ -5963,6 +6000,45 @@ pub(crate) fn active_aegis_copy(state: &GameState, object: ObjectId) -> bool {
             .iter()
             .any(|copy| copy.host == (object, state.objects.get(object).zone_change_count))
     })
+}
+
+/// Whether a copy effect applies to `object` now, whether it entered as a copy or
+/// became one.
+pub(crate) fn is_a_copy(state: &GameState, object: ObjectId) -> bool {
+    active_aegis_copy(state, object)
+        || crate::eternal_vintage_v1::active_copy(state, object)
+        || crate::eternal_legacy_e7a_v1::active_copy(state, object)
+        || crate::eternal_cube_c8b_v1::active_copy(state, object)
+        || crate::eternal_cube_c8c_v1::active_copy(state, object)
+}
+
+/// Whether the copies recorded for `object` leave open which card it is, although
+/// none runs now:
+/// - It was a copy in this stay. With the saved order of its copies (`copy_order_v1`)
+///   its card is known, but this still says "open". So a Vehicle that was a copy once
+///   keeps `main`'s behavior until it leaves, in new games too. The reason is a game
+///   from an older save without that order (#1211). There, when Shifting Woodland's
+///   copy ends, a lasting copy made by Thespian's Stage's ability ends with it,
+///   although it shouldn't, and afterwards nothing tells the two games apart.
+/// - It shows another card than its own. Only a game from an older save gets there.
+///   When two copies overlap in it and the earlier one ends first, the later one puts
+///   back what the earlier one had made of the permanent. The game doesn't correct
+///   that, also not when the permanent leaves and comes back. The first definition
+///   recorded for `object`, in this stay or an earlier one, is its own card: each copy
+///   records what it replaces before what it brings.
+///
+/// This may only keep a new rule from applying. It never says what `object` has.
+pub(crate) fn copies_leave_its_card_open(state: &GameState, object: ObjectId) -> bool {
+    let (Some(live), Some(standard)) = (state.objects.try_get(object), &state.standard_v1) else {
+        return false;
+    };
+    let mut recorded = standard
+        .copied_card_defs
+        .iter()
+        .filter(|&&(id, _, _)| id == object);
+    let own = recorded.clone().next().map(|&(_, _, own)| own);
+    own.is_some_and(|own| own != live.card_def)
+        || recorded.any(|&(_, stay, _)| stay == live.zone_change_count)
 }
 
 /// Recover the physical definition in older, noncast saves without an exile-departure receipt.

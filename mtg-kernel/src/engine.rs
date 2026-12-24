@@ -35615,7 +35615,12 @@ fn object_has_type_uncached(state: &GameState, id: ObjectId, card_type: CardType
         return true;
     }
     if crate::continuous_characteristics_v1::creature_override(state, id).is_some() {
-        return card_type == CardType::Creature;
+        // Only an animation later than the Aura is active here. It adds
+        // Artifact for Mishra's Foundry, but not the land's lost Land type.
+        return card_type == CardType::Creature
+            || (card_type == CardType::Artifact
+                && crate::continuous_characteristics_v1::animation(state, id)
+                    .is_some_and(|(animation, _)| animation.artifact));
     }
     if card_type == CardType::Creature && crate::standard_cards_v1::is_crewed_creature(state, id) {
         return true;
@@ -37774,7 +37779,8 @@ fn effective_subtype_ids_inner(
     {
         // A later subtype replacement (including Swift or Oko) supersedes
         // this grant even if Crew subsequently restores the creature type.
-        if !cfg!(feature = "eternal-fixtures")
+        // Without Eternal cards that is only checked beside a creature Aura.
+        if (!cfg!(feature = "eternal-fixtures") && override_effect.is_none())
             || replacement_timestamp.is_none_or(|replacement| timestamp > replacement)
         {
             subtype_ids.extend(animation.subtypes.iter().map(|subtype| subtype.stable_id()));
@@ -37819,9 +37825,11 @@ fn effective_subtype_ids_inner(
         subtype_ids.push(card_def::Subtype::Aura.stable_id());
     }
     // Yavimaya, Cradle of Growth: "Each land is a Forest in addition to its
-    // other land types."
+    // other land types." Its reader looks at the printed land only.
     #[cfg(feature = "eternal-fixtures")]
-    if crate::eternal_legacy_e7a_v1::is_extra_forest(state, id) {
+    if crate::eternal_legacy_e7a_v1::is_extra_forest(state, id)
+        && crate::eternal_legacy_e8a_v1::statics::takes_land_types(state, id)
+    {
         subtype_ids.push(card_def::Subtype::Forest.stable_id());
     }
     // Navigator's Compass: a basic land type in addition to the others.

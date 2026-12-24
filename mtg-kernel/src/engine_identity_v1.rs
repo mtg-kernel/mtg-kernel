@@ -18,6 +18,19 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
+/// 98 corrects lands that change what they are. If a land's own animation
+/// resolves after Witness Protection was attached to it, the animation applies
+/// in full, but a token and a land for which the game has recorded a copy stay
+/// as they were (#1442). The rest is in builds with the Eternal cards. A
+/// permanent that is no longer a land, such as Oko's Elk, gets no land type
+/// from another effect, so it has no mana from one and pays no cost as one
+/// (#1496). What is or was a copy can keep a type that it already had. A land
+/// that Swift Reconfiguration made a Vehicle loses the mana of its basic land
+/// types and gets no land type from another effect. Such a Vehicle stays as it
+/// was if it is a token or a copy, or was a copy, and under Blood Moon or
+/// another land type setter if it can have other abilities (#1519 in part).
+/// Alpine Moon keeps its chosen name while it is phased out (#1542).
+///
 /// 97 puts the copy effects on one permanent into their right order and lets a
 /// copy have more of what a copy effect added to the original, in builds with
 /// the Eternal cards. When one of several copies ends, the newest of the others
@@ -399,7 +412,7 @@ use serde_json::{json, Value};
 /// 1: the first recorded version. It includes "Complete dungeons after their
 /// room abilities leave the stack" (`5a8491a24`, merged by #566); engines that
 /// predate that change record no rules version.
-pub const ENGINE_RULES_VERSION_V1: u32 = 97;
+pub const ENGINE_RULES_VERSION_V1: u32 = 98;
 
 pub const ENGINE_IDENTITY_SCHEMA_V1: &str = "mtg-kernel-engine-identity/v1";
 
