@@ -132,8 +132,8 @@ fn latest_land_type_setter(
 /// A permanent that shows a nonland card now can still have the type of
 /// Vision Charm or Passage from when it was a land. It should lose that too
 /// and have its abilities. It doesn't yet: as a copy of Agatha's Soul Cauldron
-/// or Assimilation Aegis it could then use cards that another ability of the
-/// same permanent exiled (607.2a, 607.5).
+/// it could then use cards that an earlier Cauldron copy of the same permanent
+/// exiled (607.5).
 fn keeps_set_land_type(state: &GameState, object: ObjectId) -> bool {
     shows_nonland_card(state, object)
         || !regains_no_ability(state, object)
