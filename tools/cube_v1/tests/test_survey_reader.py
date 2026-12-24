@@ -218,6 +218,8 @@ class ReaderTests(unittest.TestCase):
             ("game", lambda r: r.games[0]["opening"].update(library_sha256="b" * 64)),
             ("game", lambda r: r.games[0]["opening"].update(pregame_decisions=[2, 0])),
             ("game", lambda r: r.decks[0]["episode"].update(postboard=True)),
+            ("game", lambda r: r.decks[0]["episode"].update(max_stack_objects=129)),
+            ("game", lambda r: r.decks[0]["episode"].pop("max_stack_objects")),
             ("game", lambda r: r.checks.update(difference="decks")),
             ("format", lambda r: r.games[0].update(elapsed_ns=1)),
             ("format", lambda r: r.checks.update(workers=2)),

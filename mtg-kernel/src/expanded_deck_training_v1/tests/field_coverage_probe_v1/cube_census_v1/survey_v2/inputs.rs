@@ -819,6 +819,7 @@ fn deck_row(deal: &Deal, index: usize, seed: u64, decks: &[ExpandedDeckListV1; 2
         "registered": decks, "selected": decks, "postboard": false,
         "max_physical_decisions": deal.max_physical_decisions,
         "max_policy_steps": deal.max_policy_steps,
+        "max_stack_objects": MAX_STACK_OBJECTS,
         "opening": "london-v1", "mulligan_modes": ["learned", "learned"],
         "deck_format": "limited40-v1",
         "priority_windows": ["engine-windows-v1", "engine-windows-v1"],
@@ -1577,19 +1578,17 @@ mod tests {
         let base = flat_v9_policy();
         let program = program(&base, &no_game);
         let kit = Kit::sample(&base);
-        let by_name = "/3/episode/hand_knowledge_by_name_v2";
-        for new in [
-            Some(json!(false)),
-            Some(json!(1)),
-            Some(json!("true")),
-            Some(Value::Null),
-            None,
+        for (key, wrong) in [
+            ("hand_knowledge_by_name_v2", json!([false, 1, "true", null])),
+            ("max_stack_objects", json!([127, 129, "128", null])),
         ] {
-            let refusal = refusal(&program, &kit.write(&*at("decks.jsonl", by_name, new)));
-            assert!(
-                refusal.starts_with("decks[3].episode.hand_knowledge_by_name_v2: given "),
-                "{refusal}"
-            );
+            let wrong = wrong.as_array().unwrap().iter().cloned();
+            for new in wrong.map(Some).chain([None]) {
+                let edit = at("decks.jsonl", &format!("/3/episode/{key}"), new);
+                let refusal = refusal(&program, &kit.write(&*edit));
+                let due = format!("decks[3].episode.{key}: given ");
+                assert!(refusal.starts_with(&due), "{refusal}");
+            }
         }
         for (place, new, says) in [
             ("index", json!(4), "index"),

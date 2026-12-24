@@ -60,11 +60,11 @@ CLEAN = "clean"
 # What a real crash check has to name: its approvals besides the hand profile, the signature of its rules, and the
 # survey's own lists. These leave a pool of so many cards.
 APPROVALS = {
-    "crash-check-review": "d614b8717ffef385f8c7afee9a9b03f91fb89dd508431847f7a4cb15d321145c",
-    "crash-check-rules": "56c9a6d5bd212bc8aeb72acbd3985f6d8f4eef2f8a9163cad388b918a7c5cfb6",
-    "owner-answer": "847db86a44d5f703c2422be8aedcad1938da75feb006602d58b4b0849f5f794d",
+    "crash-check-review": "a0cd40fc33245e1b16f000894909444bf3c53780999d77ee7b98149c433f707a",
+    "crash-check-rules": "963db49eae0c3c77b8dbe3d56ce832ba4aa9c25d338c06cd248948093009a3df",
+    "owner-answer": "5c64800822de180b63df51c95a3c28d9c76fe52f4b1c7d79238b428d5c6bad4a",
 }
-SIGNATURE = "ee3c40733f6dd7b5733eb6f948776fd52c51f1faf11a0545d4e0974f6ade9e2c"
+SIGNATURE = "e24b7e2141be68fdd2f1336aa08d2e136c08ef77e143dee72eabce4dcab8708f"
 LISTS = {
     "cube_list": "e647de154da68a25caf5c97f022a9466311b2bf9d604143f35ceef9ac6aaf02d",
     "gaps": "e42a19ef89a0cb984655d7ba25426371a664f345d3e074390a97f477dc5debee",

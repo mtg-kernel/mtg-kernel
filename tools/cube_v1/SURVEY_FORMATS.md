@@ -58,7 +58,7 @@ One set of games and the files they come from.
 |---|---|
 | `purpose` | `rehearsal`, `survey`, `confirmation`, `crash_check` or `crash_check_rehearsal`. Section 6.1 describes the last two |
 | `first`, `count` | The game numbers are `first` to `first + count - 1`. `count` is 1 to 100,000. Section 3 says which numbers are allowed |
-| `max_physical_decisions`, `max_policy_steps` | The session's two limits, each at least 1 |
+| `max_physical_decisions`, `max_policy_steps` | The two decision limits, each at least 1. The stack limit is no field of the deal (section 2.4) |
 | `cube_list`, `gaps`, `removals`, `card_ids` | File references |
 | `reference_card_ids` | A file reference or null. A second card ID file. Every tool checks its digest and form, and only the rebuild uses its content |
 | `approvals` | `{name, sha256}` rows, ascending by `name`, no name twice. Empty only in a rehearsal |
@@ -94,13 +94,15 @@ One row per game, in index order. For seed `N`, with `N` written as 16 lower-cas
 {"profile": "cube-hand/v2", "index": I, "episode": {
   "id": "cube-census-<N>", "seed": N, "starting_player": N mod 2, "learner_seat": 0,
   "registered": [deck 0, deck 1], "selected": [deck 0, deck 1], "postboard": false,
-  "max_physical_decisions": ..., "max_policy_steps": ...,
+  "max_physical_decisions": ..., "max_policy_steps": ..., "max_stack_objects": 128,
   "opening": "london-v1", "mulligan_modes": ["learned", "learned"],
   "deck_format": "limited40-v1", "priority_windows": ["engine-windows-v1", "engine-windows-v1"],
   "cube_flat_action_contract": true, "flat_v9": true, "hand_knowledge_by_name_v2": true}}
 ```
 
 A deck is `{"label": "cube-<N>-s<seat>-<pair>", "mainboard": [40 IDs in ascending order], "sideboard": []}`. `registered` and `selected` are equal. Section 4 says how to choose the cards.
+
+The two decision limits come from the deal. `max_stack_objects` is always 128, the stack limit of our Cube training: the session halts a game before any decision with more objects on the stack.
 
 ### 2.5 `permit.json`, schema `cube_survey_permit/v1`
 
@@ -226,8 +228,8 @@ Every game ends in exactly one class.
 | Class | When | Stage |
 |---|---|---|
 | `natural` | A confirmed choice finished the game normally | no stop row |
-| `terminal_limit` | After a confirmed choice the session ended the game at one of its limits | `terminal` |
-| `terminal_halted` | After a confirmed choice the session halted the game | `terminal` |
+| `terminal_limit` | After a confirmed choice the session ended the game at one of the two decision limits | `terminal` |
+| `terminal_halted` | After a confirmed choice the session halted the game. At the stack limit the reason is `engine_halted:StackSizeCapExceeded:source:<id>` | `terminal` |
 | `terminal_before_menu` | The session's first response was an ending of any kind | `terminal` |
 | `refused_configuration` | The kernel refused the episode's configuration | `configure` |
 | `refused_session` | The kernel refused the reset | `reset` |
@@ -506,11 +508,11 @@ The given digest is the one that was recorded for the permit. `VERDICT` must not
 
 - **Files:** every rule of sections 1 to 4, for which it makes the pool and every deck row again, every digest, the exit record with exit code 0, the exact set of files in the run folder, and `difference` null.
 - **Each run against its permit:** the digests in `started.json`, the measured executable if the permit names one, the measured policy, `kernel_carddb_hash` against the card ID file, the pool in `start_checks.json` and both of its digests, and `games` and `workers` in `timing.json`.
-- **Runs together:** no two with the same permit digest. One purpose: `rehearsal`, or `confirmation` in that mode and `survey` in the other two. `draft` rules fit only a `rehearsal`. One rules file, policy, source commit, measured executable, card list, gap file, removal file, card ID file, pool and pair of limits. All screens and repeats use one deal. The final run uses another deal, and the two ranges do not overlap. The counts equal the rules file's counts.
+- **Runs together:** no two with the same permit digest. One purpose: `rehearsal`, or `confirmation` in that mode and `survey` in the other two. `draft` rules fit only a `rehearsal`. One rules file, policy, source commit, measured executable, card list, gap file, removal file, card ID file, pool and pair of decision limits. All screens and repeats use one deal. The final run uses another deal, and the two ranges do not overlap. The counts equal the rules file's counts.
 - **Rows:** every played index once and in order, `seed`, `episode`, `starting_player` and `library_sha256` from the decks row, and `opening`.
 - **Decisions:** steps from 0 without a gap, counters, every word and stream end, every drawn choice, `source`, `reply`, and the opening by actor and by menu (section 7.4). All score and value bits are finite 32-bit values. `policy_choice` only has to be less than `width`. `shown` is null, or it has as many actions as `menu` and differs from it.
 - **Draws:** let `n` be the number of ledger rows. The uniform stream has `n` draws, or `n + 1` if a choice was drawn and not confirmed. Each policy stream has one draw per ledger row of its seat, and one more for the acting seat if the open decision was scored. In a `refusal_other` that one word may or may not be used.
-- **Class:** `stage`, `ending`, `choices`, `counters` and the described decision fit the class. For the three `terminal` classes `error` equals the ending's reason. In a refusal by the policy all three choices are null. In a `step_error` only `confirmed` is null. The last ledger row's `reply` is `terminal` in a `natural`, `terminal_limit` or `terminal_halted` game, either of the two in a `panic`, and `decision` in every other class. In all earlier rows it is `decision`.
+- **Class:** `stage`, `ending`, `choices`, `counters` and the described decision fit the class. A game that ended because of a decision limit after a confirmed choice is `terminal_limit`. One that halted at the stack limit is `terminal_halted`, with the reason in section 5.3. No row holds the size of the stack, so the reader cannot check that limit itself. For the three `terminal` classes `error` equals the ending's reason. In a refusal by the policy all three choices are null. In a `step_error` only `confirmed` is null. The last ledger row's `reply` is `terminal` in a `natural`, `terminal_limit` or `terminal_halted` game, either of the two in a `panic`, and `decision` in every other class. In all earlier rows it is `decision`.
 - **A panic or a failed check:** a `panic` or `broken_check` records what the program saw at that moment, and it always makes the run void. So only the types of these values are checked, and no other rule of this section applies to them: `opening` and `ending`; `decision`, `menu`, `shown`, `input_digest` and `choices.drawn` of its open decision; `end` and `draws` of its streams. `submitted` is null or equal to `drawn`, and `confirmed` is null. `refs`, `cards` and `cards_complete` still have to fit its menus.
 - **Cards:** it rebuilds `refs`, `cards` and both last actions from the menus. `cards_complete` must be false if `menu` is null, if `refs` is not whole, or if it has a null `name`. A null `live_name` alone does not make it false. It may be false in any other case too. `name` must equal the card ID file's name for every ID that file has. For other IDs, and for `live_name`, only the type can be checked. In a `terminal_limit` or `terminal_halted` game the source of `last_applied` has the same `name` and `live_name` as the `source` reference of that action in `refs`, if `refs` holds it.
 - **Screens and repeats:** all screens have the same bytes in the four files that depend only on the inputs. Each repeat has the same `start_checks.json`, and its rows equal the rows of index 0 in the screens.
