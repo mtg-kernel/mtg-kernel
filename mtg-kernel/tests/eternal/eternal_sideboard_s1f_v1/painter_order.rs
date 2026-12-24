@@ -711,8 +711,8 @@ fn reef_with(player: PlayerId, past: Past) -> (GameState, ObjectId, ObjectId) {
 /// #1442 isn't repaired for a permanent that is a copy, or was one since it entered.
 /// By the rules an activation after Witness Protection gives this Restless Reef
 /// deathtouch. The game reads the activation from the card that the permanent shows
-/// now, and can't tell whether that was the card then (#1211). So the Aura stays
-/// alone, as before #1442.
+/// now, and can't tell whether that was the card then. So the Aura stays alone, as
+/// before #1442.
 #[test]
 fn issue1442_a_later_activation_of_a_copy_still_misses_deathtouch() {
     for player in [P0, P1] {

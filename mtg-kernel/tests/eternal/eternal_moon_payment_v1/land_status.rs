@@ -1414,9 +1414,10 @@ fn issue1519_a_vehicle_that_copies_phantasmal_image_stays_as_it_was_under_blood_
 
 /// A Dryad Arbor that is a Vehicle has no land type under Blood Moon. Once Saheeli
 /// makes it a copy of that Phantasmal Image, it keeps the Mountain as on `main`,
-/// also after the copy ended. By the rules it loses that then, but the game can't
-/// always tell which card such a permanent is (#1211). When the card has left and
-/// come back as a new Vehicle, it has no land type again.
+/// also after the copy ended. By the rules it loses that then. The game leaves every
+/// permanent that was a copy as it is on `main`, because in an older save it can be
+/// the wrong card (#1211). When the card has left and come back as a new Vehicle, it
+/// has no land type again.
 #[test]
 fn issue1519_a_dryad_arbor_that_was_a_copy_keeps_a_set_type_until_it_leaves() {
     for actor in [P0, P1] {
@@ -1503,21 +1504,59 @@ fn destroy_aegis(state: &mut GameState, actor: PlayerId, aegis: ObjectId) {
     assert_eq!(state.objects.get(aegis).zone, Zone::Graveyard);
 }
 
+/// Whether the game was saved and loaded while two copies ran on one permanent.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Saved {
+    No,
+    Now,
+    /// A modeled save, no real older file: the test drops the order of the copies, which
+    /// older versions didn't save. Such a game plays on as it did then. When the older
+    /// copy ends, the permanent looks as it did before that copy. When the newer one
+    /// ends after that, the older one's look comes back, although no copy is left
+    /// (#1211).
+    Older,
+}
+
+impl Saved {
+    fn load(self, state: GameState) -> GameState {
+        match self {
+            Self::No => state,
+            Self::Now => reload_mana_game(&state),
+            Self::Older => load_older(without_copy_order(&state)),
+        }
+    }
+}
+
+/// A modeled older save: that of `state` without the order of its copies, which older
+/// versions didn't save.
+fn without_copy_order(state: &GameState) -> serde_json::Value {
+    let mut save = serde_json::to_value(state).unwrap();
+    let eternal = save["eternal_v1"].as_object_mut().unwrap();
+    assert!(eternal.remove("copy_order").is_some());
+    save
+}
+
+fn load_older(save: serde_json::Value) -> GameState {
+    let mut state: GameState = serde_json::from_value(save).unwrap();
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    state
+}
+
 /// Nissa animated `actor`'s land `name`. Saheeli made it the land `shown`, and then
 /// Assimilation Aegis made it Llanowar Elves. Saheeli's copy ended first, and in
-/// `actor`'s next turn Aegis was destroyed. The game now takes the land for `shown`.
-/// That is an older fault (#1211) and stays. Returns the land and the real `shown`.
-/// With `reload`, the game was saved while both copies ran.
+/// `actor`'s next turn Aegis was destroyed. The land is itself again. But a game from
+/// an older save takes it for `shown`. Returns the land and the real `shown`.
 fn land_left_as(
     actor: PlayerId,
     name: &str,
     shown: &str,
-    reload: bool,
+    saved: Saved,
 ) -> (GameState, ObjectId, ObjectId) {
     let (mut state, land, model, aegis) =
-        land_with_aegis(actor, name, shown, "Llanowar Elves", reload);
+        land_with_aegis(actor, name, shown, "Llanowar Elves", saved);
     destroy_aegis(&mut state, actor, aegis);
-    assert_eq!(state.objects.get(land).name, shown);
+    let now = if saved == Saved::Older { shown } else { name };
+    assert_eq!(state.objects.get(land).name, now);
     (state, land, model)
 }
 
@@ -1528,7 +1567,7 @@ fn land_with_aegis(
     name: &str,
     shown: &str,
     exiled: &str,
-    reload: bool,
+    saved: Saved,
 ) -> (GameState, ObjectId, ObjectId, ObjectId) {
     let mut state = game(actor);
     let land = put(&mut state, actor, name, Zone::Battlefield);
@@ -1548,9 +1587,7 @@ fn land_with_aegis(
     settled(&mut state);
     assert_eq!(state.objects.get(land).name, shown);
     equip_aegis(&mut state, actor, aegis, land, exiled);
-    if reload {
-        state = reload_mana_game(&state);
-    }
+    state = saved.load(state);
 
     to_next_own_main(&mut state, actor);
     let host = state.objects.get(aegis).v4.attached_to;
@@ -1584,9 +1621,10 @@ fn check_only_source(
 }
 
 /// By the rules that land is a Great Furnace or a Treetop Village, and as a Vehicle
-/// it taps for its own {R} or {G}. The game finds that color only by accident: the
-/// Furnace has it from Blood Moon's type, and the Village from the Arbor it isn't.
-/// It keeps it, as before #1519, also after the card has left and come back.
+/// it taps for its own {R} or {G}. In an older save the game takes it for a Dryad
+/// Arbor (#1211) and finds that color only by accident: the Furnace has it from Blood
+/// Moon's type, and the Village from the Arbor it isn't. It keeps it, as before #1519,
+/// also after the card has left and come back.
 #[test]
 fn issue1519_a_land_that_two_copies_left_as_an_arbor_keeps_its_mana_as_a_vehicle() {
     for actor in [P0, P1] {
@@ -1599,11 +1637,12 @@ fn issue1519_a_land_that_two_copies_left_as_an_arbor_keeps_its_mana_as_a_vehicle
             ),
             ("Treetop Village", ManaColor::G, ("Llanowar Elves", &[][..])),
         ] {
-            for reload in [false, true] {
-                let (mut state, land, arbor) = land_left_as(actor, name, ARBOR, reload);
-                if reload {
+            for saved in [Saved::No, Saved::Now, Saved::Older] {
+                let (mut state, land, arbor) = land_left_as(actor, name, ARBOR, saved);
+                if saved != Saved::No {
                     state = reload_mana_game(&state);
                 }
+                let shown = state.objects.get(land).name.clone();
                 let targets = [Target::Object(land)];
                 cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
                 if name == "Great Furnace" {
@@ -1623,7 +1662,7 @@ fn issue1519_a_land_that_two_copies_left_as_an_arbor_keeps_its_mana_as_a_vehicle
                 act(&mut state, Action::PlayLand(land));
                 settled(&mut state);
                 assert_eq!(state.objects.get(land).zone, Zone::Battlefield);
-                assert_eq!(state.objects.get(land).name, ARBOR);
+                assert_eq!(state.objects.get(land).name, shown);
                 // The Village enters tapped. Life makes the real land a creature.
                 to_next_own_main(&mut state, actor);
                 cast_life(&mut state, actor);
@@ -1760,8 +1799,8 @@ fn creature_vehicle(state: &mut GameState, actor: PlayerId, name: &str) -> Objec
 /// Saheeli makes a Vehicle a copy of Dryad Arbor this turn, and Assimilation Aegis
 /// makes it Llanowar Elves. By the rules it is what the later one says.
 /// - Aegis later: it is Llanowar Elves and taps for {G}, this turn and after it.
-///   When Saheeli's copy ends, the game puts its own card back, although Aegis
-///   still makes it Llanowar Elves (#1211). Taiga then has {R} as well.
+///   In an older save the game puts its own card back when Saheeli's copy ends,
+///   although Aegis still makes it Llanowar Elves (#1211). Taiga then has {R} as well.
 /// - Saheeli later: this turn it is an Arbor without mana. After that it is
 ///   Llanowar Elves again.
 ///
@@ -1772,7 +1811,8 @@ fn issue1519_a_vehicle_with_two_copies_keeps_its_mana() {
     const ELVES: &str = "Llanowar Elves";
     const TAIGA: &str = "Taiga";
     for actor in [P0, P1] {
-        for (name, aegis_later, shown, after, colors) in [
+        // The last two are for an older save, once Saheeli's copy has ended.
+        for (name, aegis_later, shown, older_after, older_colors) in [
             (ARBOR, true, ELVES, ARBOR, &[G][..]),
             (TAIGA, true, ELVES, TAIGA, &[R, G][..]),
             (TAIGA, false, ARBOR, ELVES, &[G][..]),
@@ -1796,7 +1836,14 @@ fn issue1519_a_vehicle_with_two_copies_keeps_its_mana() {
             state.objects.get_mut(arbor).tapped = true;
             check_nonland_mana(&state, vehicle, &[G], &format!("{what}, both run"));
 
-            for mut ended in [state.clone(), reload_mana_game(&state)] {
+            for saved in [Saved::No, Saved::Now, Saved::Older] {
+                let what = format!("{what}, saved: {saved:?}");
+                let (after, colors): (&str, &[ManaColor]) = if saved == Saved::Older {
+                    (older_after, older_colors)
+                } else {
+                    (ELVES, &[G])
+                };
+                let mut ended = saved.load(state.clone());
                 to_next_own_main(&mut ended, actor);
                 let host = ended.objects.get(aegis).v4.attached_to;
                 assert_eq!(host.unwrap().object, vehicle, "{what}");
@@ -1816,7 +1863,7 @@ enum ArborCopy {
     /// Saheeli made a Gurmag Angler one.
     OfTheCard,
     /// The same, but the model is a Razorverge Thicket that two copies left as an
-    /// Arbor (#1211).
+    /// Arbor in an older save (#1211).
     OfAThicket,
     /// Reflection of Kiki-Jiki made a token copy of that Thicket.
     TokenOfTheThicket,
@@ -1824,8 +1871,9 @@ enum ArborCopy {
 
 /// Such a Vehicle taps for {G}, as on `main`. A copy of the real Arbor has no mana
 /// by the rules, which #1519 leaves open. A copy of the Thicket is a Thicket and has
-/// its {G}. The game can't tell it from the first, because nothing is recorded for
-/// the copy but the Arbor.
+/// its {G}. But if an older save left that Thicket as an Arbor, its copy shows one too.
+/// The game can't tell it from the first, because nothing is recorded for the copy but
+/// the Arbor.
 #[test]
 fn issue1519_a_copy_of_dryad_arbor_keeps_its_mana_as_a_vehicle() {
     for actor in [P0, P1] {
@@ -1840,7 +1888,7 @@ fn issue1519_a_copy_of_dryad_arbor_keeps_its_mana_as_a_vehicle() {
                 let arbor = put(&mut state, actor, ARBOR, Zone::Battlefield);
                 (state, arbor, arbor)
             } else {
-                land_left_as(actor, "Razorverge Thicket", ARBOR, false)
+                land_left_as(actor, "Razorverge Thicket", ARBOR, Saved::Older)
             };
             let host = if kind == ArborCopy::TokenOfTheThicket {
                 let fable = "Fable of the Mirror-Breaker";
@@ -1878,10 +1926,9 @@ fn issue1519_a_copy_of_dryad_arbor_keeps_its_mana_as_a_vehicle() {
 
 /// Saheeli makes a Dryad Arbor that is a Vehicle a copy of Thespian's Stage this
 /// turn. Its Stage ability makes it a copy of Shifting Woodland, and Woodland's own
-/// ability a copy of Gurmag Angler this turn. At cleanup the game ends all of it and
-/// shows the Arbor again. By the rules the Stage ability has no end, so it still is a
-/// Shifting Woodland and taps for {G}. On `main` that {G} comes from the Arbor, and
-/// it still does.
+/// ability a copy of Gurmag Angler this turn. The effect of the Stage ability has no
+/// end (611.2a). So after cleanup it still is a Shifting Woodland and taps for that
+/// card's {G}, although the card itself is an Arbor, which would have no mana.
 #[test]
 fn issue1519_a_vehicle_that_is_still_a_shifting_woodland_keeps_its_green() {
     for actor in [P0, P1] {
@@ -1913,7 +1960,7 @@ fn issue1519_a_vehicle_that_is_still_a_shifting_woodland_keeps_its_green() {
             }
 
             to_next_own_main(&mut state, actor);
-            assert_eq!(state.objects.get(vehicle).name, ARBOR);
+            assert_eq!(state.objects.get(vehicle).name, "Shifting Woodland");
             for other in [stage, woodland] {
                 state.objects.get_mut(other).tapped = true;
             }
@@ -1922,10 +1969,63 @@ fn issue1519_a_vehicle_that_is_still_a_shifting_woodland_keeps_its_green() {
     }
 }
 
-/// Two copies left a land as Misty Rainforest, which has no mana of its own (#1211).
-/// By the rules it is still itself, and as a Vehicle it has its own mana. On `main`
-/// the color comes from the land type that another effect adds to the Rainforest, and
-/// it still does. It goes with that effect.
+/// A Thespian's Stage became a Shifting Woodland, and through Woodland's ability a
+/// Gurmag Angler this turn. Swift Reconfiguration made it a Vehicle. An older save has
+/// one record for both copies, so the modeled one here loses the second record as well
+/// as the order. Both copies then end at cleanup and the game shows the Stage again
+/// (#1211). By the rules it still is a Shifting Woodland and taps for {G} (611.2a). On
+/// `main` that {G} comes from Yavimaya, and it still does.
+#[test]
+fn issue1519_an_older_save_that_ends_a_stage_copy_too_early_keeps_its_green() {
+    const STAGE: &str = "Thespian's Stage";
+    for actor in [P0, P1] {
+        let mut state = game(actor);
+        let vehicle = put(&mut state, actor, STAGE, Zone::Battlefield);
+        let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+        for name in ["Lightning Bolt", "Spreading Seas", "Island"] {
+            put(&mut state, actor, name, Zone::Graveyard);
+        }
+        let angler = put(&mut state, actor, "Gurmag Angler", Zone::Graveyard);
+        pool(&mut state, actor, &[], 2);
+        copy_land_with_stage(&mut state, vehicle, 0, woodland);
+        settled(&mut state);
+        assert_eq!(state.objects.get(vehicle).name, "Shifting Woodland");
+        woodland_copies(&mut state, actor, vehicle, angler);
+        settled(&mut state);
+        assert_eq!(state.objects.get(vehicle).name, "Gurmag Angler");
+        let targets = [Target::Object(vehicle)];
+        cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+
+        let mut save = without_copy_order(&state);
+        let records = save["eternal_v1"]["e7a"]["copies"].as_array_mut().unwrap();
+        assert_eq!(records.len(), 2, "the Stage's record, then Woodland's");
+        records.pop();
+        let mut older = load_older(save);
+        to_next_own_main(&mut older, actor);
+        assert_eq!(older.objects.get(vehicle).name, STAGE);
+        let yavimaya = put(&mut older, actor, YAVIMAYA, Zone::Battlefield);
+        for other in [woodland, yavimaya] {
+            older.objects.get_mut(other).tapped = true;
+        }
+        for mut ready in [older.clone(), reload_mana_game(&older)] {
+            next(&mut ready);
+            assert!(!engine::object_has_type(&ready, vehicle, CardType::Land));
+            check_subtypes(&ready, vehicle, &[Subtype::Vehicle, Subtype::Forest], STAGE);
+            assert_eq!(tapped_for(&ready, vehicle, ManaColor::G), Some(1));
+            check_payment(&ready, vehicle, ManaColor::G, true, STAGE);
+
+            dismiss(&mut ready, actor, YAVIMAYA);
+            next(&mut ready);
+            check_subtypes(&ready, vehicle, &[Subtype::Vehicle], STAGE);
+            check_payment(&ready, vehicle, ManaColor::G, false, STAGE);
+        }
+    }
+}
+
+/// In a modeled older save two copies left a land as Misty Rainforest, which has no mana
+/// of its own (#1211). By the rules it is still itself, and as a Vehicle it has its own
+/// mana. On `main` the color comes from the land type that another effect adds to the
+/// Rainforest, and it still does. It goes with that effect.
 #[test]
 fn issue1519_a_vehicle_that_can_be_another_card_keeps_added_land_types() {
     use ManaColor::{B, G, R};
@@ -1936,7 +2036,8 @@ fn issue1519_a_vehicle_that_can_be_another_card_keeps_added_land_types() {
             (COMPASS, "Great Furnace", Subtype::Mountain, R),
         ] {
             let what = format!("{name} beside {source}");
-            let (mut state, land, model) = land_left_as(actor, name, "Misty Rainforest", false);
+            let (mut state, land, model) =
+                land_left_as(actor, name, "Misty Rainforest", Saved::Older);
             if source == COMPASS {
                 compass_adds(&mut state, actor, land, 3);
             } else {
@@ -1973,7 +2074,7 @@ fn issue1519_a_vehicle_that_can_be_another_card_keeps_added_land_types() {
 /// A Thespian's Stage that is a copy of Volcanic Island has no land type and no mana
 /// once Oko makes it an Elk or Witness Protection makes it a Citizen. Whatever card
 /// it is, it has no abilities. The same goes for a copy of Dryad Arbor that shows
-/// Gurmag Angler and has a type from Navigator's Compass.
+/// Gurmag Angler in an older save (#1211) and has a type from Navigator's Compass.
 #[test]
 fn issue1496_a_copy_without_abilities_has_no_added_land_type() {
     use ManaColor::{B, G, R, U, W};
@@ -1995,7 +2096,8 @@ fn issue1496_a_copy_without_abilities_has_no_added_land_type() {
                 compass_adds(&mut state, actor, stage, 0);
                 (state, stage)
             } else {
-                let (mut state, angler, aegis) = angler_as_an_arbor(actor);
+                let (state, angler, aegis) = angler_as_an_arbor(actor);
+                let mut state = Saved::Older.load(state);
                 destroy_aegis(&mut state, actor, aegis);
                 assert_eq!(state.objects.get(angler).name, "Gurmag Angler");
                 (state, angler)
@@ -2044,23 +2146,33 @@ fn angler_as_an_arbor(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
     (state, angler, aegis)
 }
 
-/// When Aegis leaves, the game shows the Angler, although it is still the Arbor that
-/// Saheeli made it (#1211), with the Compass's {R}. It keeps that mana, as before
-/// #1496. The effect ends with the turn, and when the permanent leaves.
+/// When Aegis leaves, the permanent is still the Arbor that Saheeli made it after
+/// that, with the Compass's {R}. In an older save the game shows the Angler instead
+/// (#1211). It keeps that {R} there, as before #1496. The effect ends with the turn,
+/// and when the permanent leaves.
 #[test]
 fn issue1496_a_copy_that_shows_a_nonland_card_keeps_the_compass_type() {
     use ManaColor::{G, R};
     for actor in [P0, P1] {
-        for reload in [false, true] {
-            let (mut state, angler, aegis) = angler_as_an_arbor(actor);
+        for saved in [Saved::No, Saved::Now, Saved::Older] {
+            let (state, angler, aegis) = angler_as_an_arbor(actor);
             check_payment(&state, angler, R, true, "before");
-            if reload {
-                state = reload_mana_game(&state);
-            }
+            let mut state = saved.load(state);
             destroy_aegis(&mut state, actor, aegis);
-            assert_eq!(state.objects.get(angler).name, "Gurmag Angler");
-            check_nonland_mana(&state, angler, &[R], "after");
-            check_payment(&state, angler, G, false, "after");
+            if saved == Saved::Older {
+                assert_eq!(state.objects.get(angler).name, "Gurmag Angler");
+                check_nonland_mana(&state, angler, &[R], "after");
+                check_payment(&state, angler, G, false, "after");
+            } else {
+                for mut after in [state.clone(), reload_mana_game(&state)] {
+                    assert_eq!(after.objects.get(angler).name, ARBOR);
+                    assert!(engine::object_has_type(&after, angler, CardType::Land));
+                    assert_offers(&mut after, angler, &[R, G], "after");
+                    for color in [R, G] {
+                        check_payment(&after, angler, color, true, "after");
+                    }
+                }
+            }
 
             let mut back = state.clone();
             for zone in [Zone::Hand, Zone::Battlefield] {
@@ -2080,33 +2192,31 @@ fn issue1496_a_copy_that_shows_a_nonland_card_keeps_the_compass_type() {
 
 /// Saheeli made a Great Furnace that Nissa animated a Gurmag Angler, and Assimilation
 /// Aegis made it a Dryad Arbor after that. In the next turn Navigator's Compass makes
-/// it a Mountain, Aegis is destroyed and the permanent becomes a Vehicle. The game
-/// shows the Angler (#1211). By the rules it is the Furnace with its own {R}. On
-/// `main` that {R} comes from the Compass, and it still does.
+/// it a Mountain, Aegis is destroyed and the permanent becomes a Vehicle. In a modeled
+/// older save the game shows the Angler (#1211). By the rules it is the Furnace with its
+/// own {R}. On `main` that {R} comes from the Compass, and it still does.
 #[test]
 fn issue1519_a_vehicle_that_shows_a_nonland_card_keeps_the_compass_type() {
     use ManaColor::R;
     const ANGLER: &str = "Gurmag Angler";
     for actor in [P0, P1] {
-        for reload in [false, true] {
-            let (mut state, land, _, aegis) =
-                land_with_aegis(actor, "Great Furnace", ANGLER, ARBOR, reload);
-            compass_adds(&mut state, actor, land, 3);
-            destroy_aegis(&mut state, actor, aegis);
-            assert_eq!(state.objects.get(land).name, ANGLER);
-            let targets = [Target::Object(land)];
-            cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
-            for name in [NISSA, SAHEELI] {
-                dismiss(&mut state, actor, name);
-            }
-            check_subtypes(&state, land, &[Subtype::Vehicle, Subtype::Mountain], ANGLER);
-            check_nonland_mana(&state, land, &[R], ANGLER);
+        let (mut state, land, _, aegis) =
+            land_with_aegis(actor, "Great Furnace", ANGLER, ARBOR, Saved::Older);
+        compass_adds(&mut state, actor, land, 3);
+        destroy_aegis(&mut state, actor, aegis);
+        assert_eq!(state.objects.get(land).name, ANGLER);
+        let targets = [Target::Object(land)];
+        cast_from_pool(&mut state, actor, SWIFT, &[ManaColor::W], 0, &targets);
+        for name in [NISSA, SAHEELI] {
+            dismiss(&mut state, actor, name);
+        }
+        check_subtypes(&state, land, &[Subtype::Vehicle, Subtype::Mountain], ANGLER);
+        check_nonland_mana(&state, land, &[R], ANGLER);
 
-            to_next_own_main(&mut state, actor);
-            for mut after in [state.clone(), reload_mana_game(&state)] {
-                check_subtypes(&after, land, &[Subtype::Vehicle], ANGLER);
-                assert_offers(&mut after, land, &[], ANGLER);
-            }
+        to_next_own_main(&mut state, actor);
+        for mut after in [state.clone(), reload_mana_game(&state)] {
+            check_subtypes(&after, land, &[Subtype::Vehicle], ANGLER);
+            assert_offers(&mut after, land, &[], ANGLER);
         }
     }
 }
