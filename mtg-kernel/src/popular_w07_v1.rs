@@ -417,8 +417,8 @@ pub(crate) fn tablet_choice(state: &GameState, source: ObjectId, choices: &[Mana
 }
 
 // The explicit red choice remains available even when the bare tap cannot fit.
-pub(crate) fn tablet_single_fits(state: &GameState, player: PlayerId) -> bool {
-    state.players[player.index()].mana_pool[ManaColor::R.pool_index()] < u8::MAX
+pub(crate) fn tablet_single_fits(state: &GameState, player: PlayerId, source: ObjectId) -> bool {
+    crate::engine::printed_tap_fits_v1(state, player, source, ManaColor::R)
 }
 
 pub(crate) fn tablet_double_mana() -> EffectOp {
