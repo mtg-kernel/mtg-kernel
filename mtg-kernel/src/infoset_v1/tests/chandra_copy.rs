@@ -617,7 +617,7 @@ fn gone_copy(redirected: bool, chandra_left: bool) -> (GameState, [Vec<u16>; 2])
 /// Resolves Chandra's trigger and then only the copy of Counterspell. If it
 /// keeps the last target, it does nothing. If P0 chooses the Bolt, it counters
 /// it.
-fn check_gone_copy(waiting: &GameState, at: &str) {
+fn check_gone_copy(waiting: &GameState, chandra_left: bool, at: &str) {
     let mut prompt = waiting.clone();
     let bolt = prompt.stack[0].source;
     // The import can already have passed priority windows with no action.
@@ -629,14 +629,44 @@ fn check_gone_copy(waiting: &GameState, at: &str) {
     }
     let decision = advance_until_decision(&mut prompt);
     assert!(
-        matches!(&decision, Decision::ChooseEffectTargets { player: P0, legal_targets, .. }
-            if legal_targets.contains(&Target::Object(bolt))),
+        matches!(
+            &decision,
+            Decision::ChooseEffectTargets {
+                player: P0,
+                min_targets: 0,
+                max_targets: 1,
+                can_finish: true,
+                legal_targets,
+                ..
+            } if legal_targets[..] == [Target::Object(bolt)]
+        ),
         "{at}: expected the copy's target choice, got {decision:?}"
     );
-    let saved = snapshot(prompt.stack.last().unwrap()).clone();
+    let [below, trigger] = prompt.stack.as_slice() else {
+        panic!("{at}: {:?}", prompt.stack);
+    };
+    assert_eq!(below.source, bolt, "{at}");
+    let saved = snapshot(trigger).clone();
     let [Target::Object(gone)] = saved.targets[..] else {
         panic!("{at}: {:?}", saved.targets);
     };
+    let counter = prompt.objects.get(saved.source);
+    assert_eq!(counter.card_def, id("Counterspell"), "{at}");
+    assert_eq!(counter.zone, Zone::Graveyard, "{at}");
+    let mine = &prompt.players[P0.index()];
+    let place = if chandra_left {
+        &mine.graveyard
+    } else {
+        &mine.battlefield
+    };
+    let chandra = place
+        .iter()
+        .copied()
+        .find(|&card| prompt.objects.get(card).card_def == id(CHANDRA))
+        .unwrap_or_else(|| panic!("{at}: Chandra is missing"));
+    if !chandra_left {
+        assert_eq!(loyalty(&prompt, chandra), Some(5), "{at}");
+    }
     let origin = prompt.objects.get(gone).spell_copy_origin.unwrap();
     assert_eq!(origin.parent, bolt, "{at}");
     assert!(prompt.stack.iter().all(|row| row.source != gone), "{at}");
@@ -670,7 +700,7 @@ fn issue1585_a_waiting_chandra_trigger_keeps_a_gone_spell_copy_as_its_target() {
     for redirected in [false, true] {
         for chandra_left in [false, true] {
             let (state, lists) = gone_copy(redirected, chandra_left);
-            check_gone_copy(&state, "the original game");
+            check_gone_copy(&state, chandra_left, "the original game");
             let live = FastActorSessionV1::from_v3_fixture_state(state.clone());
             for (mode, export) in EXPORT_MODES {
                 for viewer in [P0, P1] {
@@ -685,7 +715,7 @@ fn issue1585_a_waiting_chandra_trigger_keeps_a_gone_spell_copy_as_its_target() {
                         .unwrap()
                         .import()
                         .unwrap_or_else(|error| panic!("{at}: {error}"));
-                    check_gone_copy(imported.game_state(), &at);
+                    check_gone_copy(imported.game_state(), chandra_left, &at);
                 }
             }
         }
