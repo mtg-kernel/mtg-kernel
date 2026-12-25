@@ -7330,6 +7330,156 @@ fn cube_copies_load_accepts_a_copy_of_a_token_that_copied_nothing() {
     }
 }
 
+/// `actor` has Llanowar Elves, Great Furnace and a Phyrexian Metamorph that is a
+/// copy of the opponent's Servo token. The copy shows a token card and is a card.
+fn metamorph_as_a_servo(actor: PlayerId) -> (GameState, [ObjectId; 3]) {
+    let mut state = main_phase_of(actor);
+    let [elves, furnace] = ["Llanowar Elves", "Great Furnace"]
+        .map(|name| put(&mut state, actor, name, Zone::Battlefield));
+    let servo = ProposedEvent::create_token(id("Servo Token"), actor.opponent());
+    event::propose_and_commit(&mut state, servo);
+    settled(&mut state);
+    let servo = named(&state, actor.opponent(), "Servo Token")[0];
+    let copy = metamorph_returns_as(&mut state, actor, servo);
+    let live = state.objects.get(copy);
+    assert_eq!(live.card_def, id("Servo Token"));
+    assert!(!live.v4.is_token);
+    (state, [elves, furnace, copy])
+}
+
+/// Casts `spell`, aims it at `target` if it asks, and pays its optional cost with
+/// `paid`, or doesn't pay it.
+fn cast_with_optional_cost(
+    state: &mut GameState,
+    spell: ObjectId,
+    target: Option<ObjectId>,
+    paid: Option<ObjectId>,
+) {
+    act(state, Action::CastSpell(spell));
+    for _ in 0..4 {
+        let action = match next(state) {
+            Decision::ChooseEffectOption { .. } => {
+                Action::ChooseEffectOption(u16::from(paid.is_some()))
+            }
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Object(target.unwrap())),
+            Decision::ChooseCostTargets { candidates, .. } => {
+                assert!(candidates.contains(&paid.unwrap()), "{candidates:?}");
+                Action::ChooseCostTarget(paid.unwrap())
+            }
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected choice: {other:?}"),
+        };
+        act(state, action);
+    }
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+    assert_eq!(zone(state, spell), Zone::Stack);
+}
+
+/// The Metamorph `copy` is still a Servo, unless it was `paid`. Then its own card
+/// is in the graveyard.
+fn left_as_its_own_card(state: &GameState, copy: ObjectId, paid: Option<ObjectId>) {
+    let expected = if paid == Some(copy) {
+        (Zone::Graveyard, id("Phyrexian Metamorph"))
+    } else {
+        (Zone::Battlefield, id("Servo Token"))
+    };
+    let live = state.objects.get(copy);
+    assert_eq!((live.zone, live.card_def), expected);
+}
+
+/// A card that is a copy of a token doesn't stop a spell with bargain or casualty,
+/// and it can pay for both (#1646).
+#[test]
+fn issue1646_a_copy_of_a_token_stands_beside_and_pays_both_costs() {
+    for actor in [P0, P1] {
+        let (state, [elves, furnace, copy]) = metamorph_as_a_servo(actor);
+        for paid in [None, Some(furnace), Some(copy)] {
+            live_and_reloaded(state.clone(), |state| {
+                let beseech = put(state, actor, "Beseech the Mirror", Zone::Hand);
+                pool(state, actor, &[ManaColor::B; 3], 1);
+                cast_with_optional_cost(state, beseech, None, paid);
+                left_as_its_own_card(state, copy, paid);
+                live_and_reloaded(state.clone(), |state| {
+                    settle_first(state);
+                    assert_eq!(zone(state, beseech), Zone::Graveyard);
+                });
+            });
+        }
+        for paid in [None, Some(elves), Some(copy)] {
+            live_and_reloaded(state.clone(), |state| {
+                let bolt = put(state, actor, "Lightning Bolt", Zone::Hand);
+                pool(state, actor, &[ManaColor::R], 0);
+                cast(state, bolt, &[Target::Player(actor.opponent())]);
+                let counter = put(state, actor, "Make Disappear", Zone::Hand);
+                pool(state, actor, &[ManaColor::U], 1);
+                cast_with_optional_cost(state, counter, Some(bolt), paid);
+                left_as_its_own_card(state, copy, paid);
+                // The Bolt, Make Disappear and its casualty trigger.
+                assert_eq!(state.stack.len(), 2 + usize::from(paid.is_some()));
+                live_and_reloaded(state.clone(), |state| {
+                    settle_first(state);
+                    assert_eq!(zone(state, counter), Zone::Graveyard);
+                });
+            });
+        }
+    }
+}
+
+/// A token whose mark a changed save took away is no copy, so it is still refused,
+/// also beside a card that is a copy of such a token.
+#[test]
+fn issue1646_an_unmarked_token_beside_a_copy_of_one_is_refused() {
+    for actor in [P0, P1] {
+        for unmarked in [false, true] {
+            let (mut state, [_, _, copy]) = metamorph_as_a_servo(actor);
+            let servo = ProposedEvent::create_token(id("Servo Token"), actor);
+            event::propose_and_commit(&mut state, servo);
+            settled(&mut state);
+            let mut servos = named(&state, actor, "Servo Token");
+            servos.retain(|&servo| servo != copy);
+            assert_eq!(servos.len(), 1);
+            let beseech = put(&mut state, actor, "Beseech the Mirror", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::B; 3], 1);
+            let mut state = reload(&state);
+            state.objects.get_mut(servos[0]).v4.is_token = !unmarked;
+            let halted = |state: &mut GameState| {
+                let decision = engine::advance_until_decision(state);
+                matches!(decision, Decision::Halted { .. })
+            };
+            let stops = halted(&mut state)
+                || engine::step(&mut state, Action::CastSpell(beseech)).is_err()
+                || halted(&mut state);
+            assert_eq!(stops, unmarked, "{actor:?}");
+        }
+    }
+}
+
+/// The same copy is blighted for Requiting Hex and dies as a 1/1.
+#[cfg(feature = "popular-202612-fixtures")]
+#[test]
+fn issue1646_popular_a_copy_of_a_token_can_be_blighted() {
+    for actor in [P0, P1] {
+        let (mut state, [elves, _, copy]) = metamorph_as_a_servo(actor);
+        let target = put(
+            &mut state,
+            actor.opponent(),
+            "Llanowar Elves",
+            Zone::Battlefield,
+        );
+        let hex = put(&mut state, actor, "Requiting Hex", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::B], 0);
+        cast_with_optional_cost(&mut state, hex, Some(target), Some(copy));
+        left_as_its_own_card(&state, copy, Some(copy));
+        let life = state.players[actor.index()].life;
+        live_and_reloaded(state, |state| {
+            settled(state);
+            assert_eq!(zone(state, target), Zone::Graveyard);
+            assert_eq!(zone(state, elves), Zone::Battlefield);
+            assert_eq!(state.players[actor.index()].life, life + 2);
+        });
+    }
+}
+
 /// `actor` casts Fractured Identity on `target`, and the opponent of its
 /// controller creates `count` tokens that are copies of it.
 fn fractured_copies(
