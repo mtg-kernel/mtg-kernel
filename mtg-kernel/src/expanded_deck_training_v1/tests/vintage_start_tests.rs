@@ -1215,10 +1215,8 @@ fn vintage_start_a_keep_seven_seat_declines_powder_silently() {
         });
         let same = |powder: &FastActorSessionV1, swamp: &FastActorSessionV1| {
             assert_eq!(powder.current_response(), swamp.current_response());
-            let [powder, swamp] = [powder, swamp].map(|game| {
-                serde_json::to_value(game.game_state()).unwrap()["environment_randomization_v2"]
-                    .clone()
-            });
+            let [powder, swamp] = [powder, swamp]
+                .map(|game| serde_json::to_value(game.game_state()).unwrap()["rng"].clone());
             assert!(!powder.is_null() && powder == swamp);
         };
         same(&powder, &swamp);

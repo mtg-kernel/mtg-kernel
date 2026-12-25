@@ -11,7 +11,7 @@ use super::vintage_start_tests::{
 };
 use crate::eternal_e5a_v1::phasing::{any, phase_out, phased_out};
 use crate::event::{propose_and_commit, ProposedEvent};
-use crate::flat_policy_v2::FlatObjectGroupV2 as Group;
+use crate::flat_policy_v2::{FlatObjectGroupV2 as Group, FlatRelationRoleV2 as Role};
 use crate::ids::{ObjectId, PlayerId};
 use crate::mana::ManaColor;
 use crate::native_flat_tensorizer_v2::NativeFlatDecisionTensorV2;
@@ -26,6 +26,9 @@ const ELF: &str = "Llanowar Elves";
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
 /// The object columns for the zones battlefield and exile.
 const ZONES: [usize; 2] = [8, 11];
+/// The explicit state columns, before the 96-column digest of the ordered
+/// canonical observation.
+const STATE_HEAD: usize = 123;
 
 /// `actor`'s first main phase in a real Vintage session, with Talon Gates in
 /// hand, four colorless mana, and what `set` adds.
@@ -207,7 +210,10 @@ fn unordered(game: &FastActorSessionV1) -> [Vec<Vec<i64>>; 4] {
             facts
         })
         .collect();
-    let state = vec![row(&tensor.state, 1, 0)];
+    let state = vec![tensor.state[..STATE_HEAD]
+        .iter()
+        .map(|x| i64::from(x.to_bits()))
+        .collect()];
     let mut parts: [Vec<Vec<i64>>; 4] = [state, objects, edges, actions];
     for part in &mut parts {
         part.sort_unstable();
@@ -239,8 +245,9 @@ fn links(tensor: &NativeFlatDecisionTensorV2, names: &[&str]) -> Vec<(usize, i64
 
 /// Both players see a phased-out creature as one row that is neither an
 /// exiled card's nor a battlefield card's. Once it is back, and from then
-/// on, every number is the one of the game where the Gates chose nothing. Only
-/// its place among the rows is new: it is the last of its battlefield.
+/// on, every number is the one of the game where the Gates chose nothing.
+/// When it shares its battlefield with the Gates, only its place at the end
+/// of the list (and the order-sensitive state digest) differs.
 #[test]
 fn vintage_start_a_phased_out_creature_is_a_row_until_it_returns() {
     for actor in SEATS {
@@ -303,6 +310,14 @@ fn vintage_start_a_phased_out_creature_is_a_row_until_it_returns() {
                 };
                 for game in [&mut phased, &mut declined] {
                     until(game, back);
+                }
+                if actor != owner {
+                    // Alone on its battlefield, the creature keeps its place
+                    // too, so the ordered observation digest also matches.
+                    assert!(
+                        numbers(&encoded(&phased)) == numbers(&encoded(&declined)),
+                        "{actor:?} {owner:?}: a trace of phasing {turns} turns later"
+                    );
                 }
                 let [now, never] = [&phased, &declined].map(unordered);
                 for (part, (now, never)) in ["state", "objects", "edges", "actions"]
@@ -429,15 +444,25 @@ fn vintage_start_attached_permanents_phase_out_with_their_creature() {
         let (mut game, gates, elf) = equipped(actor);
         let names = [ELF, "Umezawa's Jitte", "Nettlecyst"];
         let attached = links(&encoded(&game), &names);
-        assert!(attached.len() >= 4, "{attached:?}");
+        let attachment_roles = [Role::Attachment as usize, Role::AttachedTo as usize];
+        let attachments: Vec<_> = attached
+            .iter()
+            .copied()
+            .filter(|(role, _, _)| attachment_roles.contains(role))
+            .collect();
+        assert_eq!(attachments.len(), 4, "{attached:?}");
+        assert!(attached.len() > attachments.len(), "{attached:?}");
         phase(&mut game, gates, elf, false);
         let out = encoded(&game);
         for name in names {
             assert_eq!(rows(&out, Group::Exile, name), 1, "{name}");
         }
-        assert_eq!(links(&out, &names), attached);
+        // Attachment links hold while phased out; continuous effects stop
+        // (702.26b) and return once the group phases back in.
+        assert_eq!(links(&out, &names), attachments);
         until(&mut game, |state| !any(state));
         assert_eq!(game.game_state().objects.get(elf).attachments.len(), 2);
+        assert_eq!(links(&encoded(&game), &names), attached);
 
         // An Aura that its creature came back with.
         let (mut game, gates, (elf, aura)) = at_main(actor, |state| {
