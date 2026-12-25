@@ -99,9 +99,10 @@ fn cube_flat_face_down_uses_hide_printed_history_only_from_non_lookers() {
 }
 
 /// Swift Reconfiguration makes a face-down creature an artifact, so
-/// Saheeli's -2 can make it a copy until cleanup. The uses from before and
-/// from the time of the copy have slots with different starts. What the other
-/// player sees never depends on how many abilities the hidden card has.
+/// Saheeli's -2 can make it a copy until cleanup, also twice in a turn. The
+/// uses from before a copy and from its time have slots with different
+/// starts. What the other player sees never depends on the hidden card: not
+/// the uses, whose slots count its abilities, and nothing else on the row.
 #[test]
 fn cube_flat_face_down_uses_across_a_copy_dont_count_the_hidden_abilities() {
     use crate::effect::ExecCtx;
@@ -115,7 +116,8 @@ fn cube_flat_face_down_uses_across_a_copy_dont_count_the_hidden_abilities() {
             let host = enters(hidden);
             let swift = enters("Swift Reconfiguration");
             let saheeli = enters("Saheeli, Sublime Artificer");
-            let model = enters("Walking Ballista");
+            // Two activated abilities, then none.
+            let models = [enters("Walking Ballista"), enters("Llanowar Elves")];
             state.objects.get_mut(host).v4.face_down_v1 = Some(FaceDownV1 {
                 disguised: true,
                 lookers: 1 << controller.index(),
@@ -136,50 +138,64 @@ fn cube_flat_face_down_uses_across_a_copy_dont_count_the_hidden_abilities() {
                 live.v4
                     .note_ability_use(AbilityKindV4::Activated, printed + 2);
             };
-            let uses = |state: &GameState| {
-                let mode = ObservationTextModeV2::CubeFlatV1;
-                let other = controller.opponent();
-                let card = public_card_for_viewer_v2(state, host, mode, other).unwrap();
-                card.ability_uses_this_turn
-                    .iter()
-                    .map(|entry| (entry.ability_index, entry.uses))
-                    .collect::<Vec<_>>()
+            // The same row for the game saved and loaded.
+            let row = |state: &GameState| {
+                let card = |state: &GameState| {
+                    let mode = ObservationTextModeV2::CubeFlatV1;
+                    public_card_for_viewer_v2(state, host, mode, controller.opponent()).unwrap()
+                };
+                let saved = serde_json::to_vec(state).unwrap();
+                let loaded: GameState = serde_json::from_slice(&saved).unwrap();
+                assert_eq!(card(&loaded), card(state), "{hidden}");
+                card(state)
             };
             ping(&mut state);
             let live = state.objects.get_mut(host);
             live.v4.note_ability_use(AbilityKindV4::Activated, crew);
-            let before = uses(&state);
-
-            let mut minus_two = ExecCtx::no_targets(saheeli, controller);
-            minus_two.ability_source_contract =
-                Some(AbilitySourceContractV4::capture(&state, saheeli));
-            minus_two.targets = vec![Target::Object(host), Target::Object(model)];
-            minus_two.target_contracts = minus_two
-                .targets
-                .iter()
-                .map(|target| StackTargetContractV4::try_capture(&state, *target).unwrap())
-                .collect();
-            crate::effect::execute(&saheeli_minus_two(), &minus_two, &mut state);
-            let copied = state.objects.get(model).card_def;
-            assert_eq!(state.objects.get(host).card_def, copied, "{hidden}");
-            let during = uses(&state);
-            ping(&mut state);
-            let again = uses(&state);
+            let mut rows = vec![row(&state)];
+            for model in models {
+                let mut minus_two = ExecCtx::no_targets(saheeli, controller);
+                minus_two.ability_source_contract =
+                    Some(AbilitySourceContractV4::capture(&state, saheeli));
+                minus_two.targets = vec![Target::Object(host), Target::Object(model)];
+                minus_two.target_contracts = minus_two
+                    .targets
+                    .iter()
+                    .map(|target| StackTargetContractV4::try_capture(&state, *target).unwrap())
+                    .collect();
+                crate::effect::execute(&saheeli_minus_two(), &minus_two, &mut state);
+                let copied = state.objects.get(model).card_def;
+                assert_eq!(state.objects.get(host).card_def, copied, "{hidden}");
+                rows.push(row(&state));
+                ping(&mut state);
+                rows.push(row(&state));
+            }
             begin_cleanup(&mut state);
             assert_eq!(state.objects.get(host).card_def, own, "{hidden}");
-            [before, during, again, uses(&state)]
+            rows.push(row(&state));
+            rows
         };
-        // Each time the Crew ability first, then the Cauldron's.
-        let expected = [
-            vec![(0, 1), (2, 1)],
-            vec![(0, 1), (1, 1)],
-            vec![(0, 1), (1, 2)],
-            vec![(0, 1), (1, 2)],
-        ];
-        // No activated ability, one and two.
-        for hidden in ["Lightning Bolt", "Mother of Runes", "Manifold Key"] {
-            assert_eq!(seen(hidden), expected, "{hidden}, {controller:?}");
+        // No activated ability, one, two and four.
+        let plain = seen("Lightning Bolt");
+        for hidden in ["Mother of Runes", "Manifold Key", "Umezawa's Jitte"] {
+            assert_eq!(seen(hidden), plain, "{hidden}, {controller:?}");
         }
+        // Each time the Crew ability first, then the Cauldron's.
+        let uses = plain.iter().map(|card| {
+            card.ability_uses_this_turn
+                .iter()
+                .map(|entry| (entry.ability_index, entry.uses))
+                .collect::<Vec<_>>()
+        });
+        let expected = [
+            [(0, 1), (2, 1)],
+            [(0, 1), (1, 1)],
+            [(0, 1), (1, 2)],
+            [(0, 1), (1, 2)],
+            [(0, 1), (1, 3)],
+            [(0, 1), (1, 3)],
+        ];
+        assert_eq!(uses.collect::<Vec<_>>(), expected, "{controller:?}");
     }
 }
 

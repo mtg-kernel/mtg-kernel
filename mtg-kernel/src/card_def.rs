@@ -4656,6 +4656,26 @@ mod tests {
         }
     }
 
+    /// The ward number of a public card row (`rl::public_ward_generic_v1`)
+    /// knows one face of a card. A card with ward {N} and a back face would
+    /// show the number on both.
+    #[test]
+    fn no_card_with_a_generic_ward_cost_has_a_back_face() {
+        let warded = CARD_DEFS
+            .iter()
+            .filter(|def| matches!(def.ward_cost, Some(WardCostDef::Generic(_))))
+            .collect::<Vec<_>>();
+        assert!(!warded.is_empty());
+        for def in warded {
+            let modal = crate::eternal_cube_c8a_v1::back_face_mana_value(def.name);
+            assert!(
+                def.transform_face.is_none() && modal.is_none(),
+                "{} has a back face",
+                def.name
+            );
+        }
+    }
+
     #[test]
     fn generic_reducers_fail_closed_outside_the_certified_printed_cost_shape() {
         for def in CARD_DEFS

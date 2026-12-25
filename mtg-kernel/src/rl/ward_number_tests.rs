@@ -116,10 +116,32 @@ fn shown(state: &GameState, id: ObjectId) -> u16 {
     numbers[0]
 }
 
-/// `player`, who has one Mountain for it, casts Lightning Bolt on `id`.
+/// Takes all abilities of `id`, as after Tishana's Tidebinder countered one.
+fn lose_abilities(state: &mut GameState, id: ObjectId) {
+    let opponent = state.objects.get(id).controller.opponent();
+    let tidebinder = put(state, opponent, "Tishana's Tidebinder", Zone::Battlefield);
+    let source = link(state, tidebinder);
+    let timestamp = crate::engine::next_timestamp(state);
+    let upgrade = &mut state.objects.get_mut(id).v4.creature_upgrade;
+    upgrade
+        .get_or_insert_with(Default::default)
+        .suppressed_by
+        .push(TidebinderSuppressionV1 { source, timestamp });
+}
+
+/// `player` casts Lightning Bolt on `id`, or Ancient Grudge if `id` is no
+/// creature. The Mountains for it come first.
 fn bolt(state: &mut GameState, player: PlayerId, id: ObjectId) -> ObjectId {
-    put(state, player, "Mountain", Zone::Battlefield);
-    let bolt = put(state, player, "Lightning Bolt", Zone::Hand);
+    let creature = crate::engine::object_has_type(state, id, CardType::Creature);
+    let (name, mountains) = if creature {
+        ("Lightning Bolt", 1)
+    } else {
+        ("Ancient Grudge", 2)
+    };
+    for _ in 0..mountains {
+        put(state, player, "Mountain", Zone::Battlefield);
+    }
+    let bolt = put(state, player, name, Zone::Hand);
     if player != state.active_player {
         issue_and_step_for_test(state, Action::Pass).unwrap();
     }
@@ -129,9 +151,9 @@ fn bolt(state: &mut GameState, player: PlayerId, id: ObjectId) -> ObjectId {
     bolt
 }
 
-/// The wards that trigger in a copy of the game when the opponent's
-/// Lightning Bolt targets `id`: the amounts of ward {N}, smallest first, and
-/// how many have another cost.
+/// The wards that trigger in a copy of the game when the opponent's `bolt`
+/// targets `id`: the amounts of ward {N}, smallest first, and how many have
+/// another cost.
 fn triggered(state: &GameState, id: ObjectId) -> (Vec<u16>, usize) {
     triggered_by(state, state.objects.get(id).controller.opponent(), id)
 }
@@ -170,6 +192,17 @@ fn triggered_by(state: &GameState, player: PlayerId, id: ObjectId) -> (Vec<u16>,
 fn check(state: &GameState, id: ObjectId, amounts: &[u16]) {
     assert_eq!(triggered(state, id), (amounts.to_vec(), 0));
     assert_eq!(shown(state, id), amounts.iter().sum::<u16>());
+}
+
+/// The amounts that trigger, whatever they are. Their sum is on the row, also
+/// for the game saved and loaded.
+#[track_caller]
+fn check_sum(state: &GameState, id: ObjectId, what: &str) -> Vec<u16> {
+    let (amounts, others) = triggered(state, id);
+    assert_eq!(others, 0, "{what}");
+    assert_eq!(shown(state, id), amounts.iter().sum::<u16>(), "{what}");
+    check_reloaded(state, id, &amounts);
+    amounts
 }
 
 /// `check`, also for the game saved and loaded.
@@ -312,6 +345,68 @@ fn the_row_adds_up_the_wards_other_creatures_and_classes_give() {
     }
 }
 
+/// Two Auras or two Classes of one name are two triggers.
+#[test]
+fn the_row_counts_each_grant_from_cards_of_one_name() {
+    for actor in SEATS {
+        let mut state = ready_state_for(actor);
+        let [enchanted, other] =
+            [PLAIN; 2].map(|name| put(&mut state, actor, name, Zone::Battlefield));
+        for wards in [&[2][..], &[2, 2]] {
+            enchant(&mut state, actor, GHOSTS, enchanted);
+            check_reloaded(&state, enchanted, wards);
+        }
+        for id in [enchanted, other] {
+            state.objects.get_mut(id).counters.plus1_plus1 = 1;
+        }
+        for wards in [&[1][..], &[1, 1]] {
+            let talent = put(&mut state, actor, TALENT, Zone::Battlefield);
+            to_level_two(&mut state, talent);
+            check_reloaded(&state, other, wards);
+            check_reloaded(&state, enchanted, &[wards, &[2, 2]].concat());
+        }
+    }
+}
+
+#[test]
+fn an_artifact_that_is_no_creature_shows_its_wards() {
+    for actor in SEATS {
+        let mut state = ready_state_for(actor);
+        let relic = put(&mut state, actor, "Relic of Progenitus", Zone::Battlefield);
+        check_reloaded(&state, relic, &[]);
+        enchant(&mut state, actor, CONTAINMENT, relic);
+        check_reloaded(&state, relic, &[1]);
+        let talent = put(&mut state, actor, TALENT, Zone::Battlefield);
+        to_level_two(&mut state, talent);
+        check_reloaded(&state, relic, &[1]);
+        state.objects.get_mut(relic).counters.charge = 1;
+        check_reloaded(&state, relic, &[1, 1]);
+    }
+}
+
+/// An Aura that is phased out gives nothing, and it returns attached.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn a_phased_out_aura_gives_no_ward_until_it_returns() {
+    use crate::eternal_e5a_v1::phasing::{phase_in, phase_out};
+    for actor in SEATS {
+        let mut state = ready_state_for(actor);
+        // Without this the schema 5 view refuses a phased-out permanent.
+        state.public_shroud_v1 = true;
+        let elves = put(&mut state, actor, PLAIN, Zone::Battlefield);
+        let aura = enchant(&mut state, actor, GHOSTS, elves);
+        check_reloaded(&state, elves, &[2]);
+        phase_out(&mut state, aura);
+        check_reloaded(&state, elves, &[]);
+        phase_in(&mut state, actor);
+        check_reloaded(&state, elves, &[2]);
+        // The creature takes its Aura along and brings it back.
+        phase_out(&mut state, elves);
+        phase_in(&mut state, actor);
+        check_reloaded(&state, elves, &[2]);
+    }
+}
+
 /// The card of the warded permanent needs no trigger of its own.
 #[test]
 fn innkeepers_talent_gives_ward_to_a_creature_without_a_trigger() {
@@ -380,21 +475,37 @@ fn a_creature_without_its_abilities_shows_no_ward_from_its_aura() {
         let terror = put(&mut state, actor, "Tolarian Terror", Zone::Battlefield);
         enchant(&mut state, actor, GHOSTS, terror);
         check(&state, terror, &[2, 2]);
-        // As after Tishana's Tidebinder countered an ability of it.
-        let tidebinder = put(
-            &mut state,
-            actor.opponent(),
-            "Tishana's Tidebinder",
-            Zone::Battlefield,
-        );
-        let source = link(&state, tidebinder);
-        let timestamp = crate::engine::next_timestamp(&mut state);
-        let upgrade = &mut state.objects.get_mut(terror).v4.creature_upgrade;
-        upgrade
-            .get_or_insert_with(Default::default)
-            .suppressed_by
-            .push(TidebinderSuppressionV1 { source, timestamp });
+        lose_abilities(&mut state, terror);
         check(&state, terror, &[]);
+    }
+}
+
+/// Whether Coppercoat Vanguard's ward counts on a creature without its
+/// abilities is for the trigger scan to say, and that answer may change. The
+/// row always has to show what triggers.
+#[test]
+fn the_row_shows_what_triggers_beside_coppercoat_vanguard() {
+    for (actor, first) in SEATS
+        .into_iter()
+        .flat_map(|seat| [(seat, true), (seat, false)])
+    {
+        let what = format!("{actor:?}, Coppercoat Vanguard first: {first}");
+        let game = |lose: &dyn Fn(&mut GameState, ObjectId)| {
+            let mut state = ready_state_for(actor);
+            let human = put(&mut state, actor, "Novice Inspector", Zone::Battlefield);
+            let enter = |state: &mut GameState| put(state, actor, VANGUARD, Zone::Battlefield);
+            let early = first.then(|| enter(&mut state));
+            lose(&mut state, human);
+            let vanguard = early.unwrap_or_else(|| enter(&mut state));
+            check_sum(&state, human, &what);
+            // Then the Vanguard loses its own abilities too.
+            lose_abilities(&mut state, vanguard);
+            check_sum(&state, human, &what);
+            check_sum(&state, vanguard, &what);
+        };
+        game(&lose_abilities);
+        #[cfg(feature = "eternal-fixtures")]
+        game(&|state, _| dress_down(state, actor));
     }
 }
 
@@ -517,13 +628,8 @@ fn the_row_shows_what_triggers_under_dress_down_in_both_orders() {
             if !aura_first {
                 enchant(&mut state, actor, GHOSTS, host);
             }
-            let (amounts, others) = triggered(&state, host);
-            assert_eq!(others, 0, "{name}, {actor:?}, Aura first: {aura_first}");
-            assert_eq!(
-                shown(&state, host),
-                amounts.iter().sum::<u16>(),
-                "{name}, {actor:?}, Aura first: {aura_first}"
-            );
+            let what = format!("{name}, {actor:?}, Aura first: {aura_first}");
+            let amounts = check_sum(&state, host, &what);
             // Two answers are settled: a creature card loses the wards it had,
             // and the manifested card has a later one (613.7).
             if aura_first && name != "Lightning Bolt" {
