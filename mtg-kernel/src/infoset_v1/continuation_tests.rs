@@ -1147,6 +1147,57 @@ fn producer_copies_export_through_damage() {
     }
 }
 
+/// #1646: `me` sacrifices a token copy of Mishra's Foundry for Troublemaker
+/// Ouphe's bargain. The token was only a land and left the game. An export
+/// links the record of its creation to a placeholder, and the Ouphe still
+/// resolves. In the eternal catalog bargain asks for no proof.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1646_a_token_land_paid_for_bargain_exports_and_resumes() {
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let mut lists = [Vec::new(), Vec::new()];
+        lists[me.index()] = ["Mishra's Foundry", "Troublemaker Ouphe", "Island"]
+            .map(id)
+            .to_vec();
+        lists[me.opponent().index()] = ["Lightning Bolt", "Burst Lightning", "Island"]
+            .map(id)
+            .to_vec();
+        let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+        let foundry = hand_card(&state, me, id("Mishra's Foundry"));
+        let entry = ProposedEvent::zone_change(foundry, Zone::Battlefield);
+        propose_and_commit(&mut state, entry);
+        let token = crate::standard_cards_v1::create_token_copy(&mut state, foundry, me).unwrap();
+        float(&mut state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        advance_until_decision(&mut state);
+        // The menu lists what can pay, so the token must still be known here.
+        check(&state, &lists, "the token waits", Next::Priority);
+        let ouphe = hand_card(&state, me, id("Troublemaker Ouphe"));
+        act(&mut state, Action::CastSpell(ouphe)).unwrap();
+        loop {
+            let action = match advance_until_decision(&mut state) {
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert_eq!(candidates, [token]);
+                    Action::ChooseCostTarget(token)
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision: {other:?}"),
+            };
+            act(&mut state, action).unwrap();
+        }
+        assert!(!state.players[me.index()].graveyard.contains(&token));
+        assert_eq!(state.stack[0].v4.paid_cost_refs[0].object, token);
+        // The opponent keeps a response, so that their pass isn't forced.
+        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+        act(&mut state, Action::Pass).unwrap();
+        advance_until_decision(&mut state);
+        assert_eq!(state.priority_player, me.opponent());
+        assert_eq!(state.stack.len(), 1);
+        check(&state, &lists, "the Ouphe resolves", Next::Priority);
+    }
+}
+
 /// Copies and tokens whose original has moved on, or that are gone
 /// themselves, and a ward whose grantor is gone.
 #[cfg(feature = "eternal-fixtures")]
@@ -2853,6 +2904,174 @@ mod departed {
             keep_target(&mut state, counter);
             pass(&mut state, 1);
             check(&state, &lists, "the casualty copy waits", Next::Priority);
+        }
+    }
+
+    /// `me` steals Gingerbrute, an artifact creature, with Dominate and
+    /// sacrifices it for Troublemaker Ouphe's bargain. Stops where `me` has
+    /// priority with the Ouphe on the stack.
+    fn stolen_bargain(me: PlayerId) -> (GameState, [Vec<u16>; 2]) {
+        let opponent = me.opponent();
+        let (mut state, lists) = game(
+            me,
+            &["Dominate", "Troublemaker Ouphe", "Island"],
+            &["Gingerbrute", "Lightning Bolt", "Burst Lightning"],
+        );
+        let id = |name| card_id_by_name(name).unwrap();
+        let stolen = hand_card(&state, opponent, id("Gingerbrute"));
+        put(&mut state, stolen, Zone::Battlefield);
+        let mana = [(ManaColor::U, 2), (ManaColor::C, 2)];
+        cast(&mut state, me, "Dominate", &mana, Target::Object(stolen));
+        pass_until_stack_empty(&mut state);
+        assert_eq!(state.objects.get(stolen).controller, me);
+        bargained_ouphe(&mut state, me, stolen);
+        assert!(state.players[opponent.index()].graveyard.contains(&stolen));
+        (state, lists)
+    }
+
+    /// `me` casts Troublemaker Ouphe and sacrifices `paid` for its bargain.
+    fn bargained_ouphe(state: &mut GameState, me: PlayerId, paid: ObjectId) {
+        float(state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        let ouphe = card_id_by_name("Troublemaker Ouphe").unwrap();
+        let ouphe = hand_card(state, me, ouphe);
+        act(state, Action::CastSpell(ouphe)).unwrap();
+        loop {
+            let action = match advance_until_decision(state) {
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert!(candidates.contains(&paid));
+                    Action::ChooseCostTarget(paid)
+                }
+                Decision::CastSpellOrPass { .. } => break,
+                other => panic!("unexpected decision: {other:?}"),
+            };
+            act(state, action).unwrap();
+        }
+        // The opponent keeps a response, so that no pass is forced.
+        float(state, me.opponent(), &[(ManaColor::R, 1)]);
+    }
+
+    /// Blightsteel Colossus pays and is shuffled into its owner's library
+    /// (#1654). Nobody may know where it is, so the waiting spell can't be
+    /// exported, as before.
+    #[test]
+    fn issue1654_a_payment_in_a_library_is_not_exported() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = game(
+                me,
+                &["Blightsteel Colossus", "Troublemaker Ouphe", "Island"],
+                &["Llanowar Elves", "Lightning Bolt", "Burst Lightning"],
+            );
+            let colossus = card_id_by_name("Blightsteel Colossus").unwrap();
+            let colossus = hand_card(&state, me, colossus);
+            put(&mut state, colossus, Zone::Battlefield);
+            bargained_ouphe(&mut state, me, colossus);
+            assert_eq!(state.objects.get(colossus).zone, Zone::Library);
+            assert!(!halts(state.clone()));
+            refused(&state, &lists, "a payment in a library");
+        }
+    }
+
+    /// An export still names the stolen card in the move that paid, but not in
+    /// the sacrifice before it (#1645). The paid spell resolves there as well.
+    #[test]
+    fn issue1645_a_stolen_payment_exports_and_resumes() {
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let (mut state, lists) = stolen_bargain(me);
+            check(&state, &lists, "the Ouphe waits", Next::Priority);
+            pass(&mut state, 1);
+            assert_eq!(state.priority_player, me.opponent());
+            check(&state, &lists, "the Ouphe resolves", Next::Priority);
+        }
+    }
+
+    /// Whether the game stops before the stack is empty.
+    fn halts(mut state: GameState) -> bool {
+        for _ in 0..16 {
+            match advance_until_decision(&mut state) {
+                Decision::Halted { .. } => return true,
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return false,
+                Decision::CastSpellOrPass { .. } => {}
+                other => panic!("unexpected decision: {other:?}"),
+            }
+            if act(&mut state, Action::Pass).is_err() {
+                return true;
+            }
+        }
+        panic!("the stack never emptied");
+    }
+
+    /// The history rows of the one sacrifice and of the move after it, each
+    /// with the object it names.
+    fn payment_rows(state: &GameState) -> [(usize, ObjectId); 2] {
+        let mut rows = Vec::new();
+        for (at, event) in state.engine.event_history.iter().enumerate() {
+            match event {
+                CommittedEvent::Sacrificed { object, .. } => {
+                    assert!(rows.is_empty());
+                    rows.push((at, *object));
+                }
+                CommittedEvent::ZoneChange {
+                    object,
+                    from: Zone::Battlefield,
+                    ..
+                } => rows.push((at, *object)),
+                _ => {}
+            }
+        }
+        rows.try_into().unwrap()
+    }
+
+    /// Makes `player` the one who controlled the permanent in `row`.
+    fn blame(state: &mut GameState, row: usize, player: PlayerId) {
+        match state.engine.event_history.get_mut(row) {
+            Some(
+                CommittedEvent::Sacrificed {
+                    controller_before, ..
+                }
+                | CommittedEvent::ZoneChange {
+                    controller_before, ..
+                },
+            ) => *controller_before = player,
+            other => panic!("unexpected row: {other:?}"),
+        }
+    }
+
+    /// In an export a placeholder stands for the sacrificed permanent. It
+    /// proves nothing for another player, card, owner or generation.
+    #[test]
+    fn issue1645_an_exported_payment_needs_its_own_sacrifice() {
+        let island = card_id_by_name("Island").unwrap();
+        for me in [PlayerId::P0, PlayerId::P1] {
+            let owner = me.opponent();
+            let (state, lists) = stolen_bargain(me);
+            for (mode, export) in EXPORT_MODES {
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    let at = format!("{mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|e| panic!("{at}: {e:?}"));
+                    let game = out.state;
+                    let paid = game.stack[0].v4.paid_cost_refs[0];
+                    assert_eq!((paid.owner, paid.controller), (owner, owner));
+                    let [(sacrifice, stand_in), (left, moved)] = payment_rows(&game);
+                    assert_eq!(moved, paid.object, "{at}");
+                    assert_ne!(stand_in, paid.object, "{at}");
+                    assert!(!halts(game.clone()), "{at}");
+                    let edits: [&dyn Fn(&mut GameState); 6] = [
+                        &|s| blame(s, sacrifice, owner),
+                        &|s| blame(s, left, owner),
+                        &|s| s.objects.get_mut(stand_in).card_def = island,
+                        &|s| s.objects.get_mut(stand_in).owner = me,
+                        &|s| s.objects.get_mut(stand_in).zone_change_count = 1,
+                        &|s| s.stack[0].v4.paid_cost_refs[0].zone_change_count += 1,
+                    ];
+                    for (index, edit) in edits.into_iter().enumerate() {
+                        let mut altered = game.clone();
+                        edit(&mut altered);
+                        assert!(halts(altered), "{at}, edit {index}");
+                    }
+                }
+            }
         }
     }
 }

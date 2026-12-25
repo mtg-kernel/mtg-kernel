@@ -3936,6 +3936,20 @@ impl FastActorSessionV1 {
     }
 }
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+impl FlatDecisionEncoderV1 {
+    /// The object and relation rows for `observation`, without the globals and
+    /// the actions of a session.
+    pub(crate) fn rows_for_test(
+        observation: &ObservationV5,
+    ) -> (Vec<FlatObjectCoreV1>, Vec<FlatRelationV1>) {
+        let mut encoder = Self::default();
+        encoder.register_objects(observation).unwrap();
+        encoder.build_relations(observation).unwrap();
+        (encoder.objects, encoder.relations)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
