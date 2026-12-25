@@ -1133,6 +1133,10 @@ fn producer_copies_export_through_damage() {
 #[path = "face_down_sacrifice_tests.rs"]
 mod face_down_sacrifice_tests;
 
+#[cfg(feature = "eternal-fixtures")]
+#[path = "land_side_sacrifice_tests.rs"]
+mod land_side_sacrifice_tests;
+
 /// Copies and tokens whose original has moved on, or that are gone
 /// themselves.
 #[cfg(feature = "eternal-fixtures")]
