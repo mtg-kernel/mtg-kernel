@@ -669,22 +669,33 @@ fn on_battlefield(state: &GameState, link: ObjectLinkV4) -> bool {
     })
 }
 
+/// What is left of the `keywords` that a resolved spell or ability gave a
+/// permanent, if the abilities it gave `survive` or not. "Can't be blocked this
+/// turn" is a quality and no ability (113.12), so no loss of abilities ends it.
+/// Every other keyword here is an ability.
+pub(crate) fn kept_keywords(
+    keywords: crate::card_def::Keywords,
+    survive: bool,
+) -> crate::card_def::Keywords {
+    use crate::card_def::Keywords;
+    if survive {
+        keywords
+    } else {
+        Keywords(keywords.0 & Keywords::CANT_BE_BLOCKED.0)
+    }
+}
+
 /// The keywords the active animation gives `id`. Each is a layer-6 grant
 /// (613.1f) at the timestamp of the ability that applied the animation, so a
 /// later ability removal such as Tishana's Tidebinder's takes it away (613.7).
-/// "Can't be blocked this turn" (Creeping Tar Pit) is a rule effect of the
-/// resolved ability, not an ability: neither a removal nor an Aura creature
-/// override that replaces the animation takes it away.
+/// "Can't be blocked this turn" (Creeping Tar Pit) stays ([`kept_keywords`]),
+/// also under an Aura creature override that replaces the animation.
 pub(crate) fn animation_keywords(state: &GameState, id: ObjectId) -> crate::card_def::Keywords {
     use crate::card_def::Keywords;
     let active = animation(state, id);
-    let rule_effects = Keywords::CANT_BE_BLOCKED;
     let granted = active.map_or(Keywords::NONE, |(animation, timestamp)| {
-        if granted_ability_survives(state, id, timestamp) {
-            animation.keywords
-        } else {
-            Keywords(animation.keywords.0 & rule_effects.0)
-        }
+        let survive = granted_ability_survives(state, id, timestamp);
+        kept_keywords(animation.keywords, survive)
     });
     let own = state
         .objects
@@ -696,7 +707,7 @@ pub(crate) fn animation_keywords(state: &GameState, id: ObjectId) -> crate::card
         .filter(|definition| definition.is_executable())
         .and_then(|definition| definition.animation)
         .map_or(Keywords::NONE, |animation| {
-            Keywords(animation.keywords.0 & rule_effects.0)
+            kept_keywords(animation.keywords, false)
         });
     granted | own
 }
