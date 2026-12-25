@@ -4294,6 +4294,175 @@ fn cube_copies_creature_type_choice_still_offers_a_copying_metamorphs_types() {
     }
 }
 
+/// `actor` plays a Cavern of Souls. It offers exactly `types`, and `actor`
+/// chooses `chosen`.
+fn cavern_offers(
+    state: &mut GameState,
+    actor: PlayerId,
+    types: &[Subtype],
+    chosen: Subtype,
+) -> ObjectId {
+    use mtg_kernel::eternal_cards_v1::e3::cavern_type_options;
+
+    assert_eq!(cavern_type_options(state, actor), types);
+    let at = types.iter().position(|&ty| ty == chosen).unwrap();
+    let cavern = put(state, actor, "Cavern of Souls", Zone::Hand);
+    next(state);
+    act(state, Action::PlayLand(cavern));
+    let mut asked = 0;
+    settle_with(state, |_, decision| match decision {
+        Decision::ChooseEffectOption {
+            source,
+            option_count,
+            ..
+        } => {
+            assert_eq!((source, usize::from(option_count)), (cavern, types.len()));
+            asked += 1;
+            Action::ChooseEffectOption(u16::try_from(at).unwrap())
+        }
+        other => panic!("unexpected choice: {other:?}"),
+    });
+    assert_eq!(asked, 1);
+    assert_eq!(zone(state, cavern), Zone::Battlefield);
+    cavern
+}
+
+/// Phyrexian Metamorph is the only creature card `actor` has. It is the
+/// opponent's Bonder's Ornament or Mogg Fanatic, and until end of turn a Mind
+/// Stone through Saheeli. The next turn, when only the first copy is left, a
+/// Cavern of Souls still offers the Metamorph's own types. The chosen one then
+/// helps to cast it from hand.
+#[test]
+fn issue1310_metamorphs_types_are_offered_after_saheelis_copy_has_ended() {
+    use mtg_kernel::eternal_cards_v1::e3::cavern_type_options;
+
+    for (actor, donor) in [P0, P1]
+        .into_iter()
+        .flat_map(|actor| ["Bonder's Ornament", "Mogg Fanatic"].map(|donor| (actor, donor)))
+    {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let donor = put(&mut state, actor.opponent(), donor, Zone::Battlefield);
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        let own = cavern_type_options(&state, actor);
+        assert_eq!(own.len(), 2);
+        assert!(own.contains(&Subtype::Phyrexian) && own.contains(&Subtype::Shapeshifter));
+        pool(&mut state, actor, &[ManaColor::U], 3);
+        cast(&mut state, metamorph, &[]);
+        settle_choosing(&mut state, donor);
+        let copied = state.objects.get(donor).card_def;
+        assert_eq!(state.objects.get(metamorph).card_def, copied);
+        assert_eq!(cavern_type_options(&state, actor), own);
+        saheeli_copies(&mut state, saheeli, metamorph, stone);
+        assert_eq!(cavern_type_options(&state, actor), own);
+        live_and_reloaded(state, |state| {
+            to_next_main(state, actor);
+            assert_eq!(zone(state, metamorph), Zone::Battlefield);
+            assert_eq!(state.objects.get(metamorph).card_def, copied);
+            assert_eq!(cavern_type_options(&reload(state), actor), own);
+            let cavern = cavern_offers(state, actor, &own, Subtype::Shapeshifter);
+
+            // Echoing Truth returns the opponent's card of that name too.
+            let truth = put(state, actor, "Echoing Truth", Zone::Hand);
+            pool(state, actor, &[ManaColor::U], 1);
+            cast(state, truth, &[Target::Object(metamorph)]);
+            settled(state);
+            assert_eq!(zone(state, metamorph), Zone::Hand);
+            assert_eq!(
+                state.objects.get(metamorph).card_def,
+                id("Phyrexian Metamorph")
+            );
+            assert_eq!(cavern_type_options(state, actor), own);
+            // At 1 life only the Cavern's blue mana can pay {U/P}.
+            state.players[actor.index()].life = 1;
+            pool(state, actor, &[], 3);
+            cast(state, metamorph, &[]);
+            settle_choosing(state, stone);
+            assert_eq!(zone(state, metamorph), Zone::Battlefield);
+            assert_eq!(state.objects.get(metamorph).card_def, id("Mind Stone"));
+            assert!(state.objects.get(cavern).tapped);
+        });
+    }
+}
+
+/// `actor`'s Phyrexian Metamorph copies the opponent's Mogg Fanatic, and
+/// Reflection of Kiki-Jiki makes a token of it. The Goblin token belongs to
+/// `actor` but is no card, so Goblin isn't offered.
+#[test]
+fn issue1310_a_tokens_creature_types_are_not_offered() {
+    use mtg_kernel::eternal_cards_v1::e3::cavern_type_options;
+
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let opponent = actor.opponent();
+        let fanatic = put(&mut state, opponent, "Mogg Fanatic", Zone::Battlefield);
+        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        let own = cavern_type_options(&state, actor);
+        assert!(!own.contains(&Subtype::Goblin));
+        pool(&mut state, actor, &[ManaColor::U], 3);
+        cast(&mut state, metamorph, &[]);
+        settle_choosing(&mut state, fanatic);
+        let token = reflection_copies(&mut state, actor, metamorph, 1)[0];
+        assert_eq!(state.objects.get(token).owner, actor);
+        assert!(has_subtype(&state, token, Subtype::Goblin));
+        live_and_reloaded(state, |state| {
+            assert!(on_battlefield(state, token));
+            cavern_offers(state, actor, &own, Subtype::Phyrexian);
+            // The token is gone at the end step.
+            pass_until(state, |s| s.active_player != actor);
+            assert!(!on_battlefield(state, token));
+            assert_eq!(cavern_type_options(state, actor), own);
+        });
+    }
+}
+
+/// Ragavan exiles the opponent's Sage of the Skies. `actor` casts it as the
+/// second spell of the turn, so it copies itself. The card is the opponent's.
+/// The copy is `actor`'s, first a spell and then a token, but never a card.
+/// Only Ragavan's own types are offered.
+#[test]
+fn issue1310_a_spell_copys_creature_types_are_not_offered() {
+    use mtg_kernel::eternal_cards_v1::e3::cavern_type_options;
+
+    for actor in [P0, P1] {
+        let mut state = main_phase_of(actor);
+        let opponent = actor.opponent();
+        let ragavan = "Ragavan, Nimble Pilferer";
+        let ragavan = put(&mut state, actor, ragavan, Zone::Battlefield);
+        let sage = put(&mut state, opponent, "Sage of the Skies", Zone::Library);
+        let petal = put(&mut state, actor, "Lotus Petal", Zone::Hand);
+        let own = cavern_type_options(&state, actor);
+        assert_eq!(own.len(), 2);
+        assert!(own.contains(&Subtype::Monkey) && own.contains(&Subtype::Pirate));
+        cast(&mut state, petal, &[]);
+        settled(&mut state);
+        attack_with(&mut state, vec![ragavan], |_, _| None);
+        assert_eq!(zone(&state, sage), Zone::Exile);
+        pool(&mut state, actor, &[ManaColor::W], 2);
+        cast(&mut state, sage, &[]);
+        pass_until(&mut state, |s| s.stack.iter().any(|item| item.is_copy));
+        assert_eq!(state.stack.len(), 2, "the Sage and its copy");
+        assert_eq!(state.stack[0].source, sage);
+        let copy = state.stack[1].source;
+        assert_eq!(state.objects.get(sage).owner, opponent);
+        assert_eq!(state.objects.get(copy).owner, actor);
+        assert!(!state.objects.get(copy).v4.is_token);
+        live_and_reloaded(state, |state| {
+            next(state);
+            assert_eq!(state.stack.len(), 2);
+            assert_eq!(cavern_type_options(state, actor), own);
+            settled(state);
+            for object in [sage, copy] {
+                assert!(on_battlefield(state, object));
+                assert_eq!(state.objects.get(object).controller, actor);
+                assert!(has_subtype(state, object, Subtype::Monk));
+            }
+            assert!(state.objects.get(copy).v4.is_token);
+            cavern_offers(state, actor, &own, Subtype::Monkey);
+        });
+    }
+}
+
 /// `object` is an artifact on the battlefield under `actor`'s control and
 /// shows the card `name`.
 fn shows(state: &GameState, actor: PlayerId, object: ObjectId, name: &str) {
