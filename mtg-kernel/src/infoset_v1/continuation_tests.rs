@@ -3193,19 +3193,25 @@ mod row_hashes {
     }
 
     /// The row of a finished sacrifice holds a generation without its object.
-    /// Every later export is refused for that, with or without a trigger.
+    /// Version 1 refuses every later export for that.
     const SACRIFICE_DETAIL: &str =
         "generation field `departed_generation` under `SacrificeCompleted` pairs with no object";
 
     #[test]
-    fn issue1691_standstill_is_refused_after_its_sacrifice() {
+    fn issue1691_version_1_refuses_standstill_after_its_sacrifice() {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (shots, lists) = standstill_shots(me, 0);
             let mut state = shots[0].1.clone();
             settle(&mut state);
             assert!(delayed_trigger_rows_v1(&state).unwrap().is_empty());
-            let label = format!("{me:?}");
-            check_refused(&state, &lists, RefusalCodeV1::R2, SACRIFICE_DETAIL, &label);
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                assert_export_refused(
+                    export_v1_default(&token_input(&state, viewer, &lists)),
+                    RefusalCodeV1::R2,
+                    SACRIFICE_DETAIL,
+                    &format!("{me:?}, {viewer:?}"),
+                );
+            }
         }
     }
 
@@ -3777,8 +3783,9 @@ mod row_hashes {
     }
 
     /// Remand triggers Standstill again and returns the first spell to its
-    /// owner's hand. The first trigger still waits below it. The second one has
-    /// made the sacrifice by then, so that is what the export refuses (#1733).
+    /// owner's hand. The first trigger still waits below it, and its rows name
+    /// that spell. The second one has made the sacrifice by then, and version 1
+    /// already refuses that (#1733).
     #[test]
     fn issue1691_a_second_standstill_sacrifice_is_refused_before_its_returned_spell() {
         for me in [PlayerId::P0, PlayerId::P1] {
@@ -3793,8 +3800,20 @@ mod row_hashes {
                 state.objects.get(bolt).zone == Zone::Hand
             });
             assert_eq!(state.stack.len(), 1);
-            let label = format!("{me:?}");
-            check_refused(&state, &lists, RefusalCodeV1::R2, SACRIFICE_DETAIL, &label);
+            for (mode, export) in EXPORT_MODES {
+                let (code, detail) = match mode {
+                    "v1" => (RefusalCodeV1::R2, SACRIFICE_DETAIL),
+                    _ => (RefusalCodeV1::R1, R1_DELAYED_TRIGGER_DETAIL),
+                };
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    assert_export_refused(
+                        export(&token_input(&state, viewer, &lists)),
+                        code,
+                        detail,
+                        &format!("{me:?}, {mode}, {viewer:?}"),
+                    );
+                }
+            }
         }
     }
 

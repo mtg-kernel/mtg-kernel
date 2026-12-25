@@ -26,6 +26,13 @@ type Game = (&'static str, GameState);
 #[path = "sacrifice_payment_tests.rs"]
 mod sacrifice_payment;
 
+#[path = "fixed_damage_tests.rs"]
+mod fixed_damage;
+
+/// The cards whose departure the engine proves, also when the viewer has lost
+/// them (#1728, #1733).
+const PROVEN_DEPARTURES: [&str; 2] = [ANIMATE, "Mogg Fanatic"];
+
 /// As [`reply`], and pays a cost with the first of `picks` that can pay it.
 fn choose(decision: &Decision, picks: &[ObjectId]) -> Action {
     if let Decision::ChooseCostTargets { candidates, .. } = decision {
@@ -118,8 +125,8 @@ fn check_mention(out: &InfosetV1, card: AbilitySourceContractV4) -> Result<(), S
 }
 
 /// A stand-in for a card that the viewer no longer follows counts no zone
-/// change. The only exception is an Animate Dead that has left the
-/// battlefield: it counts that one departure.
+/// change. The only exceptions are the [`PROVEN_DEPARTURES`] after they have
+/// left the battlefield: such a card counts that one departure.
 fn check_stand_ins(out: &InfosetV1) -> Result<(), String> {
     let history = &out.state.engine.event_history;
     for (id, object) in out.state.objects.iter() {
@@ -132,7 +139,7 @@ fn check_stand_ins(out: &InfosetV1) -> Result<(), String> {
                 if *object == id)
         });
         let left = (object.zone_change_count, departures.count());
-        if shown(&out.state, id) != ANIMATE || left != (1, 1) {
+        if !PROVEN_DEPARTURES.contains(&shown(&out.state, id)) || left != (1, 1) {
             return Err(format!("{} counts {left:?}", shown(&out.state, id)));
         }
     }
