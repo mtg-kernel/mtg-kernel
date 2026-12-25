@@ -11,6 +11,11 @@ use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::state::{CastMethodV4, GameObject, GameState, ObjectStateV4, Step, Target, Zone};
 
+#[path = "eternal_sideboard_s1b_v1/entering_priest.rs"]
+mod entering_priest;
+#[path = "eternal_sideboard_s1b_v1/mox_copy.rs"]
+mod mox_copy;
+
 const P0: PlayerId = PlayerId::P0;
 const P1: PlayerId = PlayerId::P1;
 
@@ -10548,6 +10553,55 @@ fn phase1b_simultaneous_batch_mox_diamond_copy_and_restore() {
         assert_eq!(mid.objects.get(p1_metamorph).card_def, id("Pithing Needle"));
         let mut restored = roundtrip_snapshot(&mid);
         act(&mut restored, Action::Pass);
+    }
+}
+
+/// Containment Priest exiles the creature that Exhume returns beside a Metamorph, while the
+/// Metamorph enters as Mox Diamond. The game goes on, also after a reload (#1703).
+#[test]
+fn exhume_goes_on_when_containment_priest_exiles_the_creature_beside_a_mox_diamond_copy() {
+    for caster in [P0, P1] {
+        for owner in [P0, P1] {
+            let mut state = islands();
+            state.active_player = caster;
+            state.priority_player = caster;
+            put(&mut state, caster, "Containment Priest", Zone::Battlefield);
+            let mox = put(&mut state, caster, "Mox Diamond", Zone::Battlefield);
+            let metamorph = put(&mut state, owner, "Phyrexian Metamorph", Zone::Graveyard);
+            let other = owner.opponent();
+            let wall = put(&mut state, other, "Wall of Blossoms", Zone::Graveyard);
+            let land = put(&mut state, owner, "Island", Zone::Hand);
+            let exhume = put(&mut state, caster, "Exhume", Zone::Hand);
+            pool(&mut state, caster, &[ManaColor::B], 1);
+            cast(&mut state, exhume, &[]);
+            assert!(matches!(
+                settle(&mut state),
+                Some(Decision::ChooseEffectTargets { player, source, .. })
+                if player == owner && source == metamorph
+            ));
+            act(&mut state, Action::ChooseEffectTarget(Target::Object(mox)));
+            assert!(matches!(
+                settle(&mut state),
+                Some(Decision::ChooseEffectOption { player, .. }) if player == owner
+            ));
+            act(&mut state, Action::ChooseEffectOption(1));
+            settled(&mut state);
+            assert_eq!(zone(&state, wall), Zone::Exile);
+            assert_eq!(zone(&state, land), Zone::Graveyard);
+            assert_eq!(zone(&state, metamorph), Zone::Battlefield);
+            assert_eq!(state.objects.get(metamorph).card_def, id("Mox Diamond"));
+
+            // The live game and the saved one go on alike into the other player's turn.
+            let mut loaded = roundtrip_snapshot(&state);
+            for game in [&mut state, &mut loaded] {
+                pass_until(game, |game| {
+                    game.active_player != caster && game.step == Step::Main1
+                });
+                assert_eq!(zone(game, metamorph), Zone::Battlefield);
+                assert_eq!(game.objects.get(metamorph).card_def, id("Mox Diamond"));
+            }
+            assert_eq!(loaded.state_hash(), state.state_hash());
+        }
     }
 }
 

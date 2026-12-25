@@ -33,6 +33,7 @@ pub(crate) mod fixed;
 pub(crate) mod knowledge;
 pub(crate) mod portent;
 pub(crate) mod rooms;
+pub(crate) mod row_hashes;
 pub(crate) mod staged;
 pub(crate) mod standstill;
 

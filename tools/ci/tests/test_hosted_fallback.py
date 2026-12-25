@@ -1,4 +1,5 @@
 """The hosted fallback reruns only jobs that a self-hosted runner could not admit, once."""
+import http.client
 import io
 import json
 import os
@@ -12,6 +13,7 @@ from unittest.mock import patch
 HERE = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(HERE))
 import hosted_fallback as fb  # noqa: E402
+import job_pages  # noqa: E402
 
 WORKFLOW = HERE.parents[1] / ".github" / "workflows" / "ci.yml"
 
@@ -42,7 +44,7 @@ class FallbackTests(unittest.TestCase):
 
         def request(method, path, body=None):
             calls.append((method, path, body))
-            if path.endswith("/jobs?per_page=100&page=1"):
+            if path.endswith("/jobs?per_page=30&page=1"):
                 return json.dumps({"jobs": jobs}).encode()
             if path.endswith("/logs"):
                 return (fb.ADMISSION_MARKER if path.split("/")[-2] == "1" else "ok").encode()
@@ -78,7 +80,7 @@ class FallbackTests(unittest.TestCase):
         posts = []
 
         def request(method, path, body=None):
-            if path.endswith("/jobs?per_page=100&page=1"):
+            if path.endswith("/jobs?per_page=30&page=1"):
                 return json.dumps({"jobs": [job(1, "failure", ["self-hosted"])]}).encode()
             if path.endswith("/logs"):
                 return fb.ADMISSION_MARKER.encode()
@@ -185,6 +187,101 @@ class FallbackTests(unittest.TestCase):
             assert fb.job_log("o/r", 132000491403, attempts=4, delay=2.0, sleep=sleeps.append) is None
         assert sleeps == []
         assert "132000491403 (HTTP 401)" in stderr.getvalue()
+
+
+def failure(code):
+    return urllib.error.HTTPError("https://example.invalid", code, "err", {}, io.BytesIO(b""))
+
+
+class JobPagesTests(unittest.TestCase):
+    """GitHub answered 502 to the request for all 85 jobs of one run at once, each time."""
+
+    ENV = {"GITHUB_REPOSITORY": "o/r", "GITHUB_RUN_ID": "9", "FALLBACK_REF": "f", "GH_TOKEN": "t", "SCOPE": "pr"}
+
+    def run_main(self, jobs, answers=(), left=1000):
+        """Runs the script against a GitHub with these jobs. The first requests get `answers`. Returns all requests.
+
+        `left`: seconds until no read is tried again. Only the waits use them up."""
+        calls, answers = [], iter(answers)
+
+        def request(method, path, body=None):
+            calls.append((method, path))
+            answer = next(answers, None)
+            if isinstance(answer, Exception):
+                raise answer
+            if "/jobs?" in path:
+                query = dict(part.split("=") for part in path.split("?")[1].split("&"))
+                size, page = int(query["per_page"]), int(query["page"])
+                return json.dumps({"jobs": jobs[size * (page - 1):size * page]}).encode()
+            return fb.ADMISSION_MARKER.encode() if path.endswith("/logs") else b""
+        clock = [0]
+
+        def wait(seconds):
+            clock[0] += seconds
+        with patch.dict(os.environ, self.ENV), patch.object(fb, "_request", side_effect=request), \
+                patch.object(job_pages, "LAST_TRY", left), patch.object(job_pages.time, "monotonic", lambda: clock[0]), \
+                patch.object(job_pages.time, "sleep", side_effect=wait) as sleep, patch("sys.stdout"), patch("sys.stderr"):
+            os.environ.pop("GITHUB_STEP_SUMMARY", None)
+            try:
+                fb.main()
+                error = None
+            except OSError as raised:
+                error = raised
+        return calls, error, [call.args[0] for call in sleep.call_args_list]
+
+    def test_every_page_is_read_and_a_job_on_the_last_one_is_found(self):
+        for others in (28, 29, 60, 84):
+            with self.subTest(others=others):
+                jobs = [job(100 + number, "success", ["ubuntu-24.04"]) for number in range(others)]
+                calls, error, _ = self.run_main([*jobs, job(7, "failure", ["self-hosted"])])
+                self.assertIsNone(error)
+                pages = [path for _, path in calls if "/jobs?" in path]
+                # A full page is followed by another one, even if that is empty.
+                self.assertEqual(len(pages), (others + 1) // 30 + 1)
+                self.assertTrue(all("per_page=30&" in path for path in pages))
+                self.assertEqual([method for method, _ in calls].count("POST"), 1)
+
+    def test_a_read_is_tried_again_while_github_fails(self):
+        for answers, waits in (([failure(502)], [2]),
+                               ([failure(503), urllib.error.URLError("lost"), TimeoutError()], [2, 4, 8]),
+                               ([http.client.IncompleteRead(b"{", 900)], [2])):
+            with self.subTest(answers=answers):
+                calls, error, sleeps = self.run_main([job(7, "failure", ["self-hosted"])], answers)
+                self.assertIsNone(error)
+                self.assertEqual(sleeps, waits)
+                self.assertEqual([method for method, _ in calls].count("POST"), 1)
+
+    def test_a_failed_answer_is_closed_before_the_next_try(self):
+        first = failure(502)
+        self.run_main([job(7, "failure", ["self-hosted"])], [first])
+        self.assertTrue(first.fp.closed)
+
+    def test_the_tries_end_and_nothing_is_dispatched_then(self):
+        calls, error, sleeps = self.run_main([job(7, "failure", ["self-hosted"])], [failure(502)] * 9)
+        self.assertEqual(error.code, 502)
+        self.assertEqual((len(calls), sleeps), (4, [2, 4, 8]))
+        self.assertEqual({method for method, _ in calls}, {"GET"})
+
+    def test_all_reads_share_one_time_limit_for_their_tries(self):
+        # The job has ten minutes, and the logs and the dispatch need some of them.
+        jobs = [job(number, "success", ["ubuntu-24.04"]) for number in range(45)]
+        for left, waits in ((5, [2, 2]), (4, [2, 2]), (3, [2])):
+            with self.subTest(left=left):
+                calls, error, sleeps = self.run_main(jobs, [failure(502), None, failure(502), failure(502)], left)
+                self.assertEqual((error.code, sleeps), (502, waits))
+        self.assertTrue(200 < job_pages.LAST_TRY - job_pages.STARTED < 300)
+
+    def test_a_refusal_is_not_tried_again(self):
+        for code in (401, 403, 404):
+            with self.subTest(code=code):
+                calls, error, sleeps = self.run_main([], [failure(code)])
+                self.assertEqual((error.code, len(calls), sleeps), (code, 1, []))
+
+    def test_a_dispatch_is_sent_once_even_if_github_fails(self):
+        # GitHub may have started the run although it answered 502.
+        calls, error, sleeps = self.run_main([job(7, "failure", ["self-hosted"])], [None, None, failure(502)])
+        self.assertEqual(error.code, 502)
+        self.assertEqual(([method for method, _ in calls], sleeps), (["GET", "GET", "POST"], []))
 
 
 if __name__ == "__main__":

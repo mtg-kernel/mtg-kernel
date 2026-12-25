@@ -28,6 +28,7 @@
 #![cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 
 use crate::card_def::{card_id_by_name, CardDef, CardType, Keywords, TargetSpec, CARD_DEFS};
+use crate::copy_order_v1::CopyKindV1;
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, ExecCtx, ObjectRef, PlayerRef,
     TargetRef,
@@ -64,8 +65,9 @@ pub struct E7aStateV1 {
     /// battlefield (Thespian's Stage, Curie), with what they were.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub copies: Vec<CopyRecordV1>,
-    /// Battlefield incarnations that were Thespian's Stage copies: their
-    /// retained ability resolves even after they leave.
+    /// Battlefield incarnations that are Thespian's Stage copies, or were when
+    /// they left: their retained ability resolves even after they leave.
+    /// Another copy with no end takes a permanent off this list.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stage_hosts: Vec<ObjectLinkV4>,
     /// Maze of Ith: creatures whose combat damage, dealt and received, is
@@ -1338,7 +1340,7 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             };
             let copied = state.objects.get(land).card_def;
             let face = state.objects.get(land).v4.face_index;
-            become_copy(state, stage, copied, face);
+            become_copy(state, stage, CopyKindV1::Stage, copied, face);
             let host = live_link(state, stage);
             let hosts = &mut e7a_state(state).stage_hosts;
             if !hosts.contains(&host) {
@@ -1595,7 +1597,7 @@ pub(crate) fn execute(op: &E7aOpV1, ctx: &ExecCtx, state: &mut GameState) {
             {
                 return;
             }
-            become_copy(state, curie, copied, 0);
+            become_copy(state, curie, CopyKindV1::Curie, copied, 0);
         }
         E7aOpV1::CurieDrawV1 { fallback } => {
             let count = curie::legacy_draw_count(state, ctx, *fallback);
@@ -1841,15 +1843,20 @@ fn goblin_welder_effect(ctx: &ExecCtx, state: &mut GameState) {
     }
 }
 
-/// `host` becomes a copy of `copied` (shown with `face`), keeping its own
-/// identity and any copy record for when it leaves.
-pub(crate) fn become_copy(state: &mut GameState, host: ObjectId, copied: u16, face: u8) {
+/// `host` becomes a copy of `copied` (shown with `face`) through `kind`'s
+/// effect, keeping its own identity. Unless a record it has already stays,
+/// it saves how it looks now for when the copy ends.
+pub(crate) fn become_copy(
+    state: &mut GameState,
+    host: ObjectId,
+    kind: CopyKindV1,
+    copied: u16,
+    face: u8,
+) {
     let link = live_link(state, host);
-    let recorded =
-        read_state(state).is_some_and(|e7a| e7a.copies.iter().any(|copy| copy.host == link));
-    let live = state.objects.get_mut(host);
-    let own_def = live.card_def;
-    if !recorded {
+    let own_def = state.objects.get(host).card_def;
+    if !crate::copy_order_v1::start(state, link, kind) {
+        let live = state.objects.get_mut(host);
         let record = CopyRecordV1 {
             host: link,
             card_def: live.card_def,
@@ -1867,6 +1874,7 @@ pub(crate) fn become_copy(state: &mut GameState, host: ObjectId, copied: u16, fa
     live.v4.effective_color_mask = base.effective_color_mask;
     live.v4.effective_subtype_ids = base.effective_subtype_ids;
     live.v4.face_index = face;
+    crate::eternal_cube_c8b_v1::show_copied_ward(live);
     crate::standard_cards_v1::note_copied_definitions(
         state,
         host,
@@ -1905,26 +1913,38 @@ pub(crate) fn end_copy_before_departure(state: &mut GameState, object: ObjectId)
     live.v4.effective_color_mask = record.color_mask;
     live.v4.effective_subtype_ids = record.subtype_ids;
     live.v4.face_index = record.face_index;
+    crate::eternal_cube_c8b_v1::show_copied_ward(live);
 }
 
 /// Agatha's Soul Cauldron marks the cards it exiles without a linked-exile
 /// record. Once that Cauldron leaves the battlefield (sacrificed to Goblin
 /// Engineer, swapped by Goblin Welder), the mark points at a past
-/// incarnation that nothing reads, so it is dropped.
+/// incarnation that nothing reads, so it is dropped. The same holds for a
+/// permanent that was a Cauldron only through a copy effect and is something
+/// else as it leaves.
 pub(crate) fn release_unlinked_exiles(state: &mut GameState, departing: ObjectId) {
     let Some(live) = state.objects.try_get(departing) else {
         return;
     };
-    if CARD_DEFS
-        .get(usize::from(live.card_def))
-        .is_none_or(|def| def.name != "Agatha's Soul Cauldron")
-    {
-        return;
-    }
     let link = ObjectLinkV4 {
         object: departing,
         zone_change_count: live.zone_change_count,
     };
+    let is_cauldron = |def: u16| {
+        CARD_DEFS
+            .get(usize::from(def))
+            .is_some_and(|def| def.name == "Agatha's Soul Cauldron")
+    };
+    if !is_cauldron(live.card_def)
+        && !crate::standard_cards_v1::had_card_def_matching(
+            state,
+            departing,
+            link.zone_change_count,
+            is_cauldron,
+        )
+    {
+        return;
+    }
     let marked = state
         .exile
         .iter()
@@ -3424,23 +3444,43 @@ fn suspend(
 
 /// Thespian's Stage keeps "{2}, {T}: This land becomes a copy of target
 /// land, except it has this ability" while it is a copy: the ability, if
-/// `object` is a Stage copy on the battlefield.
+/// `object` is a Stage copy on the battlefield. No other copy has that
+/// exception, so while a newer one covers Stage's the ability is gone.
+/// The permanent need not be a Stage card: a Woodland that was a copy of
+/// Stage keeps the ability in the same way once it has used it. A Stage card
+/// that became a copy through Curie's ability does not have it.
 pub(crate) fn retained_stage_ability(
     state: &GameState,
     object: ObjectId,
 ) -> Option<crate::card_def::ActivatedAbilityDef> {
-    let index = copy_index(state, object)?;
-    let own = read_state(state)?.copies[index].card_def;
-    let def = CARD_DEFS.get(usize::from(own))?;
-    if def.name != THESPIANS_STAGE {
+    let e7a = read_state(state)?;
+    let record = &e7a.copies[copy_index(state, object)?];
+    if crate::eternal_cube_c5c_v1::is_woodland_copy(state, record.host)
+        || crate::copy_order_v1::top(state, object).is_some()
+    {
         return None;
     }
-    def.activated_abilities.first().copied()
+    if !e7a.stage_hosts.contains(&record.host) {
+        return None;
+    }
+    let stage = CARD_DEFS.get(usize::from(card_id_by_name(THESPIANS_STAGE)?))?;
+    stage.activated_abilities.first().copied()
+}
+
+/// The host is no longer a Stage copy: another copy with no end replaced
+/// Stage's, so the ability it kept is gone.
+pub(crate) fn end_stage_copy(state: &mut GameState, host: ObjectLinkV4) {
+    if read_state(state).is_some_and(|e7a| e7a.stage_hosts.contains(&host)) {
+        e7a_state(state).stage_hosts.retain(|&link| link != host);
+    }
 }
 
 /// The retained ability of a stack item activated by a Stage copy, whose
 /// source contract names the copied definition: the ability one past the
-/// copied definition's own.
+/// copied definition's own. The source may have become another copy since.
+/// It then was both Stage and the copied card during this stay. If the copied
+/// card is a planeswalker, Avatar of Burgeoning Echoes can give it an ability
+/// at the same index.
 pub(crate) fn retained_stage_ability_on_stack(
     state: &GameState,
     host: AbilitySourceContractV4,
@@ -3454,10 +3494,21 @@ pub(crate) fn retained_stage_ability_on_stack(
         object: host.source,
         zone_change_count: host.zone_change_count,
     };
-    if !read_state(state)?.stage_hosts.contains(&link) {
+    let stage = card_id_by_name(THESPIANS_STAGE)?;
+    let was = |definition| {
+        crate::standard_cards_v1::had_card_def(
+            state,
+            link.object,
+            link.zone_change_count,
+            definition,
+        )
+    };
+    let had_ability = read_state(state).is_some_and(|e7a| e7a.stage_hosts.contains(&link))
+        || (was(stage) && was(host.card_def));
+    if !had_ability {
         return None;
     }
-    let stage = CARD_DEFS.get(usize::from(card_id_by_name(THESPIANS_STAGE)?))?;
+    let stage = CARD_DEFS.get(usize::from(stage))?;
     stage.activated_abilities.first().copied()
 }
 

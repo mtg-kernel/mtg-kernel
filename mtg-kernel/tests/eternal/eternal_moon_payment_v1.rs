@@ -21,6 +21,8 @@ mod generic_tap_bonus;
 mod gloom_mana;
 #[path = "eternal_moon_payment_v1/grant_lifetimes.rs"]
 mod grant_lifetimes;
+#[path = "eternal_moon_payment_v1/land_status.rs"]
+mod land_status;
 #[path = "eternal_moon_payment_v1/rain_grants.rs"]
 mod rain_grants;
 #[path = "eternal_moon_payment_v1/sacrifice_mana.rs"]

@@ -1021,19 +1021,33 @@ fn drive_fractured_identity(
     let victim_controller = state.objects.get(target).controller;
     // The copiable values as the permanent last existed on the battlefield.
     let template = copy_template(state, target)?;
+    let exceptions = crate::copy_entry_v1::copiable_exceptions(state, target);
+    let prototyped = crate::eternal_pauper_pf2c_v1::is_prototyped_permanent(state, target);
     event::try_propose_and_commit(state, ProposedEvent::zone_change(target, Zone::Exile))?;
     if state.engine.halted.is_some() {
         return Ok(false);
     }
-    // "Each player other than its controller": the one opponent.
-    stage_copy(
-        state,
-        continuation,
-        &template,
-        victim_controller.opponent(),
-        Vec::new(),
-        path,
-    )
+    // The template doesn't save these two, so an Aura's copy that waits for its
+    // host loses them. Such an Aura needs more than one card: Mycosynth Lattice or
+    // Liquimetal Coating makes an Aura an artifact, and Saheeli copies that one.
+    if prototyped {
+        crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, true);
+    }
+    let staged = crate::eternal_cube_c8b_v1::with_token_mods(state, exceptions, |state| {
+        // "Each player other than its controller": the one opponent.
+        stage_copy(
+            state,
+            continuation,
+            &template,
+            victim_controller.opponent(),
+            Vec::new(),
+            path,
+        )
+    });
+    if prototyped {
+        crate::eternal_pauper_pf2c_v1::set_pending_token_prototyped(state, false);
+    }
+    staged
 }
 
 // ---- Memory Jar ---------------------------------------------------------------------

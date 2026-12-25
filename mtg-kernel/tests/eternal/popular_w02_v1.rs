@@ -390,6 +390,87 @@ fn theorists_sanctum_beholds_or_enters_tapped_and_empowers() {
     assert!(st.objects.get(land).tapped);
 }
 
+/// The priority player casts `name` with exactly the mana in the pool.
+fn cast_permanent(
+    st: &mut GameState,
+    name: &str,
+    colored: &[ManaColor],
+    colorless: u8,
+    target: Option<ObjectId>,
+) -> ObjectId {
+    let player = st.priority_player;
+    let card = put(st, player, name, Zone::Hand);
+    pool(st, player, colored, colorless);
+    act(st, Action::CastSpell(card));
+    if let Some(target) = target {
+        act(st, Action::ChooseTarget(Target::Object(target)));
+    }
+    settled(st);
+    assert_eq!(zone(st, card), Zone::Battlefield, "{name}");
+    assert_eq!(st.players[player.index()].mana_pool, [0; 6], "{name}");
+    card
+}
+
+fn first_ability_offered(st: &mut GameState, source: ObjectId) -> bool {
+    match next(st) {
+        Decision::CastSpellOrPass {
+            activatable_abilities,
+            ..
+        } => activatable_abilities.contains(&(source, 0)),
+        other => panic!("expected priority, got {other:?}"),
+    }
+}
+
+/// Theorist's Sanctum is an Island with an ability of its own. As a Vehicle under
+/// Blood Moon it stays without it, as before #1519. Cursed Totem would not stop it:
+/// the engine misses that Karn's later +1 makes the Vehicle a creature. With a
+/// second Swift Reconfiguration after Karn it is none.
+#[test]
+fn issue1519_a_sanctum_that_is_a_vehicle_empowers_no_jace_under_blood_moon() {
+    fn reload(st: &GameState) -> GameState {
+        serde_json::from_slice(&serde_json::to_vec(st).unwrap()).unwrap()
+    }
+    const SWIFT: &str = "Swift Reconfiguration";
+    let white = [ManaColor::W];
+    for actor in [P0, P1] {
+        for karn_last in [true, false] {
+            let mut st = plains();
+            st.active_player = actor;
+            st.priority_player = actor;
+            let sanctum = put(&mut st, actor, "Theorist's Sanctum", Zone::Battlefield);
+            let islands = [(); 3].map(|()| put(&mut st, actor, "Island", Zone::Battlefield));
+            assert!(first_ability_offered(&mut st, sanctum));
+            cast_permanent(&mut st, "Blood Moon", &[ManaColor::R], 2, None);
+            cast_permanent(&mut st, "Cursed Totem", &[], 2, None);
+            let green = [ManaColor::G; 2];
+            let nissa = cast_permanent(&mut st, "Nissa, Who Shakes the World", &green, 3, None);
+            act(&mut st, Action::ActivateAbility(nissa, 0));
+            act(&mut st, Action::ChooseEffectTarget(Target::Object(sanctum)));
+            settled(&mut st);
+            assert_eq!(power_toughness(&st, sanctum), (3, 3));
+            cast_permanent(&mut st, SWIFT, &white, 0, Some(sanctum));
+            let karn = cast_permanent(&mut st, "Karn, the Great Creator", &[], 4, None);
+            act(&mut st, Action::ActivateAbility(karn, 0));
+            act(&mut st, Action::ChooseEffectTarget(Target::Object(sanctum)));
+            next(&mut st);
+            assert_eq!(st.stack.len(), 1);
+            for mut branch in [st.clone(), reload(&st)] {
+                settled(&mut branch);
+                if !karn_last {
+                    cast_permanent(&mut branch, SWIFT, &white, 0, Some(sanctum));
+                }
+                for mut after in [branch.clone(), reload(&branch)] {
+                    assert!(!first_ability_offered(&mut after, sanctum));
+                    for land in islands.into_iter().chain([sanctum]) {
+                        assert!(!after.objects.get(land).tapped);
+                    }
+                    assert!(engine::step(&mut after, Action::ActivateAbility(sanctum, 0)).is_err());
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn break_the_ice_checks_snow_and_colorless_before_simultaneous_overload() {
     for overload in [false, true] {

@@ -1838,6 +1838,83 @@ fn absorbing_man_copied_bombardment_self_sacrifice_retains_the_paid_form() {
     }
 }
 
+/// The save of `state`, changed to say that Absorbing Man's ability made `man` a
+/// copy of `donor` the last time. It also says that he was a Mind Stone once.
+fn save_with_another_donor(state: &GameState, man: ObjectLinkV4, donor: ObjectId) -> Value {
+    let live = state.objects.get(donor);
+    let link = ObjectLinkV4 {
+        object: donor,
+        zone_change_count: live.zone_change_count,
+    };
+    let host = serde_json::json!(man);
+    let mut save = serde_json::to_value(state).unwrap();
+    let history = save["engine"]["event_history"].as_array_mut().unwrap();
+    let copy = history
+        .iter_mut()
+        .rev()
+        .filter_map(|event| {
+            event.pointer_mut("/CopyEntryProvenanceV1/journal/AbsorbingCopyApplied")
+        })
+        .find(|copy| copy["host"] == host)
+        .unwrap();
+    copy["donor"] = serde_json::json!(link);
+    copy["card_def"] = live.card_def.into();
+    let ability = copy["stack_item"].clone();
+    let mut targets = 0;
+    for event in history {
+        if let Some(target) = event.get_mut("Targeted") {
+            if target["targeting_stack_item"] == ability {
+                target["target"] = serde_json::json!(donor);
+                target["target_zone_change_count"] = link.zone_change_count.into();
+                targets += 1;
+            }
+        }
+    }
+    assert_eq!(targets, 1);
+    let stone = serde_json::json!([man.object, man.zone_change_count, id("Mind Stone")]);
+    let had = &mut save["standard_v1"]["copied_card_defs"];
+    had.as_array_mut().unwrap().push(stone);
+    save
+}
+
+/// Absorbing Man as Goblin Bombardment is sacrificed to pay for his own ability. A
+/// save changed to say that he had copied a Mind Stone is refused, although an
+/// Assimilation Aegis is in the game, whose copy could have covered his. If it
+/// says that he had copied another Bombardment, it goes on.
+#[test]
+fn cube_copies_payment_refuses_another_card_although_an_aegis_is_in_the_game() {
+    for actor in [P0, P1] {
+        let mut state = plains();
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let model = put(&mut state, actor, "Goblin Bombardment", Zone::Battlefield);
+        let other = put(&mut state, actor, "Goblin Bombardment", Zone::Battlefield);
+        let stone = put(&mut state, actor, "Mind Stone", Zone::Battlefield);
+        if actor == P0 {
+            pass_until(&mut state, |s| s.active_player == P1);
+        }
+        assert_eq!(precombat_main_choices(&mut state, actor, model), [man]);
+        assert_eq!(state.objects.get(man).card_def, id("Goblin Bombardment"));
+        let link = ObjectLinkV4 {
+            object: man,
+            zone_change_count: state.objects.get(man).zone_change_count,
+        };
+        put(&mut state, P1, "Assimilation Aegis", Zone::Hand);
+        activate(&mut state, man, 0, &[Target::Player(actor.opponent())]);
+        next(&mut state);
+        assert_eq!(zone(&state, man), Zone::Graveyard);
+        assert_eq!(state.stack.len(), 1);
+
+        let pays = |donor: ObjectId| {
+            let save = save_with_another_donor(&state, link, donor);
+            let mut loaded: GameState = serde_json::from_value(save).unwrap();
+            engine::step(&mut loaded, Action::Pass).is_ok()
+        };
+        assert!(pays(model), "{actor:?}");
+        assert!(pays(other), "{actor:?}");
+        assert!(!pays(stone), "{actor:?}");
+    }
+}
+
 fn copied_equipment() -> (GameState, ObjectId, ObjectId) {
     let mut state = plains();
     let copy = put(&mut state, P0, "Absorbing Man", Zone::Battlefield);
@@ -3415,5 +3492,1027 @@ fn cube_copies_absorbing_man_on_the_battlefield_triggers_exactly_once() {
             assert_eq!(engine::effective_name(state, man), "Absorbing Man");
             assert_eq!(power_toughness(state, man), (4, 4));
         });
+    }
+}
+
+// ---- Absorbing Man phased out ---------------------------------------------------
+
+/// Absorbing Man copied Mind Stone in `actor`'s last main phase. It is now
+/// the opponent's main phase. Returns the Mind Stone and Absorbing Man.
+fn man_as_stone_on_the_opponents_turn(actor: PlayerId) -> (GameState, ObjectId, ObjectId) {
+    let (mut state, stone) = main_phase_with_mind_stone(actor);
+    let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+    pass_until(&mut state, |s| s.active_player == actor.opponent());
+    assert_eq!(precombat_main_choices(&mut state, actor, stone), [man]);
+    pass_until(&mut state, |s| {
+        s.active_player == actor.opponent() && s.step == Step::Main1
+    });
+    is_the_stone(&state, man);
+    (state, stone, man)
+}
+
+fn is_the_stone(state: &GameState, man: ObjectId) {
+    assert_eq!(state.objects.get(man).card_def, id("Mind Stone"));
+    assert_eq!(engine::effective_name(state, man), "Absorbing Man");
+    assert_eq!(power_toughness(state, man), (4, 4));
+}
+
+/// `player` takes `man`, an artifact now, with Dack Fayden's -2.
+fn dack_takes(state: &mut GameState, player: PlayerId, man: ObjectId) {
+    let dack = put(state, player, "Dack Fayden", Zone::Hand);
+    pool(state, player, &[ManaColor::U, ManaColor::R], 1);
+    cast(state, dack, &[]);
+    settled(state);
+    activate(state, dack, 1, &[Target::Object(man)]);
+    settled(state);
+    assert_eq!(state.objects.get(man).controller, player);
+}
+
+/// `player` plays Talon Gates of Madara, and `man` phases out.
+fn gates_phase_out(state: &mut GameState, player: PlayerId, man: ObjectId) {
+    let gates = put(state, player, "Talon Gates of Madara", Zone::Hand);
+    next(state);
+    act(state, Action::PlayLand(gates));
+    settle_choosing(state, man);
+    assert_eq!(zone(state, man), Zone::Command);
+    assert_eq!(state.objects.get(man).card_def, id("Mind Stone"));
+}
+
+/// The opponent takes Absorbing Man and phases him out. His copy ends while he
+/// is away, so he phases in under the opponent's control as himself, and his
+/// ability triggers there.
+#[test]
+fn cube_copies_absorbing_man_changes_back_while_phased_out() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let (mut state, stone, man) = man_as_stone_on_the_opponents_turn(actor);
+        let mut leaving = state.clone();
+        die(&mut leaving, man);
+        assert_eq!(leaving.objects.get(man).card_def, id("Absorbing Man"));
+
+        dack_takes(&mut state, opponent, man);
+        gates_phase_out(&mut state, opponent, man);
+        live_and_reloaded(state, actor, |state| {
+            pass_until(state, |s| s.active_player == actor);
+            assert_eq!(zone(state, man), Zone::Command);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            let sources = precombat_main_choices(state, opponent, stone);
+            assert_eq!(sources, [man], "{actor:?}");
+            assert_eq!(state.objects.get(man).controller, opponent);
+            is_the_stone(state, man);
+            die(state, man);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            assert!(state.players[actor.index()].graveyard.contains(&man));
+        });
+    }
+}
+
+/// In the same position the opponent takes an extra turn. Absorbing Man phases
+/// in before his copy ends, so he is still the Mind Stone until `actor`'s next
+/// turn.
+#[test]
+fn cube_copies_absorbing_man_phases_in_with_a_copy_that_has_not_ended() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let (mut state, _, man) = man_as_stone_on_the_opponents_turn(actor);
+        dack_takes(&mut state, opponent, man);
+        gates_phase_out(&mut state, opponent, man);
+        let walk = put(&mut state, opponent, "Time Walk", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::U], 1);
+        cast(&mut state, walk, &[]);
+        settled(&mut state);
+        live_and_reloaded(state, actor, |state| {
+            pass_until(state, |s| zone(s, man) == Zone::Battlefield);
+            assert_eq!(state.active_player, opponent, "the extra turn");
+            is_the_stone(state, man);
+            pass_until(state, |s| s.active_player == actor);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            assert_eq!(state.objects.get(man).controller, opponent);
+        });
+    }
+}
+
+/// Absorbing Man phases out and in under his own controller. He changes back at
+/// the start of that turn, and his ability triggers in its main phase.
+#[test]
+fn cube_copies_absorbing_man_phases_in_under_his_own_controller() {
+    for actor in [P0, P1] {
+        let (mut state, stone, man) = man_as_stone_on_the_opponents_turn(actor);
+        gates_phase_out(&mut state, actor.opponent(), man);
+        live_and_reloaded(state, actor, |state| {
+            pass_until(state, |s| s.active_player == actor);
+            assert_eq!(zone(state, man), Zone::Battlefield);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            pass_until(state, |s| s.step == Step::Main1);
+            let decision = next(state);
+            assert!(
+                matches!(&decision, Decision::ChooseTargets { spell, legal_targets, .. }
+                    if *spell == man && legal_targets.contains(&Target::Object(stone))),
+                "{actor:?}: {decision:?}"
+            );
+        });
+    }
+}
+
+// ---- Absorbing Man's copy with another copy effect -----------------------------
+
+/// Uses `host`'s delirium ability, gained or its own, on graveyard card
+/// `card`.
+fn woodland_becomes(state: &mut GameState, actor: PlayerId, host: ObjectId, card: ObjectId) {
+    pool(state, actor, &[ManaColor::G, ManaColor::G], 2);
+    activate(state, host, 0, &[Target::Object(card)]);
+    settled(state);
+    assert_eq!(
+        state.objects.get(host).card_def,
+        state.objects.get(card).card_def
+    );
+}
+
+/// Whether the save has an order for two copy effects on one permanent.
+fn saves_an_order(state: &GameState) -> bool {
+    let save = serde_json::to_value(state).unwrap();
+    save["eternal_v1"].get("copy_order").is_some()
+}
+
+fn die(state: &mut GameState, object: ObjectId) {
+    event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Graveyard));
+    assert_eq!(zone(state, object), Zone::Graveyard);
+}
+
+/// Shifting Woodland becomes Absorbing Man in the upkeep, so his ability
+/// triggers in the main phase and copies Mind Stone until the player's next
+/// turn. Woodland's copy ends at cleanup, beneath his.
+#[test]
+fn cube_copies_woodland_as_absorbing_man_keeps_his_copy_until_the_next_turn() {
+    for actor in [P0, P1] {
+        let (mut state, stone) = main_phase_with_mind_stone(actor);
+        let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Graveyard);
+        for card in ["Lightning Bolt", "Island", "Sol Ring"] {
+            put(&mut state, actor, card, Zone::Graveyard);
+        }
+        pass_until(&mut state, |s| s.active_player == actor.opponent());
+        pass_until(&mut state, |s| {
+            s.active_player == actor && s.step == Step::Upkeep
+        });
+        woodland_becomes(&mut state, actor, woodland, man);
+        run_until(
+            &mut state,
+            |s| {
+                s.step == Step::Main1
+                    && s.stack.is_empty()
+                    && s.engine.pending_triggers.is_empty()
+                    && s.objects.get(woodland).card_def == id("Mind Stone")
+            },
+            |_, decision| match decision {
+                Decision::ChooseTargets { .. } => Some(Action::ChooseTarget(Target::Object(stone))),
+                _ => None,
+            },
+        );
+        assert_eq!(state.active_player, actor);
+        assert!(saves_an_order(&state));
+        let absorbing = |state: &GameState| {
+            assert_eq!(state.objects.get(woodland).card_def, id("Mind Stone"));
+            assert_eq!(engine::effective_name(state, woodland), "Absorbing Man");
+            assert_eq!(power_toughness(state, woodland), (4, 4));
+        };
+        absorbing(&state);
+        // `live_and_reloaded` saves and loads after the cleanup.
+        let mut before_cleanup = reload(&state);
+        pass_until(&mut before_cleanup, |s| s.active_player == actor.opponent());
+        absorbing(&before_cleanup);
+        live_and_reloaded(state, actor, |state| {
+            absorbing(state);
+            assert!(!saves_an_order(state));
+            let sources = precombat_main_choices(state, actor, stone);
+            assert!(sources.is_empty(), "{actor:?}: {sources:?}");
+            assert_eq!(
+                state.objects.get(woodland).card_def,
+                id("Shifting Woodland")
+            );
+            assert!(!engine::object_has_type(
+                state,
+                woodland,
+                CardType::Creature
+            ));
+            die(state, woodland);
+            assert_eq!(
+                state.objects.get(woodland).card_def,
+                id("Shifting Woodland")
+            );
+        });
+    }
+}
+
+/// Absorbing Man copies Thespian's Stage and uses its ability on a land. That
+/// copy has no end, so his own, which has one, is replaced: he stays the land
+/// and keeps Stage's ability after his next turn begins.
+#[test]
+fn cube_copies_absorbing_man_as_stage_stays_the_land() {
+    for actor in [P0, P1] {
+        let mut state = plains();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+        let island = put(
+            &mut state,
+            actor.opponent(),
+            "Volcanic Island",
+            Zone::Battlefield,
+        );
+        pass_until(&mut state, |s| s.active_player == actor.opponent());
+        assert_eq!(precombat_main_choices(&mut state, actor, stage), [man]);
+        assert_eq!(state.objects.get(man).card_def, id("Thespian's Stage"));
+        pool(&mut state, actor, &[], 2);
+        activate(&mut state, man, 0, &[Target::Object(island)]);
+        settled(&mut state);
+        let is_the_land = |state: &GameState| {
+            assert_eq!(state.objects.get(man).card_def, id("Volcanic Island"));
+            assert_eq!(engine::effective_name(state, man), "Volcanic Island");
+            assert!(!engine::object_has_type(state, man, CardType::Creature));
+            assert!(!saves_an_order(state));
+        };
+        // Also loaded in the same turn, before `live_and_reloaded` does.
+        let mut same_turn = reload(&state);
+        for state in [&mut same_turn, &mut state] {
+            next(state);
+            is_the_land(state);
+        }
+        live_and_reloaded(state, actor, |state| {
+            is_the_land(state);
+            let sources = precombat_main_choices(state, actor, stage);
+            assert!(sources.is_empty(), "{actor:?}: {sources:?}");
+            is_the_land(state);
+            let kept = CARD_DEFS[id("Volcanic Island") as usize]
+                .activated_abilities
+                .len();
+            pool(state, actor, &[], 2);
+            let kept = u8::try_from(kept).unwrap();
+            activate(state, man, kept, &[Target::Object(stage)]);
+            settled(state);
+            assert_eq!(state.objects.get(man).card_def, id("Thespian's Stage"));
+            die(state, man);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+        });
+    }
+}
+
+/// Absorbing Man, as the opponent's Shifting Woodland, uses its ability. He is
+/// a plain Baleful Strix until cleanup, then his own copy shows again until
+/// his next turn.
+#[test]
+fn cube_copies_woodland_copy_covers_absorbing_man_until_cleanup() {
+    for actor in [P0, P1] {
+        let mut state = plains();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let model = put(
+            &mut state,
+            actor.opponent(),
+            "Shifting Woodland",
+            Zone::Battlefield,
+        );
+        let strix = put(&mut state, actor, "Baleful Strix", Zone::Graveyard);
+        for card in ["Lightning Bolt", "Island"] {
+            put(&mut state, actor, card, Zone::Graveyard);
+        }
+        pass_until(&mut state, |s| s.active_player == actor.opponent());
+        assert_eq!(precombat_main_choices(&mut state, actor, model), [man]);
+        assert_eq!(state.objects.get(man).card_def, id("Shifting Woodland"));
+        assert_eq!(power_toughness(&state, man), (4, 4));
+        woodland_becomes(&mut state, actor, man, strix);
+        for state in [reload(&state), state.clone()] {
+            assert!(saves_an_order(&state));
+            assert_eq!(engine::effective_name(&state, man), "Baleful Strix");
+            assert_eq!(power_toughness(&state, man), (1, 1));
+        }
+        let mut leaving = state.clone();
+        die(&mut leaving, man);
+        assert_eq!(leaving.objects.get(man).card_def, id("Absorbing Man"));
+        live_and_reloaded(state, actor, |state| {
+            assert!(!saves_an_order(state));
+            assert_eq!(state.objects.get(man).card_def, id("Shifting Woodland"));
+            assert_eq!(engine::effective_name(state, man), "Absorbing Man");
+            assert_eq!(power_toughness(state, man), (4, 4));
+            pass_until(state, |s| s.active_player == actor);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            die(state, man);
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+        });
+    }
+}
+
+/// Absorbing Man is Mind Stone and then the opponent's Llanowar Elves through
+/// Assimilation Aegis. His own copy ends beneath when his next turn begins, so
+/// he is himself without the Aegis. Before that, he is Mind Stone again.
+#[test]
+fn cube_copies_absorbing_mans_copy_ends_beneath_an_aegis_copy() {
+    use mtg_kernel::eternal_cards_v1::e3::cavern_type_options;
+
+    for actor in [P0, P1] {
+        let (mut state, stone) = main_phase_with_mind_stone(actor);
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        pass_until(&mut state, |s| s.active_player == actor.opponent());
+        assert_eq!(precombat_main_choices(&mut state, actor, stone), [man]);
+        let opponent = actor.opponent();
+        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let aegis = put(&mut state, actor, "Assimilation Aegis", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::W], 1);
+        cast(&mut state, aegis, &[]);
+        settle_choosing(&mut state, elves);
+        pool(&mut state, actor, &[ManaColor::W; 2], 0);
+        activate(&mut state, aegis, 0, &[Target::Object(man)]);
+        settled(&mut state);
+        assert!(saves_an_order(&state));
+        let is_elves = |state: &GameState| {
+            assert_eq!(state.objects.get(man).card_def, id("Llanowar Elves"));
+            assert_eq!(engine::effective_name(state, man), "Llanowar Elves");
+            assert_eq!(power_toughness(state, man), (1, 1), "{actor:?}");
+            // He still counts as his own card, a Human Villain.
+            assert!(cavern_type_options(state, actor).contains(&Subtype::Villain));
+        };
+        let without_aegis = |state: &mut GameState, shown: &str| {
+            let disenchant = put(state, actor, "Disenchant", Zone::Hand);
+            pool(state, actor, &[ManaColor::W], 1);
+            cast(state, disenchant, &[Target::Object(aegis)]);
+            settled(state);
+            assert_eq!(zone(state, aegis), Zone::Graveyard);
+            assert!(!saves_an_order(state));
+            assert_eq!(state.objects.get(man).card_def, id(shown));
+            assert_eq!(engine::effective_name(state, man), "Absorbing Man");
+            assert_eq!(power_toughness(state, man), (4, 4));
+        };
+        is_elves(&state);
+        without_aegis(&mut state.clone(), "Mind Stone");
+        live_and_reloaded(state, actor, |state| {
+            is_elves(state);
+            assert!(saves_an_order(state));
+            let sources = precombat_main_choices(state, actor, stone);
+            assert!(sources.is_empty(), "{actor:?}: {sources:?}");
+            assert!(!saves_an_order(state));
+            is_elves(state);
+            without_aegis(state, "Absorbing Man");
+        });
+    }
+}
+
+/// Absorbing Man is Thespian's Stage. On their turn the opponent's Phyrexian
+/// Metamorph, returned with Reanimate, copies him, and then he uses Stage's
+/// ability. That copy has no end and replaces his own, so his record is gone
+/// when the game is loaded before his next turn.
+#[test]
+fn cube_copies_load_accepts_a_copied_absorbing_man_whose_copy_was_replaced() {
+    for actor in [P0, P1] {
+        let mut state = plains();
+        state.active_player = actor;
+        state.priority_player = actor;
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let stage = put(&mut state, actor, "Thespian's Stage", Zone::Battlefield);
+        let opponent = actor.opponent();
+        let island = put(&mut state, opponent, "Volcanic Island", Zone::Battlefield);
+        pass_until(&mut state, |s| s.active_player == opponent);
+        assert_eq!(precombat_main_choices(&mut state, actor, stage), [man]);
+        pass_until(&mut state, |s| {
+            s.active_player == opponent && s.step == Step::Main1 && s.stack.is_empty()
+        });
+        let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Graveyard);
+        let reanimate = put(&mut state, opponent, "Reanimate", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::B], 0);
+        cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+        settle_choosing(&mut state, man);
+        let is_a_copied_man = |state: &GameState| {
+            assert_eq!(zone(state, metamorph), Zone::Battlefield);
+            let shown = state.objects.get(metamorph).card_def;
+            assert_eq!(shown, id("Thespian's Stage"));
+            assert_eq!(engine::effective_name(state, metamorph), "Absorbing Man");
+            assert_eq!(power_toughness(state, metamorph), (4, 4));
+        };
+        is_a_copied_man(&state);
+        // The opponent passes, and he uses Stage's ability on their turn.
+        act(&mut state, Action::Pass);
+        pool(&mut state, actor, &[], 2);
+        activate(&mut state, man, 0, &[Target::Object(island)]);
+        settled(&mut state);
+        live_and_reloaded(state, actor, |state| {
+            priority(state);
+            assert_eq!(state.active_player, opponent);
+            assert_eq!(state.objects.get(man).card_def, id("Volcanic Island"));
+            is_a_copied_man(state);
+        });
+    }
+}
+
+// ---- Absorbing Man as a prototyped Golem -------------------------------------------
+
+/// Casts `actor`'s Boulderbranch Golem for its prototype cost, or puts one onto
+/// the battlefield that is not prototyped.
+fn golem(state: &mut GameState, actor: PlayerId, prototyped: bool) -> ObjectId {
+    if !prototyped {
+        return put(state, actor, "Boulderbranch Golem", Zone::Battlefield);
+    }
+    let golem = put(state, actor, "Boulderbranch Golem", Zone::Hand);
+    pool(state, actor, &[ManaColor::G], 3);
+    assert!(castable(state, golem));
+    act(state, Action::CastSpell(golem));
+    if let Decision::ChooseCastMode { .. } = next(state) {
+        act(state, Action::ChooseCastMode(CastMode::Alternative));
+    }
+    settled(state);
+    assert_eq!(zone(state, golem), Zone::Battlefield);
+    golem
+}
+
+/// `object` shows the Golem card under the name `name`. Prototyped, it is green
+/// with mana value 4, and otherwise colorless with mana value 7.
+fn is_golem(state: &GameState, object: ObjectId, name: &str, size: (i32, i32), prototyped: bool) {
+    use mtg_kernel::card_def::mana_color_mask;
+    assert_eq!(
+        state.objects.get(object).card_def,
+        id("Boulderbranch Golem")
+    );
+    assert_eq!(engine::effective_name(state, object), name);
+    assert_eq!(power_toughness(state, object), size);
+    let (value, colors) = if prototyped {
+        (4, mana_color_mask(ManaColor::G))
+    } else {
+        (7, 0)
+    };
+    assert_eq!(engine::object_mana_value(state, object), value);
+    assert_eq!(engine::object_color_mask(state, object), colors);
+}
+
+/// Absorbing Man copied `actor`'s Golem in their second turn, and it is still
+/// that main phase. Returns the game and Absorbing Man.
+fn man_as_golem(actor: PlayerId, prototyped: bool) -> (GameState, ObjectId) {
+    let mut state = plains();
+    state.active_player = actor;
+    state.priority_player = actor;
+    let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+    let golem = golem(&mut state, actor, prototyped);
+    let size = if prototyped { (3, 3) } else { (6, 5) };
+    is_golem(&state, golem, "Boulderbranch Golem", size, prototyped);
+    pass_until(&mut state, |s| s.active_player == actor.opponent());
+    assert_eq!(precombat_main_choices(&mut state, actor, golem), [man]);
+    is_golem(&state, man, "Absorbing Man", (4, 4), prototyped);
+    (state, man)
+}
+
+/// Whether Absorbing Man's saved record says that he copied a prototyped
+/// permanent.
+fn saves_a_copied_prototype(state: &GameState) -> bool {
+    let save = serde_json::to_value(state).unwrap();
+    let records = save["eternal_v1"]["c8c"]["absorbing_copies"].as_array();
+    let records = records.expect("Absorbing Man's record");
+    assert_eq!(records.len(), 1);
+    records[0].get("copied_prototype").is_some()
+}
+
+/// Absorbing Man copies a Golem. He is green with mana value 4 only if it is
+/// prototyped, and 4/4 either way. At his next turn he is himself again.
+#[test]
+fn cube_copies_absorbing_man_as_a_prototyped_golem_has_its_color_and_mana_value() {
+    for actor in [P0, P1] {
+        for prototyped in [true, false] {
+            let (state, man) = man_as_golem(actor, prototyped);
+            assert_eq!(saves_a_copied_prototype(&state), prototyped);
+            live_and_reloaded(state, actor, |state| {
+                is_golem(state, man, "Absorbing Man", (4, 4), prototyped);
+                for subtype in [Subtype::Golem, Subtype::Human, Subtype::Villain] {
+                    assert!(engine::has_effective_subtype(state, man, subtype));
+                }
+                assert!(engine::effective_supertypes(state, man).contains(&Supertype::Legendary));
+                pass_until(state, |s| s.active_player == actor);
+                let own = def("Absorbing Man");
+                assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+                assert_eq!(engine::object_mana_value(state, man), own.mana_value);
+                let colors = mtg_kernel::card_def::mana_colors_mask(own.colors);
+                assert_eq!(engine::object_color_mask(state, man), colors);
+            });
+        }
+    }
+}
+
+/// The opponent's Phyrexian Metamorph, returned with Reanimate, copies Absorbing
+/// Man while he is a Golem. It has the same color and mana value, also after he
+/// is himself again.
+#[test]
+fn cube_copies_metamorph_copies_absorbing_mans_prototype_values() {
+    for actor in [P0, P1] {
+        for prototyped in [true, false] {
+            let (mut state, man) = man_as_golem(actor, prototyped);
+            let opponent = actor.opponent();
+            pass_until(&mut state, |s| {
+                s.active_player == opponent && s.step == Step::Main1 && s.stack.is_empty()
+            });
+            let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Graveyard);
+            let reanimate = put(&mut state, opponent, "Reanimate", Zone::Hand);
+            pool(&mut state, opponent, &[ManaColor::B], 0);
+            cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+            settle_choosing(&mut state, man);
+            live_and_reloaded(state, actor, |state| {
+                is_golem(state, metamorph, "Absorbing Man", (4, 4), prototyped);
+                pass_until(state, |s| s.active_player == actor);
+                assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+                is_golem(state, metamorph, "Absorbing Man", (4, 4), prototyped);
+            });
+        }
+    }
+}
+
+/// Reanimate returns a Metamorph that copies Absorbing Man while he is a
+/// prototyped Golem or a full one. On his next turn he copies the other kind.
+/// The Metamorph stays what it copied, and the save is accepted.
+#[test]
+fn cube_copies_load_accepts_a_copied_absorbing_man_who_copied_another_golem() {
+    for actor in [P0, P1] {
+        for prototyped in [true, false] {
+            let (mut state, man) = man_as_golem(actor, prototyped);
+            let other = golem(&mut state, actor, !prototyped);
+            let opponent = actor.opponent();
+            pass_until(&mut state, |s| {
+                s.active_player == opponent && s.step == Step::Main1 && s.stack.is_empty()
+            });
+            let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Graveyard);
+            let reanimate = put(&mut state, opponent, "Reanimate", Zone::Hand);
+            pool(&mut state, opponent, &[ManaColor::B], 0);
+            cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+            settle_choosing(&mut state, man);
+            assert_eq!(precombat_main_choices(&mut state, actor, other), [man]);
+            live_and_reloaded(state, actor, |state| {
+                priority(state);
+                act(state, Action::Pass);
+                next(state);
+                is_golem(state, man, "Absorbing Man", (4, 4), !prototyped);
+                is_golem(state, metamorph, "Absorbing Man", (4, 4), prototyped);
+            });
+        }
+    }
+}
+
+/// Absorbing Man is a prototyped Golem. Then he becomes the opponent's full
+/// Golem through Assimilation Aegis, so he is a colorless 6/5 with mana value
+/// 7. Without the Aegis he is the prototyped one again.
+#[test]
+fn cube_copies_aegis_copy_hides_absorbing_mans_prototype_values() {
+    for actor in [P0, P1] {
+        let (mut state, man) = man_as_golem(actor, true);
+        let exiled = golem(&mut state, actor.opponent(), false);
+        let aegis = put(&mut state, actor, "Assimilation Aegis", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::W], 1);
+        cast(&mut state, aegis, &[]);
+        settle_choosing(&mut state, exiled);
+        assert_eq!(zone(&state, exiled), Zone::Exile);
+        pool(&mut state, actor, &[ManaColor::W; 2], 0);
+        activate(&mut state, aegis, 0, &[Target::Object(man)]);
+        settled(&mut state);
+        assert!(saves_an_order(&state));
+        assert!(saves_a_copied_prototype(&state));
+        for mut state in [reload(&state), state] {
+            is_golem(&state, man, "Boulderbranch Golem", (6, 5), false);
+            let disenchant = put(&mut state, actor, "Disenchant", Zone::Hand);
+            pool(&mut state, actor, &[ManaColor::W], 1);
+            cast(&mut state, disenchant, &[Target::Object(aegis)]);
+            settled(&mut state);
+            assert_eq!(zone(&state, aegis), Zone::Graveyard);
+            live_and_reloaded(state, actor, |state| {
+                is_golem(state, man, "Absorbing Man", (4, 4), true);
+            });
+        }
+    }
+}
+
+/// #1609: Absorbing Man copies the token that Reflection of Kiki-Jiki made in
+/// `actor`'s upkeep. "Except it has haste" is one of its copiable values (CR
+/// 707.9a), so he has haste until his copy ends, and so has a Metamorph that
+/// copies him. A save from before that loads, and he goes on without haste.
+#[test]
+fn cube_copies_absorbing_man_copies_a_reflection_tokens_haste() {
+    let hasty = |state: &GameState, object: ObjectId| {
+        let has = engine::has_effective_keyword(state, object, Keywords::HASTE);
+        let all = engine::effective_keywords(state, object, Keywords::HASTE);
+        assert_eq!(all.has(Keywords::HASTE), has);
+        has
+    };
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let mut state = plains();
+        state.active_player = opponent;
+        state.priority_player = opponent;
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+        let fable = "Fable of the Mirror-Breaker";
+        let fable = put(&mut state, actor, fable, Zone::Battlefield);
+        event::propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+        settled(&mut state);
+        pass_until(&mut state, |s| {
+            s.active_player == actor && s.step == Step::Upkeep
+        });
+        pool(&mut state, actor, &[], 1);
+        activate(&mut state, fable, 0, &[Target::Object(enforcer)]);
+        settled(&mut state);
+        let mut tokens = named(&state, actor, "Myr Enforcer");
+        tokens.retain(|&object| object != enforcer);
+        assert_eq!(tokens.len(), 1);
+        run_until(
+            &mut state,
+            |s| s.step == Step::Main1 && s.stack.is_empty() && s.engine.pending_triggers.is_empty(),
+            |_, decision| match decision {
+                Decision::ChooseTargets { .. } => {
+                    Some(Action::ChooseTarget(Target::Object(tokens[0])))
+                }
+                _ => None,
+            },
+        );
+        assert_eq!(state.active_player, actor);
+        assert_eq!(state.objects.get(man).card_def, id("Myr Enforcer"));
+        assert_eq!(engine::effective_name(&state, man), "Absorbing Man");
+        assert!(hasty(&state, man));
+
+        let mut save = serde_json::to_value(&state).unwrap();
+        let copies = &mut save["eternal_v1"]["c8c"]["absorbing_copies"];
+        let copy = copies[0].as_object_mut().unwrap();
+        assert_eq!(copy.remove("copied_haste"), Some(Value::Bool(true)));
+        let old: GameState = serde_json::from_value(save).unwrap();
+        // The state hash counts it.
+        assert_eq!(reload(&state).state_hash(), state.state_hash());
+        assert_ne!(old.state_hash(), state.state_hash());
+        live_and_reloaded(old, actor, |state| {
+            next(state);
+            assert_eq!(state.objects.get(man).card_def, id("Myr Enforcer"));
+            assert!(!hasty(state, man));
+        });
+
+        live_and_reloaded(state, actor, |state| {
+            let battlefield = &state.players[actor.index()].battlefield;
+            assert!(!battlefield.contains(&tokens[0]));
+            assert!(hasty(state, man));
+            pass_until(state, |s| s.step == Step::Main1);
+            let metamorph = put(state, opponent, "Phyrexian Metamorph", Zone::Graveyard);
+            let reanimate = put(state, opponent, "Reanimate", Zone::Hand);
+            pool(state, opponent, &[ManaColor::B], 0);
+            cast(state, reanimate, &[Target::Object(metamorph)]);
+            settle_choosing(state, man);
+            assert_eq!(engine::effective_name(state, metamorph), "Absorbing Man");
+            assert!(hasty(state, metamorph));
+            next(&mut reload(state));
+            // His own copy ends as his controller's turn begins.
+            pass_until(state, |s| {
+                s.active_player == actor && s.step == Step::Upkeep
+            });
+            assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            assert!(!hasty(state, man));
+            assert!(hasty(state, metamorph));
+            next(&mut reload(state));
+        });
+    }
+}
+
+/// The state hash counts that Absorbing Man copied a prototyped permanent.
+#[test]
+fn cube_copies_state_hash_counts_a_copied_prototype() {
+    let (state, _) = man_as_golem(P0, true);
+    assert!(saves_a_copied_prototype(&state));
+    let mut save = serde_json::to_value(&state).unwrap();
+    let record = &mut save["eternal_v1"]["c8c"]["absorbing_copies"][0];
+    let record = record.as_object_mut().unwrap();
+    assert!(record.remove("copied_prototype").is_some());
+    let without: GameState = serde_json::from_value(save).unwrap();
+    assert!(!saves_a_copied_prototype(&without));
+    assert_ne!(state.state_hash(), without.state_hash());
+    assert_eq!(state.state_hash(), reload(&state).state_hash());
+}
+
+/// Whether `save` loads. If not, the game stops.
+fn loads(save: &Value) -> bool {
+    let mut loaded: GameState = serde_json::from_value(save.clone()).unwrap();
+    match engine::advance_until_decision(&mut loaded) {
+        Decision::CastSpellOrPass { .. } => true,
+        Decision::Halted { .. } => false,
+        other => panic!("unexpected decision: {other:?}"),
+    }
+}
+
+/// The save of `state`, changed to say that `metamorph` copied a full Golem and not
+/// a prototyped one.
+fn save_with_a_full_golem(state: &GameState, metamorph: ObjectId) -> Value {
+    let mut state = state.clone();
+    state.objects.get_mut(metamorph).v4.effective_color_mask = 0;
+    let mut save = serde_json::to_value(&state).unwrap();
+    let mut receipts = 0;
+    for event in save["engine"]["event_history"].as_array_mut().unwrap() {
+        let Some(entry) = event.get_mut("MeddlingMageEntryV1") else {
+            continue;
+        };
+        for row in ["NoncastCopyPrepared", "MetamorphCopied"] {
+            if let Some(row) = entry["journal"].get_mut(row) {
+                let prototyped = &mut row["copy"]["values"]["prototyped"];
+                assert_eq!(*prototyped, true);
+                *prototyped = false.into();
+                receipts += 1;
+            }
+        }
+    }
+    assert_eq!(receipts, 2);
+    let marks = &mut save["eternal_v1"]["pf2c"]["prototyped_permanents"];
+    let marks = marks.as_array_mut().unwrap();
+    let before = marks.len();
+    marks.retain(|link| link["object"] != metamorph.0);
+    assert_eq!(marks.len(), before - 1);
+    save
+}
+
+/// A returned Metamorph copied Absorbing Man while he was a prototyped Golem. A
+/// save changed to say that he was a full one is refused, until he copies a full
+/// Golem himself.
+#[test]
+fn cube_copies_load_refuses_other_golem_values_than_absorbing_man_has() {
+    for actor in [P0, P1] {
+        let (mut state, man) = man_as_golem(actor, true);
+        let full = golem(&mut state, actor, false);
+        let opponent = actor.opponent();
+        pass_until(&mut state, |s| {
+            s.active_player == opponent && s.step == Step::Main1 && s.stack.is_empty()
+        });
+        let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Graveyard);
+        let reanimate = put(&mut state, opponent, "Reanimate", Zone::Hand);
+        pool(&mut state, opponent, &[ManaColor::B], 0);
+        cast(&mut state, reanimate, &[Target::Object(metamorph)]);
+        settle_choosing(&mut state, man);
+        next(&mut state);
+        is_golem(&state, metamorph, "Absorbing Man", (4, 4), true);
+        assert!(loads(&serde_json::to_value(&state).unwrap()));
+        assert!(!loads(&save_with_a_full_golem(&state, metamorph)));
+        assert_eq!(precombat_main_choices(&mut state, actor, full), [man]);
+        assert!(loads(&save_with_a_full_golem(&state, metamorph)));
+    }
+}
+
+/// Absorbing Man copies the opponent's Metamorph, which is a copy of him, so he
+/// still has his ability. Dack Fayden takes him, and in the opponent's extra turn
+/// he copies a Golem while that first copy lasts. He has the Golem's prototype
+/// values too, until the opponent's next turn.
+#[test]
+fn cube_copies_absorbing_man_copies_a_prototyped_golem_over_his_own_copy() {
+    for actor in [P0, P1] {
+        for prototyped in [true, false] {
+            let opponent = actor.opponent();
+            let mut state = plains();
+            state.active_player = actor;
+            state.priority_player = actor;
+            let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+            let golem = golem(&mut state, actor, prototyped);
+            pass_until(&mut state, |s| {
+                s.active_player == opponent && s.step == Step::Main1 && s.stack.is_empty()
+            });
+            let metamorph = put(&mut state, opponent, "Phyrexian Metamorph", Zone::Hand);
+            pool(&mut state, opponent, &[ManaColor::U], 3);
+            cast(&mut state, metamorph, &[]);
+            settle_choosing(&mut state, man);
+            assert_eq!(state.objects.get(metamorph).card_def, id("Absorbing Man"));
+            assert_eq!(precombat_main_choices(&mut state, actor, metamorph), [man]);
+            assert!(engine::object_has_type(&state, man, CardType::Artifact));
+            die(&mut state, metamorph);
+
+            pass_until(&mut state, |s| {
+                s.active_player == opponent && s.step == Step::Main1 && s.stack.is_empty()
+            });
+            dack_takes(&mut state, opponent, man);
+            let walk = put(&mut state, opponent, "Time Walk", Zone::Hand);
+            pool(&mut state, opponent, &[ManaColor::U], 1);
+            cast(&mut state, walk, &[]);
+            settled(&mut state);
+            pass_until(&mut state, |s| s.step != Step::Main1);
+            pass_until(&mut state, |s| s.step == Step::Main1);
+            assert_eq!(state.active_player, opponent, "the extra turn");
+            settle_choosing(&mut state, golem);
+            is_golem(&state, man, "Absorbing Man", (4, 4), prototyped);
+            assert_eq!(saves_a_copied_prototype(&state), prototyped);
+            live_and_reloaded(state, actor, |state| {
+                priority(state);
+                is_golem(state, man, "Absorbing Man", (4, 4), prototyped);
+                pass_until(state, |s| s.active_player == actor);
+                is_golem(state, man, "Absorbing Man", (4, 4), prototyped);
+                pass_until(state, |s| s.active_player == opponent);
+                assert_eq!(state.objects.get(man).card_def, id("Absorbing Man"));
+            });
+        }
+    }
+}
+
+/// Phyrexian Metamorph entered as the opponent's Absorbing Man, became a Mind
+/// Stone with his ability, and an Assimilation Aegis makes it Llanowar Elves. An
+/// older save has no order of the two copies. Metamorph is no artifact there either.
+#[test]
+fn cube_copies_old_save_hides_that_a_metamorph_as_absorbing_man_is_an_artifact() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let (mut state, stone) = main_phase_with_mind_stone(actor);
+        let man = put(&mut state, opponent, "Absorbing Man", Zone::Battlefield);
+        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U], 3);
+        cast(&mut state, metamorph, &[]);
+        settle_choosing(&mut state, man);
+        assert!(engine::object_has_type(
+            &state,
+            metamorph,
+            CardType::Artifact
+        ));
+        die(&mut state, man);
+        pass_until(&mut state, |s| s.active_player == opponent);
+        let sources = precombat_main_choices(&mut state, actor, stone);
+        assert_eq!(sources, [metamorph], "{actor:?}");
+        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let aegis = put(&mut state, actor, "Assimilation Aegis", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::W], 1);
+        cast(&mut state, aegis, &[]);
+        settle_choosing(&mut state, elves);
+        pool(&mut state, actor, &[ManaColor::W; 2], 0);
+        activate(&mut state, aegis, 0, &[Target::Object(metamorph)]);
+        settled(&mut state);
+        assert!(saves_an_order(&state));
+        let is_plain = |state: &GameState| {
+            assert_eq!(state.objects.get(metamorph).card_def, id("Llanowar Elves"));
+            let artifact = engine::object_has_type(state, metamorph, CardType::Artifact);
+            assert!(!artifact, "{actor:?}");
+        };
+        is_plain(&state);
+        let mut save = serde_json::to_value(&state).unwrap();
+        let eternal = save["eternal_v1"].as_object_mut().unwrap();
+        assert!(eternal.remove("copy_order").is_some());
+        assert!(loads(&save), "{actor:?}");
+        is_plain(&serde_json::from_value(save).unwrap());
+    }
+}
+
+// ---- Copies of Absorbing Man once he has changed ------------------------------------
+
+/// `actor`'s Assimilation Aegis exiles the opponent's `exiled` and makes `host`
+/// that card.
+fn aegis_covers(
+    state: &mut GameState,
+    actor: PlayerId,
+    host: ObjectId,
+    exiled: ObjectId,
+) -> ObjectId {
+    let aegis = put(state, actor, "Assimilation Aegis", Zone::Hand);
+    pool(state, actor, &[ManaColor::U, ManaColor::W], 1);
+    cast(state, aegis, &[]);
+    settle_choosing(state, exiled);
+    assert_eq!(zone(state, exiled), Zone::Exile);
+    pool(state, actor, &[ManaColor::W; 2], 0);
+    activate(state, aegis, 0, &[Target::Object(host)]);
+    settled(state);
+    assert_eq!(
+        state.objects.get(host).card_def,
+        state.objects.get(exiled).card_def
+    );
+    aegis
+}
+
+/// Reanimate returns `player`'s Phyrexian Metamorph as a copy of `model`.
+fn metamorph_copies(state: &mut GameState, player: PlayerId, model: ObjectId) -> ObjectId {
+    let metamorph = put(state, player, "Phyrexian Metamorph", Zone::Graveyard);
+    let reanimate = put(state, player, "Reanimate", Zone::Hand);
+    pool(state, player, &[ManaColor::B], 0);
+    cast(state, reanimate, &[Target::Object(metamorph)]);
+    settle_choosing(state, model);
+    assert_eq!(zone(state, metamorph), Zone::Battlefield);
+    assert_eq!(
+        state.objects.get(metamorph).card_def,
+        state.objects.get(model).card_def
+    );
+    metamorph
+}
+
+/// The game goes on, and so does its save.
+fn goes_on(state: &mut GameState) {
+    next(state);
+    *state = reload(state);
+    next(state);
+}
+
+/// `object` is on the battlefield as Absorbing Man himself, or as a copy of him.
+fn is_absorbing_man(state: &GameState, object: ObjectId) {
+    assert_eq!(zone(state, object), Zone::Battlefield);
+    assert_eq!(state.objects.get(object).card_def, id("Absorbing Man"));
+    assert_eq!(engine::effective_name(state, object), "Absorbing Man");
+}
+
+/// Absorbing Man is a Golem, prototyped or not. An Assimilation Aegis hides that and
+/// makes him a full Golem, which a returned Metamorph copies. The save loads, also
+/// when he is his own Golem again, and when he is himself.
+#[test]
+fn cube_copies_load_accepts_a_copy_of_the_same_card_over_absorbing_mans_copy() {
+    for actor in [P0, P1] {
+        for prototyped in [true, false] {
+            let (mut state, man) = man_as_golem(actor, prototyped);
+            let exiled = golem(&mut state, actor.opponent(), false);
+            let aegis = aegis_covers(&mut state, actor, man, exiled);
+            let metamorph = metamorph_copies(&mut state, actor, man);
+            let is_full = |state: &GameState| {
+                is_golem(state, metamorph, "Boulderbranch Golem", (6, 5), false);
+            };
+            goes_on(&mut state);
+            is_full(&state);
+            die(&mut state, aegis);
+            live_and_reloaded(state, actor, |state| {
+                goes_on(state);
+                is_golem(state, man, "Absorbing Man", (4, 4), prototyped);
+                is_full(state);
+                pass_until(state, |s| s.active_player == actor);
+                goes_on(state);
+                is_absorbing_man(state, man);
+                is_full(state);
+            });
+        }
+    }
+}
+
+/// The opponent's returned Metamorph copies Absorbing Man. In his next turn he copies
+/// that one, so he shows his own card with the exceptions of his copy. Then a second
+/// Metamorph copies him like that, and he is himself again. The save loads each time.
+#[test]
+fn cube_copies_load_accepts_a_copied_absorbing_man_who_copied_another_one() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let (mut state, stone) = main_phase_with_mind_stone(actor);
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        let opponents_main = |state: &mut GameState| {
+            pass_until(state, |s| {
+                s.active_player == opponent && s.step == Step::Main1 && s.stack.is_empty()
+            });
+        };
+        opponents_main(&mut state);
+        let first = metamorph_copies(&mut state, opponent, man);
+        is_absorbing_man(&state, first);
+        assert_eq!(precombat_main_choices(&mut state, actor, first), [man]);
+        assert!(engine::object_has_type(&state, man, CardType::Artifact));
+        goes_on(&mut state);
+        is_absorbing_man(&state, first);
+
+        die(&mut state, first);
+        opponents_main(&mut state);
+        let second = metamorph_copies(&mut state, opponent, man);
+        live_and_reloaded(state, actor, |state| {
+            goes_on(state);
+            assert!(engine::object_has_type(state, man, CardType::Artifact));
+            is_absorbing_man(state, second);
+            pass_until(state, |s| s.active_player == actor);
+            goes_on(state);
+            assert!(!engine::object_has_type(state, man, CardType::Artifact));
+            is_absorbing_man(state, man);
+            is_absorbing_man(state, second);
+            pass_until(state, |s| s.step == Step::Main1);
+            settle_choosing(state, stone);
+            is_the_stone(state, man);
+            goes_on(state);
+            is_absorbing_man(state, second);
+        });
+    }
+}
+
+/// Absorbing Man is a Mind Stone, and an Assimilation Aegis makes him Llanowar Elves.
+/// A returned Metamorph copies the Elves. The save loads, also once the Aegis is gone
+/// and his own copy has ended, in either order.
+#[test]
+fn cube_copies_load_accepts_a_copy_of_another_card_over_absorbing_mans_copy() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let (mut state, stone) = main_phase_with_mind_stone(actor);
+        let man = put(&mut state, actor, "Absorbing Man", Zone::Battlefield);
+        pass_until(&mut state, |s| s.active_player == opponent);
+        assert_eq!(precombat_main_choices(&mut state, actor, stone), [man]);
+        let elves = put(&mut state, opponent, "Llanowar Elves", Zone::Battlefield);
+        let aegis = aegis_covers(&mut state, actor, man, elves);
+        let metamorph = metamorph_copies(&mut state, actor, man);
+        let goes_on_with_elves = |state: &mut GameState| {
+            goes_on(state);
+            let shown = state.objects.get(metamorph).card_def;
+            assert_eq!(shown, id("Llanowar Elves"));
+            assert_eq!(engine::effective_name(state, metamorph), "Llanowar Elves");
+            assert_eq!(power_toughness(state, metamorph), (1, 1));
+            let artifact = engine::object_has_type(state, metamorph, CardType::Artifact);
+            assert!(artifact);
+        };
+        goes_on_with_elves(&mut state);
+        for aegis_first in [true, false] {
+            live_and_reloaded(state.clone(), actor, |state| {
+                goes_on_with_elves(state);
+                if aegis_first {
+                    die(state, aegis);
+                    goes_on_with_elves(state);
+                    is_the_stone(state, man);
+                }
+                pass_until(state, |s| s.active_player == actor);
+                goes_on_with_elves(state);
+                if !aegis_first {
+                    die(state, aegis);
+                    goes_on_with_elves(state);
+                }
+                is_absorbing_man(state, man);
+            });
+        }
     }
 }

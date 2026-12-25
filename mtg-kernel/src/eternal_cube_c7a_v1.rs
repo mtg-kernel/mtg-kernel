@@ -1025,6 +1025,30 @@ fn fanatic_return(
     Ok(())
 }
 
+/// The definition that Metamorph copies. A face-down permanent gives the form
+/// without a name, as it does to a Metamorph that is cast.
+fn metamorph_copied_def(
+    state: &GameState,
+    chosen: ObjectId,
+) -> Result<u16, crate::engine::UnsupportedMechanic> {
+    let live = state.objects.get(chosen);
+    if live.v4.face_down_v1.is_some() {
+        return crate::eternal_vintage_v1::anonymous_metamorph_def();
+    }
+    Ok(live.card_def)
+}
+
+/// Whether the card that Fanatic returns goes somewhere else instead.
+fn fanatic_entry_is_replaced(state: &GameState, controller: PlayerId, card: ObjectId) -> bool {
+    let ProposedEvent::ZoneChange(mut entry) =
+        ProposedEvent::zone_change_to_battlefield_under_controller(card, controller)
+    else {
+        unreachable!("Fanatic returns a card");
+    };
+    crate::eternal_sideboard_s1a_v1::statics::replace_zone_change(state, &mut entry);
+    entry.to_zone != Zone::Battlefield
+}
+
 fn chandra_card_was_cast(state: &GameState, card: ObjectLinkV4) -> bool {
     state.stack.iter().any(|item| {
         item.kind == StackItemKind::Spell
@@ -1425,7 +1449,17 @@ pub(crate) fn try_finish_selection(
             }
             let copied_def = bindings
                 .first()
-                .map(|chosen| state.objects.get(chosen.object).card_def);
+                .map(|chosen| metamorph_copied_def(state, chosen.object))
+                .transpose();
+            let copied_def = match copied_def {
+                Ok(def) => def,
+                // Containment Priest exiles Metamorph: it copies nothing.
+                Err(_) if fanatic_entry_is_replaced(state, player, card.object) => None,
+                Err(mechanic) => {
+                    state.engine.halted = Some((mechanic, card.object));
+                    return Ok(false);
+                }
+            };
             #[cfg(feature = "popular-202612-fixtures")]
             let grant = bindings
                 .first()

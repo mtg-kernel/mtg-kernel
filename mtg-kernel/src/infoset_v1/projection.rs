@@ -13,8 +13,7 @@ use super::ledger::SurvivorTreeV1;
 use crate::event::CommittedEvent;
 use crate::ids::{ObjectId, PlayerId};
 use crate::state::{
-    GameState, ObjectLinkV4, ObservationNoteKindV1, ObservationNoteV1, StackItemKind,
-    StackTargetContractV4, Target, Zone,
+    GameState, ObjectLinkV4, ObservationNoteKindV1, ObservationNoteV1, StackItemKind, Zone,
 };
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -223,9 +222,9 @@ pub(crate) struct ProjectionV1 {
     /// departure from the opponent's hand, the names V knew there (L) just
     /// before it.
     pub departure_known: Vec<(usize, Vec<u16>)>,
-    /// Spell copies, and tokens they became, that something live may still
-    /// name after they cease: the parents of copies on the stack and, for an
-    /// export, what [`named_ceased_copies_v1`] finds.
+    /// Spell copies and tokens that something live may still name after they
+    /// cease: the parents of copies on the stack and, for an export, what
+    /// `export::named_gone_objects_v1` finds.
     pub kept_copies: BTreeSet<ObjectId>,
 }
 
@@ -465,7 +464,7 @@ pub(crate) fn project_v1(
     journal: &[ObservationNoteV1],
     viewer: PlayerId,
 ) -> ProjectionV1 {
-    project_versioned(state, journal, viewer, false, false)
+    project_versioned(state, journal, viewer, false, None)
 }
 
 /// Event-time identity visibility; never inferred from a later incarnation.
@@ -474,29 +473,31 @@ pub(crate) fn project_v2(
     journal: &[ObservationNoteV1],
     viewer: PlayerId,
 ) -> ProjectionV1 {
-    project_versioned(state, journal, viewer, true, false)
+    project_versioned(state, journal, viewer, true, None)
 }
 
 /// The projection an export reads: `project_v1` or `project_v2`, with the
-/// ceased copies and the copies of departed spells that only a payload needs.
+/// copies of departed spells that only a payload needs and the gone tokens
+/// and copies in `kept` (`export::named_gone_objects_v1`).
 pub(crate) fn project_for_export(
     state: &GameState,
     journal: &[ObservationNoteV1],
     viewer: PlayerId,
     visibility_v2: bool,
+    kept: BTreeSet<ObjectId>,
 ) -> ProjectionV1 {
-    project_versioned(state, journal, viewer, visibility_v2, true)
+    project_versioned(state, journal, viewer, visibility_v2, Some(kept))
 }
 
-/// Whether `id` is a spell copy, or the token one became, that no longer
-/// exists. The engine leaves its last zone on the object and only drops it
-/// from that zone's list, or its row from the stack. Everyone sees a copy or
-/// token cease, in a hand or library too. A copy that is no token ceases on
-/// the stack. Only Time Stop exiles it, and that card is in Limited builds
-/// alone, which refuse every export.
+/// Whether `id` is a token or spell copy that no longer exists. The engine
+/// leaves its last zone on the object and only drops it from that zone's
+/// list, or its row from the stack. Everyone sees a copy or token cease, in a
+/// hand or library too. A copy that is no token ceases on the stack. Only
+/// Time Stop exiles it, and that card is in Limited builds alone, which
+/// refuse every export.
 pub(crate) fn ceased_copy_v1(state: &GameState, id: ObjectId) -> bool {
     let object = state.objects.get(id);
-    if object.spell_copy_origin.is_none() {
+    if !object.v4.is_token && object.spell_copy_origin.is_none() {
         return false;
     }
     let listed = match object.zone {
@@ -513,40 +514,12 @@ pub(crate) fn ceased_copy_v1(state: &GameState, id: ObjectId) -> bool {
     !listed
 }
 
-/// The ceased copies, and tokens copies became, that a waiting spell or
-/// ability still targets or that an active replacement effect came from or
-/// still applies to.
-fn named_ceased_copies_v1(state: &GameState) -> BTreeSet<ObjectId> {
-    use crate::event::ReplacementEffectKind as Kind;
-    let named = |contract: &StackTargetContractV4| match contract {
-        StackTargetContractV4::Player(_) => None,
-        StackTargetContractV4::Object { object, .. } => Some(*object),
-        StackTargetContractV4::StackItem { source, .. } => Some(*source),
-    };
-    let mut out = BTreeSet::new();
-    for row in &state.stack {
-        out.extend(row.v4.target_contracts.iter().filter_map(named));
-        out.extend(row.targets.iter().filter_map(|target| match target {
-            Target::Object(id) => Some(*id),
-            _ => None,
-        }));
-    }
-    for replacement in &state.engine.active_replacements {
-        out.insert(replacement.source);
-        if let Kind::ExileIfDiesUntilEndOfTurnV1 { target, .. } = &replacement.kind {
-            out.extend(named(target));
-        }
-    }
-    out.retain(|id| ceased_copy_v1(state, *id));
-    out
-}
-
 fn project_versioned(
     state: &GameState,
     journal: &[ObservationNoteV1],
     viewer: PlayerId,
     visibility_v2: bool,
-    for_export: bool,
+    kept: Option<BTreeSet<ObjectId>>,
 ) -> ProjectionV1 {
     let n = state.objects.len();
     let mut objs = vec![ObjectTrackV1::default(); n];
@@ -560,11 +533,8 @@ fn project_versioned(
             o.zone = Some(Zone::Library);
         }
     }
-    let mut kept_copies = if for_export {
-        named_ceased_copies_v1(state)
-    } else {
-        BTreeSet::new()
-    };
+    let for_export = kept.is_some();
+    let mut kept_copies = kept.unwrap_or_default();
     let live_copies = state.stack.iter().filter(|row| row.is_copy);
     let children: Vec<ObjectId> = live_copies
         .map(|row| row.source)

@@ -528,7 +528,7 @@ New, each built once in the first wave that needs it:
   existing observer metadata and redaction without a second executable owner.
   Source review and formatting passed; native qualification is pending.
   Other noncast copy-entry producers remain outside this path. Copied Show
-  still lacks the shared pre-entry Priest replacement and does not support
+  uses the pre-entry Priest replacement of every batch (#1718) but does not support
   the new Metamorph copy path; it is not qualified by this physical-spell repair.
   Extirpate uses the shared extraction continuation to require all
   public graveyard matches, offer any subset of the hidden matches, and provide the caster
@@ -2639,13 +2639,16 @@ Oracle text and rulings (Scryfall, read 2026-11-17) and rules 101.4, 113.7a, 302
   the battlefield under their owners' control in one batch; the rest stay in hand. As with Show
   and Tell's paid route, the destinations are decided from the battlefield before any entrant
   moves, so Containment Priest exiles an entrant only if it was already on the battlefield, not
-  when it enters in the same batch. A batch moves its members one at a time and Containment
-  Priest's replacement is applied as each one moves, so the entrants sent to the battlefield are
+  when it enters in the same batch. The entrants sent to the battlefield are
   recorded in the wave's state (`S1oStateV1::gambit_entries`, absent from snapshots and hashes
   while empty) and `eternal_sideboard_s1a_v1::statics::replace_zone_change` leaves them alone. The
   record stays while an entrant waits in hand for an as-enters choice (Meddling Mage's name) and
-  is dropped once the entrants have moved. A Phyrexian Metamorph with nothing to copy enters as
-  itself; one that a Priest already on the battlefield exiles needs no copy choice.
+  is dropped once the entrants have moved. After the reveal, the owner of a Phyrexian Metamorph
+  among the entrants chooses what it copies, in APNAP order. Only then are the destinations
+  decided (616.1c, 614.12), so a Priest already on the battlefield exiles the Metamorph unless it
+  would enter as an artifact that isn't a creature. With nothing to copy it enters as itself.
+  As Mox Diamond, it costs its owner a land only if it enters, so the discard comes after the
+  destinations.
 - Eowyn, Fearless Knight, {2}{R}{W}, Legendary Creature - Human Knight 3/4 (the snapshot and the
   registry spell the name without the accent): "Haste. When Eowyn enters, exile target creature an
   opponent controls with greater power. Legendary creatures you control gain protection from each
@@ -2680,13 +2683,10 @@ Oracle text and rulings (Scryfall, read 2026-11-17) and rules 101.4, 113.7a, 302
 
 Limits:
 
-- A Phyrexian Metamorph that Stronghold Gambit would put onto the battlefield while an artifact or
-  creature is on the battlefield would let its owner choose a copy as it enters. The native
-  pre-entry copy owner serves only paid Show and Tell, Reanimate and Aether Vial, so the engine
-  halts that game (`InvalidEffectContinuation`) before revealing, as copied Show and Tell refuses
-  every Metamorph. The check runs after the replacement effects, so a Metamorph that a Priest
-  already on the battlefield would exile does not halt. No Legacy list in the snapshot plays
-  Metamorph.
+- A copy of the Stronghold Gambit spell can't ask what a Phyrexian Metamorph copies, because the
+  saved answer names the paid cast. If there is something to copy, the engine halts that game
+  (`InvalidEffectContinuation`) before revealing. Choosing a face-down creature halts the game as
+  on the other noncast routes. No Legacy list in the snapshot plays Metamorph.
 - The day or night designation is not a field of the policy observations; the face is (as for
   Brutal Cathar in Standard sessions).
 - `legacy-selesnya-depths` waits for Keen-Eyed Curator (#710).
@@ -2696,7 +2696,8 @@ both seats (lower, equal and greater power, a power change and Eowyn leaving bef
 two graveyards, zero targets, the 0/0 crewed Hearse, blink, both faces, night and day turns,
 casting at night, the front face attacking without a trigger, Priest in and before the batch,
 Priest and Meddling Mage entering together in either order, a noncreature pick, an empty hand,
-Metamorph uncopied, exiled or refused, a Metamorph copy of the Hearse counting its own exiled
+Metamorph with nothing to copy and its copy choice beside another entrant, a second Metamorph, a
+Priest, Mox Diamond and Meddling Mage, a Metamorph copy of the Hearse counting its own exiled
 cards, protection from exactly the exiled colors and none for a colorless creature, and the
 second chooser's menu and policy observation not depending on the first pick, with the chosen
 cards public after the reveal) and plays a red-white deck with Eowyn and Gambit against a green
@@ -3095,9 +3096,17 @@ Return's flashback sacrificing a Rest in Peace that Opalescence animates). A mem
 counter or an exile-if-it-would-die shield applies to is left out: those general replacements apply
 first, as for a single event, so it gets no void counter. A Rest in Peace or Dauthi
 Voidwalker destroyed in the batch still exiles the other members (Pest Infestation, every
-sweeper, Pestilence). Containment Priest's entry replacement is still applied as each member
-enters, so a Priest entering earlier in one entry batch exiles a later nontoken creature of the
-same batch.
+sweeper, Pestilence). Containment Priest's entry replacement is decided at the same point (614.12):
+only a Priest already on the battlefield exiles an entering nontoken creature, not one that enters
+in the same batch (Exhume, a copied Show and Tell, Parallax Wave). One that leaves in the batch
+still does (Goblin Welder).
+
+A Phyrexian Metamorph that isn't cast and becomes Mox Diamond discards its land after the copy
+choices of the whole batch, and only if it enters. One that Containment Priest exiles as a creature
+never enters (614.6, 614.12), so it costs no land. This is the same for a batch and for a single
+card (Exhume, Stronghold Gambit, Reanimate, Goblin Welder, Aether Vial). Without a discard the card
+goes to the graveyard in the batch. A Dauthi Voidwalker that enters in that batch doesn't exile it,
+only one that was already on the battlefield (614.4).
 
 Granted abilities follow the timestamps of the effects that remove abilities (613.7), with the
 check `continuous_characteristics_v1::granted_ability_survives`, which leaves out a land-type
@@ -3793,10 +3802,8 @@ tracked in #365.
   the engine drains the choice handlers in module order; it does not order the choices by active
   player and then nonactive player. Veteran Explorer has a separate two-search order in
   `explorer_dies` that still asks its controller first.
-- **Simultaneous entry replacements.** Reanimation batches can apply Containment Priest as
-  each entry commits. A Priest that entered first can then exile another nontoken entrant of the
-  same batch. Stronghold Gambit has its own guard. External static tap requirements
-  (Archon of Emeria, Root Maze, Spider-Woman) also read the live battlefield for a later batch
+- **Simultaneous entry replacements.** External static tap requirements
+  (Archon of Emeria, Root Maze, Spider-Woman) read the live battlefield for a later batch
   member. A static source that entered earlier can tap a later creature, land or artifact in
   the same entry batch. The effective-type fix in #756 does not take a pre-entry snapshot.
 - **Printed entry hooks and controller.** The shared printed "enters tapped unless" test

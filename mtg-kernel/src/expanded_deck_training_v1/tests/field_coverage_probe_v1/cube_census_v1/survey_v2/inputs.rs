@@ -34,6 +34,29 @@ const STOP_CLASSES: [&str; 10] = [
     "terminal_limit",
 ];
 
+/// What a permit's approvals say about the hand profile (section 2.5). The
+/// first digest is that of the option's text, and a test computes it. The other
+/// two are digests of files that are not public.
+const HAND_PROFILE: [(&str, &str); 3] = [
+    (
+        "hand-option",
+        "40e6d22b0d1c535c75ad4f63cd630ba237ec8e3d4c07a1a82d4de3981c0a5588",
+    ),
+    (
+        "hand-profile",
+        "78e89d96791381c9b0737e6824f32e3533d1fa28b1f3b58cc1ff4432aa969296",
+    ),
+    (
+        "hand-profile-signature",
+        "2a4a106db58e0672e7f3bb8ccfb13bee3603f76a0fe9672c34ef7b197d24daf9",
+    ),
+];
+
+/// What the permit of a crash check names besides the hand profile. Its files
+/// can change from round to round, so only the names are fixed.
+pub(super) const CRASH_CHECK_APPROVALS: [&str; 3] =
+    ["crash-check-review", "crash-check-rules", "owner-answer"];
+
 /// A file, named from the folder of the file that holds this.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -50,11 +73,32 @@ struct Approval {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "snake_case")]
 enum Purpose {
     Rehearsal,
     Survey,
     Confirmation,
+    CrashCheck,
+    CrashCheckRehearsal,
+}
+
+impl Purpose {
+    fn is_rehearsal(self) -> bool {
+        matches!(self, Self::Rehearsal | Self::CrashCheckRehearsal)
+    }
+
+    fn is_crash_check(self) -> bool {
+        matches!(self, Self::CrashCheck | Self::CrashCheckRehearsal)
+    }
+
+    /// What a refusal calls a run that is no rehearsal.
+    fn real_run(self) -> &'static str {
+        if self.is_crash_check() {
+            "a crash check"
+        } else {
+            "a survey or confirmation"
+        }
+    }
 }
 
 /// Section 2.2.
@@ -263,6 +307,30 @@ fn check_approvals(approvals: &[Approval], what: &str) -> Result<(), String> {
         ascending(&names) && approvals.iter().all(|row| is_hex(&row.sha256, 64)),
         &format!("{what}: approvals are not names in ascending order with digests"),
     )
+}
+
+/// A real permit names the hand profile, and that of a crash check three more
+/// files. A rehearsal may leave these rows out, but it cannot give a row of the
+/// hand profile another digest.
+fn check_permit_approvals(approvals: &[Approval], purpose: Purpose) -> Result<(), String> {
+    let find = |name: &str| approvals.iter().find(|row| row.name == name);
+    let more = CRASH_CHECK_APPROVALS
+        .iter()
+        .filter(|_| purpose.is_crash_check());
+    let run = purpose.real_run();
+    for name in HAND_PROFILE.iter().map(|(name, _)| name).chain(more) {
+        ensure(
+            purpose.is_rehearsal() || find(name).is_some(),
+            &format!("{run} needs {name} in the permit's approvals"),
+        )?;
+    }
+    for (name, sha256) in HAND_PROFILE {
+        ensure(
+            find(name).is_none_or(|row| row.sha256 == sha256),
+            &format!("permit: the digest of {name} in approvals is not {sha256}"),
+        )?;
+    }
+    Ok(())
 }
 
 /// Only the reader applies the rules to a result. The permit binds them, so a
@@ -564,6 +632,18 @@ fn allow(
     files: &DealFiles,
 ) -> Result<Vec<AdmittedSeed>, String> {
     let deal = &files.deal;
+    let purpose = deal.purpose;
+    let pipes = program.pipes.borrow().len() as u64;
+    if purpose.is_crash_check() {
+        ensure(
+            pipes == permit.workers,
+            "a crash check needs its start script, tools/cube_v1/crash_check.py, \
+             and a pipe for each worker",
+        )?;
+        ensure(permit.phase != Phase::Repeat, "a crash check has no repeat")?;
+    } else {
+        ensure(pipes == 0, "only a crash check hands its rows to pipes")?;
+    }
     ensure(
         permit.phase != Phase::Repeat || permit.workers == 1,
         "a repeat has exactly one worker",
@@ -589,31 +669,52 @@ fn allow(
         permit.phase != Phase::Repeat || rules.repeats > 0,
         "the rules want no repeat",
     )?;
-    if deal.purpose != Purpose::Rehearsal {
+    check_permit_approvals(&permit.approvals, purpose)?;
+    if !purpose.is_rehearsal() {
+        let run = purpose.real_run();
         ensure(
             !program.hosted,
-            "a survey or confirmation never runs where CI or GITHUB_ACTIONS is set",
+            &format!("{run} never runs where CI or GITHUB_ACTIONS is set"),
         )?;
         ensure(
-            deal.purpose != Purpose::Confirmation || permit.phase == Phase::Final,
+            purpose != Purpose::Confirmation || permit.phase == Phase::Final,
             "a confirmation is always final",
         )?;
         ensure(
-            !deal.approvals.is_empty() && !permit.approvals.is_empty(),
-            "a survey or confirmation needs approvals in the deal and in the permit",
+            !deal.approvals.is_empty(),
+            &format!("{run} needs approvals in the deal"),
         )?;
         ensure(
             permit.source_commit.is_some() && permit.executable_sha256.is_some(),
-            "a survey or confirmation names its commit and its executable",
+            &format!("{run} names its commit and its executable"),
         )?;
         // The reader never accepts such a run, and its numbers would be spent.
         ensure(
             rules.status == Status::Signed,
-            "a survey or confirmation needs signed rules, not a draft",
+            &format!("{run} needs signed rules, not a draft"),
         )?;
+        if purpose.is_crash_check() {
+            // No name is on a list twice, so these are the same rows.
+            let rows = &files.rows;
+            ensure(
+                rows.len() == program.real_rows.len()
+                    && rows.iter().all(|row| program.real_rows.contains(row)),
+                "a crash check uses the real Cube list and no other",
+            )?;
+            return program.lock.admit_crash_check(deal.first, deal.count);
+        }
         return program.lock.admit_reserved(deal.first, deal.count);
     }
     let seeds = program.lock.admit_rehearsal(deal.first, deal.count)?;
+    if purpose == Purpose::CrashCheckRehearsal {
+        let names: BTreeSet<&String> = program.real_rows.iter().map(|(name, _)| name).collect();
+        let found = files.rows.iter().find(|(name, _)| names.contains(name));
+        if let Some((name, _)) = found {
+            return Err(format!(
+                "{name:?} is on the real Cube list, so no rehearsal of a crash check may use it"
+            ));
+        }
+    }
     let real = files
         .rows
         .iter()
@@ -718,6 +819,7 @@ fn deck_row(deal: &Deal, index: usize, seed: u64, decks: &[ExpandedDeckListV1; 2
         "registered": decks, "selected": decks, "postboard": false,
         "max_physical_decisions": deal.max_physical_decisions,
         "max_policy_steps": deal.max_policy_steps,
+        "max_stack_objects": MAX_STACK_OBJECTS,
         "opening": "london-v1", "mulligan_modes": ["learned", "learned"],
         "deck_format": "limited40-v1",
         "priority_windows": ["engine-windows-v1", "engine-windows-v1"],
@@ -934,6 +1036,15 @@ pub(super) fn start(program: &Program<'_>, path: &Path, sha256: &str) -> Result<
             difference = Some(format!("{file}: given digest {given}, own {own}"));
         }
     }
+    let compared = || match &difference {
+        Some(difference) => Err(format!("the given files differ: {difference}")),
+        None => Ok(()),
+    };
+    // The start script of a crash check learns of a difference only from the
+    // program's last line. That line must not depend on room for a file.
+    if deal.purpose.is_crash_check() {
+        compared()?;
+    }
     folder.write(
         "start_checks.json",
         &json!({
@@ -945,9 +1056,7 @@ pub(super) fn start(program: &Program<'_>, path: &Path, sha256: &str) -> Result<
             "difference": difference,
         }),
     )?;
-    if let Some(difference) = difference {
-        return Err(format!("the given files differ: {difference}"));
-    }
+    compared()?;
     // A repeat checks the whole deal and plays only its first game.
     if permit.phase == Phase::Repeat {
         games.truncate(1);
@@ -979,6 +1088,7 @@ pub(super) fn own_files(path: &Path) -> (Vec<u8>, Vec<u8>) {
 mod tests {
     use super::super::rehearsal::{names_in, program, read_json, unchanged, Case, Kit};
     use super::*;
+    use crate::cube_seed_guard_v1::CUBE_CRASH_CHECK_SEEDS_V1;
 
     const SAMPLE: &str = "tools/cube_v1/tests/fixtures/survey_deal_v1";
 
@@ -1094,6 +1204,20 @@ mod tests {
 
     fn approval(name: &str) -> Value {
         json!({"name": name, "sha256": "0".repeat(64)})
+    }
+
+    /// The rows that a real permit needs.
+    fn hand_profile() -> Vec<Value> {
+        HAND_PROFILE
+            .iter()
+            .map(|(name, sha256)| json!({"name": name, "sha256": sha256}))
+            .collect()
+    }
+
+    /// What the start script of a crash check does, for this number of workers.
+    fn give_pipes(program: &Program<'_>, workers: usize) {
+        let pipes = (0..workers).map(|_| Box::new(std::io::sink()) as crash_check::Pipe);
+        *program.pipes.borrow_mut() = pipes.collect();
     }
 
     #[test]
@@ -1454,19 +1578,17 @@ mod tests {
         let base = flat_v9_policy();
         let program = program(&base, &no_game);
         let kit = Kit::sample(&base);
-        let by_name = "/3/episode/hand_knowledge_by_name_v2";
-        for new in [
-            Some(json!(false)),
-            Some(json!(1)),
-            Some(json!("true")),
-            Some(Value::Null),
-            None,
+        for (key, wrong) in [
+            ("hand_knowledge_by_name_v2", json!([false, 1, "true", null])),
+            ("max_stack_objects", json!([127, 129, "128", null])),
         ] {
-            let refusal = refusal(&program, &kit.write(&*at("decks.jsonl", by_name, new)));
-            assert!(
-                refusal.starts_with("decks[3].episode.hand_knowledge_by_name_v2: given "),
-                "{refusal}"
-            );
+            let wrong = wrong.as_array().unwrap().iter().cloned();
+            for new in wrong.map(Some).chain([None]) {
+                let edit = at("decks.jsonl", &format!("/3/episode/{key}"), new);
+                let refusal = refusal(&program, &kit.write(&*edit));
+                let due = format!("decks[3].episode.{key}: given ");
+                assert!(refusal.starts_with(&due), "{refusal}");
+            }
         }
         for (place, new, says) in [
             ("index", json!(4), "index"),
@@ -1510,14 +1632,25 @@ mod tests {
     }
 
     /// Makes a rehearsal from game 1000 up into a real run behind a made-up
-    /// boundary, with everything that it needs.
+    /// boundary, with everything that it needs. For a crash check the numbers
+    /// 1000 to 1099 are its own, and the made-up list is the real one.
     fn make_real(program: &mut Program<'_>, kit: &mut Kit, purpose: &str) {
         program.hosted = false;
         program.lock = CubeSeedLockV1::for_test(1000, &[]);
         kit.deal["purpose"] = json!(purpose);
-        // The two need not be the same.
+        // The two need not be the same, and other rows are allowed.
         kit.deal["approvals"] = json!([approval("made up")]);
-        kit.permit["approvals"] = json!([approval("also made up")]);
+        let mut approvals = vec![approval("also made up")];
+        approvals.extend(hand_profile());
+        if purpose == "crash_check" {
+            program.lock = CubeSeedLockV1::for_test(5000, &[]).with_crash_check(1000, 1099);
+            let rows = list_rows(&decode("list.json", &kit.files["list.json"]));
+            program.real_rows = rows.unwrap().into_iter().collect();
+            give_pipes(program, 1);
+            approvals.extend(CRASH_CHECK_APPROVALS.map(approval));
+            approvals.sort_by_key(|row| row["name"].as_str().map(str::to_owned));
+        }
+        kit.permit["approvals"] = json!(approvals);
         kit.permit["phase"] = json!("final");
         kit.permit["source_commit"] = json!("0".repeat(40));
         kit.permit["executable_sha256"] = json!(measure(&program.executable).unwrap().1);
@@ -1553,6 +1686,60 @@ mod tests {
     #[test]
     fn issue1342_survey_inputs_refuse_a_confirmation_with_draft_rules() {
         needs_signed_rules("confirmation");
+    }
+
+    /// Each row alone is missing, and each one alone has another digest.
+    #[test]
+    fn issue1342_survey_inputs_want_the_hand_profile_in_a_real_permit() {
+        let base = flat_v9_policy();
+        let mut program = program(&base, &no_game);
+        let mut kit = Kit::made_up(&base, 1000, 1);
+        for purpose in ["rehearsal", "survey", "confirmation"] {
+            let rehearsal = purpose == "rehearsal";
+            let first = if rehearsal {
+                kit.permit["approvals"] = json!(hand_profile());
+                0
+            } else {
+                make_real(&mut program, &mut kit, purpose);
+                1
+            };
+            assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 1);
+            for (row, (name, sha256)) in HAND_PROFILE.iter().enumerate() {
+                let row = format!("/approvals/{}", first + row);
+                let other = Some(json!("0".repeat(64)));
+                let other = at("permit.json", &format!("{row}/sha256"), other);
+                assert_eq!(
+                    refusal(&program, &kit.write(&*other)),
+                    format!("permit: the digest of {name} in approvals is not {sha256}")
+                );
+                let missing = kit.write(&*at("permit.json", &row, None));
+                if rehearsal {
+                    assert_eq!(accepted(&program, &missing).len(), 1);
+                } else {
+                    assert_eq!(
+                        refusal(&program, &missing),
+                        format!("a survey or confirmation needs {name} in the permit's approvals")
+                    );
+                }
+            }
+        }
+    }
+
+    /// The option that a permit names is the one in every deck row.
+    #[test]
+    fn issue1342_survey_inputs_compute_the_digest_of_the_hand_option() {
+        let option = r#"{"cube_hand_profile":"cube-hand/v2","hand_knowledge_by_name_v2":true}"#;
+        let (name, sha256) = HAND_PROFILE[0];
+        assert_eq!(name, "hand-option");
+        assert_eq!(sha(option.as_bytes()), sha256);
+        let rows = decode("decks.jsonl", &repo_file(&format!("{SAMPLE}/decks.jsonl")));
+        for row in rows.as_array().unwrap() {
+            let own = json!({
+                "cube_hand_profile": row["profile"],
+                "hand_knowledge_by_name_v2": row["episode"]["hand_knowledge_by_name_v2"],
+            });
+            assert_eq!(canonical(&own), option.as_bytes());
+        }
     }
 
     #[test]
@@ -1658,6 +1845,187 @@ mod tests {
         }
         kit.permit["phase"] = json!("final");
         assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 4);
+    }
+
+    #[test]
+    fn issue1342_survey_inputs_start_a_crash_check_only_from_its_script() {
+        let base = flat_v9_policy();
+        let program = program(&base, &no_game);
+        let mut kit = Kit::made_up(&base, 1000, 1);
+        give_pipes(&program, 1);
+        assert_eq!(
+            refusal(&program, &kit.write(&unchanged)),
+            "only a crash check hands its rows to pipes"
+        );
+        kit.deal["purpose"] = json!("crash_check_rehearsal");
+        kit.permit["workers"] = json!(2);
+        for pipes in 0..4 {
+            give_pipes(&program, pipes);
+            let case = kit.write(&unchanged);
+            if pipes == 2 {
+                assert_eq!(accepted(&program, &case).len(), 1);
+            } else {
+                let refused = refusal(&program, &case);
+                assert!(
+                    refused.starts_with("a crash check needs its start script, "),
+                    "{refused}"
+                );
+            }
+        }
+        give_pipes(&program, 1);
+        kit.permit["workers"] = json!(1);
+        kit.permit["phase"] = json!("repeat");
+        let refused = refusal(&program, &kit.write(&unchanged));
+        assert_eq!(refused, "a crash check has no repeat");
+    }
+
+    /// Each time one thing is missing or wrong.
+    #[test]
+    fn issue1342_survey_inputs_want_everything_that_a_crash_check_needs() {
+        let base = flat_v9_policy();
+        let mut program = program(&base, &no_game);
+        let mut kit = Kit::made_up(&base, 1000, 4);
+        make_real(&mut program, &mut kit, "crash_check");
+        for phase in ["screen", "final"] {
+            kit.permit["phase"] = json!(phase);
+            assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 4);
+        }
+
+        // The first row is one that nobody asks for.
+        let rows = kit.permit["approvals"].as_array().unwrap().clone();
+        assert_eq!(rows.len(), 1 + HAND_PROFILE.len() + 3);
+        for (row, held) in rows.iter().enumerate().skip(1) {
+            let name = held["name"].as_str().unwrap();
+            let missing = at("permit.json", &format!("/approvals/{row}"), None);
+            assert_eq!(
+                refusal(&program, &kit.write(&*missing)),
+                format!("a crash check needs {name} in the permit's approvals")
+            );
+        }
+        let draft = all(vec![
+            at("rules.json", "/status", Some(json!("draft"))),
+            at("rules.json", "/approval_sha256", Some(Value::Null)),
+        ]);
+        for (edit, says) in [
+            (
+                at("deal.json", "/approvals", Some(json!([]))),
+                "a crash check needs approvals in the deal",
+            ),
+            (
+                at("permit.json", "/source_commit", Some(Value::Null)),
+                "a crash check names its commit and its executable",
+            ),
+            (
+                at("permit.json", "/executable_sha256", Some(Value::Null)),
+                "a crash check names its commit and its executable",
+            ),
+            (draft, "a crash check needs signed rules, not a draft"),
+        ] {
+            assert_eq!(refusal(&program, &kit.write(&*edit)), says);
+        }
+        program.hosted = true;
+        assert_eq!(
+            refusal(&program, &kit.write(&unchanged)),
+            "a crash check never runs where CI or GITHUB_ACTIONS is set"
+        );
+        program.hosted = false;
+
+        // One number less at each end of its range. The deal has 1000 to 1003.
+        for (from, to, held) in [(1000, 1003, true), (1001, 1003, false), (1000, 1002, false)] {
+            program.lock = CubeSeedLockV1::for_test(5000, &[]).with_crash_check(from, to);
+            let case = kit.write(&unchanged);
+            if held {
+                assert_eq!(accepted(&program, &case).len(), 4);
+            } else {
+                let refused = refusal(&program, &case);
+                let says = format!("a crash check only uses numbers from {from} to {to}");
+                assert!(refused.contains(&says), "{refused}");
+            }
+        }
+        program.lock = CubeSeedLockV1::for_test(5000, &[]).with_crash_check(1000, 1003);
+
+        // The real list has a card less, a card more, or a card in another group.
+        let rows = program.real_rows.clone();
+        let mut fewer = rows.clone();
+        let (name, group) = fewer.pop_first().unwrap();
+        let (mut more, mut moved) = (rows, fewer.clone());
+        more.insert(("Another Card".to_owned(), group));
+        moved.insert((name, "another group".to_owned()));
+        for real_rows in [fewer, more, moved] {
+            program.real_rows = real_rows;
+            assert_eq!(
+                refusal(&program, &kit.write(&unchanged)),
+                "a crash check uses the real Cube list and no other"
+            );
+        }
+    }
+
+    /// The real lock with the real range of the crash check. No deal here gets
+    /// as far as its first deck.
+    #[test]
+    fn issue1342_survey_inputs_keep_the_real_range_for_the_crash_check() {
+        let base = flat_v9_policy();
+        let (from, to) = CUBE_CRASH_CHECK_SEEDS_V1;
+        for (purpose, says) in [
+            ("rehearsal", "a rehearsal only uses numbers "),
+            ("crash_check_rehearsal", "a rehearsal only uses numbers "),
+            ("survey", "a real run only uses numbers "),
+            ("confirmation", "a real run only uses numbers "),
+            ("crash_check", "a crash check only uses numbers "),
+        ] {
+            let mut program = program(&base, &no_game);
+            let mut kit = Kit::made_up(&base, 1000, 2);
+            match purpose {
+                "rehearsal" => {}
+                "crash_check_rehearsal" => {
+                    kit.deal["purpose"] = json!(purpose);
+                    give_pipes(&program, 1);
+                }
+                _ => make_real(&mut program, &mut kit, purpose),
+            }
+            program.lock = CUBE_SEED_LOCK_V1;
+            // Two games each. The first deal has one number outside the range,
+            // and so has the last. Only a crash check may have the one between.
+            for first in [from - 1, from, to] {
+                if purpose == "crash_check" && first == from {
+                    continue;
+                }
+                kit.deal["first"] = json!(first);
+                let refused = refusal(&program, &kit.write(&unchanged));
+                assert!(refused.contains(says), "{purpose} {first}: {refused}");
+            }
+        }
+
+        // And it may not with a made-up list.
+        let mut program = program(&base, &no_game);
+        let mut kit = Kit::made_up(&base, 1000, 2);
+        make_real(&mut program, &mut kit, "crash_check");
+        program.lock = CUBE_SEED_LOCK_V1;
+        program.real_rows = real_rows().unwrap();
+        kit.deal["first"] = json!(from);
+        assert_eq!(
+            refusal(&program, &kit.write(&unchanged)),
+            "a crash check uses the real Cube list and no other"
+        );
+    }
+
+    /// One name is enough, also in another group and in the gap file.
+    #[test]
+    fn issue1342_survey_inputs_rehearse_a_crash_check_without_a_real_card() {
+        let base = flat_v9_policy();
+        let mut program = program(&base, &no_game);
+        let mut kit = Kit::made_up(&base, 1000, 1);
+        let real = |name: &str| BTreeSet::from([(name.to_owned(), "another group".to_owned())]);
+        program.real_rows = real("Lembas");
+        assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 1);
+        kit.deal["purpose"] = json!("crash_check_rehearsal");
+        give_pipes(&program, 1);
+        assert_eq!(
+            refusal(&program, &kit.write(&unchanged)),
+            "\"Lembas\" is on the real Cube list, so no rehearsal of a crash check may use it"
+        );
+        program.real_rows = real("Another Card");
+        assert_eq!(accepted(&program, &kit.write(&unchanged)).len(), 1);
     }
 
     #[test]
@@ -1800,7 +2168,7 @@ mod tests {
     fn issue1342_survey_inputs_name_the_first_difference_and_play_nothing() {
         let base = flat_v9_policy();
         let program = program(&base, &no_game);
-        let kit = Kit::made_up(&base, 1000, 4);
+        let mut kit = Kit::made_up(&base, 1000, 4);
         let decks = decode("decks.jsonl", &kit.files["decks.jsonl"]);
         let mut reversed = decks[1]["episode"]["registered"][0]["mainboard"].clone();
         reversed.as_array_mut().unwrap().reverse();
@@ -1890,6 +2258,15 @@ mod tests {
             assert!(difference.starts_with(says), "{difference}");
             assert_eq!(refused, format!("the given files differ: {difference}"));
         }
+
+        // A crash check says it before it writes the file.
+        kit.deal["purpose"] = json!("crash_check_rehearsal");
+        give_pipes(&program, 1);
+        let case = kit.write(&*in_both(0, "0/sideboard", &json!([5])));
+        let refused = execute(&program, &case.permit, &case.sha256).unwrap_err();
+        let says = "the given files differ: decks[0].episode.registered[0].sideboard[0]: ";
+        assert!(refused.starts_with(says), "{refused}");
+        assert_eq!(names_in(&case.run), ["started.json"]);
     }
 
     #[test]

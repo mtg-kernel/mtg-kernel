@@ -26,6 +26,16 @@ def sha(buf):
     return hashlib.sha256(buf).hexdigest()
 
 
+def hand_profile():
+    """The rows that the permit of a real run needs."""
+    option = dict(cube_hand_profile="cube-hand/v2", hand_knowledge_by_name_v2=True)
+    return [dict(name="hand-option", sha256=sha(dump(option))),
+            dict(name="hand-profile",
+                 sha256="78e89d96791381c9b0737e6824f32e3533d1fa28b1f3b58cc1ff4432aa969296"),
+            dict(name="hand-profile-signature",
+                 sha256="2a4a106db58e0672e7f3bb8ccfb13bee3603f76a0fe9672c34ef7b197d24daf9")]
+
+
 def stream(seed):
     return dict(start=seed, draws=0, end=seed)
 
@@ -95,7 +105,8 @@ class Run:
             if phase != "repeat" or index == 0:
                 self.game(index, row["episode"], kinds[index], steps)
         self.permit = dict(schema="cube_survey_permit/v1", phase=phase, workers=workers,
-                           source_commit="e" * 40, executable_sha256=DUMMY, approvals=approvals,
+                           source_commit="e" * 40, executable_sha256=DUMMY,
+                           approvals=approvals and hand_profile() + approvals,
                            policy=dict(feature_contract_digest="policy", parameters_sha256=DUMMY),
                            out_dir="run")
         self.started = dict(schema="cube_survey_started/v1", executable_sha256=DUMMY,
@@ -137,7 +148,7 @@ class Run:
         ending = None
         if kind in ("terminal_halted", "terminal_before_menu") or variant == "step_halted":
             ending = dict(classification="halted", outcome="halted", code="fail_closed",
-                          reward=[0, 0], winner=None, reason="engine_halted:test")
+                          reward=[0, 0], winner=None, reason="engine_halted:StackSizeCapExceeded:source:7")
         if kind == "terminal_limit":
             ending = dict(classification="truncated", outcome="truncated", code="decision_cap",
                           reward=[0, 0], winner=None, reason=f"policy_step_cap_reached:{ep['max_policy_steps']}")
@@ -314,7 +325,8 @@ def damage_fixture(root, fixture):
             classification="natural", outcome="draw", code="natural_game_over",
             winner=None, reward=[0, 0], reason="ok")
     elif fixture == "draft":
-        run.deal["approvals"] = run.permit["approvals"] = [dict(name="test", sha256=DUMMY)]
+        run.deal["approvals"] = [dict(name="test", sha256=DUMMY)]
+        run.permit["approvals"] = hand_profile()
     elif fixture == "empty":
         run.stops.clear()
         run.games[0]["ending"] = dict(classification="natural", outcome="draw", code="natural_game_over",

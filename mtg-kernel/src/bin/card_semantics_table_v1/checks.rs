@@ -775,7 +775,7 @@ pub const ARM_E_CUBE_MODULE: &str = "card_semantics_e1_cube_v1";
 
 /// The declared arm E module references outside its own files. The scan
 /// removes only the listed text in each file and checks all other references.
-pub const ARM_E_CUBE_DECLARATIONS: [(&str, &str); 8] = [
+pub const ARM_E_CUBE_DECLARATIONS: [(&str, &str); 9] = [
     (
         "mtg-kernel/src/lib.rs",
         "pub mod card_semantics_e1_cube_v1;",
@@ -803,6 +803,10 @@ pub const ARM_E_CUBE_DECLARATIONS: [(&str, &str); 8] = [
     (
         "mtg-kernel/src/native_expanded_training_run_v1.rs",
         "use crate::card_semantics_e1_cube_v1::{declared_config_v1, PROVISIONAL_TABLE_PATH_V1};",
+    ),
+    (
+        "mtg-kernel/examples/cube_made_up_training_inputs_v1.rs",
+        "mtg_kernel::card_semantics_e1_cube_v1::declared_config_v1(&request.repository);",
     ),
     (
         "tools/ci/ci_scope.py",

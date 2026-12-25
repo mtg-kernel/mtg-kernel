@@ -315,3 +315,93 @@ fn rows_must_be_finite_and_sized() {
     assert!(RulesPathwayV1::new_v1(vec![f32::NAN; 6], 2, 3).is_err());
     assert!(RulesPathwayV1::new_v1(Vec::new(), 0, 3).is_err());
 }
+
+/// The sums over the entries that are not zero give the bits of the loops
+/// over whole rows that they replaced, written out here.
+#[test]
+fn sums_over_nonzero_entries_give_the_bits_of_whole_row_sums() {
+    const WIDE: usize = 23;
+    // The last listed card is the largest one the vocabulary admits.
+    let cards = CARD_VOCAB_SIZE_V1 - 1;
+    // Values whose sum depends on the order of its terms.
+    let value = |seed: usize| {
+        let mixed = (seed as u32).wrapping_mul(2_654_435_761).rotate_left(9) | 256;
+        ((mixed >> 8) as f32 / 16_777_216.0) * [1.0, -300.0, 0.004, 7.0][(mixed % 4) as usize]
+    };
+    let mut rows = vec![0.0f32; cards * WIDE];
+    for (card, row) in rows.chunks_exact_mut(WIDE).enumerate() {
+        for (column, x) in row.iter_mut().enumerate() {
+            let seed = card * WIDE + column + 1;
+            *x = match card {
+                0 => [value(seed), -0.0, 0.0][column % 3],
+                1 => 0.0,
+                2 => value(seed),
+                3 => -0.0,
+                _ if card == cards - 1 => [value(seed), -0.0][column % 2],
+                _ if card % 5 == 0 && column % 4 == card % 4 => value(seed),
+                _ => 0.0,
+            };
+        }
+    }
+    assert!(rows[2 * WIDE..3 * WIDE].iter().all(|&x| x != 0.0));
+    let mut pathway = RulesPathwayV1::new_v1(rows.clone(), cards, WIDE).unwrap();
+    let mut weight: Vec<f32> = (0..CARD_EMBEDDING_DIM_V1 * WIDE)
+        .map(|i| value(i + 77_777))
+        .collect();
+    weight[5] = -0.0;
+    weight[WIDE..2 * WIDE].fill(0.0);
+    pathway.set_weight_v1(weight.clone());
+
+    fn whole_row_sum<'a>(terms: impl Iterator<Item = (&'a f32, &'a f32)>) -> f32 {
+        let mut sum = 0.0f32;
+        for (&wf, &xf) in terms {
+            if xf != 0.0 {
+                sum += wf * xf;
+            }
+        }
+        sum
+    }
+    let mut order_matters = false;
+    for token in 0..=cards + 1 {
+        let mut expected = [0.0f32; CARD_EMBEDDING_DIM_V1];
+        if (1..=cards).contains(&token) {
+            let x = &rows[(token - 1) * WIDE..token * WIDE];
+            for (k, out) in expected.iter_mut().enumerate() {
+                let w = &weight[k * WIDE..(k + 1) * WIDE];
+                *out = whole_row_sum(w.iter().zip(x));
+                let backwards = whole_row_sum(w.iter().zip(x).rev());
+                order_matters |= out.to_bits() != backwards.to_bits();
+            }
+        }
+        assert_eq!(
+            pathway.delta_v1(token).map(f32::to_bits),
+            expected.map(f32::to_bits),
+            "token {token}"
+        );
+    }
+    assert!(order_matters, "the values must tell the orders apart");
+
+    let table_gradient: Vec<f32> = (0..CARD_VOCAB_SIZE_V1 * CARD_EMBEDDING_DIM_V1)
+        .map(|i| if i % 4 == 0 { 0.0 } else { value(i + 99_991) })
+        .collect();
+    let mut expected = vec![0.0f32; weight.len()];
+    for token in 1..=cards {
+        let g = &table_gradient[token * CARD_EMBEDDING_DIM_V1..(token + 1) * CARD_EMBEDDING_DIM_V1];
+        let x = &rows[(token - 1) * WIDE..token * WIDE];
+        for (k, &gk) in g.iter().enumerate() {
+            if gk == 0.0 {
+                continue;
+            }
+            let out = &mut expected[k * WIDE..(k + 1) * WIDE];
+            for (o, &xf) in out.iter_mut().zip(x) {
+                if xf != 0.0 {
+                    *o += gk * xf;
+                }
+            }
+        }
+    }
+    assert_eq!(
+        bits_of(&pathway.weight_gradient_v1(&table_gradient).unwrap()),
+        bits_of(&expected)
+    );
+}

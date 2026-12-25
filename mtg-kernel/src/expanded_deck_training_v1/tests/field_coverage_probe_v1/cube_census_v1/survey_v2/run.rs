@@ -101,8 +101,26 @@ impl Folder {
         Ok(())
     }
 
+    /// The last file before [`Folder::finish`].
+    pub(super) fn write_timing(
+        &mut self,
+        elapsed_ns: u64,
+        games: usize,
+        workers: usize,
+    ) -> Result<(), String> {
+        self.write(
+            "timing.json",
+            &json!({
+                "schema": "cube_survey_timing/v1",
+                "elapsed_ns": elapsed_ns,
+                "games": games,
+                "workers": workers,
+            }),
+        )
+    }
+
     /// Compares every file on disk with its receipt.
-    fn read_back(&self) -> Result<(), String> {
+    pub(super) fn read_back(&self) -> Result<(), String> {
         for receipt in &self.receipts {
             let (bytes, sha256) = measure(&self.path.join(&receipt.name))?;
             ensure(
@@ -115,7 +133,7 @@ impl Folder {
 
     /// Writes `finished.json`, if the folder holds the files with a receipt and
     /// nothing else.
-    fn finish(mut self) -> Result<(), String> {
+    pub(super) fn finish(mut self) -> Result<(), String> {
         self.receipts.sort_by(|a, b| a.name.cmp(&b.name));
         let mut names = fs::read_dir(&self.path)
             .map_err(err)?
@@ -202,8 +220,8 @@ struct Done {
 }
 
 /// What all workers use together.
-struct Shared<'a> {
-    play: &'a Play<'a>,
+pub(super) struct Shared<'a> {
+    pub(super) play: &'a Play<'a>,
     games: &'a [Game],
     /// The next game that nobody has taken.
     next: AtomicUsize,
@@ -212,13 +230,81 @@ struct Shared<'a> {
     failed: AtomicBool,
 }
 
-impl Shared<'_> {
+impl<'a> Shared<'a> {
+    pub(super) fn new(play: &'a Play<'a>, games: &'a [Game]) -> Self {
+        Self {
+            play,
+            games,
+            next: AtomicUsize::new(0),
+            failed: AtomicBool::new(false),
+        }
+    }
+
     /// An error as soon as a worker has failed.
-    fn go_on(&self) -> Result<(), String> {
+    pub(super) fn go_on(&self) -> Result<(), String> {
         ensure(
             !self.failed.load(Ordering::Relaxed),
             "stopped, because another worker failed",
         )
+    }
+
+    /// The next free game, or `None` if there is none.
+    pub(super) fn take(&self) -> Result<Option<&'a Game>, String> {
+        self.go_on()?;
+        Ok(self.games.get(self.next.fetch_add(1, Ordering::Relaxed)))
+    }
+
+    /// Lets each member of the crew work in a thread of its own. Returns what
+    /// they bring back and the time in nanoseconds, or the errors of all that
+    /// failed.
+    pub(super) fn with_crew<C: Send, R: Send>(
+        &self,
+        crew: Vec<C>,
+        work: impl Fn(C) -> Result<R, String> + Sync,
+    ) -> Result<(Vec<R>, u64), String> {
+        let clock = Instant::now();
+        let results: Vec<Result<R, String>> = std::thread::scope(|scope| {
+            let work = &work;
+            let threads: Vec<_> = crew
+                .into_iter()
+                .enumerate()
+                .map(|(worker, member)| {
+                    std::thread::Builder::new()
+                        .name(format!("cube-survey-{worker}"))
+                        .stack_size(WORKER_STACK_BYTES)
+                        .spawn_scoped(scope, move || {
+                            let alarm = Alarm(&self.failed);
+                            let result = work(member);
+                            if result.is_ok() {
+                                std::mem::forget(alarm);
+                            }
+                            result
+                        })
+                        .inspect_err(|_| self.failed.store(true, Ordering::Relaxed))
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|thread| {
+                    thread
+                        .map_err(err)?
+                        .join()
+                        .unwrap_or_else(|panic| Err(format!("panic: {}", panic_message(&*panic))))
+                })
+                .collect()
+        });
+        let elapsed_ns = u64::try_from(clock.elapsed().as_nanos()).map_err(err)?;
+
+        let mut brought = Vec::with_capacity(results.len());
+        let mut failures = Vec::new();
+        for (worker, result) in results.into_iter().enumerate() {
+            match result {
+                Ok(result) => brought.push(result),
+                Err(error) => failures.push(format!("worker {worker}: {error}")),
+            }
+        }
+        ensure(failures.is_empty(), &failures.join("; "))?;
+        Ok((brought, elapsed_ns))
     }
 }
 
@@ -240,14 +326,8 @@ fn work(
     worker: usize,
     mut part: Part,
 ) -> Result<Vec<Done>, String> {
-    let alarm = Alarm(&shared.failed);
     let mut done = Vec::new();
-    loop {
-        shared.go_on()?;
-        let next = shared.next.fetch_add(1, Ordering::Relaxed);
-        let Some(game) = shared.games.get(next) else {
-            break;
-        };
+    while let Some(game) = shared.take()? {
         let mut ledger_bytes = 0;
         let played = (shared.play)(base, game, &mut |row: &[u8]| {
             shared.go_on()?;
@@ -281,7 +361,6 @@ fn work(
             ],
         });
     }
-    std::mem::forget(alarm);
     Ok(done)
 }
 
@@ -376,66 +455,20 @@ pub(super) fn play_all(program: &Program<'_>, started: Started) -> Result<(), St
     let crew = (0..workers)
         .map(|worker| {
             let base = program.base.fork_for_collection_v3()?;
-            Ok((base, Part::create(&parts, worker)?))
+            Ok((worker, base, Part::create(&parts, worker)?))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let shared = Shared {
-        play: program.play,
-        games: &games,
-        next: AtomicUsize::new(0),
-        failed: AtomicBool::new(false),
-    };
-
-    let clock = Instant::now();
-    let results: Vec<Result<Vec<Done>, String>> = std::thread::scope(|scope| {
-        let shared = &shared;
-        let threads: Vec<_> = crew
-            .into_iter()
-            .enumerate()
-            .map(|(worker, (base, part))| {
-                std::thread::Builder::new()
-                    .name(format!("cube-survey-{worker}"))
-                    .stack_size(WORKER_STACK_BYTES)
-                    .spawn_scoped(scope, move || work(shared, &base, worker, part))
-                    .inspect_err(|_| shared.failed.store(true, Ordering::Relaxed))
-            })
-            .collect();
-        threads
-            .into_iter()
-            .map(|thread| {
-                thread
-                    .map_err(err)?
-                    .join()
-                    .unwrap_or_else(|panic| Err(format!("panic: {}", panic_message(&*panic))))
-            })
-            .collect()
-    });
-    let elapsed_ns = u64::try_from(clock.elapsed().as_nanos()).map_err(err)?;
-
-    let mut done = Vec::with_capacity(games.len());
-    let mut failures = Vec::new();
-    for (worker, result) in results.into_iter().enumerate() {
-        match result {
-            Ok(played) => done.extend(played),
-            Err(error) => failures.push(format!("worker {worker}: {error}")),
-        }
-    }
-    ensure(failures.is_empty(), &failures.join("; "))?;
-    let done = in_order(done, &games)?;
+    let shared = Shared::new(program.play, &games);
+    let (done, elapsed_ns) = shared.with_crew(crew, |(worker, base, part)| {
+        work(&shared, &base, worker, part)
+    })?;
+    let done = in_order(done.into_iter().flatten().collect(), &games)?;
 
     for kind in 0..KINDS.len() {
         let receipt = put_in_order(&folder.path, kind, workers, &done)?;
         folder.receipts.push(receipt);
     }
-    folder.write(
-        "timing.json",
-        &json!({
-            "schema": "cube_survey_timing/v1",
-            "elapsed_ns": elapsed_ns,
-            "games": games.len(),
-            "workers": workers,
-        }),
-    )?;
+    folder.write_timing(elapsed_ns, games.len(), workers)?;
     folder.read_back()?;
     for worker in 0..workers {
         for kind in KINDS {
@@ -447,7 +480,8 @@ pub(super) fn play_all(program: &Program<'_>, started: Started) -> Result<(), St
 }
 
 /// The real entry. It is no test of the program: it plays the one run that its
-/// permit describes. `tools/cube_v1/survey_launch.py` starts it.
+/// permit describes. `tools/cube_v1/survey_launch.py` starts it, and
+/// `tools/cube_v1/crash_check.py` for a crash check.
 #[test]
 #[ignore = "plays the run of CUBE_SURVEY_V2_PERMIT"]
 fn cube_survey_v2_run() {
@@ -458,8 +492,11 @@ fn cube_survey_v2_run() {
     let sha256 = variable("CUBE_SURVEY_V2_PERMIT_SHA256");
     let sha256 = sha256.to_str().expect("a digest is plain text");
     let base = flat_v9_policy();
-    let program = Program::real(&base).unwrap();
-    execute(&program, &permit, sha256).unwrap_or_else(|error| panic!("{error}"));
+    let result = Program::real(&base).and_then(|program| execute(&program, &permit, sha256));
+    match result {
+        Err(error) if std::env::var_os(crash_check::PIPES).is_some() => crash_check::fail(&error),
+        result => result.unwrap_or_else(|error| panic!("{error}")),
+    }
 }
 
 mod tests {

@@ -211,6 +211,48 @@ class RebuildTests(unittest.TestCase):
             self.write()
             self.run_tool()
 
+    def test_crash_checks(self):
+        self.small()
+        public = self.base / "public.json"
+        rows = self.rows
+        others = [dict(name=f"Other {i}", group="Azorius") for i in range(50)]
+        approvals = [dict(name="a", sha256="1" * 64)]
+        crash, rehearsal = "crash_check", "crash_check_rehearsal"
+        outside, touches = "lock: outside the crash-check range", "lock: crash-check range"
+        with patch.object(c, "PUBLIC_LIST", public), patch.object(c, "CRASH_CHECK", range(2000, 2010)):
+            for cards, purpose, first, count, reason in (
+                (rows[::-1], crash, 2000, 1, None), (rows, crash, 2009, 1, None),
+                (rows, crash, 1999, 1, outside), (rows, crash, 1999, 2, outside),
+                (rows, crash, 2009, 2, outside), (rows, crash, 2010, 1, outside),
+                (rows[1:], crash, 2000, 1, "lock: not the public list"),
+                (rows + others[:1], crash, 2000, 1, "lock: not the public list"),
+                ([rows[0] | dict(group="Boros"), *rows[1:]], crash, 2000, 1, "lock: not the public list"),
+                (others, rehearsal, 1999, 1, None), (others, rehearsal, 2010, 1, None),
+                *((others, purpose, first, count, touches)
+                  for purpose in (rehearsal, "rehearsal", "survey", "confirmation")
+                  for first, count in ((1999, 2), (2000, 1), (2009, 2), (1999, 12))),
+                (others, rehearsal, 4999, 2, "lock: reserved range"),
+                # An ordinary rehearsal may share half of the rows, this one not even a name.
+                (others[1:] + rows[:1], "rehearsal", 1000, 1, None),
+                (others[1:] + [rows[0] | dict(group="Boros")], rehearsal, 1000, 1, "lock: name on the public list"),
+            ):
+                with self.subTest(purpose=purpose, first=first, count=count, reason=reason):
+                    public.write_bytes(encode(dict(schema="cube_list/v1", cards=cards)))
+                    self.config.update(purpose=purpose, first=first, count=count,
+                                       approvals=[] if purpose == rehearsal else approvals)
+                    self.write()
+                    self.run_tool(reason=reason)
+                    shutil.rmtree(self.out, ignore_errors=True)
+            self.config.update(purpose=crash, first=2000, count=1, approvals=[])
+            self.write()
+            self.run_tool(reason="format: approvals")
+        # The shipped range, without a deck.
+        start, stop = c.CRASH_CHECK.start, c.CRASH_CHECK.stop
+        for first, count in ((start - 1, 2), (stop - 1, 1), (stop - 1, 2)):
+            for purpose in (rehearsal, "rehearsal", "survey", "confirmation"):
+                with self.assertRaisesRegex(c.Refusal, "^crash-check range$"):
+                    c.lock(dict(first=first, count=count, purpose=purpose), [])
+
     def test_noncanonical_and_digests(self):
         for detail, edit in (
             ("noncanonical JSON", lambda b: b + b"\n"),

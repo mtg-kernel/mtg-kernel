@@ -323,6 +323,82 @@ fn limited_refuses_every_export_before_reading_history_or_reveal_evidence() {
     );
 }
 
+/// Some history rows hold a whole object as text, with its zone change count
+/// and the numbers of its attachments. The export doesn't renumber text
+/// (#1624). Only cards of the Limited file can write such rows, and Limited
+/// builds refuse every export. The engine knows three of them by name. The
+/// others show in their effects, or in the fields that make each departure
+/// store the object that left. No other build may load that file. The back face
+/// of a card has no effect of its own to look at.
+/// Involuntary Employment beside Eternal cards also makes #1588 (phasing) and
+/// #1642 (echo and suspend) real.
+#[test]
+fn issue1624_no_card_in_an_exporting_build_stores_an_object_as_text() {
+    use crate::card_def::CARD_DEFS;
+    use crate::effect::EffectOp;
+    let by_name = [
+        "Frenzied Goblin",
+        "Involuntary Employment",
+        "Sower of Chaos",
+    ];
+    let control = EffectOp::GainControlOfTargetCreatureUntilEndOfTurn { target_index: 0 };
+    let ops = [control, EffectOp::BindAuthorityEntryGainLifeV1]
+        .map(|op| format!("{op:?}").replace(" { target_index: 0 }", ""));
+    let mut writers = Vec::new();
+    for (id, def) in (0u16..)
+        .zip(CARD_DEFS.iter())
+        .filter(|(_, def)| def.is_executable())
+    {
+        let modes = 0..3 + def.additional_modes.len();
+        let modes = modes.filter_map(|mode| def.printed_mode_effect(mode as u8));
+        let abilities = def.activated_abilities.iter().map(|a| (a.effect)());
+        let triggers = crate::trigger::triggers_for(id)
+            .iter()
+            .map(|t| (t.effect)());
+        let omen = def.omen.iter().map(|omen| (omen.effect)());
+        let adventure = def.adventure.iter().map(|adventure| (adventure.effect)());
+        let sagas = def.saga.iter().flat_map(|saga| saga.chapter_effects);
+        let equipment = def.equipment.iter();
+        let granted = equipment.filter_map(|equipment| equipment.granted_activated_ability);
+        let effects: Vec<_> = modes
+            .chain(abilities)
+            .chain(triggers)
+            .chain(omen)
+            .chain(adventure)
+            .chain(sagas.map(|chapter| chapter()))
+            .chain(granted.map(|ability| (ability.effect)()))
+            .collect();
+        let effects = format!("{effects:?}");
+        if by_name.contains(&def.name)
+            || ops.iter().any(|op| effects.contains(op))
+            || def.controlled_creature_grant.is_some()
+            || def.source_type_hexproof_v1.is_some()
+        {
+            writers.push(def.name);
+        }
+    }
+    writers.sort_unstable();
+    if cfg!(all(
+        feature = "limited-fdn-fixtures",
+        not(feature = "standard-magezero-fixtures")
+    )) {
+        for name in by_name.into_iter().chain([
+            "Akroma's Memorial",
+            "Authority of the Consuls",
+            "Elenda, Saint of Dusk",
+        ]) {
+            assert!(writers.contains(&name), "{name} is not found: {writers:?}");
+        }
+    } else {
+        assert!(
+            writers.is_empty(),
+            "#1624: {writers:?} can store an object as text in the history. First make the \
+             export renumber that text, or refuse it, and show it in a test. Involuntary \
+             Employment also needs #1588 and #1642."
+        );
+    }
+}
+
 /// The export input of `viewer` at `state`, without decision marks.
 fn token_input<'a>(
     state: &'a crate::state::GameState,
@@ -650,6 +726,68 @@ fn landfall_survives_export_when_either_deck_can_use_it() {
         }
         assert_eq!(state.land_entries_this_turn_v1(), [true, true]);
     }
+}
+
+/// The export gives a saved copy order the new numbers of its permanent and
+/// of an Assimilation Aegis, and the Aegis copy's new timestamp. The order
+/// itself stays.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn copy_order_is_exported_with_new_numbers() {
+    use super::rewrite::{has_tag, tagged_value, ClassV1, RefV1, WalkerV1};
+    use crate::copy_order_v1::{CopyKindV1, CopyOrderV1, CopyRowV1};
+    use crate::ids::ObjectId;
+    use crate::state::ObjectLinkV4;
+
+    let link = |object, zone_change_count| ObjectLinkV4 {
+        object: ObjectId(object),
+        zone_change_count,
+    };
+    let order = |host, aegis, attachment_timestamp| CopyOrderV1 {
+        rows: vec![CopyRowV1 {
+            host,
+            copies: vec![
+                CopyKindV1::Stage,
+                CopyKindV1::Aegis {
+                    aegis,
+                    attachment_timestamp,
+                },
+                CopyKindV1::Woodland,
+            ],
+        }],
+    };
+    let mut value = tagged_value(&order(link(7, 3), link(9, 2), 40));
+    let mut resolve = |found: RefV1| {
+        let (object, generation) = match (found.object.0, found.generations.as_slice()) {
+            (7, [3]) => (1, 1),
+            (9, [2]) => (2, 0),
+            other => panic!("unexpected reference {other:?}"),
+        };
+        Ok(Some((object, vec![generation])))
+    };
+    let mut timestamp = |old: u64| (old == 40).then_some(5);
+    WalkerV1 {
+        resolve: &mut resolve,
+        timestamp: &mut timestamp,
+        slot: 0,
+        check_pairs: true,
+        self_object: None,
+        item_self_paid: None,
+        container: None,
+        container_seq: None,
+        seq_next: 0,
+        membership: false,
+        turn_scoped: false,
+        announcing: false,
+        in_cast_origin_route: false,
+    }
+    .walk(&mut value, ClassV1::Live, "copy_order")
+    .unwrap_or_else(|error| panic!("{error:?}"));
+    assert!(!has_tag(&value));
+    assert_eq!(
+        serde_json::from_value::<CopyOrderV1>(value).unwrap(),
+        order(link(1, 1), link(2, 0), 5)
+    );
 }
 
 /// A cleanup discard binds the complete current hand. Its projected copy

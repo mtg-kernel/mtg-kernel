@@ -2850,8 +2850,10 @@ fn disguise_turns_face_up_as_special_action_and_chooses_both_forest_destinations
         choice.record.semantic,
         mtg_kernel::rl::ActionSemanticV1::TurnFaceUp { .. }
     )));
+    assert_eq!(state.objects.get(bloom).v4.ward_generic, 2);
     crate::issue_v1::step(&mut state, Action::ActivateAbility(bloom, 255)).unwrap();
     assert!(state.objects.get(bloom).v4.face_down_v1.is_none());
+    assert_eq!(state.objects.get(bloom).v4.ward_generic, 0);
     assert_eq!(state.priority_player, PlayerId::P0);
     assert_eq!(
         state.stack.len(),
@@ -2891,6 +2893,54 @@ fn disguise_turns_face_up_as_special_action_and_chooses_both_forest_destinations
     assert!(state.objects.get(first).tapped);
     assert_eq!(state.objects.get(second).zone, Zone::Hand);
     assert_eq!(state.players[0].life, 18);
+}
+/// Assimilation Aegis exiled another Bloom-Kin. The disguised one it equips
+/// keeps ward 2 until it is turned face up, and has no ward afterwards.
+#[test]
+fn disguised_creature_turned_up_under_an_aegis_has_no_ward_after_the_aegis_leaves() {
+    let mut state = ready();
+    let name = "Flourishing Bloom-Kin";
+    // Face up, it is 0/0 without a Forest.
+    for player in [PlayerId::P0, PlayerId::P1] {
+        put(&mut state, player, "Forest", Zone::Battlefield);
+    }
+    let exiled = put(&mut state, PlayerId::P1, name, Zone::Battlefield);
+    let bloom = disguised_bloom(&mut state);
+    let aegis = put(&mut state, PlayerId::P0, "Assimilation Aegis", Zone::Hand);
+    add_mana(&mut state, PlayerId::P0, &[ManaColor::W, ManaColor::U], 1);
+    cast(&mut state, aegis, &[]);
+    assert!(matches!(
+        settle(&mut state),
+        Some(Decision::ChooseTargets { .. })
+    ));
+    crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(exiled))).unwrap();
+    settled(&mut state);
+    assert_eq!(state.objects.get(exiled).zone, Zone::Exile);
+    add_mana(&mut state, PlayerId::P0, &[ManaColor::W; 2], 0);
+    next(&mut state);
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
+    if let Decision::ChooseTargets { .. } = next(&mut state) {
+        crate::issue_v1::step(&mut state, Action::ChooseTarget(Target::Object(bloom))).unwrap();
+    }
+    settled(&mut state);
+    assert!(state.objects.get(bloom).attachments.contains(&aegis));
+    assert_eq!(state.objects.get(bloom).v4.ward_generic, 2);
+    add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 4);
+    next(&mut state);
+    crate::issue_v1::step(&mut state, Action::ActivateAbility(bloom, 255)).unwrap();
+    // The library has no Forest to find.
+    while let Some(decision) = settle(&mut state) {
+        assert!(matches!(decision, Decision::ChooseEffectTargets { .. }));
+        crate::issue_v1::step(&mut state, Action::FinishEffectSelection).unwrap();
+    }
+    assert_eq!(state.objects.get(bloom).v4.ward_generic, 0);
+    mtg_kernel::event::propose_and_commit(
+        &mut state,
+        mtg_kernel::event::ProposedEvent::zone_change(aegis, Zone::Graveyard),
+    );
+    settled(&mut state);
+    assert_eq!(state.objects.get(exiled).zone, Zone::Battlefield);
+    assert_eq!(state.objects.get(bloom).v4.ward_generic, 0);
 }
 fn glyph_on_clue(state: &mut GameState) -> ObjectId {
     let clue = put(state, PlayerId::P0, "Clue Token", Zone::Battlefield);
