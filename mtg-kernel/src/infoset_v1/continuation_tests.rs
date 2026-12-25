@@ -6936,3 +6936,7 @@ mod face_down_payment_tests;
 #[cfg(feature = "eternal-fixtures")]
 #[path = "past_rows_tests.rs"]
 mod past_rows;
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "waiting_event_tests.rs"]
+mod waiting_event_tests;

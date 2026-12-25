@@ -129,6 +129,16 @@ pub(crate) const R1_DELAYED_TRIGGER_DETAIL: &str =
 pub(crate) const R2_DELAYED_TRIGGER_COPY_DETAIL: &str =
     "the history of a delayed trigger names the parent of a spell copy";
 
+/// R1's detail for a permanent that has left the battlefield for a place where
+/// the viewer can't follow it, if a trigger that the engine hasn't collected
+/// yet reads it (#1731).
+pub(crate) const R1_UNREAD_DEPARTURE_DETAIL: &str =
+    "a trigger that waits reads a permanent that left the viewer's sight";
+
+/// R2's detail for an event that waits to be read and that the event history
+/// doesn't hold (#1731).
+pub(crate) const R2_UNREAD_EVENT_DETAIL: &str = "an unread event is not in the event history";
+
 /// R1's detail when the reveal-triggered moves-without-events rule
 /// (amendment 43.8 sections 7 and 8) is the sole test refusing the unit:
 /// the wire subclass `same_name_hand_reveal`, ineligible by definition, not
@@ -2280,6 +2290,196 @@ fn last_power_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
     links
 }
 
+/// Where each event of `event_log` stands in the history. The engine hasn't
+/// read these events yet: triggers wait in them, and Phantasmal Image's choice
+/// what to copy. It writes them to both lists in the same order, and the
+/// history can hold records in between. `None` for the two kinds that it only
+/// logs. Refuses if the history lacks any other event.
+fn unread_rows_v1(state: &GameState) -> Result<Vec<Option<usize>>, ExportErrorV1> {
+    use crate::event::CommittedEvent as E;
+    let mut history = state.engine.event_history.iter().enumerate().rev();
+    let mut places = Vec::with_capacity(state.engine.event_log.len());
+    for event in state.engine.event_log.iter().rev() {
+        places.push(match event {
+            E::OptionalAdditionalCostPaid { .. } | E::RoomDoorUnlockedV1 { .. } => None,
+            _ => {
+                let Some((at, _)) = history.find(|(_, row)| *row == event) else {
+                    return Err(refuse(RefusalCodeV1::R2, R2_UNREAD_EVENT_DETAIL));
+                };
+                Some(at)
+            }
+        });
+    }
+    places.reverse();
+    Ok(places)
+}
+
+/// Fills `event_log` with the finished history rows. They show the viewer
+/// nothing new. The events that the history doesn't hold are still there.
+fn restore_unread_v1(tagged: &mut Value, places: &[Option<usize>]) -> Result<(), ExportErrorV1> {
+    let shape = || refuse(RefusalCodeV1::R2, "engine shape");
+    let engine = &mut tagged["engine"];
+    let logged = engine["event_log"].take();
+    let mut logged = logged.as_array().into_iter().flatten();
+    let history = engine["event_history"].as_array().ok_or_else(shape)?;
+    let rows = places.iter().map(|place| match place {
+        Some(at) => history.get(*at).cloned(),
+        None => logged.next().cloned(),
+    });
+    let rows = rows.collect::<Option<Vec<Value>>>().ok_or_else(shape)?;
+    engine["event_log"] = Value::Array(rows);
+    Ok(())
+}
+
+/// The unread events in which a permanent left the battlefield.
+#[derive(Default)]
+struct UnreadDeparturesV1 {
+    /// Each of these events, by its history row and the permanent.
+    moves: BTreeSet<(usize, ObjectId)>,
+    /// Those of them that an equal card left with. The viewer can't tell which
+    /// of the two an earlier row means (lead ruling 7 (a)).
+    unsure: BTreeSet<(usize, ObjectId)>,
+    /// The unread rows that say what these were before their move.
+    marks: BTreeSet<usize>,
+    /// The unread rows about the other ones from before their move.
+    links: BTreeSet<(usize, ObjectId)>,
+    /// The other ones, with their generation on the battlefield. A leave
+    /// trigger reads what the game recorded of them there.
+    epochs: BTreeSet<(ObjectId, u32)>,
+}
+
+/// Finds them. The move itself names a permanent that the viewer has followed
+/// to where it is now, like any row since then. But a trigger looks back at the
+/// permanent as it was, so it needs the rows and records from before too. The
+/// viewer saw it leave, so these links show them nothing new.
+fn unread_departures_v1(
+    state: &GameState,
+    projection: &ProjectionV1,
+    bounds: &[usize],
+    refs: &[(RefV1, &'static str)],
+    places: &[Option<usize>],
+) -> UnreadDeparturesV1 {
+    use crate::event::CommittedEvent as E;
+    let log = &state.engine.event_log;
+    let mut out = UnreadDeparturesV1::default();
+    for (index, event) in log.iter().enumerate() {
+        let E::ZoneChange {
+            object,
+            from: Zone::Battlefield,
+            ..
+        } = event
+        else {
+            continue;
+        };
+        let Some(at) = places[index] else {
+            continue;
+        };
+        out.moves.insert((at, *object));
+        let span = projection.current_span(*object);
+        if span.is_none_or(|span| span.start_event != at) {
+            continue;
+        }
+        let now = state.objects.get(*object).zone_change_count;
+        let g = crate::trigger::generation_before_move(*object, now, &log[index..]);
+        let Some(g) = g.filter(|g| g + 1 == now) else {
+            continue;
+        };
+        let entered = log[..index].iter().rposition(|event| {
+            matches!(event,
+                E::ZoneChange { object: moved, .. }
+                | E::CreateToken { object: moved, .. }
+                | E::Draw { object: Some(moved), .. }
+                | E::SpellCast { spell: moved, .. } if moved == object)
+        });
+        let first = entered.map_or(0, |entered| entered + 1);
+        let rows: BTreeSet<usize> = places[first..index].iter().copied().flatten().collect();
+        let mut before = Vec::new();
+        for (r, _) in refs {
+            let there = match r.class {
+                ClassV1::Event(row) => rows.contains(&row),
+                ClassV1::Record(_) => !r.generations.is_empty(),
+                ClassV1::Live => false,
+            };
+            if there && r.object == *object && r.generations.iter().all(|&named| named == g) {
+                before.push(r);
+            }
+        }
+        let twin =
+            !before.is_empty() && batch_twin_v1(state, projection, bounds, *object, &[g]).is_some();
+        let epochs = |r: &&RefV1| !r.generations.is_empty();
+        let row = |r: &RefV1| match r.class {
+            ClassV1::Event(row) => Some(row),
+            _ => None,
+        };
+        if twin {
+            out.unsure.insert((at, *object));
+            let marks = before.into_iter().filter(epochs);
+            out.marks.extend(marks.filter_map(row));
+            continue;
+        }
+        out.epochs.insert((*object, g));
+        let rows = before.into_iter().filter_map(row);
+        out.links.extend(rows.map(|row| (row, *object)));
+    }
+    out
+}
+
+/// Whether a trigger reads a permanent in one of the `lost` history rows, or
+/// what an unsure one was before. The export names placeholders there. Copies of
+/// the game collect their triggers with and without them, and must agree.
+fn trigger_reads_v1(
+    state: &GameState,
+    places: &[Option<usize>],
+    lost: &BTreeSet<(usize, ObjectId)>,
+    departures: &UnreadDeparturesV1,
+) -> bool {
+    use crate::event::CommittedEvent as E;
+    let mut original = state.clone();
+    let mut stand_ins = Vec::new();
+    for &(at, object) in lost {
+        let owner = state.objects.get(object).owner;
+        let card = own_card_v1(state, object);
+        let stand_in = template_object_v1(owner, card, Zone::Command, 0);
+        stand_ins.push((at, original.objects.push(stand_in)));
+    }
+    let mut gone = original.clone();
+    for (at, stand_in) in stand_ins {
+        let engine = &mut gone.engine;
+        let logged = places.iter().position(|place| *place == Some(at));
+        let logged = logged.and_then(|index| engine.event_log.get_mut(index));
+        for event in logged.into_iter().chain(engine.event_history.get_mut(at)) {
+            if let E::ZoneChange { object, .. } = event {
+                *object = stand_in;
+            }
+        }
+    }
+    let mut unmarked = original.clone();
+    let mut place = places.iter();
+    let mark = |place: Option<&Option<usize>>| {
+        place.is_some_and(|at| at.is_some_and(|at| departures.marks.contains(&at)))
+    };
+    let log = &mut unmarked.engine.event_log;
+    log.retain(|_| !mark(place.next()));
+    let unsure = |id: ObjectId| departures.unsure.iter().any(|&(_, object)| object == id);
+    if let Some(rows) = &mut unmarked.counter_lki_v1 {
+        rows.retain(|row| !unsure(row.source.object));
+    }
+    if let Some(rows) = &mut unmarked.creature_stats_lki_v1 {
+        rows.retain(|row| !unsure(row.source.object));
+    }
+    let collect = |mut game: GameState| {
+        let pending = game.engine.pending_effect.as_ref();
+        let resolving = pending.map(|pending| pending.resolving_item.clone());
+        let triggers = match resolving {
+            Some(item) => crate::trigger::capture_triggers_without_sba_owning(&mut game, &item),
+            None => crate::trigger::capture_triggers_without_sba(&mut game),
+        };
+        (triggers, game.engine.halted)
+    };
+    let triggers = collect(original);
+    collect(gone) != triggers || collect(unmarked) != triggers
+}
+
 pub(crate) const R2_LIMITED_CATALOG_DETAIL: &str =
     "Limited history has no viewer-safe infoset projection";
 
@@ -2452,7 +2652,19 @@ fn export_versioned(
         } else {
             Vec::new()
         };
-        Ok((tagged, live_offer, detached_receipts, discards))
+        // The unread events come back at the end, from the finished history.
+        // Version 1 keeps placeholders in all of them.
+        let unread = if visibility_v2 {
+            let places = unread_rows_v1(state)?;
+            if let Some(events) = tagged["engine"]["event_log"].as_array_mut() {
+                let mut place = places.iter();
+                events.retain(|_| matches!(place.next(), Some(None)));
+            }
+            Some(places)
+        } else {
+            None
+        };
+        Ok((tagged, live_offer, detached_receipts, discards, unread))
     };
     let prepared = prepared();
     let kept = prepared.as_ref().map_or_else(
@@ -2648,7 +2860,7 @@ fn export_versioned(
     }
 
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
-    let (mut tagged, live_offer, detached_receipts, discards) = prepared?;
+    let (mut tagged, live_offer, detached_receipts, discards, unread) = prepared?;
     let copied = copy_record_field_v1(state).is_some();
     past_rows::drop_lost_rows(state, &projection, copied, &mut tagged);
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
@@ -3280,6 +3492,10 @@ fn export_versioned(
         undercity_links_v1(&export, &mut records);
         continuation.append(&mut records.followed);
     }
+    let departures = unread.as_ref().map_or_else(Default::default, |places| {
+        unread_departures_v1(state, &projection, &bounds, &refs, places)
+    });
+    continuation.extend(&departures.links);
     let copy_record = copy_record_v1(&tagged);
     // The history names the cards that the caster of Portent looked at. That
     // row links a card only for a viewer who has followed it since then. Anyone
@@ -3299,6 +3515,12 @@ fn export_versioned(
                 if records.followed_copies.contains(&(r.object, g)))
         {
             return true;
+        }
+        if matches!(r.class, ClassV1::Record(_)) && !r.generations.is_empty() {
+            let mut named = r.generations.iter();
+            if named.all(|&g| departures.epochs.contains(&(r.object, g))) {
+                return true;
+            }
         }
         if l8_bound.contains(&r.object) {
             let Some(span) = projection.last_span(r.object) else {
@@ -3487,6 +3709,7 @@ fn export_versioned(
     // event and history-like record, k counts them in walk order.
     let paid_e = (state.engine.event_history.len() + record_count_v1(&tagged)) as u32;
     let mut paid_k = 0u32;
+    let mut lost = departures.unsure.clone();
     {
         let mut resolve = |r: RefV1| -> Result<ResolvedV1, ExportErrorV1> {
             let o = r.object;
@@ -3575,6 +3798,9 @@ fn export_versioned(
                 )),
                 ClassV1::Event(e) | ClassV1::Record(e) => {
                     if let ClassV1::Event(e) = r.class {
+                        if departures.moves.contains(&(e, o)) {
+                            lost.insert((e, o));
+                        }
                         let seen = projection.tracked_across(o, e);
                         // The cast makes a spell that cost X life public right
                         // after its payment. As in the cast receipt, a viewer
@@ -3677,6 +3903,12 @@ fn export_versioned(
             tagged["stack"][state.stack.len() - 1].clone();
     }
     past_rows::restore_discards(&mut tagged, discards)?;
+    if let Some(places) = &unread {
+        restore_unread_v1(&mut tagged, places)?;
+        if !lost.is_empty() && trigger_reads_v1(state, places, &lost, &departures) {
+            return Err(refuse(RefusalCodeV1::R1, R1_UNREAD_DEPARTURE_DETAIL));
+        }
+    }
 
     // Arena: C objects rewritten, U occupants fresh, H tombstones.
     let mut items: Vec<Value> = Vec::with_capacity(handles.len());
@@ -4517,24 +4749,6 @@ fn lost_equal_card_v1(
     })
 }
 
-/// The events in `event_log`, by their place, that made a permanent which is
-/// still on the battlefield. The engine hasn't read this log yet: Phantasmal
-/// Image's choice what to copy and "enters" abilities wait in it.
-fn unread_entries_v1(state: &GameState) -> BTreeSet<usize> {
-    use crate::event::CommittedEvent as E;
-    let mut last_move = BTreeMap::new();
-    for (at, event) in state.engine.event_log.iter().enumerate() {
-        if let E::ZoneChange { object, .. } | E::CreateToken { object, .. } = event {
-            last_move.insert(*object, at);
-        }
-    }
-    last_move
-        .into_iter()
-        .filter(|&(object, _)| state.objects.get(object).zone == Zone::Battlefield)
-        .map(|(_, at)| at)
-        .collect()
-}
-
 /// Fields rebuilt by the export instead of rewritten.
 const REBUILT_V1: &[&str] = &["objects", "library_knowledge", "hand_knowledge"];
 
@@ -4548,13 +4762,6 @@ fn rewrite_state(
     let copied = copy_record_field_v1(state).is_some();
     let copies = COPY_RECORDS_V1
         .map(|(path, _)| tagged.pointer_mut(path).filter(|_| copied).map(Value::take));
-    // Both players see such a permanent, so the entry names it as it is now.
-    // A game without a copy keeps the placeholder there.
-    let entries = if copied {
-        unread_entries_v1(state)
-    } else {
-        BTreeSet::new()
-    };
     let map = tagged
         .as_object_mut()
         .ok_or_else(|| refuse(RefusalCodeV1::R2, "state shape"))?;
@@ -4617,17 +4824,9 @@ fn rewrite_state(
                     }
                 } else if ek == "event_log" {
                     if let Some(events) = ef.as_array_mut() {
-                        for (at, event) in events.iter_mut().enumerate() {
+                        for event in events.iter_mut() {
                             walker.slot = 0;
-                            walker.membership = entries.contains(&at);
-                            let class = if walker.membership {
-                                ClassV1::Live
-                            } else {
-                                ClassV1::Record(record)
-                            };
-                            let walked = walker.walk(event, class, "event_log");
-                            walker.membership = false;
-                            walked?;
+                            walker.walk(event, ClassV1::Record(record), "event_log")?;
                             record += 1;
                         }
                     }
