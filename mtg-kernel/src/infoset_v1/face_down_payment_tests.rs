@@ -1140,6 +1140,85 @@ mod eternal {
         }
     }
 
+    /// What shows Reflection of Kiki-Jiki, the back of Fable of the
+    /// Mirror-Breaker, as it is sacrificed.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Back {
+        /// The card itself, turned over.
+        Turned,
+        /// A token that was created as a copy of it.
+        Token,
+        /// A Servo that Saheeli made a copy of it until end of turn.
+        Servo,
+        /// Phantasmal Image, which entered as a copy of it.
+        Image,
+    }
+
+    /// The back of a card has the mana value of the front, here 3. So has the
+    /// back of a token that has both faces (707.8a). Any other copy of a back has
+    /// 0 (202.3b), whatever its own card says: that of the Image says 2.
+    #[test]
+    fn issue1622_a_sacrificed_copy_of_a_back_face_counts_zero() {
+        const FABLE: &str = "Fable of the Mirror-Breaker";
+        const SAHEELI: &str = "Saheeli, Sublime Artificer";
+        for me in SEATS {
+            for back in [Back::Turned, Back::Token, Back::Servo, Back::Image] {
+                let mine = [FABLE, "Phantasmal Image", SAHEELI, BOMBARDIERS];
+                let (mut state, lists) = copied_permanent::deal(me, &mine, &["Lightning Bolt"]);
+                let [fable, image, saheeli, attacker] =
+                    mine.map(|name| hand_card(&state, me, def(name)));
+                let turned = ProposedEvent::transformed_battlefield_return(fable, 1, me);
+                propose_and_commit(&mut state, turned);
+                let created = |state: &mut GameState, token: ProposedEvent| {
+                    propose_and_commit(state, token);
+                    *state.players[me.index()].battlefield.last().unwrap()
+                };
+                let paid = match back {
+                    Back::Turned => fable,
+                    Back::Token => {
+                        let copy = ProposedEvent::create_transformed_copy(def(FABLE), me);
+                        created(&mut state, copy)
+                    }
+                    Back::Servo => {
+                        let servo = ProposedEvent::create_token(def("Servo Token"), me);
+                        let servo = created(&mut state, servo);
+                        let mana = [(ManaColor::U, 2), (ManaColor::C, 1)];
+                        copied_permanent::cast(&mut state, me, saheeli, &mana, &[]);
+                        copied_permanent::activate(&mut state, me, saheeli, &[], &[servo, fable]);
+                        servo
+                    }
+                    Back::Image => {
+                        copied_permanent::play_copy(&mut state, me, image, fable);
+                        image
+                    }
+                };
+                let live = state.objects.get(paid);
+                assert_eq!((live.card_def, live.v4.face_index), (def(FABLE), 1));
+                copied_permanent::put(&mut state, attacker, Zone::Battlefield);
+                attack_and_boast(&mut state, me, &[attacker], paid);
+                let (own, mana_value) = match back {
+                    Back::Turned | Back::Token => (FABLE, 3),
+                    Back::Servo => ("Servo Token", 0),
+                    Back::Image => ("Phantasmal Image", 0),
+                };
+                let record = payment(&state);
+                assert_eq!(record.card_def, def(own));
+                // Only the Image's card says anything else than what it was.
+                let note = (back == Back::Image).then_some(PaidCharacteristicsV1 {
+                    mana_value: 0,
+                    artifact: false,
+                });
+                let label = format!("{me:?}, {back:?}");
+                assert_eq!(record.permanent_v1, PaidPermanentV1(note), "{label}");
+                let target = me.opponent();
+                let expected = life(&state, target) - 2 - mana_value;
+                check_life(&state, &lists, (target, expected), &label, |_, _| {
+                    Expect::RightIfAny
+                });
+            }
+        }
+    }
+
     /// A manifested Phantasmal Image copies nothing. It counts 0 like every
     /// face-down permanent (708.2a), not its own 2.
     #[test]
