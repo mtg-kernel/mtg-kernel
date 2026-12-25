@@ -3110,9 +3110,10 @@ fn coverage_cases_v1() {
             .into_iter()
             .chain(draw_step_miracle_runs_v1(actor))
             .collect();
-        // The C/R addendum's runs.
+        // The C/R addendum's runs, then those the base matrix does not hold.
         let cr_runs = cr::cr_runs_v1(actor);
-        for run in runs.iter().chain(&cr_runs) {
+        let later_runs = cr::cr_later_runs_v1(actor);
+        for run in runs.iter().chain(&cr_runs).chain(&later_runs) {
             for export in run.exports() {
                 if export.get("tensor").is_some() {
                     encoded.push(export);

@@ -2084,15 +2084,10 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
     pending_record = next((index for index, record in enumerate(records)
                            if record["context"]["kind"] == "pending_effect"), None)
     if pending_record is not None:
-        # flat_visible_action_object_extension_aware_v4 uses the public token
-        # only for a Source matching this exact pending record. The record's
-        # model row uses the actor's private key. validate_cached_tables
-        # rejects a mismatch, even when the granted menu would hide it.
         public_source = raw["extensions"]["historical_public_sources"][pending_record]["source"]
-        source_node = rule_h.record_nodes[pending_record]
-        if (frozen_v4._card_token(public_source) != object_tokens[source_node]
-                and any(action["semantic"].get("source") == public_source for action in public_actions)):
-            raise FeatureSchemaError(PENDING_EFFECT_SOURCE_CARD_ERROR)
+        if any(action["semantic"].get("source") == public_source for action in public_actions):
+            _check_record_card(public_source, rule_h.record_nodes[pending_record], tables,
+                               PENDING_EFFECT_SOURCE_CARD_ERROR)
     action_rows, ref_rows, ref_tokens, ref_actions, ref_nodes = [], [], [], [], []
     rows_registry = registry
     if admission.trigger_targets and base["projection"]["engine_context"]["pending_triggers"][0]["source"] is None:
@@ -2446,6 +2441,21 @@ def _common_row_count(observation: dict[str, Any]) -> int:
     return len(registry.rows)
 
 
+def _check_record_card(public: dict[str, Any], node: int, tables: dict[str, list], error: str) -> None:
+    """The card on a reference to a Stack or PendingEffect record's source.
+
+    A looker's row of a face-down source carries the card it knows. Where the
+    record shares the permanent's row, native gives the reference the
+    permanent's ordinary action object, with the same card (``flat_action_v4.rs``
+    ``names_own_face_down_permanent_v4``). A record made under another
+    controller has a row of its own, its action object keeps the public card,
+    and the scorer refuses a card that differs from its row's
+    (``InvalidReference``)."""
+    if (tables["groups"][node] == frozen_v4._group_id("pending_context")
+            and frozen_v4._card_token(public) != tables["tokens"][node]):
+        raise FeatureSchemaError(error)
+
+
 def _stack_target_row(action: dict[str, Any], actor: str, registry: Any, base: dict[str, Any],
                       rule_h: _RuleH, raw: dict[str, Any],
                       ) -> tuple[list[float], list[list[float]], list[int], list[int]]:
@@ -2453,15 +2463,9 @@ def _stack_target_row(action: dict[str, Any], actor: str, registry: Any, base: d
     reference is the targeted entry's public source, bound to the entry's own
     node (a hidden source's detached node under rule H); number is the
     targeted index, mode_index its kind of three, and the value column marks
-    a captured card that differs from the public one.
-
-    Native builds the TargetObject's action object from the menu's public
-    reference, the raw stack source, and maps it to that entry's source row,
-    which carries the actor's private card (``flat_action_v4.rs``,
-    ``flat_policy_v2.rs`` ``add_validated_historical_source_v3``); the scorer
-    refuses an action token that differs from its row's
-    (``InvalidReference``). A looker targeting an entry whose face-down
-    source it knows therefore refuses, here as there (round 7, finding 1)."""
+    a captured card that differs from the public one. A looker targeting an
+    entry whose face-down source it knows reads that card on the reference and
+    on the row (``_check_record_card``)."""
     semantic = action["semantic"]
     target = semantic["target"]
     index = target["stack_index"]
@@ -2469,8 +2473,8 @@ def _stack_target_row(action: dict[str, Any], actor: str, registry: Any, base: d
     captured = target["source"]
     differs = captured["card_db_id"] != public["card_db_id"]
     target_node = rule_h.stack_source_node(index)
-    if frozen_v4._card_token(raw["projection"]["stack"][index]["source"]) != rule_h.tables["tokens"][target_node]:
-        raise FeatureSchemaError(STACK_TARGET_CARD_ERROR)
+    _check_record_card(raw["projection"]["stack"][index]["source"], target_node, rule_h.tables,
+                       STACK_TARGET_CARD_ERROR)
     pseudo = {"action_kind": "choose_target", "actor": semantic["actor"], "source": semantic["source"],
               "target": {"target_kind": "object"}, "remaining": semantic["remaining"],
               "mode_index": STACK_ITEM_KINDS.index(target["kind"]), "mode_count": 3, "number": index,

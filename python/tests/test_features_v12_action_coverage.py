@@ -99,6 +99,7 @@ RUN_FAMILIES = {
         "cr-r-swift-crew-lightning-bolt", "cr-r-swift-crew-removed-lightning-bolt",
         "cr-r-swift-crew-tidebinder-lightning-bolt", "cr-r-swift-crew-looker-tidebinder-lightning-bolt",
         "cr-r-cauldron-grant-lightning-bolt", "cr-r-cauldron-grant-mother-of-runes",
+        "cr-r-cauldron-choice-lightning-bolt",
     ),
     "C/R family I": (
         "cr-i-flash-image-manifest-lightning-bolt", "cr-ir-dack-chain-myr-enforcer-pay",
@@ -843,50 +844,59 @@ class ActionCoverageParityTests(unittest.TestCase):
                 self.assertTrue(result.startswith(("refuses", "raises")), result)
         print(f"{len(unreadable)} refusals without an observation")
 
-    def test_a_looker_choosing_for_a_face_down_pending_source_refuses_as_rust_does(self):
-        """#1121: Mother of Runes' five options name the public source of the
-        pending record. Only the looker's model row carries the real card."""
-        self.fixture_only()
-        cases = [case for case in self.fixture["refused"] if case["label"].startswith("cr-r-face-down-record-")]
-        self.assertCountEqual([case["label"] for case in cases],
-                              [f"cr-r-face-down-record-{seat}/opponent/step-4" for seat in SEATS])
+    def looker_menus(self, run: str, wanted) -> list[dict]:
+        """The looker's one menu of ``run`` that ``wanted`` accepts, for each
+        seat: Rust and the reference agree on it, and each action reference
+        carries the card of its row."""
+        cases = [case for case in self.fixture["encoded"]
+                 if case["label"].startswith(f"{run}-p") and "/opponent/" in case["label"]
+                 and case["label"].count("/") == 2 and any(map(wanted, case["legal_actions"]))]
+        self.assertEqual([case["label"].split("/")[0] for case in cases], [f"{run}-{seat}" for seat in SEATS])
         for case in cases:
             with self.subTest(case=case["label"]):
-                self.assertEqual(case["rust"], "Refuses(InvalidReference)")
-                observation = copy.deepcopy(case["observation"])
-                source = observation["projection"]["engine_context"]["pending_effect"]["source"]
-                grant, = observation.pop("known_face_down_cards")
-                self.assertEqual(source, grant["object"])
-                actions = case["legal_actions"]
-                self.assertEqual([a["semantic"]["source"] for a in actions], [source] * 5)
-                self.assertEqual(outcome(case), "refuses: " + v12.PENDING_EFFECT_SOURCE_CARD_ERROR)
-
-                # Synthetic control without the grant. Both sides of the
-                # reference now carry the public sentinel.
-                encoded = v12.encode_decision(observation, actions)
-                self.assertEqual(encoded.action_ref_card_ids.tolist(), [source["card_db_id"] + 1] * 5)
+                self.assertTrue(case["admitted"])
+                self.assertEqual(outcome(case), "matches")
+                encoded = v12.encode_decision(case["observation"], case["legal_actions"])
                 self.assertTrue(torch.equal(encoded.action_ref_card_ids,
                                             encoded.object_card_ids[encoded.action_ref_node_indices]))
+        return cases
 
-    def test_a_looker_targeting_its_known_face_down_source_refuses_as_rust_does(self):
+    def test_a_looker_choosing_for_its_face_down_pending_source_matches(self):
+        """Mother of Runes' five options name the public source of the pending
+        record, and the looker reads the card it looked at there, as on the
+        record's row. Until the freeze of FlatV9 both encoders refused the menu
+        (#1121). A real game reaches it, and a refusal ends the game."""
+        self.fixture_only()
+        for run in ("cr-r-face-down-record", "cr-r-cauldron-choice-lightning-bolt"):
+            for case in self.looker_menus(run, lambda a: a["semantic"]["action_kind"] == "choose_effect_option"):
+                with self.subTest(case=case["label"]):
+                    observation = copy.deepcopy(case["observation"])
+                    source = observation["projection"]["engine_context"]["pending_effect"]["source"]
+                    grant, = observation.pop("known_face_down_cards")
+                    self.assertEqual(source, grant["object"])
+                    actions = case["legal_actions"]
+                    self.assertEqual([a["semantic"]["source"] for a in actions], [source] * 5)
+                    self.assertEqual(case["tensor"]["action_ref_card_ids"], [grant["card_db_id"] + 1] * 5)
+
+                    # Without the grant both sides carry the public card.
+                    encoded = v12.encode_decision(observation, actions)
+                    self.assertEqual(encoded.action_ref_card_ids.tolist(), [source["card_db_id"] + 1] * 5)
+                    self.assertTrue(torch.equal(encoded.action_ref_card_ids,
+                                                encoded.object_card_ids[encoded.action_ref_node_indices]))
+
+    def test_a_looker_targeting_its_known_face_down_source_matches(self):
         """Round 7, finding 1 (the looker's side): the looker answers its own
         crew ability with Tishana's Tidebinder. Its target menu's StackItem
-        row names the crew record's public source, the face-down sentinel,
-        while the looker's row of that source carries the card it knows, so
-        Rust's scorer refuses with InvalidReference; the reference refuses the
-        same mismatch, for both seats."""
+        row names the crew record's public source, and the looker reads the
+        card it knows there, as on its row of that source. Until the freeze of
+        FlatV9 both encoders refused the menu."""
         self.fixture_only()
-        cases = [case for case in self.fixture["refused"]
-                 if case["label"].startswith("cr-r-swift-crew-looker-tidebinder-")]
-        self.assertCountEqual([case["label"] for case in cases],
-                              [f"cr-r-swift-crew-looker-tidebinder-lightning-bolt-{seat}/opponent/step-14"
-                               for seat in SEATS])
-        for case in cases:
+        for case in self.looker_menus("cr-r-swift-crew-looker-tidebinder-lightning-bolt",
+                                      v12._is_stack_target_row):
             with self.subTest(case=case["label"]):
-                self.assertEqual(case["rust"], "Refuses(InvalidReference)")
-                self.assertTrue(case["observation"]["known_face_down_cards"])
-                self.assertTrue(any(v12._is_stack_target_row(action) for action in case["legal_actions"]))
-                self.assertEqual(outcome(case), "refuses: " + v12.STACK_TARGET_CARD_ERROR)
+                grant, = case["observation"]["known_face_down_cards"]
+                self.assertIn(grant["card_db_id"] + 1, case["tensor"]["action_ref_card_ids"])
+                self.assertNotIn(grant["object"]["card_db_id"] + 1, case["tensor"]["action_ref_card_ids"])
 
     def test_a_waiting_hideaway_trigger_keeps_the_departed_link_refused(self):
         """A waiting trigger still names the departed exiler, so its link
@@ -1001,16 +1011,18 @@ class FaceDownGrantBoundTests(unittest.TestCase):
         count = sum(len(json.loads((data / path).read_text(encoding="utf-8"))["cards"]) for path in catalogs)
         self.assertEqual(v12.CUBE_CARD_COUNT, count)
 
-    def test_only_a_menu_using_the_pending_record_checks_its_source_token(self):
-        """A Miracle choice can interrupt an effect from a known face-down
-        source. The Miracle's own Source reference uses the hand card."""
+    def test_a_menu_reads_the_card_of_its_own_source(self):
+        """The options of an effect from a known face-down source read the card
+        the looker knows. A Miracle choice can interrupt that effect, and its
+        own Source reference uses the hand card."""
         from test_features_v10 import in_game
         from test_features_v12 import with_extension
 
         obs = in_game()
         actor = obs["acting_player"]
         source = obs["projection"]["battlefield"][0][0]["stable"]
-        obs["known_face_down_cards"] = [{"object": source, "card_db_id": source["card_db_id"], "card_name": ""}]
+        known = source["card_db_id"]
+        obs["known_face_down_cards"] = [{"object": source, "card_db_id": known, "card_name": ""}]
         source["card_db_id"] = 417
         engine = obs["projection"]["engine_context"]
         engine["current_stage"] = "pending_effect"
@@ -1020,8 +1032,17 @@ class FaceDownGrantBoundTests(unittest.TestCase):
         obs["extensions"]["historical_public_sources"] = [
             {"context": {"kind": "pending_effect"}, "source": source, "stack_item_kind": "activated_ability"}]
         obs = with_extension(obs)
+        encoded = v12.encode_decision(obs, numbered_options(actor, source, 2))
+        self.assertEqual(encoded.action_ref_card_ids.tolist(), [known + 1] * 2)
+
+        # A record made under another controller has a row of its own. Rust
+        # still refuses the looker's menu there.
+        moved = copy.deepcopy(obs)
+        captured = {**source, "controller": next(seat for seat in SEATS if seat != source["controller"])}
+        moved["projection"]["engine_context"]["pending_effect"]["source"] = captured
+        moved["extensions"]["historical_public_sources"][0]["source"] = captured
         with self.assertRaisesRegex(v12.FeatureSchemaError, "pending effect.*InvalidReference"):
-            v12.encode_decision(obs, numbered_options(actor, source, 2))
+            v12.encode_decision(moved, numbered_options(actor, captured, 2))
 
         miracle = obs["own_hand"][0]["stable"]
         obs["extensions"]["flat_v9"]["interposed_effect_choice"] = {

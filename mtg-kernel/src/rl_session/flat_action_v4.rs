@@ -938,6 +938,36 @@ fn extension_object_v4(
     })
 }
 
+/// Whether `reference`, the public source of a Stack or PendingEffect record,
+/// is a face-down permanent on the battlefield that `actor` may look at.
+///
+/// Inside the V9 scope such a reference resolves to the permanent's ordinary
+/// action object, which carries the card its actor may see (C/R addendum v3,
+/// B41). The record has no row of its own here: it points to the permanent's
+/// row, and the scorer refuses a reference whose card differs from its row's
+/// (`InvalidReference`). The record's object would carry the public card and
+/// so refuse the looker's menu. A record made under another controller has a
+/// row of its own and keeps the record's object.
+fn names_own_face_down_permanent_v4(
+    state: &crate::state::GameState,
+    actor: PlayerId,
+    reference: &CardStableRefV1,
+) -> bool {
+    let id = ObjectId(reference.arena_id);
+    crate::flat_policy_v6::in_v9_scope_v1()
+        && state.objects.try_get(id).is_some_and(|object| {
+            object.zone_change_count == reference.zone_change_count
+                && PlayerSeatV1::from(object.controller) == reference.controller
+                && state.players[object.controller.index()]
+                    .battlefield
+                    .contains(&id)
+                && object
+                    .v4
+                    .face_down_v1
+                    .is_some_and(|face| face.lookers & (1 << actor.index()) != 0)
+        })
+}
+
 /// V4 sibling of `flat_action_v3::build_with_extensions`'s per-reference
 /// resolution closure: a `decision_local_library` search reveals cards sitting
 /// in `Zone::Library`, which `flat_visible_action_object_v4`'s ordinary
@@ -951,7 +981,8 @@ fn extension_object_v4(
 /// `Source` role, `library` unconditional on role), falling through to the
 /// ordinary [`flat_visible_action_object_v4`] resolution -- which already
 /// covers the `PendingTrigger` case via [`pending_trigger_frozen_source_components_v4`]
-/// -- for every other reference.
+/// -- for every other reference, and for a source that
+/// [`names_own_face_down_permanent_v4`].
 ///
 /// Also reports whether the resolution was position-sensitive (see
 /// [`flat_visible_action_object_components_v4`]'s doc comment): always
@@ -968,7 +999,9 @@ pub(super) fn flat_visible_action_object_extension_aware_v4(
     reference: &CardStableRefV1,
     extension: &crate::policy_observation_v6::PolicyObservationExtensionsV6,
 ) -> Result<(FlatActionObjectV2, bool), FlatActionDecisionSliceErrorV1> {
-    if role == FlatActionRefRoleV1::Source {
+    if role == FlatActionRefRoleV1::Source
+        && !names_own_face_down_permanent_v4(state, actor, reference)
+    {
         if let Some((ordinal, _)) =
             extension
                 .historical_public_sources
@@ -1238,15 +1271,24 @@ impl FastActorSessionV1 {
                         return Err(FlatActionDecisionSliceErrorV1::InvalidActionReference);
                     }
                     position = stack_index;
-                    (
-                        extension_object_v4(
-                            reference,
+                    if names_own_face_down_permanent_v4(&self.state, current.actor, reference) {
+                        flat_visible_action_object_v4(
+                            &self.state,
                             current.actor,
-                            FlatActionObjectGroupV1::HistoricalPublicSource,
-                            ordinal,
-                        )?,
-                        true,
-                    )
+                            position,
+                            reference,
+                        )?
+                    } else {
+                        (
+                            extension_object_v4(
+                                reference,
+                                current.actor,
+                                FlatActionObjectGroupV1::HistoricalPublicSource,
+                                ordinal,
+                            )?,
+                            true,
+                        )
+                    }
                 } else {
                     flat_visible_action_object_extension_aware_v4(
                         &self.state,

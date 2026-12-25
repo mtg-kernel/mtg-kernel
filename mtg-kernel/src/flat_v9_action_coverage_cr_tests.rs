@@ -8,7 +8,9 @@
 //! base's refusal of each family (`Action(CorruptCurrentBinding)` for C,
 //! `InvalidReference` for R1, R2 and R3, `InconsistentReference` for IR);
 //! they now check each admission, its controls and its negatives, and
-//! every run joins the Python export and the B3 base matrix.
+//! every run joins the Python export and the B3 base matrix (the runs of
+//! `cr_later_runs_v1`, played after the matrix was recorded, the export
+//! alone).
 
 use super::*;
 
@@ -1613,9 +1615,9 @@ fn flat_v9_cr_r3_partial_blocker_scan_holds_b21() {
 /// B41's historical authority, test-built: no pool card turns a face-up
 /// permanent face down, and the pool has no cloak or disguise, so a
 /// permanent's own printed activation never waits on the stack with a
-/// face-down source. (A granted ability can: Swift Reconfiguration on a
-/// manifest gives it Crew 5, whose activation names the face-down source;
-/// no fixture plays that line.) The opponent manifests Mother of Runes, and
+/// face-down source. (A granted ability can, as the natural lines below
+/// play it: Swift Reconfiguration's Crew 5 on a manifest, and the abilities
+/// Agatha's Soul Cauldron grants.) The opponent manifests Mother of Runes, and
 /// the record is that card's own ability: activated in a copy of the game
 /// where the manifest is face up and able to tap, targeting itself, then
 /// put on the real game's stack
@@ -1718,8 +1720,12 @@ fn assert_record_endpoint_v1(tensor: &serde_json::Value, sentinel: u64, run: &Ru
 /// B41: with a record naming the face-down incarnation on the stack, every
 /// decision of the non-looker encodes with the sentinel wherever the record
 /// shows (never the manifested Mother of Runes' token), and the record's
-/// encoded endpoint is the face-down incarnation's sentinel node; the
-/// looker's decisions keep base's outcome, refusal or success.
+/// encoded endpoint is the face-down incarnation's sentinel node. Every
+/// decision of the looker encodes too. Base refused its color choice, whose
+/// five options name the record: the test held that refusal until the freeze
+/// of FlatV9, which admits it, because Agatha's Soul Cauldron reaches the
+/// same menu in a real game (`cauldron_choice_v1`) and a refusal ends the
+/// game.
 #[test]
 fn flat_v9_cr_r_face_down_record_keeps_its_registered_authority() {
     let mother = crate::card_def::card_id_by_name("Mother of Runes").unwrap();
@@ -1752,15 +1758,59 @@ fn flat_v9_cr_r_face_down_record_keeps_its_registered_authority() {
                     );
                 }
             } else {
-                assert_eq!(
-                    visit.outcome == OutcomeV1::Encodes,
-                    visit.predecessor == OutcomeV1::Encodes,
-                    "the looker keeps base's outcome\n{}",
-                    run.text()
-                );
+                assert_eq!(visit.outcome, OutcomeV1::Encodes, "{}", run.text());
             }
         }
+        assert_eq!(run.invariance, Vec::new(), "{}", run.text());
+        let choices: Vec<_> = run
+            .visits
+            .iter()
+            .filter(|visit| visit.menu.starts_with("choose_effect_option"))
+            .collect();
+        assert_eq!(choices.len(), 1, "{}", run.text());
+        assert_looker_sees_one_card_v1(choices[0], "Mother of Runes");
     }
+}
+
+/// `visit` is a decision of the looker whose menu names a record of the
+/// face-down `card`: a pending effect's source, or a stack target. The looker
+/// sees the card it looked at on every reference to that incarnation (B43),
+/// the record's included, so each action reference carries the card of the
+/// row it points to. The scorer refuses the menu (`InvalidReference`) when
+/// the record alone keeps the public face-down card, as it did on base. The
+/// engine's menu still names the public card.
+fn assert_looker_sees_one_card_v1(visit: &VisitV1, card: &str) {
+    let id = |name: &str| u64::from(crate::card_def::card_id_by_name(name).unwrap());
+    let (known, public) = (id(card), id("Face-down creature"));
+    let place = format!("step {}: {}", visit.step, visit.menu);
+    assert_eq!(
+        (visit.seat, visit.outcome),
+        ("opponent", OutcomeV1::Encodes),
+        "{place}"
+    );
+    let export = visit.export.as_ref().expect("an encoded decision exports");
+    let ints = |field: &str| -> Vec<u64> {
+        export["tensor"][field]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|value| value.as_u64().unwrap())
+            .collect()
+    };
+    let rows = ints("object_card_ids");
+    let references = ints("action_ref_card_ids");
+    let pointed: Vec<u64> = ints("action_ref_node_indices")
+        .into_iter()
+        .map(|node| rows[usize::try_from(node).unwrap()])
+        .collect();
+    assert_eq!(references, pointed, "{place}");
+    assert!(references.contains(&(known + 1)), "{place}: {references:?}");
+    assert!(!rows.contains(&(public + 1)), "{place}: {rows:?}");
+    let menu = export["legal_actions"].to_string();
+    assert!(
+        menu.contains(&format!("\"card_db_id\":{public},")),
+        "{place}: {menu}"
+    );
 }
 
 // ---- B41, the natural lines: an ability granted to a face-down permanent ----------
@@ -1966,6 +2016,94 @@ fn cauldron_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
     run
 }
 
+/// The opponent's Agatha's Soul Cauldron exiles `donor` from its graveyard,
+/// and the Cauldron's trigger puts a +1/+1 counter on the manifest.
+fn cauldron_exiles_v1(run: &mut RunV1, cauldron: ObjectId, donor: ObjectId, manifested: ObjectId) {
+    run.pass_until("Agatha's Soul Cauldron on offer", |menu| {
+        menu.iter().any(activate_v1(cauldron, None))
+    });
+    run.take(
+        "activate Agatha's Soul Cauldron",
+        activate_v1(cauldron, None),
+    );
+    run.take("exile the creature card", object_target_v1(donor));
+    run.pass_until("the Cauldron's counter on offer", |menu| {
+        menu.iter().any(object_target_v1(manifested))
+    });
+    run.take(
+        "put the counter on the manifest",
+        object_target_v1(manifested),
+    );
+}
+
+/// The third natural line, up to its choice: the opponent manifests `card`,
+/// and Agatha's Soul Cauldron exiles Mother of Runes and puts its counter on
+/// the manifest, which so has Mother's ability. The manifest came under the
+/// opponent's control in the actor's turn, so the {T} ability waits for the
+/// opponent's own turn. There the manifest protects itself, and while the
+/// ability resolves the opponent, the looker, chooses the color. The five
+/// options name the pending effect's source, the face-down incarnation.
+fn cauldron_choice_menu_v1(actor: PlayerId, card: &str) -> (RunV1, ObjectId) {
+    let opponent = actor.opponent();
+    let (mut state, manifested) = manifested_state_v1(actor, card);
+    let definition = state.objects.get(manifested).card_def;
+    let printed = crate::card_def::CARD_DEFS[usize::from(definition)]
+        .activated_abilities
+        .len();
+    let protect = u8::try_from(printed + 1).unwrap();
+    let cauldron = put(
+        &mut state,
+        opponent,
+        "Agatha's Soul Cauldron",
+        Zone::Battlefield,
+    );
+    let mother = put(&mut state, opponent, "Mother of Runes", Zone::Graveyard);
+    let mut run = RunV1::cube(
+        manifest_label_v1("cr-r-cauldron-choice", card, actor),
+        actor,
+        state,
+    );
+    cauldron_exiles_v1(&mut run, cauldron, mother, manifested);
+    let granted = move |row: &ActionSemanticV1| {
+        matches!(row, ActionSemanticV1::ActivateAbility {
+            source, ability_index, granted_ability: crate::rl::GrantedAbilityPublicV1(Some((donor, 0))), ..
+        } if source.arena_id == manifested.0 && donor.arena_id == mother.0 && *ability_index == protect)
+    };
+    for _ in 0..64 {
+        let menu = run.menu();
+        if menu.iter().any(granted) {
+            break;
+        }
+        // Every menu has a Pass but the actor's discard at its cleanup.
+        run.answer(menu.iter().position(is_pass_v1).unwrap_or(0));
+    }
+    assert_eq!(run.state().active_player, opponent, "{}", run.text());
+    run.take("use Mother of Runes' ability", granted);
+    run.take("protect the manifest", object_target_v1(manifested));
+    let record = face_down_record_on_top_v1(&run, manifested);
+    let grant = record.v4.cauldron_grant.0.expect("Mother of Runes' grant");
+    assert_eq!(grant.host.source, manifested);
+    assert_eq!((grant.donor.source, grant.local_index), (mother, 0));
+    run.pass_until("the color choice", |menu| {
+        options_of_v1(menu, manifested, 5)
+    });
+    (run, manifested)
+}
+
+/// `cauldron_choice_menu_v1`'s line played to its end: the opponent chooses
+/// the first color, white, and the manifest has protection from it.
+fn cauldron_choice_v1(actor: PlayerId, card: &str) -> RunV1 {
+    let (mut run, manifested) = cauldron_choice_menu_v1(actor, card);
+    run.settle(|_, _| None);
+    assert_eq!(
+        crate::eternal_legacy_e9a_v1::protection_record_mask(run.state(), manifested),
+        crate::card_def::mana_color_mask(ManaColor::W),
+        "{}",
+        run.text()
+    );
+    run
+}
+
 fn cauldron_ping_v1(
     actor: PlayerId,
     card: &str,
@@ -1990,21 +2128,7 @@ fn cauldron_ping_v1(
         actor,
         state,
     );
-    run.pass_until("Agatha's Soul Cauldron on offer", |menu| {
-        menu.iter().any(activate_v1(cauldron, None))
-    });
-    run.take(
-        "activate Agatha's Soul Cauldron",
-        activate_v1(cauldron, None),
-    );
-    run.take("exile Walking Ballista", object_target_v1(ballista));
-    run.pass_until("the Cauldron's counter on offer", |menu| {
-        menu.iter().any(object_target_v1(manifested))
-    });
-    run.take(
-        "put the counter on the manifest",
-        object_target_v1(manifested),
-    );
+    cauldron_exiles_v1(&mut run, cauldron, ballista, manifested);
     // Ballista's other ability costs {4}, which the opponent lacks, so the
     // only granted row offered is the counter-removal ping.
     let granted = move |row: &ActionSemanticV1| {
@@ -2227,6 +2351,52 @@ fn flat_v9_cr_r_cauldron_grant_names_the_face_down_source() {
         })
         .collect();
     assert_renumbering_invariant_v1(&runs);
+}
+
+/// A looker chooses for its own face-down permanent in a natural game, for
+/// both seats. Every decision encodes and holds B21, and the choice carries
+/// the looker's card on every reference. Saved in the middle of the ability
+/// and loaded again, the game presents the same choice and the same
+/// decisions after it. Another hidden card, with another number of printed
+/// abilities, leaves every decision of the other player byte-identical.
+#[test]
+fn flat_v9_cr_r_looker_chooses_for_its_face_down_source() {
+    let views = |visits: &[VisitV1]| -> Vec<_> {
+        visits
+            .iter()
+            .map(|visit| (visit.seat, visit.menu.clone(), visit.digest.clone()))
+            .collect()
+    };
+    for actor in SEATS {
+        let (mut run, _) = cauldron_choice_menu_v1(actor, "Lightning Bolt");
+        let choice = run.visits.len();
+        let saved = serde_json::to_vec(run.state()).unwrap();
+        run.settle(|_, _| None);
+        eprintln!("{}", run.text());
+        assert_eq!(run.refusals(), Vec::new(), "{}", run.text());
+        assert_eq!(run.invariance, Vec::new(), "{}", run.text());
+        assert_face_down_record_v1(&run, "Lightning Bolt");
+        assert_looker_sees_one_card_v1(&run.visits[choice], "Lightning Bolt");
+
+        let mut loaded = RunV1::cube(
+            run.label.clone(),
+            actor,
+            serde_json::from_slice(&saved).unwrap(),
+        );
+        loaded.settle(|_, _| None);
+        assert_eq!(views(&loaded.visits), views(&run.visits[choice..]));
+
+        let other = cauldron_choice_v1(actor, "Manifold Key");
+        assert_eq!(other.refusals(), Vec::new(), "{}", other.text());
+        assert_eq!(other.invariance, Vec::new(), "{}", other.text());
+        assert_face_down_record_v1(&other, "Manifold Key");
+        assert_looker_sees_one_card_v1(&other.visits[choice], "Manifold Key");
+        assert_eq!(
+            seat_digests_v1(&run, "actor"),
+            seat_digests_v1(&other, "actor")
+        );
+        assert_ne!(run.visits[choice].digest, other.visits[choice].digest);
+    }
 }
 
 /// #1116: compare full observations, legal actions and every tensor plus
@@ -2520,54 +2690,38 @@ fn flat_v9_cr_r_looker_views_of_a_manifest_encode() {
 
 /// Round 7, finding 1 (the looker's side): the looker answers its own crew
 /// ability with Tishana's Tidebinder and holds the trigger's target menu.
-/// The menu's StackItem row names the crew record's public source, the
-/// face-down sentinel, while the looker's row of that source carries the
-/// card it looked at, so FlatV9 refuses the menu with the scorer's
-/// `InvalidReference` (base refuses every S menu), as the Python reference
-/// must. Every other decision encodes, the non-looker's never carrying the
-/// card.
+/// The menu's StackItem row names the crew record, and it carries the card
+/// the looker looked at, as the looker's row of that source does. FlatV9
+/// used to refuse the menu with the scorer's `InvalidReference`, because the
+/// record kept the public face-down card, and this test held that refusal.
+/// Three cards of the Cube reach the menu and a refusal ends the game, so
+/// the freeze of FlatV9 admits it. Every decision encodes, the non-looker's
+/// never carrying the card.
 #[test]
-fn flat_v9_cr_r_looker_targeting_its_own_crew_refuses() {
+fn flat_v9_cr_r_looker_targets_its_own_crew() {
     let runs: Vec<_> = SEATS
         .into_iter()
         .map(|actor| swift_crew_looker_tidebinder_v1(actor, "Lightning Bolt"))
         .collect();
-    assert_renumbering_invariant_v1(&runs);
     for run in &runs {
         eprintln!("{}", run.text());
+        assert_eq!(run.refusals(), Vec::new(), "{}", run.text());
         assert_face_down_record_v1(run, "Lightning Bolt");
-        let refused: Vec<_> = run
+        let menus: Vec<_> = run
             .visits
             .iter()
-            .filter(|visit| visit.outcome != OutcomeV1::Encodes)
+            .filter(|visit| {
+                visit.export.as_ref().unwrap()["legal_actions"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|action| action["semantic"]["target"]["target_kind"] == "stack_item")
+            })
             .collect();
-        let [visit] = refused.as_slice() else {
-            panic!("one refusal, the looker's target menu\n{}", run.text());
-        };
-        assert_eq!(
-            (visit.seat, visit.outcome),
-            (
-                "opponent",
-                OutcomeV1::Refuses(FlatDecisionErrorV2::InvalidReference)
-            ),
-            "{}",
-            run.text()
-        );
-        let export = visit.export.as_ref().expect("a refusal exports");
-        assert!(
-            export["legal_actions"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|action| action["semantic"]["target"]["target_kind"] == "stack_item"),
-            "the looker's StackItem target menu: {}",
-            export["menu"]
-        );
-        assert!(
-            !export["observation"].is_null(),
-            "the Python reference reads it"
-        );
+        assert_eq!(menus.len(), 1, "the looker's target menu\n{}", run.text());
+        assert_looker_sees_one_card_v1(menus[0], "Lightning Bolt");
     }
+    assert_renumbering_invariant_v1(&runs);
 }
 
 // ---- IR: an inherited copy target whose controller changed (key u66/j12/s0) -------
@@ -3575,6 +3729,13 @@ pub(super) fn cr_runs_v1(actor: PlayerId) -> Vec<RunV1> {
         assert_eq!(run.session_kind, SESSION_CUBE_RESET_V1, "{}", run.label);
     }
     runs
+}
+
+/// The runs that joined the Python export after the B3 base matrix was
+/// recorded. The matrix has no entry for them, so the export does not hold
+/// them to it.
+pub(super) fn cr_later_runs_v1(actor: PlayerId) -> Vec<RunV1> {
+    vec![cauldron_choice_v1(actor, "Lightning Bolt")]
 }
 
 #[path = "flat_v9_face_down_phasing_tests.rs"]
