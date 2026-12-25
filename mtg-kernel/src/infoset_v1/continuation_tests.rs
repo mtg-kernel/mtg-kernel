@@ -1129,6 +1129,10 @@ fn producer_copies_export_through_damage() {
     }
 }
 
+#[cfg(feature = "eternal-fixtures")]
+#[path = "producer_receipt_tests.rs"]
+mod producer_receipts;
+
 /// Copies and tokens whose original has moved on, or that are gone
 /// themselves.
 #[cfg(feature = "eternal-fixtures")]
@@ -3189,19 +3193,25 @@ mod row_hashes {
     }
 
     /// The row of a finished sacrifice holds a generation without its object.
-    /// Every later export is refused for that, with or without a trigger.
+    /// Version 1 refuses every later export for that.
     const SACRIFICE_DETAIL: &str =
         "generation field `departed_generation` under `SacrificeCompleted` pairs with no object";
 
     #[test]
-    fn issue1691_standstill_is_refused_after_its_sacrifice() {
+    fn issue1691_version_1_refuses_standstill_after_its_sacrifice() {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (shots, lists) = standstill_shots(me, 0);
             let mut state = shots[0].1.clone();
             settle(&mut state);
             assert!(delayed_trigger_rows_v1(&state).unwrap().is_empty());
-            let label = format!("{me:?}");
-            check_refused(&state, &lists, RefusalCodeV1::R2, SACRIFICE_DETAIL, &label);
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                assert_export_refused(
+                    export_v1_default(&token_input(&state, viewer, &lists)),
+                    RefusalCodeV1::R2,
+                    SACRIFICE_DETAIL,
+                    &format!("{me:?}, {viewer:?}"),
+                );
+            }
         }
     }
 
@@ -3748,8 +3758,9 @@ mod row_hashes {
     }
 
     /// Remand triggers Standstill again and returns the first spell to its
-    /// owner's hand. The first trigger still waits below it. The second one has
-    /// made the sacrifice by then, so that is what the export refuses (#1733).
+    /// owner's hand. The first trigger still waits below it, and its rows name
+    /// that spell. The second one has made the sacrifice by then, and version 1
+    /// already refuses that (#1733).
     #[test]
     fn issue1691_a_second_standstill_sacrifice_is_refused_before_its_returned_spell() {
         for me in [PlayerId::P0, PlayerId::P1] {
@@ -3764,8 +3775,20 @@ mod row_hashes {
                 state.objects.get(bolt).zone == Zone::Hand
             });
             assert_eq!(state.stack.len(), 1);
-            let label = format!("{me:?}");
-            check_refused(&state, &lists, RefusalCodeV1::R2, SACRIFICE_DETAIL, &label);
+            for (mode, export) in EXPORT_MODES {
+                let (code, detail) = match mode {
+                    "v1" => (RefusalCodeV1::R2, SACRIFICE_DETAIL),
+                    _ => (RefusalCodeV1::R1, R1_DELAYED_TRIGGER_DETAIL),
+                };
+                for viewer in [PlayerId::P0, PlayerId::P1] {
+                    assert_export_refused(
+                        export(&token_input(&state, viewer, &lists)),
+                        code,
+                        detail,
+                        &format!("{me:?}, {mode}, {viewer:?}"),
+                    );
+                }
+            }
         }
     }
 
@@ -5047,10 +5070,10 @@ mod copied_permanent {
 
     const AEGIS: &str = "Assimilation Aegis";
     const SAHEELI: &str = "Saheeli, Sublime Artificer";
-    const BOTH: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
+    pub(super) const BOTH: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
     const BLUE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 1)];
     const TWO: [(ManaColor, u8); 1] = [(ManaColor::C, 2)];
-    const THREE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 2)];
+    pub(super) const THREE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 2)];
 
     /// What makes the copy.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5087,7 +5110,7 @@ mod copied_permanent {
         card_id_by_name(name).unwrap()
     }
 
-    fn shown(state: &GameState, id: ObjectId) -> &'static str {
+    pub(super) fn shown(state: &GameState, id: ObjectId) -> &'static str {
         CARD_DEFS[usize::from(state.objects.get(id).card_def)].name
     }
 
@@ -5212,7 +5235,7 @@ mod copied_permanent {
 
     /// Passes, never attacks, keeps triggers in their order, and takes the
     /// first of `picks` that a choice offers, or nothing.
-    fn reply(decision: &Decision, picks: &[ObjectId]) -> Action {
+    pub(super) fn reply(decision: &Decision, picks: &[ObjectId]) -> Action {
         let pick = |legal: &[Target]| {
             picks
                 .iter()
@@ -5240,7 +5263,11 @@ mod copied_permanent {
 
     /// Replies until a player has priority and `done` holds. Each Pithing
     /// Needle names itself, so that it stops no ability.
-    fn reply_until(state: &mut GameState, picks: &[ObjectId], done: impl Fn(&GameState) -> bool) {
+    pub(super) fn reply_until(
+        state: &mut GameState,
+        picks: &[ObjectId],
+        done: impl Fn(&GameState) -> bool,
+    ) {
         for _ in 0..200 {
             let decision = advance_until_decision(state);
             if matches!(decision, Decision::CastSpellOrPass { .. }) && done(state) {
@@ -5261,7 +5288,7 @@ mod copied_permanent {
         panic!("the game never got there");
     }
 
-    fn settle(state: &mut GameState, picks: &[ObjectId]) {
+    pub(super) fn settle(state: &mut GameState, picks: &[ObjectId]) {
         reply_until(state, picks, |state| state.stack.is_empty());
     }
 
@@ -5342,7 +5369,7 @@ mod copied_permanent {
     /// `me` casts `name`, which is free. The game keeps the payment for the
     /// last spell that was cast. While that names a card that went back to the
     /// hand, the opponent's exports refuse, copy or not.
-    fn cast_free(state: &mut GameState, me: PlayerId, name: &str) {
+    pub(super) fn cast_free(state: &mut GameState, me: PlayerId, name: &str) {
         let spell = in_hand(state, me, name);
         cast(state, me, spell, &[], &[]);
     }
@@ -5496,7 +5523,7 @@ mod copied_permanent {
     }
 
     /// The number that an export gives `object`, if it shows it.
-    fn number(out: &InfosetV1, object: ObjectId) -> Option<ObjectId> {
+    pub(super) fn number(out: &InfosetV1, object: ObjectId) -> Option<ObjectId> {
         let n = out.tracked_natives.iter().position(|&id| id == object)? as u32;
         let at = out.handles.iter().position(|h| *h == HandleV1::C { n })?;
         Some(ObjectId(at as u32))
