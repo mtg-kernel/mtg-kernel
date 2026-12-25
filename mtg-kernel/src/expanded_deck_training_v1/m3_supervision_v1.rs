@@ -977,6 +977,8 @@ struct Cause {
     slot: Option<usize>,
     reason: CollectionStopReasonV1,
     text: String,
+    /// A thread writes its file or has tried to, so no other one does.
+    claimed: bool,
     /// The synced file that holds it alone.
     file: Option<String>,
 }
@@ -1352,6 +1354,7 @@ impl Batch {
                 slot,
                 reason: failure.reason,
                 text: failure.text.clone(),
+                claimed: false,
                 file: None,
             });
         }
@@ -1533,21 +1536,26 @@ impl Batch {
     }
 
     /// Writes one file for every cause of `slot`, or of none, that has no file
-    /// yet. The lock is free meanwhile, so the judge never waits for this.
+    /// yet. The lock is free meanwhile, so the judge never waits for this. Two
+    /// threads can fail outside the slots at the same time, so the one that
+    /// writes a cause claims it first. The other one doesn't wait for the file.
     fn keep(&self, slot: Option<usize>, rows: &Value) {
         loop {
             let mut document = self.document("fatal");
             document["phase"] = json!(self.phase());
-            let number = {
-                let state = lock(&self.state);
-                let causes = state.causes.iter().filter(|cause| cause.slot == slot);
-                let mut causes = causes.enumerate();
-                let Some((number, cause)) = causes.find(|(_, cause)| cause.file.is_none()) else {
+            // Its number among the causes of `slot`, and its index among all.
+            let (number, index) = {
+                let mut state = lock(&self.state);
+                let causes = state.causes.iter().enumerate();
+                let mut causes = causes.filter(|(_, cause)| cause.slot == slot).enumerate();
+                let free = causes.find(|(_, (_, cause))| !cause.claimed && cause.file.is_none());
+                let Some((number, (index, cause))) = free else {
                     return;
                 };
                 let (now, games) = self.look(&state);
                 add(&mut document, self.cause(&state, now, &games, cause));
-                number
+                state.causes[index].claimed = true;
+                (number, index)
             };
             add(&mut document, rows.clone());
             let place = match slot {
@@ -1565,10 +1573,7 @@ impl Batch {
                 return;
             }
             self.start.recorded.store(true, Ordering::Release);
-            let mut causes = state.causes.iter_mut().filter(|cause| cause.slot == slot);
-            if let Some(cause) = causes.nth(number) {
-                cause.file = Some(name);
-            }
+            state.causes[index].file = Some(name);
         }
     }
 }

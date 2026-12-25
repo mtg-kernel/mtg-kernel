@@ -1278,6 +1278,74 @@ fn a_panic_outside_a_game_is_fatal_at_once() {
 
 // ---- Two threads at the same time --------------------------------------------------
 
+/// A thread of the scheduler has panicked outside the slots or could not start.
+/// It is about to write its file when another one fails as well. The same panic
+/// is the same cause, and only the first thread writes it down. A different one
+/// gets the next file. Neither is a fault, so the process ends with 76.
+#[test]
+fn every_cause_outside_the_slots_has_one_writer() {
+    type Fails = fn(&Arc<Batch>);
+    let panics: Fails = |batch| {
+        let _worker = Worker(Some(Arc::clone(batch)));
+        panic!("made up");
+    };
+    let does_not_start: Fails = |batch| {
+        COLLECTING.set(Some(Arc::clone(batch)));
+        worker_not_started(1, &std::io::Error::other("no thread left"));
+        drop(COLLECTING.take());
+    };
+    let [own, next] = ["fatal-37.json", "fatal-37.2.json"];
+    let panicked = "collector thread panicked";
+    let not_started = "could not start collector 1: no thread left";
+    for (first, second, files) in [
+        (panics, panics, vec![(own, panicked)]),
+        (
+            panics,
+            does_not_start,
+            vec![(own, panicked), (next, not_started)],
+        ),
+        (
+            does_not_start,
+            panics,
+            vec![(own, not_started), (next, panicked)],
+        ),
+    ] {
+        let table = &Table::new("m3-one-writer", 2);
+        let _still = table.begin(0, 1, 0.0).unwrap();
+        table.set_clock(590.0);
+        let (held, release) = hold_at(&table.supervision, Moment::Write(own));
+        std::thread::scope(|scope| {
+            let writes = scope.spawn(move || first(&table.batch));
+            held.recv_timeout(PATIENCE).unwrap();
+            let comes = scope.spawn(move || second(&table.batch));
+            // It ends, or it wants to write the same file.
+            let mut writers = 1;
+            wait_until("the second thread", || {
+                writers += held.try_iter().count();
+                writers > 1 || comes.is_finished()
+            });
+            assert_eq!(writers, 1, "{files:?}");
+            assert!(!table.has(own), "{files:?}");
+            drop(release);
+            // A panic of a thread is the case itself.
+            let _ = (writes.join(), comes.join());
+        });
+        assert_eq!(table.look(600.0), None, "{files:?}");
+        assert_eq!(table.look(620.0), Some(76), "{files:?}");
+        let last = table.file("final-37.json");
+        assert_eq!(last["faults"], json!([]), "{files:?}");
+        let causes = last["causes"].as_array().unwrap();
+        assert_eq!(causes.len(), files.len(), "{files:?}");
+        for (cause, (file, text)) in causes.iter().zip(&files) {
+            assert_eq!(cause["slot"], Value::Null, "{files:?}");
+            assert_eq!(cause["error"], *text, "{files:?}");
+            assert_eq!(cause["file"], *file, "{files:?}");
+            assert_in_full(cause, &table.file(file));
+        }
+        assert_eq!(fatal_files(&table.folder).len(), files.len(), "{files:?}");
+    }
+}
+
 /// Slot 0's game is over, and its publication failed. Its worker is about to
 /// write that down when slot 1 reaches its 600 s. The judge names the cause at
 /// once and waits for the file.
