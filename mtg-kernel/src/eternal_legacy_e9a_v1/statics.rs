@@ -268,7 +268,7 @@ pub(crate) fn moon_timestamp(state: &GameState, object: ObjectId) -> Option<u64>
 ///   a permanent that is there already. If it entered after Anger's arrival, they
 ///   are later than Anger.
 fn abilities_lost_after(state: &GameState, object: ObjectId, anger: ObjectId) -> bool {
-    let dress_down = crate::eternal_legacy_e7a_v1::removal_timestamp(state, object)
+    let dress_down = crate::continuous_characteristics_v1::dress_down_timestamp(state, object)
         .and_then(|latest| {
             let e7a = &state.eternal_v1.as_ref()?.e7a;
             e7a.dress_downs.iter().find(|(_, at)| *at == latest)

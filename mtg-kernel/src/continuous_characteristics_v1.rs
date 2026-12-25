@@ -44,6 +44,16 @@ pub(crate) fn removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64
     removal_timestamp_with(state, host, true, true)
 }
 
+/// Dress Down: "Creatures lose all abilities." The timestamp of the latest one that
+/// took the abilities of `host`.
+pub(crate) fn dress_down_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
+    if state.objects.try_get(host)?.v4.face_down_v1.is_some() {
+        dress_down_over_face_down(state, host)
+    } else {
+        crate::eternal_legacy_e7a_v1::removal_timestamp(state, host)
+    }
+}
+
 /// When a Dress Down took the abilities of the face-down permanent `host`. That is a
 /// 2/2 creature whatever its card is (708.2a), unless Swift Reconfiguration made it a
 /// Vehicle. So the answer never depends on the hidden card (#1506).
@@ -162,16 +172,7 @@ fn removal_timestamp_with(
             None
         })
         .chain(if cfg!(feature = "eternal-fixtures") && dress_down {
-            // Dress Down: "Creatures lose all abilities."
-            if state
-                .objects
-                .try_get(host)
-                .is_some_and(|live| live.v4.face_down_v1.is_some())
-            {
-                dress_down_over_face_down(state, host)
-            } else {
-                crate::eternal_legacy_e7a_v1::removal_timestamp(state, host)
-            }
+            dress_down_timestamp(state, host)
         } else {
             None
         })
