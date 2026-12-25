@@ -2047,6 +2047,41 @@ where
             });
         }
     }
+    // FlatV9's creature choices (issue 1606): the generic row with what the
+    // numbered option does, its answer as `number` or, after Source, the card
+    // Assimilation Aegis's option copies. Any other session's tensorizer
+    // admits neither, so it keeps refusing these menus.
+    if let (
+        true,
+        ActionSemanticV1::ChooseEffectOption {
+            source,
+            option_index,
+            ..
+        },
+    ) = (crate::flat_policy_v6::in_v9_scope_v1(), semantic)
+    {
+        use crate::flat_policy_v6::CreatureChoiceRowV1;
+        if let Some(choice) =
+            crate::flat_policy_v6::creature_choice_v1(&session.state, source, *option_index)
+                .map_err(|()| FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)?
+        {
+            let mut core = flat_action_core_and_refs_mode_v1(
+                semantic,
+                expected_actor,
+                ref_start,
+                session.is_cube_v1(),
+                &mut emit_ref,
+            )?;
+            match choice {
+                CreatureChoiceRowV1::Answer(answer) => core.number = i32::from(answer),
+                CreatureChoiceRowV1::CopyOf(card) => {
+                    emit_ref(FlatActionRefRoleV1::Card, 0, 0, &card)?;
+                    core.ref_len += 1;
+                }
+            }
+            return Ok(core);
+        }
+    }
     if let (true, ActionSemanticV1::ChooseLegendPermanent { actor, keep, .. }) = (
         session.is_cube_v1() && crate::flat_policy_v6::in_v9_scope_v1(),
         semantic,
@@ -2179,13 +2214,28 @@ where
         }
         return Ok(core);
     }
-    flat_action_core_and_refs_mode_v1(
+    let mut core = flat_action_core_and_refs_mode_v1(
         semantic,
         expected_actor,
         ref_start,
         session.is_cube_v1(),
         emit_ref,
-    )
+    )?;
+    // FlatV9 (issue 1606): `number` is the X already chosen for a loyalty
+    // ability's -X, on every row that chooses or finishes its targets. Any
+    // other session's tensorizer admits no number there, so it keeps
+    // refusing an X above zero.
+    if crate::flat_policy_v6::in_v9_scope_v1()
+        && matches!(
+            semantic,
+            ActionSemanticV1::ChooseTarget { .. } | ActionSemanticV1::FinishTargetSelection { .. }
+        )
+    {
+        if let Some(x) = crate::flat_policy_v6::activation_loyalty_x_v1(&session.state) {
+            core.number = i32::from(x);
+        }
+    }
+    Ok(core)
 }
 
 fn flat_stack_action_object_ordinal_v1(

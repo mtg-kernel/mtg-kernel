@@ -127,6 +127,11 @@ const CHOSEN_CREATURE_COST_NAME_V3: &str = "ChooseCreatureOrRevealCreature";
 /// (Force of Will, Subtlety, Fury). Admitted only for a CubeV1 session.
 const EXILE_FROM_HAND_COST_KIND_CUBE_V1: u8 = 14;
 const EXILE_FROM_HAND_COST_NAME_CUBE_V1: &str = "ExileFromHandV1";
+/// `rl_session::flat_cost_kind_v1(CostKind::ExileCraftMaterial)`: a craft
+/// ability's exiled material (Spring-Loaded Sawblades). Admitted only in the
+/// FlatV9 scope (issue 1606).
+const EXILE_CRAFT_MATERIAL_COST_KIND_V9: u8 = 13;
+const EXILE_CRAFT_MATERIAL_COST_NAME_V9: &str = "ExileCraftMaterial";
 
 /// The action rows a tensor contract admits beyond the frozen V1 table.
 /// Every flag only admits rows the narrower contract refuses; it never
@@ -146,8 +151,10 @@ pub(crate) struct ActionRowsV3 {
     pub(crate) cube_v1: bool,
     /// A CubeV1 decision encoded in the FlatV9 action-coverage scope
     /// (`FlatScoringExtensionsV4::cube_flat_action_v9`, design v8 B2): the
-    /// legend keep-one row (B11) and the stack-item target row (B18). Every
-    /// other contract keeps refusing them.
+    /// legend keep-one row (B11), the stack-item target row (B18), and the
+    /// rows of issue 1606: a craft material, the optional cost "return a
+    /// permanent", a loyalty ability's X on its target rows, and a creature
+    /// choice's answer. Every other contract keeps refusing them.
     pub(crate) cube_v9: bool,
 }
 
@@ -164,6 +171,10 @@ impl ActionRowsV3 {
     };
 }
 const OPTIONAL_COST_CHOICES_V1: [&str; 3] = ["Decline", "Discard", "SacrificeLand"];
+/// `rl_session::flat_optional_cost_choice_v1(OptionalCostChoice::ReturnPermanent)`
+/// (Glint Hawk). Admitted only in the FlatV9 scope (issue 1606).
+const RETURN_PERMANENT_CHOICE_V9: u8 = 4;
+const RETURN_PERMANENT_CHOICE_NAME_V9: &str = "ReturnPermanent";
 const PHASE_NAMES_V2: [&str; 12] = [
     "untap",
     "upkeep",
@@ -7817,6 +7828,29 @@ fn encode_action_with_scratch_contract_v3<'a>(
     )
 }
 
+/// FlatV9 (issue 1606): admits a row's `number` as a value its choice
+/// already has, named `name` in the semantic hash: the X chosen for a
+/// loyalty ability's -X on its target rows, or a creature choice's answer.
+/// Zero reads like the ordinary row. Every other contract leaves the expected
+/// number at zero and so refuses any other.
+fn admit_choice_number_v9(
+    action: &FlatScorerActionCoreV1,
+    rows: ActionRowsV3,
+    name: &str,
+    expected: &mut FlatScorerActionCoreV1,
+    semantic: &mut Map<String, Value>,
+) -> Result<(), NativeFlatTensorErrorV1> {
+    if !rows.cube_v9 || action.number == 0 {
+        return Ok(());
+    }
+    if u8::try_from(action.number).is_err() {
+        return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+    }
+    expected.number = action.number;
+    semantic.insert(name.to_owned(), Value::from(action.number));
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 fn encode_action_with_reference_scratch_contract_v3<'a>(
     decision: FlatScoringDecisionViewV1<'a>,
@@ -8071,6 +8105,7 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             if action.remaining == 0 {
                 return Err(NativeFlatTensorErrorV1::InvalidActionRange);
             }
+            admit_choice_number_v9(action, rows, "loyalty_x", &mut expected, &mut semantic)?;
             expected.remaining = action.remaining;
             expected.target_kind = action.target_kind;
             expected.target_player = action.target_player;
@@ -8089,7 +8124,8 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
                 || !((1..=11).contains(&action.cost_kind)
                     || rows.chosen_creature_cost
                         && action.cost_kind == CHOSEN_CREATURE_COST_KIND_V3
-                    || rows.cube_v1 && action.cost_kind == EXILE_FROM_HAND_COST_KIND_CUBE_V1)
+                    || rows.cube_v1 && action.cost_kind == EXILE_FROM_HAND_COST_KIND_CUBE_V1
+                    || rows.cube_v9 && action.cost_kind == EXILE_CRAFT_MATERIAL_COST_KIND_V9)
             {
                 return Err(NativeFlatTensorErrorV1::InvalidActionRange);
             }
@@ -8110,6 +8146,9 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
                     } else if rows.cube_v1 && action.cost_kind == EXILE_FROM_HAND_COST_KIND_CUBE_V1
                     {
                         EXILE_FROM_HAND_COST_NAME_CUBE_V1.to_owned()
+                    } else if rows.cube_v9 && action.cost_kind == EXILE_CRAFT_MATERIAL_COST_KIND_V9
+                    {
+                        EXILE_CRAFT_MATERIAL_COST_NAME_V9.to_owned()
                     } else {
                         one_based_name(action.cost_kind, &COST_KINDS_V1)?.to_owned()
                     },
@@ -8157,7 +8196,9 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
         // FlatV9 copy entry's option step (C/R addendum v3 B39): the Source
         // reference, then one Card reference to the copied donor, whose
         // canonical form is `copy_of`, so the option's meaning (Painter's
-        // color or Mox Diamond's discard) reaches the model.
+        // color or Mox Diamond's discard) reaches the model. Assimilation
+        // Aegis's options (issue 1606) name the card each would copy the
+        // same way.
         FlatScorerActionKindV1::ChooseEffectOption
             if rows.cube_v9
                 && resolved.len() == 2
@@ -8182,6 +8223,8 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             if action.option_count < minimum_options || action.option_index >= action.option_count {
                 return Err(NativeFlatTensorErrorV1::InvalidActionRange);
             }
+            // FlatV9 (issue 1606): a creature choice's answer.
+            admit_choice_number_v9(action, rows, "answer", &mut expected, &mut semantic)?;
             expected.option_index = action.option_index;
             expected.option_count = action.option_count;
             let source = require_only_ref(resolved, ROLE_SOURCE_V1)?;
@@ -8218,6 +8261,9 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
         }
         FlatScorerActionKindV1::FinishEffectSelection
         | FlatScorerActionKindV1::FinishTargetSelection => {
+            if action.kind == FlatScorerActionKindV1::FinishTargetSelection {
+                admit_choice_number_v9(action, rows, "loyalty_x", &mut expected, &mut semantic)?;
+            }
             expected.selected_count = action.selected_count;
             let source = require_only_ref(resolved, ROLE_SOURCE_V1)?;
             semantic.insert("source".to_owned(), canonical_card_ref_v1(source)?);
@@ -8315,18 +8361,15 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             );
         }
         FlatScorerActionKindV1::ChooseOptionalCostWhich => {
-            if !(1..=3).contains(&action.optional_cost_choice) {
-                return Err(NativeFlatTensorErrorV1::InvalidActionRange);
-            }
+            let choice =
+                if rows.cube_v9 && action.optional_cost_choice == RETURN_PERMANENT_CHOICE_V9 {
+                    RETURN_PERMANENT_CHOICE_NAME_V9
+                } else {
+                    one_based_name(action.optional_cost_choice, &OPTIONAL_COST_CHOICES_V1)?
+                };
             expected.optional_cost_choice = action.optional_cost_choice;
             require_no_refs(resolved)?;
-            semantic.insert(
-                "choice".to_owned(),
-                Value::String(
-                    one_based_name(action.optional_cost_choice, &OPTIONAL_COST_CHOICES_V1)?
-                        .to_owned(),
-                ),
-            );
+            semantic.insert("choice".to_owned(), Value::String(choice.to_owned()));
         }
         FlatScorerActionKindV1::ChooseSpellCopyRetarget => {
             validate_only_flag(action.flags, FLAT_ACTION_FLAG_CHANGE_TARGET_V1)?;
@@ -9010,10 +9053,11 @@ fn explicit_action_features_contract_v3(
     };
     if rows.chosen_creature_cost && action.cost_kind == CHOSEN_CREATURE_COST_KIND_V3
         || rows.cube_v1 && action.cost_kind == EXILE_FROM_HAND_COST_KIND_CUBE_V1
+        || rows.cube_v9 && action.cost_kind == EXILE_CRAFT_MATERIAL_COST_KIND_V9
     {
         // Preserve the eleven frozen categorical slots. These exact
         // successor-only categories have an all-zero vector and their
-        // distinct full type strings in the semantic hash; neither is ever
+        // distinct full type strings in the semantic hash; none is ever
         // aliased to a historical cost.
     } else {
         if cost_kind >= COST_KINDS_V1.len() {
@@ -9026,10 +9070,15 @@ fn explicit_action_features_contract_v3(
     } else {
         usize::from(action.optional_cost_choice - 1)
     };
-    if choice >= OPTIONAL_COST_CHOICES_V1.len() {
-        return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+    if rows.cube_v9 && action.optional_cost_choice == RETURN_PERMANENT_CHOICE_V9 {
+        // FlatV9: the three frozen slots stay zero and the semantic hash
+        // names the choice, as for the successor-only costs above.
+    } else {
+        if choice >= OPTIONAL_COST_CHOICES_V1.len() {
+            return Err(NativeFlatTensorErrorV1::InvalidActionRange);
+        }
+        out[96 + choice] = 1.0;
     }
-    out[96 + choice] = 1.0;
     Ok(out)
 }
 

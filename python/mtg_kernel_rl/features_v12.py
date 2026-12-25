@@ -11,7 +11,10 @@ The frozen features_v11.py (FlatV8) encoder supplies every tensor of a
   ``creature_upgrade`` and ``characteristics.effective_identity``; each exile
   play permission's ``without_mana_cost``, and an
   ``until_holders_next_end_step`` expiry reads ``end_of_turn``; and
-  ``projection.engine_context.planeswalkers``. Under an extra-turn schedule
+  ``projection.engine_context.planeswalkers``. Four more came with issue
+  1606: each public card's oil counters, a ``characteristics.legend_rules``
+  that only says toxic 1, a pending activation's ``loyalty_x`` and a pending
+  creature choice's ``creature_options``. Under an extra-turn schedule
   ``projection.turn`` becomes its occurrence and goads expiring at 0 expire
   at it, since turn-keyed fields hold the occurrence. The Rust
   encoder clears the same fields of its typed observation
@@ -136,7 +139,9 @@ ACTION_COVERAGE_CONTRACT = {
                 "stack[].targets stack_item entries, after validation",
                 "object_relations exiled_by entries equal to an exported departed hideaway link",
                 "pending_spell_copy.inherited_target controller, under the live-controller conditions",
-                "known_face_down_cards, as the native per-seat grant, extended across each incarnation"],
+                "known_face_down_cards, as the native per-seat grant, extended across each incarnation",
+                "engine_context.pending_activation.loyalty_x, which the target rows carry",
+                "engine_context.pending_effect.choice.creature_options, which the option rows carry"],
     "extension": {"ward_life_payments": ["pending", "queued"],
                   "interposed_effect_choice": ["issuer", "source", "option_count", "evidence"],
                   "departed_hideaway_links": ["object", "exiled_by"],
@@ -144,16 +149,24 @@ ACTION_COVERAGE_CONTRACT = {
                                         "option_count", "donor", "meaning", "colors", "cards"]},
     "validator": "features_v7.py validators with the enumerated exceptions (a)-(k) of B26 and ruling B-F; "
                  "(k): a pending effect may stand beside pending triggers",
+    "validator_addition": "(l): the optional cost to return a permanent is asked at once, beside the decline alone; "
+                          "its source is a permanent's ability, not a spell on the stack, and neither the discard "
+                          "nor the land sacrifice is payable",
     "refused": "a menu with activate_replaced_mana_ability_v1, the row of a land tap whose mana another card "
                "replaces, in both forms: one black mana (Contamination), or one colorless mana in place of two "
                "or more (Damping Sphere). The whole menu is refused",
+    "refused_observations": "public values without a column, among them a net counter and characteristics.legend_rules "
+                            "that say more than toxic 1 (a color grant of Skrelv, Defector Mite; the protection from "
+                            "Werewolves of Katilda, Dawnhart Prime)",
     "families": {
         "I": "interposed menus keep their generic rows, proven by the marker and its issuer evidence",
         "L": "choose_legend_permanent rows and member edges, members in public battlefield order",
         "S": "choose_target with target kind 3, StackTarget edges, captured-identity rows, rule H",
         "W": "life Ward subroles 38 and 39 with the typed successor's layout and order",
         "P": "attack target, damage range, exile-from-hand cost, single option, Doomsday selection, "
-             "forced menace inclusions, staged trigger order, pending-trigger history records and face-down grants",
+             "forced menace inclusions, staged trigger order, pending-trigger history records and face-down "
+             "grants; the X of a loyalty ability's -X, the craft material cost, the optional cost to return a "
+             "permanent, and creature choices",
         "C": "a physical Phyrexian Metamorph's noncast copy and option menus, bound to the checkpoint's "
              "choice; option rows carry the copied donor",
         "R1": "a departed hideaway link dropped on the exact exported pair",
@@ -218,6 +231,20 @@ ACTION_COVERAGE_ENCODING = {
                                 "remaining; every cost column zero; canonical cost_kind ExileFromHandV1",
     "copy_option_row": "choose_effect_option; Source then one Card reference to the copied donor; canonical "
                        "copy_of",
+    "loyalty_x_row": "choose_target and finish_target_selection of a loyalty ability with a cost of -X: number is "
+                     "the X already chosen; canonical loyalty_x when it is above 0",
+    "craft_material_cost_row": "choose_cost_target; Source then Candidate, a permanent the actor controls or a card "
+                               "in the actor's own graveyard; remaining; every cost column zero; canonical "
+                               "cost_kind ExileCraftMaterial",
+    "return_permanent_row": "choose_optional_cost_which after the decline; no reference; every choice column zero; "
+                            "canonical choice ReturnPermanent",
+    "creature_choice_row": "choose_effect_option; number is what the option answers, canonical answer when it is "
+                           "above 0: 0 declines or stops; Tranquil Frillback, how often {G} is paid; Zoraline, "
+                           "Cosmos Caller, 1 pays {W}{B} and 2 life; Glissa Sunslayer, the kind of the removed "
+                           "counter, counted from 1 in the order plus1_plus1, minus1_minus1, minus0_minus1, stun, "
+                           "lore, oil, lifelink, time, finality, charge, net, loyalty. Assimilation Aegis: number "
+                           "0, Source then one Card reference to the exiled card the option copies; canonical "
+                           "copy_of",
     "copy_entry_library": "a Tinker entrant the chooser does not know is its one-card decision-local library",
 }
 
@@ -235,6 +262,8 @@ def feature_contract_fingerprint() -> str:
                     "projection.turn_schedule",
                     "card.counters.charge", "card.creature_upgrade",
                     "card.characteristics.effective_identity",
+                    "card.counters.oil, read only through effective power and toughness",
+                    "card.characteristics.legend_rules that only say toxic 1, which keyword_toxic carries",
                     "exile_play_permission.without_mana_cost",
                     "exile_play_permission.expiry until_holders_next_end_step",
                     "engine_context.planeswalkers", "engine_context.pending_activation.granted_ability",
@@ -411,6 +440,8 @@ def sanitize_observation(observation: dict[str, Any],
     engine.pop("pending_legend_rule", None)
     if engine.get("pending_activation") is not None:
         engine["pending_activation"].pop("granted_ability", None)
+        # Carried by the rows (_row_facts), as are the creature options.
+        engine["pending_activation"].pop("loyalty_x", None)
         # The activation's chosen object costs (rl.rs
         # PendingActivationSemanticV2, e.g. the creatures tapped to Crew), an
         # empty list omitted. No native FlatV9 tensor reads them
@@ -423,6 +454,8 @@ def sanitize_observation(observation: dict[str, Any],
             for index, ref in enumerate(chosen):
                 _validate_card_ref(ref, ("observation", "projection", "engine_context", "pending_activation",
                                          "object_cost_chosen", str(index)))
+    if engine.get("pending_effect") is not None and engine["pending_effect"]["choice"] is not None:
+        engine["pending_effect"]["choice"].pop("creature_options", None)
     for item in projection["stack"]:
         item.pop("granted_ability", None)
         # Encoded by V12's own StackTarget edges after validation (design v8
@@ -435,8 +468,11 @@ def sanitize_observation(observation: dict[str, Any],
     for cards in _public_lists(observation):
         for card in cards:
             card["counters"].pop("charge", None)
+            card["counters"].pop("oil", None)
             card.pop("creature_upgrade", None)
             card["characteristics"].pop("effective_identity", None)
+            if card["characteristics"].get("legend_rules") == TOXIC_KEYWORD_ONLY:
+                del card["characteristics"]["legend_rules"]
     for permission in projection["exile_play_permissions"]:
         permission.pop("without_mana_cost", None)
         if permission["expiry"] == {"expiry_kind": "until_holders_next_end_step"}:
@@ -798,7 +834,8 @@ def _encode_unstaged_nodes(observation: dict[str, Any], legal_actions: list[dict
 #   new rows;
 # - L: legend keep-one rows and member edges (B10-B13);
 # - W: life-payment Ward edges, subroles 38 and 39 (B8, B9);
-# - P: Rust's existing rows the frozen reference lacks (B29-B33);
+# - P: Rust's existing rows the frozen reference lacks (B29-B33), and the
+#   rows of issue 1606, which every earlier contract refuses;
 # - every decision: the producer's PendingTrigger{p} history records (B6,
 #   B22), as features_v13.py encodes them.
 #
@@ -810,6 +847,16 @@ ATTACK_TARGET_ACTION_KIND = "choose_attack_target"
 DAMAGE_RANGE_ACTION_KIND = "choose_combat_damage_range"
 LAND_TYPE_MANA_ACTION_KIND = "activate_land_type_mana_v1"
 EXILE_FROM_HAND_COST_KIND = "ExileFromHandV1"
+EXILE_CRAFT_MATERIAL_COST_KIND = "ExileCraftMaterial"
+RETURN_PERMANENT_CHOICE = "ReturnPermanent"
+# ``legend_rules`` of a permanent that only has the keyword toxic 1. Each of
+# Skrelv's grants also names a color.
+TOXIC_KEYWORD_ONLY = {"toxic": 1, "hexproof_color_mask": 0, "cant_be_blocked_by_color_mask": 0,
+                      "protection_from_werewolves": False}
+# Rust's ``CounterKindV1::ALL``. The kinds that only its build with the
+# December 2026 fixtures adds have no name here, so they are refused.
+COUNTER_KINDS = ("PlusOne", "MinusOne", "MinusToughness", "Stun", "Lore", "Oil", "Lifelink", "Time", "Finality",
+                 "Charge", "Net", "Loyalty")
 SUBROLE_WARD_LIFE_PENDING = 38
 SUBROLE_WARD_LIFE_QUEUED = 39
 SUBROLE_LEGEND_MEMBER = 41
@@ -844,6 +891,8 @@ class _AdmissionV12:
     copy_entry: dict[str, Any] | None = None
     """(j) C/R addendum v3 B39: the copy-entry marker of a checkpoint Rust
     admits (B38)."""
+    return_permanent: bool = False
+    """(l) Issue 1606: the menu of an optional cost to return a permanent."""
 
 
 def _relative(seat: str, actor: str) -> str:
@@ -1577,10 +1626,12 @@ def _action_columns(semantic: dict[str, Any], actor: str) -> list[float]:
     # Successor-only cost kinds keep an all-zero vector and their full name
     # in the hash (native_flat_tensorizer_v2.rs, the frozen cost slots).
     features += ([0.0] * len(frozen_v4.COST_ONE_HOT_KINDS_V7)
-                 if cost_kind in ("ChooseCreatureOrRevealCreature", EXILE_FROM_HAND_COST_KIND)
+                 if cost_kind in ("ChooseCreatureOrRevealCreature", EXILE_FROM_HAND_COST_KIND,
+                                  EXILE_CRAFT_MATERIAL_COST_KIND)
                  else frozen_v4._one_hot(cost_kind, frozen_v4.COST_ONE_HOT_KINDS_V7))
-    features += frozen_v4._one_hot(semantic.get("choice", frozen_v4.OPTIONAL_COST_CHOICES[0]),
-                                   frozen_v4.OPTIONAL_COST_CHOICES)
+    choice = semantic.get("choice", frozen_v4.OPTIONAL_COST_CHOICES[0])
+    features += ([0.0] * len(frozen_v4.OPTIONAL_COST_CHOICES) if choice == RETURN_PERMANENT_CHOICE
+                 else frozen_v4._one_hot(choice, frozen_v4.OPTIONAL_COST_CHOICES))
     return features
 
 
@@ -1669,15 +1720,16 @@ def _land_type_mana_row(action: dict[str, Any], actor: str,
     return _hashed_row(_action_columns(pseudo, actor), canonical), [row], [token], [registry.resolve(source)]
 
 
-def _exile_from_hand_row(action: dict[str, Any], actor: str,
-                         registry: Any) -> tuple[list[float], list[list[float]], list[int], list[int]]:
-    """Rust's Cube pitch-cost row (B30): the frozen cost slots all zero and
-    the full cost name in the hash."""
+def _named_cost_row(action: dict[str, Any], actor: str,
+                    registry: Any) -> tuple[list[float], list[list[float]], list[int], list[int]]:
+    """Rust's Cube pitch-cost row (B30) and its craft material row (issue
+    1606): the frozen cost slots all zero and the full cost name in the
+    hash."""
     semantic = action["semantic"]
     canonical = {"action_kind": "choose_cost_target", "actor": "self",
                  "source": _canonical_card(semantic["source"], actor),
                  "candidate": _canonical_card(semantic["candidate"], actor),
-                 "remaining": semantic["remaining"], "cost_kind": EXILE_FROM_HAND_COST_KIND}
+                 "remaining": semantic["remaining"], "cost_kind": semantic["cost_kind"]}
     rows, tokens, nodes = [], [], []
     for role in ("source", "candidate"):
         row, token = frozen_v4._action_ref_row(role, 0, semantic[role], actor, 0)
@@ -1687,17 +1739,97 @@ def _exile_from_hand_row(action: dict[str, Any], actor: str,
     return _hashed_row(_action_columns(semantic, actor), canonical), rows, tokens, nodes
 
 
-def _unclassified_v7_row(action: dict[str, Any], actor: str,
-                         registry: Any) -> tuple[list[float], list[list[float]], list[int], list[int]]:
+def _return_permanent_row(action: dict[str, Any],
+                          actor: str) -> tuple[list[float], list[list[float]], list[int], list[int]]:
+    """(l), issue 1606: the frozen choice slots all zero and the choice's name
+    in the hash."""
+    semantic = action["semantic"]
+    canonical = {"action_kind": "choose_optional_cost_which", "actor": "self", "choice": RETURN_PERMANENT_CHOICE}
+    return _hashed_row(_action_columns(semantic, actor), canonical), [], [], []
+
+
+def _creature_answer(option: Any) -> int:
+    """The engine's answer behind one option of a creature choice
+    (``standard_creature_choices_v1.rs``, ``options`` and
+    ``public_option``)."""
+    if option in ("Decline", "PayWhiteBlackAndTwoLife"):
+        return int(option != "Decline")
+    if isinstance(option, dict) and len(option) == 1:
+        (kind, value), = option.items()
+        if kind == "PayGreen" and type(value) is int and 1 <= value <= frozen_v4.U8:
+            return value
+        if kind == "RemoveCounter" and value in COUNTER_KINDS:
+            return COUNTER_KINDS.index(value) + 1
+    raise FeatureSchemaError("unknown creature choice option")
+
+
+def _exiled_copies(raw: dict[str, Any], options: list[Any]) -> list[dict[str, Any]]:
+    """The card each option of Assimilation Aegis's choice copies. The options
+    name the cards the Aegis exiled in exile order (``standard_cards_v1.rs``,
+    ``aegis_choice_candidates``), so they must be exactly those among its
+    exiled cards that carry one of the names."""
+    projection = raw["projection"]
+    source = frozen_v4._stable_key(projection["engine_context"]["pending_effect"]["source"])
+    exiled = {frozen_v4._stable_key(relation["object"]) for relation in projection["object_relations"]
+              if relation["relation_kind"] == "exiled_by" and frozen_v4._stable_key(relation["exiled_by"]) == source}
+    wanted = [option["CopyExiledCreature"]["card_def"] for option in options]
+    cards = [card["stable"] for card in projection["exile"]
+             if frozen_v4._stable_key(card["stable"]) in exiled and card["stable"]["card_db_id"] in wanted]
+    if [card["card_db_id"] for card in cards] != wanted:
+        raise FeatureSchemaError("each option to copy an exiled creature names one card its source exiled")
+    return cards
+
+
+def _row_facts(raw: dict[str, Any], actions: list[dict[str, Any]],
+               admission: _AdmissionV12) -> list[tuple[str, Any] | None]:
+    """Issue 1606: what a row says beyond its frozen action, as its canonical
+    name and the value. ``loyalty_x``: the X already chosen for the loyalty
+    ability whose targets the row chooses or finishes. ``answer`` or
+    ``copy_of``: what a creature choice's option does. A number 0 reads like
+    the ordinary row (``native_flat_tensorizer_v2.rs``,
+    ``admit_choice_number_v9``)."""
+    engine = raw["projection"]["engine_context"]
+    pending, effect = engine["pending_activation"], engine["pending_effect"]
+    x = None if pending is None else pending.get("loyalty_x")
+    if x is not None and (type(x) is not int or not 0 <= x <= frozen_v4.U8):
+        raise FeatureSchemaError("pending_activation.loyalty_x must be a u8")
+    choice = None if effect is None else effect["choice"]
+    options = None if choice is None else choice.get("creature_options")
+    if options is None or admission.marker is not None:
+        # An interposed menu belongs to its own source, not to the suspended
+        # effect.
+        return [("loyalty_x", x) if x and action["semantic"]["action_kind"] in _TRIGGER_TARGET_KINDS else None
+                for action in actions]
+    if not isinstance(options, list) or len(options) != len(actions):
+        raise FeatureSchemaError("creature_options must say what each option of the menu does")
+    if all(isinstance(option, dict) and set(option) == {"CopyExiledCreature"} for option in options):
+        return [("copy_of", card) for card in _exiled_copies(raw, options)]
+    answers = [_creature_answer(option) for option in options]
+    return [("answer", answer) if answer else None for answer in answers]
+
+
+def _unclassified_v7_row(action: dict[str, Any], actor: str, registry: Any, fact: tuple[str, Any] | None = None,
+                         ) -> tuple[list[float], list[list[float]], list[int], list[int]]:
     """features_v7.py's row for an action its classification refuses only for
-    a range V12 admits (a single-option choice, B30)."""
+    a range V12 admits (a single-option choice, B30), or for one with a
+    ``fact`` of ``_row_facts``: a number stands in the ``number`` column, a
+    card follows the row's own references."""
     semantic = action["semantic"]
     canonical = frozen_v4._canonical_model_value(action, frozen_v4.LEGAL_ACTION_SPEC, ("legal_action",),
                                                  frozen_v4._CanonicalContext(actor))
+    references = frozen_v4._action_card_refs(semantic, registry)
+    if fact is not None:
+        name, value = fact
+        if isinstance(value, dict):
+            references.append(("card", 0, value, 0, registry.resolve(value)))
+            canonical["semantic"][name] = _canonical_card(value, actor)
+        else:
+            semantic = {**semantic, "number": value}
+            canonical["semantic"][name] = value
     features = _action_columns(semantic, actor) + frozen_v4._digest_features(
         "legal-action", canonical, frozen_v4.ACTION_HASH_DIM)
     rows, tokens, nodes = [], [], []
-    for role, order_index, ref, associated_order, node in frozen_v4._action_card_refs(semantic, registry):
+    for role, order_index, ref, associated_order, node in references:
         row, token = frozen_v4._action_ref_row(role, order_index, ref, actor, associated_order)
         rows.append(row)
         tokens.append(token)
@@ -1724,6 +1856,10 @@ def _row_kind(action: dict[str, Any]) -> str:
         return "land_type_mana"
     if kind == "choose_cost_target" and semantic.get("cost_kind") == EXILE_FROM_HAND_COST_KIND:
         return "exile_from_hand"
+    if kind == "choose_cost_target" and semantic.get("cost_kind") == EXILE_CRAFT_MATERIAL_COST_KIND:
+        return "craft_material"
+    if kind == "choose_optional_cost_which" and semantic.get("choice") == RETURN_PERMANENT_CHOICE:
+        return "return_permanent"
     if kind == "choose_effect_option" and semantic.get("option_count") == 1:
         return "single_option"
     return "v7"
@@ -1776,15 +1912,23 @@ def _classify_action_v12(action: dict[str, Any], row_kind: str, actor: str) -> N
         _validate_card_ref(semantic["source"], path + ("source",))
         if semantic["source"]["controller"] != actor or semantic["source"]["zone"] != "Battlefield":
             raise FeatureSchemaError("a land-type mana source must be on the actor's battlefield")
-    elif row_kind == "exile_from_hand":
+    elif row_kind in ("exile_from_hand", "craft_material"):
         if (set(semantic) != {"action_kind", "actor", "source", "candidate", "cost_kind", "remaining"}
                 or semantic["actor"] not in frozen_v4.SEATS
                 or type(semantic["remaining"]) is not int or not 1 <= semantic["remaining"] <= 255):
-            raise FeatureSchemaError("an exile-from-hand cost requires actor, source, candidate and remaining")
+            raise FeatureSchemaError(f"an {semantic['cost_kind']} cost requires actor, source, candidate and remaining")
         _validate_card_ref(semantic["source"], path + ("source",))
-        _validate_card_ref(semantic["candidate"], path + ("candidate",))
-        if semantic["candidate"]["zone"] != "Hand" or semantic["candidate"]["owner"] != semantic["actor"]:
-            raise FeatureSchemaError("an exile-from-hand cost candidate is a card in the actor's own hand")
+        candidate = semantic["candidate"]
+        _validate_card_ref(candidate, path + ("candidate",))
+        if row_kind == "exile_from_hand":
+            if candidate["zone"] != "Hand" or candidate["owner"] != semantic["actor"]:
+                raise FeatureSchemaError("an exile-from-hand cost candidate is a card in the actor's own hand")
+        elif not (candidate["zone"] == "Battlefield" and candidate["controller"] == semantic["actor"]
+                  or candidate["zone"] == "Graveyard" and candidate["owner"] == semantic["actor"]):
+            raise FeatureSchemaError("a craft material is the actor's permanent or a card in their own graveyard")
+    elif row_kind == "return_permanent":
+        if set(semantic) != {"action_kind", "actor", "choice"} or semantic["actor"] not in frozen_v4.SEATS:
+            raise FeatureSchemaError("a cost to return a permanent requires actor and choice")
     elif row_kind == "stack_target":
         if (set(semantic) != {"action_kind", "actor", "source", "remaining", "target"}
                 or semantic["actor"] not in frozen_v4.SEATS
@@ -1855,6 +1999,8 @@ def _validate_decision_contract_v12(observation: dict[str, Any], actions: list[d
                 _validate_stack_item_target(target, stack, ("legal_action", "semantic", "target"), None)
                 if "stack_index" not in target:
                     raise FeatureSchemaError("a stack-item target row names a live entry")
+    if "return_permanent" in kinds and not admission.return_permanent:
+        raise FeatureSchemaError("a cost to return a permanent is offered beside the decline alone")
     frozen_v4._validate_spell_copy_legal_actions(observation, actions)
     if admission.copy_entry is not None:
         # (j) B39: the copy-entry binding replaces the pending-effect menu
@@ -1972,6 +2118,15 @@ def _first_trigger_target_menu(observation: dict[str, Any], actions: list[dict[s
                and action["semantic"].get("source") == source for action in actions)
 
 
+def _return_permanent_menu(actions: Any) -> bool:
+    """(l): the decline, then the return (``rl.rs``,
+    ``legal_action_candidates_v1``)."""
+    return (isinstance(actions, list)
+            and all(isinstance(action, dict) and isinstance(action.get("semantic"), dict) for action in actions)
+            and [(action["semantic"].get("action_kind"), action["semantic"].get("choice")) for action in actions]
+            == [("choose_optional_cost_which", choice) for choice in ("Decline", RETURN_PERMANENT_CHOICE)])
+
+
 def _admission(raw: dict[str, Any], extension: dict[str, Any], actions: list[dict[str, Any]], *,
                extends_face_down_grants: bool) -> _AdmissionV12:
     engine = raw["projection"]["engine_context"]
@@ -1997,7 +2152,7 @@ def _admission(raw: dict[str, Any], extension: dict[str, Any], actions: list[dic
     )
     return _AdmissionV12(marker=marker, copy_entry=copy_entry, legend=legend, legend_current=current or 0, stack_targets=stack_targets,
                          trigger_targets=legend is None and _first_trigger_target_menu(raw, actions),
-                         search_tie=search_tie)
+                         search_tie=search_tie, return_permanent=_return_permanent_menu(actions))
 
 
 # -- The in-game encoder ---------------------------------------------------------
@@ -2140,9 +2295,12 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
         if 0 not in trigger_nodes:
             raise FeatureSchemaError("a frozen trigger source's target menu requires its PendingTrigger{0} record")
         rows_registry = _FrozenSourceRegistry(registry, hidden[0], trigger_nodes[0])
+    facts = _row_facts(raw, actions, admission)
     for index, (action, row_kind) in enumerate(zip(actions, kinds)):
         if row_kind == "v7":
-            row, refs, tokens, nodes = frozen_v4._action_features(action, actor, rows_registry)
+            row, refs, tokens, nodes = (
+                frozen_v4._action_features(action, actor, rows_registry) if facts[index] is None
+                else _unclassified_v7_row(action, actor, rows_registry, facts[index]))
             # Slot 7: a pending-effect row's Source reference names the
             # record's node.
             if (pending_record in rule_h.moved and action["semantic"]["action_kind"] in _EFFECT_ACTION_KINDS
@@ -2158,8 +2316,10 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
             row, refs, tokens, nodes = _damage_range_row(action, actor, registry)
         elif row_kind == "land_type_mana":
             row, refs, tokens, nodes = _land_type_mana_row(action, actor, registry)
-        elif row_kind == "exile_from_hand":
-            row, refs, tokens, nodes = _exile_from_hand_row(action, actor, registry)
+        elif row_kind in ("exile_from_hand", "craft_material"):
+            row, refs, tokens, nodes = _named_cost_row(action, actor, registry)
+        elif row_kind == "return_permanent":
+            row, refs, tokens, nodes = _return_permanent_row(action, actor)
         elif row_kind == "copy_option":
             row, refs, tokens, nodes = _copy_option_row(action, actor, registry,
                                                         admission.copy_entry["donor"])
@@ -3022,7 +3182,8 @@ def _validate_engine_context_v12(
     admission: _AdmissionV12,
 ) -> None:
     """V7's ``_validate_engine_context`` with the B26 exceptions (a) and (b),
-    and (k), a pending effect beside waiting pending triggers."""
+    (k), a pending effect beside waiting pending triggers, and (l), the
+    optional cost to return a permanent (issue 1606)."""
     pending_keys = (
         "pending_cast",
         "pending_activation",
@@ -3103,6 +3264,15 @@ def _validate_engine_context_v12(
         pending = engine[key]
         if pending is None:
             continue
+        if admission.return_permanent and key == "pending_optional_cost":
+            # (l) An entered permanent's trigger asks (Glint Hawk), so the
+            # source is no spell on the stack and no spell waits to finish.
+            frozen_v4._require_ref(pending["source"], f"{key}.source")
+            if (pending["discard_cards"] or pending["sacrifice_lands"] or pending["discard_payable"]
+                    or pending["sacrifice_payable"] or pending["spell_resume_source"] is not None
+                    or pending["spell_resume_zone"] is not None):
+                raise FeatureSchemaError("a cost to return a permanent stands alone and holds back no spell")
+            continue
         source = frozen_v4._require_ref_zone(pending["source"], f"{key}.source", ("Stack",))
         frozen_v4._require_ref_controller(source, pending["player"], f"{key}.source")
         source_present = pending["spell_resume_source"] is not None
@@ -3113,7 +3283,10 @@ def _validate_engine_context_v12(
             spell_resume_source = frozen_v4._require_ref_zone(pending["spell_resume_source"], f"{key}.spell_resume_source", ("Stack",))
             frozen_v4._require_ref_controller(spell_resume_source, pending["player"], f"{key}.spell_resume_source")
     optional = engine["pending_optional_cost"]
-    if optional is not None and not (optional["discard_payable"] or optional["sacrifice_payable"]):
+    if admission.return_permanent:
+        if optional is None:
+            raise FeatureSchemaError("a cost to return a permanent requires its pending_optional_cost")
+    elif optional is not None and not (optional["discard_payable"] or optional["sacrifice_payable"]):
         raise FeatureSchemaError("pending_optional_cost must have at least one payable branch")
     optional_sacrifice = engine["pending_optional_cost_sacrifice"]
     if optional_sacrifice is not None and len(optional_sacrifice["chosen"]) >= optional_sacrifice["remaining"]:
@@ -3181,7 +3354,7 @@ def _validate_engine_context_v12(
 
 def _validate_engine_surface_tuple_v12(projection: dict[str, Any], engine: dict[str, Any], surface: dict[str, Any], actor: str,
                                       admission: _AdmissionV12) -> None:
-    """V7's ``_validate_engine_surface_tuple`` with the B26 exceptions (a) and (b) and ruling B-F."""
+    """V7's ``_validate_engine_surface_tuple`` with the B26 exceptions (a) and (b), ruling B-F and (l)."""
     engine_stage = engine["current_stage"]
     surface_stage = surface["current_stage"]
     if surface_stage == "priority":
@@ -3205,6 +3378,11 @@ def _validate_engine_surface_tuple_v12(projection: dict[str, Any], engine: dict[
             return
         if engine_stage == "pending_optional_cost_sacrifice":
             frozen_v4._require_actor(actor, engine["pending_optional_cost_sacrifice"]["player"], engine_stage)
+            return
+        if engine_stage == "pending_optional_cost" and admission.return_permanent:
+            # (l) Rust asks this cost in one step, without the use and which
+            # surface stages.
+            frozen_v4._require_actor(actor, engine["pending_optional_cost"]["player"], engine_stage)
             return
         if engine_stage == "pending_triggers":
             if admission.legend is not None:

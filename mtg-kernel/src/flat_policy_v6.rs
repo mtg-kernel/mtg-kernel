@@ -35,6 +35,7 @@ use std::cell::Cell;
 
 mod additions_v1;
 mod copy_entry_choice_v1;
+mod former_refusals_v1;
 mod granted_abilities_v1;
 mod hideaway_v1;
 mod inherited_target_v1;
@@ -49,6 +50,9 @@ pub(crate) use additions_v1::{FlatV9EdgeV1, FlatV9WardLifePaymentsV1};
 pub(crate) use copy_entry_choice_v1::{
     copy_entry_admitted_v1, copy_entry_authority_v1, copy_entry_binds_v1, copy_entry_donor_v1,
     CopyEntryChoiceV1,
+};
+pub(crate) use former_refusals_v1::{
+    activation_loyalty_x_v1, creature_choice_v1, CreatureChoiceRowV1,
 };
 pub(crate) use interposed_v1::{interposed_source_v1, InterposedEffectChoiceV1};
 pub(crate) use legend_v1::{
@@ -296,8 +300,11 @@ fn observation_json_with_v7_history_v1(
 /// - `projection.creatures_attacked_this_turn`, `projection.poison_counters`,
 ///   `projection.ninja_emblems`, `projection.restricted_mana`, `projection.public_shroud` and
 ///   `projection.turn_schedule` become absent;
-/// - every public card's charge counters become zero, and its
-///   `creature_upgrade` and `characteristics.effective_identity` absent;
+/// - every public card's charge and oil counters become zero, and its
+///   `creature_upgrade` and `characteristics.effective_identity` absent, as
+///   does a `characteristics.legend_rules` that only says toxic 1;
+/// - the pending activation's `loyalty_x` and a pending creature choice's
+///   `creature_options` become absent;
 /// - every exile play permission loses `without_mana_cost`, and an
 ///   `UntilHoldersNextEndStep` expiry reads `EndOfTurn` (FlatV9's columns
 ///   carry the true values);
@@ -350,6 +357,7 @@ pub(crate) fn sanitize_observation_v1(observation: &mut ObservationV6) {
     projection.public_shroud = None;
     projection.turn_schedule = None;
     granted_abilities_v1::clear_inherited_fields(observation);
+    former_refusals_v1::clear_v1(observation);
     let projection = &mut observation.projection;
     let surface = &mut projection.surface;
     for card in surface
@@ -362,6 +370,7 @@ pub(crate) fn sanitize_observation_v1(observation: &mut ObservationV6) {
         card.counters.charge = 0;
         card.creature_upgrade = None;
         card.characteristics.effective_identity = None;
+        former_refusals_v1::clear_card_v1(card);
     }
     for permission in &mut surface.exile_play_permissions {
         permission.without_mana_cost.0 = false;

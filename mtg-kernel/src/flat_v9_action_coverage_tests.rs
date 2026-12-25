@@ -2890,10 +2890,10 @@ fn flat_v9_b21_substitutes_staged_triggers_and_departed_targets() {
     }
 }
 
-/// Every family P case by label.
+/// Every family P case by label, the former refusals of issue 1606 last.
 fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
     let [pile, mixed] = doomsday_v1(actor);
-    vec![
+    let mut sessions = vec![
         (label_v1("p-attack-target", actor), attack_target_v1(actor)),
         (label_v1("p-damage-range", actor), damage_range_v1(actor)),
         (
@@ -2922,7 +2922,13 @@ fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
             label_v1("p-staged-granted-manifest-source", actor),
             cr::staged_granted_manifest_source_v1(actor),
         ),
-    ]
+    ];
+    sessions.extend(
+        former_refusals::former_refusal_runs_v1(actor)
+            .into_iter()
+            .map(|(name, run)| (label_v1(name, actor), run.session)),
+    );
+    sessions
 }
 
 /// Whether a family P case is an S decision: a stack entry targets a
@@ -3165,6 +3171,7 @@ fn coverage_cases_v1() {
         }
         checked.extend(runs);
         checked.extend(cr_runs);
+        refused.extend(former_refusals::refused_neighbor_exports_v1(actor));
     }
     // The export is written first, so a failure below still leaves the
     // Python reference its cases.
@@ -8612,6 +8619,10 @@ fn flat_v9_coverage_s_sacrificed_fetchland_source() {
 
 #[path = "flat_v9_action_coverage_cr_tests.rs"]
 mod cr;
+
+// Issue 1606: six kinds of values FlatV9 refused before its contract froze.
+#[path = "flat_v9_former_refusals_tests.rs"]
+mod former_refusals;
 
 #[path = "flat_v9_hand_knowledge_tests.rs"]
 mod hand_knowledge;

@@ -4,10 +4,11 @@ V12 owns a copy of features_v7.py's ``_validate_extensions_v7``,
 ``_validate_engine_context``, ``_validate_engine_surface_tuple`` and
 ``_validate_observation_semantics`` that differs only by the enumerated
 exceptions (a)-(f), ruling B-F, the C/R addendum v3's (g)-(j) (B44), each
-active only on the decisions that name it, and (k), a pending effect beside
-waiting pending triggers (mtg-kernel/mtg-kernel#1111). On every observation
-without one of them, both must accept, or both must refuse with the same
-error text: the existing parity cases (when their exports are set, the C/R
+active only on the decisions that name it, (k), a pending effect beside
+waiting pending triggers (mtg-kernel/mtg-kernel#1111), and (l), the optional
+cost to return a permanent (issue 1606), active only on its own menu. On
+every observation without one of them, both must accept, or both must refuse
+with the same error text: the existing parity cases (when their exports are set, the C/R
 addendum's fixtures among the coverage cases), the synthetic fixtures, and a
 mutation corpus of each.
 """
@@ -63,10 +64,10 @@ def exception_free(base: dict) -> bool:
     pending triggers (k), no PendingTrigger record (f), no
     Hand- or Library-zone triggered or nonspell record (d, e), no
     card-selection library (c), and no unmodified inherited copy target equal
-    to a historical record's source (h). (a), (b), B-F, (g) and (j) need a
-    marker, a legend rule, a trigger target menu, B43's rewrite or a
-    copy-entry marker, none of which the default admission has; (i) is left
-    out of the base (``relaxed_base``).
+    to a historical record's source (h). (a), (b), B-F, (g), (j) and (l) need
+    a marker, a legend rule, a trigger target menu, B43's rewrite, a
+    copy-entry marker or the menu that returns a permanent, none of which the
+    default admission has; (i) is left out of the base (``relaxed_base``).
     """
     copied = base["projection"]["engine_context"]["pending_spell_copy"]
     if (copied is not None and copied["inherited_target"]["target_kind"] == "object"
