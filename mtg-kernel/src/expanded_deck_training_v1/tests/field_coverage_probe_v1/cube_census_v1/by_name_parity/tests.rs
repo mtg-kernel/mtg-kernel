@@ -6,14 +6,19 @@ use crate::card_def::card_id_by_name;
 use crate::cube_draft_v1::{
     derive_seed, play_strict_dealt_game_tallied_v2, uniform_index, GameCaps, GameEnd, SeedStream,
 };
-use crate::limited_session_v1::LIMITED_PUBLIC_SHROUD_SCHEMA_V1;
+use crate::limited_session_v1::{
+    LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1, LIMITED_PUBLIC_SHROUD_SCHEMA_V1,
+};
+use crate::policy_surface_v5::PolicySurfaceV5;
 use crate::rl::{
+    policy_legal_action_candidates_canonical_effects_v1, policy_observation_extensions_cube_v1,
     ActionSemanticV1 as Action,
     PlayerSeatV1::{P0, P1},
     TargetRefV1,
     ZoneIndependentStepV1::Upkeep,
 };
 use crate::rl_session::CubeDealtResetV2;
+use std::io::Write as _;
 
 const SEED: u64 = 1342;
 /// Cards that show a hand or bring a card back to one, and a card that reads
@@ -27,6 +32,92 @@ const HANDS: &[(&str, usize)] = &[
     ("Nantuko Shade", 4),
     ("Recurring Nightmare", 4),
 ];
+/// Lands of which a player often has two that are the same legend.
+const LEGENDS: &[(&str, usize)] = &[("Karakas", 4), ("Tolarian Academy", 4), ("Plains", 32)];
+/// Decks for the net: legends, searches, a Ward paid with life, copies, a
+/// creature that makes others attack, menace, and choices as a card enters.
+const NET: [&[(&str, usize)]; 5] = [
+    &[
+        ("Sedgemoor Witch", 4),
+        ("Phantasmal Image", 4),
+        ("Vampiric Tutor", 4),
+        ("Brainstorm", 4),
+        ("Dark Ritual", 4),
+        ("Reanimate", 2),
+        ("Polluted Delta", 4),
+        ("Underground Sea", 4),
+        ("Karakas", 2),
+        ("Otawara, Soaring City", 2),
+        ("Swamp", 4),
+        ("Island", 2),
+    ],
+    &[
+        ("Lightning Bolt", 4),
+        ("Chain Lightning", 4),
+        ("Swords to Plowshares", 4),
+        ("Ragavan, Nimble Pilferer", 4),
+        ("Goblin Rabblemaster", 4),
+        ("Adeline, Resplendent Cathar", 2),
+        ("Arid Mesa", 4),
+        ("Plateau", 4),
+        ("Karakas", 4),
+        ("Mountain", 3),
+        ("Plains", 3),
+    ],
+    &[
+        ("Phyrexian Metamorph", 4),
+        ("Emry, Lurker of the Loch", 4),
+        ("Tishana's Tidebinder", 4),
+        ("Manifold Key", 4),
+        ("Painter's Servant", 2),
+        ("Mox Diamond", 2),
+        ("Tinker", 2),
+        ("Tolarian Academy", 4),
+        ("Flooded Strand", 4),
+        ("Island", 10),
+    ],
+    &[
+        ("Green Sun's Zenith", 4),
+        ("Natural Order", 4),
+        ("Questing Beast", 4),
+        ("Endurance", 4),
+        ("Generous Ent", 4),
+        ("Llanowar Elves", 2),
+        ("Gaea's Cradle", 4),
+        ("Windswept Heath", 4),
+        ("Misty Rainforest", 2),
+        ("Boseiju, Who Endures", 2),
+        ("Forest", 6),
+    ],
+    &[
+        ("Show and Tell", 4),
+        ("Griselbrand", 4),
+        ("Sneak Attack", 2),
+        ("Phyrexian Metamorph", 2),
+        ("Demonic Tutor", 4),
+        ("Lightning Bolt", 4),
+        ("Sedgemoor Witch", 2),
+        ("Shelldock Isle", 4),
+        ("Scalding Tarn", 4),
+        ("Volcanic Island", 4),
+        ("Underground Sea", 2),
+        ("Karakas", 4),
+    ],
+];
+const GUIDE: &str = "Guide of Souls";
+const INFESTATION: &str = "Pest Infestation";
+const EXPLOSIVES: &str = "Engineered Explosives";
+const PEST: &str = "Pest Token";
+/// Two Guides see four Pests enter at once, twice. Then the Explosives destroy
+/// all eight Pests at once.
+const PESTS: &[(&str, usize)] = &[
+    (GUIDE, 4),
+    (INFESTATION, 4),
+    (EXPLOSIVES, 4),
+    ("Plains", 14),
+    ("Forest", 14),
+];
+const ISLANDS: &[(&str, usize)] = &[("Island", 40)];
 const RECALL: &str = "Ancestral Recall";
 const FANATIC: &str = "Metamorphosis Fanatic";
 const DELTA: &str = "Polluted Delta";
@@ -82,6 +173,16 @@ fn open_on_client_matches(game: &Game) -> Result<Pair, Stop> {
     let server = LimitedJsonlServerV1::new_for_cube_dealt_v2();
     let request = game.request(LIMITED_PUBLIC_SHROUD_SCHEMA_V1);
     Pair::open_on(server, &request, game.episode())
+}
+
+/// The census's own server, with a limit of decisions for either side.
+fn open_with_limits(game: &Game, [census, trainer]: [u64; 2]) -> Result<Pair, Stop> {
+    let mut request = game.request(LIMITED_LONDON_HANDOFF_SCHEMA_V1);
+    request["max_policy_steps"] = json!(census);
+    let mut episode = game.episode();
+    episode["max_policy_steps"] = json!(trainer);
+    let server = LimitedJsonlServerV1::new_for_dealt_census_v3();
+    Pair::open_on(server, &request, episode)
 }
 
 #[test]
@@ -256,6 +357,381 @@ fn issue1342_by_name_library_search_matches_for_either_starter() {
         assert_eq!(row["result"], "divergence", "{row}");
         assert_eq!(row["step"], json!(search.unwrap()));
         assert_eq!(row["field"], "legal_actions", "{row}");
+    }
+}
+
+/// The object numbers of a legend menu's permanents, in its order.
+fn legends(decision: &RlSessionDecisionV1) -> Option<Vec<u32>> {
+    let rows = decision.legal_actions.iter();
+    rows.map(|row| match &row.semantic {
+        Action::ChooseLegendPermanent { keep, .. } => Some(keep.arena_id),
+        _ => None,
+    })
+    .collect()
+}
+
+/// Plays a land every turn, a legend first. Which legend stays is random.
+fn legend_picks(seed: u64) -> impl FnMut(&Pair, &RlSessionDecisionV1) -> Option<usize> {
+    let mut random = panel_picks(seed);
+    let plains = id("Plains");
+    move |pair, decision| {
+        if legends(decision).is_some() {
+            return random(pair, decision);
+        }
+        Some(scripted(decision, |row| match row {
+            Action::ChooseLondonMulligan {
+                mulligan: false, ..
+            } => Some(0),
+            Action::PlayLand { source, .. } if source.card_db_id != plains => Some(1),
+            Action::PlayLand { .. } => Some(2),
+            Action::Pass { .. } => Some(3),
+            _ => Some(4),
+        }))
+    }
+}
+
+/// A legend menu follows the battlefield. The interface's older modes follow
+/// the object numbers: they part from the trainer at the first menu on which
+/// the two orders differ, and in nothing but the order.
+#[test]
+fn issue1342_by_name_legend_menus_match_and_older_modes_keep_their_order() {
+    let mut by_place = [0; 2];
+    for index in 0..2 {
+        let game = game(index, SEED + index as u64, [LEGENDS; 2]);
+        let mut picks = legend_picks(game.seed);
+        let mut first = None;
+        let row = play(&game, Pair::open(&game), |pair, decision| {
+            if legends(decision).is_some_and(|keeps| !keeps.is_sorted()) {
+                by_place[usize::from(decision.acting_player == P1)] += 1;
+                first = first.or(Some(decision.step));
+            }
+            picks(pair, decision)
+        });
+        assert_eq!(row["result"], "match", "{row}");
+        assert_eq!(row["renamed_trigger_rows"], 0);
+        let first = first.expect("every legend menu follows the numbers");
+
+        for (server, schema) in [
+            (
+                LimitedJsonlServerV1::new_with_canonical_effect_rows_v1(),
+                LIMITED_CANONICAL_EFFECT_ROWS_SCHEMA_V1,
+            ),
+            (
+                LimitedJsonlServerV1::new_with_london_handoff_v1(),
+                LIMITED_LONDON_HANDOFF_SCHEMA_V1,
+            ),
+        ] {
+            let mut episode = game.episode();
+            let options = episode.as_object_mut().unwrap();
+            options.remove("hand_knowledge_by_name_v2").unwrap();
+            let pair = Pair::open_on(server, &game.request(schema), episode);
+            let row = play(&game, pair, legend_picks(game.seed));
+            assert_eq!(row["result"], "divergence", "{schema}: {row}");
+            assert_eq!(row["step"], json!(first), "{schema}: {row}");
+            assert_eq!(row["field"], "legal_actions", "{schema}: {row}");
+            assert_eq!(row["same_multiset"], true, "{schema}: {row}");
+        }
+    }
+    assert!(by_place.iter().all(|&menus| menus > 0), "{by_place:?}");
+}
+
+/// The kind of the live menu if the older hand rule would list it otherwise.
+fn other_order(pair: &Pair) -> Option<&'static str> {
+    let (origin, stored) = pair.trainer.current_origin_and_candidates_v9()?;
+    let legend = matches!(stored[0].semantic, Action::ChooseLegendPermanent { .. });
+    let effect = stored.iter().any(|row| {
+        matches!(
+            row.semantic,
+            Action::ChooseEffectOption { .. }
+                | Action::ChooseEffectTarget { .. }
+                | Action::FinishEffectSelection { .. }
+        )
+    });
+    if !legend && !effect {
+        return None;
+    }
+    let mut state = pair.census_state().clone();
+    state.hand_knowledge_by_name_v2 = false;
+    // Only a combat scan's answers depend on the surface.
+    let surface = PolicySurfaceV5::new_for_session();
+    let older =
+        policy_legal_action_candidates_canonical_effects_v1(origin, &surface, &state).unwrap();
+    let older = older.iter().map(|row| &row.record.semantic);
+    if older.eq(stored.iter().map(|row| &row.semantic)) {
+        return None;
+    }
+    let actor = origin.actor(&state).unwrap();
+    Some(if legend {
+        "legend"
+    } else if policy_observation_extensions_cube_v1(&state, actor).is_err() {
+        "effect under a Ward paid with life"
+    } else {
+        "search between equal cards"
+    })
+}
+
+/// Eight random games of the deck `first` against each deck, with either
+/// starter. A position that the trainer can't describe ends its game.
+fn net(first: usize) {
+    let mut seen: BTreeMap<&str, [u64; 2]> = BTreeMap::new();
+    let (mut refused, mut failed) = (Vec::new(), Vec::new());
+    let (mut decisions, mut renamed) = (0, 0);
+    let games = 8 * NET.len();
+    for number in 0..games {
+        let decks = [NET[first], NET[number % NET.len()]];
+        let seed = SEED + (games * first + number) as u64;
+        let game = game(number / NET.len(), seed, decks);
+        let mut random = panel_picks(game.seed);
+        let pair = open_with_limits(&game, [1_500; 2]);
+        let mut row = play(&game, pair, |pair, decision| {
+            let rows = &decision.legal_actions;
+            let forced = rows.len() == 1
+                && matches!(
+                    rows[0].semantic,
+                    Action::ChooseAttackerInclusion { .. } | Action::ChooseBlockerInclusion { .. }
+                );
+            let kinds = [other_order(pair), forced.then_some("one combat answer")];
+            for kind in kinds.into_iter().flatten() {
+                seen.entry(kind).or_default()[usize::from(decision.acting_player == P1)] += 1;
+            }
+            random(pair, decision)
+        });
+        decisions += row["decisions_compared"].as_u64().unwrap();
+        renamed += row["renamed_trigger_rows"].as_u64().unwrap();
+        row.as_object_mut().unwrap().remove("paths");
+        row["against"] = json!(number % NET.len());
+        let error = row["error"].as_str().unwrap_or_default();
+        if error.starts_with("the trainer's view is refused") {
+            refused.push(row);
+        } else if row["result"] != "match" {
+            failed.push(row);
+        }
+    }
+    let summary = json!({
+        "deck": first,
+        "games": games,
+        "decisions": decisions,
+        "renamed_trigger_rows": renamed,
+        "failed": failed,
+        "refused": refused,
+        "in another order by player": seen,
+    });
+    // Past the capture, so that a passing run shows it too.
+    let _ = writeln!(std::io::stderr(), "by-name net: {summary}");
+    assert!(failed.is_empty(), "{summary}");
+    assert!(refused.len() * 10 <= games, "{summary}");
+}
+
+#[test]
+fn issue1342_by_name_net_witches_match() {
+    net(0);
+}
+
+#[test]
+fn issue1342_by_name_net_burn_matches() {
+    net(1);
+}
+
+#[test]
+fn issue1342_by_name_net_artifacts_match() {
+    net(2);
+}
+
+#[test]
+fn issue1342_by_name_net_green_matches() {
+    net(3);
+}
+
+#[test]
+fn issue1342_by_name_net_giants_match() {
+    net(4);
+}
+
+/// A game in which the player `seat` puts eight triggers in order one by one:
+/// twice those of two Guides, which stay, and at last those of eight Pests,
+/// which are gone.
+fn pest_game(seat: usize) -> Game {
+    let mut decks = [ISLANDS; 2];
+    decks[seat] = PESTS;
+    let mut game = game(seat, 0, decks);
+    let [guide, infestation, explosives, plains, forest] =
+        [GUIDE, INFESTATION, EXPLOSIVES, "Plains", "Forest"].map(id);
+    game.seed = seed_with(&game, |dealt| {
+        let first = &dealt[seat][..14];
+        let count = |card: u16| first.iter().filter(|&&other| other == card).count();
+        let lands = [count(plains), count(forest)];
+        count(guide) >= 2
+            && count(infestation) >= 2
+            && count(explosives) >= 1
+            && lands.iter().all(|&lands| lands >= 3)
+            && lands[0] + lands[1] >= 8
+    });
+    game
+}
+
+/// The plays of `pest_game`. The other player only plays lands.
+fn pest_picks(seat: usize) -> impl FnMut(&Pair, &RlSessionDecisionV1) -> Option<usize> {
+    let [guide, infestation, explosives, pest] = [GUIDE, INFESTATION, EXPLOSIVES, PEST].map(id);
+    let basics = ["Plains", "Forest"].map(id);
+    move |pair, decision| {
+        let state = pair.census_state();
+        let field = state.players[seat].battlefield.iter();
+        let field: Vec<_> = field.map(|&card| state.objects.get(card)).collect();
+        let mine = |card: u16| {
+            field
+                .iter()
+                .filter(|object| object.card_def == card)
+                .count()
+        };
+        let open = field.iter().filter(|object| !object.tapped);
+        let open = open
+            .filter(|object| basics.contains(&object.card_def))
+            .count();
+        let (guides, pests) = (mine(guide), mine(pest));
+        Some(scripted(decision, |row| match row {
+            Action::ChooseLondonMulligan {
+                mulligan: false, ..
+            }
+            | Action::ChooseAttackerInclusion { include: false, .. }
+            | Action::FinishTargetSelection { .. } => Some(0),
+            // As many Plains as Forests.
+            Action::PlayLand { source, .. } => Some(1 + mine(source.card_db_id)),
+            Action::CastSpell { source, .. } => {
+                let now = if source.card_db_id == guide {
+                    guides < 2
+                } else if source.card_db_id == infestation {
+                    guides == 2 && pests < 8 && open >= 5
+                } else {
+                    pests == 8
+                };
+                now.then_some(50)
+            }
+            Action::ActivateAbility { source, .. } if source.card_db_id == explosives => {
+                (pests == 8).then_some(50)
+            }
+            // X is 2 for the Infestation and 0 for the Explosives.
+            Action::ChooseEffectOption {
+                source,
+                option_index,
+                ..
+            } => {
+                let x = if source.card_db_id == infestation {
+                    2
+                } else {
+                    0
+                };
+                (*option_index == x).then_some(50)
+            }
+            // The last trigger first.
+            Action::ChooseTriggerOrderNext { trigger_index, .. } => Some(100 - trigger_index),
+            Action::Pass { .. } => Some(200),
+            _ => Some(201),
+        }))
+    }
+}
+
+/// For a trigger order that is asked one by one: how many of its rows are
+/// triggers of a Pest.
+fn pest_triggers(decision: &RlSessionDecisionV1) -> Option<usize> {
+    let pest = id(PEST);
+    let rows = decision.legal_actions.iter();
+    let sources: Option<Vec<_>> = rows
+        .map(|row| match &row.semantic {
+            Action::ChooseTriggerOrderNext { source, .. } => Some(source.card_db_id),
+            _ => None,
+        })
+        .collect();
+    Some(sources?.into_iter().filter(|&card| card == pest).count())
+}
+
+#[test]
+fn issue1342_by_name_vanished_trigger_sources_match_after_renaming() {
+    for seat in [0, 1] {
+        let game = pest_game(seat);
+        let mut picks = pest_picks(seat);
+        let (mut stayed, mut vanished) = (0, 0);
+        let row = play(&game, Pair::open(&game), |pair, decision| {
+            if let Some(gone) = pest_triggers(decision) {
+                assert_eq!(decision.acting_player, [P0, P1][seat]);
+                vanished += gone;
+                stayed += decision.legal_actions.len() - gone;
+            } else if vanished > 0 {
+                return None;
+            }
+            picks(pair, decision)
+        });
+        assert_eq!(row["result"], "prefix", "{row}");
+        // Eight rows, then seven, and so on. The Guides' orders come twice.
+        assert_eq!((stayed, vanished), (72, 36));
+        assert_eq!(row["renamed_trigger_rows"], json!(vanished));
+    }
+}
+
+/// The new names can't hide a fault in such an order.
+#[test]
+fn issue1342_by_name_check_sees_each_change_of_a_trigger_order() {
+    for seat in [0, 1] {
+        let game = pest_game(seat);
+        let mut pair = Pair::open(&game).map_err(|(_, text)| text).unwrap();
+        let mut picks = pest_picks(seat);
+        for vanished in [false, true] {
+            let row = play_on(&game, &mut pair, |pair, decision| {
+                let here = pest_triggers(decision).is_some_and(|gone| (gone > 0) == vanished);
+                if here {
+                    None
+                } else {
+                    picks(pair, decision)
+                }
+            });
+            assert_eq!(row["result"], "prefix", "{row}");
+            // Compares the live decision and stops there.
+            let look = |pair: &mut Pair| play_on(&game, pair, |_, _| None);
+            let fails = |pair: &mut Pair, field: &str| {
+                let row = look(pair);
+                assert_eq!(row["result"], "divergence", "{row}");
+                assert_eq!(row["field"], field, "{row}");
+                assert_eq!(row["decisions_compared"], 0);
+            };
+
+            // Two rows change places in the census's answer.
+            let reply = pair.reply.clone();
+            let LimitedReplyBodyV1::Decision { decision } = &mut pair.reply.body else {
+                panic!("no live decision");
+            };
+            let rows = &mut decision.legal_actions;
+            let [first, second] = [0, 1].map(|row: usize| rows[row].semantic.clone());
+            rows[0] = make_legal_action_v5(0, second, None).unwrap();
+            rows[1] = make_legal_action_v5(1, first, None).unwrap();
+            fails(&mut pair, "trigger_order");
+            pair.reply = reply;
+
+            // The same in the trainer's stored rows, and only their actions.
+            let trainer = pair.trainer.clone();
+            pair.trainer.alter_current_v9(|_, rows| rows.swap(0, 1));
+            fails(&mut pair, "trigger_order");
+            pair.trainer = trainer.clone();
+            pair.trainer.alter_current_v9(|_, rows| {
+                let first = rows[0].policy_action.clone();
+                rows[0].policy_action = std::mem::replace(&mut rows[1].policy_action, first);
+            });
+            fails(&mut pair, "trigger_order");
+            pair.trainer = trainer.clone();
+
+            // Another stored name: a fault if the player sees the source.
+            pair.trainer.alter_current_v9(|_, rows| {
+                let Action::ChooseTriggerOrderNext { source, .. } = &mut rows[0].semantic else {
+                    panic!("not a trigger's row");
+                };
+                source.zone_change_count += 1;
+            });
+            if vanished {
+                assert_eq!(look(&mut pair)["result"], "prefix");
+            } else {
+                fails(&mut pair, "trigger_order");
+            }
+            pair.trainer = trainer;
+            assert_eq!(look(&mut pair)["result"], "prefix");
+        }
     }
 }
 
@@ -446,12 +922,7 @@ fn issue1342_by_name_check_sees_each_change_of_a_decision() {
 fn issue1342_by_name_check_sees_each_change_of_an_ending() {
     let game = game(1, SEED, [HANDS; 2]);
     let limited = |census: u64, trainer: u64| {
-        let mut request = game.request(LIMITED_LONDON_HANDOFF_SCHEMA_V1);
-        request["max_policy_steps"] = json!(census);
-        let mut episode = game.episode();
-        episode["max_policy_steps"] = json!(trainer);
-        let server = LimitedJsonlServerV1::new_for_dealt_census_v3();
-        let pair = Pair::open_on(server, &request, episode);
+        let pair = open_with_limits(&game, [census, trainer]);
         play(&game, pair, panel_picks(game.seed))
     };
     // A game that a limit ends on both sides is a match, with its ending. It
