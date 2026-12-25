@@ -2,7 +2,7 @@
 //! happened: a discard, a chosen name, a Class level, a cast. Most rows are of
 //! no use once the card is hidden again, and no export may tell the opponent
 //! which hidden card one of them means.
-use super::copied_permanent::{activate, cast, deal, reply, shown, BOTH};
+use super::copied_permanent::{activate, cast, deal, pass_turns, put, reply, settle, shown, BOTH};
 use super::life_payment::in_hand;
 use super::*;
 
@@ -11,6 +11,14 @@ const BOLT: &str = "Lightning Bolt";
 const RED: [(ManaColor, u8); 1] = [(ManaColor::R, 1)];
 const ONE: [(ManaColor, u8); 1] = [(ManaColor::C, 1)];
 const TWO: [(ManaColor, u8); 1] = [(ManaColor::C, 2)];
+const RING: &str = "Sol Ring";
+const ELVES: &str = "Llanowar Elves";
+const NURSE: &str = "Night Nurse, Healer of Heroes";
+const COPTER: &str = "Smuggler's Copter";
+const SAGA: &str = "Urza's Saga";
+const TALENT: &str = "Stormchaser's Talent";
+/// Version 1 has no rule for a row without names. Some games have several.
+const UNNAMED: &str = "an unregistered tuple holds an object and numbers under ";
 const DISCARD_DETAIL: &str =
     "an unregistered tuple holds an object and numbers under `resolution_effect_discards`";
 
@@ -48,7 +56,7 @@ fn all_in_hand(state: &GameState, player: PlayerId, name: &str) -> Vec<ObjectId>
 }
 
 /// Every export after version 1 works for both players and plays on like the
-/// original. Version 1 refuses with `detail`.
+/// original. Version 1 refuses, and its reason begins with `detail`.
 fn check_later_versions(
     state: &GameState,
     lists: &[Vec<u16>; 2],
@@ -57,12 +65,16 @@ fn check_later_versions(
     next: Next,
 ) {
     for viewer in BOTH {
-        assert_export_refused(
-            export_v1_default(&token_input(state, viewer, lists)),
-            RefusalCodeV1::R2,
-            detail,
-            &format!("{label}, v1, {viewer:?}"),
-        );
+        match export_v1_default(&token_input(state, viewer, lists)) {
+            Err(ExportErrorV1::Refused {
+                code: RefusalCodeV1::R2,
+                detail: found,
+            }) if found.starts_with(detail) => {}
+            other => {
+                let other = other.map(|out| out.sha256);
+                panic!("{label}, v1, {viewer:?}: {other:?}");
+            }
+        }
     }
     check_exports(state, lists, label, next, |mode, _| mode != "v1");
 }
@@ -254,6 +266,267 @@ fn same_for_the_opponent(games: [&GameState; 2], lists: &[Vec<u16>; 2], me: Play
         assert!(one == two, "{label}, {mode}: the opponent can tell");
         if mode != "v1" {
             assert!(one.is_ok(), "{label}, {mode}: {:?}", one.err());
+        }
+    }
+}
+
+/// How many rows the saved game holds in the list at `path`.
+fn rows_at(state: &GameState, path: &str) -> usize {
+    let saved = serde_json::to_value(state).unwrap();
+    let rows = saved.pointer(path).and_then(serde_json::Value::as_array);
+    rows.map_or(0, Vec::len)
+}
+
+/// Puts the `name` in the hand of `player` onto the battlefield.
+fn enter(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
+    let card = in_hand(state, player, name);
+    put(state, card, Zone::Battlefield);
+    settle(state, &[]);
+    card
+}
+
+/// `me` uses `card`, so that the game saves a row about it: they level up
+/// Stormchaser's Talent or crew Smuggler's Copter. Any other card is put into
+/// the graveyard, and Night Nurse returns it to the hand.
+fn use_card(state: &mut GameState, me: PlayerId, card: ObjectId) {
+    match shown(state, card) {
+        TALENT => {
+            let bolt = in_hand(state, me, BOLT);
+            put(state, bolt, Zone::Graveyard);
+            put(state, card, Zone::Battlefield);
+            settle(state, &[]);
+            let mana = [(ManaColor::U, 1), (ManaColor::C, 3)];
+            activate(state, me, card, &mana, &[bolt]);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Hand);
+        }
+        COPTER => {
+            let elves = enter(state, me, ELVES);
+            put(state, card, Zone::Battlefield);
+            settle(state, &[]);
+            activate(state, me, card, &[], &[elves]);
+            assert!(state.objects.get(elves).tapped);
+        }
+        _ => {
+            put(state, card, Zone::Graveyard);
+            let nurse = in_hand(state, me, NURSE);
+            put(state, nurse, Zone::Battlefield);
+            settle(state, &[card]);
+            assert_eq!(state.objects.get(card).zone, Zone::Hand);
+        }
+    }
+}
+
+/// The cards that [`use_card`] needs for `name`, and the lists that get a row.
+fn hand_and_lists(name: &'static str) -> (Vec<&'static str>, &'static [&'static str]) {
+    match name {
+        TALENT => (vec![name, BOLT], &["/standard_v1/class_levels"]),
+        COPTER => (
+            vec![name, ELVES],
+            &["/standard_v1/crewed_creatures", "/standard_v1/crew_members"],
+        ),
+        _ => (vec![name, NURSE], &["/eternal_v1/c6b/graveyard_entries"]),
+    }
+}
+
+/// Stormchaser's Talent at level 2, a crewed Smuggler's Copter, and a card that
+/// Night Nurse returned each leave a row with a card and numbers. Both players'
+/// exports work with the row, also once its card is back in the hand, where the
+/// opponent can't follow it.
+#[test]
+fn issue1732_a_level_a_crew_or_a_graveyard_entry_exports() {
+    for me in BOTH {
+        for name in [TALENT, COPTER, RING] {
+            let (mine, paths) = hand_and_lists(name);
+            let (mut state, lists) = deal(me, &mine, &[BOLT]);
+            let label = format!("{name}, {me:?}");
+            let card = in_hand(&state, me, name);
+            use_card(&mut state, me, card);
+            for path in paths {
+                assert_eq!(rows_at(&state, path), 1, "{label}, {path}");
+            }
+            check_later_versions(&state, &lists, &label, UNNAMED, Next::Priority);
+            check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(2));
+            if state.objects.get(card).zone != Zone::Hand {
+                put(&mut state, card, Zone::Hand);
+                settle(&mut state, &[]);
+                assert_eq!(rows_at(&state, paths[0]), 1, "{label}");
+                let label = format!("{label}, back in the hand");
+                check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(2));
+            }
+        }
+    }
+}
+
+/// `me` holds two equal cards, and the game has a row about one of them. Then
+/// one of the two is on the battlefield. The opponent can't tell which one, so
+/// their exports are the same.
+#[test]
+fn issue1732_a_row_does_not_tell_which_of_two_equal_cards_it_means() {
+    for me in BOTH {
+        for name in [TALENT, COPTER, RING] {
+            let (mut mine, paths) = hand_and_lists(name);
+            mine.push(name);
+            let lists = deal(me, &mine, &[BOLT]).1;
+            let label = format!("{name}, {me:?}");
+            let games = [0, 1].map(|second| {
+                let (mut state, _) = deal(me, &mine, &[BOLT]);
+                let equal = all_in_hand(&state, me, name);
+                assert_eq!(equal.len(), 2, "{label}");
+                use_card(&mut state, me, equal[0]);
+                if state.objects.get(equal[0]).zone != Zone::Hand {
+                    put(&mut state, equal[0], Zone::Hand);
+                    settle(&mut state, &[]);
+                }
+                put(&mut state, equal[second], Zone::Battlefield);
+                settle(&mut state, &[]);
+                assert_eq!(rows_at(&state, paths[0]), 1, "{label}");
+                state
+            });
+            same_for_the_opponent(games.each_ref(), &lists, me, &label);
+            for state in &games {
+                check_later_versions(state, &lists, &label, UNNAMED, Next::Turns(2));
+            }
+        }
+    }
+}
+
+/// `me` casts Lotus Petal from the graveyard with the retrace that Six gives
+/// it, and discards a land for that. The game keeps a row about the cast.
+#[test]
+fn issue1732_a_card_cast_with_the_retrace_of_six_exports() {
+    let path = "/eternal_v1/c6b/six_casts";
+    let mine = ["Six", "Lotus Petal", "Mox Ruby", "Forest"];
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &mine, &[BOLT]);
+        enter(&mut state, me, "Six");
+        let petal = in_hand(&state, me, "Lotus Petal");
+        put(&mut state, petal, Zone::Graveyard);
+        let land = in_hand(&state, me, "Forest");
+        act(&mut state, Action::CastSpell(petal)).unwrap();
+        loop {
+            let decision = advance_until_decision(&mut state);
+            match &decision {
+                Decision::CastSpellOrPass { .. } => break,
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    assert!(candidates.contains(&land), "{candidates:?}");
+                    act(&mut state, Action::ChooseCostTarget(land)).unwrap();
+                }
+                other => panic!("{other:?}"),
+            }
+        }
+        let label = format!("{me:?}, the Petal waits");
+        assert_eq!(state.objects.get(petal).zone, Zone::Stack);
+        assert_eq!(state.objects.get(land).zone, Zone::Graveyard);
+        assert_eq!(rows_at(&state, path), 1, "{label}");
+        // The opponent keeps a response, so that no pass is forced.
+        let mut waiting = state.clone();
+        float(&mut waiting, me.opponent(), &RED);
+        check_later_versions(&waiting, &lists, &label, UNNAMED, Next::Settle);
+        resolve(&mut state, &[]);
+        assert_eq!(state.objects.get(petal).zone, Zone::Battlefield);
+        let label = format!("{me:?}, the Petal is there");
+        check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(2));
+        put(&mut state, petal, Zone::Hand);
+        settle(&mut state, &[]);
+        let mox = in_hand(&state, me, "Mox Ruby");
+        cast(&mut state, me, mox, &[], &[]);
+        assert_eq!(rows_at(&state, path), 1, "{label}");
+        let label = format!("{me:?}, the Petal is back in the hand");
+        check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(2));
+    }
+}
+
+/// Reflection of Kiki-Jiki makes a hasty copy of Llanowar Elves and has to
+/// sacrifice it at the end step. A row about the token stays for the rest of
+/// the game. In every export the token goes at the same time.
+#[test]
+fn issue1732_the_token_of_reflection_of_kiki_jiki_exports() {
+    let fable = "Fable of the Mirror-Breaker";
+    let paths = [
+        "/standard_v1/hasty_copies",
+        "/standard_v1/end_step_sacrifices",
+    ];
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[fable, ELVES], &[BOLT]);
+        let elves = enter(&mut state, me, ELVES);
+        let fable = enter(&mut state, me, fable);
+        propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+        pass_turns(&mut state, 2, &[]);
+        activate(&mut state, me, fable, &ONE, &[elves]);
+        let all_elves = |state: &GameState| {
+            let cards = state.players[me.index()].battlefield.iter();
+            cards.filter(|&&id| shown(state, id) == ELVES).count()
+        };
+        assert_eq!(all_elves(&state), 2);
+        let label = format!("{me:?}, the token is there");
+        assert_eq!(paths.map(|path| rows_at(&state, path)), [1, 1], "{label}");
+        check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(1));
+        pass_turns(&mut state, 1, &[]);
+        assert_eq!(all_elves(&state), 1);
+        let label = format!("{me:?}, the token is gone");
+        assert_eq!(rows_at(&state, paths[0]), 1, "{label}");
+        check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(2));
+    }
+}
+
+/// The chapters of the grants of Urza's Saga in `state`, with their timestamps.
+fn saga_grants(state: &GameState) -> Vec<(u8, u64)> {
+    let saved = state.eternal_v1.as_ref().unwrap();
+    let grants = saved.vintage.saga_grant_timestamps.0.iter();
+    grants.map(|&(_, chapter, at)| (chapter, at)).collect()
+}
+
+/// The game keeps when each chapter of Urza's Saga gave it an ability. Both
+/// players' exports keep the chapters and their order, and they work also once
+/// the Saga is back in the hand. There the opponent can't tell which of two
+/// equal Sagas the rows mean.
+#[test]
+fn issue1732_the_chapters_of_urzas_saga_export() {
+    let detail = "timestamp field `saga_grant_timestamps` has an unexpected shape";
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[SAGA, SAGA], &[BOLT]);
+        let equal = all_in_hand(&state, me, SAGA);
+        assert_eq!(equal.len(), 2);
+        act(&mut state, Action::PlayLand(equal[0])).unwrap();
+        settle(&mut state, &[]);
+        for chapters in 1..=2 {
+            let label = format!("{me:?}, chapter {chapters}");
+            let grants = saga_grants(&state);
+            assert!(grants.iter().map(|row| row.0).eq(1..=chapters), "{label}");
+            for &(mode, export) in &EXPORT_MODES[1..] {
+                for viewer in BOTH {
+                    let at = format!("{label}, {mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let kept = saga_grants(&out.state);
+                    assert!(kept.iter().map(|row| row.0).eq(1..=chapters), "{at}");
+                    assert!(kept.is_sorted_by(|a, b| a.1 < b.1), "{at}: {kept:?}");
+                    let next = out.state.engine.next_effect_timestamp;
+                    assert!(kept.iter().all(|row| row.1 < next), "{at}: {kept:?}");
+                }
+            }
+            check_later_versions(&state, &lists, &label, detail, Next::Priority);
+            check_later_versions(&state, &lists, &label, detail, Next::Turns(1));
+            if chapters == 1 {
+                pass_turns(&mut state, 2, &[]);
+            }
+        }
+        put(&mut state, equal[0], Zone::Hand);
+        settle(&mut state, &[]);
+        assert_eq!(saga_grants(&state).len(), 2);
+        let label = format!("{me:?}, back in the hand");
+        check_later_versions(&state, &lists, &label, detail, Next::Turns(2));
+        let games = [0, 1].map(|second| {
+            let mut state = state.clone();
+            act(&mut state, Action::PlayLand(equal[second])).unwrap();
+            settle(&mut state, &[]);
+            assert_eq!(saga_grants(&state).len(), 3);
+            state
+        });
+        let label = format!("{me:?}, one is played");
+        same_for_the_opponent(games.each_ref(), &lists, me, &label);
+        for state in &games {
+            check_later_versions(state, &lists, &label, detail, Next::Turns(2));
         }
     }
 }
