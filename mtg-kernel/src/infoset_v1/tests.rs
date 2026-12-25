@@ -2580,7 +2580,7 @@ mod redirected_storm {
     #[test]
     fn a_returned_original_does_not_pin_the_opponents_hand_after_storm() {
         use crate::eternal_cards_v1::e3::storm_cast_records_v1;
-        use crate::infoset_v1::{export::R1_SAME_NAME_HAND_REVEAL_DETAIL, HandleV1, RefusalCodeV1};
+        use crate::infoset_v1::HandleV1;
 
         let id = |name: &str| card_id_by_name(name).unwrap();
         let template = super::import_template();
@@ -2615,8 +2615,8 @@ mod redirected_storm {
                 super::pass_until_stack_empty(&mut state);
                 assert_eq!(state.objects.get(freeze).zone, Zone::Hand);
                 assert!(storm_cast_records_v1(&state).is_empty());
-                // Vintage retains the earlier stack payment until the next
-                // cast. That independent reference still trips the hand rule.
+                // The game keeps the payment for the last spell until the next
+                // cast. That is history too, and no export needs the card.
                 let has_payment = |game: &GameState| {
                     game.eternal_v1
                         .as_ref()
@@ -2626,38 +2626,35 @@ mod redirected_storm {
                         .iter()
                         .any(|paid| paid.spell.object == freeze)
                 };
+                let check = |state: &GameState| {
+                    for (mode, export) in EXPORT_MODES {
+                        let at = format!("{response}, before trigger {before_trigger}, {mode}");
+                        let exported = export(&token_input(state, P1, &lists))
+                            .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                        for slot in &exported.state.players[0].hand {
+                            assert!(
+                                matches!(
+                                    exported.handles[slot.0 as usize],
+                                    HandleV1::U {
+                                        owner: 0,
+                                        pinned: false,
+                                        ..
+                                    }
+                                ),
+                                "{at}"
+                            );
+                        }
+                        super::import_and_resume(&template, state, &exported, P1, &at);
+                    }
+                };
                 assert!(has_payment(&state));
-                for (mode, export) in EXPORT_MODES {
-                    super::assert_export_refused(
-                        export(&token_input(&state, P1, &lists)),
-                        RefusalCodeV1::R1,
-                        R1_SAME_NAME_HAND_REVEAL_DETAIL,
-                        &format!("{response}, before trigger {before_trigger}, {mode}"),
-                    );
-                }
+                check(&state);
                 issue_and_step_for_test(&mut state, Action::CastSpell(petal)).unwrap();
                 super::pass_until_stack_empty(&mut state);
                 assert_eq!(state.objects.get(petal).zone, Zone::Battlefield);
                 assert_eq!(state.players[0].hand, [freeze]);
                 assert!(!has_payment(&state));
-                for (mode, export) in EXPORT_MODES {
-                    let at = format!("{response}, before trigger {before_trigger}, {mode}");
-                    let exported = export(&token_input(&state, P1, &lists))
-                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
-                    let slot = exported.state.players[0].hand[0];
-                    assert!(
-                        matches!(
-                            exported.handles[slot.0 as usize],
-                            HandleV1::U {
-                                owner: 0,
-                                pinned: false,
-                                ..
-                            }
-                        ),
-                        "{at}"
-                    );
-                    super::import_and_resume(&template, &state, &exported, P1, &at);
-                }
+                check(&state);
             }
         }
     }

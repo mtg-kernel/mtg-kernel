@@ -964,6 +964,38 @@ fn live_denial_markers_v1<'a>(
         .filter(|&(at, id)| projection.tracked_across(id, at))
 }
 
+/// A spell cast from a graveyard is checked against the costs that its player
+/// could choose from, both while they choose and while the spell waits. The
+/// spell names the same card in the same graveyard as that history row, so the
+/// link shows nothing more (#1734).
+fn live_route_markers_v1<'a>(
+    state: &'a GameState,
+    projection: &'a ProjectionV1,
+) -> impl Iterator<Item = (usize, ObjectId)> + 'a {
+    use crate::event::CommittedEvent::{SphinxLoreCastOptionsV1, SphinxLoreCastSelectedV1};
+    let history = &state.engine.event_history;
+    let chosen = waiting_rows_v1(state)
+        .filter(|row| !row.is_copy)
+        .filter_map(move |row| {
+            let binding = row.v4.source_contract?.finalized_cast_binding?;
+            let at = usize::try_from(binding.sphinx_lore_cast_v1?).ok()?;
+            match history.get(at) {
+                Some(SphinxLoreCastSelectedV1 { choice, .. }) => Some(*choice),
+                _ => None,
+            }
+        });
+    let open = state.engine.pending_cast.iter();
+    let open = open.filter_map(|cast| cast.sphinx_lore_v1);
+    chosen.chain(open).filter_map(move |choice| {
+        let at = usize::try_from(choice.options_history_index).ok()?;
+        let Some(SphinxLoreCastOptionsV1 { options }) = history.get(at) else {
+            return None;
+        };
+        projection.span_of(options.spell, options.graveyard_generation)?;
+        Some((at, options.spell))
+    })
+}
+
 /// A waiting trigger of the monarch or the initiative names both its source and
 /// its exact history row, and that row holds the same binding once more. The
 /// source may have left since. Keep it in the row, or the two no longer agree
@@ -2617,7 +2649,8 @@ fn export_versioned(
 
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
     let (mut tagged, live_offer, detached_receipts, discards) = prepared?;
-    past_rows::drop_lost_rows(state, &projection, &mut tagged);
+    let copied = copy_record_field_v1(state).is_some();
+    past_rows::drop_lost_rows(state, &projection, copied, &mut tagged);
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
@@ -3427,6 +3460,9 @@ fn export_versioned(
     waiting_markers.extend(live_ornament_markers_v1(state));
     waiting_markers.extend(live_denial_markers_v1(state, &projection));
     waiting_markers.extend(trigger_sources);
+    if visibility_v2 {
+        waiting_markers.extend(live_route_markers_v1(state, &projection));
+    }
     waiting_markers.append(&mut records.waiting);
     let mut shared_ids: Vec<Option<u32>> = vec![None; records.stand_ins.len()];
     let life_payments = if visibility_v2 {

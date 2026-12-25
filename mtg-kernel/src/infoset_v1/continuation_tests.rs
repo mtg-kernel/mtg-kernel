@@ -5494,8 +5494,9 @@ mod copied_permanent {
     }
 
     /// `me` casts `name`, which is free. The game keeps the payment for the
-    /// last spell that was cast. While that names a card that went back to the
-    /// hand, the opponent's exports refuse, copy or not.
+    /// last spell that was cast. If that spell was cast again after it went back
+    /// to the hand, the opponent's exports refuse until the next one, copy or
+    /// not.
     pub(super) fn cast_free(state: &mut GameState, me: PlayerId, name: &str) {
         let spell = in_hand(state, me, name);
         cast(state, me, spell, &[], &[]);
@@ -5503,7 +5504,12 @@ mod copied_permanent {
 
     /// `me` casts Engineered Explosives for one mana of each of `colors`, and
     /// the game saves how many there were.
-    fn cast_explosives(state: &mut GameState, me: PlayerId, card: ObjectId, colors: &[ManaColor]) {
+    pub(super) fn cast_explosives(
+        state: &mut GameState,
+        me: PlayerId,
+        card: ObjectId,
+        colors: &[ManaColor],
+    ) {
         let mana: Vec<_> = colors.iter().map(|&color| (color, 1)).collect();
         float(state, me, &mana);
         act(state, Action::CastSpell(card)).unwrap();
