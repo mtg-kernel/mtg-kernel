@@ -1633,7 +1633,8 @@ fn unread_departures_v1(
 
 /// Whether a trigger reads a permanent in one of the `lost` history rows, or
 /// what an unsure one was before. The export names placeholders there. Copies of
-/// the game collect their triggers with and without them, and must agree.
+/// the game collect their triggers with and without them. They must agree on the
+/// triggers, their order and every value stored in them or elsewhere in the game.
 fn trigger_reads_v1(
     state: &GameState,
     places: &[Option<usize>],
@@ -1668,12 +1669,15 @@ fn trigger_reads_v1(
     let log = &mut unmarked.engine.event_log;
     log.retain(|_| !mark(place.next()));
     let unsure = |id: ObjectId| departures.unsure.iter().any(|&(_, object)| object == id);
-    if let Some(rows) = &mut unmarked.counter_lki_v1 {
-        rows.retain(|row| !unsure(row.source.object));
-    }
-    if let Some(rows) = &mut unmarked.creature_stats_lki_v1 {
-        rows.retain(|row| !unsure(row.source.object));
-    }
+    let forget_unsure = |game: &mut GameState| {
+        if let Some(rows) = &mut game.counter_lki_v1 {
+            rows.retain(|row| !unsure(row.source.object));
+        }
+        if let Some(rows) = &mut game.creature_stats_lki_v1 {
+            rows.retain(|row| !unsure(row.source.object));
+        }
+    };
+    forget_unsure(&mut unmarked);
     let collect = |mut game: GameState| {
         let pending = game.engine.pending_effect.as_ref();
         let resolving = pending.map(|pending| pending.resolving_item.clone());
@@ -1681,10 +1685,18 @@ fn trigger_reads_v1(
             Some(item) => crate::trigger::capture_triggers_without_sba_owning(&mut game, &item),
             None => crate::trigger::capture_triggers_without_sba(&mut game),
         };
-        (triggers, game.engine.halted)
+        // Only what the copies were given to differ in is made equal again.
+        for &(at, object) in lost {
+            if let Some(E::ZoneChange { object: named, .. }) = game.engine.event_history.get_mut(at)
+            {
+                *named = object;
+            }
+        }
+        forget_unsure(&mut game);
+        (triggers, game)
     };
-    let triggers = collect(original);
-    collect(gone) != triggers || collect(unmarked) != triggers
+    let collected = collect(original);
+    collect(gone) != collected || collect(unmarked) != collected
 }
 
 pub(crate) const R2_LIMITED_CATALOG_DETAIL: &str =
