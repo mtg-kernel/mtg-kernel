@@ -9,10 +9,12 @@ from pathlib import Path
 
 MAX = (1 << 64) - 1
 BOUNDARY = 1 << 63
+# Already dealt, in public tests or in our own panel of 400 paired games. The program has
+# the same list, CUBE_KNOWN_SEEDS_V1 in mtg-kernel/src/cube_seed_guard_v1.rs.
 KNOWN = {
     *range(13888764959166300160, 13888764959166300359 + 1),
-    *range(13888764959167348736, 13888764959167348739 + 1),
-    13888764959167348849, 13888764959167348952, 18446744073709551615,
+    *range(13888764959167348736, 13888764959167349135 + 1),
+    18446744073709551615,
 }
 # The numbers of the crash check. No other purpose may use one of them.
 CRASH_CHECK = range(4851011574577496064, 4851011574594273280)

@@ -534,6 +534,12 @@ impl LimitedJsonlServerV1 {
         self.cube_dealt_reset.unwrap_or_default()
     }
 
+    /// The live game, for tests that compare it with another session's game.
+    #[cfg(all(test, feature = "eternal-fixtures"))]
+    pub(crate) fn game_state_for_test(&self) -> Option<&crate::state::GameState> {
+        self.active.as_ref().map(RlEpisodeSessionV1::game_state)
+    }
+
     #[cfg(feature = "eternal-fixtures")]
     fn clear_cube_dealt_reset(&mut self) {
         if let Some(reset) = &mut self.cube_dealt_reset {

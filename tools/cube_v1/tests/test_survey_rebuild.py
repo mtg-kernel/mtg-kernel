@@ -3,6 +3,7 @@ import copy
 import hashlib
 import io
 import json
+import re
 import shutil
 import stat
 import subprocess
@@ -27,7 +28,7 @@ def sha(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-SHIPPED_KNOWN_COUNT = len(c.KNOWN)
+SHIPPED_KNOWN = frozenset(c.KNOWN)
 
 
 class RebuildTests(unittest.TestCase):
@@ -185,7 +186,27 @@ class RebuildTests(unittest.TestCase):
 
     def test_shipped_lock_inputs(self):
         self.assertEqual(len(json.loads(c.PUBLIC_LIST.read_bytes())["cards"]), 540)
-        self.assertEqual(SHIPPED_KNOWN_COUNT, 207)
+        self.assertEqual(len(SHIPPED_KNOWN), 601)
+
+    def test_known_numbers_are_the_same_everywhere(self):
+        def numbers(ranges):
+            return {n for first, last in ranges for n in range(first, last + 1)}
+
+        program = (TOOLS.parents[1] / "mtg-kernel/src/cube_seed_guard_v1.rs").read_text("utf-8")
+        (count, body), = re.findall(
+            r"^pub const CUBE_KNOWN_SEEDS_V1: \[\(u64, u64\); (\d+)\] = \[\n(.*?)^\];", program, re.M | re.S)
+        body = body.replace("u64::MAX", str(c.MAX)).replace("_", "")
+        ranges = [tuple(map(int, pair)) for pair in re.findall(r"^    \((\d+), (\d+)\),$", body, re.M)]
+        self.assertEqual((len(ranges), body.count("\n")), (int(count), int(count)))
+        self.assertEqual(numbers(ranges), SHIPPED_KNOWN)
+
+        page = (TOOLS / "SURVEY_FORMATS.md").read_text("utf-8")
+        table = page.split("These are the known numbers.")[1].split("\n\n")[1].splitlines()
+        self.assertEqual(table[:2], ["| Numbers | Count |", "|---|---|"])
+        rows = [re.fullmatch(r"\| (\d+)(?: to (\d+))? \| (\d+) \|", row).groups() for row in table[2:]]
+        listed = [(int(first), int(last or first)) for first, last, _ in rows]
+        self.assertEqual(listed, ranges)
+        self.assertEqual([last - first + 1 for first, last in listed], [int(count) for *_, count in rows])
 
     def test_lock(self):
         self.small()

@@ -14,12 +14,13 @@
 /// Game numbers from here up are reserved for real runs.
 pub const CUBE_RESERVED_FROM_V1: u64 = 1 << 63;
 
-/// Reserved numbers that public tests already use, as inclusive ranges.
-pub const CUBE_KNOWN_SEEDS_V1: [(u64, u64); 5] = [
+/// Reserved numbers that were already dealt, in public tests or in our own
+/// panel of 400 paired games, as inclusive ranges. The second one is that
+/// panel. `survey_common.py` and `SURVEY_FORMATS.md` in `tools/cube_v1` have
+/// the same list.
+pub const CUBE_KNOWN_SEEDS_V1: [(u64, u64); 3] = [
     (13_888_764_959_166_300_160, 13_888_764_959_166_300_359),
-    (13_888_764_959_167_348_736, 13_888_764_959_167_348_739),
-    (13_888_764_959_167_348_849, 13_888_764_959_167_348_849),
-    (13_888_764_959_167_348_952, 13_888_764_959_167_348_952),
+    (13_888_764_959_167_348_736, 13_888_764_959_167_349_135),
     (u64::MAX, u64::MAX),
 ];
 
@@ -60,7 +61,7 @@ impl CubeSeedLockV1<'_> {
     pub fn admit_open(&self, first: u64, count: u64) -> Result<Vec<AdmittedSeed>, String> {
         let from = self.reserved_from;
         let rule = format!(
-            "numbers from {from} up are kept for real runs, except those public tests already use, \
+            "numbers from {from} up are kept for real runs, except those already dealt, \
              and the crash check has numbers of its own"
         );
         admit_range(first, count, &rule, |seed| {
@@ -101,7 +102,8 @@ impl CubeSeedLockV1<'_> {
         count: u64,
     ) -> Result<Vec<AdmittedSeed>, String> {
         let from = self.reserved_from;
-        let rule = format!("a real run only uses numbers from {from} up that no public test uses");
+        let rule =
+            format!("a real run only uses numbers from {from} up that were never dealt before");
         admit_range(first, count, &rule, |seed| {
             seed >= from && !self.is_known(seed)
         })
@@ -315,9 +317,7 @@ mod tests {
             CUBE_KNOWN_SEEDS_V1,
             [
                 (13_888_764_959_166_300_160, 13_888_764_959_166_300_359),
-                (13_888_764_959_167_348_736, 13_888_764_959_167_348_739),
-                (13_888_764_959_167_348_849, 13_888_764_959_167_348_849),
-                (13_888_764_959_167_348_952, 13_888_764_959_167_348_952),
+                (13_888_764_959_167_348_736, 13_888_764_959_167_349_135),
                 (18_446_744_073_709_551_615, 18_446_744_073_709_551_615),
             ]
         );

@@ -554,7 +554,7 @@ fn mainboard_deck(value: &Value, label: &str) -> Result<Deck, String> {
     Ok(deck_from_sorted(&sorted))
 }
 
-fn deck_from_sorted(sorted: &[u16]) -> Deck {
+pub(crate) fn deck_from_sorted(sorted: &[u16]) -> Deck {
     let mut deck = Deck::default();
     let mut at = 0;
     while at < sorted.len() {

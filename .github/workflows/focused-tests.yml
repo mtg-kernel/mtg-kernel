@@ -241,9 +241,9 @@ jobs:
               echo "::error::no test matches $filter"
               refused=1
             fi
-            # These two play whole Cube games for a measurement. They are run
+            # These three play whole Cube games for a measurement. They are run
             # on purpose, never by a filter that happens to include them.
-            if grep -E '(^|::)(cube_coverage_census_v1|cube_json_limited_fast_engine_windows_parity_v1)$' matched.txt; then
+            if grep -E '(^|::)(cube_coverage_census_v1|cube_json_limited_fast_engine_windows_parity(_by_name)?_v1)$' matched.txt; then
               echo "::error::$filter would start a Cube game measurement; name a narrower filter"
               refused=1
             fi

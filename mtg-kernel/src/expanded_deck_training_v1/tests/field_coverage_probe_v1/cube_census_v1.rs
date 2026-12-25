@@ -28,11 +28,11 @@
 //!
 //! Game `i` uses seed `first_seed + i`; the starting player is the seed's
 //! low bit. All seeds of a run pass `cube_seed_guard_v1` before its first
-//! deck, here and in the paired check (`MTG_KERNEL_CUBE_PARITY_*`). Seeds
-//! from 2^63 up are reserved for the Cube survey, except the few that these
-//! tests already used. So the default first seed is good for 200 games here
-//! and for 4 in the paired check. A longer run needs a first seed below 2^63,
-//! and has at most 100,000 games.
+//! deck, here and in the paired checks (`MTG_KERNEL_CUBE_PARITY_*`, the older
+//! one below and `by_name_parity`). Seeds from 2^63 up are reserved for the
+//! Cube survey, except the few that these tests already used. So the default
+//! first seed is good for 200 games here and for 400 in a paired check. A
+//! longer run needs a first seed below 2^63, and has at most 100,000 games.
 //!
 //! Runtime rules default to none (the trainer's default rules:
 //! `resolution-boundary-v1` refuses any game with a Delve card, which the
@@ -65,6 +65,8 @@
 //!   MTG_KERNEL_CUBE_CENSUS_CUBE_MODE     `1` opts episodes into CubeV1
 //!                                        (default `0`, the frozen V3 mode)
 
+#[cfg(all(test, feature = "eternal-fixtures"))]
+mod by_name_parity;
 #[cfg(all(test, feature = "eternal-fixtures"))]
 mod hand_confirmation;
 #[cfg(all(test, feature = "eternal-fixtures"))]
@@ -1009,15 +1011,15 @@ mod engine_windows_pair_v1 {
     use crate::rl_session::{FastActorResponseV1, FastActorSessionV1, RlSessionDecisionV1};
     use crate::sideboard::DeckFormatV1::Limited40V1;
 
-    const LIMIT: u64 = 3000;
-    const PICK_STREAM: u64 = 0x7033_5041_5249_5459;
+    pub(super) const LIMIT: u64 = 3000;
+    pub(super) const PICK_STREAM: u64 = 0x7033_5041_5249_5459;
 
     fn short(text: &str) -> String {
         text.chars().take(300).collect()
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn divergence(
+    pub(super) fn divergence(
         index: usize,
         seed: u64,
         starting_player: usize,
@@ -1063,7 +1065,7 @@ mod engine_windows_pair_v1 {
         })
     }
 
-    fn parse_reply(response: &str) -> Result<LimitedReplyV1, String> {
+    pub(super) fn parse_reply(response: &str) -> Result<LimitedReplyV1, String> {
         serde_json::from_str(response).map_err(|error| {
             format!(
                 "JSON Limited reply does not deserialize: {error}; reply: {}",
@@ -1565,99 +1567,140 @@ fn run_seeds_v1(
     }
 }
 
+/// What both paired checks share: the settings of a run, the loop over its
+/// games and the report.
+#[cfg(feature = "eternal-fixtures")]
+struct PairedRunV1 {
+    first_seed: u64,
+    threads: usize,
+    seeds: Vec<AdmittedSeed>,
+    out: Option<std::path::PathBuf>,
+}
+
+#[cfg(feature = "eternal-fixtures")]
+impl PairedRunV1 {
+    fn from_env() -> Self {
+        let env_u64 = |name: &str| {
+            std::env::var(name).ok().map(|value| {
+                value
+                    .parse::<u64>()
+                    .unwrap_or_else(|_| panic!("{name} must be an unsigned integer"))
+            })
+        };
+        let games = env_usize("MTG_KERNEL_CUBE_PARITY_GAMES", 4);
+        assert!(
+            games > 0 && games.is_multiple_of(2),
+            "MTG_KERNEL_CUBE_PARITY_GAMES must be a positive even count"
+        );
+        let first_seed =
+            env_u64("MTG_KERNEL_CUBE_PARITY_FIRST_SEED").unwrap_or(SEED_BASE_CUBE + 0x10_0000);
+        let threads = env_usize("MTG_KERNEL_CUBE_PARITY_THREADS", 1).max(1);
+        let seeds = run_seeds_v1(&CUBE_SEED_LOCK_V1, first_seed, games, None)
+            .unwrap_or_else(|error| panic!("{error}"));
+        let out = std::env::var("MTG_KERNEL_CUBE_PARITY_OUT").ok();
+        Self {
+            first_seed,
+            threads,
+            seeds,
+            out: out.map(Into::into),
+        }
+    }
+
+    /// One row for each game, in order. A game that panics has a row too.
+    fn rows(&self, play: impl Fn(usize) -> Value + Sync) -> Vec<Value> {
+        let games = self.seeds.len();
+        let mut results: Vec<(usize, Value)> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..self.threads)
+                .map(|thread| {
+                    let play = &play;
+                    scope.spawn(move || {
+                        let mut rows = Vec::new();
+                        for index in (thread..games).step_by(self.threads) {
+                            let row = match catch_unwind(AssertUnwindSafe(|| play(index))) {
+                                Ok(row) => row,
+                                Err(payload) => engine_windows_pair_v1::stopped(
+                                    index,
+                                    self.seeds[index].get(),
+                                    index % 2,
+                                    "panic",
+                                    0,
+                                    None,
+                                    "panic",
+                                    panic_message(&*payload),
+                                ),
+                            };
+                            rows.push((index, row));
+                        }
+                        rows
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .flat_map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        results.sort_by_key(|(index, _)| *index);
+        results.into_iter().map(|(_, row)| row).collect()
+    }
+
+    /// The counts of a run. Each game that did not match is printed.
+    fn summary(&self, schema: &str, rows: &[Value]) -> Value {
+        let games = self.seeds.len();
+        assert_eq!(rows.len(), games, "every game reports");
+        let mut counts_by_result = BTreeMap::<String, u64>::new();
+        let mut counts_by_starter = BTreeMap::<String, u64>::new();
+        let mut total_decisions_compared = 0u64;
+        let mut non_matching = Vec::new();
+        for (index, row) in rows.iter().enumerate() {
+            *counts_by_result
+                .entry(row["result"].as_str().unwrap().to_owned())
+                .or_default() += 1;
+            *counts_by_starter
+                .entry((index % 2).to_string())
+                .or_default() += 1;
+            total_decisions_compared += row["decisions_compared"].as_u64().unwrap();
+            if row["result"] != "match" {
+                println!("{row}");
+                non_matching.push(row.clone());
+            }
+        }
+        json!({
+            "schema": schema,
+            "games": games,
+            "first_seed": self.first_seed,
+            "threads": self.threads,
+            "counts_by_result": counts_by_result,
+            "counts_by_starter": counts_by_starter,
+            "total_decisions_compared": total_decisions_compared,
+            "non_matching_games": non_matching,
+        })
+    }
+
+    /// Writes `record` if a file is named, prints `summary`, and fails unless
+    /// every game matched.
+    fn finish(&self, summary: &Value, record: &Value) {
+        if let Some(path) = &self.out {
+            write_census_v1(path, record).expect("write the parity summary");
+        }
+        println!("{summary}");
+        let games = self.seeds.len();
+        let non_matching_count = summary["non_matching_games"].as_array().unwrap().len();
+        assert_eq!(
+            non_matching_count, 0,
+            "{non_matching_count} of {games} Cube parity games did not match"
+        );
+    }
+}
+
 #[test]
 #[cfg(feature = "eternal-fixtures")]
 fn cube_json_limited_fast_engine_windows_parity_v1() {
-    use engine_windows_pair_v1::{play, stopped};
-
-    let env_u64 = |name: &str| {
-        std::env::var(name).ok().map(|value| {
-            value
-                .parse::<u64>()
-                .unwrap_or_else(|_| panic!("{name} must be an unsigned integer"))
-        })
-    };
-    let games = env_usize("MTG_KERNEL_CUBE_PARITY_GAMES", 4);
-    assert!(
-        games > 0 && games.is_multiple_of(2),
-        "MTG_KERNEL_CUBE_PARITY_GAMES must be a positive even count"
-    );
-    let first_seed =
-        env_u64("MTG_KERNEL_CUBE_PARITY_FIRST_SEED").unwrap_or(SEED_BASE_CUBE + 0x10_0000);
-    let threads = env_usize("MTG_KERNEL_CUBE_PARITY_THREADS", 1).max(1);
-    let seeds = run_seeds_v1(&CUBE_SEED_LOCK_V1, first_seed, games, None)
-        .unwrap_or_else(|error| panic!("{error}"));
+    let run = PairedRunV1::from_env();
     let (pool, _) = load_cube_pool_v1();
-    let mut results: Vec<(usize, Value)> = std::thread::scope(|scope| {
-        let handles: Vec<_> = (0..threads)
-            .map(|thread| {
-                let (pool, seeds) = (&pool, &seeds);
-                scope.spawn(move || {
-                    let mut rows = Vec::new();
-                    for index in (thread..games).step_by(threads) {
-                        let seed = seeds[index];
-                        let row = match catch_unwind(AssertUnwindSafe(|| play(pool, index, seed))) {
-                            Ok(row) => row,
-                            Err(payload) => stopped(
-                                index,
-                                seed.get(),
-                                index % 2,
-                                "panic",
-                                0,
-                                None,
-                                "panic",
-                                panic_message(&*payload),
-                            ),
-                        };
-                        rows.push((index, row));
-                    }
-                    rows
-                })
-            })
-            .collect();
-        handles
-            .into_iter()
-            .flat_map(|handle| handle.join().unwrap())
-            .collect()
-    });
-    results.sort_by_key(|(index, _)| *index);
-    assert_eq!(results.len(), games, "every game reports");
-    let mut counts_by_result = BTreeMap::<String, u64>::new();
-    let mut counts_by_starter = BTreeMap::<String, u64>::new();
-    let mut total_decisions_compared = 0u64;
-    let mut non_matching = Vec::new();
-    for (index, row) in &results {
-        *counts_by_result
-            .entry(row["result"].as_str().unwrap().to_owned())
-            .or_default() += 1;
-        *counts_by_starter
-            .entry((index % 2).to_string())
-            .or_default() += 1;
-        total_decisions_compared += row["decisions_compared"].as_u64().unwrap();
-        if row["result"] != "match" {
-            println!("{row}");
-            non_matching.push(row.clone());
-        }
-    }
-    let non_matching_count = non_matching.len();
-    let summary = json!({
-        "schema": "cube_limited_fast_parity/v1",
-        "games": games,
-        "first_seed": first_seed,
-        "threads": threads,
-        "counts_by_result": counts_by_result,
-        "counts_by_starter": counts_by_starter,
-        "total_decisions_compared": total_decisions_compared,
-        "non_matching_games": non_matching,
-    });
-    if let Ok(path) = std::env::var("MTG_KERNEL_CUBE_PARITY_OUT") {
-        write_census_v1(std::path::Path::new(&path), &summary).expect("write the parity summary");
-    }
-    println!("{summary}");
-    assert_eq!(
-        non_matching_count, 0,
-        "{non_matching_count} of {games} Cube parity games did not match"
-    );
+    let rows = run.rows(|index| engine_windows_pair_v1::play(&pool, index, run.seeds[index]));
+    let summary = run.summary("cube_limited_fast_parity/v1", &rows);
+    run.finish(&summary, &summary);
 }
 
 #[test]
@@ -2081,6 +2124,17 @@ fn issue1342_seed_lock_refuses_a_run_before_its_first_deck() {
         assert!(error.starts_with(&start), "{error}, not {refused}");
         assert!(dealt.is_empty(), "{dealt:?}");
     }
+}
+
+/// A paired check can play its whole panel of 400 games and no game more.
+#[test]
+#[cfg(feature = "eternal-fixtures")]
+fn issue1342_seed_lock_admits_the_paired_panel() {
+    let first = SEED_BASE_CUBE + 0x10_0000;
+    let panel = |games| run_seeds_v1(&CUBE_SEED_LOCK_V1, first, games, None);
+    assert_eq!(panel(400).unwrap().len(), 400);
+    let error = panel(401).unwrap_err();
+    assert!(error.contains(&(first + 400).to_string()), "{error}");
 }
 
 #[test]

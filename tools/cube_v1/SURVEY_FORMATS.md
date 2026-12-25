@@ -160,13 +160,12 @@ Numbers from 2^63 up are kept for real runs. Everything made up uses lower numbe
 4. **`crash_check`:** the whole range is inside 4851011574577496064 to 4851011574594273279. These 2^24 numbers belong to this purpose alone. The card list has exactly the `(name, group)` rows of the file in point 2, in any order.
 5. **`crash_check_rehearsal`:** the range is as in point 2. The card list is refused if even one of its names is in that file, whatever its group.
 
-These are the known numbers. Public tests already use them:
+These are the known numbers. They were already dealt, in public tests or in our own panel of 400 paired games:
 
 | Numbers | Count |
 |---|---|
 | 13888764959166300160 to 13888764959166300359 | 200 |
-| 13888764959167348736 to 13888764959167348739 | 4 |
-| 13888764959167348849 and 13888764959167348952 | 2 |
+| 13888764959167348736 to 13888764959167349135 | 400 |
 | 18446744073709551615 | 1 |
 
 The lock prevents accidents. It is not security.
