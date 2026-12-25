@@ -60,8 +60,9 @@ pub(crate) fn public_stack_source_v1(state: &GameState, index: u32) -> Option<Ca
 
 /// B16: whether a captured source and an entry's public source denote the
 /// same physical incarnation. Arena id, owner, controller, zone and zone
-/// change count are equal; the card ids are equal or related by the
-/// engine's copy-reversion rule (the public projection enforces the same).
+/// change count are equal; the card ids are equal or, in Eternal builds,
+/// related by the engine's copy-reversion rule. The public projection
+/// accepts that rule in every build.
 pub(crate) fn same_incarnation_v1(
     state: &GameState,
     captured: &CardStableRefV1,

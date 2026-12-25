@@ -1382,11 +1382,26 @@ pub(crate) fn granted_life_wards(state: &GameState, object: ObjectId) -> usize {
         .count()
 }
 
-/// Whether any Hexing Squelcher could be granting life ward now.
+/// Whether a life ward waiting on the stack could come from a Hexing
+/// Squelcher. The ward doesn't need its Squelcher any more (113.7a), so one in
+/// any zone counts, and so does a permanent that was one before a copy effect
+/// changed it. A hidden zone can hold the only one, but in a real game the
+/// ward itself already shows that a Squelcher was on the battlefield.
 pub(crate) fn life_ward_grant_exists(state: &GameState) -> bool {
-    active_permanents(state, HEXING_SQUELCHER, None)
-        .next()
-        .is_some()
+    let is_squelcher = |card_def: u16| {
+        CARD_DEFS
+            .get(usize::from(card_def))
+            .is_some_and(|def| def.name == HEXING_SQUELCHER)
+    };
+    state
+        .objects
+        .iter()
+        .any(|(_, live)| is_squelcher(live.card_def))
+        || state.standard_v1.as_ref().is_some_and(|standard| {
+            standard
+                .saved_copy_printings_v1()
+                .any(|(_, _, printing)| is_squelcher(printing))
+        })
 }
 
 /// Null Rod: "Activated abilities of artifacts can't be activated."
