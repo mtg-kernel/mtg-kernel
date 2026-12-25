@@ -19,14 +19,16 @@
 //! out, so no gap would show it.
 //!
 //! The trainer writes the rest. Only `progress.json` is ever replaced, the
-//! others are synced before anything follows from them:
+//! others are synced before anything follows from them. That includes their
+//! names, except on Windows, where a sudden power loss can take one:
 //!
 //! - `trainer.json` claims the folder;
 //! - `progress.json`, once a second, is for alerts and proves nothing. One
 //!   more write of it has to succeed before the trainer learns from a batch;
 //! - `fatal-U-S.json`: slot S failed for good. Nothing starts any more, and
 //!   the other games end at their next decision. An error outside the slots
-//!   is in `fatal-U.json` or, before the first update, in `fatal-start.json`;
+//!   is in `fatal-U.json` or, before the first update, in `fatal-start.json`.
+//!   A cap has no such file, only the collector's own `collection-stop.json`;
 //! - `gap-U.json`: a game completed no physical decision for 600 s. It is
 //!   written at once, and the batch stops;
 //! - `final-U.json`: every slot with every attempt, before the trainer learns
@@ -40,9 +42,11 @@
 //! check can fail. A cap is known only after the last game, when the collector
 //! has written its ledgers. `gap` names every cause that the batch knows by
 //! then, and `final` also the later ones, each in full. The `file` of a cause
-//! is the synced file that holds it alone, or null as long as there is none. A
-//! slot can have more than one cause. The files after the first one are called
-//! `fatal-U-S.2.json` and so on.
+//! is the synced file that holds it alone, or null as long as there is none.
+//! For a cap, and for any other stop that the collector wrote down first, that
+//! is `collection-stop.json` in its output. A slot can have more than one
+//! cause, and so can the batch outside the slots. The files after the first
+//! one are called `fatal-U-S.2.json` or `fatal-U.2.json`, and so on.
 //!
 //! After a gap the trainer can't end as usual, so the judge ends the process.
 //! It waits until every slot is done and the collector is back, and it gives
@@ -68,9 +72,9 @@
 //! - 76: there is a cause, and because of a gap or an open game the trainer
 //!   can't end as usual;
 //! - 77: a fault. Evidence can't be written or is incomplete, for example
-//!   because a slot was still pending when the judge looked after the 30 s.
-//!   This is also the code without a gap or an open game, and no update is
-//!   published.
+//!   because a slot was still pending when the judge looked after the 30 s, or
+//!   because the collector was not back then although no game was open. This is
+//!   also the code without a gap or an open game, and no update is published.
 //!
 //! A game that sees the stop may have to wait while the judge syncs a file,
 //! and its end is dated after that. So `final` can show a `first_expiry` for
@@ -85,9 +89,10 @@
 //! every accepted decision renews a game's clock, no game is repeated, every
 //! refusal is a cause, and `game-U-S.json` holds the result of slot S. The
 //! result of a failed game is part of its cause instead, and a game that the
-//! stop cuts off has none. `gap` and `final` list the results that the batch
-//! has registered by then. A result is on file a moment before that, so
-//! `final` can call a slot pending although its file is there.
+//! stop cuts off has none. A result that can't be written is a fault and no
+//! cause, and its slot is `not_written`. `gap` and `final` list the results
+//! that the batch has registered by then. A result is on file a moment before
+//! that, so `final` can call a slot pending although its file is there.
 
 use super::encoder_refusal_voids_v1::{
     CollectionStopReasonV1, EncoderRefusalVoidEntryV1, EncoderRefusalVoidsV1, SlotFailureV1,
@@ -354,8 +359,8 @@ impl Start {
         }
     }
 
-    /// Writes one new file. It and its name are synced when this returns its
-    /// digest.
+    /// Writes one new file. It is synced when this returns its digest, and so
+    /// is its name, except on Windows.
     fn publish(&self, name: &str, document: &Value) -> Result<String, String> {
         #[cfg(test)]
         self.reached(Moment::Write(name));
