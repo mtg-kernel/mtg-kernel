@@ -151,11 +151,15 @@ impl Policies {
             old.current_origin_and_candidates_v9().unwrap(),
             named.current_origin_and_candidates_v9().unwrap()
         );
-        let wire = python_input_v1(old);
-        assert!(wire.0.is_object());
-        assert_eq!(wire.1.len(), d.legal_action_count as usize);
-        assert_eq!(python_input_v1(named), wire);
-        let menu = serde_json::Value::Array(wire.1.clone());
+        // The inputs differ only by the key that names the rule by name.
+        let wires = games.map(python_input_v1);
+        assert_eq!(
+            without_hand_rule_v1(&wires[0].0, false),
+            without_hand_rule_v1(&wires[1].0, true)
+        );
+        assert_eq!(wires[0].1, wires[1].1);
+        assert_eq!(wires[0].1.len(), d.legal_action_count as usize);
+        let menu = serde_json::Value::Array(wires[0].1.clone());
         let reads = [0usize, 1].map(|i| {
             let read = Scorer::default().read(games[i]);
             assert_eq!(read.input.object_node_ids.len(), nodes[i]);
@@ -188,7 +192,7 @@ impl Policies {
                 rebuilt.current_origin_and_candidates_v9(),
                 game.current_origin_and_candidates_v9()
             );
-            assert_eq!(python_input_v1(&rebuilt), wire);
+            assert_eq!(python_input_v1(&rebuilt), wires[i]);
             assert_same(&reads[i], &Scorer::default().read(&rebuilt));
             rebuilt
         });

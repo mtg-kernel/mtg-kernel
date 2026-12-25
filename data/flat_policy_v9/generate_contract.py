@@ -45,7 +45,8 @@ def generate() -> None:
                 "projection.surface_context.engine_priority_version": "optional integer 1, excluded from tensors",
             },
             "extension": "extensions.flat_v9: per public card keywords, planeswalker, loyalty and turn ages; "
-                         "attack count; history facts; granted_abilities_v1 records",
+                         "attack count; history facts; granted_abilities_v1 records; hand_rule, which names the "
+                         "rule of a game that keeps hands by name",
             "granted_abilities_v1": {
                 "order": "pending (stack_index null), then stack order",
                 "fields": ["stack_index", "host", "donor", "printed_ability_ordinal"],
