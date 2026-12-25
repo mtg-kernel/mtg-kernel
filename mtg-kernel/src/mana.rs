@@ -241,6 +241,22 @@ impl ManaSource {
         (!grant.choices.is_empty()).then_some(grant)
     }
 
+    /// The source without a tap that sacrifices it. A land on its last
+    /// counter keeps the taps other cards gave it, such as Yavimaya's green.
+    fn tap_that_stays(self, _state: &GameState) -> Option<Self> {
+        #[cfg(feature = "eternal-fixtures")]
+        if sacrificed_by_own_tap(_state, self.id) {
+            let mut grant = self;
+            let (_, separate) = crate::standard_legends_v1::mana_grants_v1(_state, grant.id);
+            for color in separate.as_slice() {
+                grant.granted_colors |= 1 << color.pool_index();
+            }
+            grant.retain_granted_choices();
+            return (!grant.choices.is_empty()).then_some(grant);
+        }
+        Some(self)
+    }
+
     fn yield_for(&self, _color: ManaColor) -> u8 {
         #[cfg(feature = "eternal-fixtures")]
         if self.granted_colors & (1 << _color.pool_index()) != 0 {
@@ -3032,6 +3048,46 @@ pub(crate) fn plan_activation_mana_v1(
             .filter(|land| !excluded.contains(&land.id))
             .collect()
     })
+}
+
+/// `plan_activation_mana_v1` for a cost that exiles `material` once all the
+/// mana is made. The material may be tapped for mana first, if it is still
+/// there afterwards, even though `excluded` names it (#1556).
+pub(crate) fn plan_activation_with_material_v1(
+    cost: &Cost,
+    x: u8,
+    player: PlayerId,
+    state: &GameState,
+    source: ObjectId,
+    excluded: &[ObjectId],
+    material: ObjectId,
+) -> Option<PaymentPlan> {
+    let mut plan = plan_activation_from_inventory(cost, x, player, state, source, |s| {
+        gather_sources(player, s)
+            .into_iter()
+            .filter_map(|land| {
+                if land.id == material {
+                    land.tap_that_stays(s)
+                } else {
+                    (!excluded.contains(&land.id)).then_some(land)
+                }
+            })
+            .collect()
+    })?;
+    tap_leaving_lands_last(state, &mut plan);
+    Some(plan)
+}
+
+/// Taps the lands that leave after all others, because Tolarian Academy may
+/// have counted them.
+fn tap_leaving_lands_last(_state: &GameState, _plan: &mut PaymentPlan) {
+    #[cfg(feature = "eternal-fixtures")]
+    {
+        let granted = &_plan.granted_taps;
+        _plan.taps.sort_by_key(|&(land, _)| {
+            !granted.contains(&land) && sacrificed_by_own_tap(_state, land)
+        });
+    }
 }
 
 /// If the subsequent mana ability would overflow, retry its cost with
