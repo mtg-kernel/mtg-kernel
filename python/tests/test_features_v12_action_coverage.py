@@ -1048,7 +1048,8 @@ class FaceDownGrantBoundTests(unittest.TestCase):
         # still refuses the looker's menu there.
         moved = copy.deepcopy(obs)
         captured = {**source, "controller": next(seat for seat in SEATS if seat != source["controller"])}
-        moved["projection"]["engine_context"]["pending_effect"]["source"] = captured
+        moved["projection"]["engine_context"]["pending_effect"].update(
+            source=captured, controller=captured["controller"])
         moved["extensions"]["historical_public_sources"][0]["source"] = captured
         with self.assertRaisesRegex(v12.FeatureSchemaError, "pending effect.*InvalidReference"):
             v12.encode_decision(moved, numbered_options(actor, captured, 2))
