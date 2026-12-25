@@ -41751,8 +41751,9 @@ pub(crate) fn gain_control_of_spell_v1(
 /// Commandeer's "You may choose new targets for it": the choices for target
 /// `chosen.len()` of the spell `stack_item` after the new targets `chosen`
 /// of its earlier slots, for its current controller. A target that is still
-/// legal may be kept; with no legal target the current one stays (115.7).
-/// `None` when the spell left the stack or has no such target.
+/// legal may be kept; the list is empty when no target is legal, and then the
+/// current one stays (115.7). `None` when the spell left the stack or has no
+/// such target.
 pub(crate) fn spell_slot_retarget_candidates_v1(
     state: &GameState,
     stack_item: StackItemId,
@@ -41764,7 +41765,7 @@ pub(crate) fn spell_slot_retarget_candidates_v1(
         .find(|item| item.v4.stack_item_id == stack_item && item.kind == StackItemKind::Spell)?;
     let spec = item.v4.target_spec?;
     let slot = chosen.len();
-    let current = *item.targets.get(slot)?;
+    item.targets.get(slot)?;
     let x_bounded = is_x_bounded_creature_slot(state, item.source, spec, slot);
     let legal = legal_targets_for_controller_from_source(
         spec,
@@ -41782,29 +41783,20 @@ pub(crate) fn spell_slot_retarget_candidates_v1(
                     Target::Object(o) if object_mana_value(state, *o) > item.v4.x_value
                 ))
     })
-    .collect::<Vec<_>>();
-    Some(if legal.is_empty() {
-        vec![current]
-    } else {
-        legal
-    })
+    .collect();
+    Some(legal)
 }
 
 /// Gives the spell `stack_item` the targets `targets` (one per slot),
 /// capturing their incarnations and logging the targeting when they
-/// changed.
+/// changed. A target that stays because no other one is legal keeps its
+/// contract: it may have left the stack, and then nothing can be captured
+/// (#1353).
 pub(crate) fn retarget_spell_targets_v1(
     state: &mut GameState,
     stack_item: StackItemId,
     targets: &[Target],
 ) -> Result<(), String> {
-    let contracts = targets
-        .iter()
-        .map(|&target| {
-            StackTargetContractV4::try_capture(state, target)
-                .ok_or("the chosen stack target records no source")
-        })
-        .collect::<Result<Vec<_>, _>>()?;
     let item = state
         .stack
         .iter()
@@ -41816,6 +41808,23 @@ pub(crate) fn retarget_spell_targets_v1(
     if item.targets.len() != targets.len() {
         return Err("a retargeted spell keeps its number of targets".to_string());
     }
+    let contracts = item
+        .v4
+        .target_contracts
+        .iter()
+        .zip(targets)
+        .enumerate()
+        .map(|(slot, (&contract, &target))| {
+            let stays = contract.target() == target
+                && spell_slot_retarget_candidates_v1(state, stack_item, &targets[..slot])
+                    .is_some_and(|legal| legal.is_empty());
+            if stays {
+                return Ok(contract);
+            }
+            StackTargetContractV4::try_capture(state, target)
+                .ok_or("the chosen stack target records no source")
+        })
+        .collect::<Result<Vec<_>, _>>()?;
     let paid_portent =
         crate::eternal_cards_v1::owned_draws_v1::portent::retarget_binding(state, stack_item);
     let before = item.clone();

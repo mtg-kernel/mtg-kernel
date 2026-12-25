@@ -2218,23 +2218,38 @@ fn empower(state: &mut GameState, token: ObjectId, amount: u8) {
 }
 
 /// Commandeer: offers a new target for slot `slot` of the spell
-/// `spell`, after `chosen` for the earlier slots. The current target stays
-/// a candidate while it is still legal, so keeping it is a choice too.
+/// `spell`, after `chosen` for the earlier slots. A slot without a legal target
+/// keeps its own and is not offered: that target may be in no zone, and then no
+/// player could be shown it (#1353). Otherwise the current target stays a
+/// candidate while it is still legal, so keeping it is a choice too.
 fn stage_retarget_slot(
     state: &mut GameState,
     continuation: &mut EffectContinuation,
     spell: StackItemId,
-    slot: u8,
-    chosen: Vec<Target>,
+    mut slot: u8,
+    mut chosen: Vec<Target>,
     path: Vec<u16>,
 ) -> Result<bool, String> {
-    let Some(candidates) = crate::engine::spell_slot_retarget_candidates_v1(state, spell, &chosen)
-    else {
-        // The spell left the stack or has no more slots.
-        if !chosen.is_empty() {
-            crate::engine::retarget_spell_targets_v1(state, spell, &chosen)?;
+    let candidates = loop {
+        match crate::engine::spell_slot_retarget_candidates_v1(state, spell, &chosen) {
+            Some(legal) if legal.is_empty() => {
+                let item = state
+                    .stack
+                    .iter()
+                    .find(|item| item.v4.stack_item_id == spell);
+                let current = item.and_then(|item| item.targets.get(chosen.len()));
+                chosen.push(*current.ok_or("the retargeted spell lost a target")?);
+                slot = slot.saturating_add(1);
+            }
+            Some(legal) => break legal,
+            None => {
+                // The spell left the stack or has no more slots.
+                if !chosen.is_empty() {
+                    crate::engine::retarget_spell_targets_v1(state, spell, &chosen)?;
+                }
+                return Ok(false);
+            }
         }
-        return Ok(false);
     };
     let bindings = candidates
         .iter()
