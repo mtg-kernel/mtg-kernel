@@ -7111,33 +7111,40 @@ fn substitution_holds_v1(make: impl Fn(PlayerId, bool) -> RunV1) -> bool {
     })
 }
 
+/// Every path below `at` where two JSON values differ, with both values.
+fn differing_paths_v1(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    at: String,
+    out: &mut Vec<String>,
+) {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Object(left), Value::Object(right)) => {
+            for key in left
+                .keys()
+                .chain(right.keys().filter(|key| !left.contains_key(*key)))
+            {
+                let (l, r) = (
+                    left.get(key).unwrap_or(&Value::Null),
+                    right.get(key).unwrap_or(&Value::Null),
+                );
+                differing_paths_v1(l, r, format!("{at}.{key}"), out);
+            }
+        }
+        (Value::Array(left), Value::Array(right)) if left.len() == right.len() => {
+            for (index, (l, r)) in left.iter().zip(right).enumerate() {
+                differing_paths_v1(l, r, format!("{at}[{index}]"), out);
+            }
+        }
+        _ if a != b => out.push(format!("{at}: {a} vs {b}")),
+        _ => {}
+    }
+}
+
 /// Prints the first actor visit whose tensors differ between two runs: the
 /// differing tensors and the observation paths that differ.
 fn report_substitution_difference_v1(x: &RunV1, y: &RunV1) {
-    fn paths(a: &serde_json::Value, b: &serde_json::Value, at: String, out: &mut Vec<String>) {
-        use serde_json::Value;
-        match (a, b) {
-            (Value::Object(left), Value::Object(right)) => {
-                for key in left
-                    .keys()
-                    .chain(right.keys().filter(|key| !left.contains_key(*key)))
-                {
-                    let (l, r) = (
-                        left.get(key).unwrap_or(&Value::Null),
-                        right.get(key).unwrap_or(&Value::Null),
-                    );
-                    paths(l, r, format!("{at}.{key}"), out);
-                }
-            }
-            (Value::Array(left), Value::Array(right)) if left.len() == right.len() => {
-                for (index, (l, r)) in left.iter().zip(right).enumerate() {
-                    paths(l, r, format!("{at}[{index}]"), out);
-                }
-            }
-            _ if a != b => out.push(format!("{at}: {a} vs {b}")),
-            _ => {}
-        }
-    }
     let actor_x: Vec<_> = x
         .visits
         .iter()
@@ -7158,14 +7165,14 @@ fn report_substitution_difference_v1(x: &RunV1, y: &RunV1) {
         );
         if let (Some(a), Some(b)) = (&left.export, &right.export) {
             let mut out = Vec::new();
-            paths(&a["tensor"], &b["tensor"], "tensor".into(), &mut out);
+            differing_paths_v1(&a["tensor"], &b["tensor"], "tensor".into(), &mut out);
             let tensors: std::collections::BTreeSet<_> = out
                 .iter()
                 .filter_map(|path| path.split(['.', '[']).nth(1).map(str::to_owned))
                 .collect();
             eprintln!("  differing tensors: {tensors:?}");
             let mut out = Vec::new();
-            paths(
+            differing_paths_v1(
                 &a["observation"],
                 &b["observation"],
                 "observation".into(),
@@ -7186,7 +7193,7 @@ fn report_substitution_difference_v1(x: &RunV1, y: &RunV1) {
                 eprintln!("  {path}");
             }
             let mut out = Vec::new();
-            paths(
+            differing_paths_v1(
                 &a["tensor"]["object_features"],
                 &b["tensor"]["object_features"],
                 "objects".into(),

@@ -429,7 +429,7 @@ class FeaturesV12Tests(unittest.TestCase):
         plain["known_hand_cards"][1] = [{"stable": copy.deepcopy(card), "card_name": ""} for card in (used, paid)]
         stack = plain["projection"]["stack"]
         stack.append({**copy.deepcopy(stack[0]), "stack_index": 1, "source": used, "controller": "p1", "targets": [],
-                      "stack_item_kind": "activated_ability", "paid_cost_refs": [paid]})
+                      "stack_item_kind": "activated_ability", "cast_method": None, "paid_cost_refs": [paid]})
         plain["extensions"]["historical_public_sources"] = [
             {"context": {"kind": "stack", "stack_index": 1}, "source": copy.deepcopy(used),
              "stack_item_kind": "activated_ability"}]

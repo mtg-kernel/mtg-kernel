@@ -236,7 +236,7 @@ fn ninjutsu_v1(observer: PlayerId, by_name: bool, use_the_seen: bool, times: u8)
     let bolt = bolt_v1(&mut state, observer);
     let mut run = RunV1::new(label_v1("hand-ninjutsu", observer), observer, state);
     for &attacker in &attackers[..usize::from(times)] {
-        run.take("use Ninjutsu", activate_v1(ninja, Some(0)));
+        run.take("use Ninjutsu", activate_v1(ninja, None));
         // The game asks only while there is more than one attacker to return.
         if let Some(index) = run.menu().iter().position(pays_with_v1(attacker)) {
             run.answer(index);
@@ -328,7 +328,7 @@ fn landcycling_v1(observer: PlayerId, by_name: bool) -> RunV1 {
     add_mana_v1(&mut state, owner, &[(ManaColor::C, 1)]);
     let bolt = bolt_v1(&mut state, observer);
     let mut run = RunV1::new(label_v1("hand-landcycling", observer), observer, state);
-    run.take("cycle the Troll", activate_v1(troll, Some(0)));
+    run.take("cycle the Troll", activate_v1(troll, None));
     until_answer_v1(&mut run, bolt);
     assert_eq!(run.state().stack.len(), 1);
     assert_eq!(run.state().objects.get(troll).zone, Zone::Graveyard);
@@ -483,8 +483,13 @@ fn flat_v9_hand_rule_gives_each_shown_card_a_row_of_its_own() {
                     moment.linked && !by_name,
                     "{what}"
                 );
-                let reloaded = case_export_v1(&reloaded_v1(&run), String::new());
-                assert_eq!(reloaded, Some(case), "{what}: the restored game");
+                let reloaded = case_export_v1(&reloaded_v1(&run), String::new()).unwrap();
+                let mut differences = Vec::new();
+                differing_paths_v1(&case, &reloaded, String::new(), &mut differences);
+                assert!(
+                    differences.is_empty(),
+                    "{what}, the restored game: {differences:#?}"
+                );
             }
         }
     }
