@@ -1161,3 +1161,17 @@ fn vintage_start_the_export_of_a_powder_offer_names_no_london_fact() {
         assert_eq!(choice["extensions"]["london_pregame"]["phase"], "announce");
     }
 }
+
+/// Serum Powder decisions for the comparison with the Python reference
+/// (`test_cube_rust_cases_match_bit_for_bit`).
+pub(crate) fn parity_cases_v1(mut record: impl FnMut(&FastActorSessionV1, &str)) {
+    for owner in SEATS {
+        let mut game = start(&powder_game(owner));
+        to_first_offer(&mut game, owner);
+        record(&game, &format!("powder-first-{}", owner.index()));
+        take(&mut game, 1);
+        record(&game, &format!("powder-again-{}", owner.index()));
+        take(&mut game, 0);
+        record(&game, &format!("powder-declined-{}", owner.index()));
+    }
+}

@@ -856,7 +856,10 @@ impl crate::rl_session::FastActorSessionV1 {
         let actor = crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player);
         let _search_tie =
             SearchTieScopeV1::new(search_tie_rule_active_v1(state, actor, self.is_cube_v1()));
-        let observation = self.flat_policy_observation_raw_v4(expected)?;
+        #[cfg_attr(not(feature = "eternal-fixtures"), allow(unused_mut))]
+        let mut observation = self.flat_policy_observation_raw_v4(expected)?;
+        #[cfg(feature = "eternal-fixtures")]
+        self.vintage_phased_out_rows_v1(&mut observation);
         crate::rl_session::check_flat_scoring_v1(&observation)?;
         let extension = extension_v1(state, &observation)?;
         let mut columns = columns_v1(&observation, &extension)?;
@@ -913,6 +916,8 @@ impl crate::rl_session::FastActorSessionV1 {
     ) -> Result<serde_json::Value, FlatDecisionErrorV2> {
         let _scope = v9_scope_v1();
         let mut observation = self.flat_policy_observation_raw_v4(expected)?;
+        #[cfg(feature = "eternal-fixtures")]
+        self.vintage_phased_out_rows_v1(&mut observation);
         let mut extension = extension_v1(self.game_state(), &observation)?;
         extension.interposed_effect_choice = interposed_v1::interposed_marker_v1(self)?;
         extension.copy_entry_choice = copy_entry_choice_v1::copy_entry_marker_v1(

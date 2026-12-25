@@ -89,6 +89,28 @@ impl FastActorSessionV1 {
             && london_mulligan_v1::powder_source_at_staging_v1(&self.state).is_some()
     }
 
+    /// What FlatV9 reads of this Vintage game's phased-out permanents: each
+    /// goes to the end of the public exile list, in phase order, with its
+    /// card record unchanged. Its reference keeps naming the battlefield
+    /// incarnation, so no other row has its group and zone together, and
+    /// every relation or stack entry that names it finds it. Every other
+    /// session keeps `phased_out`, which the scorers refuse.
+    pub(crate) fn vintage_phased_out_rows_v1(
+        &self,
+        observation: &mut crate::policy_observation_v6::ObservationV6,
+    ) {
+        if !self.vintage_session_v1() {
+            return;
+        }
+        let projection = &mut observation.projection;
+        if let Some(phased_out) = projection.phased_out.take() {
+            projection
+                .surface
+                .exile
+                .extend(phased_out.into_iter().map(|permanent| permanent.card));
+        }
+    }
+
     /// `enable_flat_v9_history_v1` for a Vintage game, whose record also
     /// keeps the entry stamps of phased-out permanents.
     pub(crate) fn enable_vintage_history_v1(&mut self) -> Result<(), String> {

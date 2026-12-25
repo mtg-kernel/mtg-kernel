@@ -17412,6 +17412,8 @@ pub(crate) mod tests {
     mod uniform_selector_tests;
     mod v8_inclusion_tests;
     #[cfg(feature = "eternal-fixtures")]
+    pub(crate) mod vintage_phasing_tests;
+    #[cfg(feature = "eternal-fixtures")]
     pub(crate) mod vintage_start_tests;
     #[cfg(feature = "eternal-fixtures")]
     mod vintage_london_bytes_tests;
