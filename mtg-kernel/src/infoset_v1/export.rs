@@ -1632,6 +1632,7 @@ fn export_versioned(
             tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] = Value::Null;
         }
         let discards = if visibility_v2 {
+            past_rows::name_rows(&mut tagged);
             past_rows::take_discards(&mut tagged)
         } else {
             None
@@ -1838,6 +1839,7 @@ fn export_versioned(
 
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
     let (mut tagged, live_offer, detached_receipts, discards) = prepared?;
+    past_rows::drop_lost_rows(state, &projection, &mut tagged);
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
@@ -2994,6 +2996,7 @@ fn export_versioned(
         .collect();
     let next = rank.len() as u64 + 1;
     rewrite_timestamps(&mut tagged, &rank)?;
+    past_rows::unname_rows(&mut tagged);
     tagged["engine"]["next_effect_timestamp"] = json!(next);
 
     // Step 11: static assertions, then the canonical state.

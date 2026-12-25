@@ -1,12 +1,17 @@
 //! Saved rows that name a card by something that has already happened.
 //!
 //! The export works on its own copy of the serialized game, so nothing here
-//! changes the game. Version 1 never had a rule for these rows and doesn't
-//! come here.
+//! changes the game. Version 1 has no rule for discards and for rows without
+//! names, and refuses them. In all versions a row goes when the viewer has lost
+//! its card.
 
+use super::export::contract_pins;
+use super::projection::ProjectionV1;
 use super::rewrite::parse_tag;
 use super::{ExportErrorV1, RefusalCodeV1};
-use serde_json::Value;
+use crate::ids::ObjectId;
+use crate::state::GameState;
+use serde_json::{json, Value};
 
 /// `(player, place in the event history, card)` for each card that an effect
 /// or a cost moved out of a hand this turn.
@@ -57,4 +62,146 @@ pub(super) fn restore_discards(
         *field = rows;
     }
     Ok(())
+}
+
+/// Lists of rows `[card, zone change count, ...]`. The walk needs names to know
+/// what the numbers are.
+const UNNAMED_V1: [&str; 6] = [
+    "/standard_v1/class_levels",
+    "/standard_v1/crewed_creatures",
+    "/standard_v1/hasty_copies",
+    "/standard_v1/end_step_sacrifices",
+    "/eternal_v1/c6b/graveyard_entries",
+    "/eternal_v1/c6b/six_casts",
+];
+
+/// Rows `[[Vehicle, zone change count], creatures]`.
+const CREW_V1: &str = "/standard_v1/crew_members";
+
+/// Whether `row` is `[card, zone change count, ...]`.
+fn is_unnamed(row: &Value) -> bool {
+    row.as_array()
+        .is_some_and(|row| row.len() >= 2 && parse_tag(&row[0]).is_some() && row[1].is_u64())
+}
+
+/// Names the entries of such a row.
+fn name(row: &mut Value) {
+    if let Value::Array(mut entries) = row.take() {
+        let rest = entries.split_off(2);
+        *row = json!({"object": entries[0], "zone_change_count": entries[1], "rest": rest});
+    }
+}
+
+/// Undoes [`name`].
+fn unname(row: &mut Value) {
+    if row.get("rest").is_none() {
+        return;
+    }
+    let mut entries = vec![row["object"].take(), row["zone_change_count"].take()];
+    if let Value::Array(rest) = row["rest"].take() {
+        entries.extend(rest);
+    }
+    *row = Value::Array(entries);
+}
+
+/// Names the entries of the rows that the walk can't read otherwise. A list
+/// with any other shape stays as it is, and the walk refuses it.
+pub(super) fn name_rows(tagged: &mut Value) {
+    for path in UNNAMED_V1 {
+        let rows = tagged.pointer_mut(path).and_then(Value::as_array_mut);
+        if let Some(rows) = rows.filter(|rows| rows.iter().all(is_unnamed)) {
+            rows.iter_mut().for_each(name);
+        }
+    }
+    let crews = tagged.pointer_mut(CREW_V1).and_then(Value::as_array_mut);
+    let is_crew = |row: &Value| {
+        let row = row.as_array().filter(|row| row.len() == 2);
+        row.is_some_and(|row| is_unnamed(&row[0]) && row[1].is_array())
+    };
+    if let Some(crews) = crews.filter(|crews| crews.iter().all(is_crew)) {
+        for row in crews {
+            let creatures = row[1].take();
+            let mut vehicle = row[0].take();
+            if let Some(vehicle) = vehicle.as_array_mut() {
+                vehicle.push(creatures);
+            }
+            name(&mut vehicle);
+            *row = vehicle;
+        }
+    }
+}
+
+/// Gives the rows their saved shape again, after the last walk.
+pub(super) fn unname_rows(tagged: &mut Value) {
+    for path in UNNAMED_V1.into_iter().chain([CREW_V1]) {
+        let rows = tagged.pointer_mut(path).and_then(Value::as_array_mut);
+        rows.into_iter().flatten().for_each(unname);
+    }
+    let crews = tagged.pointer_mut(CREW_V1).and_then(Value::as_array_mut);
+    for row in crews.into_iter().flatten() {
+        if let Some([vehicle, count, creatures]) = row.as_array().map(Vec::as_slice) {
+            *row = json!([[vehicle, count], creatures]);
+        }
+    }
+}
+
+/// Lists in which each row is about one card, or about a card and the source
+/// of an effect on it, as they were at one time. The engine reads such a row
+/// only while the card is still that object. So it never reads one about a card
+/// that has been hidden since. When the same card is played again, most lists
+/// replace its old row. A row that stayed would tell that it was the other one
+/// of two equal cards.
+const PAST_ROWS_V1: [&str; 8] = [
+    "/standard_v1/class_levels",
+    "/standard_v1/crewed_creatures",
+    "/standard_v1/hasty_copies",
+    "/standard_v1/end_step_sacrifices",
+    "/standard_v1/reflection_delayed_bindings",
+    "/standard_v1/crew_members",
+    "/eternal_v1/c6b/graveyard_entries",
+    "/eternal_v1/c6b/six_casts",
+];
+
+/// The card that `value` names, with its zone change count.
+fn link(value: &Value) -> Option<(ObjectId, u32)> {
+    let card = value.get("object").or_else(|| value.get("source"))?;
+    let count = value.get("zone_change_count");
+    let count = count.or_else(|| value.get("expected_zone_change_count"))?;
+    Some((parse_tag(card)?, u32::try_from(count.as_u64()?).ok()?))
+}
+
+/// Drops the rows about a card that the viewer has lost since. Every version
+/// refused a game with such a row. What the viewer has lost depends only on
+/// what they saw, so the export doesn't show that a row is missing.
+pub(super) fn drop_lost_rows(state: &GameState, projection: &ProjectionV1, tagged: &mut Value) {
+    // A waiting ability may still read the row of its source.
+    let pins = contract_pins(state);
+    let lost = |value: &Value| {
+        let Some((card, count)) = link(value).filter(|(card, _)| !pins.contains(card)) else {
+            return false;
+        };
+        if !projection.tracked(card) {
+            // A cast that was taken back leaves no event, so the count of a
+            // hidden card may be ahead of what the viewer saw.
+            return count < state.objects.get(card).zone_change_count;
+        }
+        let span = projection.span_of(card, count);
+        span.is_some_and(|span| projection.lapse_after(card, span).is_some())
+    };
+    for path in PAST_ROWS_V1 {
+        let Some(rows) = tagged.pointer_mut(path).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        rows.retain(|row| {
+            let parts = [Some(row), row.get(0), row.get(1)];
+            !parts.into_iter().flatten().any(lost)
+        });
+    }
+    let crews = tagged.pointer_mut(CREW_V1).and_then(Value::as_array_mut);
+    for row in crews.into_iter().flatten() {
+        // Version 1 keeps the saved shape, and its walk refuses it.
+        if let Some(creatures) = row.pointer_mut("/rest/0").and_then(Value::as_array_mut) {
+            creatures.retain(|creature| !lost(creature));
+        }
+    }
 }
