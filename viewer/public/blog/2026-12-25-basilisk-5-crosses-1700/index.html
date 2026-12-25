@@ -1,0 +1,314 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>MTG Kernel Weekly #6</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Sora:wght@500;700&family=IBM+Plex+Sans:wght@400;500;600&family=IBM+Plex+Mono:wght@400;500&display=swap">
+<style>
+/* Article and interactive chart share one reading column. */
+:root {
+  --bg: #f6f7f9;
+  --card: #ffffff;
+  --ink: #12151b;
+  --ink-2: #4a505c;
+  --ink-3: #7a808c;
+  --rule: #dde1e8;
+  --grid: #e9ecf1;
+  --accent: #2a78d6;
+  --basilisk: #5f8dc9;
+  --ext: #1f8a5b;
+  --other: #8a909b;
+  --f-display: "Sora", "Segoe UI", system-ui, sans-serif;
+  --f-body: "IBM Plex Sans", "Segoe UI", system-ui, sans-serif;
+  --f-mono: "IBM Plex Mono", ui-monospace, Consolas, monospace;
+}
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) {
+  --bg: #111318; --card: #181b21; --ink: #eef0f4; --ink-2: #b9bfca; --ink-3: #8a919d;
+  --rule: #2b3039; --grid: #232830; --accent: #4b93ea;
+  --basilisk: #7ea8dc; --ext: #38b87c; --other: #6d7482; color-scheme: dark } }
+:root[data-theme="dark"] {
+  --bg: #111318; --card: #181b21; --ink: #eef0f4; --ink-2: #b9bfca; --ink-3: #8a919d;
+  --rule: #2b3039; --grid: #232830; --accent: #4b93ea;
+  --basilisk: #7ea8dc; --ext: #38b87c; --other: #6d7482; color-scheme: dark }
+
+*, *::before, *::after { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); font-family: var(--f-body); font-size: 16px; line-height: 1.6; }
+.wrap { max-width: 760px; margin: 0 auto; padding-block: 40px 64px;
+  padding-left: max(16px, env(safe-area-inset-left, 0px)); padding-right: max(16px, env(safe-area-inset-right, 0px));
+  display: grid; gap: 28px; }
+.nav { display: flex; gap: 18px; flex-wrap: wrap; font-size: 14px; }
+.nav a, .prose a { color: var(--accent); }
+.eyebrow { font-family: var(--f-mono); font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--ink-3); display: flex; gap: 12px; flex-wrap: wrap; }
+h1 { font-family: var(--f-display); font-weight: 700; font-size: clamp(30px, 6vw, 46px); line-height: 1.08; margin: 6px 0 0; text-wrap: balance; letter-spacing: -.01em; }
+h1 em { font-style: normal; color: var(--accent); }
+.dek { font-size: 18px; color: var(--ink-2); margin: 12px 0 0; max-width: 60ch; }
+.card { background: var(--card); border: 1px solid var(--rule); border-radius: 10px; padding: 20px; min-width: 0; }
+.chart-head { display: flex; justify-content: space-between; align-items: flex-end; gap: 16px; flex-wrap: wrap; }
+.chart-head > div:first-child { flex: 1 1 380px; }
+.chart-title { font-family: var(--f-display); font-weight: 500; font-size: 15px; margin: 0; }
+.chart-sub { font-size: 13px; color: var(--ink-3); margin: 2px 0 0; }
+.big { text-align: right; }
+.big .n { font-family: var(--f-display); font-weight: 700; font-size: 40px; line-height: 1; color: var(--accent); font-variant-numeric: tabular-nums; }
+.big .l { font-size: 12px; color: var(--ink-3); }
+.svgbox { position: relative; margin-top: 12px; }
+svg { display: block; width: 100%; height: auto; overflow: visible; }
+svg text { font-family: var(--f-mono); font-size: 11px; fill: var(--ink-3); }
+svg .lab { fill: var(--ink-2); font-size: 11.5px; }
+svg .lab-hi { fill: var(--ink); font-size: 11.5px; font-weight: 500; }
+svg .val-hi { fill: var(--accent); font-size: 11.5px; font-weight: 500; }
+svg .ext-lab { fill: var(--ext); font-size: 11.5px; font-weight: 500; }
+.legend { display: flex; flex-wrap: wrap; gap: 6px 18px; font-size: 13px; color: var(--ink-2); margin-top: 10px; }
+.legend span { display: inline-flex; align-items: center; gap: 7px; }
+.sw { width: 10px; height: 10px; border-radius: 50%; background: var(--accent); }
+.sw.bas { background: var(--basilisk); }
+.sw.ext { background: var(--ext); }
+.sw.oth { background: var(--other); }
+.sw.ci { width: 18px; height: 0; border-top: 2px solid var(--ink-3); border-radius: 0; background: transparent; }
+.tip { position: absolute; pointer-events: none; background: var(--ink); color: var(--bg); font-family: var(--f-mono); font-size: 12px; line-height: 1.45; padding: 8px 10px; border-radius: 6px; width: max-content; max-width: 100%; transform: translateY(calc(-100% - 10px)); }
+.controls { display: flex; justify-content: flex-end; margin-top: 8px; }
+button { font: 500 13px var(--f-body); color: var(--accent); background: transparent; border: 1px solid var(--rule); border-radius: 6px; padding: 6px 12px; cursor: pointer; }
+button:hover { border-color: var(--accent); }
+button:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.intro { background: var(--card); border: 1px solid var(--rule); border-left: 3px solid var(--accent); border-radius: 10px; padding: 14px 18px; font-size: 15px; color: var(--ink-2); max-width: 64ch; }
+.intro p { margin: 0; }
+.intro b { color: var(--ink); }
+.prose { display: grid; gap: 14px; max-width: 64ch; }
+.prose p { margin: 0; }
+.prose h2 { font-family: var(--f-display); font-size: 20px; margin: 8px 0 0; }
+.foot { font-size: 13px; color: var(--ink-3); border-top: 1px solid var(--rule); padding-top: 16px; display: grid; gap: 8px; }
+.foot p { margin: 0; }
+.foot h3 { font-family: var(--f-display); font-size: 14px; font-weight: 500; color: var(--ink-2); margin: 14px 0 4px; }
+details summary { cursor: pointer; color: var(--ink-2); font-size: 14px; }
+.foot, .foot details { min-width: 0; }
+.tbl { overflow-x: auto; margin-top: 8px; }
+table { border-collapse: collapse; font-family: var(--f-mono); font-size: 12.5px; font-variant-numeric: tabular-nums; width: 100%; }
+th, td { text-align: right; padding: 5px 10px; border-bottom: 1px solid var(--rule); }
+th:first-child, td:first-child { text-align: left; }
+th { color: var(--ink-3); font-weight: 500; }
+@media (max-width: 560px) { svg text, svg .lab, svg .lab-hi, svg .val-hi, svg .ext-lab { font-size: 12.5px; } }
+@media (prefers-reduced-motion: reduce) { * { transition: none !important; animation: none !important; } }
+</style>
+<meta name="description" content="Basilisk 5 with lookahead search reached first place on the Spellbench Pauper leaderboard at 1,710.3 Elo (1,658.2 without search), live delayed training crossed 176.7 million games, Basilisk 4 arrived on mobile, and Vintage Cube engineering speedups merged.">
+<link rel="canonical" href="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-25-basilisk-5-crosses-1700/">
+<link rel="alternate" type="application/atom+xml" title="MTG Kernel Weekly" href="../feed.xml">
+<meta property="og:type" content="article">
+<meta property="og:site_name" content="MTG Kernel">
+<meta property="og:title" content="Basilisk 5 crosses 1,700 Elo, 176 million games, and a faster Cube">
+<meta property="og:description" content="Basilisk 5 with lookahead search reached first place on the Spellbench Pauper leaderboard at 1,710.3 Elo (1,658.2 without search), live delayed training crossed 176.7 million games, Basilisk 4 arrived on mobile, and Vintage Cube engineering speedups merged.">
+<meta property="og:url" content="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-25-basilisk-5-crosses-1700/">
+<meta property="og:image" content="https://mtg-kernel.github.io/mtg-kernel/blog/2026-12-25-basilisk-5-crosses-1700/og.png">
+<meta property="og:image:width" content="1200">
+<meta property="og:image:height" content="630">
+<meta name="twitter:card" content="summary_large_image">
+</head>
+<body>
+
+<div class="wrap">
+  <nav class="nav" aria-label="Site"><a href="../">All weekly posts</a><a href="../../studio/">Watch the bot play (replay viewer)</a><a href="https://github.com/mtg-kernel/mtg-kernel">Code on GitHub</a></nav>
+  <header>
+    <div class="eyebrow"><span>MTG Kernel weekly</span><span>#6</span><span>Dec 25, 2026</span></div>
+    <h1>Basilisk 5 crosses <em>1,700 Elo</em>, 176 million games, and a faster Cube</h1>
+    <p class="dek">Basilisk 5 and lookahead search topped the public Pauper leaderboard at 1,710.3 Elo. Meanwhile, live delayed training crossed 176.7 million games, Basilisk 4 reached mobile browsers, and Vintage Cube engine speedups merged.</p>
+  </header>
+
+  <aside class="intro"><p><b>New here?</b> MTG Kernel is an open-source project teaching a computer to play Magic: The Gathering from scratch. It has never watched a human play. The bot learns by playing itself and earlier bots. Its only reward comes from winning. Each week we share one chart about what it learned.</p></aside>
+
+  <section class="card" aria-labelledby="c1t">
+    <div class="chart-head">
+      <div>
+        <p class="chart-title" id="c1t">Public Pauper leaderboard (Spellbench snapshot, Dec 23, 2026)</p>
+        <p class="chart-sub">Elo ratings across 13 bots and 4,224 rated games (zero draws or halts), anchored at 1,000 for random play. Whiskers show 95% confidence ranges across seat-swapped pairs.</p>
+      </div>
+      <div class="big"><div class="n" id="bigN">1,710.3</div><div class="l" id="bigL">Elo for Basilisk 5 + search, rank 1 of 13</div></div>
+    </div>
+    <div class="svgbox" id="box1">
+      <svg id="c1" viewBox="0 0 720 440" role="img" aria-label="Public Spellbench Pauper leaderboard snapshot from Dec 23, 2026 (4,224 rated games across 13 bots, random anchored at 1,000.0 Elo): Basilisk 5 with search ranks first at 1,710.3 Elo (95 percent range 1,645.3 to 1,782.5), Basilisk 5 ranks second at 1,658.2 Elo, Basilisk 3 is third at 1,618.8 Elo, and external bot MageZero P1 joins at ninth with 1,299.4 Elo."></svg>
+      <div class="tip" id="tip" hidden></div>
+    </div>
+    <div class="legend">
+      <span><i class="sw"></i>Basilisk 5 entries (Dec 23)</span>
+      <span><i class="sw bas"></i>Earlier Basilisk bots</span>
+      <span><i class="sw ext"></i>External entrant (Dec 22)</span>
+      <span><i class="sw oth"></i>Other bots</span>
+      <span><i class="sw ci"></i>95% confidence range</span>
+    </div>
+    <div class="controls"><button id="replay" type="button">Replay the ladder</button></div>
+  </section>
+
+  <article class="prose">
+    <h2>Basilisk 5 and search cross 1,700 Elo</h2>
+    <p>On December 23, two new MTG Kernel bots topped the public Spellbench Pauper leaderboard (4,224 rated games, 13 bots, zero draws or halts). Basilisk 5, a newer checkpoint from our live self-play run, reached 1,658.2 Elo (307 wins, 77 losses), ahead of Basilisk 3 at 1,618.8. Adding a short lookahead search lifted Basilisk 5 to first place at 1,710.3 Elo (324 wins, 60 losses). An external bot, MageZero P1, joined on December 22 at 1,299.4 Elo. Because entrants play three shared reference bots rather than each other, top 95% ranges overlap, and the board omits mulligans and action windows.</p>
+
+    <h2>176.7 million live games and mobile play</h2>
+    <p>Separately from playing strength, live delayed Pauper training reached 176.7 million games (1,472,592 updates) by December 25, adding 69.6 million in one week. After slower storage recounts reached 81 minutes, an updated restart step completed clean unattended resumes. Stage 2 stays on its December 17 hold. Publicly, Basilisk 3 and 4 shipped on Hugging Face, and Basilisk 4 plays on mobile browsers (#1395).</p>
+
+    <h2>Faster Vintage Cube engineering</h2>
+    <p>Purely on engineering (real Cube play training remains pending), merged pull requests added readable Cube action labels (#1371), by-name tracking of revealed hands (#1400, #1425), copy and tapping fixes (#1509, #1538, #1666), and card survey tools (#1629). Caching creature checks sped Cube games by about 10% (#1720), and a profiled build cut 22% to 24% off a synthetic full-update benchmark with identical outputs (#1845).</p>
+
+    <h2>Next week</h2>
+    <p>Follow the <a href="../feed.xml">RSS feed</a>, read the <a href="https://github.com/mtg-kernel/mtg-kernel">code on GitHub</a>, or <a href="../../">play against Basilisk 4 in the browser</a>.</p>
+  </article>
+
+  <footer class="foot">
+    <details>
+      <summary>Show the numbers</summary>
+      <h3>Spellbench Pauper leaderboard (snapshot 2026-12-23-2)</h3>
+      <p>4,224 rated games across 13 bots (33 blocks, zero draws, forfeits, or halts), anchored at 1,000.0 Elo for random play. Basilisk 5 entered instead of Basilisk 4 after scoring 53.1% in a pre-declared 6,144-game unrated match. Search runs under evaluation 3.1.0 using the engine's position view (some positions lack one, and it does not name revealed opponent hand cards). MageZero P1 is an external public Pauper bot without search (in an unrated dry run, 5% of decisions fell back to a default). This board plays without London mulligans or action windows.</p>
+      <div class="tbl"><table id="tbl-board"><thead><tr><th scope="col">Rank</th><th scope="col">Bot</th><th scope="col">Elo</th><th scope="col">95% range</th><th scope="col">Record (W-L)</th></tr></thead><tbody></tbody></table></div>
+
+      <h3>Operations and engineering metrics (Dec 18 to Dec 25, 2026; not playing strength)</h3>
+      <div class="tbl"><table><thead><tr><th scope="col">Area</th><th scope="col">Metric</th><th scope="col">Status</th></tr></thead><tbody>
+        <tr><td>Live delayed Pauper run (Dec 25 12:41Z)</td><td>1,472,592 updates / 176.71M games (+69.62M since Dec 18; ~4,061 to 4,223 updates/h)</td><td>Running</td></tr>
+        <tr><td>Storage recount pauses &amp; restart v2</td><td>34 min (Dec 16) to 67 min (Dec 21) to 81 min (Dec 24); clean unattended v2 resumes</td><td>Active</td></tr>
+        <tr><td>Stage 2 training</td><td>On storage-ledger hold since Dec 17 at sequence 396,928</td><td>Held</td></tr>
+        <tr><td>Public releases &amp; browser play (#1395)</td><td>Basilisk 3 &amp; 4 published on Hugging Face (Dec 21); Basilisk 4 mobile browser play</td><td>Merged / Public</td></tr>
+        <tr><td>Cube engine &amp; trainer speed (#1720, #1818, #1833, #1845)</td><td>Creature-check cache ~10% faster Cube games; profiled build 22% to 24% faster on synthetic full-update benchmark (172 files identical)</td><td>Merged</td></tr>
+        <tr><td>Cube labels, hand tracking &amp; survey (#1371, #1400, #1425, #1629)</td><td>Plain action labels, by-name revealed hand tracking, copy/tapping fixes (#1509, #1538, #1666), survey recording</td><td>Merged</td></tr>
+      </tbody></table></div>
+    </details>
+    <p>Playing-strength numbers come from the public Spellbench Pauper snapshot (2026-12-23-2), where top confidence ranges overlap and mulligans and action windows are off. Live run counts, Stage 2 status, and Vintage Cube speedups are engineering updates rather than playing strength; Stage 2 results and real Cube play training remain pending.</p>
+  </footer>
+</div>
+
+<script>
+(function () {
+  var bots = [
+    { rank: 1,  name: "Basilisk 5 + search", short: "Basilisk 5 srch", elo: 1710.3, low: 1645.3, high: 1782.5, w: 324, l: 60,  g: 384,  group: "new", note: "vs Basilisk 1: 111-17 (86.7%)<br>vs Basilisk 1 argmax: 101-27 (78.9%)<br>vs Archon 3: 112-16 (87.5%)" },
+    { rank: 2,  name: "Basilisk 5",          short: "Basilisk 5",      elo: 1658.2, low: 1597.5, high: 1724.6, w: 307, l: 77,  g: 384,  group: "new", note: "vs Basilisk 1: 97-31 (75.8%)<br>vs Basilisk 1 argmax: 99-29 (77.3%)<br>vs Archon 3: 111-17 (86.7%)" },
+    { rank: 3,  name: "Basilisk 3",          short: "Basilisk 3",      elo: 1618.8, low: 1558.3, high: 1683.6, w: 292, l: 92,  g: 384,  group: "bas", note: "Previous #1 (Nov 26 snapshot)" },
+    { rank: 4,  name: "Basilisk 2",          short: "Basilisk 2",      elo: 1547.0, low: 1489.7, high: 1608.6, w: 260, l: 124, g: 384,  group: "bas" },
+    { rank: 5,  name: "Basilisk 1 (argmax)", short: "Basilisk 1 max",  elo: 1449.2, low: 1399.1, high: 1503.1, w: 444, l: 580, g: 1024, group: "bas" },
+    { rank: 6,  name: "Basilisk 1",          short: "Basilisk 1",      elo: 1442.0, low: 1390.6, high: 1494.4, w: 531, l: 621, g: 1152, group: "bas" },
+    { rank: 7,  name: "Basilisk 1 + search", short: "Basilisk 1 srch", elo: 1397.9, low: 1338.8, high: 1457.4, w: 181, l: 203, g: 384,  group: "bas" },
+    { rank: 8,  name: "Archon 3",            short: "Archon 3",        elo: 1362.1, low: 1311.8, high: 1411.6, w: 581, l: 827, g: 1408, group: "oth" },
+    { rank: 9,  name: "MageZero P1",         short: "MageZero P1",     elo: 1299.4, low: 1248.6, high: 1353.2, w: 193, l: 191, g: 384,  group: "ext", note: "External public Pauper bot (Dec 22)" },
+    { rank: 10, name: "gorge ar8",           short: "gorge ar8",       elo: 1288.0, low: 1243.7, high: 1333.7, w: 452, l: 444, g: 896,  group: "oth" },
+    { rank: 11, name: "Archon 2",            short: "Archon 2",        elo: 1242.8, low: 1200.4, high: 1291.3, w: 364, l: 404, g: 768,  group: "oth" },
+    { rank: 12, name: "heuristic",           short: "heuristic",       elo: 1163.0, low: 1121.9, high: 1207.4, w: 214, l: 298, g: 512,  group: "oth" },
+    { rank: 13, name: "random (anchor)",     short: "random",          elo: 1000.0, low: 1000.0, high: 1000.0, w: 81,  l: 303, g: 384,  group: "oth" }
+  ];
+
+  var NS = "http://www.w3.org/2000/svg";
+  function el(tag, attrs, parent) {
+    var e = document.createElementNS(NS, tag);
+    for (var k in attrs) e.setAttribute(k, attrs[k]);
+    if (parent) parent.appendChild(e);
+    return e;
+  }
+  function fmtElo(v) { return v.toLocaleString("en-US", { minimumFractionDigits: 1, maximumFractionDigits: 1 }); }
+
+  var svg = document.getElementById("c1");
+  var narrow = svg.parentNode.clientWidth < 520;
+  var W = narrow ? 420 : 720, H = narrow ? 460 : 440;
+  var L = narrow ? 132 : 172, R = narrow ? 56 : 70, T = 14, B = 42;
+  svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+
+  var xMin = 980, xMax = 1825;
+  function X(v) { return L + (v - xMin) / (xMax - xMin) * (W - L - R); }
+  var rowStep = (H - T - B) / bots.length;
+  function Y(i) { return T + (i + 0.5) * rowStep; }
+
+  // Grid lines and x-axis ticks
+  [1000, 1150, 1300, 1450, 1600, 1750].forEach(function (v) {
+    el("line", { x1: X(v), x2: X(v), y1: T, y2: H - B, stroke: "var(--grid)", "stroke-width": 1 }, svg);
+    el("text", { x: X(v), y: H - B + 18, "text-anchor": "middle" }, svg).textContent = v.toLocaleString("en-US");
+  });
+  el("text", { x: (L + W - R) / 2, y: H - 4, "text-anchor": "middle", class: "lab" }, svg).textContent = "Spellbench Pauper rating (Elo, random = 1,000)";
+
+  var rows = bots.map(function (b, i) {
+    var y = Y(i);
+    var g = el("g", {}, svg);
+    el("line", { x1: L, x2: W - R, y1: y, y2: y, stroke: "var(--grid)", "stroke-width": 1, "stroke-opacity": 0.55 }, g);
+    var col = b.group === "new" ? "var(--accent)" : (b.group === "bas" ? "var(--basilisk)" : (b.group === "ext" ? "var(--ext)" : "var(--other)"));
+
+    el("text", {
+      x: L - 10, y: y + 4, "text-anchor": "end",
+      class: b.group === "new" ? "lab-hi" : (b.group === "ext" ? "ext-lab" : "lab")
+    }, g).textContent = narrow ? b.short : b.name;
+
+    if (b.high > b.low) {
+      el("line", {
+        x1: X(b.low), x2: X(b.high), y1: y, y2: y,
+        stroke: col, "stroke-width": b.group === "new" ? 3 : 2, "stroke-linecap": "round",
+        "stroke-opacity": b.group === "new" ? 0.92 : 0.68
+      }, g);
+    }
+
+    el("circle", {
+      cx: X(b.elo), cy: y, r: b.group === "new" ? 5.5 : 4.2,
+      fill: col, stroke: "var(--card)", "stroke-width": 2
+    }, g);
+
+    el("text", {
+      x: X(b.high) + 7, y: y + 4, "text-anchor": "start",
+      class: b.group === "new" ? "val-hi" : (b.group === "ext" ? "ext-lab" : "lab")
+    }, g).textContent = b.group === "new" ? fmtElo(b.elo) : Math.round(b.elo);
+
+    return { g: g, b: b, y: y };
+  });
+
+  // Hover tooltip
+  var tip = document.getElementById("tip"), box = document.getElementById("box1");
+  function show(evt) {
+    var r = svg.getBoundingClientRect(), sy = (evt.clientY - r.top) * H / r.height;
+    var best = null, bd = 1e9;
+    rows.forEach(function (row) {
+      var d = Math.abs(row.y - sy);
+      if (d < bd) { bd = d; best = row; }
+    });
+    if (!best || bd > rowStep * 0.6) { tip.hidden = true; return; }
+    var b = best.b;
+    var rangeText = b.high > b.low ? "95% range: " + fmtElo(b.low) + " to " + fmtElo(b.high) : "Anchor (fixed at 1,000.0)";
+    var html = "#" + b.rank + " " + b.name + "<br><b>" + fmtElo(b.elo) + " Elo</b> (" + b.w + "W-" + b.l + "L in " + b.g + " games)<br>" + rangeText;
+    if (b.note) html += "<br>" + b.note;
+    tip.innerHTML = html;
+    tip.hidden = false;
+    var px = X(b.elo) * r.width / W;
+    var centered = px - tip.offsetWidth / 2;
+    tip.style.left = Math.max(0, Math.min(centered, box.clientWidth - tip.offsetWidth)) + "px";
+    tip.style.top = (best.y * r.height / H) + "px";
+  }
+  svg.addEventListener("pointermove", show);
+  svg.addEventListener("pointerleave", function () { tip.hidden = true; });
+
+  // Replay animation
+  var bigN = document.getElementById("bigN"), bigL = document.getElementById("bigL");
+  var timer = null;
+  document.getElementById("replay").addEventListener("click", function () {
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+    if (timer) { clearTimeout(timer); timer = null; }
+    rows.forEach(function (row) { row.g.style.opacity = 0; });
+    var order = rows.slice().reverse();
+    var step = 0;
+    function tick() {
+      if (step >= order.length) {
+        bigN.textContent = "1,710.3";
+        bigL.textContent = "Elo for Basilisk 5 + search, rank 1 of 13";
+        timer = null;
+        return;
+      }
+      var cur = order[step];
+      cur.g.style.opacity = 1;
+      bigN.textContent = fmtElo(cur.b.elo);
+      bigL.textContent = "Elo for " + cur.b.name + ", rank " + cur.b.rank + " of 13";
+      step += 1;
+      timer = setTimeout(tick, 140);
+    }
+    tick();
+  });
+
+  // Leaderboard table
+  var tb = document.querySelector("#tbl-board tbody");
+  bots.forEach(function (b) {
+    var tr = tb.insertRow();
+    var range = b.high > b.low ? fmtElo(b.low) + " to " + fmtElo(b.high) : "1,000.0 (anchor)";
+    ["#" + b.rank, b.name, fmtElo(b.elo), range, b.w + "-" + b.l + " (" + b.g + ")"].forEach(function (val) {
+      tr.insertCell().textContent = val;
+    });
+  });
+})();
+</script>
+</body>
+</html>
