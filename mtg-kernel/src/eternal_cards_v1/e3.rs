@@ -2353,7 +2353,10 @@ pub(crate) fn playable_land_back_face(state: &GameState, card: ObjectId) -> bool
 
 /// Plays the land face of a modal double-faced card. "As this land enters,
 /// you may pay 3 life. If you don't, it enters tapped." is asked right after
-/// it enters, before anything else happens.
+/// it enters, before anything else happens. Under Blood Moon the land has lost
+/// that ability as it enters, so nobody is asked and the land isn't tapped for it
+/// (614.12). Something else, such as Root Maze, can still tap it.
+/// `removal_timestamp` still misses some of these effects (#1451, #1497).
 pub(crate) fn play_land_back_face(
     state: &mut GameState,
     player: PlayerId,
@@ -2364,7 +2367,10 @@ pub(crate) fn play_land_back_face(
         ProposedEvent::transformed_battlefield_return(card, 1, player),
     )?;
     let live = state.objects.get(card);
-    if live.zone == Zone::Battlefield && live.v4.face_index == 1 {
+    if live.zone == Zone::Battlefield
+        && live.v4.face_index == 1
+        && crate::eternal_legacy_e8a_v1::statics::removal_timestamp(state, card).is_none()
+    {
         let entering = link(state, card);
         e3_mut(state).springs_entering.push(entering);
         #[cfg(feature = "eternal-fixtures")]
@@ -2796,6 +2802,15 @@ fn answer_entry_choice_inner(state: &mut GameState, option: u16) -> Result<(), S
             })
             .unwrap_or_default();
         e3_mut(state).springs_entering = still_entering;
+        // A game saved before #1752 can still ask this about a land face that
+        // entered under Blood Moon. If `removal_timestamp` finds the effect,
+        // neither answer changes whether the land is tapped, and nobody pays.
+        if state.objects.get(entering.object).v4.face_index == 1
+            && crate::eternal_legacy_e8a_v1::statics::removal_timestamp(state, entering.object)
+                .is_some()
+        {
+            return Ok(());
+        }
         if option == 0 {
             // "If you don't, it enters tapped."
             if !state.objects.get(entering.object).tapped {
