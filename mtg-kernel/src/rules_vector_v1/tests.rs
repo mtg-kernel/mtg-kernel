@@ -1493,6 +1493,11 @@ const OTHER_KEYED_NAMES: &[(&str, &str, &str)] = &[
         "Dress Down",
         "read via granted_ward_survives: compares the time of its ability removal with a granted ward; the removal itself is a native static in eternal_legacy_e7a_v1 that frozen V1 doesn't extract",
     ),
+    (
+        "engine.rs",
+        "Curie, Emergent Intelligence",
+        "read via may_pay_for_its_exile: an artifact exiled for her ability may tap for its mana only if it is a creature card and no copy; the ability itself is a native program in eternal_legacy_e7a_v1 that frozen V1 doesn't extract",
+    ),
 ];
 
 const RULES_MODULES: &[(&str, &str)] = &[
