@@ -5250,6 +5250,9 @@ fn cube_copies_load_accepts_a_covered_copy_of_an_uncopied_metamorph() {
     }
 }
 
+#[path = "eternal_cube_c8b_v1/plain_metamorph.rs"]
+mod plain_metamorph;
+
 /// Superior Spider-Man entered as Myr Enforcer and was Llanowar Elves through
 /// Saheeli until last turn. A returned Metamorph copies him. A save changed to
 /// say that it copied plain Elves is refused, because no copy without a receipt
