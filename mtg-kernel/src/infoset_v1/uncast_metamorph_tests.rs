@@ -799,3 +799,55 @@ fn issue1731_a_metamorph_from_flash_keeps_the_trigger_of_its_copy() {
         check(&state, &lists, &label, Next::Through(None));
     }
 }
+
+/// The opponent destroys a reanimated Metamorph that is a copy of Cryogen Relic
+/// with Assassin's Trophy, and `me` has to choose whether they search for a
+/// land. The trigger for leaving still waits (#1731). It needs what the
+/// Metamorph was a copy of, and so does the record of the copy (#1729). In
+/// every export `me` draws the card.
+#[test]
+fn issue1731_a_destroyed_uncast_metamorph_triggers_as_its_copy() {
+    let [relic, trophy] = ["Cryogen Relic", "Assassin's Trophy"];
+    for me in BOTH {
+        let opponent = me.opponent();
+        let mine = [METAMORPH, "Reanimate"];
+        let (mut state, lists) = deal(me, &mine, &["Lightning Bolt", relic, trophy]);
+        let [card, reanimate] = mine.map(|name| in_hand(&state, me, name));
+        let [donor, trophy] = [relic, trophy].map(|name| in_hand(&state, opponent, name));
+        put(&mut state, donor, Zone::Battlefield);
+        settle(&mut state, &[]);
+        put(&mut state, card, Zone::Graveyard);
+        let black = [(ManaColor::B, 1)];
+        cast(&mut state, me, reanimate, &black, &[card, donor]);
+        assert_eq!(shown(&state, card), relic);
+        pass_turns(&mut state, 1, &[]);
+
+        let mana = [(ManaColor::B, 1), (ManaColor::G, 1)];
+        float(&mut state, opponent, &mana);
+        act(&mut state, Action::CastSpell(trophy)).unwrap();
+        loop {
+            let decision = advance_until_decision(&mut state);
+            if state.objects.get(card).zone == Zone::Graveyard {
+                assert!(
+                    matches!(decision, Decision::ChooseEffectOption { player, .. }
+                    if player == me)
+                );
+                break;
+            }
+            act(&mut state, reply(&decision, &[card])).unwrap();
+        }
+        let mut unread = state.engine.event_log.iter();
+        assert!(unread.any(|event| matches!(event,
+            CommittedEvent::ZoneChange { object, .. } if *object == card)));
+
+        let label = format!("Assassin's Trophy on the copy, {me:?}");
+        let hand = |game: &GameState| game.players[me.index()].hand.len();
+        for (at, mut game, _) in with_loaded_games(&state, &lists, &label, [card]) {
+            let before = hand(&game);
+            act(&mut game, Action::ChooseEffectOption(0)).unwrap();
+            settle(&mut game, &[]);
+            assert_eq!(hand(&game), before + 1, "{at}");
+        }
+        check(&state, &lists, &label, Next::Through(None));
+    }
+}
