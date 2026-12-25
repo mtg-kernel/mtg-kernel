@@ -6,8 +6,8 @@
 //! through both the native encoder and the export for the reference.
 
 use super::vintage_start_tests::{
-    choose, decision, id, keep_both, list, main_state, menu, numbers, position, rows, start, take,
-    tensor, vintage,
+    choose, decision, id, keep_both, list, main_state, menu, numbers, position, rows, start,
+    start_unregistered, take, tensor, vintage,
 };
 use crate::eternal_e5a_v1::phasing::{any, phase_out, phased_out};
 use crate::event::{propose_and_commit, ProposedEvent};
@@ -162,9 +162,85 @@ fn differing(left: &[f32], right: &[f32]) -> Vec<usize> {
         .collect()
 }
 
+/// Every number of a decision except the order of its rows: the state, then
+/// the objects, the edges and the actions, each sorted.
+fn unordered(game: &FastActorSessionV1) -> [Vec<Vec<i64>>; 4] {
+    let tensor = encoded(game);
+    let row = |features: &[f32], count: usize, index: usize| -> Vec<i64> {
+        let width = features.len() / count;
+        features[index * width..(index + 1) * width]
+            .iter()
+            .map(|x| i64::from(x.to_bits()))
+            .collect()
+    };
+    let nodes = tensor.object_card_ids.len();
+    let node = |index: i64| -> Vec<i64> {
+        let Ok(index) = usize::try_from(index) else {
+            return vec![index];
+        };
+        let mut facts = vec![tensor.object_groups[index], tensor.object_card_ids[index]];
+        facts.extend(row(&tensor.object_features, nodes, index));
+        facts
+    };
+    let objects = (0..nodes).map(|index| node(index as i64)).collect();
+    let count = tensor.edge_source_indices.len();
+    let edges = (0..count)
+        .map(|index| {
+            let mut facts = row(&tensor.edge_features, count, index);
+            facts.extend(node(tensor.edge_source_indices[index]));
+            facts.extend(node(tensor.edge_target_indices[index]));
+            facts
+        })
+        .collect();
+    let refs = tensor.action_ref_action_indices.len();
+    let count = menu(game).len();
+    let actions = (0..count)
+        .map(|action| {
+            let mut facts = row(&tensor.action_features, count, action);
+            for index in 0..refs {
+                if tensor.action_ref_action_indices[index] == action as i64 {
+                    facts.push(tensor.action_ref_card_ids[index]);
+                    facts.extend(row(&tensor.action_ref_features, refs, index));
+                    facts.extend(node(tensor.action_ref_node_indices[index]));
+                }
+            }
+            facts
+        })
+        .collect();
+    let state = vec![row(&tensor.state, 1, 0)];
+    let mut parts: [Vec<Vec<i64>>; 4] = [state, objects, edges, actions];
+    for part in &mut parts {
+        part.sort_unstable();
+    }
+    parts
+}
+
+/// The edges between permanents of `names`: relation, source and target card.
+fn links(tensor: &NativeFlatDecisionTensorV2, names: &[&str]) -> Vec<(usize, i64, i64)> {
+    const ROLES: usize = 14;
+    let tokens: Vec<i64> = names.iter().map(|name| i64::from(id(name)) + 1).collect();
+    let count = tensor.edge_source_indices.len();
+    let width = tensor.edge_features.len() / count.max(1);
+    let card = |index: i64| tensor.object_card_ids[usize::try_from(index).unwrap()];
+    let mut found: Vec<_> = (0..count)
+        .map(|edge| {
+            let roles = &tensor.edge_features[edge * width..edge * width + ROLES];
+            (
+                roles.iter().position(|&role| role == 1.0).unwrap(),
+                card(tensor.edge_source_indices[edge]),
+                card(tensor.edge_target_indices[edge]),
+            )
+        })
+        .filter(|(_, source, target)| tokens.contains(source) && tokens.contains(target))
+        .collect();
+    found.sort_unstable();
+    found
+}
+
 /// Both players see a phased-out creature as one row that is neither an
 /// exiled card's nor a battlefield card's. Once it is back, and from then
-/// on, every number is the one of the game where the Gates chose nothing.
+/// on, every number is the one of the game where the Gates chose nothing. Only
+/// its place among the rows is new: it is the last of its battlefield.
 #[test]
 fn vintage_start_a_phased_out_creature_is_a_row_until_it_returns() {
     for actor in SEATS {
@@ -228,12 +304,30 @@ fn vintage_start_a_phased_out_creature_is_a_row_until_it_returns() {
                 for game in [&mut phased, &mut declined] {
                     until(game, back);
                 }
-                let [now, never] = [&phased, &declined].map(encoded);
-                assert!(
-                    numbers(&now) == numbers(&never),
-                    "{actor:?} {owner:?}: a trace of phasing {turns} turns later"
-                );
-                row(&now, battlefield_of(owner, owner), ELF);
+                let [now, never] = [&phased, &declined].map(unordered);
+                for (part, (now, never)) in ["state", "objects", "edges", "actions"]
+                    .into_iter()
+                    .zip(now.iter().zip(&never))
+                {
+                    let traces: Vec<_> = now
+                        .iter()
+                        .zip(never)
+                        .map(|(now, never)| {
+                            (0..now.len().max(never.len()))
+                                .filter(|&at| now.get(at) != never.get(at))
+                                .collect::<Vec<_>>()
+                        })
+                        .filter(|columns| !columns.is_empty())
+                        .collect();
+                    assert!(
+                        now.len() == never.len() && traces.is_empty(),
+                        "{actor:?} {owner:?}: a trace of phasing {turns} turns later in the {part}, \
+                         {} and {} rows: {traces:?}",
+                        now.len(),
+                        never.len()
+                    );
+                }
+                row(&encoded(&phased), battlefield_of(owner, owner), ELF);
             }
         }
     }
@@ -333,13 +427,15 @@ fn equipped(actor: PlayerId) -> (FastActorSessionV1, ObjectId, ObjectId) {
 fn vintage_start_attached_permanents_phase_out_with_their_creature() {
     for actor in SEATS {
         let (mut game, gates, elf) = equipped(actor);
-        let edges = encoded(&game).edge_source_indices.len();
+        let names = [ELF, "Umezawa's Jitte", "Nettlecyst"];
+        let attached = links(&encoded(&game), &names);
+        assert!(attached.len() >= 4, "{attached:?}");
         phase(&mut game, gates, elf, false);
         let out = encoded(&game);
-        for name in [ELF, "Umezawa's Jitte", "Nettlecyst"] {
+        for name in names {
             assert_eq!(rows(&out, Group::Exile, name), 1, "{name}");
         }
-        assert!(out.edge_source_indices.len() >= edges);
+        assert_eq!(links(&out, &names), attached);
         until(&mut game, |state| !any(state));
         assert_eq!(game.game_state().objects.get(elf).attachments.len(), 2);
 
@@ -513,7 +609,7 @@ fn vintage_start_random_games_with_talon_gates_always_encode() {
         let mut spec = vintage([deck("a"), deck("b")]);
         spec.seed = seed;
         spec.starting_player = u8::try_from(seed % 2).unwrap();
-        let mut game = start(&spec);
+        let mut game = start_unregistered(&spec);
         let mut picks = SplitMix64::seed(seed);
         for _ in 0..400 {
             let FastActorResponseV1::Decision(d) = game.current_response() else {

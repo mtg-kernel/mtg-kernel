@@ -121,8 +121,9 @@ impl FastActorSessionV1 {
     /// goes to the end of the public exile list, in phase order, with its
     /// card record unchanged. Its reference keeps naming the battlefield
     /// incarnation, so no other row has its group and zone together, and
-    /// every relation or stack entry that names it finds it. Every other
-    /// session keeps `phased_out`, which the scorers refuse.
+    /// every relation or stack entry that names it finds it. A waiting
+    /// trigger of a phased-out source is read like one whose source is gone.
+    /// Every other session keeps `phased_out`, which the scorers refuse.
     pub(crate) fn vintage_phased_out_rows_v1(
         &self,
         observation: &mut crate::policy_observation_v6::ObservationV6,
@@ -136,6 +137,18 @@ impl FastActorSessionV1 {
                 .surface
                 .exile
                 .extend(phased_out.into_iter().map(|permanent| permanent.card));
+        }
+        // The encoder gives the acting player's waiting trigger whose source
+        // is in no zone list a source row of its own, and requires that the
+        // observation doesn't name that source a second time.
+        let waiting = &mut projection.surface.engine_context.pending_triggers;
+        for (row, trigger) in waiting.iter_mut().zip(&self.state.engine.pending_triggers) {
+            if observation.acting_player == trigger.controller.into()
+                && trigger.source_contract.is_some()
+                && crate::state::object_is_phased_out(&self.state, trigger.source)
+            {
+                row.source = None;
+            }
         }
     }
 

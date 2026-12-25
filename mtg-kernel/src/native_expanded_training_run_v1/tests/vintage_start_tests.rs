@@ -10,7 +10,7 @@ use crate::expanded_deck_training_v1::flat_v9_conversion_v1::{
 };
 use crate::expanded_deck_training_v1::london_keep_offset_v1::LondonKeepOffsetV1;
 use crate::expanded_deck_training_v1::tests::vintage_start_tests::{
-    list, replay_stored_episode_v1, stored_pregame_v1, vintage,
+    list, replay_stored_episode_v1, seed_with_powder_v1, stored_pregame_v1, vintage,
 };
 use crate::expanded_deck_training_v1::{ExpandedDeckListV1, PregameAdvantageV1};
 use crate::native_flat_tensorizer_v9::{FEATURE_CONTRACT_DIGEST_V9, FEATURE_ENCODING_DIGEST_V9};
@@ -215,7 +215,7 @@ fn vintage_start_run_collects_updates_stops_goes_on_and_replays() {
 /// offers among them.
 #[test]
 fn vintage_start_run_learns_from_serum_powder_decisions() {
-    let deck = |label: &str, land: &str| list(label, &[(land, 24), ("Serum Powder", 16)], &[]);
+    let deck = |label: &str, land: &str| list(label, &[(land, 36), ("Serum Powder", 4)], &[]);
     let (_root, mut run) = vintage_run_of(
         "vintage-start-powder",
         [
@@ -230,9 +230,13 @@ fn vintage_start_run_learns_from_serum_powder_decisions() {
         first.episode.london_keep_offset = Some(LondonKeepOffsetV1::Scalar(2.5));
         let mut second = first.clone();
         second.episode.id.push_str("-other-seat");
-        second.episode.seed += 100;
+        second.episode.seed += 1_000;
         second.episode.learner_seat ^= 1;
         iteration.episodes.push(second);
+        for scheduled in &mut iteration.episodes {
+            let episode = &mut scheduled.episode;
+            episode.seed = seed_with_powder_v1(episode, episode.seed);
+        }
     }
     let result = run_native_expanded_training_v1(&run, None).unwrap();
     assert_eq!(result["complete"], true);

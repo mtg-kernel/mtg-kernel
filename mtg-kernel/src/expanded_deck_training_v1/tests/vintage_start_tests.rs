@@ -16,7 +16,7 @@ use crate::priority_action_windows_v1::SeatPriorityWindowsV1::{ActionWindowsV1, 
 use crate::rl::ActionSemanticV1 as Action;
 use crate::rl_session::pauper_london_v1::{PauperMulliganModeV1, PauperOpeningV1};
 use crate::rl_session::{FastActorDecisionV1, FastActorResponseV1, FastActorSessionV1};
-use crate::sideboard::DeckFormatV1::Limited40V1;
+use crate::sideboard::{DeckConfigurationV1, DeckFormatV1::Limited40V1};
 use crate::state::{SplitMix64, Step, Zone};
 
 const LURRUS: &str = "Lurrus of the Dream-Den";
@@ -87,6 +87,20 @@ fn plains_deck() -> ExpandedDeckListV1 {
 
 pub(crate) fn start(episode: &ExpandedEpisodeV1) -> FastActorSessionV1 {
     episode_session_v1(episode, &episode.configurations().unwrap()).unwrap()
+}
+
+/// `start` for a fixture deck with more than four copies of a card, which no
+/// registered list can have.
+pub(crate) fn start_unregistered(episode: &ExpandedEpisodeV1) -> FastActorSessionV1 {
+    let configs = episode.selected.each_ref().map(|deck| {
+        DeckConfigurationV1::new_for_format_v1(
+            deck.mainboard.clone(),
+            deck.sideboard.clone(),
+            episode.deck_format,
+        )
+        .unwrap()
+    });
+    episode_session_v1(episode, &configs).unwrap()
 }
 
 pub(crate) fn decision(game: &FastActorSessionV1) -> FastActorDecisionV1 {
@@ -247,6 +261,23 @@ pub(crate) struct StoredPregameV1 {
     pub(crate) decisions: [u64; 2],
     pub(crate) offers: [u64; 2],
     pub(crate) used: [u32; 2],
+}
+
+/// The first seed from `from` on that deals `episode`'s learner a Serum
+/// Powder.
+pub(crate) fn seed_with_powder_v1(episode: &ExpandedEpisodeV1, from: u64) -> u64 {
+    (from..from + 500)
+        .find(|&seed| {
+            let mut spec = episode.clone();
+            spec.seed = seed;
+            let game = start(&spec);
+            let state = game.game_state();
+            state.players[usize::from(spec.learner_seat)]
+                .hand
+                .iter()
+                .any(|&card| state.objects.get(card).card_def == id(POWDER))
+        })
+        .expect("a hand with Serum Powder")
 }
 
 /// Counts a stored episode's pregame decisions along its game. Every stored
@@ -1054,7 +1085,7 @@ fn vintage_start_powder_is_offered_for_every_new_hand() {
     use super::london_keep_offset_v1::PREGAME_STATE_COLUMN_V1;
     let london = |row: &Action| matches!(row, Action::ChooseLondonMulligan { .. });
     for owner in SEATS {
-        let mut game = start(&powder_game(owner));
+        let mut game = start_unregistered(&powder_game(owner));
         to_first_offer(&mut game, owner);
         // Hand, library, exile.
         let sizes = |game: &FastActorSessionV1| {
@@ -1120,7 +1151,7 @@ fn vintage_start_powder_is_offered_for_every_new_hand() {
 #[test]
 fn vintage_start_records_count_used_powders() {
     let episode = powder_game(PlayerId::P0);
-    let mut game = start(&episode);
+    let mut game = start_unregistered(&episode);
     for row in [1, 1, 0] {
         take(&mut game, row);
     }
@@ -1157,7 +1188,7 @@ fn vintage_start_records_count_used_powders() {
 /// the same numbers as against a deck of Swamps.
 #[test]
 fn vintage_start_a_declined_powder_stays_hidden() {
-    let mut powder = start(&powder_game(PlayerId::P0));
+    let mut powder = start_unregistered(&powder_game(PlayerId::P0));
     let swamps = list("swamps", &[("Swamp", 60)], &[]);
     let mut swamp = start(&vintage([swamps, plains_deck()]));
     take(&mut powder, 0);
@@ -1180,7 +1211,7 @@ fn vintage_start_a_keep_seven_seat_declines_powder_silently() {
                 PauperMulliganModeV1::Learned,
                 PauperMulliganModeV1::KeepSeven,
             ]);
-            start(&spec)
+            start_unregistered(&spec)
         });
         let same = |powder: &FastActorSessionV1, swamp: &FastActorSessionV1| {
             assert_eq!(powder.current_response(), swamp.current_response());
@@ -1213,7 +1244,7 @@ fn vintage_start_a_keep_seven_seat_declines_powder_silently() {
 #[test]
 fn vintage_start_a_powder_game_restores_in_the_middle() {
     for seed in 0..4 {
-        let mut game = start(&powder_game(PlayerId::P0));
+        let mut game = start_unregistered(&powder_game(PlayerId::P0));
         take(&mut game, 1);
         assert_offer(&game, PlayerId::P0);
         let snapshot = game.snapshot_v1();
@@ -1252,7 +1283,7 @@ fn vintage_start_a_powder_game_restores_in_the_middle() {
 #[test]
 fn vintage_start_the_export_of_a_powder_offer_names_no_london_fact() {
     for owner in SEATS {
-        let mut game = start(&powder_game(owner));
+        let mut game = start_unregistered(&powder_game(owner));
         to_first_offer(&mut game, owner);
         let export =
             |game: &FastActorSessionV1| game.flat_v9_observation_json_v1(decision(game)).unwrap();
@@ -1270,7 +1301,7 @@ fn vintage_start_the_export_of_a_powder_offer_names_no_london_fact() {
 /// (`test_cube_rust_cases_match_bit_for_bit`).
 pub(crate) fn parity_cases_v1(mut record: impl FnMut(&FastActorSessionV1, &str)) {
     for owner in SEATS {
-        let mut game = start(&powder_game(owner));
+        let mut game = start_unregistered(&powder_game(owner));
         to_first_offer(&mut game, owner);
         record(&game, &format!("powder-first-{}", owner.index()));
         take(&mut game, 1);
