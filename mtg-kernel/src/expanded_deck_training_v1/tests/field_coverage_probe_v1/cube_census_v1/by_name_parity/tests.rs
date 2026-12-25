@@ -211,11 +211,11 @@ fn issue1342_by_name_first_draw_of_turn_one_matches_for_either_player() {
 #[test]
 fn issue1342_by_name_library_search_matches_for_either_starter() {
     let lands = [
-        (DELTA, 8),
-        ("Island", 8),
-        ("Swamp", 8),
-        ("Underground Sea", 8),
-        ("Watery Grave", 8),
+        (DELTA, 4),
+        ("Island", 14),
+        ("Swamp", 14),
+        ("Underground Sea", 4),
+        ("Watery Grave", 4),
     ];
     for starter in [0, 1] {
         let mut game = game(starter, 0, [&lands; 2]);

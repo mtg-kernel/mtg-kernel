@@ -539,6 +539,8 @@ fn plan(inputs: &Value, pool: &CubePoolV1, games: &[Game]) -> Value {
         ),
         "compared_at_each_decision": AT_EACH_DECISION,
         "compared_at_the_end": AT_THE_END,
+        "names_of_known_hand_cards": "The census's view gives the number and the name of each \
+             card. The trainer's view gives the number, and the check adds the number's name.",
         "games": deals.collect::<Vec<_>>(),
     })
 }
