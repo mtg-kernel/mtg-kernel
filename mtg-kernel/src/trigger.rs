@@ -6138,12 +6138,20 @@ fn triggers_from_events(
     }
     let may_trigger = card_defs_with_event_triggers();
     let mut copied_definitions = Vec::new();
+    // What a spell or ability in this batch targets. It can have a ward that
+    // its own card doesn't show: from an Aura, from Innkeeper's Talent or from
+    // disguise.
+    let mut targeted = Vec::new();
     for event in events {
-        if let CommittedEvent::LeftBattlefieldCopyV1 { source, .. } = event {
-            let key = (source.source, source.card_def);
-            if !copied_definitions.contains(&key) {
-                copied_definitions.push(key);
+        match event {
+            CommittedEvent::LeftBattlefieldCopyV1 { source, .. } => {
+                let key = (source.source, source.card_def);
+                if !copied_definitions.contains(&key) {
+                    copied_definitions.push(key);
+                }
             }
+            CommittedEvent::Targeted { target, .. } => targeted.push(*target),
+            _ => {}
         }
     }
     for (id, live_obj) in state.objects.iter() {
@@ -6197,10 +6205,7 @@ fn triggers_from_events(
             // Most objects (lands, vanilla creatures, every library card of a
             // definition with no triggered ability) can never match; skip them
             // without touching their large `CardDef` entry.
-            if !may_trigger[obj.card_def as usize]
-                && (obj.attachments.is_empty()
-                    || crate::standard_cards_v1::granted_wards(state, id).is_empty())
-            {
+            if !may_trigger[obj.card_def as usize] && !targeted.contains(&id) {
                 continue;
             }
             let card = &crate::card_def::CARD_DEFS[obj.card_def as usize];
