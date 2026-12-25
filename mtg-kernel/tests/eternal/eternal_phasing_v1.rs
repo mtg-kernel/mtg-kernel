@@ -547,6 +547,238 @@ fn damage_from_a_phased_out_source_has_its_last_known_deathtouch() {
     assert_eq!(state.players[0].life, 21);
 }
 
+/// `state` as it is and as loaded from its own save.
+fn curie_live_and_reloaded(state: GameState) -> [GameState; 2] {
+    let loaded = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
+    [state, loaded]
+}
+
+/// `actor`'s first main phase with `attacker` on their battlefield.
+fn curie_game(actor: PlayerId, attacker: &str) -> (GameState, ObjectId) {
+    let mut state = game(true);
+    state.active_player = actor;
+    state.priority_player = actor;
+    let attacker = put(&mut state, actor, attacker, Zone::Battlefield);
+    (state, attacker)
+}
+
+/// `attacker` hits the opponent, and its draw waits on the stack with `actor`
+/// holding priority.
+fn curie_hits(state: &mut GameState, actor: PlayerId, attacker: ObjectId) {
+    run_until(state, |_, decision| {
+        matches!(decision, Decision::DeclareAttackers { .. })
+    });
+    act(state, Action::DeclareAttackers(vec![attacker]));
+    run_until(state, |state, decision| {
+        priority_for(actor)(state, decision)
+            && matches!(&state.stack[..], [item] if item.source == attacker)
+    });
+}
+
+/// In response to her draw, Curie becomes a copy of `actor`'s only other
+/// artifact creature.
+fn curie_becomes_a_copy(state: &mut GameState, actor: PlayerId, curie: ObjectId) {
+    pool(state, actor, &[ManaColor::U], 1);
+    act(state, Action::ActivateAbility(curie, 0));
+    run_until(state, |state, decision| {
+        priority_for(actor)(state, decision) && state.stack.len() == 1
+    });
+}
+
+/// The base power saved with the first phased-out permanent.
+fn curie_saved_power(state: &GameState) -> Option<u64> {
+    let saved = serde_json::to_value(state).unwrap();
+    let row = &saved["eternal_v1"]["e5a"]["phased_out"][0];
+    row.get("base_power").map(|power| power.as_u64().unwrap())
+}
+
+/// The draw resolves without its source and draws `count` cards, live and
+/// after a reload while it waits. Then its base power isn't saved any more.
+fn curie_draws(state: GameState, actor: PlayerId, source: ObjectId, count: usize) {
+    assert!(phased_out(&state, source));
+    assert_eq!(state.stack.len(), 1, "the draw waits");
+    assert_eq!(curie_saved_power(&state), Some(count as u64));
+    let hand = |state: &GameState| state.players[actor.index()].hand.len();
+    let before = hand(&state);
+    let ended = curie_live_and_reloaded(state).map(|mut state| {
+        settle(&mut state);
+        assert_eq!(hand(&state), before + count, "{actor:?}");
+        assert!(phased_out(&state, source));
+        assert_eq!(curie_saved_power(&state), None);
+        serde_json::to_value(&state).unwrap()
+    });
+    assert_eq!(ended[0], ended[1]);
+}
+
+/// #1614: Curie, Emergent Intelligence phases out while "draw cards equal to
+/// its base power" waits. The draw uses her base power as she phased out
+/// (608.2h): 1, without her +1/+1 counters.
+#[test]
+fn curies_draw_uses_her_base_power_as_she_phased_out() {
+    for actor in [P0, P1] {
+        let (mut state, curie) = curie_game(actor, "Curie, Emergent Intelligence");
+        state.objects.get_mut(curie).counters.plus1_plus1 = 2;
+        curie_hits(&mut state, actor, curie);
+        phase_out_with_gates(&mut state, actor, curie);
+        public_view(&state);
+        curie_draws(state, actor, curie, 1);
+    }
+}
+
+/// #1614: in response to her draw Curie becomes a copy of Phyrexian
+/// Dreadnought, and then she phases out. Her base power is 12.
+#[test]
+fn curies_draw_uses_the_base_power_of_her_copy_as_she_phased_out() {
+    for actor in [P0, P1] {
+        let (mut state, curie) = curie_game(actor, "Curie, Emergent Intelligence");
+        put(
+            &mut state,
+            actor,
+            "Phyrexian Dreadnought",
+            Zone::Battlefield,
+        );
+        curie_hits(&mut state, actor, curie);
+        curie_becomes_a_copy(&mut state, actor, curie);
+        assert_eq!(engine::effective_base_power(&state, curie), Some(12));
+        phase_out_with_gates(&mut state, actor, curie);
+        curie_draws(state, actor, curie, 12);
+    }
+}
+
+/// #1614: a creature has Curie's ability only through Assimilation Aegis. The
+/// Aegis phases out with it, and its own printing, with base power 2, shows
+/// again. The draw still uses the base power it had as Curie, 1.
+#[test]
+fn a_creature_with_curies_ability_from_aegis_draws_its_last_base_power() {
+    for actor in [P0, P1] {
+        let (mut state, host) = curie_game(actor, "Hypnotic Specter");
+        assert_eq!(engine::effective_base_power(&state, host), Some(2));
+        let model = put(
+            &mut state,
+            actor.opponent(),
+            "Curie, Emergent Intelligence",
+            Zone::Battlefield,
+        );
+        let aegis = put(&mut state, actor, "Assimilation Aegis", Zone::Hand);
+        pool(&mut state, actor, &[ManaColor::U, ManaColor::W], 1);
+        act(&mut state, Action::CastSpell(aegis));
+        let target = run_until(&mut state, |_, decision| {
+            matches!(decision, Decision::ChooseTargets { .. })
+        });
+        assert!(
+            matches!(target, Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(model)))
+        );
+        act(&mut state, Action::ChooseTarget(Target::Object(model)));
+        settle(&mut state);
+        assert_eq!(state.objects.get(model).zone, Zone::Exile);
+        pool(&mut state, actor, &[ManaColor::W; 2], 0);
+        act(&mut state, Action::ActivateAbility(aegis, 0));
+        let target = next(&mut state);
+        assert!(
+            matches!(target, Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&Target::Object(host)))
+        );
+        act(&mut state, Action::ChooseTarget(Target::Object(host)));
+        settle(&mut state);
+        assert_eq!(engine::effective_base_power(&state, host), Some(1));
+
+        curie_hits(&mut state, actor, host);
+        phase_out_with_gates(&mut state, actor, host);
+        assert!(phased_out(&state, aegis));
+        assert_eq!(state.objects.get(host).card_def, id("Hypnotic Specter"));
+        curie_draws(state, actor, host, 1);
+    }
+}
+
+/// #1614: Curie's draw waits for a dredge choice after she phased out. The
+/// game loads at that choice, and the rest of the draw follows.
+#[test]
+fn a_dredge_choice_in_phased_out_curies_draw_survives_a_reload() {
+    for actor in [P0, P1] {
+        let (mut state, curie) = curie_game(actor, "Curie, Emergent Intelligence");
+        put(
+            &mut state,
+            actor,
+            "Phyrexian Dragon Engine",
+            Zone::Battlefield,
+        );
+        curie_hits(&mut state, actor, curie);
+        curie_becomes_a_copy(&mut state, actor, curie);
+        assert_eq!(engine::effective_base_power(&state, curie), Some(2));
+        phase_out_with_gates(&mut state, actor, curie);
+        let thug = put(&mut state, actor, "Golgari Thug", Zone::Graveyard);
+        let hand = state.players[actor.index()].hand.len();
+        let choice = run_until(&mut state, |_, decision| {
+            matches!(decision, Decision::ChooseEffectTargets { .. })
+        });
+        assert!(
+            matches!(&choice, Decision::ChooseEffectTargets { player, source, legal_targets, .. }
+            if *player == actor && *source == curie && legal_targets[..] == [Target::Object(thug)])
+        );
+        for mut state in curie_live_and_reloaded(state) {
+            assert_eq!(next(&mut state), choice);
+            act(&mut state, Action::ChooseEffectTarget(Target::Object(thug)));
+            settle(&mut state);
+            assert_eq!(state.objects.get(thug).zone, Zone::Hand);
+            assert_eq!(state.players[actor.index()].hand.len(), hand + 2);
+        }
+    }
+}
+
+/// The base power is saved and hashed only while a draw of Curie's waits. A
+/// phased-out Curie without one is saved as before.
+#[test]
+fn a_phased_out_curie_records_a_base_power_only_while_her_draw_waits() {
+    for hits in [false, true] {
+        let (mut state, curie) = curie_game(P0, "Curie, Emergent Intelligence");
+        if hits {
+            curie_hits(&mut state, P0, curie);
+        }
+        phase_out_with_gates(&mut state, P0, curie);
+        assert_eq!(curie_saved_power(&state), hits.then_some(1));
+        if hits {
+            let mut saved = serde_json::to_value(&state).unwrap();
+            let row = &mut saved["eternal_v1"]["e5a"]["phased_out"][0];
+            row["base_power"] = json!(2);
+            let other: GameState = serde_json::from_value(saved).unwrap();
+            assert_ne!(state.state_hash(), other.state_hash());
+        }
+    }
+}
+
+/// Stifle counters the draw of a phased-out Curie. Nothing is drawn, and her
+/// base power isn't saved any more.
+#[test]
+fn a_countered_draw_of_a_phased_out_curie_forgets_her_base_power() {
+    for actor in [P0, P1] {
+        let (mut state, curie) = curie_game(actor, "Curie, Emergent Intelligence");
+        curie_hits(&mut state, actor, curie);
+        phase_out_with_gates(&mut state, actor, curie);
+        let [draw] = &state.stack[..] else {
+            panic!("only the draw waits");
+        };
+        let draw = Target::StackItem(draw.v4.stack_item_id);
+        assert_eq!(curie_saved_power(&state), Some(1));
+        let hand = state.players[actor.index()].hand.len();
+        let opponent = actor.opponent();
+        let stifle = put(&mut state, opponent, "Stifle", Zone::Hand);
+        run_until(&mut state, priority_for(opponent));
+        pool(&mut state, opponent, &[ManaColor::U], 0);
+        act(&mut state, Action::CastSpell(stifle));
+        let target = next(&mut state);
+        assert!(
+            matches!(&target, Decision::ChooseTargets { legal_targets, .. }
+            if legal_targets.contains(&draw))
+        );
+        act(&mut state, Action::ChooseTarget(draw));
+        settle(&mut state);
+        assert!(phased_out(&state, curie));
+        assert_eq!(state.players[actor.index()].hand.len(), hand);
+        assert_eq!(curie_saved_power(&state), None);
+    }
+}
+
 #[test]
 fn a_phased_out_curator_records_the_exiled_card_for_its_return() {
     let mut state = game(true);

@@ -2,12 +2,14 @@
 
 use super::{e7a, own_definition, queue_trigger, read_state, E7aOpV1, CURIE};
 use crate::card_def::CARD_DEFS;
-use crate::effect::ExecCtx;
+use crate::effect::{EffectOp, ExecCtx};
 use crate::eternal_cards_v1::owned_draws_v1::{record, JournalV1};
+use crate::eternal_cards_v1::EternalOpV1;
 use crate::event::{CommittedEvent, ProposedEvent};
 use crate::event_history_v1::EventKindV1;
 use crate::ids::{ObjectId, PlayerId};
-use crate::state::{AbilitySourceContractV4, GameState, Zone};
+use crate::standard_cards_v1::StandardOpV1;
+use crate::state::{AbilitySourceContractV4, GameState, ObjectLinkV4, Zone};
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
 
@@ -222,6 +224,31 @@ pub(crate) fn record_departure(state: &mut GameState, at: usize, departure: Depa
     );
 }
 
+/// Whether a combat draw of `source` waits on the stack.
+pub(crate) fn draw_waits(state: &GameState, source: ObjectLinkV4) -> bool {
+    state.stack.iter().any(|item| {
+        matches!(
+            item.inline_effect,
+            Some(EffectOp::StandardV1(StandardOpV1::EternalV1(
+                EternalOpV1::E7aV1(E7aOpV1::CurieDrawBoundV1 { .. })
+            )))
+        ) && item.v4.ability_source_contract.is_some_and(|own| {
+            own.source == source.object && own.zone_change_count == source.zone_change_count
+        })
+    })
+}
+
+/// The base power of `object`, which is about to phase out, if a combat draw
+/// of its own waits on the stack. Phasing out is not a zone change (702.26d),
+/// so it writes no departure, and the draw uses this value (608.2h).
+pub(crate) fn waiting_draw_power(state: &GameState, object: ObjectId) -> Option<u32> {
+    let source = ObjectLinkV4 {
+        object,
+        zone_change_count: state.objects.try_get(object)?.zone_change_count,
+    };
+    draw_waits(state, source).then(|| base_power(state, object))
+}
+
 /// Released Curie triggers were queued directly from combat damage and have
 /// no adjacent CurieCombat receipt. The source may since have left play.
 pub(crate) fn legacy_combat_at(
@@ -273,6 +300,13 @@ pub(crate) fn draw_count(state: &GameState, ctx: &ExecCtx, combat_at: usize) -> 
     }
     if live.zone == Zone::Battlefield && live.zone_change_count == source.zone_change_count {
         return Some(base_power(state, source.source));
+    }
+    let phased = ObjectLinkV4 {
+        object: source.source,
+        zone_change_count: source.zone_change_count,
+    };
+    if let Some(power) = crate::eternal_e5a_v1::phasing::last_known_base_power(state, phased) {
+        return Some(power);
     }
     departed_count_before(state, combat_at, source, state.engine.event_history.len())?
 }
