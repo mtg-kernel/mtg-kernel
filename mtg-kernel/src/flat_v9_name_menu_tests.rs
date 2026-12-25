@@ -447,9 +447,40 @@ const NOTHING_SUSPENDED_V1: &[(&str, &[WayV1])] = {
     ]
 };
 
-/// The questions' tensors on the program before Flash's menus were read, by
-/// label.
-const PINNED_QUESTIONS_V1: &[(&str, &str)] = &[];
+/// The tensors of ordinary questions on the program before Flash's menus were
+/// read. Both seats read the same.
+const PINNED_QUESTIONS_V1: &[(&str, WayV1, &str)] = &[
+    (
+        "Serra's Emissary",
+        WayV1::Ordinary,
+        "55b154d30bb55ea980020ecf589ad94c5062152508a70d685f71ccb4a48f1d17",
+    ),
+    (
+        "Pithing Needle",
+        WayV1::Ordinary,
+        "10f0f9a4052881d15e92be5443c22392ad9dcb58516d6e90fbab74fa11da0399",
+    ),
+    (
+        "Pithing Needle",
+        WayV1::Tinker,
+        "f4bd513a96af73530e4d042686242c08c10ef7996015b9c4caa4fbd6d188feb2",
+    ),
+    (
+        "Pithing Needle",
+        WayV1::UrzasSaga,
+        "d70187ed5a765d26449202c62bd0550aacbd6c23597c58155e9c9f6c0eaea3c8",
+    ),
+    (
+        "Phyrexian Revoker",
+        WayV1::Ordinary,
+        "c7484700dbcf74ad0525f16e7d9e0a54dc316e41723ad554d26d00f0b6eb4692",
+    ),
+    (
+        "Cavern of Souls",
+        WayV1::Ordinary,
+        "3531587d589c6268714a9de5d571b4fd44fa995bc7f8bf6571d5b137c6cc92c8",
+    ),
+];
 
 fn assert_nothing_suspended_v1(cards: &[(&str, &[WayV1])]) {
     let mut faults = Vec::new();
@@ -469,8 +500,8 @@ fn assert_nothing_suspended_v1(cards: &[(&str, &[WayV1])]) {
                 eprintln!("QUESTION {asked}");
                 let pinned = PINNED_QUESTIONS_V1
                     .iter()
-                    .find(|(label, _)| *label == run.label)
-                    .map(|(_, digest)| *digest);
+                    .find(|(card, by, _)| (*card, *by) == (name, way))
+                    .map(|(_, _, digest)| *digest);
                 if suspended.is_some()
                     || visit.outcome != OutcomeV1::Encodes
                     || proven_source_v1(&run.session).is_some()
