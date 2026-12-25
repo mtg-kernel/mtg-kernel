@@ -142,7 +142,11 @@ ACTION_COVERAGE_CONTRACT = {
                   "departed_hideaway_links": ["object", "exiled_by"],
                   "copy_entry_choice": ["step", "producer_stack_index", "entrant", "actor", "candidates",
                                         "option_count", "donor", "meaning", "colors", "cards"]},
-    "validator": "features_v7.py validators with the enumerated exceptions (a)-(j) of B26 and ruling B-F",
+    "validator": "features_v7.py validators with the enumerated exceptions (a)-(k) of B26 and ruling B-F; "
+                 "(k): a pending effect may stand beside pending triggers",
+    "refused": "a menu with activate_replaced_mana_ability_v1, the row of a land tap whose mana another card "
+               "replaces, in both forms: one black mana (Contamination), or one colorless mana in place of two "
+               "or more (Damping Sphere). The whole menu is refused",
     "families": {
         "I": "interposed menus keep their generic rows, proven by the marker and its issuer evidence",
         "L": "choose_legend_permanent rows and member edges, members in public battlefield order",
@@ -202,6 +206,16 @@ ACTION_COVERAGE_ENCODING = {
                         "followed by TargetObject for an object recipient. The number, minimum, maximum and "
                         "value columns carry split_at, minimum, maximum and upper_half. The hash uses "
                         "choose_combat_damage_range with recipient, split_at and upper_half",
+    "land_type_mana_row": "activate_mana_ability with number 1, where an ordinary tap has 0; one Source, a "
+                          "permanent now on the actor's own battlefield; mana_choice W, U, B, R or G, colorless "
+                          "refused; canonical activate_land_type_mana_v1 with source and mana_choice, without the "
+                          "number",
+    "attack_target_row": "choose_target with remaining 1; the attacker as Attacker, in place of Source, and in the "
+                         "source columns; an object target as TargetObject, the opponent as target only in the "
+                         "target columns; canonical choose_attack_target with attacker and target, without "
+                         "remaining",
+    "exile_from_hand_cost_row": "choose_cost_target; Source then Candidate, a card in the actor's own hand; "
+                                "remaining; every cost column zero; canonical cost_kind ExileFromHandV1",
     "copy_option_row": "choose_effect_option; Source then one Card reference to the copied donor; canonical "
                        "copy_of",
     "copy_entry_library": "a Tinker entrant the chooser does not know is its one-card decision-local library",
