@@ -818,6 +818,7 @@ fn popular_necropotence_nineteen_life_in_a_row_never_needs_an_order() {
                 cleanup_priority |= state.step == Step::Cleanup;
                 Action::Pass
             }
+            Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
             Decision::Discard { count, choices, .. } => {
                 assert_eq!((count, choices.len()), (12, 19));
                 Action::Discard(choices[..12].to_vec())
