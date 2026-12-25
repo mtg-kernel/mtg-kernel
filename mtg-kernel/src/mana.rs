@@ -1621,6 +1621,42 @@ fn solve_with_tap_bonuses<T: PartialEq>(
     }
 }
 
+/// Whether tapping everything could give `player` more mana than one color
+/// of the pool can hold. If it can't, there is always room for tap triggers,
+/// and a payment with fewer payers never fits better. This counts all colors
+/// together, and two mana for a permanent that may make only one.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn pool_may_fill(player: PlayerId, state: &GameState) -> bool {
+    let seat = &state.players[player.index()];
+    let floating = seat
+        .mana_pool
+        .iter()
+        .map(|&n| usize::from(n))
+        .sum::<usize>();
+    let mut total = floating + seat.restricted_mana_pool.0.len();
+    for &id in &seat.battlefield {
+        if state.objects.get(id).tapped {
+            continue;
+        }
+        let made = crate::full_text_v1::mana_definition(state, id)
+            .and_then(|def| def.conditional_tap_yield)
+            .map_or(2, |value| {
+                conditional_tap_yield(value, player, state).max(2)
+            });
+        // A land that leaves when tapped for its printed mana has fewer
+        // triggers then, so a granted tap has the most.
+        let triggered = crate::eternal_pauper_e6b_v1::tap_bonus(state, id, false);
+        total += usize::from(made) + triggered.iter().sum::<usize>();
+    }
+    total > usize::from(u8::MAX)
+}
+
+/// Only the eternal catalog plans for tap triggers.
+#[cfg(not(feature = "eternal-fixtures"))]
+pub(crate) fn pool_may_fill(_player: PlayerId, _state: &GameState) -> bool {
+    false
+}
+
 /// Triggered mana is added at the tap, outside the solver's ordinary
 /// yields. Reject a source whose bonus would exceed the final pool, or
 /// use the wide committer if spending the quoted debit first is enough.
@@ -1918,7 +1954,7 @@ fn restriction_permits(
 /// Also return the physical Caverns whose restricted mana can pay this
 /// spell. Keep that information local to planning, including Convoke aliases.
 #[allow(clippy::too_many_arguments)]
-fn gather_sources_for_spell_restrictions_v1(
+pub(crate) fn gather_sources_for_spell_restrictions_v1(
     player: PlayerId,
     state: &GameState,
     creature_spell: bool,

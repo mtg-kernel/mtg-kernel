@@ -16905,9 +16905,15 @@ fn return_choice_keeps_cast_payable(
     {
         return true;
     }
-    let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
+    choice_keeps_cast_payable(pending, object, state)
+}
+
+/// Whether `pending` can still be paid if `object` is chosen next for its
+/// cost, with some choice of whatever the cost needs after that.
+fn choice_keeps_cast_payable(pending: &PendingCast, object: ObjectId, state: &GameState) -> bool {
     let mut projected = pending.clone();
     projected.sacrifice_chosen.push(object);
+    let def = &card_def::CARD_DEFS[state.objects.get(pending.spell).card_def as usize];
     let method = finalized_cast_method(&projected, pending.source_contract.cast_method, def);
     pending_cast_quote_v1(
         def,
@@ -16918,6 +16924,20 @@ fn return_choice_keeps_cast_payable(
         state,
     )
     .is_some()
+}
+
+/// The untapped permanents `pending` can tap next for its cost. One whose
+/// mana the rest of the cost needs is left out: it can't be tapped for both
+/// (#1555).
+fn payable_tap_candidates(
+    pending: &PendingCast,
+    filter: PermanentFilterDef,
+    state: &GameState,
+) -> Vec<ObjectId> {
+    tap_permanent_cost_candidates(pending.controller, state, filter, &pending.sacrifice_chosen)
+        .into_iter()
+        .filter(|&object| choice_keeps_cast_payable(pending, object, state))
+        .collect()
 }
 
 fn cast_single_object_cost_candidates(
@@ -16956,12 +16976,9 @@ fn cast_single_object_cost_candidates(
                 .filter(|&object| return_choice_keeps_cast_payable(pending, object, filter, state))
                 .collect()
         }
-        CastSingleObjectCostV1::TapPermanents(filter, _) => tap_permanent_cost_candidates(
-            pending.controller,
-            state,
-            filter,
-            &pending.sacrifice_chosen,
-        ),
+        CastSingleObjectCostV1::TapPermanents(filter, _) => {
+            payable_tap_candidates(pending, filter, state)
+        }
         CastSingleObjectCostV1::DiscardIslandAndAnother => island_discard_cost_candidates(
             pending.controller,
             pending.spell,
@@ -25675,7 +25692,13 @@ fn validate_single_cast_object_prefix(
     } else if let Some(cost) = single_object_cost {
         let mut unchosen = pending.clone();
         unchosen.sacrifice_chosen.clear();
-        let candidates = cast_single_object_cost_candidates(&unchosen, cost, state);
+        let candidates = if let CastSingleObjectCostV1::TapPermanents(filter, _) = cost {
+            // An older save may have chosen one whose mana the cast needs.
+            // It still loads, and the cast is then undone (#1555).
+            tap_permanent_cost_candidates(pending.controller, state, filter, &[])
+        } else {
+            cast_single_object_cost_candidates(&unchosen, cost, state)
+        };
         // Foil's picks depend on the earlier pick (an Island card first).
         let ordered_pick_illegal = |index: usize, object: &ObjectId| {
             cost == CastSingleObjectCostV1::DiscardIslandAndAnother
@@ -27520,7 +27543,7 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
 
     if let Some(filter) = cast_tap_permanent_filter_needed(&pending, def) {
         if pending.sacrifice_chosen.is_empty() {
-            let candidates = tap_permanent_cost_candidates(pending.controller, state, filter, &[]);
+            let candidates = payable_tap_candidates(&pending, filter, state);
             if candidates.is_empty() {
                 let cast_method = finalized_cast_method(&pending, staged_method, def);
                 let pending = state.engine.pending_cast.take().unwrap();
@@ -27564,7 +27587,22 @@ fn drain_pending_cast_or_decide(state: &mut GameState) -> Option<Decision> {
                 abort_cast(state, pending, cast_method);
                 return None;
             }
-            if candidates.len() == usize::from(remaining) {
+            // Creatures are tapped in the order in which they are chosen. If
+            // some were left out because their mana is needed, the player
+            // still orders the others (#1555).
+            let orders_the_rest = match cost {
+                CastSingleObjectCostV1::TapPermanents(filter, _) if remaining > 1 => {
+                    let all = tap_permanent_cost_candidates(
+                        pending.controller,
+                        state,
+                        filter,
+                        &pending.sacrifice_chosen,
+                    );
+                    all.len() > candidates.len()
+                }
+                _ => false,
+            };
+            if candidates.len() == usize::from(remaining) && !orders_the_rest {
                 state
                     .engine
                     .pending_cast
@@ -40696,9 +40734,7 @@ fn apply_choose_cost_target(state: &mut GameState, id: ObjectId) -> Result<(), S
                             .to_string(),
                     );
                 }
-                let candidates =
-                    tap_permanent_cost_candidates(pending.controller, state, filter, &[]);
-                if !candidates.contains(&id) {
+                if !payable_tap_candidates(&pending, filter, state).contains(&id) {
                     return Err(format!("{id} is not a legal tap-cost candidate"));
                 }
                 state
@@ -43078,6 +43114,10 @@ mod raid_history_tests;
 ))]
 #[path = "engine/sower_of_chaos_v1_tests.rs"]
 mod sower_of_chaos_v1_tests;
+
+#[cfg(all(test, feature = "eternal-fixtures"))]
+#[path = "engine/tap_cost_tests.rs"]
+mod tap_cost_tests;
 
 #[cfg(test)]
 #[path = "engine/vampire_gourmand_v1_tests.rs"]
