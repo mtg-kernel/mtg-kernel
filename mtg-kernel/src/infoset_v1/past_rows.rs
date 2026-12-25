@@ -222,9 +222,10 @@ fn link(value: &Value) -> Option<(ObjectId, u32)> {
     Some((parse_tag(card)?, u32::try_from(count.as_u64()?).ok()?))
 }
 
-/// Drops the rows about a card that the viewer has lost since. Every version
-/// refused a game with such a row. What the viewer has lost depends only on
-/// what they saw, so the export doesn't show that a row is missing.
+/// Drops the rows about a card that the viewer has lost since. What the viewer
+/// has lost depends only on what they saw, so the export doesn't show that a
+/// row is missing. This goes for a card with a unique name too, for example an
+/// Engineered Explosives that was shuffled away and came back face down.
 pub(super) fn drop_lost_rows(
     state: &GameState,
     projection: &ProjectionV1,

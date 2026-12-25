@@ -2433,6 +2433,7 @@ fn unread_departures_v1(
 /// what an unsure one was before. The export names placeholders there. Copies of
 /// the game collect their triggers with and without them. They must agree on the
 /// triggers, their order and every value stored in them or elsewhere in the game.
+/// Caller of the Claw needs the last part: it counts creatures without a trigger.
 fn trigger_reads_v1(
     state: &GameState,
     places: &[Option<usize>],
