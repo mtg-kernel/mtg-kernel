@@ -2495,7 +2495,8 @@ pub(crate) fn entry_choice_source_at_staging_v1(state: &GameState) -> Option<Obj
 
 /// Which issuer of this chain owns a pending as-enters or Miracle choice
 /// (FlatV9 interposed effect authority, design v8 B23 and B25). `Other` names
-/// every issuer the pool cannot reach, which FlatV9 never admits.
+/// every issuer the pool cannot reach. FlatV9 reads the menus of a few of them
+/// (`flat_policy_v6/interposed_v1.rs`) and refuses the others.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum EntryChoiceIssuerV1 {
     Miracle,
