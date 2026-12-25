@@ -92,15 +92,22 @@ where
     thread::scope(|scope| {
         let mut handles = Vec::with_capacity(contexts.len());
         let mut failure = None;
-        for (worker, mut context) in contexts.into_iter().enumerate() {
+        for (worker, context) in contexts.into_iter().enumerate() {
             let next = &next;
             let cancelled = &cancelled;
             let work = &work;
             let on_idle = &on_idle;
+            #[cfg(feature = "eternal-fixtures")]
+            let watched = m3_supervision_v1::Worker::of_this_driver();
             let spawned = thread::Builder::new()
                 .name(format!("expanded-collector-{worker}"))
                 .stack_size(COLLECTOR_STACK_BYTES)
                 .spawn_scoped(scope, move || {
+                    // The first one here is dropped last, so it sees every panic,
+                    // also one while the context is dropped.
+                    #[cfg(feature = "eternal-fixtures")]
+                    let _watched = watched;
+                    let mut context = context;
                     // Policy forwards on this thread may use the exact GPU
                     // service when the run installed one (same bits).
                     #[cfg(feature = "gpu-exact-v1")]

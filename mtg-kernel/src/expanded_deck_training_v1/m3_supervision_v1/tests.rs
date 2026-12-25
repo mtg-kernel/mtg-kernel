@@ -6,13 +6,17 @@ use super::super::cube_m3_dev_panel_v1::checkpoint;
 use super::super::encoder_refusal_voids_v1::{
     inject_failure_after_ledgers_for_test_v1, inject_panic_for_test_v1,
     tests::{both_kinds_v1, fixture_v1, halt_at_v1, void_at_v1, FixtureV1},
-    CollectionStopReasonV1::{FatalRefusal, NonNaturalCap, OtherFatal, RetryExhausted},
+    CollectionStopReasonV1::{
+        FatalRefusal, NonNaturalCap, OtherFatal, PerUpdateCap, RetryAffectedUnionCap,
+        RetryExhausted, RunCap,
+    },
     EncoderRefusalVoidsCommandV1, RECORDED_FOR_TEST_V1,
 };
 use super::super::m3_progress_v1::{
     tests::{halt, refusal},
     timed,
 };
+use super::super::phase1_parallel_collection::ordered_parallel_jobs_v1;
 use super::super::tests::deck_format_tests;
 use super::super::{
     inject_refusal_for_test_v1, set_force_non_natural_seeds_for_test_v1, CollectionSamplerV1,
@@ -1002,25 +1006,180 @@ fn a_late_gap_does_not_hide_a_cause_outside_the_slots() {
     }
 }
 
-/// Once the judge has found the gap, the batch is void. What the collector says
-/// about the whole batch after that is no cause any more.
+/// After a gap a cap is no cause, because the launcher counts it itself. What
+/// only follows from the stop is none either: a cancelled game and the missing
+/// one. Any other error outside the slots is a cause.
 #[test]
-fn after_a_gap_nothing_outside_the_slots_is_a_cause() {
-    let table = Table::new("m3-void", 2);
-    let [late, other] = [0, 1].map(|slot| table.begin(slot, 1, 0.0).unwrap());
-    table.step(&other, 1, 100.0);
-    table.over(late, End::Natural, None, 650.0);
-    table.publish(0, 0);
-    assert_eq!(table.look(651.0), None);
-    table.cancel(other, 652.0);
-    table.batch.stopped(NonNaturalCap, "a cap");
-    table.batch.not_collected("a cap");
-    table.batch.not_collected("missing episode 1");
-    assert_eq!(table.look(653.0), Some(75));
-    let last = table.file("final-37.json");
-    assert_eq!(last["causes"], json!([]));
-    assert_eq!(outcomes(&last), ["completed", "cancelled"]);
-    assert!(!table.has("fatal-37.json"));
+fn after_a_gap_an_error_outside_the_slots_is_a_cause() {
+    let own = "fatal-37.json";
+    let caps = [PerUpdateCap, RetryAffectedUnionCap, RunCap, NonNaturalCap];
+    let mut cases: Vec<_> = caps.map(|cap| (Some(cap), "made up", None)).into();
+    cases.extend([
+        (None, "missing episode 1", None),
+        // Slot 0 has its game.
+        (None, "missing episode 0", Some(own)),
+        (None, "the ledger", Some(own)),
+        (Some(OtherFatal), "made up", Some(COLLECTION_STOP_FILE_V1)),
+        (Some(RunCap), "made up; not written", Some(own)),
+    ]);
+    for (stopped, error, file) in cases {
+        let case = format!("{stopped:?}, {error}");
+        let table = Table::new("m3-void", 2);
+        let [late, other] = [0, 1].map(|slot| table.begin(slot, 1, 0.0).unwrap());
+        table.step(&other, 1, 100.0);
+        table.over(late, End::Natural, None, 650.0);
+        table.publish(0, 0);
+        assert_eq!(table.look(651.0), None);
+        table.cancel(other, 652.0);
+        let cancelled = failure(OtherFatal, CANCELLED);
+        table.batch.played(1, &Err(cancelled.clone()));
+        assert!(!table.batch.fatal(1, &cancelled, &[], &[]));
+        if let Some(reason) = stopped {
+            table.batch.stopped(reason, "made up");
+        }
+        table.batch.not_collected(error);
+        let code = if file.is_some() { 76 } else { 75 };
+        assert_eq!(table.look(653.0), Some(code), "{case}");
+        let last = table.file("final-37.json");
+        assert_eq!(outcomes(&last), ["completed", "cancelled"], "{case}");
+        let causes = last["causes"].as_array().unwrap();
+        assert_eq!(causes.len(), usize::from(file.is_some()), "{case}");
+        for cause in causes {
+            assert_eq!(cause["slot"], Value::Null, "{case}");
+            assert_eq!(cause["reason"], "other_fatal", "{case}");
+            assert_eq!(cause["error"], error, "{case}");
+            assert_eq!(cause["file"], json!(file), "{case}");
+        }
+        assert_eq!(table.has(own), file == Some(own), "{case}");
+    }
+}
+
+/// One worker has played slot 0 and panics outside the slots, while slot 1
+/// stands still in the other one. The scheduler joins neither meanwhile, so the
+/// worker has to say it itself, before the gap or after it. A read is the same.
+#[test]
+fn a_worker_that_panics_outside_the_slots_is_a_cause_at_once() {
+    let [own, gap] = ["fatal-37.json", "gap-37.json"];
+    let text = "collector thread panicked";
+    for (read, before) in [(false, true), (false, false), (true, true), (true, false)] {
+        let case = &format!("read: {read}, before the gap: {before}");
+        let table = &Table::of("m3-outside-worker", 2, read);
+        let batch = &table.batch;
+        let (idle, is_idle, panics) = Gate::new(HOLD);
+        let (still, stands_still, goes_on) = Gate::new(HOLD);
+        let play = |_: &mut (), slot: usize| {
+            let _job = batch.job(slot).unwrap();
+            let game = table.begin(slot, 1, 0.0).unwrap();
+            if slot == 0 {
+                timed::over(game, End::Natural, None, table.at(1.0));
+                table.publish(0, 0);
+            } else {
+                still.wait(());
+                timed::over(game, End::Cancelled, None, table.at(640.0));
+            }
+            Ok(())
+        };
+        let on_idle = || {
+            idle.wait(());
+            panic!("made up");
+        };
+        let played = std::thread::scope(|scope| {
+            let playing = scope.spawn(|| {
+                batch.judged(|| ordered_parallel_jobs_v1(vec![(); 2], 2, play, on_idle).map(drop))
+            });
+            // Both gates open at the end, also after a failed check.
+            let mut panics = Some(panics);
+            is_idle.recv_timeout(PATIENCE).expect(case);
+            stands_still.recv_timeout(PATIENCE).expect(case);
+            let steps = if before {
+                [(590.0, own), (600.0, gap)]
+            } else {
+                [(600.0, gap), (610.0, own)]
+            };
+            for (seconds, file) in steps {
+                assert!(!table.has(file), "{case}");
+                table.set_clock(seconds);
+                if file == own {
+                    drop(panics.take());
+                }
+                wait_until(case, || table.has(file));
+            }
+            table.set_clock(630.0);
+            wait_until(case, || exit_code(&table.supervision).is_some());
+            drop(goes_on);
+            playing.join().unwrap()
+        });
+        assert_eq!(played.unwrap_err(), text, "{case}");
+        assert_eq!(exit_code(&table.supervision), Some(76), "{case}");
+        assert_eq!(fatal_files(&table.folder), [own], "{case}");
+        let last = table.file("final-37.json");
+        assert_eq!(last["outcome"], "gap", "{case}");
+        assert_eq!(outcomes(&last), ["completed", "open"], "{case}");
+        assert_eq!(last["faults"], json!([]), "{case}");
+        let causes = &last["causes"];
+        assert_eq!(causes.as_array().unwrap().len(), 1, "{case}");
+        assert_eq!(causes[0]["slot"], Value::Null, "{case}");
+        assert_eq!(causes[0]["reason"], "other_fatal", "{case}");
+        assert_eq!(causes[0]["error"], text, "{case}");
+        assert_eq!(causes[0]["file"], own, "{case}");
+        assert_in_full(&causes[0], &table.file(own));
+        let known = if before { causes.clone() } else { json!([]) };
+        assert_eq!(table.file(gap)["causes"], known, "{case}");
+    }
+}
+
+/// Every game is over after a gap, and the collector still works. It can find
+/// an error yet, so the judge waits for it, but not longer than 30 s.
+#[test]
+fn after_a_gap_the_judge_waits_for_the_collector() {
+    let table = Table::new("m3-late-collector", 1);
+    let result = table.batch.judged(|| {
+        let game = table.begin(0, 1, 0.0).unwrap();
+        table.set_clock(600.0);
+        wait_until("the gap", || table.has("gap-37.json"));
+        table.cancel(game, 601.0);
+        assert_eq!(table.look(629.9), None);
+        table.set_clock(630.0);
+        wait_until("the judge", || exit_code(&table.supervision).is_some());
+        Err::<(), _>("missing episode 0".to_owned())
+    });
+    assert!(result.is_err());
+    assert_eq!(exit_code(&table.supervision), Some(75));
+    assert_eq!(outcomes(&table.file("final-37.json")), ["cancelled"]);
+}
+
+/// The collector panics after its games. That is a crash of the trainer without
+/// a file, but after a gap the judge ends the process and has to name it.
+#[test]
+fn a_panic_of_the_collector_after_a_gap_is_a_cause() {
+    for gap in [false, true] {
+        let table = Table::new("m3-collector-panics", 1);
+        let collect = || -> Result<(), String> {
+            let game = table.begin(0, 1, 0.0).unwrap();
+            if gap {
+                table.set_clock(600.0);
+                wait_until("the gap", || table.has("gap-37.json"));
+                table.cancel(game, 601.0);
+            } else {
+                table.over(game, End::Natural, None, 5.0);
+            }
+            panic!("made up");
+        };
+        let judged = std::panic::AssertUnwindSafe(|| table.batch.judged(collect));
+        assert!(std::panic::catch_unwind(judged).is_err());
+        assert_eq!(exit_code(&table.supervision), gap.then_some(76));
+        let files = fatal_files(&table.folder);
+        if gap {
+            let causes = &table.file("final-37.json")["causes"];
+            assert_eq!(causes.as_array().unwrap().len(), 1);
+            assert_eq!(causes[0]["slot"], Value::Null);
+            assert_eq!(causes[0]["reason"], "other_fatal");
+            assert_eq!(causes[0]["file"], "fatal-37.json");
+            assert_eq!(files, ["fatal-37.json"]);
+        } else {
+            assert!(files.is_empty());
+        }
+    }
 }
 
 /// Only a report that says exactly the same again is no other cause. Each one
@@ -2513,15 +2672,20 @@ fn a_cause_outside_the_slots_has_one_file_too() {
 
 /// Slot 1 stands still for 600 s: before its fourth decision, or right after
 /// that one is counted. The process ends 30 s later, or as soon as slot 1 comes
-/// back. Nothing of the batch reaches the trainer.
+/// back and the collector is through. In the last case that one finds an error
+/// after its ledgers. Nothing of the batch reaches the trainer.
 #[test]
 fn a_game_that_stands_still_ends_the_process() {
-    for (seed, stop, decisions, comes_back) in [
-        (2_026_122_360, Moment::Decision(1), 3, false),
-        (2_026_122_460, Moment::Counted(1), 4, false),
-        (2_026_122_465, Moment::Decision(1), 3, true),
+    for (seed, stop, decisions, comes_back, code) in [
+        (2_026_122_360, Moment::Decision(1), 3, false, 75),
+        (2_026_122_460, Moment::Counted(1), 4, false, 75),
+        (2_026_122_465, Moment::Decision(1), 3, true, 75),
+        (2_026_122_900, Moment::Decision(1), 3, true, 76),
     ] {
         let games = Games::new("m3-stands-still", seed, 4);
+        if code == 76 {
+            inject_failure_after_ledgers_for_test_v1(&games.output);
+        }
         let (held, release) = games.hold_slot_1(stop);
         games.answer("play");
         let asked_ns = std::thread::scope(|scope| {
@@ -2560,10 +2724,10 @@ fn a_game_that_stands_still_ends_the_process() {
             wait_until("the judge", || exit_code(judge).is_some());
             drop(release);
             let error = collecting.join().unwrap().unwrap_err();
-            assert!(error.contains("code 75"), "{error}");
+            assert!(error.contains(&format!("code {code}")), "{error}");
             batch.start.nanos(asked)
         });
-        assert_eq!(exit_code(&games.supervision), Some(75));
+        assert_eq!(exit_code(&games.supervision), Some(code));
         let gap = read_json(&games.folder.join("gap-0.json"));
         assert_eq!(gap["causes"], json!([]));
         let deciding = &gap["deciding"];
@@ -2581,7 +2745,13 @@ fn a_game_that_stands_still_ends_the_process() {
         assert_eq!(ns(&expiry["deadline_ns"]), last_progress + limit);
         let last = games.last();
         assert_eq!(last["outcome"], "gap");
-        assert_eq!(last["causes"], json!([]));
+        let causes = last["causes"].as_array().unwrap();
+        assert_eq!(causes.len(), usize::from(code == 76));
+        for cause in causes {
+            assert_eq!(cause["slot"], Value::Null);
+            assert_eq!(cause["reason"], "other_fatal");
+            assert_eq!(cause["file"], "fatal-0.json");
+        }
         assert_eq!(last["faults"], json!([]));
         let slot_1 = if comes_back { "cancelled" } else { "open" };
         assert_eq!(games.outcomes()[1], slot_1);

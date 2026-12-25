@@ -746,7 +746,8 @@ impl SupervisionV1 {
                 allowed_at: None,
                 stopped_at: None,
                 gap: None,
-                closed: false,
+                cap_after_gap: None,
+                collecting: false,
                 ended: false,
                 causes: Vec::new(),
                 faults: Vec::new(),
@@ -962,8 +963,10 @@ struct State {
     /// The first cause, fault or gap.
     stopped_at: Option<Instant>,
     gap: Option<Gap>,
-    /// Every worker has ended.
-    closed: bool,
+    /// The cap that the collector met after the gap, in its own words.
+    cap_after_gap: Option<String>,
+    /// The collector is at work. When it is back, every worker has ended.
+    collecting: bool,
     /// The answer was `end`.
     ended: bool,
     causes: Vec<Cause>,
@@ -995,6 +998,29 @@ pub(super) fn worker_not_started(worker: usize, error: &std::io::Error) {
         let text = format!("could not start collector {worker}: {error}");
         batch.stopped(CollectionStopReasonV1::OtherFatal, &text);
         batch.keep(None, &json!({}));
+    }
+}
+
+/// Goes with a thread of the scheduler. A panic outside the slots ends the
+/// thread, but the scheduler hears of it only when it joins it. Until then it
+/// can be waiting for a worker whose game stands still.
+pub(super) struct Worker(Option<Arc<Batch>>);
+
+impl Worker {
+    /// For a thread that this driver thread is about to start.
+    pub(super) fn of_this_driver() -> Self {
+        Self(COLLECTING.with_borrow(Clone::clone))
+    }
+}
+
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let (true, Some(batch)) = (std::thread::panicking(), &self.0) {
+            // The scheduler says the same, once the other workers are done.
+            let text = "collector thread panicked";
+            batch.stopped(CollectionStopReasonV1::OtherFatal, text);
+            batch.keep(None, &json!({}));
+        }
     }
 }
 
@@ -1031,13 +1057,21 @@ pub(super) fn failure_of<T>(
     })
 }
 
-/// Lets the judge go when the workers have ended, also if the driver panics.
+/// Lets the judge go when the collector is back, also if it panics. Without a
+/// gap that panic ends the trainer, but after one the judge does that.
 struct Closer<'a>(&'a Batch);
 
 impl Drop for Closer<'_> {
     fn drop(&mut self) {
-        lock(&self.0.state).closed = true;
-        self.0.changed.notify_all();
+        let Self(batch) = *self;
+        let gap = lock(&batch.state).gap.is_some();
+        if gap && std::thread::panicking() {
+            let text = "the collector panicked outside the slots";
+            batch.stopped(CollectionStopReasonV1::OtherFatal, text);
+            batch.keep(None, &json!({}));
+        }
+        lock(&batch.state).collecting = false;
+        batch.changed.notify_all();
         drop(COLLECTING.take());
     }
 }
@@ -1414,30 +1448,35 @@ impl Batch {
         true
     }
 
-    /// The collector stops for something outside the slots: a cap, or an error
-    /// of its scheduler. Its own stop record comes next. After a gap this adds
-    /// nothing, because the batch is void and the collector can't always get
-    /// this far. Every halt and refusal that a cap counts is in `final`.
+    /// The collector stops for something outside the slots: a cap, an error of
+    /// its scheduler or a panic. After a gap a cap is no cause, because the
+    /// collector can't always get as far as to count. Every halt and refusal
+    /// that a cap counts is in `final`.
     pub(super) fn stopped(&self, reason: CollectionStopReasonV1, text: &str) {
+        use CollectionStopReasonV1::{NonNaturalCap, PerUpdateCap, RetryAffectedUnionCap, RunCap};
+        let caps = [PerUpdateCap, RetryAffectedUnionCap, RunCap, NonNaturalCap];
         let failure = SlotFailureV1 {
             reason,
             text: text.into(),
         };
         let mut state = lock(&self.state);
-        if state.gap.is_none() {
+        if state.gap.is_some() && caps.contains(&reason) {
+            state.cap_after_gap = Some(failure.text);
+        } else {
             self.register(&mut state, None, &failure);
         }
     }
 
     /// The batch failed with `error`. Every worker has ended, but the judge
-    /// has not, so that a gap in its last look can't hide this either.
+    /// has not, so that a gap in its last look can't hide this either. After a
+    /// gap only two errors are no cause: a missing game and a cap.
     fn not_collected(&self, error: &str) {
         {
             let mut state = lock(&self.state);
             if state.ended || !state.faults.is_empty() {
                 return;
             }
-            let void = state.gap.is_some();
+            let follows = state.follows_from_the_gap(error);
             let told = |cause: &Cause| {
                 // A read's scheduler puts its worker and the slot before the text.
                 cause.text == error || (self.is_panel() && error.ends_with(&cause.text))
@@ -1452,8 +1491,7 @@ impl Batch {
                         .get_or_insert_with(|| COLLECTION_STOP_FILE_V1.into());
                 }
                 Some(_) => {}
-                // Games are missing after a gap.
-                None if void => {}
+                None if follows => {}
                 None => {
                     let failure = SlotFailureV1 {
                         reason: CollectionStopReasonV1::OtherFatal,
@@ -1516,6 +1554,7 @@ impl Batch {
         collect: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         std::thread::scope(|scope| {
+            lock(&self.state).collecting = true;
             let closer = Closer(self);
             let judge = std::thread::Builder::new()
                 .name("m3-judge".into())
@@ -1541,11 +1580,11 @@ impl Batch {
     }
 
     /// Looks at all games together, once a second, whenever something is over,
-    /// and once more after every worker has ended.
+    /// and once more after the collector is back.
     fn judge(&self) {
         let mut state = lock(&self.state);
         while !self.look_and_decide(&mut state) {
-            if state.closed && state.gap.is_none() {
+            if !state.collecting && state.gap.is_none() {
                 return;
             }
             state = self.wait(state).0;
@@ -1568,7 +1607,9 @@ impl Batch {
         let ends = if state.gap.is_some() {
             // A file that can't be written is a fault, and nobody waits for it.
             let on_file = !state.faults.is_empty() || !state.has_cause_without_file();
-            overdue || (on_file && places.iter().all(|place| *place == Place::Done))
+            // Until the collector is back it can still find an error.
+            let over = !state.collecting && places.iter().all(|place| *place == Place::Done);
+            overdue || (on_file && over)
         } else {
             // Without an open game the trainer comes to its end by itself.
             overdue && places.contains(&Place::Open)
@@ -2018,6 +2059,15 @@ enum Place {
 impl State {
     fn has_cause_without_file(&self) -> bool {
         self.causes.iter().any(|cause| cause.file.is_none())
+    }
+
+    /// Whether the collector's error only says that a game is missing, or which
+    /// cap it met. After a gap neither is a cause.
+    fn follows_from_the_gap(&self, error: &str) -> bool {
+        let first = self.slots.iter().position(|slot| slot.published.is_none());
+        let missing = first.map(|slot| format!("missing episode {slot}"));
+        let texts = [&missing, &self.cap_after_gap];
+        self.gap.is_some() && texts.into_iter().flatten().any(|text| text == error)
     }
 }
 
