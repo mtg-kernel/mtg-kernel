@@ -14,6 +14,8 @@ mod chandra_copy;
 mod painter_color;
 #[cfg(feature = "eternal-fixtures")]
 mod phased_spirits;
+#[cfg(feature = "eternal-fixtures")]
+mod returning_aura;
 
 /// Writes `value` to `W1_DUMP_DIR/<name>.json` when that variable is set
 /// (diagnostics for failing harness cases).
