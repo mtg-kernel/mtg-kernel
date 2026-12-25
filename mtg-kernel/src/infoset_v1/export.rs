@@ -3281,6 +3281,15 @@ fn export_versioned(
         continuation.append(&mut records.followed);
     }
     let copy_record = copy_record_v1(&tagged);
+    // The history names the cards that the caster of Portent looked at. That
+    // row links a card only for a viewer who has followed it since then. Anyone
+    // else may know the card by now, but not that it was one of the three.
+    let portent_look = |e: usize| {
+        use crate::eternal_cards_v1::owned_draws_v1::{portent, JournalV1};
+        let event = &state.engine.event_history[e];
+        matches!(event, crate::event::CommittedEvent::EternalOwnedDrawV1 { journal }
+            if matches!(**journal, JournalV1::PortentV1(portent::JournalV1::Look { .. })))
+    };
     let linkable = |r: &RefV1| -> bool {
         if matches!(r.class, ClassV1::Event(e) if continuation.contains(&(e, r.object))) {
             return true;
@@ -3317,6 +3326,10 @@ fn export_versioned(
         };
         if is(MutantV1::L5) {
             return true;
+        }
+        // The caster's look comes right after the row.
+        if matches!(r.class, ClassV1::Event(e) if portent_look(e) && span.start_event > e + 1) {
+            return false;
         }
         if !r.generations.is_empty() {
             return r.generations.iter().all(|&g| g >= span.start_gen);
@@ -3573,7 +3586,10 @@ fn export_versioned(
                                 crate::event::CommittedEvent::CastLifeXPaidV1 { spell, .. }
                                     if *spell == o
                             );
-                        if !event_kind_ok(e) && !seen && !paid_life {
+                        // After version 1, an unnamed tombstone stands for a
+                        // card that Portent showed to its caster.
+                        let looked = visibility_v2 && portent_look(e);
+                        if !event_kind_ok(e) && !seen && !paid_life && !looked {
                             return Err(refuse(
                                 RefusalCodeV1::R2,
                                 format!(

@@ -2977,7 +2977,8 @@ mod row_hashes {
         /// only passes.
         Passes,
         /// Portent's caster looked at hidden cards, and the history names them.
-        Refused,
+        /// Version 1 has no rule for that and refuses.
+        RefusedByV1,
     }
 
     /// Any decision but a pass gets its last answer.
@@ -3115,29 +3116,32 @@ mod row_hashes {
         step_until(&mut state, |state| !state.stack.is_empty());
         let mut trigger = shot("the trigger waits", &state, me, Next::Through(None));
         for shot in [&mut scheduled, &mut again, &mut trigger] {
-            shot.3 = Other::Refused;
+            shot.3 = Other::RefusedByV1;
         }
         (vec![waits, scheduled, again, trigger], lists)
     }
 
-    /// Once the caster drew a card that Portent showed them, their own view is
-    /// refused too: the history still names all three.
+    /// Once the caster drew a card that Portent showed them, version 1 refuses
+    /// their own view too: the history still names all three. The later versions
+    /// keep a stand-in for each card that the viewer can't follow.
     #[test]
-    fn issue1691_portent_is_refused_after_its_draw() {
+    fn issue1737_portent_exports_after_its_draw() {
         for me in [PlayerId::P0, PlayerId::P1] {
             let (shots, lists) = portent_shots(me, 0);
             let mut state = shots.last().unwrap().1.clone();
             settle(&mut state);
-            for (mode, export) in EXPORT_MODES {
-                for viewer in [PlayerId::P0, PlayerId::P1] {
-                    assert_export_refused(
-                        export(&token_input(&state, viewer, &lists)),
-                        RefusalCodeV1::R2,
-                        "a EternalOwnedDrawV1 event names a hidden object",
-                        &format!("{me:?}, {mode}, {viewer:?}"),
-                    );
-                }
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                assert_export_refused(
+                    export_v1_default(&token_input(&state, viewer, &lists)),
+                    RefusalCodeV1::R2,
+                    "a EternalOwnedDrawV1 event names a hidden object",
+                    &format!("{me:?}, v1, {viewer:?}"),
+                );
             }
+            let label = format!("{me:?}, drawn");
+            check_exports(&state, &lists, &label, Next::Priority, |mode, _| {
+                mode != "v1"
+            });
         }
     }
 
@@ -3487,7 +3491,7 @@ mod row_hashes {
         settle(&mut state);
         let mut done = shot("finished", &state, me, Next::PassTurn);
         if card == PORTENT {
-            done.3 = Other::Refused;
+            done.3 = Other::RefusedByV1;
         }
         (vec![waits, done], lists)
     }
@@ -3511,22 +3515,28 @@ mod row_hashes {
                 match other {
                     Other::Same => check(me.opponent(), next),
                     Other::Passes => check(me.opponent(), Next::Priority),
-                    Other::Refused => {
-                        for (mode, export) in EXPORT_MODES {
-                            assert_export_refused(
-                                export(&token_input(&state, me.opponent(), &lists)),
-                                RefusalCodeV1::R2,
-                                "a EternalOwnedDrawV1 event names a hidden object",
-                                &format!("{at}, {mode}"),
-                            );
-                        }
+                    Other::RefusedByV1 => {
+                        assert_export_refused(
+                            export_v1_default(&token_input(&state, me.opponent(), &lists)),
+                            RefusalCodeV1::R2,
+                            "a EternalOwnedDrawV1 event names a hidden object",
+                            &format!("{at}, v1"),
+                        );
+                        // As with `Passes`, this view doesn't know the hand.
+                        let next = match next {
+                            Next::Through(Some(_)) => Next::Priority,
+                            next => next,
+                        };
+                        check_exports(&state, &lists, &at, next, |mode, seat| {
+                            seat != me && mode != "v1"
+                        });
                     }
                 }
                 let hashes = stored_hashes(&state);
                 assert!(!hashes.is_empty(), "{at}");
                 for &(mode, export) in known {
                     for viewer in [PlayerId::P0, PlayerId::P1] {
-                        if viewer != me && other == Other::Refused {
+                        if viewer != me && other == Other::RefusedByV1 && mode == "v1" {
                             continue;
                         }
                         let out = export(&token_input(&state, viewer, &lists)).unwrap();
@@ -3620,7 +3630,7 @@ mod row_hashes {
                     let (other, journal) = renumbered(&state, seed);
                     for &(mode, export) in known {
                         for viewer in [PlayerId::P0, PlayerId::P1] {
-                            if viewer != me && other_view == Other::Refused {
+                            if viewer != me && other_view == Other::RefusedByV1 && mode == "v1" {
                                 continue;
                             }
                             let at = format!("{me:?}, {name}, {seed}, {mode}, {viewer:?}");
@@ -3653,10 +3663,10 @@ mod row_hashes {
             let (second, _) = play(me, which);
             let viewer = viewer(me);
             for ((name, one, _, other), (_, two, ..)) in first.iter().zip(&second) {
-                if viewer != me && *other == Other::Refused {
-                    continue;
-                }
                 for (mode, export) in EXPORT_MODES {
+                    if viewer != me && *other == Other::RefusedByV1 && mode == "v1" {
+                        continue;
+                    }
                     let bytes = |state: &GameState| {
                         let input = token_input(state, viewer, &lists);
                         export(&input).unwrap().bytes
@@ -3742,8 +3752,8 @@ mod row_hashes {
 
     /// Portent or Arcane Denial goes back to the hand before its trigger. A
     /// link to it would name a card in a hidden zone. The opponent's view is
-    /// refused by the tests that every live reference takes. After Portent it
-    /// is always refused, because the history names the cards its caster saw.
+    /// refused by the tests that every live reference takes. After Portent,
+    /// version 1 refuses it earlier, for the cards that the caster saw.
     #[test]
     fn issue1691_a_returned_spell_with_a_due_trigger_is_refused() {
         for me in [PlayerId::P0, PlayerId::P1] {
@@ -3766,7 +3776,7 @@ mod row_hashes {
                     state.objects.get(spell).zone == Zone::Hand
                 });
                 for (mode, export) in EXPORT_MODES {
-                    let opponent = if name == PORTENT && mode != "reveal_v4" {
+                    let opponent = if name == PORTENT && mode == "v1" {
                         let detail = "a EternalOwnedDrawV1 event names a hidden object";
                         (RefusalCodeV1::R2, detail)
                     } else {

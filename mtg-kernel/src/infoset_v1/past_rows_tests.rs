@@ -3,7 +3,8 @@
 //! no use once the card is hidden again, and no export may tell the opponent
 //! which hidden card one of them means.
 use super::copied_permanent::{
-    activate, cast, cast_explosives, check_alike, deal, pass_turns, put, reply, settle, shown, BOTH,
+    activate, cast, cast_explosives, check_alike, deal, pass_turns, put, reply, reply_until,
+    settle, shown, BOTH,
 };
 use super::life_payment::in_hand;
 use super::*;
@@ -674,6 +675,118 @@ fn issue1734_a_spell_with_two_flashback_costs_exports() {
                     check_later_versions(&state, &lists, &label, detail, Next::Settle);
                 }
             }
+        }
+    }
+}
+
+/// `me` casts Portent on `target`. They put the three cards back in some order
+/// and shuffle or not. Returns the game after that, and after they drew the
+/// card for it at the next upkeep.
+fn cast_portent(
+    mut state: GameState,
+    me: PlayerId,
+    target: PlayerId,
+    shuffle: bool,
+) -> [GameState; 2] {
+    float(&mut state, me, &[(ManaColor::U, 1)]);
+    let portent = in_hand(&state, me, "Portent");
+    act(&mut state, Action::CastSpell(portent)).unwrap();
+    loop {
+        let decision = advance_until_decision(&mut state);
+        let action = match &decision {
+            Decision::CastSpellOrPass { .. } if state.stack.is_empty() => break,
+            Decision::ChooseTargets { .. } => Action::ChooseTarget(Target::Player(target)),
+            Decision::ChooseEffectTargets { legal_targets, .. } if !legal_targets.is_empty() => {
+                Action::ChooseEffectTarget(legal_targets[0])
+            }
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(u16::from(!shuffle)),
+            other => reply(other, &[]),
+        };
+        act(&mut state, action).unwrap();
+    }
+    assert_eq!(state.objects.get(portent).zone, Zone::Graveyard);
+    let looked = state.clone();
+    let cards = state.players[me.index()].library.len();
+    reply_until(&mut state, &[], |state| !state.stack.is_empty());
+    settle(&mut state, &[]);
+    assert_eq!(state.players[me.index()].library.len(), cards - 1);
+    [looked, state]
+}
+
+/// The history names the three cards that the caster of Portent looked at. The
+/// other player's exports hold a stand-in for each, so two games with other
+/// cards on top give them the same bytes. Every export after version 1 works
+/// for both players.
+#[test]
+fn issue1737_portent_does_not_show_the_cards_that_its_caster_saw() {
+    let mine = ["Portent", BOLT, "Forest", "Forest", "Forest", RING, ELVES];
+    let theirs = [BOLT, "Island", "Island", "Island", "Island", RING, ELVES];
+    for me in BOTH {
+        for target in BOTH {
+            for shuffle in [false, true] {
+                let lists = deal(me, &mine, &theirs).1;
+                let games = [0, 3].map(|other| {
+                    let (mut state, _) = deal(me, &mine, &theirs);
+                    let library = &mut state.players[target.index()].library;
+                    library.swap(0, other);
+                    let top = shown(&state, state.players[target.index()].library[0]);
+                    assert_eq!(top == RING, other == 0);
+                    cast_portent(state, me, target, shuffle)
+                });
+                for (at, when) in ["looked", "drawn"].into_iter().enumerate() {
+                    let label = format!("{me:?} on {target:?}, shuffled: {shuffle}, {when}");
+                    let games = games.each_ref().map(|game| &game[at]);
+                    same_for_the_opponent(games, &lists, me, &label);
+                    for state in games {
+                        check_exports(state, &lists, &label, Next::Turns(1), |mode, _| {
+                            mode != "v1"
+                        });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `me` draws a Lightning Bolt that they saw with Portent, and holds an equal
+/// one that was in the hand before. Then they cast one of the two. The opponent
+/// can't tell which one, although the history names only one of them.
+#[test]
+fn issue1737_portent_does_not_tell_which_of_two_equal_cards_was_cast() {
+    let mine = [
+        "Portent", BOLT, "Forest", "Forest", "Forest", BOLT, BOLT, BOLT,
+    ];
+    for me in BOTH {
+        let (state, lists) = deal(me, &mine, &[BOLT]);
+        let old = in_hand(&state, me, BOLT);
+        let [looked, mut state] = cast_portent(state, me, me, false);
+        let hand = looked.players[me.index()].hand.clone();
+        let drawn = all_in_hand(&state, me, BOLT);
+        let drawn = drawn.into_iter().find(|id| !hand.contains(id)).unwrap();
+        pass_turns(&mut state, 1, &[]);
+        reply_until(&mut state, &[], |state| {
+            state.active_player == me && state.step == crate::state::Step::Main1
+        });
+        let games = [old, drawn].map(|bolt| {
+            let mut state = state.clone();
+            float(&mut state, me, &RED);
+            act(&mut state, Action::CastSpell(bolt)).unwrap();
+            advance_until_decision(&mut state);
+            act(
+                &mut state,
+                Action::ChooseTarget(Target::Player(me.opponent())),
+            )
+            .unwrap();
+            resolve(&mut state, &[]);
+            assert_eq!(state.objects.get(bolt).zone, Zone::Graveyard);
+            state
+        });
+        let label = format!("{me:?}");
+        same_for_the_opponent(games.each_ref(), &lists, me, &label);
+        for state in &games {
+            check_exports(state, &lists, &label, Next::Turns(1), |mode, _| {
+                mode != "v1"
+            });
         }
     }
 }
