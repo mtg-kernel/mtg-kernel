@@ -8575,3 +8575,6 @@ mod storm_history;
 
 #[path = "flat_v9_brainstorm_draw_count_tests.rs"]
 mod brainstorm_draw_count;
+
+#[path = "flat_v9_untap_choice_tests.rs"]
+mod untap_choice;
