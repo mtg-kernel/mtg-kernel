@@ -5349,8 +5349,9 @@ mod copied_permanent {
     }
 
     /// `me` casts `name`, which is free. The game keeps the payment for the
-    /// last spell that was cast. While that names a card that went back to the
-    /// hand, the opponent's exports refuse, copy or not.
+    /// last spell that was cast. If that spell was cast again after it went back
+    /// to the hand, the opponent's exports refuse until the next one, copy or
+    /// not.
     pub(super) fn cast_free(state: &mut GameState, me: PlayerId, name: &str) {
         let spell = in_hand(state, me, name);
         cast(state, me, spell, &[], &[]);

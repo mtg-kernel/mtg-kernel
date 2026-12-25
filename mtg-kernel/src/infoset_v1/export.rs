@@ -1839,7 +1839,8 @@ fn export_versioned(
 
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
     let (mut tagged, live_offer, detached_receipts, discards) = prepared?;
-    past_rows::drop_lost_rows(state, &projection, &mut tagged);
+    let copied = copy_record_field_v1(state).is_some();
+    past_rows::drop_lost_rows(state, &projection, copied, &mut tagged);
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));

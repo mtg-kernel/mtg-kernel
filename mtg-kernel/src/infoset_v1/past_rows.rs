@@ -178,11 +178,11 @@ pub(super) fn unname_rows(tagged: &mut Value) {
 
 /// Lists in which each row is about one card, or about a card and the source
 /// of an effect on it, as they were at one time. The engine reads such a row
-/// only while the card is still that object. So it never reads one about a card
-/// that has been hidden since. When the same card is played again, most lists
-/// replace its old row. A row that stayed would tell that it was the other one
-/// of two equal cards.
-const PAST_ROWS_V1: [&str; 10] = [
+/// only while the card is still that object or, for a spell, the permanent it
+/// became. So it never reads one about a card that has been hidden since. When
+/// the same card is played again, most lists replace its old row. A row that
+/// stayed would tell that it was the other one of two equal cards.
+const PAST_ROWS_V1: [&str; 11] = [
     "/standard_v1/class_levels",
     "/standard_v1/crewed_creatures",
     "/standard_v1/hasty_copies",
@@ -193,6 +193,14 @@ const PAST_ROWS_V1: [&str; 10] = [
     "/eternal_v1/c6b/six_casts",
     "/eternal_v1/vintage/saga_abilities",
     "/eternal_v1/vintage/saga_grants",
+    "/eternal_v1/vintage/cast_mana",
+];
+
+/// Two more such lists. In a game with a copied permanent they are history
+/// records and keep every row.
+const PAST_COLORS_V1: [&str; 2] = [
+    "/eternal_v1/lurrus/colors_spent",
+    "/eternal_v1/s1b/explosives",
 ];
 
 /// The card that `value` names, with its zone change count.
@@ -206,7 +214,12 @@ fn link(value: &Value) -> Option<(ObjectId, u32)> {
 /// Drops the rows about a card that the viewer has lost since. Every version
 /// refused a game with such a row. What the viewer has lost depends only on
 /// what they saw, so the export doesn't show that a row is missing.
-pub(super) fn drop_lost_rows(state: &GameState, projection: &ProjectionV1, tagged: &mut Value) {
+pub(super) fn drop_lost_rows(
+    state: &GameState,
+    projection: &ProjectionV1,
+    copied: bool,
+    tagged: &mut Value,
+) {
     // A waiting ability may still read the row of its source.
     let pins = contract_pins(state);
     let lost = |value: &Value| {
@@ -221,13 +234,16 @@ pub(super) fn drop_lost_rows(state: &GameState, projection: &ProjectionV1, tagge
         let span = projection.span_of(card, count);
         span.is_some_and(|span| projection.lapse_after(card, span).is_some())
     };
-    for path in PAST_ROWS_V1 {
+    let colors = PAST_COLORS_V1.into_iter().filter(|_| !copied);
+    for path in PAST_ROWS_V1.into_iter().chain(colors) {
         let Some(rows) = tagged.pointer_mut(path).and_then(Value::as_array_mut) else {
             continue;
         };
         rows.retain(|row| {
-            let parts = [Some(row), row.get("host"), row.get(0), row.get(1)];
-            !parts.into_iter().flatten().any(lost)
+            let named = [row.get("host"), row.get("spell")];
+            let parts = [Some(row), row.get(0), row.get(1)];
+            let mut parts = named.into_iter().chain(parts).flatten();
+            !parts.any(lost)
         });
     }
     let crews = tagged.pointer_mut(CREW_V1).and_then(Value::as_array_mut);
