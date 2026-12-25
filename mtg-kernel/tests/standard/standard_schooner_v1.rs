@@ -62,11 +62,10 @@ fn put(state: &mut GameState, player: PlayerId, name: &str) -> ObjectId {
     object
 }
 
-/// Exiles `object` and returns it: a new object, ready to attack.
+/// Exiles `object` and returns it: a new object, which has just entered.
 fn blink(state: &mut GameState, object: ObjectId) {
     event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Exile));
     event::propose_and_commit(state, ProposedEvent::zone_change(object, Zone::Battlefield));
-    state.objects.get_mut(object).summoning_sick = false;
 }
 
 fn next(state: &mut GameState) -> Decision {
@@ -171,7 +170,9 @@ fn finish_combat(state: &mut GameState) {
 
 /// Crews, attacks, targets the crew, explores and deals damage. `option` is
 /// the answer for a nonland card; `None` expects a land and no question.
-/// With `saved`, the game is saved and loaded at every point on the way.
+/// With `saved`, the game is saved and loaded five times before the creature
+/// explores: after crewing, after attacking, at the target choice, once the
+/// target is chosen and with the trigger on the stack.
 fn attack_and_explore(
     player: PlayerId,
     library: &str,
@@ -334,18 +335,32 @@ fn issue1735_a_creature_that_left_after_crewing_is_not_offered() {
 }
 
 /// A Schooner that left and came back must be crewed again, and only the new
-/// crew crewed the new object.
+/// crew crewed the new object. It needs haste to attack in that turn (302.6),
+/// here from Lightning Greaves, a card of the Eternal catalog.
+#[cfg(feature = "eternal-fixtures")]
 #[test]
 fn issue1735_a_schooner_that_returned_offers_only_its_new_crew() {
     for player in [P0, P1] {
         let mut state = game(player, "Island");
         let schooner = put(&mut state, player, SCHOONER);
+        let greaves = put(&mut state, player, "Lightning Greaves");
         let before = put(&mut state, player, CREW);
         let after = put(&mut state, player, CREW);
         let top = state.players[player.index()].library[0];
         crew(&mut state, schooner, &[before]);
         blink(&mut state, schooner);
         crew(&mut state, schooner, &[after]);
+        // Equip {0}.
+        next(&mut state);
+        act(&mut state, Action::ActivateAbility(greaves, 0));
+        match next(&mut state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(schooner)));
+                act(&mut state, Action::ChooseTarget(Target::Object(schooner)));
+            }
+            other => panic!("expected the Greaves' target choice, got {other:?}"),
+        }
+        assert_eq!(resolve_stack(&mut state, 0), 0);
         attack(&mut state, &[schooner]);
         assert_eq!(
             target_choice(&mut state),
@@ -417,21 +432,6 @@ fn issue1735_a_saved_target_that_did_not_crew_is_still_refused() {
     );
 }
 
-/// Crews and attacks with a Schooner, and puts its trigger on the stack with
-/// the crew as its target. Returns the game and the crew.
-fn explore_on_the_stack(player: PlayerId, library: &str) -> (GameState, ObjectId) {
-    let mut state = game(player, library);
-    let schooner = put(&mut state, player, SCHOONER);
-    let member = put(&mut state, player, CREW);
-    crew(&mut state, schooner, &[member]);
-    attack(&mut state, &[schooner]);
-    target_choice(&mut state);
-    act(&mut state, Action::ChooseTarget(Target::Object(member)));
-    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
-    assert_eq!(state.stack.len(), 1);
-    (state, member)
-}
-
 /// Passes until the stack is empty or an explore asks its graveyard question.
 /// Returns who is asked.
 fn explore_question(state: &mut GameState) -> Option<PlayerId> {
@@ -449,30 +449,36 @@ fn explore_question(state: &mut GameState) -> Option<PlayerId> {
     }
 }
 
+/// Gives the opponent's permanent `object` to `player`.
+fn hand_over(state: &mut GameState, object: ObjectId, player: PlayerId) {
+    let before = &mut state.players[player.opponent().index()].battlefield;
+    before.retain(|&id| id != object);
+    state.players[player.index()].battlefield.push(object);
+    state.objects.get_mut(object).controller = player;
+}
+
 /// An older version asked the player whose trigger it was, even when the
-/// opponent had taken the creature. That question stays theirs, about the card
-/// already revealed, and isn't asked again.
+/// opponent had taken the creature. It could do so for a Cenote Scout: the
+/// Schooner's trigger never got that far. That question stays theirs, about
+/// the card already revealed, and isn't asked again.
 #[test]
 fn issue1735_an_older_save_with_the_question_open_keeps_its_player() {
     for player in [P0, P1] {
         for (option, zone) in [(0, Zone::Library), (1, Zone::Graveyard)] {
             let opponent = player.opponent();
-            let (mut state, member) = explore_on_the_stack(player, CREW);
+            let mut state = game(player, CREW);
+            let scout = put(&mut state, player, "Cenote Scout");
             let tops = [player, opponent].map(|seat| state.players[seat.index()].library[0]);
             assert_eq!(explore_question(&mut state), Some(player));
             // As the older version left it: the creature is the opponent's.
-            state.players[player.index()]
-                .battlefield
-                .retain(|&id| id != member);
-            state.players[opponent.index()].battlefield.push(member);
-            state.objects.get_mut(member).controller = opponent;
+            hand_over(&mut state, scout, opponent);
             reload(&mut state, true);
             assert_eq!(explore_question(&mut state), Some(player));
             act(&mut state, Action::ChooseEffectOption(option));
             assert_eq!(explore_question(&mut state), None);
             assert_eq!(state.objects.get(tops[0]).zone, zone);
             assert_eq!(state.objects.get(tops[1]).zone, Zone::Library);
-            assert_eq!(state.objects.get(member).counters.plus1_plus1, 1);
+            assert_eq!(state.objects.get(scout).counters.plus1_plus1, 1);
         }
     }
 }
@@ -482,6 +488,67 @@ fn issue1735_an_older_save_with_the_question_open_keeps_its_player() {
 mod stolen_explorer {
     use super::*;
     use mtg_kernel::mana::ManaColor;
+
+    /// Nobody has seen a card of either library.
+    fn assert_nothing_revealed(state: &GameState, what: &str) {
+        for seat in [P0, P1] {
+            for library in [P0, P1] {
+                assert!(
+                    state.known_library_cards(seat, library).is_empty(),
+                    "{what}"
+                );
+            }
+        }
+    }
+
+    /// `player` activates the first ability of `source`, which waits on the
+    /// stack with `target`.
+    fn activate(state: &mut GameState, player: PlayerId, source: ObjectId, target: ObjectId) {
+        next(state);
+        act(state, Action::ActivateAbility(source, 0));
+        match next(state) {
+            Decision::ChooseTargets { legal_targets, .. } => {
+                assert!(legal_targets.contains(&Target::Object(target)));
+                act(state, Action::ChooseTarget(Target::Object(target)));
+            }
+            other => panic!("expected the ability's target choice, got {other:?}"),
+        }
+        assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(state.stack.len(), 1);
+        assert_eq!(state.stack[0].controller, player);
+    }
+
+    /// A permanent that `owner` got on an earlier turn: it doesn't enter now.
+    fn earlier(state: &mut GameState, owner: PlayerId, name: &str) -> ObjectId {
+        let object = hold(state, owner, name);
+        let seat = &mut state.players[owner.index()];
+        assert_eq!(seat.hand.pop(), Some(object));
+        seat.battlefield.push(object);
+        state.objects.get_mut(object).zone = Zone::Battlefield;
+        object
+    }
+
+    /// Fills `player`'s mana pool with exactly `blue` {U} and `generic` {C}.
+    fn mana(state: &mut GameState, player: PlayerId, blue: u8, generic: u8) {
+        let pool = &mut state.players[player.index()].mana_pool;
+        pool[ManaColor::U.pool_index()] = blue;
+        pool[ManaColor::C.pool_index()] = generic;
+    }
+
+    /// Crews and attacks with a Schooner, and puts its trigger on the stack with
+    /// the crew as its target. Returns the game and the crew.
+    fn explore_on_the_stack(player: PlayerId, library: &str) -> (GameState, ObjectId) {
+        let mut state = game(player, library);
+        let schooner = put(&mut state, player, SCHOONER);
+        let member = put(&mut state, player, CREW);
+        crew(&mut state, schooner, &[member]);
+        attack(&mut state, &[schooner]);
+        target_choice(&mut state);
+        act(&mut state, Action::ChooseTarget(Target::Object(member)));
+        assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+        assert_eq!(state.stack.len(), 1);
+        (state, member)
+    }
 
     /// With one trigger on the stack, `player` passes and the opponent takes
     /// `explorer` with Dominate for X = 1.
@@ -590,33 +657,20 @@ mod stolen_explorer {
         check(false);
     }
 
-    /// Fills `player`'s mana pool with exactly `blue` {U} and `generic` {C}.
-    fn mana(state: &mut GameState, player: PlayerId, blue: u8, generic: u8) {
-        let pool = &mut state.players[player.index()].mana_pool;
-        pool[ManaColor::U.pool_index()] = blue;
-        pool[ManaColor::C.pool_index()] = generic;
-    }
-
-    /// A Map Token that `owner` made on an earlier turn.
-    fn map_token(state: &mut GameState, owner: PlayerId) -> ObjectId {
-        let map = hold(state, owner, "Map Token");
-        let seat = &mut state.players[owner.index()];
-        assert_eq!(seat.hand.pop(), Some(map));
-        seat.battlefield.push(map);
-        state.objects.get_mut(map).zone = Zone::Battlefield;
-        map
-    }
-
     /// `player` takes the opponent's `artifact` with a Thieving Skydiver
-    /// kicked for one.
-    fn steal(state: &mut GameState, player: PlayerId, artifact: ObjectId) {
+    /// kicked for `x`.
+    fn steal(state: &mut GameState, player: PlayerId, artifact: ObjectId, x: u8) {
         let skydiver = hold(state, player, "Thieving Skydiver");
-        mana(state, player, 1, 2);
+        mana(state, player, 1, 1 + x);
         next(state);
         act(state, Action::CastSpell(skydiver));
         loop {
             match next(state) {
                 Decision::ChooseKicker { .. } => act(state, Action::ChooseKicker(true)),
+                Decision::ChooseEffectOption { option_count, .. } => {
+                    assert_eq!(option_count, u16::from(x));
+                    act(state, Action::ChooseEffectOption(option_count - 1));
+                }
                 Decision::ChooseTargets { legal_targets, .. } => {
                     assert!(legal_targets.contains(&Target::Object(artifact)));
                     act(state, Action::ChooseTarget(Target::Object(artifact)));
@@ -629,34 +683,10 @@ mod stolen_explorer {
         assert_eq!(state.objects.get(artifact).controller, player);
     }
 
-    /// `player` sacrifices `source` for its first ability, which waits on the
-    /// stack with `target`.
+    /// The same for an ability that sacrifices `source`.
     fn sacrifice_for(state: &mut GameState, player: PlayerId, source: ObjectId, target: ObjectId) {
-        next(state);
-        act(state, Action::ActivateAbility(source, 0));
-        match next(state) {
-            Decision::ChooseTargets { legal_targets, .. } => {
-                assert!(legal_targets.contains(&Target::Object(target)));
-                act(state, Action::ChooseTarget(Target::Object(target)));
-            }
-            other => panic!("expected the ability's target choice, got {other:?}"),
-        }
-        assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
-        assert_eq!(state.stack.len(), 1);
-        assert_eq!(state.stack[0].controller, player);
+        activate(state, player, source, target);
         assert_ne!(state.objects.get(source).zone, Zone::Battlefield);
-    }
-
-    /// Nobody has seen a card of either library.
-    fn assert_nothing_revealed(state: &GameState, what: &str) {
-        for seat in [P0, P1] {
-            for library in [P0, P1] {
-                assert!(
-                    state.known_library_cards(seat, library).is_empty(),
-                    "{what}"
-                );
-            }
-        }
     }
 
     /// A Map Token targets "a creature you control": the player who used it
@@ -676,9 +706,9 @@ mod stolen_explorer {
                         let mut state = game(player, library);
                         let explorer = put(&mut state, player, CREW);
                         let owner = if stolen { opponent } else { player };
-                        let map = map_token(&mut state, owner);
+                        let map = earlier(&mut state, owner, "Map Token");
                         if stolen {
-                            steal(&mut state, player, map);
+                            steal(&mut state, player, map, 1);
                         }
                         let own = state.players[player.index()].library[0];
                         let theirs = state.players[opponent.index()].library[0];
@@ -719,9 +749,9 @@ mod stolen_explorer {
                         let mut state = game(player, library);
                         let explorer = put(&mut state, player, CREW);
                         let owner = if stolen { opponent } else { player };
-                        let map = map_token(&mut state, owner);
+                        let map = earlier(&mut state, owner, "Map Token");
                         if stolen {
-                            steal(&mut state, player, map);
+                            steal(&mut state, player, map, 1);
                         }
                         let tops = [P0, P1].map(|seat| state.players[seat.index()].library[0]);
                         mana(&mut state, player, 0, 1);
@@ -756,7 +786,7 @@ mod stolen_explorer {
                     let owner = if stolen { player.opponent() } else { player };
                     let bomb = put(&mut state, owner, "Aether Spellbomb");
                     if stolen {
-                        steal(&mut state, player, bomb);
+                        steal(&mut state, player, bomb, 1);
                     }
                     mana(&mut state, player, 1, 0);
                     sacrifice_for(&mut state, player, bomb, bogle);
@@ -764,6 +794,95 @@ mod stolen_explorer {
                     assert_eq!(resolve_stack(&mut state, 0), 0, "{what}");
                     assert_eq!(state.objects.get(bogle).zone, Zone::Hand, "{what}");
                     assert_eq!(state.objects.get(bomb).zone, Zone::Graveyard, "{what}");
+                }
+            }
+        }
+    }
+
+    /// "Target creature card from your graveyard" is the graveyard of the
+    /// player who used a stolen Blood Fountain (#1771).
+    #[test]
+    fn issue1735_a_stolen_blood_fountain_returns_your_own_card() {
+        for player in [P0, P1] {
+            for stolen in [false, true] {
+                for saved in [false, true] {
+                    let what = format!("{player:?} stolen: {stolen} saved: {saved}");
+                    let mut state = game(player, "Island");
+                    let dead = [player, player.opponent()].map(|seat| {
+                        let card = hold(&mut state, seat, CREW);
+                        let buried = ProposedEvent::zone_change(card, Zone::Graveyard);
+                        event::propose_and_commit(&mut state, buried);
+                        card
+                    });
+                    let owner = if stolen { player.opponent() } else { player };
+                    let fountain = earlier(&mut state, owner, "Blood Fountain");
+                    if stolen {
+                        steal(&mut state, player, fountain, 1);
+                    }
+                    mana(&mut state, player, 0, 3);
+                    state.players[player.index()].mana_pool[ManaColor::B.pool_index()] = 1;
+                    next(&mut state);
+                    act(&mut state, Action::ActivateAbility(fountain, 0));
+                    match next(&mut state) {
+                        Decision::ChooseEffectTargets { legal_targets, .. } => {
+                            assert_eq!(legal_targets, vec![Target::Object(dead[0])], "{what}");
+                        }
+                        other => panic!("expected the Fountain's targets, got {other:?}"),
+                    }
+                    let chosen = Target::Object(dead[0]);
+                    act(&mut state, Action::ChooseEffectTarget(chosen));
+                    if let Decision::ChooseEffectTargets { .. } = next(&mut state) {
+                        act(&mut state, Action::FinishEffectSelection);
+                    }
+                    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+                    assert_ne!(state.objects.get(fountain).zone, Zone::Battlefield);
+                    reload(&mut state, saved);
+                    assert_eq!(resolve_stack(&mut state, 0), 0, "{what}");
+                    assert_eq!(state.objects.get(dead[0]).zone, Zone::Hand, "{what}");
+                    assert_eq!(state.objects.get(dead[1]).zone, Zone::Graveyard, "{what}");
+                }
+            }
+        }
+    }
+
+    /// Collector's Cage puts its counter on the creature of the player who
+    /// used it, also when the Cage is destroyed or taken in response (#1771).
+    #[test]
+    fn issue1735_a_cage_lost_in_response_still_gives_its_counter() {
+        for player in [P0, P1] {
+            for (stolen, destroyed, taken) in [
+                (false, false, false),
+                (false, true, false),
+                (false, false, true),
+                (true, false, false),
+                (true, true, false),
+            ] {
+                for saved in [false, true] {
+                    let what = format!(
+                        "{player:?} stolen: {stolen} destroyed: {destroyed} taken: {taken} \
+                         saved: {saved}"
+                    );
+                    let opponent = player.opponent();
+                    let mut state = game(player, "Island");
+                    let creature = put(&mut state, player, CREW);
+                    let owner = if stolen { opponent } else { player };
+                    let cage = earlier(&mut state, owner, "Collector's Cage");
+                    if stolen {
+                        steal(&mut state, player, cage, 2);
+                    }
+                    mana(&mut state, player, 0, 1);
+                    activate(&mut state, player, cage, creature);
+                    if destroyed {
+                        let gone = ProposedEvent::zone_change(cage, Zone::Graveyard);
+                        event::propose_and_commit(&mut state, gone);
+                    }
+                    if taken {
+                        hand_over(&mut state, cage, opponent);
+                    }
+                    reload(&mut state, saved);
+                    assert_eq!(resolve_stack(&mut state, 0), 0, "{what}");
+                    let live = state.objects.get(creature);
+                    assert_eq!(live.counters.plus1_plus1, 1, "{what}");
                 }
             }
         }
