@@ -231,6 +231,16 @@ pub struct C8bDeathCopyLkiV1 {
     pub copied_nightmare_v1: bool,
 }
 
+/// What Phantasmal Image `host` may copy, if other cards entered with it: the
+/// creatures that were on the battlefield before them. Saved only while its
+/// question is open and only if the battlefield now shows another list.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ImageOfferV1 {
+    pub host: ObjectLinkV4,
+    pub creatures: Vec<ObjectLinkV4>,
+}
+
 fn is_zero_u32(v: &u32) -> bool {
     *v == 0
 }
@@ -254,6 +264,8 @@ pub struct C8bStateV1 {
     pub death_lki: Vec<C8bDeathCopyLkiV1>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_token_mods: Option<C8bCopyModsV1>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub image_offers_v1: Vec<ImageOfferV1>,
     #[cfg(feature = "popular-202612-fixtures")]
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub creature_offers_v1: Vec<crate::copy_entry_v1::CreatureOfferV1>,
@@ -271,6 +283,7 @@ impl C8bStateV1 {
             && self.saheeli_copies.is_empty()
             && self.death_lki.is_empty()
             && self.pending_token_mods.is_none()
+            && self.image_offers_v1.is_empty()
     }
 }
 
@@ -286,6 +299,10 @@ impl std::hash::Hash for C8bStateV1 {
             self.saheeli_copies.hash(state);
             self.death_lki.hash(state);
             self.pending_token_mods.hash(state);
+            if !self.image_offers_v1.is_empty() {
+                b"image-copy-offers/v1".hash(state);
+                self.image_offers_v1.hash(state);
+            }
             #[cfg(feature = "popular-202612-fixtures")]
             if !self.creature_offers_v1.is_empty() {
                 b"creature-copy-offers/v1".hash(state);
@@ -741,19 +758,120 @@ enum EntryCopyKind {
     FrozenCreature,
 }
 
-fn phantasmal_image_candidates(state: &GameState, entering: ObjectId) -> Vec<ObjectId> {
+/// The creatures of both players, P0's first.
+fn creatures_on_battlefield(state: &GameState) -> impl Iterator<Item = ObjectId> + '_ {
     [PlayerId::P0, PlayerId::P1]
         .into_iter()
-        .flat_map(|seat| state.players[seat.index()].battlefield.iter().copied())
-        .filter(|&object| {
-            object != entering
-                && state
-                    .objects
-                    .try_get(object)
-                    .is_some_and(|live| live.zone == Zone::Battlefield)
+        .flat_map(move |seat| state.players[seat.index()].battlefield.iter().copied())
+        .filter(move |&object| {
+            state
+                .objects
+                .try_get(object)
+                .is_some_and(|live| live.zone == Zone::Battlefield)
                 && crate::engine::object_has_type(state, object, CardType::Creature)
         })
-        .collect()
+}
+
+/// What Phantasmal Image may copy: the list saved for it, or else every other
+/// creature.
+fn phantasmal_image_candidates(state: &GameState, entering: ObjectId) -> Vec<ObjectId> {
+    let host = live_link(state, entering);
+    let saved = read_state(state)
+        .and_then(|c8b| c8b.image_offers_v1.iter().find(|offer| offer.host == host));
+    match saved {
+        Some(offer) => offer
+            .creatures
+            .iter()
+            .filter(|&&link| link_live_in(state, link, Zone::Battlefield))
+            .map(|link| link.object)
+            .collect(),
+        None => creatures_on_battlefield(state)
+            .filter(|&object| object != entering)
+            .collect(),
+    }
+}
+
+/// The creatures on the battlefield before a batch in which Phantasmal Image
+/// enters. A player chooses what it copies before it enters (CR 614.12a), so
+/// nothing that enters with it is on its list, and nothing that becomes a
+/// creature only through that.
+pub(crate) struct ImageRosterV1 {
+    log_start: usize,
+    creatures: Vec<ObjectLinkV4>,
+}
+
+impl ImageRosterV1 {
+    pub(crate) fn capture(state: &GameState, batch: &[ProposedEvent]) -> Option<Self> {
+        let enters = |entry: &ProposedEvent| {
+            let card_def = match entry {
+                ProposedEvent::ZoneChange(change) if change.to_zone == Zone::Battlefield => {
+                    state.objects.get(change.object).card_def
+                }
+                ProposedEvent::CreateToken(token) => token.token_def,
+                _ => return false,
+            };
+            CARD_DEFS[usize::from(card_def)].name == PHANTASMAL_IMAGE
+        };
+        // Alone, Image sees the same battlefield. Under Dress Down it has no
+        // ability to copy with.
+        if batch.len() < 2
+            || !batch.iter().any(enters)
+            || crate::eternal_legacy_e7a_v1::active_dress_down_timestamp(state, None).is_some()
+        {
+            return None;
+        }
+        Some(Self {
+            log_start: state.engine.event_log.len(),
+            creatures: creatures_on_battlefield(state)
+                .map(|object| live_link(state, object))
+                .collect(),
+        })
+    }
+
+    /// Notes the list for each Image that has entered, if it isn't the one that
+    /// the battlefield shows now. Without any creature nothing is asked.
+    pub(crate) fn publish(self, state: &mut GameState) {
+        for at in self.log_start..state.engine.event_log.len() {
+            let object = match state.engine.event_log[at] {
+                CommittedEvent::ZoneChange {
+                    object,
+                    to: Zone::Battlefield,
+                    ..
+                }
+                | CommittedEvent::CreateToken { object, .. } => object,
+                _ => continue,
+            };
+            let is_image = state.objects.try_get(object).is_some_and(|live| {
+                live.zone == Zone::Battlefield
+                    && live.v4.face_down_v1.is_none()
+                    && CARD_DEFS
+                        .get(usize::from(live.card_def))
+                        .is_some_and(|def| def.name == PHANTASMAL_IMAGE)
+            });
+            if !is_image {
+                continue;
+            }
+            let host = live_link(state, object);
+            let creatures = self
+                .creatures
+                .iter()
+                .copied()
+                .filter(|&link| link_live_in(state, link, Zone::Battlefield))
+                .collect::<Vec<_>>();
+            let shown = phantasmal_image_candidates(state, object)
+                .into_iter()
+                .map(|creature| live_link(state, creature));
+            if shown.eq(creatures.iter().copied()) {
+                continue;
+            }
+            let c8b = c8b_state(state);
+            if creatures.is_empty() {
+                c8b.entry_answered.push(host);
+            } else {
+                c8b.image_offers_v1.push(ImageOfferV1 { host, creatures });
+            }
+        }
+    }
 }
 
 fn superior_spider_man_candidates(state: &GameState) -> Vec<ObjectId> {
@@ -891,7 +1009,9 @@ pub(crate) fn answer_entry_choice(state: &mut GameState, option: u16) -> Result<
         ),
     };
     let host_link = live_link(state, entering);
-    c8b_state(state).entry_answered.push(host_link);
+    let c8b = c8b_state(state);
+    c8b.entry_answered.push(host_link);
+    c8b.image_offers_v1.retain(|offer| offer.host != host_link);
     #[cfg(feature = "popular-202612-fixtures")]
     if matches!(kind, EntryCopyKind::FrozenCreature) {
         crate::copy_entry_v1::answer_creature_copy(state, host_link, chosen)?;
@@ -1375,6 +1495,7 @@ pub(crate) fn end_permanent_copy_before_departure(state: &mut GameState, object:
     let c8b = c8b_state(state);
     c8b.copy_mods.retain(|(host, _)| *host != link);
     c8b.entry_answered.retain(|answered| *answered != link);
+    c8b.image_offers_v1.retain(|offer| offer.host != link);
     #[cfg(feature = "popular-202612-fixtures")]
     c8b.creature_offers_v1.retain(|row| row.host != link);
 }

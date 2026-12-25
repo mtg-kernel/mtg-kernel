@@ -8957,6 +8957,8 @@ fn commit_batch_survivors_native(
         return Ok(());
     }
     crate::linked_aura_operation_v1::begin_batch(state);
+    #[cfg(feature = "eternal-fixtures")]
+    let image_roster = crate::eternal_cube_c8b_v1::ImageRosterV1::capture(state, &survivors);
     let tap_sources = EntryTapSourcesV1::before_batch(state, &survivors);
     #[cfg(feature = "popular-202612-fixtures")]
     let creature_roster = crate::copy_entry_v1::CreatureRosterV1::capture(state, &survivors);
@@ -9071,6 +9073,11 @@ fn commit_batch_survivors_native(
         }
     }
 
+    #[cfg(feature = "eternal-fixtures")]
+    if let Some(roster) = image_roster {
+        roster.publish(state);
+        crate::engine::stage_eternal_entry_owner_v1(state);
+    }
     #[cfg(feature = "popular-202612-fixtures")]
     if let Some(roster) = creature_roster {
         roster.publish(state);

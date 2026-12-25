@@ -901,6 +901,14 @@ fn check_copy_layers(state: &GameState, ranges: &Ranges) -> RestoreCheck {
         }
     }
     if let Some(eternal) = &state.eternal_v1 {
+        for offer in &eternal.c8b.image_offers_v1 {
+            let host = offer.host.object;
+            ranges.at(host, offer.host.check(ranges, "Phantasmal Image entrant"))?;
+            ranges.at(
+                host,
+                offer.creatures.check(ranges, "Phantasmal Image donor"),
+            )?;
+        }
         #[cfg(feature = "popular-202612-fixtures")]
         for offer in &eternal.c8b.creature_offers_v1 {
             let host = offer.host.object;
