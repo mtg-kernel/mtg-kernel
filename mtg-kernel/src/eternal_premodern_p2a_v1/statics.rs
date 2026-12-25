@@ -73,16 +73,29 @@ pub(crate) fn prevents_untap_step(state: &GameState, object: ObjectId) -> bool {
 }
 
 /// Root Maze: "Artifacts and lands enter the battlefield tapped." Whether
-/// `object`, entering under `controller`, enters tapped. Called once the
-/// permanent is on the battlefield: its current types decide (614.12), and
-/// a Root Maze that is itself entering does not apply to its own entry.
-pub(crate) fn enters_tapped(state: &GameState, object: ObjectId, _controller: PlayerId) -> bool {
+/// `object` enters tapped. Called once the permanent is on the battlefield: its
+/// current types decide (614.12). A Root Maze that is itself entering does not
+/// apply to its own entry, or to what enters with it: `before` has whether one
+/// applied before a batch, if `object` enters in one.
+pub(crate) fn enters_tapped(
+    state: &GameState,
+    object: ObjectId,
+    before: Option<&crate::event::EntryTapSourcesV1>,
+) -> bool {
     if state.objects.try_get(object).is_none() {
         return false;
     }
     (crate::engine::object_has_type(state, object, CardType::Artifact)
         || crate::engine::object_has_type(state, object, CardType::Land))
-        && active_with_id(state, static_ids().root_maze, ROOT_MAZE, None).any(|maze| maze != object)
+        && before.map_or_else(
+            || root_maze_beside(state, Some(object)),
+            |before| before.artifacts_and_lands,
+        )
+}
+
+/// Whether a Root Maze other than `entrant` is on the battlefield now.
+pub(crate) fn root_maze_beside(state: &GameState, entrant: Option<ObjectId>) -> bool {
+    active_with_id(state, static_ids().root_maze, ROOT_MAZE, None).any(|maze| Some(maze) != entrant)
 }
 
 // ---- Contamination ------------------------------------------------------------------

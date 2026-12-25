@@ -701,7 +701,7 @@ pub(crate) fn apply_copied_entry_effects(
     let enters_tapped = if crate::copy_entry_v1::creature_grant(state, host).is_empty() {
         enters_tapped
     } else {
-        event::copied_creature_enters_tapped_v1(state, host)
+        event::copied_creature_enters_tapped_v1(state, host, None)
     };
     if enters_tapped {
         state.objects.get_mut(host).tapped = true;
