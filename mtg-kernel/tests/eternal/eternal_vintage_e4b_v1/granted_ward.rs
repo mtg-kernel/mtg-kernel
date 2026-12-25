@@ -769,8 +769,9 @@ fn issue1600_the_wondrous_wasp_leaves_the_granted_ward() {
     }
 }
 
-/// An export can change the order of Oko's effect and a source (#1711), so it
-/// takes no ward yet, neither of an older source nor of a newer one.
+/// An older export can have changed the order of Oko's effect and a source
+/// (#1711), so it takes no ward yet, neither of an older source nor of a newer
+/// one.
 #[test]
 fn issue1600_okos_elk_keeps_the_granted_ward() {
     for me in SEATS {
