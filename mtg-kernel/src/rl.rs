@@ -1181,6 +1181,7 @@ pub struct PublicPhasedOutPermanentV1 {
 fn public_phased_out_v1(
     state: &GameState,
     text_mode: ObservationTextModeV2,
+    viewer: PlayerId,
 ) -> Result<Option<Vec<PublicPhasedOutPermanentV1>>> {
     if matches!(
         text_mode,
@@ -1220,7 +1221,7 @@ fn public_phased_out_v1(
             None => None,
         };
         out.push(PublicPhasedOutPermanentV1 {
-            card: public_card_v2(state, record.object.object, text_mode)?,
+            card: public_card_for_viewer_v2(state, record.object.object, text_mode, viewer)?,
             phased_out_with,
             phases_in_attached_to,
         });
@@ -2936,7 +2937,7 @@ pub fn observe_premodern_ordered_registered_v1(
             turn_schedule: None,
             ward_payments: None,
             staged_escape: None,
-            phased_out: public_phased_out_v1(state, text_mode)?,
+            phased_out: public_phased_out_v1(state, text_mode, viewer)?,
         };
         Some(NumericRegisteredStableSceneV1 {
             projection,
@@ -3703,14 +3704,24 @@ fn build_observation_common_v2_fishing_v39_conqueror_v49_fake_v50(
             player_status_v1(&state.players[1]),
         ],
         battlefield: [
-            public_cards_v2(state, &state.players[0].battlefield, text_mode)?,
-            public_cards_v2(state, &state.players[1].battlefield, text_mode)?,
+            public_cards_v2(
+                state,
+                &state.players[0].battlefield,
+                text_mode,
+                acting_player,
+            )?,
+            public_cards_v2(
+                state,
+                &state.players[1].battlefield,
+                text_mode,
+                acting_player,
+            )?,
         ],
         graveyards: [
-            public_cards_v2(state, &state.players[0].graveyard, text_mode)?,
-            public_cards_v2(state, &state.players[1].graveyard, text_mode)?,
+            public_cards_v2(state, &state.players[0].graveyard, text_mode, acting_player)?,
+            public_cards_v2(state, &state.players[1].graveyard, text_mode, acting_player)?,
         ],
-        exile: public_cards_v2(state, &state.exile, text_mode)?,
+        exile: public_cards_v2(state, &state.exile, text_mode, acting_player)?,
         stack: stack_public_conqueror_v49_fake_v50(
             state,
             acting_player,
@@ -3928,7 +3939,7 @@ fn build_policy_observation_v5(request: PolicyObservationBuildV5<'_>) -> Result<
         None
     };
     let phased_out = if public_contract {
-        public_phased_out_v1(state, text_mode)?
+        public_phased_out_v1(state, text_mode, acting_player)?
     } else {
         None
     };
@@ -6891,7 +6902,7 @@ fn build_policy_observation_storage_common_fishing_v39_conqueror_v49_fake_v50(
             ward_payments: None,
             staged_escape: None,
             phased_out: if cube_contract {
-                public_phased_out_v1(state, text_mode)?
+                public_phased_out_v1(state, text_mode, acting_player)?
             } else {
                 None
             },
@@ -12775,13 +12786,77 @@ fn public_cards(state: &GameState, ids: &[ObjectId]) -> Result<Vec<CardPublicV1>
     ids.iter().map(|&id| public_card(state, id)).collect()
 }
 
+fn public_card_for_viewer_v2(
+    state: &GameState,
+    id: ObjectId,
+    text_mode: ObservationTextModeV2,
+    viewer: PlayerId,
+) -> Result<CardPublicV2> {
+    let mut card = public_card_v2(state, id, text_mode)?;
+    if card.stable.zone == Zone::Battlefield && !card.ability_uses_this_turn.is_empty() {
+        let object = state.objects.get(id);
+        if object
+            .v4
+            .face_down_v1
+            .is_some_and(|face| face.lookers & (1 << viewer.index()) == 0)
+        {
+            project_face_down_uses_v1(state, id, &mut card.ability_uses_this_turn);
+        }
+    }
+    Ok(card)
+}
+
+/// CR 708.2. Only the viewer's copy changes. Paid uses outlive both the
+/// grant and the stack item, so enumerating only live grants
+/// would lose them. Follow available_activatable_abilities' grant order,
+/// independent of payment order and of the hidden printed prefix.
+fn project_face_down_uses_v1(state: &GameState, id: ObjectId, uses: &mut Vec<AbilityUsePublicV4>) {
+    use crate::state::AbilityKindV4;
+    let def = state.objects.get(id).card_def;
+    let printed = CARD_DEFS[usize::from(def)].activated_abilities.len() as u16;
+    // The Mana log records printed choices. Immediate Cauldron mana has
+    // its own tracking. Turning face up (255) is a special action.
+    uses.retain(|entry| {
+        entry.ability_kind == AbilityKindV4::Activated
+            && (printed..u16::from(u8::MAX)).contains(&entry.ability_index)
+    });
+    if uses.is_empty() {
+        return;
+    }
+    let used = |slot| uses.iter().any(|entry| entry.ability_index == slot);
+    let lurker = u16::from(crate::eternal_cube_c7c_v1::LURKER_GRANTED_INDEX);
+    let crew = u16::from(crate::eternal_cube_c9b_v1::SWIFT_RECONFIGURATION_CREW_INDEX);
+    let ordinary = used(printed)
+        || engine::resolved_activated_ability(def, printed as u8, state, id).is_some();
+    let has_lurker =
+        used(lurker) || crate::eternal_cube_c7c_v1::granted_lurker_ability(state, id).is_some();
+    let has_crew =
+        used(crew) || crate::eternal_cube_c9b_v1::granted_crew_ability(state, id).is_some();
+    let crew_ordinal = u16::from(ordinary) + u16::from(has_lurker);
+    let cauldron_start = crew_ordinal + u16::from(has_crew);
+    for entry in uses.iter_mut() {
+        entry.ability_index = match entry.ability_index {
+            slot if slot == printed => 0,
+            slot if slot == lurker => u16::from(ordinary),
+            slot if slot == crew => crew_ordinal,
+            // Cauldron reserves an equipment slot even when empty. Keep
+            // donor gaps (including unused grants) after loss of the grant.
+            // Across catalogs a second equipment grant can share this
+            // first slot. Its merged count has no separate source identity.
+            slot => cauldron_start + (slot - printed - 1),
+        };
+    }
+    uses.sort_unstable_by_key(|entry| entry.ability_index);
+}
+
 fn public_cards_v2(
     state: &GameState,
     ids: &[ObjectId],
     text_mode: ObservationTextModeV2,
+    viewer: PlayerId,
 ) -> Result<Vec<CardPublicV2>> {
     crate::continuous_source_frame_v1::with_frame(state, || {
-        public_cards_v2_unframed(state, ids, text_mode)
+        public_cards_v2_unframed(state, ids, text_mode, viewer)
     })
 }
 // The body of the function above, run inside its source-list frame.
@@ -12789,9 +12864,10 @@ fn public_cards_v2_unframed(
     state: &GameState,
     ids: &[ObjectId],
     text_mode: ObservationTextModeV2,
+    viewer: PlayerId,
 ) -> Result<Vec<CardPublicV2>> {
     ids.iter()
-        .map(|&id| public_card_v2(state, id, text_mode))
+        .map(|&id| public_card_for_viewer_v2(state, id, text_mode, viewer))
         .collect()
 }
 

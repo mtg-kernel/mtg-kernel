@@ -732,6 +732,10 @@ fn run_record_v1(run: &RunV1) -> serde_json::Value {
                 "menu": visit.menu,
                 "menu_sha256": visit.menu_sha256,
                 "substeps": visit.substeps,
+                // Record the live results before any base-matrix update.
+                // Replay and assertions still use the state and independent baseline.
+                "live_outcomes": visit.live.map(|outcome| format!("{outcome:?}")),
+                "live_v9_digest": visit.digest,
                 "state": visit.corpus_state,
                 "answer": visit.answer,
             })
@@ -4882,8 +4886,8 @@ fn replace_hidden_card_v1(object: &mut crate::state::GameObject, card_def: u16) 
 }
 
 /// Change the definition in private captures of the same concealed
-/// incarnation. A granted ability or target retains its controller, slot,
-/// effect and public face-down identity. Earlier incarnations keep their
+/// incarnation. A granted ability retains its controller, donor, effect
+/// and public face-down identity. Earlier incarnations keep their
 /// original definition, as do all captures of face-up cards.
 fn replace_concealed_captures_v1(
     value: &mut serde_json::Value,
@@ -4921,6 +4925,51 @@ fn replace_concealed_captures_v1(
     }
 }
 
+/// Keep the same grant in a synthetic hidden world. Only relative slots
+/// move with the host's printed prefix. Neither printed uses nor dedicated
+/// actions (Crew, Lurker, turn face up) are relative grants.
+fn rebase_hidden_grants_v1(state: &mut GameState, id: ObjectId, before: u16) {
+    use crate::card_def::CARD_DEFS;
+    use crate::state::AbilityKindV4;
+    if !crate::state::incarnation_zone_holds(state, id, Zone::Battlefield) {
+        return;
+    }
+    let host = state.objects.get_mut(id);
+    let generation = host.zone_change_count;
+    let printed = |def: u16| CARD_DEFS[usize::from(def)].activated_abilities.len() as u16;
+    let (old, new) = (printed(before), printed(host.card_def));
+    if old == new {
+        return;
+    }
+    let relative = old..u16::from(crate::eternal_cube_c9b_v1::SWIFT_RECONFIGURATION_CREW_INDEX);
+    for entry in &mut host.v4.ability_uses_this_turn {
+        if entry.ability_kind == AbilityKindV4::Activated && relative.contains(&entry.ability_index)
+        {
+            entry.ability_index = new + (entry.ability_index - old);
+        }
+    }
+    let resolving = state
+        .engine
+        .pending_effect
+        .iter_mut()
+        .map(|p| &mut p.resolving_item);
+    for item in state.stack.iter_mut().chain(resolving) {
+        let Some(slot) = &mut item.v4.activated_ability_index else {
+            continue;
+        };
+        if relative.contains(&u16::from(*slot))
+            && item.v4.granted_by.is_some()
+            && item.v4.ability_source_contract.is_some_and(|source| {
+                source.source == id
+                    && source.zone_change_count == generation
+                    && source.card_def == before
+            })
+        {
+            *slot = u8::try_from(new + (u16::from(*slot) - old)).unwrap();
+        }
+    }
+}
+
 /// A different physical card in the same slot. Copy-entry checkpoints
 /// reconstruct their world from the saved origin, so carry the same private
 /// substitution into that world and refresh its origin commitment.
@@ -4949,6 +4998,7 @@ fn hidden_card_state_v1(
         }
     }
     if before.v4.face_down_v1.is_some() {
+        rebase_hidden_grants_v1(&mut changed, id, before.card_def);
         let mut value = tagged_state_v1(&changed);
         let tag =
             serde_json::Value::String(format!("{}{}", crate::ids::OBJECT_ID_TAG_PREFIX_V1, id.0));

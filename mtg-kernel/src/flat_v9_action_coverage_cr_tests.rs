@@ -1875,6 +1875,7 @@ fn swift_crew_manifest_in_v1(
     run.take("crew the manifest", activate_v1(manifested, Some(crew)));
     run.take("tap Abhorrent Oculus", object_target_v1(oculus));
     run.take("finish crewing", is_finish_v1);
+    let paid = run.visits.len();
     let record = face_down_record_on_top_v1(&run, manifested);
     assert!(record.v4.cauldron_grant.is_empty());
     if let Some(boseiju) = boseiju {
@@ -1900,6 +1901,7 @@ fn swift_crew_manifest_in_v1(
     if remove {
         assert_ne!(run.state().objects.get(swift).zone, Zone::Battlefield);
     }
+    assert_manifest_uses_v1(&run, manifested, paid, crew, 0);
     // The crew ability resolved from its own record: the manifest is a
     // crewed creature until end of turn. A known engine issue (#1114, not
     // changed here): Crew's effect marks its source crewed, which makes it
@@ -1947,14 +1949,35 @@ fn swift_crew_manifest_in_v1(
 /// the ping waits, and the ping resolves from its record and deals its
 /// damage: B41's historical authority, reached naturally.
 fn cauldron_manifest_v1(actor: PlayerId, card: &str) -> RunV1 {
-    cauldron_manifest_activation_v1(actor, card).0
+    let (state, manifested) = manifested_state_v1(actor, card);
+    let (mut run, ping) = cauldron_ping_v1(actor, card, state, manifested);
+    let paid = run.visits.len();
+    let life = run.state().players[actor.index()].life;
+    run.settle(|_, _| None);
+    assert_eq!(
+        run.state().players[actor.index()].life,
+        life - 1,
+        "the ping resolved from its record and dealt its 1 damage\n{}",
+        run.text()
+    );
+    // The first grant ({4}: add a counter) was never used. The second
+    // stays at ordinal 1 even after payment and then stack resolution.
+    assert_manifest_uses_v1(&run, manifested, paid, ping, 1);
+    run
 }
 
-/// `cauldron_manifest_v1`'s run, with the step of the opponent's decision
-/// that activates the granted ping.
-fn cauldron_manifest_activation_v1(actor: PlayerId, card: &str) -> (RunV1, u64) {
+fn cauldron_ping_v1(
+    actor: PlayerId,
+    card: &str,
+    mut state: GameState,
+    manifested: ObjectId,
+) -> (RunV1, u8) {
     let opponent = actor.opponent();
-    let (mut state, manifested) = manifested_state_v1(actor, card);
+    let definition = state.objects.get(manifested).card_def;
+    let printed = crate::card_def::CARD_DEFS[usize::from(definition)]
+        .activated_abilities
+        .len();
+    let ping = u8::try_from(printed + 2).unwrap();
     let cauldron = put(
         &mut state,
         opponent,
@@ -1986,8 +2009,8 @@ fn cauldron_manifest_activation_v1(actor: PlayerId, card: &str) -> (RunV1, u64) 
     // only granted row offered is the counter-removal ping.
     let granted = move |row: &ActionSemanticV1| {
         matches!(row, ActionSemanticV1::ActivateAbility {
-            source, granted_ability: crate::rl::GrantedAbilityPublicV1(Some((donor, _))), ..
-        } if source.arena_id == manifested.0 && donor.arena_id == ballista.0)
+            source, ability_index, granted_ability: crate::rl::GrantedAbilityPublicV1(Some((donor, 1))), ..
+        } if source.arena_id == manifested.0 && donor.arena_id == ballista.0 && *ability_index == ping)
     };
     run.pass_until("Ballista's granted ping on offer", |menu| {
         menu.iter().any(granted)
@@ -1998,10 +2021,12 @@ fn cauldron_manifest_activation_v1(actor: PlayerId, card: &str) -> (RunV1, u64) 
         "the Cauldron's counter is the manifest's only one"
     );
     run.take("remove the counter to ping", granted);
-    let activation = run.visits.last().unwrap().step;
     run.take("ping the actor", player_target_v1(actor));
     let record = face_down_record_on_top_v1(&run, manifested);
-    assert!(!record.v4.cauldron_grant.is_empty(), "{}", run.text());
+    let grant = record.v4.cauldron_grant.0.expect("Ballista grant");
+    assert_eq!(grant.host.source, manifested);
+    assert_eq!((grant.donor.source, grant.local_index), (ballista, 1));
+    assert_eq!(record.v4.activated_ability_index, Some(ping));
     // The ping's cost removed the manifest's only counter, so the grant has
     // ended while the ping waits: B41's historical authority, reached
     // naturally. The ping must resolve from its record and deal its damage.
@@ -2010,15 +2035,55 @@ fn cauldron_manifest_activation_v1(actor: PlayerId, card: &str) -> (RunV1, u64) 
         crate::standard_cards_v1::cauldron_granted_abilities(run.state(), manifested).is_empty(),
         "the host no longer has the granted ability"
     );
-    let life = run.state().players[actor.index()].life;
-    run.settle(|_, _| None);
+    (run, ping)
+}
+
+/// Check the actual exported card at every decision, including both the
+/// pending and resolved ability. The controller keeps the engine slot.
+fn assert_manifest_uses_v1(run: &RunV1, host: ObjectId, paid: usize, raw: u8, public: u16) {
+    use crate::state::{AbilityKindV4, AbilityUseV4};
+    let object = run.state().objects.get(host);
     assert_eq!(
-        run.state().players[actor.index()].life,
-        life - 1,
-        "the ping resolved from its record and dealt its 1 damage\n{}",
-        run.text()
+        object.v4.ability_uses_this_turn,
+        [AbilityUseV4 {
+            ability_kind: AbilityKindV4::Activated,
+            ability_index: u16::from(raw),
+            uses: 1,
+        }]
     );
-    (run, activation)
+    let mut witnessed = [false; 3];
+    for (i, visit) in run.visits.iter().enumerate() {
+        let export = visit.export.as_ref().unwrap();
+        let observation = &export["observation"];
+        let card = observation["projection"]["battlefield"][object.controller.index()]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["stable"]["arena_id"] == host.0)
+            .unwrap();
+        let expected = if i < paid {
+            serde_json::json!([])
+        } else {
+            let index = if visit.seat == "actor" {
+                let pending = !observation["projection"]["stack"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty();
+                witnessed[usize::from(pending)] = true;
+                public
+            } else {
+                witnessed[2] = true;
+                u16::from(raw)
+            };
+            serde_json::json!([{"ability_kind": "activated", "ability_index": index, "uses": 1}])
+        };
+        assert_eq!(
+            card["ability_uses_this_turn"], expected,
+            "{} step {}",
+            run.label, visit.step
+        );
+    }
+    assert_eq!(witnessed, [true; 3], "{}", run.text());
 }
 
 /// B41 on a natural face-down record: every decision of the non-looker, the
@@ -2049,6 +2114,33 @@ fn assert_face_down_record_v1(run: &RunV1, card: &str) {
     }
 }
 
+/// Every decision the base matrix encodes for `run`'s looker keeps the
+/// matrix's digest, even after a changed non-looker digest. While the corpus
+/// is recorded there is no matrix to hold yet.
+fn assert_looker_rows_pinned_v1(run: &RunV1) {
+    if b3_corpus_dir_v1().is_some() {
+        return;
+    }
+    let base = b3_base_matrix_v1()["runs"][&run.label].as_array().unwrap();
+    assert_eq!(base.len(), run.visits.len());
+    let mut pinned = 0;
+    for (visit, entry) in run.visits.iter().zip(base) {
+        assert_eq!(entry["step"], visit.step);
+        if visit.seat == "opponent" && entry["outcomes"][0] == "Encodes" {
+            let expected = entry["v9_digest"].as_str().unwrap();
+            assert_eq!(
+                visit.digest.as_deref(),
+                Some(expected),
+                "{} step {}",
+                run.label,
+                visit.step
+            );
+            pinned += 1;
+        }
+    }
+    assert!(pinned > 0, "{}", run.label);
+}
+
 /// B41: another manifested card leaves every decision of the non-looker
 /// byte-identical, while the looker's differ: `a` and `b` with different
 /// printed activated abilities, so a granted ability's place cannot carry
@@ -2060,6 +2152,8 @@ fn assert_face_down_substitution_between_v1(
 ) {
     for actor in SEATS {
         let (first, second) = (make(actor, a), make(actor, b));
+        // Only the first line has a registered B3 trace.
+        assert_looker_rows_pinned_v1(&first);
         // Neither card's token reaches the non-looker (final review,
         // finding 5).
         assert_face_down_record_v1(&first, a);
@@ -2083,8 +2177,7 @@ fn assert_face_down_substitution_between_v1(
 /// for both seats, with and without the Aura removed while the crew ability
 /// waits: the runs hold the B3 base matrix and B21, the record keeps its
 /// registered authority (the non-looker never carries the manifested
-/// card's token and every decision of its encodes), and another manifested
-/// card leaves the non-looker's decisions byte-identical.
+/// card's token and every decision of its encodes).
 #[test]
 fn flat_v9_cr_r_swift_crew_names_the_face_down_source() {
     for remove in [false, true] {
@@ -2096,6 +2189,12 @@ fn flat_v9_cr_r_swift_crew_names_the_face_down_source() {
         for run in &runs {
             assert_face_down_record_v1(run, "Lightning Bolt");
         }
+    }
+}
+
+#[test]
+fn flat_v9_cr_r_face_down_crew_use_survives_removal() {
+    for remove in [false, true] {
         assert_face_down_substitution_between_v1(
             |actor, card| swift_crew_manifest_v1(actor, card, remove),
             "Lightning Bolt",
@@ -2104,113 +2203,194 @@ fn flat_v9_cr_r_swift_crew_names_the_face_down_source() {
     }
 }
 
-/// The Cauldron line's manifested cards: Lightning Bolt has no printed
-/// activated ability and Mother of Runes has one.
-const CAULDRON_CARDS_V1: [&str; 2] = ["Lightning Bolt", "Mother of Runes"];
-
-/// The non-looker's decisions of `run` from step `from` on keep base
-/// FlatV9's bytes: each is a base FlatV9 success in the B3 base matrix and
-/// its live tensors have the base's digest (final review, finding 5). (While
-/// the corpus is being recorded the matrix is not read.)
-fn assert_non_looker_keeps_base_bytes_from_v1(run: &RunV1, from: u64) {
-    if b3_corpus_dir_v1().is_some() {
-        return;
-    }
-    let expected = b3_base_matrix_v1()["runs"]
-        .get(&run.label)
-        .and_then(serde_json::Value::as_array)
-        .unwrap_or_else(|| panic!("{}: not in the B3 base matrix", run.label));
-    assert_eq!(expected.len(), run.visits.len(), "{}: visits", run.label);
-    let mut checked = 0;
-    for (visit, entry) in run.visits.iter().zip(expected) {
-        if visit.seat != "actor" || visit.step < from {
-            continue;
-        }
-        assert_eq!(entry["step"].as_u64(), Some(visit.step), "{}", run.label);
-        assert_eq!(
-            entry["outcomes"][0],
-            "Encodes",
-            "{} step {}: a base FlatV9 success\n{}",
-            run.label,
-            visit.step,
-            run.text()
-        );
-        assert_eq!(
-            visit.digest.as_deref(),
-            entry["v9_digest"].as_str(),
-            "{} step {}: the non-looker keeps base FlatV9's bytes (#1116)\n{}",
-            run.label,
-            visit.step,
-            run.text()
-        );
-        checked += 1;
-    }
-    assert!(
-        checked >= 2,
-        "{}: the non-looker decides while the ping waits and after it resolves\n{}",
-        run.label,
-        run.text()
+#[test]
+fn flat_v9_cr_r_face_down_crew_preserves_both_tidebinder_viewers() {
+    assert_face_down_substitution_between_v1(
+        swift_crew_tidebinder_v1,
+        "Lightning Bolt",
+        "Mother of Runes",
+    );
+    assert_face_down_substitution_between_v1(
+        swift_crew_looker_tidebinder_v1,
+        "Lightning Bolt",
+        "Mother of Runes",
     );
 }
 
-/// B41's second natural line, a Cauldron-granted ability of a manifest, for
-/// both seats, with Lightning Bolt and with Mother of Runes manifested. Every
-/// run holds the B3 base matrix and B21, and its record keeps its registered
-/// authority: every decision of the non-looker encodes and never carries the
-/// hidden card's token. Until the opponent activates the granted ping, the
-/// non-looker's decisions are byte-identical for the two cards. From the
-/// activation on they are not: the Cauldron numbers its granted abilities
-/// after the host card's printed ones, and base FlatV9's bytes there already
-/// distinguish the two hosts (#1116, a known base behavior), so each run's
-/// decisions from the activation on are held to base's bytes instead.
+/// The two historical B3 runs per seat retain the full matrix and B21 check.
 #[test]
 fn flat_v9_cr_r_cauldron_grant_names_the_face_down_source() {
-    let mut runs = Vec::new();
-    let mut activations = Vec::new();
+    let runs: Vec<_> = SEATS
+        .into_iter()
+        .flat_map(|actor| {
+            ["Lightning Bolt", "Mother of Runes"].map(|card| cauldron_manifest_v1(actor, card))
+        })
+        .collect();
+    assert_renumbering_invariant_v1(&runs);
+}
+
+/// #1116: compare full observations, legal actions and every tensor plus
+/// pairing at each decision. The looker's card and decision must distinguish
+/// the worlds at each of its own steps, even before the ability is used.
+#[test]
+fn flat_v9_cr_r_face_down_grant_swap_every_decision() {
     for actor in SEATS {
-        for card in CAULDRON_CARDS_V1 {
-            let (run, activation) = cauldron_manifest_activation_v1(actor, card);
-            runs.push(run);
-            activations.push(activation);
+        let cards = ["Lightning Bolt", "Mother of Runes", "Manifold Key"];
+        let runs: Vec<_> = cards
+            .iter()
+            .map(|card| cauldron_manifest_v1(actor, card))
+            .collect();
+        for (printed, (card, run)) in cards.into_iter().zip(&runs).enumerate() {
+            let id = crate::card_def::card_id_by_name(card).unwrap();
+            let definition = &crate::card_def::CARD_DEFS[usize::from(id)];
+            assert_eq!(definition.activated_abilities.len(), printed);
+            assert_face_down_record_v1(run, card);
+            assert!(run.invariance.is_empty(), "{:?}", run.invariance);
+            assert_eq!(run.visits.len(), runs[0].visits.len());
+            for (i, visit) in run.visits.iter().enumerate() {
+                let here = visit.export.as_ref().unwrap();
+                let digest = visit.digest.as_ref().expect("every decision encodes");
+                let knowledge = grants_v1(visit);
+                if visit.seat == "actor" {
+                    assert!(knowledge.is_empty());
+                } else {
+                    assert_eq!(knowledge.len(), 1);
+                    assert_eq!(knowledge[0]["card_db_id"], id);
+                    // The registered hosts also have independent controller
+                    // bytes pinned in the B3 matrix, unless it is recorded.
+                    if printed < 2 && b3_corpus_dir_v1().is_none() {
+                        let base = &b3_base_matrix_v1()["runs"][&run.label][i];
+                        assert_eq!(base["step"], visit.step);
+                        assert_eq!(base["v9_digest"], digest.as_str());
+                    }
+                }
+                for other in &runs[..printed] {
+                    let peer = &other.visits[i];
+                    assert_eq!((visit.step, visit.seat), (peer.step, peer.seat));
+                    let there = peer.export.as_ref().unwrap();
+                    let peer_digest = peer.digest.as_ref().unwrap();
+                    if visit.seat == "actor" {
+                        assert_eq!(here["observation"], there["observation"]);
+                        assert_eq!(here["legal_actions"], there["legal_actions"]);
+                        assert_eq!(digest, peer_digest, "{} step {}", run.label, visit.step);
+                    } else {
+                        assert_ne!(here["observation"], there["observation"]);
+                        assert_ne!(digest, peer_digest, "{} step {}", run.label, visit.step);
+                    }
+                }
+            }
         }
     }
-    assert_renumbering_invariant_v1(&runs);
-    for ((run, card), &activation) in runs
-        .iter()
-        .zip(CAULDRON_CARDS_V1.into_iter().cycle())
-        .zip(&activations)
-    {
-        assert_face_down_record_v1(run, card);
-        assert_non_looker_keeps_base_bytes_from_v1(run, activation);
+}
+
+/// B21's replacement must keep Ballista's second grant, including the
+/// pending record. A different public grant or use count must change bytes.
+#[test]
+fn flat_v9_cr_r_face_down_grant_b21_substitution() {
+    for actor in SEATS {
+        let (state, host) = manifested_state_v1(actor, "Mother of Runes");
+        let (mut run, ping) = cauldron_ping_v1(actor, "Mother of Runes", state, host);
+        run.take("give the non-looker priority", is_pass_v1);
+        assert_eq!(player_of_v1(decision_v1(&run.session).acting_player), actor);
+        let original = face_down_record_on_top_v1(&run, host);
+        let grant = original.v4.cauldron_grant.0.unwrap();
+        let key = crate::card_def::card_id_by_name("Manifold Key").unwrap();
+        let (identity, _) = renumbering_v1(run.state(), 0);
+        let mut changed = hidden_card_state_v1(run.state(), host, key, &identity);
+        let item = changed.stack.last().unwrap();
+        let other = item.v4.cauldron_grant.0.unwrap();
+        assert_eq!((other.donor, other.local_index), (grant.donor, 1));
+        assert_eq!(other.host.card_def, key);
+        assert_eq!(item.v4.activated_ability_index, Some(ping + 1));
+        assert_eq!(
+            changed.objects.get(host).v4.ability_uses_this_turn[0].ability_index,
+            u16::from(ping + 1)
+        );
+        let digest = |state| {
+            let rebuilt = rebuilt_at_v1(&run.session, state, &identity, &[]).unwrap();
+            imported_digest_v1(&rebuilt).unwrap()
+        };
+        let baseline = imported_digest_v1(&run.session).unwrap();
+        assert_eq!(digest(changed.clone()), baseline);
+        // Isolate the historical use field. This synthetic control keeps
+        // the pending ping intact and substitutes Ballista's other slot.
+        let mut other_use = changed.clone();
+        other_use.objects.get_mut(host).v4.ability_uses_this_turn[0].ability_index =
+            u16::from(ping);
+        assert_ne!(digest(other_use), baseline);
+        changed.objects.get_mut(host).v4.ability_uses_this_turn[0].uses += 1;
+        assert_ne!(digest(changed), baseline);
     }
-    for (pair, activation) in runs.chunks(2).zip(activations.chunks(2)) {
-        let [bolt, mother] = pair else {
-            unreachable!("two cards for each seat")
-        };
-        assert_eq!(
-            activation[0], activation[1],
-            "both lines activate the ping at one step"
-        );
-        let before = |run: &RunV1| -> Vec<(String, Option<String>)> {
-            run.visits
+}
+
+/// Crew restores the creature type, so the same manifest can now take
+/// Ballista's grants. Lose the counter, resolve, then remove Swift. The
+/// Crew use still precedes both donor slots. Without evidence of Crew it
+/// counts only while the Aura remains.
+#[test]
+fn flat_v9_cr_r_face_down_grants_coexist_and_survive_removal() {
+    use crate::eternal_cube_c9b_v1::{granted_crew_ability, SWIFT_RECONFIGURATION_CREW_INDEX};
+    for actor in SEATS {
+        let card = "Mother of Runes";
+        let crewed = swift_crew_manifest_v1(actor, card, false);
+        let state = crewed.state();
+        let host = state.players[actor.opponent().index()]
+            .battlefield
+            .iter()
+            .copied()
+            .find(|&id| state.objects.get(id).v4.face_down_v1.is_some())
+            .unwrap();
+        let swift = state.objects.get(host).attachments[0];
+        let (mut run, ping) = cauldron_ping_v1(actor, card, state.clone(), host);
+        run.settle(|_, _| None);
+        let mut both = run.state().clone();
+        let crew = u16::from(SWIFT_RECONFIGURATION_CREW_INDEX);
+        let indices = |state: &GameState| {
+            let session = cube_session_v1(state.clone());
+            assert_eq!(player_of_v1(decision_v1(&session).acting_player), actor);
+            let (observation, _) = python_input_v1(&session);
+            let row = observation["projection"]["battlefield"][actor.opponent().index()]
+                .as_array()
+                .unwrap()
                 .iter()
-                .filter(|visit| visit.seat == "actor" && visit.step < activation[0])
-                .map(|visit| (visit.menu.clone(), visit.digest.clone()))
-                .collect()
+                .find(|row| row["stable"]["arena_id"] == host.0)
+                .unwrap();
+            row["ability_uses_this_turn"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|entry| entry["ability_index"].as_u64().unwrap())
+                .collect::<Vec<_>>()
         };
-        assert!(!before(bolt).is_empty(), "{}", bolt.text());
+        assert!(granted_crew_ability(&both, host).is_some());
+        let uses = &both.objects.get(host).v4.ability_uses_this_turn;
         assert_eq!(
-            before(bolt),
-            before(mother),
-            "{}\n{}",
-            bolt.text(),
-            mother.text()
+            (uses[0].ability_index, uses[1].ability_index),
+            (u16::from(ping), crew)
         );
-        assert_ne!(
-            seat_digests_v1(bolt, "opponent"),
-            seat_digests_v1(mother, "opponent"),
-            "the controller looks at its manifested card"
+        assert_eq!(indices(&both), [0, 2]);
+        let (identity, _) = renumbering_v1(&both, 0);
+        let key = crate::card_def::card_id_by_name("Manifold Key").unwrap();
+        let swapped = hidden_card_state_v1(&both, host, key, &identity);
+        assert_eq!(
+            swapped.objects.get(host).v4.ability_uses_this_turn[1].ability_index,
+            crew
         );
+        assert_eq!(indices(&swapped), [0, 2]);
+        let mut unused = both.clone();
+        unused
+            .objects
+            .get_mut(host)
+            .v4
+            .ability_uses_this_turn
+            .retain(|u| u.ability_index != crew);
+        assert_eq!(indices(&unused), [2]);
+        for state in [&mut both, &mut unused] {
+            propose_and_commit(state, ProposedEvent::zone_change(swift, Zone::Graveyard));
+            assert!(granted_crew_ability(state, host).is_none());
+        }
+        assert_eq!(indices(&both), [0, 2]);
+        assert_eq!(indices(&unused), [1]);
     }
 }
 
@@ -3396,3 +3576,6 @@ pub(super) fn cr_runs_v1(actor: PlayerId) -> Vec<RunV1> {
     }
     runs
 }
+
+#[path = "flat_v9_face_down_phasing_tests.rs"]
+mod face_down_phasing;

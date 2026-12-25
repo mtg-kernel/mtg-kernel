@@ -29,6 +29,75 @@ fn flat(state: &GameState) -> Result<ObservationV6> {
     )
 }
 
+/// No current producer turns a battlefield permanent face down in place.
+/// Model that transition directly to exercise the historical-use boundary.
+#[test]
+fn cube_flat_face_down_uses_hide_printed_history_only_from_non_lookers() {
+    use crate::state::{AbilityKindV4, FaceDownV1};
+    for controller in [PlayerId::P0, PlayerId::P1] {
+        let mut state = ready_state();
+        let host = put(&mut state, controller, "Manifold Key", Zone::Battlefield);
+        let mode = ObservationTextModeV2::CubeFlatV1;
+        let card =
+            |state: &GameState, seat| public_card_for_viewer_v2(state, host, mode, seat).unwrap();
+        let raw = |state: &GameState| public_card_v2(state, host, mode).unwrap();
+        let other = controller.opponent();
+        let v4 = &mut state.objects.get_mut(host).v4;
+        v4.note_ability_use(AbilityKindV4::Activated, 0);
+        v4.note_ability_use(AbilityKindV4::Activated, 1);
+        v4.note_ability_use(AbilityKindV4::Mana, 0);
+        assert_eq!(card(&state, controller), raw(&state));
+        assert_eq!(card(&state, other), raw(&state));
+        state.objects.get_mut(host).v4.face_down_v1 = Some(FaceDownV1 {
+            disguised: true,
+            lookers: 1 << controller.index(),
+            hidden_by: None,
+            hidden_by_source: None,
+        });
+        let hidden = card(&state, other);
+        assert!(hidden.ability_uses_this_turn.is_empty());
+        assert_eq!(card(&state, controller), raw(&state));
+        let mut no_history = state.clone();
+        no_history
+            .objects
+            .get_mut(host)
+            .v4
+            .ability_uses_this_turn
+            .clear();
+        assert_eq!(hidden, card(&no_history, other));
+        assert_ne!(card(&state, controller), card(&no_history, controller));
+
+        // The ordinary equipment grant follows two printed slots. Two
+        // activations on one slot stay one count even after detachment.
+        let v4 = &mut state.objects.get_mut(host).v4;
+        v4.note_ability_use(AbilityKindV4::Activated, 2);
+        v4.note_ability_use(AbilityKindV4::Activated, 2);
+        v4.note_ability_use(AbilityKindV4::Activated, 4);
+        let entry = |ability_index, uses| AbilityUsePublicV4 {
+            ability_kind: AbilityKindV4::Activated,
+            ability_index,
+            uses,
+        };
+        assert_eq!(
+            card(&state, other).ability_uses_this_turn,
+            [entry(0, 2), entry(2, 1)]
+        );
+        assert_eq!(card(&state, controller), raw(&state));
+        // A former controller can retain its look. Both seats now see the
+        // unmodified record, including the old printed activations.
+        state
+            .objects
+            .get_mut(host)
+            .v4
+            .face_down_v1
+            .as_mut()
+            .unwrap()
+            .lookers = 3;
+        assert_eq!(card(&state, other), raw(&state));
+        assert_eq!(card(&state, controller), raw(&state));
+    }
+}
+
 #[test]
 fn cube_flat_observation_reports_public_shroud() {
     let mut state = ready_state();
