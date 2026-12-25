@@ -392,6 +392,18 @@ fn end_process(code: i32) {
         // that matters is synced, and the system releases everything else.
         unsafe { _exit(code) }
     }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn TerminateProcess(process: *mut std::ffi::c_void, code: u32) -> i32;
+        }
+        // SAFETY: `GetCurrentProcess` returns a pseudo-handle that needs no
+        // closing, and any code is allowed. If it works, it doesn't return.
+        unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+    }
+    // Another system, or Windows has refused.
     #[cfg(not(unix))]
     std::process::exit(code);
 }

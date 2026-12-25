@@ -818,8 +818,8 @@ fn three_processes(left: &AtomicBool) {
 
 /// Ends this process at once with code 78, without handlers and without a word,
 /// because both could wait for a thread that stands still. Only the child calls
-/// it, which has its process to itself. It is a copy of what the judge does on
-/// Unix, because the limit of the child may not depend on the code under test.
+/// it, which has its process to itself. It is a copy of what the judge does,
+/// because the limit of the child may not depend on the code under test.
 fn end_child_at_once() -> ! {
     #[cfg(unix)]
     {
