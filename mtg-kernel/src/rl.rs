@@ -8122,7 +8122,10 @@ pub fn policy_legal_action_candidates_v5(
 /// trigger ordering stay as in schema 5. Where that preparation refuses the state (its
 /// observation extension or the normalization fails), the fast session keeps
 /// the engine rows and its encoder records a typed refusal, so these rows stay
-/// in the engine form too. Used by the opt-in Limited schema 6 only.
+/// in the engine form too. Used by the opt-in Limited schemas 6 and 7 only.
+///
+/// A game with the by-name hand rule, the dealt census's, gets the fast
+/// session's whole CubeV1 preparation instead ([`cube_v1_stored_rows_v1`]).
 pub(crate) fn policy_legal_action_candidates_canonical_effects_v1(
     decision: &PolicyDecisionV5,
     surface: &PolicySurfaceV5,
@@ -8142,6 +8145,12 @@ pub(crate) fn policy_legal_action_candidates_canonical_effects_v1(
                 | ActionSemanticV1::ChooseEffectBoolean { .. }
         )
     });
+    if state.hand_knowledge_by_name_v2 {
+        if has_effect_rows || is_legend_menu_v1(decision) {
+            core = cube_v1_stored_rows_v1(decision, state, core);
+        }
+        return legal_action_records_v5(core);
+    }
     // The Cube trainer's extension authority, as the CubeV1 menu uses it.
     if let Some(extension) = has_effect_rows
         .then(|| decision.actor(state))
@@ -8153,6 +8162,62 @@ pub(crate) fn policy_legal_action_candidates_canonical_effects_v1(
         let _ = canonical_effect_rows_v1(&mut core, &extension, true, None);
     }
     legal_action_records_v5(core)
+}
+
+fn is_legend_menu_v1(decision: &PolicyDecisionV5) -> bool {
+    matches!(
+        decision,
+        PolicyDecisionV5::Surface(SurfaceDecision::Decision(
+            Decision::ChooseLegendPermanent { .. }
+        ))
+    )
+}
+
+/// An effect menu's or a legend menu's engine `rows` as the fast session
+/// stores them for a CubeV1 decision (`rl_session/flat_action_v3.rs`,
+/// `cube_preparation_v1`): the frozen preparation, and FlatV9's where the
+/// frozen one refuses or FlatV9 orders the rows differently. Where both
+/// refuse, the engine's rows. Every other menu keeps its rows there, but for
+/// the combat answers that `feasible_core_policy_action_candidates_v5` drops.
+fn cube_v1_stored_rows_v1(
+    decision: &PolicyDecisionV5,
+    state: &GameState,
+    rows: Vec<CorePolicyActionCandidateV1>,
+) -> Vec<CorePolicyActionCandidateV1> {
+    let Some(actor) = decision.actor(state) else {
+        return rows;
+    };
+    // On error the frozen rows stay the engine's.
+    let mut frozen = rows.clone();
+    let prepared = policy_observation_extensions_cube_v1(state, actor).is_ok_and(|extension| {
+        canonical_effect_rows_v1(&mut frozen, &extension, true, None).is_ok()
+    });
+    if prepared && !crate::flat_policy_v6::v9_preparation_reorders_v1(state, decision) {
+        return frozen;
+    }
+    flat_v9_stored_rows_v1(decision, state, actor, rows).unwrap_or(frozen)
+}
+
+/// The FlatV9 half of [`cube_v1_stored_rows_v1`]: what the fast session's
+/// `normalize_owned_candidates` does to such a menu inside the V9 scope. None
+/// where it refuses.
+fn flat_v9_stored_rows_v1(
+    decision: &PolicyDecisionV5,
+    state: &GameState,
+    actor: PlayerId,
+    mut rows: Vec<CorePolicyActionCandidateV1>,
+) -> Option<Vec<CorePolicyActionCandidateV1>> {
+    use crate::flat_policy_v6 as v9;
+    let _scope = v9::v9_scope_v1();
+    let extension = policy_observation_extensions_cube_v1(state, actor).ok()?;
+    if !v9::copy_entry_admitted_v1(state) {
+        let interposed = v9::interposed_source_v1(state, decision, &rows).map(|source| source.0);
+        canonical_effect_rows_v1(&mut rows, &extension, true, interposed).ok()?;
+    }
+    if is_legend_menu_v1(decision) && !v9::rule_h_v1::legend_order_disabled_v1() {
+        v9::legend_public_order_v1(state, &mut rows).ok()?;
+    }
+    Some(rows)
 }
 
 fn feasible_core_policy_action_candidates_v5(

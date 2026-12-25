@@ -315,6 +315,7 @@ impl RunV1 {
             }
         }
         let menu = self.menu();
+        census_rows::assert_rows_v1(&self.session, &self.label);
         let encoded = encode_v1(&self.session);
         let outcome = match &encoded {
             Ok(_) => OutcomeV1::Encodes,
@@ -8575,3 +8576,6 @@ mod storm_history;
 
 #[path = "flat_v9_brainstorm_draw_count_tests.rs"]
 mod brainstorm_draw_count;
+
+#[path = "flat_v9_census_rows_tests.rs"]
+mod census_rows;
