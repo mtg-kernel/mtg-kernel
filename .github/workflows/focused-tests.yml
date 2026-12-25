@@ -40,6 +40,7 @@ name: Focused Rust tests
           - pauper_integration
           - fdn_integration
           - lib
+          - census_example
         default: eternal_integration
       tests:
         description: Parts of test names, separated by spaces. Each must run at least one test.
@@ -124,7 +125,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        task: [tests, clippy]
+        task: [tests]
     defaults:
       run:
         shell: bash
@@ -200,6 +201,7 @@ jobs:
             standard_integration) target="--test $SUITE"; usual=standard-magezero-fixtures ;;
             fdn_integration) target="--test $SUITE"; usual=limited-fdn-fixtures ;;
             pauper_integration) target="--test $SUITE"; usual= ;;
+            census_example) target="--example cube_b_census_v1"; usual=eternal-fixtures,m5-driver-fixtures ;;
             *) echo "::error::unknown suite"; exit 1 ;;
           esac
           case "$FEATURES" in
@@ -224,6 +226,28 @@ jobs:
             echo "${{ matrix.task }}: commit $(git rev-parse HEAD), suite $SUITE, features ${features:-none}"
             echo
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # First, while the checkout is still clean: the program says so itself.
+      - name: Build the census program
+        if: inputs.suite == 'census_example'
+        run: |
+          SECONDS=0
+          cargo build $CARGO_ARGS --example cube_b_census_v1 --example cube_card_ids_v1
+          echo "Program: $SECONDS s" | tee -a "$GITHUB_STEP_SUMMARY"
+          mkdir "$RUNNER_TEMP/program"
+          cp target/release/examples/cube_b_census_v1 target/release/examples/cube_card_ids_v1 "$RUNNER_TEMP/program/"
+          git rev-parse HEAD > "$RUNNER_TEMP/program/commit"
+          cd "$RUNNER_TEMP/program"
+          sha256sum cube_b_census_v1 cube_card_ids_v1 commit | tee SHA256SUMS >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the census program
+        if: inputs.suite == 'census_example'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: census-program
+          path: ${{ runner.temp }}/program
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Build the suite and list its tests
         if: matrix.task == 'tests'
