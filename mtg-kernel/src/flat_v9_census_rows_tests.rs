@@ -70,12 +70,14 @@ pub(super) fn assert_rows_v1(session: &FastActorSessionV1, label: &str) {
 }
 
 /// The live menu as a JSON session sends it: with the older hand rule, then by
-/// name. The second is the trainer's menu, and the first differs from it.
+/// name. The second is the trainer's menu, and the first differs from it. Like
+/// each game from schema 5 up, both show shroud and a Ward's payment.
 fn sent_v1(session: &FastActorSessionV1) -> [Vec<ActionSemanticV1>; 2] {
     let sent = [false, true].map(|by_name| {
         let mut game = session.clone();
-        game.kernel_search_state_mut_for_test_v1()
-            .hand_knowledge_by_name_v2 = by_name;
+        let state = game.kernel_search_state_mut_for_test_v1();
+        state.hand_knowledge_by_name_v2 = by_name;
+        crate::rl::enable_public_shroud_v1(state);
         let json = RlEpisodeSessionV1::from_fast_session_with_effect_rows_for_test(&game, true);
         let RlSessionResponseV1::Decision(decision) = json.current_response() else {
             panic!("the JSON session has no live decision");
