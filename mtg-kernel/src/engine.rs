@@ -15277,7 +15277,7 @@ fn bargain_candidates(
         };
         #[cfg(feature = "popular-202612-fixtures")]
         let is_token = is_token || crate::popular_w04_v1::copy_loyalty(state, object_id).is_some();
-        if object.v4.is_token != is_token {
+        if object.v4.is_token != (is_token && !is_card_as_a_token(state, object_id)) {
             return Err("Bargain token identity is inconsistent".to_string());
         }
         let eligible = match kind {
@@ -15304,6 +15304,21 @@ fn bargain_candidates(
         }
     }
     Ok(candidates)
+}
+
+/// Whether `object` is a card that shows a token only because it is a copy of one,
+/// such as Phyrexian Metamorph as a Servo (#1646). The records of its copies say
+/// which card is beneath them. Without such a record it is what it shows.
+fn is_card_as_a_token(state: &GameState, object: ObjectId) -> bool {
+    let live = state.objects.get(object);
+    let host = ObjectLinkV4 {
+        object,
+        zone_change_count: live.zone_change_count,
+    };
+    !live.v4.is_token
+        && crate::standard_cards_v1::archived_copy_printing(state, host, live.card_def)
+            .and_then(|own| card_def::CARD_DEFS.get(usize::from(own)))
+            .is_some_and(|own| !own.is_token)
 }
 
 fn optional_cost_binding_is_live(state: &GameState, binding: EffectObjectBinding) -> bool {
