@@ -17,7 +17,8 @@
 //!   does an ordinary halt, which has no winner. The driver's own limit of
 //!   decisions is such a halt. A refused encoding, a failed check, an error or
 //!   a panic is fatal for the whole read and stays on file as
-//!   `fatal-U-S.json`.
+//!   `fatal-U-S.json`. A game that the stop of the read cuts off has
+//!   neither of the two files.
 //!
 //! Nothing here learns, scores, repeats a read or decides whether one is due.
 
@@ -382,7 +383,8 @@ impl Read {
     }
 
     /// Plays one game and keeps its result. Without an error the game may also
-    /// not have played, because another one has stopped the batch.
+    /// be cut off or not have played, because the batch has stopped. Then it
+    /// has no result and no file of its own.
     fn play_slot(
         &self,
         observer: &Observer,

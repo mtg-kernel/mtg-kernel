@@ -34,27 +34,41 @@
 //!
 //! A cause is what is fatal for a batch: a slot's third failed attempt, a
 //! refusal without a retry, an error, a panic, a publication that failed, a
-//! cap. The batch knows it and stops in one step, before any file is written.
-//! No game starts between the end of a failed one and that step. `gap` and
-//! `final` name every cause in full. Its `file` is the synced file that holds
-//! it alone, or null as long as there is none. A slot can have more than one
-//! cause. The files after the first one are called `fatal-U-S.2.json` and so on.
+//! cap. The batch knows it and stops in one step, before any file names it.
+//! No game starts between the end of a failed one and that step. Only while a
+//! natural end is still being checked can another game start, although that
+//! check can fail. A cap is known only after the last game, when the collector
+//! has written its ledgers. `gap` names every cause that the batch knows by
+//! then, and `final` also the later ones, each in full. The `file` of a cause
+//! is the synced file that holds it alone, or null as long as there is none. A
+//! slot can have more than one cause. The files after the first one are called
+//! `fatal-U-S.2.json` and so on.
 //!
 //! After a gap the trainer can't end as usual, so the judge ends the process.
-//! It waits until every slot is done, and it gives the workers 30 s from the
-//! stop. That is a time to wait and no date for evidence: a slot that is done
-//! when the judge looks counts, also if it came later. A slot is done once its
-//! worker has let go of it, with everything about it on file. Until then it is
-//! pending, even if its result is on file already. A game that is still open
-//! holds no outcome and stays open in `final`. After any other stop the judge
-//! ends the process only if a game is still open after 30 s. Its codes are:
+//! It waits until every slot is done and the collector is back, and it gives
+//! them 30 s from the stop. That is a time to wait and no date for evidence: a
+//! slot that is done when the judge looks counts, also if it came later. A
+//! slot is done once its worker has let go of it, with everything about it on
+//! file. Until then it is pending, even if its result is on file already. A
+//! game that is still open has no outcome and stays open in `final`. An error
+//! that comes after the judge's last look is in no record.
 //!
-//! - 75: a gap, and nothing else was wrong. Every outcome of the batch is in
-//!   `final`. Only this can lead to a repeat;
+//! After a gap a cap is no cause, and neither `gap` nor `final` names it: a
+//! game that stands still can keep the collector from ever counting. The
+//! ledgers can be missing for the same reason. But every halt and refusal that
+//! a cap counts is in `final`.
+//!
+//! After any other stop the judge ends the process only if a game is still
+//! open after 30 s. Its codes are:
+//!
+//! - 75: a gap, and by the judge's last look no slot had failed for good, no
+//!   error outside the slots had come up, and there was no fault. It doesn't
+//!   say that the batch is within its caps. So it allows no repeat by itself:
+//!   the launcher has to count the halts and refusals in `final` first;
 //! - 76: there is a cause, and because of a gap or an open game the trainer
 //!   can't end as usual;
-//! - 77: a fault. Evidence can't be written or is incomplete: a game was over,
-//!   and its slot was still pending when the judge looked after the 30 s.
+//! - 77: a fault. Evidence can't be written or is incomplete, for example
+//!   because a slot was still pending when the judge looked after the 30 s.
 //!   This is also the code without a gap or an open game, and no update is
 //!   published.
 //!
@@ -69,10 +83,11 @@
 //! A development read (`cube_m3_panel_v1`) runs under the same judge and
 //! leaves the same files, with these differences: it needs no permission,
 //! every accepted decision renews a game's clock, no game is repeated, every
-//! refusal is a cause, and `game-U-S.json` holds the result of slot S. `gap`
-//! lists the results that the batch has registered by then, `final` all of
-//! them. A result is on file a moment before it is registered. The result of
-//! a failed game is part of its cause.
+//! refusal is a cause, and `game-U-S.json` holds the result of slot S. The
+//! result of a failed game is part of its cause instead, and a game that the
+//! stop cuts off has none. `gap` and `final` list the results that the batch
+//! has registered by then. A result is on file a moment before that, so
+//! `final` can call a slot pending although its file is there.
 
 use super::encoder_refusal_voids_v1::{
     CollectionStopReasonV1, EncoderRefusalVoidEntryV1, EncoderRefusalVoidsV1, SlotFailureV1,
