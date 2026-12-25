@@ -1542,7 +1542,7 @@ fn an_incomplete_record_is_a_fault() {
         ("slot 1: its published game", |t, _, _| {
             lock(&t.batch.state).slots[1].decisions = Some(3);
         }),
-        ("slot 1: its last attempt has no outcome", |t, _, _| {
+        ("slot 1: its game has no result on file", |t, _, _| {
             lock(&t.batch.state).slots[1].published = None;
         }),
         (

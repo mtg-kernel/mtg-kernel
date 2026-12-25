@@ -875,11 +875,36 @@ fn collect_parallel_voiding_v1(run: VoidingRunV1<'_>) -> Result<Value, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
+
+    /// Workers wait here for each other. The system can refuse a thread, and
+    /// then the others wait in vain. So each wait ends at a limit, and its panic
+    /// fails the job, which the test sees.
+    struct Meeting {
+        here: AtomicUsize,
+        workers: usize,
+    }
+
+    impl Meeting {
+        fn of(workers: usize) -> Self {
+            let here = AtomicUsize::new(0);
+            Self { here, workers }
+        }
+
+        fn wait(&self) {
+            let started = Instant::now();
+            self.here.fetch_add(1, Ordering::SeqCst);
+            while self.here.load(Ordering::SeqCst) < self.workers {
+                let waited = started.elapsed();
+                assert!(waited < Duration::from_secs(120), "a worker is missing");
+                thread::sleep(Duration::from_millis(1));
+            }
+        }
+    }
 
     #[test]
     fn phase1_parallel_jobs_overlap_and_join_in_schedule_order() {
-        let barrier = Arc::new(Barrier::new(4));
+        let meeting = Meeting::of(4);
         let active = AtomicUsize::new(0);
         let peak = AtomicUsize::new(0);
         let idle = AtomicUsize::new(0);
@@ -891,7 +916,7 @@ mod tests {
                 let concurrent = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(concurrent, Ordering::SeqCst);
                 if *seen == 1 {
-                    barrier.wait();
+                    meeting.wait();
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
                 Ok(index * 17)
@@ -916,14 +941,14 @@ mod tests {
     #[test]
     fn phase1_parallel_jobs_return_error_and_join_active_workers() {
         let active = AtomicUsize::new(0);
-        let barrier = Barrier::new(2);
+        let meeting = Meeting::of(2);
         let result = ordered_parallel_jobs_v1(
             vec![(); 2],
             20,
             |_, index| {
                 active.fetch_add(1, Ordering::SeqCst);
                 if index < 2 {
-                    barrier.wait();
+                    meeting.wait();
                 }
                 active.fetch_sub(1, Ordering::SeqCst);
                 if index == 0 {

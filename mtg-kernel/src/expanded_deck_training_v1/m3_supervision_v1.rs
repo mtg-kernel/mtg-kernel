@@ -867,14 +867,12 @@ impl SupervisionV1 {
         *lock(&self.start.test.hold) = Some(Arc::new(hold));
     }
 
-    /// Whether the worker of `slot` is done with it. It has an outcome then,
-    /// unless its result can't be written.
+    /// Whether the worker of `slot` is done with it. It has an outcome then.
     pub(crate) fn is_done_for_test_v1(&self, slot: usize) -> bool {
         let batch = lock(&self.current).batch.clone();
         batch.is_some_and(|batch| {
             let slot = &lock(&batch.state).slots[slot];
-            let taken = !slot.attempts.is_empty() || slot.outcome() != Outcome::NotStarted;
-            taken && !slot.busy
+            slot.outcome() != Outcome::NotStarted && !slot.busy
         })
     }
 
@@ -957,6 +955,8 @@ enum Outcome {
     Failed,
     Cancelled,
     NotStarted,
+    /// Played, but its result can't be written. That is a fault.
+    NotWritten,
     /// Only where the judge ends the process: the game is not over.
     Open,
     /// Only there too: the worker holds something that is not on file.
@@ -2123,8 +2123,10 @@ impl Slot {
             Outcome::Halted
         } else if self.published.is_some() {
             Outcome::Completed
-        } else {
+        } else if self.attempts.is_empty() {
             Outcome::NotStarted
+        } else {
+            Outcome::NotWritten
         }
     }
 
@@ -2140,8 +2142,8 @@ impl Slot {
             "an attempt has no end",
         )?;
         ensure(
-            outcome != Outcome::NotStarted || attempts.is_empty(),
-            "its last attempt has no outcome",
+            outcome != Outcome::NotWritten,
+            "its game has no result on file",
         )?;
         let end = match outcome {
             Outcome::Completed => Some(End::Natural),

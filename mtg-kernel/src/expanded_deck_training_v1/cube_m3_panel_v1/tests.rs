@@ -1254,7 +1254,7 @@ fn stands_at(table: &mut Table, comes: Comes, moment: Moment<'static>, goes_on: 
         Comes::Game => ("completed", 75),
         Comes::Halt | Comes::Cap => ("halted", 75),
         Comes::Refusal | Comes::Panic => ("failed", 76),
-        Comes::BlockedGame => ("not_started", 77),
+        Comes::BlockedGame => ("not_written", 77),
     };
     assert_eq!(code, Some(expected), "{case}");
     let last = table.file("final-5.json");
@@ -1350,7 +1350,7 @@ fn a_result_that_cannot_be_written_ends_the_process() {
         .as_str()
         .unwrap()
         .contains("game-5-0.json"));
-    assert_eq!(table.outcomes()[1], "not_started");
+    assert_eq!(table.outcomes(), ["not_written", "not_started"]);
 }
 
 /// What the player counts, before a game with these streams.
