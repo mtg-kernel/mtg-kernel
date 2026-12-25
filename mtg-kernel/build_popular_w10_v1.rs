@@ -9,6 +9,10 @@ pub(super) fn special_for(name: &str) -> Option<Special> {
             target_spec: "TargetSpec::TargetOpponent",
             program: "crate::popular_vintage_v1::gifts_ungiven",
         }),
+        "Transmute Artifact" => Some(Special::StandardProgram {
+            target_spec: "TargetSpec::None",
+            program: "crate::popular_vintage_v1::transmute_artifact",
+        }),
         _ => None,
     }
 }
@@ -37,6 +41,9 @@ pub(super) fn trigger_recipe_for(name: &str) -> &'static str {
         }
         "Necropotence" => {
             "static:skip_draw_step;discard:exile_discarded_card_from_graveyard;activation:pay_1_life:exile_top_card_face_down:to_hand_at_next_own_end_step"
+        }
+        "Transmute Artifact" => {
+            "spell:sacrifice_artifact:search_artifact_to_battlefield:pay_mana_value_difference_or_graveyard:shuffle"
         }
         _ => "",
     }

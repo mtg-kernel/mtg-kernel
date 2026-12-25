@@ -36,6 +36,24 @@
    "sideboard_only": false,
    "complexity": "complex",
    "mechanics": ["skip_draw_step", "discard_trigger", "pay_life", "face_down_exile", "delayed_trigger"]
+  },
+  {
+   "name": "Transmute Artifact",
+   "engine_capability": "full",
+   "mana_cost": "{U}{U}",
+   "mana_value": 2,
+   "colors": ["U"],
+   "types": ["Sorcery"],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": ["vintage-202612"],
+   "sideboard_only": false,
+   "complexity": "complex",
+   "mechanics": ["sacrifice", "library_search", "optional_payment"]
   }
  ]
 }

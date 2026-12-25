@@ -984,3 +984,363 @@ fn popular_necropotence_a_countered_trigger_strands_one_card() {
         assert!(state.stack.is_empty(), "{label}");
     }
 }
+
+// ---- Transmute Artifact -------------------------------------------------------------
+
+/// `player` casts Transmute Artifact with `floating` mana left over, gives up
+/// `sacrificed` and finds `wanted`. Returns the spell.
+fn transmute(
+    state: &mut GameState,
+    player: PlayerId,
+    floating: u8,
+    sacrificed: ObjectId,
+    wanted: Option<ObjectId>,
+) -> ObjectId {
+    let spell = put(state, player, "Transmute Artifact", Zone::Hand);
+    pool(state, player, &[ManaColor::U; 2], floating);
+    cast(state, spell, &[]);
+    let sacrifice = offer(state);
+    assert_eq!(
+        (sacrifice.player, sacrifice.min, sacrifice.max),
+        (player, 1, 1)
+    );
+    choose(state, &[sacrificed]);
+    let search = offer(state);
+    assert_eq!((search.player, search.min, search.max), (player, 0, 1));
+    assert_ne!(zone(state, sacrificed), Zone::Battlefield);
+    choose(state, wanted.as_slice());
+    spell
+}
+
+/// The question whether to pay for `found`.
+fn asks_to_pay(state: &mut GameState, found: ObjectId) {
+    let pay = offer(state);
+    assert_eq!((pay.cards, pay.min, pay.max), (vec![found], 0, 1));
+    assert_eq!(zone(state, found), Zone::Library);
+}
+
+fn untapped_lands(state: &mut GameState, player: PlayerId, count: usize) -> Vec<ObjectId> {
+    (0..count)
+        .map(|_| put(state, player, "Island", Zone::Battlefield))
+        .collect()
+}
+
+fn tapped(state: &GameState, cards: &[ObjectId]) -> usize {
+    cards
+        .iter()
+        .filter(|&&card| state.objects.get(card).tapped)
+        .count()
+}
+
+/// A complete ordinary use: a Mox becomes Time Vault for two more mana.
+#[test]
+fn popular_transmute_artifact_turns_a_mox_into_time_vault_for_two_mana() {
+    for player in SEATS {
+        let mut state = game(player);
+        let mox = put(&mut state, player, "Mox Sapphire", Zone::Battlefield);
+        let ring = put(&mut state, player, "Sol Ring", Zone::Battlefield);
+        put(
+            &mut state,
+            player.opponent(),
+            "Mox Sapphire",
+            Zone::Battlefield,
+        );
+        let lands = untapped_lands(&mut state, player, 3);
+        state.objects.get_mut(ring).tapped = true;
+        let vault = put(&mut state, player, "Time Vault", Zone::Library);
+        put(&mut state, player, "Time Vault", Zone::Library);
+        let needle = put(&mut state, player, "Pithing Needle", Zone::Library);
+        let mut start = state.clone();
+        let spell = put(&mut start, player, "Transmute Artifact", Zone::Hand);
+        pool(&mut start, player, &[ManaColor::U; 2], 0);
+        cast(&mut start, spell, &[]);
+        // Own artifacts only, then one row for each artifact card's name.
+        assert_eq!(sorted(offer(&mut start).cards), sorted(vec![mox, ring]));
+        choose(&mut start, &[mox]);
+        assert_eq!(sorted(offer(&mut start).cards), sorted(vec![vault, needle]));
+
+        let spell = transmute(&mut state, player, 0, mox, Some(vault));
+        asks_to_pay(&mut state, vault);
+        assert_eq!(tapped(&state, &lands), 0);
+        choose(&mut state, &[vault]);
+        settled(&mut state);
+        assert_eq!(zone(&state, vault), Zone::Battlefield);
+        assert!(state.objects.get(vault).tapped, "Time Vault enters tapped");
+        assert_eq!(tapped(&state, &lands), 2);
+        let seat = &state.players[player.index()];
+        assert_eq!(sorted(seat.graveyard.clone()), sorted(vec![mox, spell]));
+        assert_eq!(seat.library.len(), 22);
+        for viewer in SEATS {
+            assert!(state.known_library_cards(viewer, player).is_empty());
+        }
+    }
+}
+
+#[test]
+fn popular_transmute_artifact_asks_for_nothing_up_to_the_same_mana_value() {
+    for (given, found) in [("Sol Ring", "Pithing Needle"), ("Time Vault", "Sol Ring")] {
+        let mut state = game(P0);
+        let given = put(&mut state, P0, given, Zone::Battlefield);
+        let lands = untapped_lands(&mut state, P0, 3);
+        let found = put(&mut state, P0, found, Zone::Library);
+        transmute(&mut state, P0, 0, given, Some(found));
+        while let Some(Decision::ChooseEffectOption { source, .. }) = settle(&mut state) {
+            assert_eq!(source, found, "only the Needle's own question");
+            act(&mut state, Action::ChooseEffectOption(0));
+        }
+        assert_eq!(zone(&state, found), Zone::Battlefield);
+        assert_eq!(zone(&state, given), Zone::Graveyard);
+        assert_eq!(tapped(&state, &lands), 0);
+    }
+}
+
+#[test]
+fn popular_transmute_artifact_unpaid_puts_the_card_into_the_graveyard() {
+    // Declined.
+    let mut state = game(P0);
+    let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+    let lands = untapped_lands(&mut state, P0, 3);
+    let vault = put(&mut state, P0, "Time Vault", Zone::Library);
+    transmute(&mut state, P0, 0, mox, Some(vault));
+    asks_to_pay(&mut state, vault);
+    choose(&mut state, &[]);
+    settled(&mut state);
+    assert_eq!(zone(&state, vault), Zone::Graveyard);
+    assert_eq!(tapped(&state, &lands), 0);
+
+    // Not enough mana: there is nothing to ask.
+    let mut state = game(P0);
+    let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+    let vault = put(&mut state, P0, "Time Vault", Zone::Library);
+    transmute(&mut state, P0, 1, mox, Some(vault));
+    settled(&mut state);
+    assert_eq!(zone(&state, vault), Zone::Graveyard);
+    assert_eq!(state.players[0].mana_pool[ManaColor::C.pool_index()], 1);
+
+    // Blightsteel Colossus is shuffled into the library instead.
+    let mut state = game(P0);
+    let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+    let colossus = put(&mut state, P0, "Blightsteel Colossus", Zone::Library);
+    transmute(&mut state, P0, 0, mox, Some(colossus));
+    settled(&mut state);
+    assert_eq!(zone(&state, colossus), Zone::Library);
+    assert_eq!(state.players[0].library.len(), 21);
+    assert!(state.known_library_cards(P1, P0).is_empty());
+}
+
+#[test]
+fn popular_transmute_artifact_without_an_artifact_or_without_a_find() {
+    // No artifact: nothing is sacrificed, so there is no search.
+    let mut state = game(P0);
+    put(&mut state, P1, "Mox Sapphire", Zone::Battlefield);
+    put(&mut state, P0, "Sol Ring", Zone::Library);
+    let library = state.players[0].library.clone();
+    let spell = put(&mut state, P0, "Transmute Artifact", Zone::Hand);
+    pool(&mut state, P0, &[ManaColor::U; 2], 0);
+    cast(&mut state, spell, &[]);
+    settled(&mut state);
+    assert_eq!(zone(&state, spell), Zone::Graveyard);
+    assert_eq!(state.players[0].library, library);
+
+    // The searcher may find nothing. The sacrifice stands.
+    let mut state = game(P0);
+    let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+    let ring = put(&mut state, P0, "Sol Ring", Zone::Library);
+    transmute(&mut state, P0, 3, mox, None);
+    settled(&mut state);
+    assert_eq!(zone(&state, mox), Zone::Graveyard);
+    assert_eq!(zone(&state, ring), Zone::Library);
+
+    // No artifact card in the library, or Ashiok: the sacrifice is all.
+    for ashiok in [false, true] {
+        let mut state = game(P0);
+        let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+        if ashiok {
+            put(&mut state, P0, "Sol Ring", Zone::Library);
+            put(&mut state, P1, "Ashiok, Dream Render", Zone::Battlefield);
+        }
+        let library = state.players[0].library.len();
+        let spell = put(&mut state, P0, "Transmute Artifact", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::U; 2], 3);
+        cast(&mut state, spell, &[]);
+        offer(&mut state);
+        choose(&mut state, &[mox]);
+        settled(&mut state);
+        assert_eq!(zone(&state, mox), Zone::Graveyard);
+        assert_eq!(state.players[0].library.len(), library);
+    }
+}
+
+/// A token that copies nothing has mana value 0, and so has a land that is
+/// an artifact for the moment.
+#[test]
+fn popular_transmute_artifact_tokens_and_animated_lands_have_mana_value_zero() {
+    let mut state = game(P0);
+    let token = put(&mut state, P0, "Construct Token", Zone::Battlefield);
+    state.objects.get_mut(token).v4.is_token = true;
+    let ring = put(&mut state, P0, "Sol Ring", Zone::Library);
+    transmute(&mut state, P0, 1, token, Some(ring));
+    asks_to_pay(&mut state, ring);
+    choose(&mut state, &[ring]);
+    settled(&mut state);
+    assert_eq!(zone(&state, ring), Zone::Battlefield);
+    assert_eq!(state.players[0].mana_pool, [0; 6]);
+
+    let mut state = game(P0);
+    let coating = put(&mut state, P0, "Liquimetal Coating", Zone::Battlefield);
+    let forest = put(&mut state, P0, "Forest", Zone::Battlefield);
+    next(&mut state);
+    act(&mut state, Action::ActivateAbility(coating, 0));
+    match next(&mut state) {
+        Decision::ChooseTargets { .. } => {
+            act(&mut state, Action::ChooseTarget(Target::Object(forest)))
+        }
+        other => panic!("{other:?}"),
+    }
+    settled(&mut state);
+    let ring = put(&mut state, P0, "Sol Ring", Zone::Library);
+    transmute(&mut state, P0, 1, forest, Some(ring));
+    asks_to_pay(&mut state, ring);
+    assert_eq!(zone(&state, forest), Zone::Graveyard);
+}
+
+/// Phyrexian Metamorph asks what it copies before it enters, and the engine
+/// runs the paying step again with the answer. The four mana are paid once.
+#[test]
+fn popular_transmute_artifact_metamorph_copies_after_one_payment() {
+    for player in SEATS {
+        for copies in [true, false] {
+            let mut state = game(player);
+            let mox = put(&mut state, player, "Mox Sapphire", Zone::Battlefield);
+            let ring = put(&mut state, player.opponent(), "Sol Ring", Zone::Battlefield);
+            let lands = untapped_lands(&mut state, player, 6);
+            let metamorph = put(&mut state, player, "Phyrexian Metamorph", Zone::Library);
+            transmute(&mut state, player, 0, mox, Some(metamorph));
+            asks_to_pay(&mut state, metamorph);
+            choose(&mut state, &[metamorph]);
+
+            let copy = offer(&mut state);
+            assert_eq!(copy.player, player);
+            assert!(copy.cards.contains(&ring), "{copy:?}");
+            assert_eq!(zone(&state, metamorph), Zone::Library);
+            let mut state = restored(&state);
+            if copies {
+                act(&mut state, Action::ChooseEffectTarget(Target::Object(ring)));
+            } else {
+                act(&mut state, Action::FinishEffectSelection);
+            }
+            settled(&mut state);
+            assert_eq!(tapped(&state, &lands), 4, "copies: {copies}");
+            let library = state.players[player.index()].library.len();
+            assert_eq!(library, 20, "copies: {copies}");
+            if copies {
+                assert_eq!(zone(&state, metamorph), Zone::Battlefield);
+                assert_eq!(state.objects.get(metamorph).card_def, id("Sol Ring"));
+            } else {
+                assert_eq!(zone(&state, metamorph), Zone::Graveyard, "a 0/0");
+            }
+            assert!(state.known_library_cards(P0, player).is_empty());
+        }
+    }
+}
+
+/// The other artifacts with a question of their own ask it: Pithing Needle
+/// after a paid difference, the two Moxen after an equal exchange.
+#[test]
+fn popular_transmute_artifact_found_cards_ask_their_own_questions() {
+    let start = |found: &str| {
+        let mut state = game(P0);
+        let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+        let land = put(&mut state, P0, "Island", Zone::Hand);
+        let bolt = put(&mut state, P0, "Lightning Bolt", Zone::Hand);
+        let found = put(&mut state, P0, found, Zone::Library);
+        transmute(&mut state, P0, 3, mox, Some(found));
+        (state, found, land, bolt)
+    };
+
+    let (mut state, needle, ..) = start("Pithing Needle");
+    asks_to_pay(&mut state, needle);
+    choose(&mut state, &[needle]);
+    match settle(&mut state) {
+        Some(Decision::ChooseEffectOption {
+            player: P0, source, ..
+        }) => assert_eq!(source, needle),
+        other => panic!("expected the Needle's name, got {other:?}"),
+    }
+    let mut state = restored(&state);
+    act(&mut state, Action::ChooseEffectOption(0));
+    settled(&mut state);
+    assert_eq!(zone(&state, needle), Zone::Battlefield);
+    assert_eq!(state.players[0].mana_pool[ManaColor::C.pool_index()], 2);
+
+    for discards in [true, false] {
+        let (mut state, diamond, land, _) = start("Mox Diamond");
+        match settle(&mut state) {
+            Some(Decision::ChooseEffectOption {
+                player: P0,
+                option_count: 2,
+                ..
+            }) => {}
+            other => panic!("expected Mox Diamond's discard, got {other:?}"),
+        }
+        let mut state = restored(&state);
+        act(&mut state, Action::ChooseEffectOption(u16::from(discards)));
+        settled(&mut state);
+        let (mox_zone, land_zone) = if discards {
+            (Zone::Battlefield, Zone::Graveyard)
+        } else {
+            (Zone::Graveyard, Zone::Hand)
+        };
+        assert_eq!(zone(&state, diamond), mox_zone);
+        assert_eq!(zone(&state, land), land_zone);
+    }
+
+    let (mut state, chrome, _, bolt) = start("Chrome Mox");
+    let imprint = offer(&mut state);
+    assert_eq!((imprint.player, imprint.cards), (P0, vec![bolt]));
+    choose(&mut state, &[bolt]);
+    settled(&mut state);
+    assert_eq!(zone(&state, chrome), Zone::Battlefield);
+    assert_eq!(zone(&state, bolt), Zone::Exile);
+}
+
+/// The search and the question whether to pay show the opponent nothing. The
+/// card is seen where it goes.
+#[test]
+fn popular_transmute_artifact_the_opponent_sees_only_where_the_card_goes() {
+    let at_search = |library: &[&str]| {
+        let mut state = game(P0);
+        let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+        let library = set_library(&mut state, P0, library);
+        let spell = put(&mut state, P0, "Transmute Artifact", Zone::Hand);
+        pool(&mut state, P0, &[ManaColor::U; 2], 3);
+        cast(&mut state, spell, &[]);
+        offer(&mut state);
+        choose(&mut state, &[mox]);
+        offer(&mut state);
+        (state, library)
+    };
+    let (one, _) = at_search(&["Island", "Swamp", "Sol Ring"]);
+    let (three, cards) = at_search(&["Time Vault", "Pithing Needle", "Sol Ring"]);
+    assert_eq!(view(&one, P1), view(&three, P1));
+    assert_ne!(view(&one, P0), view(&three, P0));
+
+    let pay_for = |card: ObjectId| {
+        let mut state = three.clone();
+        choose(&mut state, &[card]);
+        asks_to_pay(&mut state, card);
+        state
+    };
+    let (vault, ring) = (pay_for(cards[0]), pay_for(cards[2]));
+    assert_eq!(view(&vault, P1), view(&ring, P1));
+    assert_ne!(view(&vault, P0), view(&ring, P0));
+
+    let mut state = ring;
+    choose(&mut state, &[]);
+    settled(&mut state);
+    let seen = view(&state, P1)["projection"]["graveyards"][0].to_string();
+    assert!(
+        seen.contains(&format!("\"arena_id\":{}", cards[2].0)),
+        "{seen}"
+    );
+}

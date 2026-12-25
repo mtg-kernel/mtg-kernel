@@ -104,3 +104,151 @@ fn popular_gifts_ungiven_encodes_for_both_seats_in_a_cube_session() {
         }
     }
 }
+
+/// Answers with Pass, else with the first row, until `stop` holds.
+#[track_caller]
+fn play_on(run: &mut RunV1, stop: impl Fn(&GameState) -> bool) {
+    for _ in 0..200 {
+        if stop(run.state()) {
+            return;
+        }
+        let index = run.menu().iter().position(is_pass_v1).unwrap_or(0);
+        run.answer(index);
+    }
+    panic!("{}: never got there\n{}", run.label, run.text());
+}
+
+/// Three activations, the cards face down in exile before both seats, the
+/// return trigger, the discard at cleanup and its trigger, and the next own
+/// turn without a draw step.
+#[test]
+fn popular_necropotence_encodes_for_both_seats_in_a_cube_session() {
+    for (actor, cube) in SEATS
+        .into_iter()
+        .flat_map(|actor| KINDS.map(|cube| (actor, cube)))
+    {
+        let mut state = ready(actor, cube);
+        for name in ["Sol Ring", "Brainstorm", "Dark Ritual"] {
+            let card = put(&mut state, actor, name, Zone::Library);
+            let library = &mut state.players[actor.index()].library;
+            library.retain(|&other| other != card);
+            library.insert(0, card);
+        }
+        while state.players[actor.index()].hand.len() < 7 {
+            put(&mut state, actor, "Forest", Zone::Hand);
+        }
+        let necropotence = put(&mut state, actor, "Necropotence", Zone::Hand);
+        add_mana_v1(&mut state, actor, &[(ManaColor::B, 3)]);
+        // Something to do for the other seat, so it is asked too.
+        put(
+            &mut state,
+            actor.opponent(),
+            "Consign to Memory",
+            Zone::Hand,
+        );
+        put(&mut state, actor.opponent(), "Island", Zone::Battlefield);
+        let mut run = play("necropotence", actor, cube, state);
+        run.take("cast Necropotence", cast_v1(necropotence));
+        play_on(&mut run, |state| {
+            state.objects.get(necropotence).zone == Zone::Battlefield && state.stack.is_empty()
+        });
+        let top = run.state().players[actor.index()].library[..3].to_vec();
+        for card in &top {
+            check(&mut run, actor);
+            run.take("pay 1 life", activate_v1(necropotence, Some(0)));
+            play_on(&mut run, |state| state.stack.is_empty());
+            let face = run.state().objects.get(*card).v4.face_down_v1;
+            assert_eq!(face.map(|face| face.lookers), Some(0));
+        }
+        check(&mut run, actor);
+        play_on(&mut run, |state| {
+            state.step == Step::End && !state.stack.is_empty()
+        });
+        check(&mut run, actor);
+        play_on(&mut run, |state| {
+            state.active_player == actor.opponent() && state.step == Step::Main1
+        });
+        let seat = &run.state().players[actor.index()];
+        assert_eq!(seat.hand.len(), 7, "{}", run.text());
+        assert_eq!(seat.life, 17);
+        assert!(seat.graveyard.is_empty(), "{}", run.text());
+        assert_eq!(run.state().exile.len(), 3, "{}", run.text());
+        play_on(&mut run, |state| {
+            state.active_player == actor && state.step == Step::Main1
+        });
+        assert_eq!(run.state().players[actor.index()].hand.len(), 7);
+        finish(run);
+    }
+}
+
+/// Transmute Artifact from the sacrifice to the entry: paid, declined, with
+/// Phyrexian Metamorph's copy menu after the payment, and with the questions
+/// of Pithing Needle, Mox Diamond and Chrome Mox.
+#[test]
+fn popular_transmute_artifact_encodes_for_both_seats_in_a_cube_session() {
+    for (actor, cube) in SEATS
+        .into_iter()
+        .flat_map(|actor| KINDS.map(|cube| (actor, cube)))
+    {
+        for (found, difference, pays) in [
+            ("Time Vault", 2_u8, true),
+            ("Time Vault", 2, false),
+            ("Phyrexian Metamorph", 4, true),
+            ("Pithing Needle", 1, true),
+            ("Mox Diamond", 0, true),
+            ("Chrome Mox", 0, true),
+        ] {
+            let mut state = ready(actor, cube);
+            let mox = put(&mut state, actor, "Mox Sapphire", Zone::Battlefield);
+            put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+            put(&mut state, actor, "Brainstorm", Zone::Hand);
+            let card = put(&mut state, actor, found, Zone::Library);
+            put(&mut state, actor, "Mana Vault", Zone::Library);
+            let spell = put(&mut state, actor, "Transmute Artifact", Zone::Hand);
+            add_mana_v1(
+                &mut state,
+                actor,
+                &[(ManaColor::U, 2), (ManaColor::C, difference)],
+            );
+            let library = state.players[actor.index()].library.len();
+            let name = format!(
+                "transmute-{}-{}",
+                found.to_lowercase().replace(' ', "-"),
+                if pays { "paid" } else { "declined" }
+            );
+            let mut run = play(&name, actor, cube, state);
+            run.take("cast Transmute Artifact", cast_v1(spell));
+            run.finish_if_offered();
+            run.pass_until("the sacrifice", |menu| {
+                effect_source_v1(menu) == Some(spell)
+            });
+            choose_cards(&mut run, actor, &[mox, card]);
+            if difference > 0 {
+                check(&mut run, actor);
+                if pays {
+                    run.take("pay", object_target_v1(card));
+                } else {
+                    run.take("don't pay", is_finish_v1);
+                }
+            }
+            if found == "Phyrexian Metamorph" {
+                run.expect("the copy menu", |menu| effect_source_v1(menu) == Some(card));
+            }
+            // The entry questions take their first answer, a copy included.
+            let run = finish(run);
+            let state = run.state();
+            assert_eq!(
+                state.players[actor.index()].library.len(),
+                library - 1,
+                "{}",
+                run.text()
+            );
+            let expected = if pays && found != "Mox Diamond" {
+                Zone::Battlefield
+            } else {
+                Zone::Graveyard
+            };
+            assert_eq!(state.objects.get(card).zone, expected, "{}", run.text());
+        }
+    }
+}

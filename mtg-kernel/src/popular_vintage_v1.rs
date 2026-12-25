@@ -1,5 +1,5 @@
-//! Vintage cards of the December 2026 catalog (lane 10): Gifts Ungiven and
-//! Necropotence.
+//! Vintage cards of the December 2026 catalog (lane 10): Gifts Ungiven,
+//! Necropotence and Transmute Artifact.
 //!
 //! Each choice goes through the shared Eternal selection
 //! (`eternal_cards_v1::e3`), so its rows are the ordinary effect-target rows.
@@ -9,7 +9,7 @@
 //! (`hidden_search`). Nobody may look at a card Necropotence exiled, its
 //! owner included (`exile_top_card_face_down`).
 
-use crate::card_def::{TargetSpec, CARD_DEFS};
+use crate::card_def::{CardType, TargetSpec, CARD_DEFS};
 use crate::effect::{EffectContinuation, EffectObjectBinding, EffectOp, ExecCtx};
 use crate::eternal_cards_v1::e3::{self, E3ChoiceKindV1, E3ChoiceV1};
 use crate::eternal_cards_v1::{delayed_trigger, EternalOpV1};
@@ -86,12 +86,15 @@ pub enum OpV1 {
     /// Necropotence's discard triggers of one event batch: `cards` are
     /// exiled from the graveyard.
     NecropotenceDiscard { cards: Vec<ObjectLinkV4> },
+    /// Transmute Artifact. Up to three choices: the sacrifice, the search
+    /// and whether to pay the difference.
+    TransmuteArtifact,
 }
 
 impl OpV1 {
     pub(crate) fn contains_player_choice(&self) -> bool {
         match self {
-            Self::GiftsUngiven => true,
+            Self::GiftsUngiven | Self::TransmuteArtifact => true,
             Self::NecropotenceExile
             | Self::NecropotenceReturn { .. }
             | Self::NecropotenceDiscard { .. } => false,
@@ -99,13 +102,15 @@ impl OpV1 {
     }
 
     /// Whether the leaf begins with a search of its controller's library
-    /// (`popular_w09_v1::skip_prohibited_search`).
+    /// (`popular_w09_v1::skip_prohibited_search`). Transmute Artifact
+    /// sacrifices first, so it asks for itself (`search_for_artifact`).
     pub(crate) fn searches(&self) -> bool {
         match self {
             Self::GiftsUngiven => true,
             Self::NecropotenceExile
             | Self::NecropotenceReturn { .. }
-            | Self::NecropotenceDiscard { .. } => false,
+            | Self::NecropotenceDiscard { .. }
+            | Self::TransmuteArtifact => false,
         }
     }
 }
@@ -120,6 +125,15 @@ pub enum ChoiceV1 {
     GiftsSearch,
     /// The opponent's two cards among the revealed `found`.
     GiftsPick { found: Vec<EffectObjectBinding> },
+    /// "Sacrifice an artifact."
+    TransmuteSacrifice,
+    /// "Search your library for an artifact card", after an artifact of
+    /// `mana_value` was sacrificed.
+    TransmuteSearch { mana_value: u16 },
+    /// "You may pay {X}": choosing the found card pays `difference` and puts
+    /// it onto the battlefield, finishing without it leaves it to the
+    /// graveyard.
+    TransmutePay { difference: u8 },
 }
 
 impl ChoiceV1 {
@@ -131,20 +145,23 @@ impl ChoiceV1 {
     /// Whether the chooser sees library cards it has not looked at before.
     pub(crate) fn library_search(&self) -> bool {
         match self {
-            Self::GiftsSearch => true,
-            Self::GiftsPick { .. } => false,
+            Self::GiftsSearch | Self::TransmuteSearch { .. } | Self::TransmutePay { .. } => true,
+            Self::GiftsPick { .. } | Self::TransmuteSacrifice => false,
         }
     }
 
     pub(crate) fn public_purpose(&self) -> crate::rl::TargetSelectionPurposeV4 {
-        crate::rl::TargetSelectionPurposeV4::CardSelection
+        match self {
+            Self::TransmuteSacrifice => crate::rl::TargetSelectionPurposeV4::PermanentSelection,
+            _ => crate::rl::TargetSelectionPurposeV4::CardSelection,
+        }
     }
 
     /// Object incarnations this choice refers to beyond its candidates.
     pub(crate) fn referenced_bindings(&self) -> Vec<EffectObjectBinding> {
         match self {
-            Self::GiftsSearch => Vec::new(),
             Self::GiftsPick { found } => found.clone(),
+            _ => Vec::new(),
         }
     }
 }
@@ -195,11 +212,16 @@ fn shuffle_searched(state: &mut GameState, player: PlayerId) -> Result<(), Strin
     Ok(())
 }
 
-/// One card for each name in `player`'s library. Copies of a card are equal
-/// for a search, since the library is shuffled afterwards. A copy whose place
-/// the player knows stands for its name, so the offer never depends on the
-/// order of the copies they don't know.
-fn one_card_of_each_name(state: &GameState, player: PlayerId) -> Vec<EffectObjectBinding> {
+/// One card for each name among the cards of `player`'s library that `wanted`
+/// accepts. Copies of a card are equal for a search, since the library is
+/// shuffled afterwards. A copy whose place the player knows stands for its
+/// name, so the offer never depends on the order of the copies they don't
+/// know.
+fn one_card_of_each_name(
+    state: &GameState,
+    player: PlayerId,
+    wanted: impl Fn(ObjectId) -> bool,
+) -> Vec<EffectObjectBinding> {
     let known = state.known_library_cards(player, player);
     let place = |card: ObjectId| {
         let incarnation = state.objects.get(card).zone_change_count;
@@ -210,6 +232,9 @@ fn one_card_of_each_name(state: &GameState, player: PlayerId) -> Vec<EffectObjec
     };
     let mut by_name: BTreeMap<&str, (u32, ObjectId)> = BTreeMap::new();
     for &card in &state.players[player.index()].library {
+        if !wanted(card) {
+            continue;
+        }
         let name = CARD_DEFS[usize::from(state.objects.get(card).card_def)].object_name;
         let candidate = (place(card), card);
         by_name
@@ -268,7 +293,7 @@ fn search_for_gifts(
     {
         return Ok(false);
     }
-    let cards = one_card_of_each_name(state, controller);
+    let cards = one_card_of_each_name(state, controller, |_| true);
     if cards.is_empty() {
         shuffle_searched(state, controller)?;
         return Ok(false);
@@ -533,6 +558,168 @@ pub(crate) fn counter_one_of_many(item: &mut StackItem) -> bool {
     true
 }
 
+// ---- Transmute Artifact -------------------------------------------------------------
+
+/// "Sacrifice an artifact. If you do, search your library for an artifact
+/// card. If that card's mana value is less than or equal to the sacrificed
+/// artifact's mana value, put it onto the battlefield. If it's greater, you
+/// may pay {X}, where X is the difference. If you do, put it onto the
+/// battlefield. If you don't, put it into its owner's graveyard. Then
+/// shuffle."
+pub fn transmute_artifact() -> EffectOp {
+    op(OpV1::TransmuteArtifact)
+}
+
+/// Without an artifact nothing is sacrificed, so nothing else happens.
+fn offer_sacrifice(
+    state: &GameState,
+    continuation: &mut EffectContinuation,
+    path: Vec<u16>,
+) -> bool {
+    let player = continuation.ctx.controller;
+    let artifacts = [PlayerId::P0, PlayerId::P1]
+        .into_iter()
+        .flat_map(|seat| state.players[seat.index()].battlefield.iter().copied())
+        .filter(|&object| {
+            let live = state.objects.get(object);
+            live.zone == Zone::Battlefield
+                && live.controller == player
+                && crate::engine::object_has_type(state, object, CardType::Artifact)
+        })
+        .map(|object| bind(state, object))
+        .collect::<Vec<_>>();
+    if artifacts.is_empty() {
+        return false;
+    }
+    offer(
+        continuation,
+        ChoiceV1::TransmuteSacrifice,
+        player,
+        artifacts,
+        (1, 1),
+        path,
+    );
+    true
+}
+
+/// Sacrifices the chosen artifact and offers the search. Its mana value is
+/// the one it had on the battlefield: a token that copies nothing has 0.
+fn search_for_artifact(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    sacrificed: EffectObjectBinding,
+) -> Result<bool, String> {
+    let player = continuation.ctx.controller;
+    let mana_value = crate::engine::object_mana_value(state, sacrificed.object);
+    event::log_sacrifice_owned(state, sacrificed.object, None)
+        .map_err(BoundCrossedV1::into_native_v1)?;
+    event::try_propose_and_commit(
+        state,
+        ProposedEvent::zone_change(sacrificed.object, Zone::Graveyard),
+    )
+    .map_err(BoundCrossedV1::into_native_v1)?;
+    if state.engine.halted.is_some() || crate::popular_w09_v1::shuffle_if_blocked(state, player)? {
+        return Ok(false);
+    }
+    let cards = one_card_of_each_name(state, player, |card| {
+        crate::engine::object_has_type(state, card, CardType::Artifact)
+    });
+    if cards.is_empty() {
+        shuffle_searched(state, player)?;
+        return Ok(false);
+    }
+    offer(
+        continuation,
+        ChoiceV1::TransmuteSearch { mana_value },
+        player,
+        cards,
+        (0, 1),
+        choice.path.clone(),
+    );
+    Ok(true)
+}
+
+fn found_artifact(
+    state: &mut GameState,
+    continuation: &mut EffectContinuation,
+    choice: &E3ChoiceV1,
+    found: Option<EffectObjectBinding>,
+    mana_value: u16,
+) -> Result<bool, String> {
+    let player = continuation.ctx.controller;
+    let Some(card) = found else {
+        shuffle_searched(state, player)?;
+        return Ok(false);
+    };
+    let difference = crate::engine::object_mana_value(state, card.object)
+        .checked_sub(mana_value)
+        .filter(|&difference| difference > 0);
+    let Some(difference) = difference else {
+        put_found_artifact(state, player, card, Zone::Battlefield)?;
+        return Ok(false);
+    };
+    match u8::try_from(difference) {
+        Ok(difference) if crate::engine::can_pay_effect_mana(player, &[], difference, state) => {
+            offer(
+                continuation,
+                ChoiceV1::TransmutePay { difference },
+                player,
+                vec![card],
+                (0, 1),
+                choice.path.clone(),
+            );
+            Ok(true)
+        }
+        _ => {
+            put_found_artifact(state, player, card, Zone::Graveyard)?;
+            Ok(false)
+        }
+    }
+}
+
+/// Moves the found card and shuffles. A card that asks a question as it
+/// enters (Phyrexian Metamorph) suspends this step in the middle of the
+/// move, and the engine runs the whole step again with the answer, from the
+/// game before it. So the payment counts once, and the shuffle waits.
+fn put_found_artifact(
+    state: &mut GameState,
+    player: PlayerId,
+    card: EffectObjectBinding,
+    zone: Zone,
+) -> Result<(), String> {
+    event::try_propose_and_commit(state, ProposedEvent::zone_change(card.object, zone))
+        .map_err(BoundCrossedV1::into_native_v1)?;
+    if state.engine.halted.is_some()
+        || crate::linked_aura_operation_v1::entry_checkpoint_in_flight_v1(state)
+    {
+        return Ok(());
+    }
+    shuffle_searched(state, player)
+}
+
+fn pay_for_artifact(
+    state: &mut GameState,
+    choice: &E3ChoiceV1,
+    paid_for: Option<EffectObjectBinding>,
+    difference: u8,
+) -> Result<(), String> {
+    let player = choice.player;
+    let Some(card) = paid_for else {
+        let card = *choice
+            .bindings
+            .first()
+            .ok_or("Transmute Artifact lost the card it found")?;
+        return put_found_artifact(state, player, card, Zone::Graveyard);
+    };
+    if !crate::engine::pay_effect_mana(player, &[], difference, state)
+        .map_err(BoundCrossedV1::into_native_v1)?
+    {
+        return Err("the payment offered for Transmute Artifact failed".into());
+    }
+    put_found_artifact(state, player, card, Zone::Battlefield)
+}
+
 // ---- Dispatch -----------------------------------------------------------------------
 
 /// Runs a leaf in synchronous execution. A leaf that can ask a player
@@ -546,7 +733,7 @@ pub(crate) fn execute(op: &OpV1, ctx: &ExecCtx, state: &mut GameState) {
         OpV1::NecropotenceDiscard { cards } => {
             move_linked_cards(state, cards, Zone::Graveyard, Zone::Exile)
         }
-        OpV1::GiftsUngiven => {
+        OpV1::GiftsUngiven | OpV1::TransmuteArtifact => {
             state.engine.halted = Some((
                 crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
                 ctx.source,
@@ -569,6 +756,7 @@ pub(crate) fn drive(
 ) -> Result<bool, String> {
     match op {
         OpV1::GiftsUngiven => search_for_gifts(state, continuation, path),
+        OpV1::TransmuteArtifact => Ok(offer_sacrifice(state, continuation, path)),
         OpV1::NecropotenceExile
         | OpV1::NecropotenceReturn { .. }
         | OpV1::NecropotenceDiscard { .. } => {
@@ -590,6 +778,21 @@ pub(crate) fn finish_selection(
         ChoiceV1::GiftsSearch => reveal_gifts(state, continuation, choice, bindings),
         ChoiceV1::GiftsPick { found } => {
             take_gifts(state, continuation.ctx.controller, found, &bindings)?;
+            Ok(false)
+        }
+        ChoiceV1::TransmuteSacrifice => {
+            let sacrificed = *bindings.first().ok_or("no artifact was sacrificed")?;
+            search_for_artifact(state, continuation, choice, sacrificed)
+        }
+        ChoiceV1::TransmuteSearch { mana_value } => found_artifact(
+            state,
+            continuation,
+            choice,
+            bindings.first().copied(),
+            *mana_value,
+        ),
+        ChoiceV1::TransmutePay { difference } => {
+            pay_for_artifact(state, choice, bindings.first().copied(), *difference)?;
             Ok(false)
         }
     }
