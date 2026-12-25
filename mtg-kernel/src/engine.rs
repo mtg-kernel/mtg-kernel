@@ -13504,6 +13504,22 @@ fn pay_effect_mana_v1(
     Ok(true)
 }
 
+/// Activates a mana ability while a resolving effect is being paid for (rule
+/// 605.3a), as [`pay_effect_mana_v1`] does with a Treasure: triggers and
+/// state-based actions wait. `Ok(false)`: the source has no such ability now.
+#[cfg(feature = "popular-202612-fixtures")]
+pub(crate) fn activate_mana_in_effect_payment_v1(
+    state: &mut GameState,
+    player: PlayerId,
+    source: ObjectId,
+    color: mana::ManaColor,
+) -> Result<bool, crate::step_bound_v1::BoundCrossedV1> {
+    let activated =
+        activate_mana_ability_for_with_checkpoint(state, player, source, color, &[], false);
+    crate::step_bound_v1::crossed_v1(state)?;
+    Ok(activated.is_ok())
+}
+
 /// Whether the generic component payer can solve this exact ordered shape.
 /// The current solver deliberately supports one component from each
 /// interactive/resource family and requires mana to precede anything that
@@ -31953,6 +31969,11 @@ fn counter_stack_item_in_zone(
         // on the stack after the attempt, so callers finish the effect normally.
         return Ok(Some(item));
     }
+    // Necropotence's trigger stands for one trigger per card.
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_vintage_v1::counter_one_of_many(&mut state.stack[position]) {
+        return Ok(Some(item));
+    }
     let arahbo_counter_owner = crate::arahbo_v1::before_remove(state, &item)?;
     let garruk_counter_owner = crate::garruks_uprising_v1::before_remove(state, &item)?;
     let mut departure = if item.kind == StackItemKind::Spell {
@@ -34383,6 +34404,12 @@ fn advance_step(state: &mut GameState) {
     #[cfg(feature = "eternal-fixtures")]
     if next == Step::Draw
         && crate::eternal_premodern_p1b_v1::statics::skips_draw_step(state, state.active_player)
+    {
+        next = Step::Main1;
+    }
+    // Necropotence: "Skip your draw step."
+    #[cfg(feature = "popular-202612-fixtures")]
+    if next == Step::Draw && crate::popular_vintage_v1::skips_draw_step(state, state.active_player)
     {
         next = Step::Main1;
     }

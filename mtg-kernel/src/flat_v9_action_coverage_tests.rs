@@ -8575,3 +8575,7 @@ mod storm_history;
 
 #[path = "flat_v9_brainstorm_draw_count_tests.rs"]
 mod brainstorm_draw_count;
+
+#[cfg(feature = "popular-202612-fixtures")]
+#[path = "flat_v9_popular_vintage_tests.rs"]
+mod popular_vintage;

@@ -101,6 +101,12 @@ pub(crate) fn registered_route(definition: u16) -> Option<Route> {
             targeted: false,
             under_owner: false,
         }),
+        #[cfg(feature = "popular-202612-fixtures")]
+        "Transmute Artifact" => Some(Route::ResolvingSpell {
+            from: Zone::Library,
+            targeted: false,
+            under_owner: false,
+        }),
         "Shallow Grave" => Some(Route::ResolvingSpell {
             from: Zone::Graveyard,
             targeted: false,

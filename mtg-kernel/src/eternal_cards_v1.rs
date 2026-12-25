@@ -515,6 +515,12 @@ pub struct EternalStateV1 {
         skip_serializing_if = "crate::popular_w02_v1::StateV1::is_empty"
     )]
     pub popular_w02: crate::popular_w02_v1::StateV1,
+    #[cfg(feature = "popular-202612-fixtures")]
+    #[serde(
+        default,
+        skip_serializing_if = "crate::popular_vintage_v1::StateV1::is_empty"
+    )]
+    pub popular_vintage: crate::popular_vintage_v1::StateV1,
     /// Which copy effect came first, for permanents with two or more
     /// (`copy_order_v1`).
     #[serde(
@@ -958,6 +964,8 @@ pub enum EternalOpV1 {
     PopularW04V1(crate::popular_w04_v1::OpV1),
     #[cfg(feature = "popular-202612-fixtures")]
     PopularW07V1(crate::popular_w07_v1::OpV1),
+    #[cfg(feature = "popular-202612-fixtures")]
+    PopularVintageV1(crate::popular_vintage_v1::OpV1),
 }
 
 /// Whether `condition` triggers on its source's own arrival in the zone it
@@ -1096,6 +1104,8 @@ impl EternalOpV1 {
             EternalOpV1::PopularW09V1(op) => op.contains_player_choice(),
             #[cfg(feature = "popular-202612-fixtures")]
             EternalOpV1::PopularW02V1(op) => op.contains_player_choice(),
+            #[cfg(feature = "popular-202612-fixtures")]
+            EternalOpV1::PopularVintageV1(op) => op.contains_player_choice(),
             _ => e3::contains_player_choice(self),
         }
     }
@@ -1521,6 +1531,10 @@ pub(crate) fn trigger_target_spec(name: &str, effect: &EffectOp) -> Option<Targe
     }
     #[cfg(feature = "popular-202612-fixtures")]
     if let Some(spec) = crate::popular_w09_v1::trigger_target_spec(name, effect) {
+        return Some(spec);
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(spec) = crate::popular_vintage_v1::trigger_target_spec(name, effect) {
         return Some(spec);
     }
     // Sideboard wave S1a's cards fall through the other waves' trigger
@@ -2011,6 +2025,8 @@ pub(crate) fn execute(op: &EternalOpV1, ctx: &ExecCtx, state: &mut GameState) ->
         EternalOpV1::PopularW01V1(op) => crate::popular_w01_v1::execute(op, ctx, state),
         #[cfg(feature = "popular-202612-fixtures")]
         EternalOpV1::PopularW02V1(op) => crate::popular_w02_v1::execute(op, ctx, state),
+        #[cfg(feature = "popular-202612-fixtures")]
+        EternalOpV1::PopularVintageV1(op) => crate::popular_vintage_v1::execute(op, ctx, state),
         EternalOpV1::GainEnergy { amount } => {
             let eternal = state.eternal_v1.get_or_insert_with(Default::default);
             let counters = &mut eternal.energy[ctx.controller.index()];
@@ -2961,6 +2977,8 @@ pub(crate) fn delayed_triggers(
     triggers.extend(crate::popular_w08_v1::delayed_triggers(state, events));
     #[cfg(feature = "popular-202612-fixtures")]
     triggers.extend(crate::popular_w07_v1::delayed_triggers(state));
+    #[cfg(feature = "popular-202612-fixtures")]
+    triggers.extend(crate::popular_vintage_v1::delayed_triggers(state, events));
     triggers
 }
 
@@ -3024,6 +3042,10 @@ pub(crate) fn delayed_effect_matches(name: &str, effect: &EffectOp) -> bool {
     }
     #[cfg(feature = "popular-202612-fixtures")]
     if crate::popular_w01_v1::delayed_effect_matches(name, effect) {
+        return true;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_vintage_v1::delayed_effect_matches(name, effect) {
         return true;
     }
     // Abilities other permanents grant any creature (The Tabernacle at

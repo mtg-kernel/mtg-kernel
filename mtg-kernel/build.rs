@@ -117,6 +117,8 @@ mod build_popular_w07_v1;
 mod build_popular_w08_v1;
 #[cfg(feature = "popular-202612-fixtures")]
 mod build_popular_w09_v1;
+#[cfg(feature = "popular-202612-fixtures")]
+mod build_popular_w10_v1;
 mod build_standard_v1;
 #[allow(dead_code)]
 #[path = "../build_support/native_store_build_capture_v1.rs"]
@@ -3536,6 +3538,10 @@ fn special_for(name: &str) -> Special {
         return value;
     }
     #[cfg(feature = "popular-202612-fixtures")]
+    if let Some(value) = build_popular_w10_v1::special_for(name) {
+        return value;
+    }
+    #[cfg(feature = "popular-202612-fixtures")]
     if let Some(value) = build_popular_w01_v1::special_for(name) {
         return value;
     }
@@ -5437,6 +5443,7 @@ fn activated_ability_recipes_for(name: &str) -> &'static [ActivatedAbilityRecipe
         build_popular_w05_v1::activated_ability_recipes_for,
         build_popular_w01_v1::activated_ability_recipes_for,
         build_popular_w09_v1::activated_ability_recipes_for,
+        build_popular_w10_v1::activated_ability_recipes_for,
     ] {
         let recipe = lookup(name);
         if !recipe.is_empty() {
@@ -7871,6 +7878,7 @@ fn trigger_recipe_for(name: &str) -> &'static str {
         build_popular_w01_v1::trigger_recipe_for,
         build_popular_w06_v1::trigger_recipe_for,
         build_popular_w09_v1::trigger_recipe_for,
+        build_popular_w10_v1::trigger_recipe_for,
     ] {
         let recipe = lookup(name);
         if !recipe.is_empty() {

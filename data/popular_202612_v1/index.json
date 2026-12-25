@@ -9,7 +9,8 @@
     "w06.json",
     "w07.json",
     "w08.json",
-    "w09.json"
+    "w09.json",
+    "w10.json"
   ],
   "order": [
     "Persist",
@@ -118,6 +119,9 @@
     "Wolf Token",
     "Spider-Sense",
     "Riverchurn Monument",
-    "March of Otherworldly Light"
+    "March of Otherworldly Light",
+    "Gifts Ungiven",
+    "Necropotence",
+    "Transmute Artifact"
   ]
 }
