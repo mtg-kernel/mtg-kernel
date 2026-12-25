@@ -3481,6 +3481,23 @@ pub(crate) fn note_copied_stage_ability(state: &mut GameState, host: ObjectLinkV
     }
 }
 
+/// The load check for a saved copy on `host` that has Stage's ability: without the
+/// entry of `note_copied_stage_ability` the ability couldn't resolve. It says
+/// nothing about a copy from an earlier stay, which does nothing.
+pub(crate) fn check_copied_stage_ability(
+    state: &GameState,
+    host: ObjectLinkV4,
+) -> Result<(), String> {
+    let generation = host.zone_change_count;
+    let noted = card_id_by_name(THESPIANS_STAGE).is_some_and(|stage| {
+        crate::standard_cards_v1::had_card_def(state, host.object, generation, stage)
+    });
+    if noted || !crate::state::battlefield_incarnation_holds(state, host) {
+        return Ok(());
+    }
+    Err("saved copy has Thespian's Stage's ability without the entry it needs".into())
+}
+
 /// The host is no longer a Stage copy: another copy with no end replaced
 /// Stage's, so the ability it kept is gone.
 pub(crate) fn end_stage_copy(state: &mut GameState, host: ObjectLinkV4) {

@@ -968,6 +968,12 @@ fn check_copy_layers(state: &GameState, ranges: &Ranges) -> RestoreCheck {
                 host,
                 ranges.printing(copy.orig_card_def, "saved copy printing"),
             )?;
+            if copy.copied_stage_ability {
+                ranges.at(
+                    host,
+                    crate::eternal_legacy_e7a_v1::check_copied_stage_ability(state, copy.host),
+                )?;
+            }
         }
         for row in &eternal.copy_order.rows {
             let host = row.host.object;
