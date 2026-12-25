@@ -228,7 +228,7 @@ fn one_card_of_each_name(
         known
             .iter()
             .find(|entry| entry.object == card && entry.zone_change_count == incarnation)
-            .map_or(u32::MAX, |entry| u32::from(entry.position))
+            .map_or(u32::MAX, |entry| entry.position)
     };
     let mut by_name: BTreeMap<&str, (u32, ObjectId)> = BTreeMap::new();
     for &card in &state.players[player.index()].library {
@@ -249,7 +249,8 @@ fn one_card_of_each_name(
 }
 
 /// Moves `to_graveyard` and `to_hand` at once, each if it is still where it
-/// was found. Zone-change events, so replacements apply to each card.
+/// was found. Zone-change events, so replacements apply to each card. Both
+/// players saw the cards, so the other player knows which went to the hand.
 fn put_found_cards(
     state: &mut GameState,
     to_graveyard: &[EffectObjectBinding],
@@ -260,7 +261,7 @@ fn put_found_cards(
         .map(|card| (card, Zone::Graveyard))
         .chain(to_hand.iter().map(|card| (card, Zone::Hand)))
         .filter(|&(&card, _)| bind(state, card.object) == card)
-        .map(|(card, zone)| ProposedEvent::zone_change(card.object, zone))
+        .map(|(card, zone)| ProposedEvent::zone_change_preserving_known_identity(card.object, zone))
         .collect::<Vec<_>>();
     if events.is_empty() {
         return Ok(());
