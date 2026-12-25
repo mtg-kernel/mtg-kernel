@@ -210,6 +210,7 @@ pub(super) fn printed_modifiers(
 /// Gwenna, borrowed creature taps and Rain's sacrifice have no printed mana
 /// cost. Pay any tax from other sources before committing the tap or sacrifice.
 /// Check room for ordinary output after accounting for the payers' bonuses.
+/// A borrowed tap also needs room for what its triggers add (605.4a).
 /// An absent plan means the ability is free. An error withholds the action.
 pub(crate) fn immediate_mana_payment(
     state: &GameState,
@@ -220,6 +221,13 @@ pub(crate) fn immediate_mana_payment(
 ) -> Result<Option<crate::mana::PaymentPlan>, &'static str> {
     #[cfg(not(feature = "eternal-fixtures"))]
     let _ = (source, components);
+    #[cfg(feature = "eternal-fixtures")]
+    if let (Some(color), [CostComponent::Tap]) = (output, components) {
+        let bonus = crate::eternal_pauper_e6b_v1::tap_bonus(state, source, false);
+        if bonus != [0; 6] {
+            return replaced_mana_v1::borrowed_tap_payment(state, player, source, color, bonus);
+        }
+    }
     #[cfg(feature = "eternal-fixtures")]
     if let Some(cost) = super::activation_total_mana_cost_with_x(
         None,

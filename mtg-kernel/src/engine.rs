@@ -46052,7 +46052,7 @@ fn spell_mana_needs_wide_commit_v59(
 /// Stop at the first observer to cross the step bound, before another
 /// observer, tap or surplus credit can run.
 #[cfg(feature = "eternal-fixtures")]
-fn observe_payment_tap(
+pub(crate) fn observe_payment_tap(
     state: &mut GameState,
     player: PlayerId,
     id: ObjectId,
