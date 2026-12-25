@@ -36248,7 +36248,11 @@ pub fn has_effective_keyword(state: &GameState, id: ObjectId, kw: Keywords) -> b
                 && obj.zone == Zone::Battlefield
                 && obj.zone_change_count == *object_zone_change_count
                 && keywords.has(kw)
-                && crate::continuous_characteristics_v1::grant_survives(state, id, *timestamp)
+                && crate::continuous_characteristics_v1::kept_keywords(
+                    *keywords,
+                    crate::continuous_characteristics_v1::grant_survives(state, id, *timestamp),
+                )
+                .has(kw)
         )
     }) {
         return true;
@@ -36597,9 +36601,12 @@ fn effective_keywords_unchecked(state: &GameState, id: ObjectId, wanted: Keyword
             if *object_id == id
                 && obj.zone == Zone::Battlefield
                 && obj.zone_change_count == *object_zone_change_count
-                && crate::continuous_characteristics_v1::grant_survives(state, id, *timestamp)
             {
-                found = found | *keywords;
+                found = found
+                    | crate::continuous_characteristics_v1::kept_keywords(
+                        *keywords,
+                        crate::continuous_characteristics_v1::grant_survives(state, id, *timestamp),
+                    );
             }
         }
     }

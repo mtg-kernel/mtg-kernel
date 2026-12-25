@@ -284,6 +284,142 @@ fn issue1506_a_face_down_creature_keeps_grants_later_than_dress_down() {
     }
 }
 
+/// The active player makes `creature` unblockable for this turn with Manifold Key.
+fn cant_be_blocked(state: &mut GameState, creature: ObjectId) {
+    let player = state.active_player;
+    let key = put(state, player, "Manifold Key", Zone::Battlefield);
+    pool(state, player, &[], 3);
+    activate(state, key, 1, &[Target::Object(creature)]);
+    settled(state);
+}
+
+/// The player who isn't active casts Dress Down in this main phase.
+fn opponent_dresses_down(state: &mut GameState) -> ObjectId {
+    let caster = state.active_player.opponent();
+    let dress = put(state, caster, "Dress Down", Zone::Hand);
+    act(state, Action::Pass);
+    pool(state, caster, &[U], 1);
+    cast(state, dress, &[]);
+    settled(state);
+    assert_eq!(zone(state, dress), Zone::Battlefield);
+    dress
+}
+
+/// Whether both readers of keywords say that `object` has `keyword`.
+fn has_keyword(state: &GameState, object: ObjectId, keyword: Keywords) -> bool {
+    let one = engine::has_effective_keyword(state, object, keyword);
+    let all = engine::effective_keywords(state, object, keyword);
+    assert_eq!(all.has(keyword), one);
+    one
+}
+
+/// `attacker` attacks beside the opponent's Llanowar Elves, who block it if they may.
+/// Returns whether they could, and the life the opponent lost.
+fn attack(state: &GameState, attacker: ObjectId) -> (bool, i32) {
+    let mut state = state.clone();
+    let defender = state.active_player.opponent();
+    let life = state.players[defender.index()].life;
+    let elves = put(&mut state, defender, "Llanowar Elves", Zone::Battlefield);
+    let mut could = false;
+    run_until(
+        &mut state,
+        |s| s.step == Step::Main2,
+        |_, decision| match decision {
+            Decision::DeclareAttackers { .. } => Some(Action::DeclareAttackers(vec![attacker])),
+            Decision::DeclareBlockers { legal_blockers, .. } => {
+                let mut offers = legal_blockers.iter();
+                could = offers.any(|(host, by)| *host == attacker && by.contains(&elves));
+                could.then(|| Action::DeclareBlockers(vec![(elves, attacker)]))
+            }
+            _ => None,
+        },
+    );
+    (could, life - state.players[defender.index()].life)
+}
+
+/// "Can't be blocked this turn" is no ability (113.12), so Dress Down doesn't end it
+/// on a face-down creature, whether its card is a creature, a spell or a land.
+/// Without the Key the creature can be blocked.
+#[test]
+fn issue1506_dress_down_leaves_a_face_down_creature_unblockable() {
+    for player in [P0, P1] {
+        for names in [HIDDEN, ["Mother of Runes", "Forest"]] {
+            let (games, hidden) = face_down_games(player, names);
+            for with_key in [true, false] {
+                let games = games.clone().map(|mut state| {
+                    if with_key {
+                        cant_be_blocked(&mut state, hidden);
+                    }
+                    opponent_dresses_down(&mut state);
+                    for game in [&state, &restored(&state)] {
+                        let what = format!("{names:?}, the Key: {with_key}");
+                        let kept = has_keyword(game, hidden, Keywords::CANT_BE_BLOCKED);
+                        assert_eq!(kept, with_key, "{what}");
+                        let expected = if with_key { (false, 2) } else { (true, 0) };
+                        assert_eq!(attack(game, hidden), expected, "{what}");
+                    }
+                    state
+                });
+                if names == HIDDEN {
+                    check_same_view(&games, "under Dress Down");
+                }
+            }
+        }
+    }
+}
+
+/// The same for a face-up creature that Oko makes an Elk, or that meets Dress Down.
+/// The effect still ends with the turn.
+#[test]
+fn issue1506_a_loss_of_abilities_leaves_a_face_up_creature_unblockable() {
+    for player in [P0, P1] {
+        for elk in [true, false] {
+            let mut state = main_phase(player);
+            let angler = put(&mut state, player, "Gurmag Angler", Zone::Battlefield);
+            cant_be_blocked(&mut state, angler);
+            if elk {
+                let oko = entered(&mut state, player, "Oko, Thief of Crowns");
+                activate(&mut state, oko, 1, &[Target::Object(angler)]);
+                settled(&mut state);
+            } else {
+                opponent_dresses_down(&mut state);
+            }
+            for mut game in [state.clone(), restored(&state)] {
+                assert!(has_keyword(&game, angler, Keywords::CANT_BE_BLOCKED));
+                let damage = if elk { 3 } else { 5 };
+                assert_eq!(attack(&game, angler), (false, damage), "Oko: {elk}");
+                pass_until(&mut game, |s| s.active_player != player);
+                assert!(!has_keyword(&game, angler, Keywords::CANT_BE_BLOCKED));
+            }
+        }
+    }
+}
+
+/// First strike from Granger Guildmage is an ability. It is stored in the same way, and
+/// an ability that is older than Dress Down still goes, face up or face down.
+#[test]
+fn issue1506_dress_down_still_takes_a_first_strike_for_the_turn() {
+    for player in [P0, P1] {
+        let (games, hidden) = face_down_games(player, HIDDEN);
+        for mut state in games {
+            let angler = put(&mut state, player, "Gurmag Angler", Zone::Battlefield);
+            for creature in [hidden, angler] {
+                let mage = put(&mut state, player, "Granger Guildmage", Zone::Battlefield);
+                pool(&mut state, player, &[W], 0);
+                activate(&mut state, mage, 1, &[Target::Object(creature)]);
+                settled(&mut state);
+                assert!(has_keyword(&state, creature, Keywords::FIRST_STRIKE));
+            }
+            opponent_dresses_down(&mut state);
+            for game in [&state, &restored(&state)] {
+                for creature in [hidden, angler] {
+                    assert!(!has_keyword(game, creature, Keywords::FIRST_STRIKE));
+                }
+            }
+        }
+    }
+}
+
 /// Lightning Greaves gives a face-down creature shroud. Dress Down takes it if it is
 /// the later one (613.7), from a face-down Forest as from a face-down Brainstorm.
 #[test]

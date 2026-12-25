@@ -9,6 +9,12 @@ const MAN: &str = "Absorbing Man";
 const BOMBARDMENT: &str = "Goblin Bombardment";
 const STANDSTILL: &str = "Standstill";
 const BOLT: &str = "Lightning Bolt";
+const LOAM: &str = "Life from the Loam";
+const HULLBREACHER: &str = "Hullbreacher";
+
+/// How version 1 refuses a game after the sacrifice of a Standstill.
+const NO_DEPARTED_OBJECT: &str =
+    "generation field `departed_generation` under `SacrificeCompleted` pairs with no object";
 
 /// `me` uses the ability of `source`, sacrifices `cost` for it and has
 /// priority again while the damage waits.
@@ -310,6 +316,136 @@ fn issue1733_the_sacrificed_standstill_shows_no_hidden_card() {
         };
         let worlds = [world(&both, false), world(&both, true), world(&one, true)];
         let label = format!("{STANDSTILL}, owner {me:?}");
+        check_worlds(&worlds, &lists, me.opponent(), &label);
+    }
+}
+
+/// Both players pass until the opponent of the caster is asked whether to
+/// dredge `loam` instead of drawing.
+fn until_the_dredge_question(state: &mut GameState, loam: ObjectId) {
+    loop {
+        let decision = advance_until_decision(state);
+        if let Decision::ChooseEffectTargets { legal_targets, .. } = &decision {
+            assert_eq!(*legal_targets, [Target::Object(loam)]);
+            return;
+        }
+        let priority = matches!(decision, Decision::CastSpellOrPass { .. });
+        assert!(priority, "{decision:?}");
+        act(state, Action::Pass).unwrap();
+    }
+}
+
+/// `me` casts Lotus Petal, and `standstill` is sacrificed for that. Gives the
+/// game before the first draw and after one finished draw. At both places the
+/// opponent of `me` may dredge `loam`.
+fn standstill_asks(
+    state: &GameState,
+    me: PlayerId,
+    standstill: ObjectId,
+    loam: ObjectId,
+) -> Vec<Game> {
+    let mut first = state.clone();
+    let petal = in_hand(&first, me, PETAL);
+    announce(&mut first, me, Action::CastSpell(petal), &[], &[]);
+    until_the_dredge_question(&mut first, loam);
+    assert_eq!(first.objects.get(standstill).zone, Zone::Graveyard);
+    let mut second = first.clone();
+    act(&mut second, Action::FinishEffectSelection).unwrap();
+    until_the_dredge_question(&mut second, loam);
+    vec![("before the first draw", first), ("after one draw", second)]
+}
+
+/// Checks a Standstill of either player while its draws ask about dredge. The
+/// loaded game goes on with either answer. With `hullbreacher`, `me` gets a
+/// Treasure for each draw that isn't replaced by dredge.
+fn check_standstill_asks(hullbreacher: bool) {
+    for me in BOTH {
+        for owner in BOTH {
+            let (mut mine, mut theirs) = (vec![PETAL], vec![LOAM]);
+            if owner == me {
+                mine.push(STANDSTILL);
+            } else {
+                theirs.push(STANDSTILL);
+            }
+            if hullbreacher {
+                mine.push(HULLBREACHER);
+            }
+            let (mut state, lists) = deal(me, &mine, &theirs);
+            let drawer = me.opponent();
+            let standstill = in_hand(&state, owner, STANDSTILL);
+            put(&mut state, standstill, Zone::Battlefield);
+            let loam = in_hand(&state, drawer, LOAM);
+            put(&mut state, loam, Zone::Graveyard);
+            if hullbreacher {
+                let hullbreacher = in_hand(&state, me, HULLBREACHER);
+                put(&mut state, hullbreacher, Zone::Battlefield);
+            }
+            for card in state.players[drawer.index()].hand.clone() {
+                put(&mut state, card, Zone::Battlefield);
+            }
+            let games = standstill_asks(&state, me, standstill, loam);
+            let [first, second] = [&games[0].1, &games[1].1].map(|game| {
+                let mine = game.players[me.index()].battlefield.iter();
+                let treasures = mine.filter(|&&id| shown(game, id) == "Treasure Token");
+                (
+                    game.players[drawer.index()].library.len(),
+                    treasures.count(),
+                )
+            });
+            let drawn = usize::from(!hullbreacher);
+            assert_eq!(second, (first.0 - drawn, first.1 + 1 - drawn));
+            let label =
+                format!("Standstill of {owner:?}, {me:?} casts, Hullbreacher: {hullbreacher}");
+            let answers: [&[ObjectId]; 2] = [&[], &[loam]];
+            for picks in answers {
+                check_games(&games, &lists, &label, picks);
+            }
+            for (position, game) in &games {
+                for viewer in BOTH {
+                    let (mode, export) = &EXPORT_MODES[0];
+                    assert_export_refused(
+                        export(&token_input(game, viewer, &lists)),
+                        RefusalCodeV1::R2,
+                        NO_DEPARTED_OBJECT,
+                        &format!("{label}, {position}, {mode}, {viewer:?}"),
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// The trigger of Standstill compares the row in which its draws started with
+/// its source before every answer. Version 1 refuses these games as before.
+#[test]
+fn issue1733_standstill_that_asks_about_dredge_plays_on_in_every_export() {
+    check_standstill_asks(false);
+}
+
+/// As above, while Hullbreacher replaces the draws that dredge doesn't.
+#[test]
+fn issue1733_standstill_with_dredge_and_hullbreacher_plays_on_in_every_export() {
+    check_standstill_asks(true);
+}
+
+/// While its draws ask about dredge, the opponent of its owner doesn't learn
+/// which of two Standstills was sacrificed or how often it had moved.
+#[test]
+fn issue1733_standstill_that_asks_about_dredge_shows_no_hidden_card() {
+    for me in BOTH {
+        let both = [STANDSTILL, STANDSTILL, PETAL];
+        let one = [STANDSTILL, "Forest", PETAL, "Forest", "Forest", STANDSTILL];
+        let lists = deal(me, &both, &[LOAM]).1;
+        let world = |mine: &[&str], redrawn: bool| -> Vec<Game> {
+            let (mut state, _) = deal(me, mine, &[LOAM]);
+            let source = after_a_redraw(&mut state, me, STANDSTILL, redrawn);
+            put(&mut state, source, Zone::Battlefield);
+            let loam = in_hand(&state, me.opponent(), LOAM);
+            put(&mut state, loam, Zone::Graveyard);
+            standstill_asks(&state, me, source, loam)
+        };
+        let worlds = [world(&both, false), world(&both, true), world(&one, true)];
+        let label = format!("{STANDSTILL} asks about dredge, owner {me:?}");
         check_worlds(&worlds, &lists, me.opponent(), &label);
     }
 }

@@ -267,6 +267,81 @@ fn issue1864_a_returned_aura_without_a_host_stays_in_exile() {
     });
 }
 
+/// The opponent's `name` on their `host` goes under a Portable Hole, and they
+/// destroy the Hole. With `host_leaves` the host is gone by then. Returns the
+/// Aura and its host.
+fn aura_returns(
+    actor: PlayerId,
+    reload: bool,
+    [name, host]: [&str; 2],
+    color: Option<ManaColor>,
+    host_leaves: bool,
+) -> (GameState, ObjectId, ObjectId) {
+    let opponent = actor.opponent();
+    let mut state = ready(actor);
+    let host = put(&mut state, opponent, host, Zone::Battlefield);
+    let aura = put(&mut state, opponent, name, Zone::Battlefield);
+    attach(&mut state, aura, host);
+    state.objects.get_mut(aura).v4.chosen_color = color;
+    let (hole, disenchant) = hole_and_disenchant(&mut state, actor);
+    play(&mut state, &[(actor, hole, &[aura])], reload);
+    assert_eq!(zone(&state, aura), Zone::Exile);
+    if host_leaves {
+        let leaves = crate::event::ProposedEvent::zone_change(host, Zone::Graveyard);
+        crate::event::propose_and_commit(&mut state, leaves);
+    }
+    play(&mut state, &[(opponent, disenchant, &[hole])], reload);
+    assert_eq!(zone(&state, hole), Zone::Graveyard);
+    (state, aura, host)
+}
+
+/// The Auras whose owner chooses a color as they enter, and what they enchant.
+const WITH_A_COLOR: [[&str; 2]; 2] = [
+    ["Utopia Sprawl", "Forest"],
+    ["Benevolent Blessing", "Llanowar Elves"],
+];
+
+/// Nobody is asked for the color yet. An Aura that stayed without one would do
+/// nothing for the rest of the game, so it goes to the graveyard as before.
+#[test]
+fn issue1864_a_returned_aura_that_needs_a_color_is_unchanged() {
+    for names in WITH_A_COLOR {
+        each(|actor, reload| {
+            let red = Some(ManaColor::R);
+            let (state, aura, host) = aura_returns(actor, reload, names, red, false);
+            assert_eq!(zone(&state, aura), Zone::Graveyard, "{names:?}");
+            assert_eq!(zone(&state, host), Zone::Battlefield);
+            assert!(state.objects.get(host).attachments.is_empty());
+            check_input(&state);
+        });
+    }
+}
+
+/// With nothing to enchant there is no color to choose either, and the card
+/// stays in exile (303.4g).
+#[test]
+fn issue1864_a_returned_aura_that_needs_a_color_stays_in_exile_without_a_host() {
+    for names in WITH_A_COLOR {
+        each(|actor, reload| {
+            let red = Some(ManaColor::R);
+            let (state, aura, _) = aura_returns(actor, reload, names, red, true);
+            assert_stays_in_exile(&state, aura);
+        });
+    }
+}
+
+/// Auras that ask for nothing come back attached, on a land too.
+#[test]
+fn issue1864_a_returned_aura_without_a_choice_comes_back_attached() {
+    for names in [["Rancor", "Llanowar Elves"], ["Wild Growth", "Forest"]] {
+        each(|actor, reload| {
+            let (state, aura, host) = aura_returns(actor, reload, names, None, false);
+            assert_attached(&state, aura, host);
+            check_input(&state);
+        });
+    }
+}
+
 /// Two creatures leave a choice that this part doesn't ask yet, so the
 /// result stays as it was.
 #[test]
