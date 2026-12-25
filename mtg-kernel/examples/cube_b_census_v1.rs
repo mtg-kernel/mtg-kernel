@@ -11,6 +11,7 @@
 //!   anywhere in the file, refuses the whole file.
 //! - `dealt-v2`: an explicitly pinned by-name pair schedule. Require both
 //!   `--schedule-sha256` and `--dealer-sha256` from independent admission.
+//!   Its games open like the trainer's: no opening card counts as drawn.
 //!   A worker failure stops this mode without a replacement game or output.
 //!   Its engineering records give no baseline credit.
 //!

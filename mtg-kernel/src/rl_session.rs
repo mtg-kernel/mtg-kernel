@@ -6348,17 +6348,21 @@ impl CubeDealtResetV2 {
     fn observe(
         state: &crate::state::GameState,
         opening_work_bound: bool,
+        london_handoff: bool,
     ) -> Result<Self, RlSessionError> {
         match (
             opening_work_bound,
             state.hand_knowledge_by_name_v2,
             state.hand_departures_by_name_v1,
+            state.london_handoff_v1,
         ) {
-            (true, false, false) => Ok(Self::OpeningWorkBound),
-            (false, true, false) => Ok(Self::ConfirmedByNameV2),
+            (true, false, false, false) => Ok(Self::OpeningWorkBound),
+            (false, true, false, handoff) if handoff == london_handoff => {
+                Ok(Self::ConfirmedByNameV2)
+            }
             _ => Err(session_error(
                 RlSessionErrorCode::StaleEnvironmentBinding,
-                "Cube dealt hand rules disagree with the reset state",
+                "Cube dealt hand rules or opening disagree with the reset state",
             )),
         }
     }
@@ -7352,12 +7356,13 @@ impl RlEpisodeSessionV1 {
         // completed initial advance can return evidence to the caller.
         #[cfg(feature = "eternal-fixtures")]
         if cube_dealt.is_some() {
-            CubeDealtResetV2::observe(&session.state, opening_work_bound)?;
+            CubeDealtResetV2::observe(&session.state, opening_work_bound, london_handoff)?;
         }
         session.advance_to_decision_or_terminal_profiled(None);
         #[cfg(feature = "eternal-fixtures")]
         if let Some(evidence) = cube_dealt {
-            *evidence = CubeDealtResetV2::observe(&session.state, opening_work_bound)?;
+            *evidence =
+                CubeDealtResetV2::observe(&session.state, opening_work_bound, london_handoff)?;
         }
         Ok(session)
     }
@@ -14704,15 +14709,20 @@ mod tests {
     fn issue1342_dealt_reset_rejects_missing_or_contradictory_hand_rules() {
         let deck = [card_id_by_name("Island").unwrap(); 40];
         let mut state = crate::rl::build_deck_pair_state(42, &deck, &deck).unwrap();
-        assert!(CubeDealtResetV2::observe(&state, false).is_err());
+        let observe = CubeDealtResetV2::observe;
+        assert!(observe(&state, false, false).is_err());
         state.enable_hand_knowledge_by_name_v2();
-        assert_eq!(
-            CubeDealtResetV2::observe(&state, false).unwrap(),
-            CubeDealtResetV2::ConfirmedByNameV2
-        );
-        assert!(CubeDealtResetV2::observe(&state, true).is_err());
+        let confirmed = CubeDealtResetV2::ConfirmedByNameV2;
+        assert_eq!(observe(&state, false, false).unwrap(), confirmed);
+        assert!(observe(&state, true, false).is_err());
+        // The opening that the caller asked for has to be there too.
+        assert!(observe(&state, false, true).is_err());
+        state.london_handoff_v1 = true;
+        assert_eq!(observe(&state, false, true).unwrap(), confirmed);
+        assert!(observe(&state, false, false).is_err());
+        state.london_handoff_v1 = false;
         state.enable_hand_departures_by_name_v1();
-        assert!(CubeDealtResetV2::observe(&state, false).is_err());
+        assert!(observe(&state, false, false).is_err());
     }
 
     #[test]

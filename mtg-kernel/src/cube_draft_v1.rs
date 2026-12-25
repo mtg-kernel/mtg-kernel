@@ -20,6 +20,7 @@ use crate::card_def::{card_id_by_name, CardDef, Subtype, CARD_DEFS};
 use crate::effect::{EffectOp, LibraryCardFilter};
 use crate::limited_session_v1::{
     CustomCardCountV1, CustomDeckV1, LimitedJsonlServerV1, LimitedReplyBodyV1, LimitedRequestV1,
+    LIMITED_LONDON_HANDOFF_SCHEMA_V1,
 };
 use crate::mana::{ManaColor, Pip};
 pub(crate) use crate::rl_session::CubeDealtResetV2;
@@ -1387,7 +1388,8 @@ pub fn play_seeded_game_tallied(
 }
 
 /// The strict dealt census uses the usual JSONL game and seed streams.
-/// This entry point requests by-name hand knowledge. The third result
+/// This entry point requests by-name hand knowledge, and schema 7 so that a
+/// game opens like the trainer's session. The third result
 /// describes this attempt's actual reset, independently of how play ended.
 pub(crate) fn play_strict_dealt_game_tallied_v2(
     decks: [&Deck; 2],
@@ -1418,6 +1420,7 @@ pub(crate) fn drive_uniform_attempt_with_options(
         episode,
         env_seed,
         action_seed,
+        schema: SESSION_SCHEMA_VERSION,
     };
     drive_uniform_attempt(&setup, caps, typed, sample_pilot_path, None)
 }
@@ -1444,6 +1447,7 @@ pub(crate) fn drive_by_name_attempt_v2(
         episode: spec.episode,
         env_seed: spec.env_seed,
         action_seed: spec.action_seed,
+        schema: SESSION_SCHEMA_VERSION,
     };
     let mut reset = CubeDealtResetV2::Unconfirmed;
     let driven = drive_uniform_attempt(&setup, caps, typed, sample_pilot_path, Some(&mut reset));
@@ -1506,6 +1510,12 @@ fn play_seated_game_with_reset(
         episode: game as u64,
         env_seed,
         action_seed,
+        // Only the strict dealt census asks for its reset here.
+        schema: if cube_dealt.is_some() {
+            LIMITED_LONDON_HANDOFF_SCHEMA_V1
+        } else {
+            SESSION_SCHEMA_VERSION
+        },
     };
     let (decisions, end, tally) = drive_uniform_attempt(&setup, caps, typed, false, cube_dealt);
     (
@@ -1552,6 +1562,8 @@ struct GameSetup<'a> {
     episode: u64,
     env_seed: u64,
     action_seed: u64,
+    /// The session's schema. It is 7 for the strict dealt census, else 5.
+    schema: u32,
 }
 
 fn text(value: &Value) -> String {
@@ -1601,7 +1613,7 @@ pub fn game_decision_counter() -> Arc<AtomicU64> {
 }
 
 fn reset_request(setup: &GameSetup<'_>, caps: &GameCaps) -> String {
-    let mut request = json!({"schema_version": SESSION_SCHEMA_VERSION, "request_type": "reset",
+    let mut request = json!({"schema_version": setup.schema, "request_type": "reset",
         "request_id": "reset",
         "decks": [setup.decks[0].to_session_json(), setup.decks[1].to_session_json()],
         "episode_id": setup.episode, "env_seed": setup.env_seed,
@@ -1613,8 +1625,10 @@ fn reset_request(setup: &GameSetup<'_>, caps: &GameCaps) -> String {
     request.to_string()
 }
 
-fn uniform_server(cube_dealt: bool) -> LimitedJsonlServerV1 {
-    if cube_dealt {
+fn uniform_server(setup: &GameSetup<'_>, cube_dealt: bool) -> LimitedJsonlServerV1 {
+    if cube_dealt && setup.schema == LIMITED_LONDON_HANDOFF_SCHEMA_V1 {
+        LimitedJsonlServerV1::new_for_dealt_census_v3()
+    } else if cube_dealt {
         LimitedJsonlServerV1::new_for_cube_dealt_v2()
     } else {
         LimitedJsonlServerV1::new_with_public_shroud_v1()
@@ -1631,7 +1645,7 @@ fn drive_game(
     let observed = game_decision_counter();
     observed.store(0, Ordering::Relaxed);
     let mut rng = SplitMix64::seed(setup.action_seed);
-    let mut server = uniform_server(cube_dealt.is_some());
+    let mut server = uniform_server(setup, cube_dealt.is_some());
     let mut request = reset_request(setup, caps);
     loop {
         let raw = server.handle_line(&request);
@@ -1721,7 +1735,7 @@ fn drive_game(
         }
         tally.record_action(action);
         let step = *decisions;
-        request = json!({"schema_version": SESSION_SCHEMA_VERSION, "request_type": "step",
+        request = json!({"schema_version": setup.schema, "request_type": "step",
             "request_id": format!("step-{step}"),
             "episode_id": decision["episode_id"], "expected_step": decision["step"],
             "selected_index": action["selected_index"],
@@ -1827,9 +1841,9 @@ fn drive_game_typed(
     let observed = game_decision_counter();
     observed.store(0, Ordering::Relaxed);
     let mut rng = SplitMix64::seed(setup.action_seed);
-    let mut server = uniform_server(cube_dealt.is_some());
+    let mut server = uniform_server(setup, cube_dealt.is_some());
     let mut request = LimitedRequestV1::Reset {
-        schema_version: SESSION_SCHEMA_VERSION,
+        schema_version: setup.schema,
         request_id: "reset".to_owned(),
         decks: setup.decks.map(|deck| CustomDeckV1 {
             cards: deck
@@ -1908,7 +1922,7 @@ fn drive_game_typed(
         }
         tally.record_source(chosen_source);
         request = LimitedRequestV1::Step {
-            schema_version: SESSION_SCHEMA_VERSION,
+            schema_version: setup.schema,
             request_id: format!("step-{decisions}"),
             episode_id: decision.episode_id,
             expected_step: decision.step,
@@ -2074,6 +2088,7 @@ mod tests {
             episode: 7,
             env_seed: 42,
             action_seed: 18,
+            schema: SESSION_SCHEMA_VERSION,
         };
         let caps = GameCaps {
             max_decisions: 0,
@@ -2081,7 +2096,7 @@ mod tests {
         };
         let request = reset_request(&setup, &caps);
         let mut ordinary = LimitedJsonlServerV1::new_with_public_shroud_v1();
-        let mut default_driver = uniform_server(false);
+        let mut default_driver = uniform_server(&setup, false);
         assert_eq!(
             default_driver.handle_line(&request),
             ordinary.handle_line(&request)
@@ -2160,6 +2175,7 @@ mod tests {
             episode: 2,
             env_seed: 42,
             action_seed: 0,
+            schema: SESSION_SCHEMA_VERSION,
         };
         let legacy = concat!(
             r#"{"decks":[{"cards":[{"count":40,"name":"Forest"}]},"#,

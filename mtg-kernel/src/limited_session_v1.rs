@@ -518,6 +518,17 @@ impl LimitedJsonlServerV1 {
         }
     }
 
+    /// The by-name dealt census: schema 7, so a game opens and lists its rows
+    /// like the trainer's session. It confirms its reset like the mode above,
+    /// which client matches and pilots keep.
+    #[cfg(feature = "eternal-fixtures")]
+    pub(crate) fn new_for_dealt_census_v3() -> Self {
+        Self {
+            cube_dealt_reset: Some(CubeDealtResetV2::Unconfirmed),
+            ..Self::new_with_london_handoff_v1()
+        }
+    }
+
     #[cfg(feature = "eternal-fixtures")]
     pub(crate) fn cube_dealt_reset_v2(&self) -> CubeDealtResetV2 {
         self.cube_dealt_reset.unwrap_or_default()

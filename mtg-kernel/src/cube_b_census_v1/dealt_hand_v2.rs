@@ -15,9 +15,13 @@ use std::io::{BufWriter, Write};
 const DEALER: &str = "cube_deal_schedule/v1";
 const STAMPED: &str = "cube_deal_schedule/v2";
 const PROFILE: &str = "cube-hand/v2";
-const ROW: &str = "cube_b_census_game/v2";
+const ROW: &str = "cube_b_census_game/v3";
 pub const MODE: &str = "dealt-v2";
-pub const RUN: &str = "cube_b_census_run/v2";
+pub const RUN: &str = "cube_b_census_run/v3";
+/// How each game opens: hands and mulligans come before turn one, so that no
+/// opening card counts as drawn in it. The v2 names are older records without
+/// this field, and there the opening cards did count.
+pub const OPENING: &str = "london-handoff/v1";
 
 // Order follows deal.py's standalone file, including its nested maps.
 // Re-encoding both projections also rejects positional forms that serde's
@@ -359,6 +363,7 @@ impl Census {
     pub fn binding(&self) -> Value {
         json!({
             "cube_hand_profile": PROFILE, "hand_knowledge_by_name_v2": true,
+            "opening": OPENING,
             "schedule_sha256": self.schedule, "dealer_sha256": self.dealer,
             "caps": self.caps, "qualification": false,
         })

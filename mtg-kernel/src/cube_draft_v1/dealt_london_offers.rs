@@ -1,7 +1,12 @@
-//! Characterize the shipped schema 5 opening through the third accepted action only.
+//! A Miracle card as the first card of an opening hand tells both openings
+//! apart. The census plays schema 7 like the trainer: no opening card counts
+//! as drawn in turn one, so nothing is offered. Client matches and pilots stay
+//! at schema 5, which offers the card in the first upkeep. Every game here
+//! stops after its third accepted action.
 
 use super::*;
-use crate::limited_session_v1::{LimitedReplyV1, LIMITED_LONDON_HANDOFF_SCHEMA_V1};
+use crate::cube_seat_v1::AttemptSpec;
+use crate::limited_session_v1::LimitedReplyV1;
 use crate::rl::{
     make_legal_action_v5, shuffled, ActionSemanticV1 as Action,
     PlayerSeatV1::{self, P0, P1},
@@ -61,26 +66,12 @@ fn menu<const N: usize>(d: &RlSessionDecisionV1, actor: PlayerSeatV1, actions: [
     }
 }
 
-fn raw_prefix(
-    setup: &GameSetup<'_>,
-    owner: usize,
-    slot: usize,
-    third: usize,
-    handoff: bool,
-) -> Option<u16> {
-    let mut reset = reset_request(setup, &CAPS);
-    let (mut server, schema) = if handoff {
-        // The ordinary opt-in control has no strict-dealt reset receipt.
-        let mut request: Value = serde_json::from_str(&reset).unwrap();
-        request["schema_version"] = json!(LIMITED_LONDON_HANDOFF_SCHEMA_V1);
-        reset = request.to_string();
-        (
-            LimitedJsonlServerV1::new_with_london_handoff_v1(),
-            LIMITED_LONDON_HANDOFF_SCHEMA_V1,
-        )
-    } else {
-        (uniform_server(true), SESSION_SCHEMA_VERSION)
-    };
+/// Plays the three actions on the driver's own server for `setup`, and
+/// returns the source card of the third one. Only schema 5 offers the card.
+fn raw_prefix(setup: &GameSetup<'_>, owner: usize, slot: usize, third: usize) -> Option<u16> {
+    let schema = setup.schema;
+    let handoff = schema == LIMITED_LONDON_HANDOFF_SCHEMA_V1;
+    let mut server = uniform_server(setup, true);
     let mut receive = |wire: &str, id: &str, step: u64| {
         let reply: LimitedReplyV1 = serde_json::from_str(&server.handle_line(wire)).unwrap();
         let d = match reply.body {
@@ -92,7 +83,9 @@ fn raw_prefix(
         assert_eq!(reply.mulligan_rules.as_deref(), Some("london_v1"));
         assert_eq!(reply.observation_rules.as_deref(), Some("public_shroud_v1"));
         assert_eq!(reply.priority_mode.as_deref(), Some("engine_windows_v1"));
-        let receipt = if step == 0 && !handoff {
+        let rows = handoff.then_some("canonical_v1");
+        assert_eq!(reply.effect_rows.as_deref(), rows);
+        let receipt = if step == 0 {
             CubeDealtResetV2::ConfirmedByNameV2
         } else {
             CubeDealtResetV2::Unconfirmed
@@ -110,7 +103,7 @@ fn raw_prefix(
         assert_eq!(counts, [draws; 2]);
         d
     };
-    let d0 = receive(&reset, "reset", 0);
+    let d0 = receive(&reset_request(setup, &CAPS), "reset", 0);
     let mut rng = SplitMix64::seed(setup.action_seed);
     let mut choose = |d: &RlSessionDecisionV1, expected: usize| {
         let index = uniform_index(&mut rng, d.legal_actions.len());
@@ -176,19 +169,48 @@ fn raw_prefix(
     chosen
 }
 
+/// Client matches and pilots, by both transports: the offer of schema 5.
+fn check_other_drives(setup: &GameSetup<'_>, owner: usize, slot: usize, third: usize) {
+    let source = raw_prefix(setup, owner, slot, third);
+    assert_eq!(source.is_some(), slot == 0);
+    let spec = AttemptSpec {
+        decks: setup.decks,
+        seats: setup.seats,
+        episode: setup.episode,
+        env_seed: setup.env_seed,
+        action_seed: setup.action_seed,
+    };
+    for typed in [false, true] {
+        let (outcome, receipt) = drive_by_name_attempt_v2(&spec, &CAPS, typed, false);
+        assert_eq!(receipt, CubeDealtResetV2::ConfirmedByNameV2);
+        assert_eq!(outcome.end, GameEnd::DecisionCap, "typed {typed}");
+        assert_eq!(outcome.decisions, 3);
+        assert_eq!(outcome.first_player_seat, Some(0));
+        let last = if slot == 0 { owner } else { 0 };
+        assert_eq!(outcome.last_acting_seat, Some(last));
+        assert_eq!(outcome.last_action_source, source);
+    }
+}
+
 fn check_owner(owner: usize) {
     assert_eq!(SESSION_SCHEMA_VERSION, 5);
     assert_eq!(LIMITED_LONDON_HANDOFF_SCHEMA_V1, 7);
     let decks = fixture(owner);
     for (slot, third) in [(0, 0), (0, 1), (1, 0)] {
         let seed = fixture_seed(&decks, owner, slot, third);
-        let setup = GameSetup {
+        let mut setup = GameSetup {
             decks: decks.each_ref(),
             seats: [0, 1],
             episode: EPISODE as u64,
             env_seed: derive_seed(seed, SeedStream::GameEnv, 0),
             action_seed: derive_seed(seed, SeedStream::GameActions, 0),
+            schema: SESSION_SCHEMA_VERSION,
         };
+        check_other_drives(&setup, owner, slot, third);
+
+        // The same deal and picks in the census: the starter just passes.
+        setup.schema = LIMITED_LONDON_HANDOFF_SCHEMA_V1;
+        assert_eq!(raw_prefix(&setup, owner, slot, 0), None);
         let (record, tally, receipt) =
             play_strict_dealt_game_tallied_v2(setup.decks, seed, EPISODE, &CAPS);
         assert_eq!(record.end, GameEnd::DecisionCap, "seed {seed}");
@@ -202,15 +224,10 @@ fn check_owner(owner: usize) {
         assert_eq!(tally.last_step, Some(3));
         assert_eq!(tally.last_physical_decision_id, Some(3));
         assert_eq!((tally.policy_steps, tally.physical_decisions), (None, None));
-        let last = if slot == 0 { owner } else { 0 };
-        let source = raw_prefix(&setup, owner, slot, third, false);
-        assert_eq!(tally.last_acting_seat, Some(last));
-        assert_eq!(tally.last_action_source, source);
-        assert_eq!(tally.recent_action_source(), source);
-        assert_eq!(tally.max_stack, u32::from(third == 1));
-        if third == 1 {
-            assert_eq!(raw_prefix(&setup, owner, slot, 0, true), None);
-        }
+        assert_eq!(tally.last_acting_seat, Some(0));
+        assert_eq!(tally.last_action_source, None);
+        assert_eq!(tally.recent_action_source(), None);
+        assert_eq!(tally.max_stack, 0);
     }
 }
 

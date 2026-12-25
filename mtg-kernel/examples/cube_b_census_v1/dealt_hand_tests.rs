@@ -107,6 +107,11 @@ fn issue1342_dealt_v2_rechecks_both_pins_before_initial_and_later_workers() {
         supervisor.record["admission"]["cube_hand_profile"],
         "cube-hand/v2"
     );
+    assert_eq!(supervisor.record["schema"], "cube_b_census_run/v3");
+    assert_eq!(
+        supervisor.record["admission"]["opening"],
+        "london-handoff/v1"
+    );
     assert_eq!(supervisor.record["schedule"]["episodes"], 4);
     assert_eq!(supervisor.record["qualification"], false);
     for index in 0..2 {
@@ -313,6 +318,8 @@ fn issue1342_dealt_v2_checks_the_played_rows_before_publication() {
         assert_eq!(fs::read_to_string(&p.out).unwrap(), raw);
         census.verify_played(p.start, raw.trim_end()).unwrap();
         let game: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(game["schema"], "cube_b_census_game/v3");
+        assert_eq!(game["admission"]["opening"], "london-handoff/v1");
         assert_eq!(game["reset_status"], "applied");
         assert_eq!(game["driver_decisions"], 2);
         assert_eq!(game["learner_seat"], p.start);
@@ -362,7 +369,16 @@ fn issue1342_dealt_v2_checks_the_played_rows_before_publication() {
         second.trim_end().to_owned(),
         second.repeat(2),
     ];
+    // The older rows had no opening. They and another opening are refused.
+    let mut unnamed = census.binding();
+    let named = unnamed.as_object_mut().unwrap().remove("opening");
+    assert_eq!(named, Some(json!("london-handoff/v1")));
+    let mut renamed = census.binding();
+    renamed["opening"] = json!("keep-seven/v1");
     for (key, other) in [
+        ("schema", json!("cube_b_census_game/v2")),
+        ("admission", unnamed),
+        ("admission", renamed),
         ("admission", json!({})),
         ("worker_verified", json!(1)),
         ("reset_status", json!("unknown")),

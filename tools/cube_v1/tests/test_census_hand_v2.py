@@ -99,15 +99,16 @@ class DealtHandTests(unittest.TestCase):
 
     def test_historical_summary_refuses_new_game_rows(self):
         # Both historical summaries consume b_census_summary.read_lines.
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / "part.jsonl"
-            old = {"schema": "cube_b_census_game/v1", "index": 0}
-            new = {"schema": "cube_b_census_game/v2", "index": 1}
-            path.write_text(json.dumps(old) + "\n" + json.dumps(new) + "\n", encoding="utf-8")
-            rows = b_census_summary.read_lines([path])
-            self.assertEqual(next(rows), old)
-            with self.assertRaisesRegex(ValueError, "cube_b_census_game/v2"):
-                next(rows)
+        for schema in ("cube_b_census_game/v2", "cube_b_census_game/v3"):
+            with self.subTest(schema), tempfile.TemporaryDirectory() as directory:
+                path = Path(directory) / "part.jsonl"
+                old = {"schema": "cube_b_census_game/v1", "index": 0}
+                new = {"schema": schema, "index": 1}
+                path.write_text(json.dumps(old) + "\n" + json.dumps(new) + "\n", encoding="utf-8")
+                rows = b_census_summary.read_lines([path])
+                self.assertEqual(next(rows), old)
+                with self.assertRaisesRegex(ValueError, schema):
+                    next(rows)
 
 
 if __name__ == "__main__":

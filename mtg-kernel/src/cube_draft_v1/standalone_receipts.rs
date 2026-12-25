@@ -52,6 +52,7 @@ impl Explicit<'_> {
             episode: spec.episode,
             env_seed: spec.env_seed,
             action_seed: spec.action_seed,
+            schema: SESSION_SCHEMA_VERSION,
         };
         let mut reset = CubeDealtResetV2::Unconfirmed;
         let (decisions, end, tally) =
@@ -234,13 +235,7 @@ fn issue1342_standalone_opening_records_do_not_identify_the_reset() {
 fn issue1342_standalone_short_second_deck_never_confirms() {
     let mut decks = basics();
     decks[1].entries[0].count = 39;
-    let setup = GameSetup {
-        decks: decks.each_ref(),
-        seats: [2, 6],
-        episode: 47,
-        env_seed: derive_seed(SEED, SeedStream::GameEnv, 0),
-        action_seed: derive_seed(SEED, SeedStream::GameActions, 0),
-    };
+    let setup = opening(&decks);
     for typed in [false, true] {
         let mut reset = CubeDealtResetV2::Unconfirmed;
         let (decisions, end, tally) =
@@ -277,6 +272,7 @@ fn opening(decks: &[Deck; 2]) -> GameSetup<'_> {
         episode: 47,
         env_seed: derive_seed(SEED, SeedStream::GameEnv, 0),
         action_seed: derive_seed(SEED, SeedStream::GameActions, 0),
+        schema: SESSION_SCHEMA_VERSION,
     }
 }
 
@@ -334,15 +330,17 @@ fn issue1342_by_name_attempts_confirm_and_match_legacy_play() {
 
 #[test]
 fn issue1342_only_the_by_name_server_confirms_a_reset() {
-    let line = reset_request(&opening(&basics()), &CAPS.game_caps());
+    let decks = basics();
+    let setup = opening(&decks);
+    let line = reset_request(&setup, &CAPS.game_caps());
     let request: LimitedRequestV1 = serde_json::from_str(&line).unwrap();
     for (by_name, expected) in [
         (false, ByNameReset::Unconfirmed),
         (true, ByNameReset::ConfirmedByNameV2),
     ] {
-        let mut jsonl = uniform_server(by_name);
+        let mut jsonl = uniform_server(&setup, by_name);
         jsonl.handle_line(&line);
-        let mut typed = uniform_server(by_name);
+        let mut typed = uniform_server(&setup, by_name);
         typed.handle_request(&request);
         for server in [jsonl, typed] {
             assert_eq!(ByNameReset::from(server.cube_dealt_reset_v2()), expected);

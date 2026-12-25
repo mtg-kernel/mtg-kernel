@@ -187,8 +187,9 @@ fn play_opening(schema: u32) {
     for starter in [PlayerId::P0, PlayerId::P1] {
         let mut server = fixture_server(PROFILE).unwrap();
         assert_eq!(server.schema_version(), 5);
-        // Only schema 5 has a production Cube-dealt constructor. The second
-        // pass adds canonical effect rows in this private fixture only.
+        // Client matches and pilots play schema 5, and the by-name census
+        // plays schema 7. The second pass here adds canonical effect rows to
+        // schema 5, in this private fixture only.
         if schema == CANONICAL {
             server.canonical_effect_rows = true;
         }
