@@ -1595,6 +1595,80 @@ fn issue1716_flat_v9_reads_a_manifested_aura_card_the_same_after_every_load() {
     }
 }
 
+/// A question, its menu, and the digest of FlatV9's input for it.
+type AskedV1 = (
+    crate::rl_session::FastActorDecisionV1,
+    Vec<ActionSemanticV1>,
+    String,
+);
+
+/// The play of `manifest_attacker_v1` while `card` is face down, saved and loaded
+/// at every decision: what the loaded games ask the actor, and what they ask the
+/// opponent, who looked at the card.
+fn loaded_manifest_views_v1(actor: PlayerId, card: &str) -> [Vec<AskedV1>; 2] {
+    let played = manifest_attacker_v1(actor, card);
+    let (mut state, manifested) = manifested_state_v1(actor, card);
+    put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
+    let label = manifest_label_v1("cr-r3-manifest-twins", card, actor);
+    let mut run = RunV1::cube(label, actor, state);
+    let [mut actors, mut opponents] = [Vec::new(), Vec::new()];
+    for visit in &played.visits {
+        assert_eq!(run.visit(), OutcomeV1::Encodes, "{}", run.text());
+        let now = run.visits.last().unwrap();
+        let bytes = serde_json::to_vec(run.state()).unwrap();
+        let saved: GameState = serde_json::from_slice(&bytes).unwrap();
+        let hidden = saved.objects.get(manifested);
+        if hidden.zone != Zone::Battlefield || hidden.v4.face_down_v1.is_none() {
+            break;
+        }
+        // Each save has its own hidden card.
+        assert_eq!(
+            Some(hidden.card_def),
+            crate::card_def::card_id_by_name(card)
+        );
+        let loaded = rebuilt_at_v1(&run.session, saved, &[], &now.substeps).unwrap();
+        let asked = (
+            decision_v1(&loaded),
+            loaded.diagnostic_current_action_semantics().unwrap(),
+            imported_digest_v1(&loaded).unwrap(),
+        );
+        if now.seat == "actor" {
+            actors.push(asked);
+        } else {
+            opponents.push(asked);
+        }
+        if let Some(answer) = visit.answer {
+            run.answer(usize::try_from(answer).unwrap());
+        }
+    }
+    [actors, opponents]
+}
+
+/// #1716: two games that differ only in the face-down card, an Aura card or a Forest,
+/// both saved and loaded at every decision. The loaded games ask the player who never
+/// saw the card the same questions, with the same menus and the same input for FlatV9.
+#[test]
+fn issue1716_flat_v9_reads_loaded_games_with_different_face_down_cards_the_same() {
+    for actor in SEATS {
+        let forest = loaded_manifest_views_v1(actor, "Forest");
+        assert!(
+            forest[0].iter().any(|(_, menu, _)| menu
+                .iter()
+                .any(|row| matches!(row, ActionSemanticV1::ChooseBlockerInclusion { .. }))),
+            "{actor:?} is asked to block the face-down card"
+        );
+        for card in ["Swift Reconfiguration", "Animate Dead"] {
+            let aura = loaded_manifest_views_v1(actor, card);
+            assert_eq!(aura[0].len(), forest[0].len(), "{card}, {actor:?}");
+            for (at, (aura, forest)) in aura[0].iter().zip(&forest[0]).enumerate() {
+                assert_eq!(aura, forest, "{card}, {actor:?}, decision {at}");
+            }
+            // The opponent looked at the card, so their input may tell the two apart.
+            assert_ne!(aura[1], forest[1], "{card}, {actor:?}");
+        }
+    }
+}
+
 /// Round-5 delta review, finding 1, where B21 runs: the defender holds two
 /// Myr Enforcers against the manifested attacker, so its blocker inclusion
 /// is a two-candidate scan only the non-looker's FlatV9 admits; it includes
