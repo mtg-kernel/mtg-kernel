@@ -562,6 +562,9 @@ pub(super) enum Next {
     Payment,
     Retarget,
     Target,
+    /// Casts Troublemaker Ouphe, pays for bargain with the one token, and
+    /// passes until the stack is empty (Standard and Eternal builds).
+    BargainToken,
     Settle,
     Turns(u32),
     KeepTargets,
@@ -571,7 +574,9 @@ pub(super) enum Next {
     PassTurn,
     Aim(&'static str, PlayerId),
     Room,
-    Ward { pay: bool },
+    Ward {
+        pay: bool,
+    },
 }
 
 /// Counts the turns of both players. `turn` counts rounds.
@@ -724,6 +729,55 @@ fn play(session: &mut FastActorSessionV1, next: Next, at: &str) {
                 [Target::Player(PlayerId::P1)],
                 "{at}"
             );
+        }
+        Next::BargainToken => {
+            let state = session.game_state();
+            let me = state.priority_player;
+            let ouphe = card_id_by_name("Troublemaker Ouphe").unwrap();
+            let ouphe = hand_card(state, me, ouphe);
+            let battlefield = &state.players[me.index()].battlefield;
+            let token = *battlefield
+                .iter()
+                .find(|&&id| state.objects.get(id).v4.is_token)
+                .unwrap();
+            answer(
+                session,
+                |a| matches!(a, Semantic::CastSpell { source, .. } if source.arena_id == ouphe.0),
+                at,
+            );
+            answer(
+                session,
+                |a| {
+                    matches!(
+                        a,
+                        Semantic::ChooseEffectOption {
+                            option_index: 1,
+                            ..
+                        }
+                    )
+                },
+                at,
+            );
+            // Nothing else can pay, so the session may choose the token itself.
+            let paid = |session: &FastActorSessionV1| {
+                let row = session.game_state().stack.last().unwrap();
+                assert_eq!(row.source, ouphe, "{at}");
+                row.v4.paid_cost_refs.first().map(|paid| paid.object)
+            };
+            if paid(session).is_none() {
+                answer(
+                    session,
+                    |a| {
+                        matches!(a, Semantic::ChooseCostTarget { candidate, .. }
+                            if candidate.arena_id == token.0)
+                    },
+                    at,
+                );
+            }
+            assert_eq!(paid(session), Some(token), "{at}");
+            play(session, Next::Settle, at);
+            let state = session.game_state();
+            assert_eq!(state.objects.get(ouphe).zone, Zone::Battlefield, "{at}");
         }
         Next::Through(card) => {
             if let Some(name) = card {
@@ -1169,9 +1223,13 @@ fn issue1646_a_token_land_paid_for_bargain_exports_and_resumes() {
         propose_and_commit(&mut state, entry);
         let token = crate::standard_cards_v1::create_token_copy(&mut state, foundry, me).unwrap();
         float(&mut state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+        // The opponent keeps a response, so that their passes aren't forced.
+        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
         advance_until_decision(&mut state);
         // The menu lists what can pay, so the token must still be known here.
+        // The imported game casts the Ouphe from its own menu and pays too.
         check(&state, &lists, "the token waits", Next::Priority);
+        check(&state, &lists, "the token pays", Next::BargainToken);
         let ouphe = hand_card(&state, me, id("Troublemaker Ouphe"));
         act(&mut state, Action::CastSpell(ouphe)).unwrap();
         loop {
@@ -1188,8 +1246,6 @@ fn issue1646_a_token_land_paid_for_bargain_exports_and_resumes() {
         }
         assert!(!state.players[me.index()].graveyard.contains(&token));
         assert_eq!(state.stack[0].v4.paid_cost_refs[0].object, token);
-        // The opponent keeps a response, so that their pass isn't forced.
-        float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
         act(&mut state, Action::Pass).unwrap();
         advance_until_decision(&mut state);
         assert_eq!(state.priority_player, me.opponent());
