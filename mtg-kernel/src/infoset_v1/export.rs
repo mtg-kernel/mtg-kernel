@@ -3747,6 +3747,9 @@ fn export_versioned(
                 _ => None,
             };
             if let Some((e, &shared)) = shared {
+                if departures.moves.contains(&(e, o)) {
+                    lost.insert((e, o));
+                }
                 let stand_in = &records.stand_ins[shared];
                 let id = *shared_ids[shared].get_or_insert_with(|| {
                     let owner = state.objects.get(o).owner;
