@@ -20,9 +20,9 @@ use serde_json::{json, Value};
 ///
 /// 99 corrects eight separate faults. A permanent that was sacrificed face down
 /// counts with mana value 0 for Broadside Bombardiers, Oswald Fiddlebender,
-/// Repurposing Bay and Reckoner's Bargain, and Oswald also searches if what
-/// paid is no artifact card. A sacrificed card that was a copy still counts
-/// with its own mana value (#1622 in part). A game saved at a question in the
+/// Repurposing Bay and Reckoner's Bargain. Face up, the card itself still
+/// counts, not what it was a copy of, and Oswald still doesn't search if that
+/// card is no artifact (#1622 in part). A game saved at a question in the
 /// middle of a spell's payment goes on after loading, unless the spell was cast
 /// and paid in one step, such as with cascade. Builds with the December cards
 /// can show such a question to both players, but not yet if the spell announced

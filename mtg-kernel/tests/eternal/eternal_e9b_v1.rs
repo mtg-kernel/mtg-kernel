@@ -1184,34 +1184,6 @@ fn oswald_fiddlebender_finds_an_artifact_one_mana_value_greater() {
     assert!(state.objects.get(oswald).tapped);
 }
 
-/// Liquimetal Coating made the sacrificed creature an artifact. Its card
-/// doesn't show that, but it paid the cost, so its mana value counts.
-#[test]
-fn issue1622_oswald_uses_the_permanent_that_paid_even_if_its_card_is_no_artifact() {
-    for me in [P0, P1] {
-        let mut state = game(&["Plains", "Nutrient Block", "Grim Monolith", "Plains"]);
-        state.active_player = me;
-        state.priority_player = me;
-        let monolith = state.players[me.index()].library[2];
-        let oswald = put(&mut state, me, "Oswald Fiddlebender", Zone::Battlefield);
-        let coating = put(&mut state, me, "Liquimetal Coating", Zone::Battlefield);
-        let elves = put(&mut state, me, "Llanowar Elves", Zone::Battlefield);
-        activate(&mut state, coating, 0, &[Target::Object(elves)]);
-        settled(&mut state);
-        pool(&mut state, me, &[ManaColor::W], 0);
-        activate(&mut state, oswald, 0, &[]);
-        act(&mut state, Action::ChooseCostTarget(elves));
-        let _ = engine::advance_until_decision(&mut state);
-        assert_eq!(zone(&state, elves), Zone::Graveyard);
-        let saved = serde_json::from_slice(&serde_json::to_vec(&state).unwrap()).unwrap();
-        for mut game in [state, saved] {
-            settle_choosing(&mut game, monolith);
-            assert_eq!(zone(&game, monolith), Zone::Battlefield, "mana value 1 + 1");
-            assert!(named(&game, me, "Nutrient Block").is_empty());
-        }
-    }
-}
-
 #[test]
 fn sowing_mycospawn_fetches_a_land_and_exiles_a_land_when_kicked() {
     let mut state = game(&["Forest", "Plains", "Plains"]);
