@@ -54,8 +54,9 @@ at such an offer.
 Before FlatV9 reads an observation, each phased-out permanent moves to the end
 of the public exile list with its card record unchanged. Its row is in the
 exile group and has the zone battlefield. No other row has both. Abilities,
-targets and attachments that name it still find it. FlatV9's contract, columns
-and digest stay the same.
+targets and attachments that name it still find it. A trigger that waits for its
+order or target is read as if its phased-out source were gone. FlatV9's
+contract, columns and digest stay the same.
 
 While a permanent is phased out, its entry stamp is kept, so it doesn't read as
 newly entered when it returns.
