@@ -11,7 +11,8 @@ use super::{ExportErrorV1, FaultCodeV1, HandleV1, RefusalCodeV1, INFOSET_SCHEMA_
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::state::{
     AbilitySourceContractV4, Counters, GameObject, GameState, HandKnowledgeEntry,
-    LibraryKnowledgeEntry, ObjectStateV4, ObservationNoteV1, StackItemKind, Target, Zone,
+    LibraryKnowledgeEntry, ObjectStateV4, ObservationNoteV1, StackItemKind, StackTargetContractV4,
+    Target, Zone,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1526,59 +1527,58 @@ struct RecordLinksV1 {
     /// Linked to a card that the viewer has followed since one of the rows.
     followed: BTreeSet<(usize, ObjectId)>,
     /// The viewer has lost the card since, so one stand-in takes its place in
-    /// all of these rows: an index into `counts`.
+    /// all of these rows: an index into `stand_ins`.
     shared: HashMap<(usize, ObjectId), usize>,
-    /// The zone changes that each shared stand-in counts.
-    counts: Vec<u32>,
+    stand_ins: Vec<StandInV1>,
+    /// Rows that hold a whole permanent, with its generation there. Its cast
+    /// came before that and is linked to nothing.
+    saved: HashMap<(usize, ObjectId), u32>,
+}
+
+/// One stand-in for a card in all rows of a record.
+struct StandInV1 {
+    /// The card's generation in the record, which counts as 0.
+    from: u32,
+    /// How many of its later zone changes are among the rows.
+    moves: u32,
 }
 
 impl RecordLinksV1 {
     /// Keeps `object` the same card in all of `rows`, for a record that no
-    /// waiting ability names. `g` is its generation in the record. `left` is
-    /// its departure, if the engine goes back from the card's present place
-    /// to the time of the record.
+    /// waiting ability names. `g` is its generation in the record. `moves` is
+    /// 1 if the engine counts the card's departure, which is one of the rows.
     fn keep_together(
         &mut self,
         export: &RecordExportV1<'_>,
         (object, g): (ObjectId, u32),
         rows: &[usize],
-        left: Option<usize>,
-    ) -> Result<(), ExportErrorV1> {
-        let projection = export.projection;
-        let span = projection
+        moves: u32,
+    ) {
+        let span = export
+            .projection
             .current_span(object)
             .filter(|_| export.known.contains_key(&object));
         if span.is_some_and(|span| {
             span.start_gen <= g && rows.iter().all(|&at| span.start_event <= at)
         }) {
-            return Ok(());
-        }
-        // Two cards of one name and owner left in one batch. A viewer can't
-        // tell which is which, so no link may follow either of them.
-        let end = projection.span_of(object, g).and_then(|span| span.end);
-        let twin = batch_twin_v1(export.state, projection, export.bounds, object, &[g])
-            .is_some_and(|(_, item, ..)| end.is_some_and(|end| end.item == item));
-        if twin && left.is_some() {
-            return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
+            return;
         }
         let followed =
             span.is_some_and(|span| span.start_gen == g + 1 && rows.contains(&span.start_event));
-        if followed && !twin {
+        if followed && !export.left_with_a_twin(object, g) {
             self.followed.extend(rows.iter().map(|&at| (at, object)));
-            return Ok(());
+            return;
         }
         // A doubled trigger has two records of one entry and one departure.
         let known = rows.iter().find_map(|&at| self.shared.get(&(at, object)));
         let shared = known.copied().unwrap_or_else(|| {
-            self.counts.push(0);
-            self.counts.len() - 1
+            self.stand_ins.push(StandInV1 { from: g, moves });
+            self.stand_ins.len() - 1
         });
-        if left.is_some() {
-            self.counts[shared] = 1;
-        }
+        let stand_in = &mut self.stand_ins[shared];
+        stand_in.moves = stand_in.moves.max(moves);
         self.shared
             .extend(rows.iter().map(|&at| ((at, object), shared)));
-        Ok(())
     }
 }
 
@@ -1589,6 +1589,17 @@ struct RecordExportV1<'a> {
     bounds: &'a [usize],
     /// The cards that have a handle.
     known: &'a HashMap<ObjectId, u32>,
+}
+
+impl RecordExportV1<'_> {
+    /// Whether `object` ended its generation `g` in one batch with another
+    /// card of its name and owner. A viewer can't tell which is which, so no
+    /// link may follow either of them.
+    fn left_with_a_twin(&self, object: ObjectId, g: u32) -> bool {
+        let end = self.projection.span_of(object, g).and_then(|span| span.end);
+        batch_twin_v1(self.state, self.projection, self.bounds, object, &[g])
+            .is_some_and(|(_, item, ..)| end.is_some_and(|end| end.item == item))
+    }
 }
 
 /// Animate Dead, Recurring Nightmare, Goblin Welder and Oath of Druids record
@@ -1653,8 +1664,12 @@ fn ability_record_links_v1(
             }
             continue;
         }
-        let card = (source, publication.source.zone_change_count);
-        links.keep_together(export, card, &rows, left)?;
+        // The record of the Aura's entry would show which of two Auras left.
+        let g = publication.source.zone_change_count;
+        if left.is_some() && export.left_with_a_twin(source, g) {
+            return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
+        }
+        links.keep_together(export, (source, g), &rows, u32::from(left.is_some()));
     }
     Ok(())
 }
@@ -1739,7 +1754,7 @@ fn minsc_links_v1(
         links.waiting.insert((at, proof.source.source));
         let creature = (proof.creature.source, proof.creature.zone_change_count);
         let rows = [proof.sacrifice_at, proof.move_at, at];
-        links.keep_together(export, creature, &rows, None)?;
+        links.keep_together(export, creature, &rows, 0);
     }
     let kinds = [crate::event_history_v1::EventKindV1::EternalOwnedDrawV1];
     for (at, event) in history.of_kinds_v2(&kinds) {
@@ -1784,6 +1799,150 @@ fn minsc_links_v1(
         }
     }
     Ok(())
+}
+
+/// The Standstill whose trigger the history row `triggered_at` records.
+fn standstill_v1(state: &GameState, triggered_at: usize) -> Option<ObjectId> {
+    use crate::eternal_cards_v1::owned_draws_v1::{standstill::JournalV1 as S, JournalV1 as J};
+    use crate::event::CommittedEvent as E;
+    match state.engine.event_history.get(triggered_at)? {
+        E::EternalOwnedDrawV1 { journal } => match &**journal {
+            J::StandstillV1(S::Triggered { source, .. }) => Some(source.source),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// The finished sacrifices of Standstill: the row of the trigger, and the
+/// rows of the record, the sacrifice and the departure.
+fn standstill_sacrifices_v1(state: &GameState) -> impl Iterator<Item = (usize, [usize; 3])> + '_ {
+    use crate::eternal_cards_v1::owned_draws_v1::{standstill::JournalV1 as S, JournalV1 as J};
+    use crate::event::CommittedEvent as E;
+    let kinds = [crate::event_history_v1::EventKindV1::EternalOwnedDrawV1];
+    let rows = state.engine.event_history.of_kinds_v2(&kinds);
+    let rows: Vec<_> = rows
+        .filter_map(|(at, event)| match event {
+            E::EternalOwnedDrawV1 { journal } => match &**journal {
+                J::StandstillV1(S::SacrificeCompleted {
+                    triggered_at,
+                    sacrifice_at,
+                    departure_at,
+                    ..
+                }) => Some((*triggered_at, [at, *sacrifice_at, *departure_at])),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect();
+    rows.into_iter()
+}
+
+/// Two records hold a card's generation without the card: the whole permanent
+/// that was sacrificed for its own damage, and Standstill's sacrifice. Another
+/// field or the row of the trigger names it, so write it next to the
+/// generation for the walk. Version 1 doesn't, and refuses these games.
+/// The proof of another permanent, such as Absorbing Man, reaches further
+/// back than any link here, so its games stay refused in every version.
+fn name_saved_objects_v1(state: &GameState, tagged: &mut Value) {
+    use crate::event::CommittedEvent as E;
+    let kinds = [crate::event_history_v1::EventKindV1::FixedDamageDepartureV3];
+    let departures = state.engine.event_history.of_kinds_v2(&kinds);
+    let departures = departures.filter_map(|(at, event)| match event {
+        E::FixedDamageDepartureV3 { departure }
+            if card_name(departure.facts.source.card_def) == "Mogg Fanatic" =>
+        {
+            let row = "/FixedDamageDepartureV3/departure/snapshot";
+            Some((at, row, departure.facts.source.source))
+        }
+        _ => None,
+    });
+    let sacrifices = standstill_sacrifices_v1(state).filter_map(|(triggered_at, [at, ..])| {
+        let row = "/EternalOwnedDrawV1/journal/StandstillV1/SacrificeCompleted";
+        Some((at, row, standstill_v1(state, triggered_at)?))
+    });
+    for (at, path, object) in departures.chain(sacrifices) {
+        let row = tagged["engine"]["event_history"][at].pointer_mut(path);
+        if let Some(row) = row.and_then(Value::as_object_mut) {
+            row.insert(super::rewrite::OWN_OBJECT.into(), tagged_value(&object));
+        }
+    }
+}
+
+/// While the trigger of a Standstill that it has sacrificed still draws, the
+/// engine compares its record with the sacrifice and the departure.
+fn standstill_links_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
+    use crate::eternal_cards_v1::owned_draws_v1::standstill::bound;
+    standstill_sacrifices_v1(state)
+        .filter(move |&(triggered_at, _)| {
+            waiting_effects_v1(state)
+                .any(|effect| bound(effect).is_some_and(|(at, _)| at == triggered_at))
+        })
+        .filter_map(move |(triggered_at, rows)| Some((standstill_v1(state, triggered_at)?, rows)))
+        .flat_map(|(card, rows)| rows.map(|at| (at, card)))
+}
+
+/// Mogg Fanatic was sacrificed for its own damage. For the rest of the game
+/// the engine compares the saved permanent, its sacrifice and departure, the
+/// ability as it was paid for and the ability as it left the stack. Both
+/// copies of the ability name the target too. All of this was public.
+fn fixed_damage_links_v1(export: &RecordExportV1<'_>, links: &mut RecordLinksV1) {
+    use crate::event::CommittedEvent as E;
+    use crate::event_history_v1::EventKindV1 as K;
+    let state = export.state;
+    let history = &state.engine.event_history;
+    for (at, event) in history.of_kinds_v2(&[K::FixedDamagePaidV3]) {
+        let E::FixedDamagePaidV3 { payment } = event else {
+            continue;
+        };
+        let item = &payment.item;
+        let Some(source) = item.v4.ability_source_contract else {
+            continue;
+        };
+        let (card, g) = (source.source, source.zone_change_count);
+        let saved_at = payment.departure as usize;
+        links.saved.insert((saved_at, card), g);
+        let leaves = |&i: &usize| {
+            matches!(history.get(i),
+                Some(E::Sacrificed { object, .. } | E::ZoneChange { object, .. })
+                    if *object == card)
+        };
+        let removed = history.of_kinds_v2(&[K::FixedDamageRemovedV3]);
+        let removed = removed
+            .filter(|(_, event)| {
+                matches!(event, E::FixedDamageRemovedV3 { removal }
+                    if removal.payment as usize == at)
+            })
+            .map(|(row, _)| row);
+        let abilities: Vec<usize> = std::iter::once(at).chain(removed).collect();
+        let mut rows = vec![saved_at];
+        rows.extend((saved_at + 1..at).filter(leaves));
+        rows.extend(&abilities);
+        let targets = item
+            .v4
+            .target_contracts
+            .iter()
+            .filter_map(|target| match target {
+                StackTargetContractV4::Object {
+                    object,
+                    zone_change_count,
+                    ..
+                } => Some((*object, *zone_change_count)),
+                _ => None,
+            })
+            .filter(|&(target, _)| target != card);
+        if waiting_rows_v1(state).any(|row| row.v4.stack_item_id == item.v4.stack_item_id) {
+            links.waiting.extend(rows.iter().map(|&row| (row, card)));
+            links
+                .waiting
+                .extend(targets.map(|(target, _)| (at, target)));
+            continue;
+        }
+        links.keep_together(export, (card, g), &rows, 1);
+        for target in targets {
+            links.keep_together(export, target, &abilities, 0);
+        }
+    }
 }
 
 pub(crate) const R2_LIMITED_CATALOG_DETAIL: &str =
@@ -1924,6 +2083,9 @@ fn export_versioned(
     // collect pass, after the checks that come before it.
     let prepared = || -> Result<_, ExportErrorV1> {
         let mut tagged = tagged_value(state);
+        if visibility_v2 {
+            name_saved_objects_v1(state, &mut tagged);
+        }
         let live_offer = crate::engine::live_optional_cost_offer_index_v1(state)
             .map_err(stack_continuation_refusal_v1)?;
         if let Some(at) = live_offer {
@@ -2755,6 +2917,8 @@ fn export_versioned(
         ability_record_links_v1(&export, &mut records)?;
         records.waiting.extend(bombardment_links_v1(state));
         minsc_links_v1(&export, &mut records)?;
+        records.waiting.extend(standstill_links_v1(state));
+        fixed_damage_links_v1(&export, &mut records);
         continuation.append(&mut records.followed);
     }
     let linkable = |r: &RefV1| -> bool {
@@ -2797,6 +2961,11 @@ fn export_versioned(
             ClassV1::Live => true,
         }
     };
+    // The cast of a saved permanent, from before the record of it.
+    let before_saved = |r: &RefV1, g: u32| {
+        matches!(r.class, ClassV1::Event(e)
+            if records.saved.get(&(e, r.object)).is_some_and(|&from| g < from))
+    };
     let mut p0: HashMap<ObjectId, u32> = HashMap::new();
     for (r, region) in &refs {
         if detached_paid(r).is_some() {
@@ -2809,7 +2978,7 @@ fn export_versioned(
         let counts = (*region == "live" && !paid_tomb(r))
             || (new_id.contains_key(&r.object) && (linkable(r) || raw_l4));
         if counts {
-            for &g in &r.generations {
+            for &g in r.generations.iter().filter(|&&g| !before_saved(r, g)) {
                 let e = p0.entry(r.object).or_insert(g);
                 *e = (*e).min(g);
             }
@@ -2927,7 +3096,7 @@ fn export_versioned(
     waiting_markers.extend(live_denial_markers_v1(state, &projection));
     waiting_markers.extend(trigger_sources);
     waiting_markers.append(&mut records.waiting);
-    let mut shared_ids: Vec<Option<u32>> = vec![None; records.counts.len()];
+    let mut shared_ids: Vec<Option<u32>> = vec![None; records.stand_ins.len()];
     let life_payments = if visibility_v2 {
         live_life_payments_v1(state, &projection)
     } else {
@@ -2963,12 +3132,12 @@ fn export_versioned(
             }
             if let ClassV1::Event(e) = r.class {
                 if let Some(&shared) = records.shared.get(&(e, o)) {
+                    let stand_in = &records.stand_ins[shared];
                     let id = *shared_ids[shared].get_or_insert_with(|| {
                         let owner = state.objects.get(o).owner;
-                        let count = records.counts[shared];
                         let def = own_card_v1(state, o);
                         let id = tomb_base + tombstones.len() as u32;
-                        tombstones.push(template(owner, def, Zone::Command, count));
+                        tombstones.push(template(owner, def, Zone::Command, stand_in.moves));
                         handles.push(HandleV1::H {
                             e: e as u32,
                             j: r.slot,
@@ -2976,7 +3145,9 @@ fn export_versioned(
                         });
                         id
                     });
-                    return Ok(Some((id, vec![0; r.generations.len()])));
+                    let g = r.generations.iter();
+                    let g = g.map(|g| g.saturating_sub(stand_in.from)).collect();
+                    return Ok(Some((id, g)));
                 }
             }
             let raw_history = is(MutantV1::L4) && r.class != ClassV1::Live;
@@ -2994,6 +3165,9 @@ fn export_versioned(
                         .generations
                         .iter()
                         .map(|&g| {
+                            if before_saved(&r, g) {
+                                return Ok(0);
+                            }
                             phi(o, g).ok_or_else(|| refuse(RefusalCodeV1::R2, "epoch below p0"))
                         })
                         .collect::<Result<Vec<u32>, _>>()?;
@@ -3369,8 +3543,8 @@ fn export_versioned(
         .map_err(|error| refuse(RefusalCodeV1::R2, error))?;
     let counted: BTreeSet<u32> = shared_ids
         .iter()
-        .zip(&records.counts)
-        .filter(|&(_, &count)| count == 1)
+        .zip(&records.stand_ins)
+        .filter(|(_, stand_in)| stand_in.moves == 1)
         .filter_map(|(id, _)| *id)
         .collect();
     static_assertions(&out, &handles, v, &counted)?;
@@ -3459,6 +3633,7 @@ fn record_assertions_v1(out: &GameState) -> Result<(), ExportErrorV1> {
     use crate::eternal_vintage_e7b_v1::minsc;
     use crate::source_power_activation_v1::bombardment;
     crate::copy_entry_v1::validate_retained_abilities(out).map_err(record_refusal_v1)?;
+    crate::fixed_source_damage_v3::validate_state(out).map_err(record_refusal_v1)?;
     for row in waiting_rows_v1(out) {
         if bombardment::selected(out, row) {
             bombardment::departed_source(out, row).map_err(record_refusal_v1)?;

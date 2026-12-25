@@ -80,6 +80,10 @@ pub(crate) struct RefV1 {
 
 pub(super) const DETACHED_PAID_V4: &str = "__infoset_detached_paid_v4";
 
+/// Temporary key in a record that holds an object's generation but not the
+/// object. Its value is that object. The walk removes the key.
+pub(super) const OWN_OBJECT: &str = "__infoset_own_object";
+
 /// What a reference becomes: the new id and the new epochs, in the order
 /// given. `None` leaves it unchanged (collect pass).
 pub(crate) type ResolvedV1 = Option<(u32, Vec<u32>)>;
@@ -329,6 +333,10 @@ impl WalkerV1<'_> {
         class: ClassV1,
         parent: &str,
     ) -> Result<(), ExportErrorV1> {
+        let inherited = self.self_object;
+        if let Some(own) = map.remove(OWN_OBJECT) {
+            self.self_object = parse_tag(&own);
+        }
         let enclosing = (self.item_self_paid, self.container, self.container_seq);
         if let Some(item) = self_paid_from_hand(map) {
             self.item_self_paid = Some(item);
@@ -347,6 +355,7 @@ impl WalkerV1<'_> {
         }
         let walked = self.walk_map_inner(map, class, parent);
         (self.item_self_paid, self.container, self.container_seq) = enclosing;
+        self.self_object = inherited;
         walked
     }
 
