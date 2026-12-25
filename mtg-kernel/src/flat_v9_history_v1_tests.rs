@@ -514,3 +514,50 @@ fn tutor_marker_sees_partial_randomizations() {
     let facts = history_v1(&state).facts_v1(&state).tutor[0];
     assert_eq!((facts.status, facts.depth), (TutorStatusV1::Invalidated, 0));
 }
+
+/// A permanent that phases in did not enter (702.26d). In a Vintage game its
+/// age goes on while it is phased out and after its return. Every other
+/// record drops the stamp at the next turn's beginning, as before, and
+/// writes nothing about it.
+#[cfg(feature = "eternal-fixtures")]
+#[test]
+fn vintage_start_a_phased_out_permanent_keeps_its_age() {
+    use crate::eternal_e5a_v1::phasing::{phase_out, phased_out};
+    for starter in [P0, P1] {
+        for kept in [false, true] {
+            let mut state = game_v1(starter);
+            if kept {
+                state.flat_v9_history_v1.as_mut().unwrap().phased_out = PhasedOutStampsV1::Kept;
+            }
+            let land = play_land_v1(&mut state, starter);
+            let stays = put(&mut state, starter, "Forest", Zone::Battlefield);
+            phase_out(&mut state, land);
+            assert_eq!(entered_v1(&state, land), 0);
+            let mut ages = Vec::new();
+            for (player, out) in [
+                (starter.opponent(), true),
+                (starter, false),
+                (starter.opponent(), false),
+            ] {
+                advance_to_next_main_for(&mut state, player);
+                assert_eq!(phased_out(&state, land), out);
+                ages.push(entered_v1(&state, land));
+            }
+            let zone = state.objects.get(land).zone;
+            assert_eq!(zone, Zone::Battlefield);
+            let record = serde_json::to_value(history_v1(&state)).unwrap();
+            if kept {
+                assert_eq!(ages, [1, 2, 3]);
+                assert_eq!(record["phased_out"], "kept");
+                let read: FlatV9HistoryV1 = serde_json::from_value(record).unwrap();
+                assert_eq!(&read, history_v1(&state));
+            } else {
+                assert_eq!(ages[..2], [0, 0]);
+                assert!(ages[2] < 3);
+                assert!(record.get("phased_out").is_none());
+            }
+            // A permanent that stayed reads the same in both records.
+            assert_eq!(entered_v1(&state, stays), 3);
+        }
+    }
+}

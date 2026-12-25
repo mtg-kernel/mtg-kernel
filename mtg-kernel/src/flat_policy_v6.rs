@@ -923,6 +923,15 @@ impl crate::rl_session::FastActorSessionV1 {
         let mut value = observation_json_with_v7_history_v1(self.game_state(), &observation)?;
         value["extensions"]["flat_v9"] = serde_json::to_value(&extension)
             .map_err(|_| FlatDecisionErrorV2::ObservationContract)?;
+        // A Vintage game's Serum Powder offer is an ordinary option decision:
+        // the reference reads the London facts only with the London rows.
+        #[cfg(feature = "eternal-fixtures")]
+        if self.powder_offer_pending_v1() {
+            if let Some(projection) = value["projection"].as_object_mut() {
+                projection.remove("london_mulligans");
+            }
+            return Ok(value);
+        }
         // A London pregame decision's facts, as the FlatV7 reference reads
         // them.
         if let Some(view) =

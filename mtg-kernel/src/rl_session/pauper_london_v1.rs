@@ -21,6 +21,8 @@ use crate::london_mulligan_v1;
 #[cfg(test)]
 mod flat_v7_tests;
 pub(crate) mod hand_cast_v1;
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) mod vintage_v1;
 // Binds the Pauper registry (its parity fixture), so the appended-registry
 // builds leave it out.
 #[cfg(all(test, not(feature = "limited-fdn-fixtures")))]
@@ -35,6 +37,11 @@ mod tests;
 pub enum PauperOpeningV1 {
     #[serde(rename = "london-v1")]
     LondonV1,
+    /// London mulligans and the start of a Vintage game: companions and cards
+    /// outside the game (`docs/design/vintage_training_start_v1.md`).
+    #[cfg(feature = "eternal-fixtures")]
+    #[serde(rename = "vintage-london-v1")]
+    VintageLondonV1,
 }
 
 /// Per-seat mulligan mode under `PauperOpeningV1::LondonV1`.
@@ -76,6 +83,8 @@ pub struct PauperOpeningRecordV1 {
 /// `snapshot_v1`/`restore_v1` cover every pregame phase.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PauperLondonSessionV1 {
+    #[cfg(feature = "eternal-fixtures")]
+    opening: PauperOpeningV1,
     modes: [PauperMulliganModeV1; 2],
     exposed: [u32; 2],
     record: Option<PauperOpeningRecordV1>,
@@ -250,6 +259,8 @@ impl FastActorSessionV1 {
             deck_format,
             FlatActionContractModeV1::V3,
             false,
+            #[cfg(feature = "eternal-fixtures")]
+            None,
         )
     }
 
@@ -280,6 +291,8 @@ impl FastActorSessionV1 {
             deck_format,
             FlatActionContractModeV1::CubeV1,
             hand_knowledge_by_name_v2,
+            #[cfg(feature = "eternal-fixtures")]
+            None,
         )
     }
 
@@ -297,6 +310,7 @@ impl FastActorSessionV1 {
         deck_format: Option<crate::sideboard::DeckFormatV1>,
         flat_action_contract_mode: FlatActionContractModeV1,
         hand_knowledge_by_name_v2: bool,
+        #[cfg(feature = "eternal-fixtures")] vintage: Option<vintage_v1::VintageStartV1>,
     ) -> Result<Self, RlSessionError> {
         use crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1;
         check_cube_hand_reset_v2(
@@ -358,6 +372,10 @@ impl FastActorSessionV1 {
         }
         london_mulligan_v1::enable_london_mulligans_v1(&mut state)
             .map_err(|error| session_error(RlSessionErrorCode::UnsupportedDeck, &error))?;
+        #[cfg(feature = "eternal-fixtures")]
+        if let Some(start) = &vintage {
+            start.place_v1(&mut state);
+        }
         // Both branches (engine windows or not) are limited40-v1 when the
         // gate holds; each orders a group above the cap one occurrence at a
         // time (#1036), as the JSON Limited session does.
@@ -384,6 +402,12 @@ impl FastActorSessionV1 {
             flat_action_cache_spare: None,
             flat_action_cache_spare_v2: None,
             pauper_london_v1: Some(Box::new(PauperLondonSessionV1 {
+                #[cfg(feature = "eternal-fixtures")]
+                opening: if vintage.is_some() {
+                    PauperOpeningV1::VintageLondonV1
+                } else {
+                    PauperOpeningV1::LondonV1
+                },
                 modes,
                 exposed: [0; 2],
                 record: None,
@@ -473,6 +497,31 @@ impl FastActorSessionV1 {
                     london.exposed[player.index()] += 1;
                     return Ok(());
                 }
+                #[cfg(feature = "eternal-fixtures")]
+                Some(Decision::ChooseEffectOption { player, .. })
+                    if london.opening == PauperOpeningV1::VintageLondonV1
+                        && london_mulligan_v1::powder_source_at_staging_v1(&self.state)
+                            .is_some() =>
+                {
+                    match london.modes[player.index()] {
+                        PauperMulliganModeV1::KeepSeven => {
+                            // Declined as the keep above is made: no counter,
+                            // revision or random draw.
+                            if let Some(issued) = pregame {
+                                crate::step_bound_v1::record_issued_v1(
+                                    &mut self.state,
+                                    issued,
+                                    crate::step_bound_v1::IssuerV1::Engine,
+                                );
+                            }
+                            crate::engine::step(&mut self.state, Action::ChooseEffectOption(0))?;
+                        }
+                        PauperMulliganModeV1::Learned => {
+                            london.exposed[player.index()] += 1;
+                            return Ok(());
+                        }
+                    }
+                }
                 Some(other) => {
                     return Err(format!(
                         "pregame decision other than a London choice: {other:?}"
@@ -515,7 +564,10 @@ impl FastActorSessionV1 {
                     self.state.london_mulligans_v1 = None;
                     crate::flat_v9_history_v1::on_london_completed_v1(&mut self.state);
                     london.record = Some(PauperOpeningRecordV1 {
+                        #[cfg(not(feature = "eternal-fixtures"))]
                         opening: PauperOpeningV1::LondonV1,
+                        #[cfg(feature = "eternal-fixtures")]
+                        opening: london.opening,
                         seats,
                     });
                     return Ok(());
@@ -714,13 +766,24 @@ impl FastActorSessionV1 {
         })
     }
 
+    /// Whether the pending decision is a London choice, with the London
+    /// rows: every pending pregame decision except a Vintage game's Serum
+    /// Powder offer, which is an ordinary option row.
+    pub(crate) fn london_rows_pending_v1(&self) -> bool {
+        #[cfg(feature = "eternal-fixtures")]
+        if self.powder_offer_pending_v1() {
+            return false;
+        }
+        self.pauper_london_pending_v1()
+    }
+
     /// The London facts of the acting player's pending pregame decision,
     /// actor-relative, for the FlatV7 encoder; None for every in-game
     /// decision and every other session.
     pub(crate) fn flat_london_pregame_v7(
         &self,
     ) -> Result<Option<crate::flat_policy_v4::FlatLondonPregameV7>, String> {
-        if !self.pauper_london_pending_v1() {
+        if !self.london_rows_pending_v1() {
             return Ok(None);
         }
         let Some(view) = london_pregame_view_v1(&self.state)? else {

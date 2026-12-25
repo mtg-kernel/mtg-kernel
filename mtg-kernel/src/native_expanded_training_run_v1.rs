@@ -770,6 +770,13 @@ impl NativeExpandedTrainingRunV1 {
         )?;
         self.update_backend.validate_v1()?;
         self.loss_selection.validate_v1()?;
+        #[cfg(feature = "eternal-fixtures")]
+        crate::expanded_deck_training_v1::vintage_start_v1::check_unmixed_v1(
+            self.iterations
+                .iter()
+                .flat_map(|iteration| &iteration.episodes)
+                .map(|planned| &planned.episode),
+        )?;
         // The E-supported, SQ1, TP1 Stage B and EX1 updates always write v1
         // checkpoints (outside the v2 writer's scope gate), so a run that
         // demands v2 must not select them (the default keeps v1 there).
@@ -1086,6 +1093,8 @@ impl NativeExpandedTrainingRunV1 {
                         "game-one selection differs from registration",
                     )?;
                 }
+                #[cfg(feature = "eternal-fixtures")]
+                episode.check_scheduled_vintage_v1()?;
                 match &scheduled.opponent {
                     ExpandedOpponentAssignmentV1::Fixed { id } => check(
                         roster.contains(id.as_str()),
@@ -3261,6 +3270,8 @@ mod tests {
 
     mod cube_hand_tests;
     mod trajectory_archive_tests;
+    #[cfg(feature = "eternal-fixtures")]
+    mod vintage_start_tests;
 
     /// The final state of `portable_math_run_trains_one_state_on_every_system_and_worker_count`,
     /// the same on every system. Native236 and CI39598628050 observe this CPU
