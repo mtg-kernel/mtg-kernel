@@ -347,25 +347,15 @@ pub(crate) fn granted_ability_survives(state: &GameState, host: ObjectId, timest
     granted_ability_removal_timestamp(state, host).is_none_or(|removed_at| timestamp > removed_at)
 }
 
-/// The keywords the active animation gives `id`. In the eternal build each
-/// is a layer-6 grant at the timestamp of the ability that applied the
-/// animation, so a later ability removal takes it away (613.7). "Can't be
-/// blocked this turn" (Creeping Tar Pit) is a rule effect of the resolved
-/// ability, not an ability: neither a removal nor an Aura creature override
-/// that replaces the animation takes it away. Other builds keep every
-/// keyword of the active animation, except that one over an Aura creature
-/// override loses them all to a later removal (Tishana's Tidebinder).
+/// The keywords the active animation gives `id`. Each is a layer-6 grant
+/// (613.1f) at the timestamp of the ability that applied the animation, so a
+/// later ability removal such as Tishana's Tidebinder's takes it away (613.7).
+/// "Can't be blocked this turn" (Creeping Tar Pit) is a rule effect of the
+/// resolved ability, not an ability: neither a removal nor an Aura creature
+/// override that replaces the animation takes it away.
 pub(crate) fn animation_keywords(state: &GameState, id: ObjectId) -> crate::card_def::Keywords {
     use crate::card_def::Keywords;
     let active = animation(state, id);
-    if !cfg!(feature = "eternal-fixtures") {
-        return active
-            .filter(|&(_, timestamp)| {
-                creature_override(state, id).is_none()
-                    || granted_ability_survives(state, id, timestamp)
-            })
-            .map_or(Keywords::NONE, |(animation, _)| animation.keywords);
-    }
     let rule_effects = Keywords::CANT_BE_BLOCKED;
     let granted = active.map_or(Keywords::NONE, |(animation, timestamp)| {
         if granted_ability_survives(state, id, timestamp) {
