@@ -1719,7 +1719,10 @@ pub(crate) fn cannot_transform_in_place(state: &GameState, object: ObjectId) -> 
     )
 }
 
-fn zone_and_zcc_from(
+/// The zone and zone change count that `object` had just before the event at
+/// `start`. Walks back from now through every move that the game logs, a cast
+/// that is still being made, and phasing.
+pub(crate) fn zone_and_zcc_from(
     state: &GameState,
     object: ObjectId,
     start: usize,
