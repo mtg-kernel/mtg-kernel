@@ -68,6 +68,8 @@ fn put(state: &mut GameState, player: PlayerId, name: &str, zone: Zone) -> Objec
         Zone::Hand => seat.hand.push(object),
         Zone::Battlefield => seat.battlefield.push(object),
         Zone::Graveyard => seat.graveyard.push(object),
+        // On top.
+        Zone::Library => seat.library.insert(0, object),
         _ => panic!("helper zone"),
     }
     object
@@ -1192,8 +1194,8 @@ fn tidebinder_ended_link_stays_ended_in_a_game_reloaded_while_it_is_out() {
 /// Tidebinder has taken the Bloodletter's abilities, so X is all they lose.
 /// The Tidebinder then leaves or phases out while Fire Covenant waits, and the
 /// Bloodletter has its abilities again. The spell must still resolve, in the
-/// live game and in a reloaded one, and a save that leaves a Bloodletter out
-/// without such a reason must still be refused.
+/// live game and in a reloaded one. Who doubles a payment is decided when the
+/// life is paid. Nothing compares it with the battlefield later (#1533).
 mod bloodletter_payments {
     use super::skipped_untap_steps::{answer_stasis, in_step, upkeep_of, DECLINE, PAY};
     use super::*;
@@ -1448,11 +1450,12 @@ mod bloodletter_payments {
             .suppressed_by
     }
 
-    /// A timestamp the game has given to no effect it still records.
-    fn spare_timestamp(state: &mut GameState) -> u64 {
-        let timestamp = state.engine.next_effect_timestamp;
-        state.engine.next_effect_timestamp += 1;
-        timestamp
+    /// The Bloodletters that the latest payment names as doubling it.
+    fn doubled_by(state: &GameState) -> &[ObjectLinkV4] {
+        match &state.engine.event_history[paid_at(state)] {
+            CommittedEvent::CastLifeXPaidV1 { bloodletters, .. } => bloodletters,
+            other => panic!("not a life payment: {other:?}"),
+        }
     }
 
     fn history_len(state: &GameState) -> u64 {
@@ -1580,11 +1583,6 @@ mod bloodletter_payments {
             e5a.ended_suppressions = EndedSuppressionsV1(vec![ended]);
             state.validate_attachment_relations().unwrap();
             assert!(!refused(&state));
-
-            // It must have phased out after the creature was chosen.
-            let mut early = state.clone();
-            rows(&mut early)[0].history_len = paid_at(&state) as u64 + 1;
-            assert!(refused(&early));
             resolves(state, &board);
         }
     }
@@ -1675,32 +1673,41 @@ mod bloodletter_payments {
         }
     }
 
-    /// The payment was doubled, and no Tidebinder ever was in the game.
+    /// #1533: what the game no longer catches. The payment was doubled, and the
+    /// save is changed by hand: it leaves out the Bloodletter together with the
+    /// doubling. What is left adds up, so the save loads and plays on.
     #[test]
-    fn a_bloodletter_left_out_for_no_reason_is_refused() {
+    fn issue1533_a_save_without_a_bloodletter_and_its_doubling_loads() {
         for active in SEATS {
             let caster = active.opponent();
             let mut state = start(active);
             let letter = put_bloodletter(&mut state, active);
             let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
-            pay(&mut state, caster, victim, 2);
+            let covenant = pay(&mut state, caster, victim, 2);
             assert!(!refused(&state));
             leave_bloodletter_out(&mut state);
             assert_eq!(state.objects.get(letter).zone, Zone::Battlefield);
-            assert!(refused(&state));
+            assert!(!refused(&state), "{active:?}");
+            let board = Board {
+                caster,
+                letter,
+                victim,
+                // There is none in this game.
+                tidebinder: letter,
+                covenant,
+            };
+            resolves(state, &board);
         }
     }
 
     type Edit = fn(&mut GameState, &Board);
 
     /// Each edit turns an accepted save into one whose record of the ended
-    /// effect names something else.
+    /// effect can't be true. A save without the record, as an earlier version
+    /// wrote it, loads: no payment needs the record any more (#1533).
     #[test]
     fn an_ended_effect_that_does_not_match_exactly_is_refused() {
-        let edits: [(&str, Edit); 12] = [
-            ("no record, as in an earlier version's save", |state, _| {
-                rows(state).clear()
-            }),
+        let edits: [(&str, Edit); 9] = [
             ("another source", |state, board| {
                 rows(state)[0].source = tidebinder_incarnation(state, board.victim)
             }),
@@ -1713,9 +1720,6 @@ mod bloodletter_payments {
             ("a later source", |state, _| {
                 rows(state)[0].source.zone_change_count += 1
             }),
-            ("another host", |state, board| {
-                rows(state)[0].host = tidebinder_incarnation(state, board.victim)
-            }),
             ("a host that does not exist", |state, _| {
                 rows(state)[0].host.object = ObjectId(u32::MAX)
             }),
@@ -1724,11 +1728,6 @@ mod bloodletter_payments {
             }),
             ("a timestamp not given yet", |state, _| {
                 rows(state)[0].timestamp = state.engine.next_effect_timestamp
-            }),
-            ("another effect's timestamp", |state, board| {
-                let timestamp = rows(state)[0].timestamp;
-                let source = tidebinder_incarnation(state, board.covenant);
-                links(state, board.victim).push(TidebinderSuppressionV1 { source, timestamp });
             }),
             ("two records", |state, _| {
                 let row = rows(state)[0];
@@ -1751,71 +1750,16 @@ mod bloodletter_payments {
                 edit(&mut state, &board);
                 assert!(refused(&state), "{what}");
             }
+            rows(&mut state).clear();
+            assert!(!refused(&state), "no record");
+            resolves(state, &board);
         }
     }
 
-    /// The same for the effect that stays recorded on the Bloodletter when
-    /// the Tidebinder leaves the battlefield. A Hypnotic Specter that was
-    /// cast before the payment and died after it is no Tidebinder.
+    /// The Tidebinder dies before the payment, so the Bloodletter doubles it,
+    /// also if the Tidebinder comes back and dies again after the payment.
     #[test]
-    fn a_recorded_effect_that_does_not_match_exactly_is_refused() {
-        let edits: [(&str, Edit); 7] = [
-            ("no effect", |state, board| {
-                links(state, board.letter).clear()
-            }),
-            ("an earlier source", |state, board| {
-                links(state, board.letter)[0].source.zone_change_count -= 1
-            }),
-            ("a later source", |state, board| {
-                links(state, board.letter)[0].source.zone_change_count += 1
-            }),
-            (
-                "a Tidebinder that never was on the battlefield",
-                |state, board| {
-                    let other = put(state, board.caster, "Tishana's Tidebinder", Zone::Graveyard);
-                    links(state, board.letter)[0].source = tidebinder_incarnation(state, other)
-                },
-            ),
-            ("another host", |state, board| {
-                let effect = links(state, board.letter).remove(0);
-                links(state, board.victim).push(effect);
-            }),
-            ("a timestamp not given yet", |state, board| {
-                links(state, board.letter)[0].timestamp = state.engine.next_effect_timestamp
-            }),
-            ("two hosts", |state, board| {
-                let effect = links(state, board.letter)[0];
-                links(state, board.victim).push(effect);
-            }),
-        ];
-        for active in SEATS {
-            let mut state = start(active);
-            let specter = put(&mut state, active, "Hypnotic Specter", Zone::Hand);
-            pool(&mut state, active, &[ManaColor::B, ManaColor::B], 1);
-            act(&mut state, Action::CastSpell(specter));
-            settle(&mut state);
-            let bound_specter = tidebinder_incarnation(&state, specter);
-            assert_eq!(state.objects.get(specter).zone, Zone::Battlefield);
-
-            let board = bind_and_pay(&mut state, active);
-            end(&mut state, End::Dies, active, board.tidebinder);
-            aim(&mut state, board.caster, BOLT, specter, Zone::Graveyard);
-            assert!(!refused(&state));
-            for (what, edit) in edits {
-                let mut state = state.clone();
-                edit(&mut state, &board);
-                assert!(refused(&state), "{what}");
-            }
-            links(&mut state, board.letter)[0].source = bound_specter;
-            assert!(refused(&state), "a source that is no Tidebinder");
-        }
-    }
-
-    /// The Tidebinder dies before the payment, so the Bloodletter doubles it.
-    /// Coming back and dying again after the payment is a new permanent's
-    /// story, and does not excuse leaving the Bloodletter out.
-    #[test]
-    fn a_tidebinder_that_left_before_the_payment_explains_nothing() {
+    fn a_tidebinder_that_left_before_the_payment_does_not_stop_the_doubling() {
         for active in SEATS {
             for comes_back in [false, true] {
                 let caster = active.opponent();
@@ -1829,14 +1773,20 @@ mod bloodletter_payments {
                     returns(&mut state, caster, tidebinder);
                     settle(&mut state);
                 }
-                pay(&mut state, caster, victim, 2);
+                let covenant = pay(&mut state, caster, victim, 2);
                 if comes_back {
                     end(&mut state, End::Dies, active, tidebinder);
                 }
                 assert_eq!(tidebinder_links(&state, letter).len(), 1);
                 assert!(!refused(&state));
-                leave_bloodletter_out(&mut state);
-                assert!(refused(&state));
+                let board = Board {
+                    caster,
+                    letter,
+                    victim,
+                    tidebinder,
+                    covenant,
+                };
+                resolves(state, &board);
             }
         }
     }
@@ -1844,15 +1794,14 @@ mod bloodletter_payments {
     /// The Tidebinder phases out before the payment, while an earlier Fire
     /// Covenant and a Lightning Bolt aimed at the Tidebinder wait. After the
     /// payment Lutri copies the Bolt, and the copy keeps the Tidebinder as its
-    /// illegal target: the history now holds a targeting of the phased-out
-    /// Tidebinder that is later than the payment. It does not show that the
-    /// Tidebinder was still there.
+    /// illegal target. The Bloodletter doubles the second payment.
     #[test]
-    fn a_tidebinder_that_phased_out_before_the_payment_explains_nothing() {
+    fn a_tidebinder_that_phased_out_before_the_payment_does_not_stop_the_doubling() {
         for active in SEATS {
             let mut state = start(active);
             let Board {
                 caster,
+                letter,
                 victim,
                 tidebinder,
                 ..
@@ -1864,7 +1813,7 @@ mod bloodletter_payments {
             choose(&mut state, Target::Object(tidebinder));
             next(&mut state);
             end(&mut state, End::PhasesOut, active, tidebinder);
-            pay(&mut state, caster, victim, 2);
+            let covenant = pay(&mut state, caster, victim, 2);
             assert!(!refused(&state));
 
             let lutri = put(&mut state, active, "Lutri, the Spellchaser", Zone::Hand);
@@ -1890,10 +1839,14 @@ mod bloodletter_payments {
             assert!(!refused(&state));
 
             assert_eq!(rows(&mut state).len(), 1, "for the earlier Fire Covenant");
-            leave_bloodletter_out(&mut state);
-            assert!(refused(&state), "it ended before the payment");
-            rows(&mut state)[0].history_len = history_len(&state);
-            assert!(refused(&state), "only the copy names it afterwards");
+            let board = Board {
+                caster,
+                letter,
+                victim,
+                tidebinder,
+                covenant,
+            };
+            resolves(state, &board);
         }
     }
 
@@ -1940,9 +1893,10 @@ mod bloodletter_payments {
     }
 
     /// The two records name different moments, one before the second payment
-    /// and one after it, and neither can stand in for the other.
+    /// and one after it. A record from before any payment or from the future is
+    /// refused, and so are two in the wrong order.
     #[test]
-    fn an_end_recorded_at_the_wrong_time_is_refused() {
+    fn an_end_recorded_at_an_impossible_time_is_refused() {
         for active in SEATS {
             let TwoPayments {
                 mut state,
@@ -1960,14 +1914,7 @@ mod bloodletter_payments {
             );
             assert!(before.history_len <= paid && paid < after.history_len);
             assert!(!refused(&state));
-            for wrong in [
-                0,
-                before.history_len,
-                paid,
-                paid + 1,
-                history_len(&state) + 1,
-                u64::MAX,
-            ] {
+            for wrong in [0, history_len(&state) + 1, u64::MAX] {
                 let mut state = state.clone();
                 rows(&mut state)[1].history_len = wrong;
                 assert!(refused(&state), "{wrong}");
@@ -1976,10 +1923,6 @@ mod bloodletter_payments {
             rows(&mut crossed)[0].history_len = after.history_len;
             rows(&mut crossed)[1].history_len = before.history_len;
             assert!(refused(&crossed));
-            let mut crossed = state.clone();
-            rows(&mut crossed)[0].source = after.source;
-            rows(&mut crossed)[1].source = before.source;
-            assert!(refused(&crossed), "the first one left too early");
         }
     }
 
@@ -2294,10 +2237,10 @@ mod bloodletter_payments {
     }
 
     /// Two Bloodletters: the first has its abilities back when the life is
-    /// paid and doubles it, the second is bound until after the payment.
-    /// Naming the second instead of the first changes no amount.
+    /// paid and doubles it, the second is bound until after the payment. The
+    /// payment names only the first.
     #[test]
-    fn one_bloodletter_cannot_stand_in_for_another() {
+    fn only_the_bloodletter_with_its_abilities_doubles_the_payment() {
         for active in SEATS {
             for how in [End::PhasesOut, End::Dies] {
                 let caster = active.opponent();
@@ -2314,17 +2257,10 @@ mod bloodletter_payments {
                 end(&mut state, how, active, tidebinder);
                 assert!(!refused(&state));
 
-                let mut swapped = state.clone();
-                let paid = paid_at(&state);
-                let link = tidebinder_incarnation(&state, bound);
-                for event in swapped.engine.event_history.iter_mut().skip(paid).take(1) {
-                    if let CommittedEvent::CastLifeXPaidV1 { bloodletters, .. } = event {
-                        assert_eq!(*bloodletters, vec![tidebinder_incarnation(&state, doubled)]);
-                        *bloodletters = vec![link];
-                    }
-                }
-                assert_ne!(swapped, state);
-                assert!(refused(&swapped));
+                assert_eq!(
+                    doubled_by(&state),
+                    [tidebinder_incarnation(&state, doubled)]
+                );
                 let board = Board {
                     caster,
                     letter: bound,
@@ -2338,10 +2274,9 @@ mod bloodletter_payments {
     }
 
     /// Fire Covenant is cast while the Tidebinder's entry trigger waits, so
-    /// the Bloodletter still doubles the payment. A record of an effect that
-    /// trigger never made changes nothing: the trigger is still there.
+    /// the Bloodletter still doubles the payment.
     #[test]
-    fn a_tidebinder_whose_trigger_still_waits_explains_nothing() {
+    fn a_tidebinder_whose_trigger_still_waits_does_not_stop_the_doubling() {
         for active in SEATS {
             for how in [End::PhasesOut, End::Dies] {
                 let caster = active.opponent();
@@ -2357,26 +2292,18 @@ mod bloodletter_payments {
                     matches!(decision, Decision::ChooseTargets { .. })
                 });
                 choose(&mut state, Target::StackItem(ability));
-                pay(&mut state, caster, victim, 2);
-                let source = tidebinder_incarnation(&state, tidebinder);
+                let covenant = pay(&mut state, caster, victim, 2);
                 end(&mut state, how, active, tidebinder);
                 assert!(tidebinder_waits(&state, ability));
                 assert!(!refused(&state));
-
-                leave_bloodletter_out(&mut state);
-                let timestamp = spare_timestamp(&mut state);
-                if how == End::PhasesOut {
-                    let ended = EndedSuppressionV1 {
-                        source,
-                        host: tidebinder_incarnation(&state, letter),
-                        timestamp,
-                        history_len: history_len(&state),
-                    };
-                    rows(&mut state).push(ended);
-                } else {
-                    links(&mut state, letter).push(TidebinderSuppressionV1 { source, timestamp });
-                }
-                assert!(refused(&state));
+                let board = Board {
+                    caster,
+                    letter,
+                    victim,
+                    tidebinder,
+                    covenant,
+                };
+                resolves(state, &board);
             }
         }
     }
@@ -2478,6 +2405,795 @@ mod bloodletter_payments {
                     settle(game);
                     assert_eq!(game.players[board.caster.index()].life, life - 2);
                 });
+            }
+        }
+    }
+
+    /// `player` casts Dress Down ("Creatures lose all abilities"). It enters
+    /// and its controller draws. The stack below is untouched.
+    fn casts_dress_down(state: &mut GameState, player: PlayerId) -> ObjectId {
+        let waiting = state.stack.len();
+        let dress = put(state, player, "Dress Down", Zone::Hand);
+        run_until(state, priority_for(player));
+        pool(state, player, &[ManaColor::U], 1);
+        act(state, Action::CastSpell(dress));
+        run_until(state, |state, decision| {
+            at_priority(decision)
+                && state.objects.get(dress).zone == Zone::Battlefield
+                && state.stack.len() == waiting
+        });
+        dress
+    }
+
+    /// `player`'s Liquimetal Coating makes `permanent` an artifact until end of
+    /// turn.
+    fn coats(state: &mut GameState, player: PlayerId, coating: ObjectId, permanent: ObjectId) {
+        run_until(state, priority_for(player));
+        act(state, Action::ActivateAbility(coating, 0));
+        choose(state, Target::Object(permanent));
+        settle(state);
+    }
+
+    /// `player` casts Vision Charm: "Target artifact phases out." The stack
+    /// below is untouched.
+    fn charms_out(state: &mut GameState, player: PlayerId, artifact: ObjectId) {
+        let waiting = state.stack.len();
+        let charm = put(state, player, "Vision Charm", Zone::Hand);
+        run_until(state, priority_for(player));
+        pool(state, player, &[ManaColor::U], 0);
+        act(state, Action::CastSpell(charm));
+        match next(state) {
+            Decision::ChooseSpellMode { legal_modes, .. } => {
+                assert!(legal_modes.contains(&2), "{legal_modes:?}");
+                act(state, Action::ChooseSpellMode(2));
+            }
+            other => panic!("expected Vision Charm's modes, got {other:?}"),
+        }
+        choose(state, Target::Object(artifact));
+        run_until(state, |state, decision| {
+            at_priority(decision) && state.stack.len() == waiting
+        });
+        assert!(phased_out(state, artifact));
+    }
+
+    /// Whether this game, played on without a reload, stops before `covenant`
+    /// has resolved.
+    fn stops(state: &GameState, covenant: ObjectId) -> bool {
+        let mut state = state.clone();
+        for _ in 0..40 {
+            let decision = match engine::advance_until_decision(&mut state) {
+                Decision::Halted { mechanic, .. } => {
+                    assert_eq!(mechanic, UnsupportedMechanic::InvalidEffectContinuation);
+                    return true;
+                }
+                decision => decision,
+            };
+            if state.objects.get(covenant).zone == Zone::Graveyard {
+                return false;
+            }
+            act(&mut state, routine(decision));
+        }
+        panic!("Fire Covenant never resolved");
+    }
+
+    /// On their own turn `player` exiles `model`, an opponent's creature, with
+    /// Assimilation Aegis and equips `host`, which becomes a copy of it.
+    fn aegis_makes_a_copy(
+        state: &mut GameState,
+        player: PlayerId,
+        model: ObjectId,
+        host: ObjectId,
+    ) {
+        let aegis = put(state, player, "Assimilation Aegis", Zone::Hand);
+        run_until(state, priority_for(player));
+        pool(state, player, &[ManaColor::W, ManaColor::U], 1);
+        act(state, Action::CastSpell(aegis));
+        run_until(state, |_, decision| {
+            matches!(decision, Decision::ChooseTargets { .. })
+        });
+        choose(state, Target::Object(model));
+        settle(state);
+        assert_eq!(state.objects.get(model).zone, Zone::Exile);
+        run_until(state, priority_for(player));
+        pool(state, player, &[ManaColor::W, ManaColor::W], 0);
+        act(state, Action::ActivateAbility(aegis, 0));
+        choose(state, Target::Object(host));
+        settle(state);
+        assert_eq!(
+            state.objects.get(host).card_def,
+            state.objects.get(model).card_def
+        );
+    }
+
+    /// `player` makes Shifting Woodland a copy of `card` in their graveyard.
+    /// What waited on the stack before still waits.
+    fn woodland_becomes(
+        state: &mut GameState,
+        player: PlayerId,
+        woodland: ObjectId,
+        card: ObjectId,
+    ) {
+        let waiting = state.stack.len();
+        run_until(state, priority_for(player));
+        pool(state, player, &[ManaColor::G, ManaColor::G], 2);
+        act(state, Action::ActivateAbility(woodland, 0));
+        choose(state, Target::Object(card));
+        run_until(state, |state, decision| {
+            at_priority(decision) && state.stack.len() == waiting
+        });
+        assert_eq!(
+            state.objects.get(woodland).card_def,
+            state.objects.get(card).card_def
+        );
+    }
+
+    /// `player`'s Shifting Woodland, and in their graveyard a Bloodletter and
+    /// three cards of other types, for delirium.
+    fn put_woodland(state: &mut GameState, player: PlayerId) -> (ObjectId, ObjectId) {
+        let woodland = put(state, player, "Shifting Woodland", Zone::Battlefield);
+        let letter = put(state, player, "Bloodletter of Aclazotz", Zone::Graveyard);
+        for name in ["Forest", "Sol Ring", "Lightning Bolt"] {
+            put(state, player, name, Zone::Graveyard);
+        }
+        (woodland, letter)
+    }
+
+    /// `active`'s first main phase. On the turn before, `caster` played
+    /// Shelldock Isle and hid Fire Covenant with it. The Isle is untapped by
+    /// hand, and enough cards leave `caster`'s library by hand for its ability
+    /// to work.
+    fn covenant_under_shelldock_isle(caster: PlayerId) -> (GameState, ObjectId, ObjectId) {
+        let mut state = start(caster);
+        let covenant = put(&mut state, caster, "Fire Covenant", Zone::Library);
+        let isle = put(&mut state, caster, "Shelldock Isle", Zone::Hand);
+        run_until(&mut state, priority_for(caster));
+        act(&mut state, Action::PlayLand(isle));
+        let decision = run_until(&mut state, |_, decision| {
+            matches!(decision, Decision::ChooseEffectTargets { .. })
+        });
+        let Decision::ChooseEffectTargets { legal_targets, .. } = decision else {
+            unreachable!()
+        };
+        assert!(legal_targets.contains(&Target::Object(covenant)));
+        act(
+            &mut state,
+            Action::ChooseEffectTarget(Target::Object(covenant)),
+        );
+        settle(&mut state);
+        assert_eq!(state.objects.get(covenant).zone, Zone::Exile);
+        to_main_of(&mut state, caster.opponent());
+        while state.players[caster.index()].library.len() > 20 {
+            let card = state.players[caster.index()]
+                .library
+                .pop()
+                .expect("a library card");
+            state.objects.get_mut(card).zone = Zone::Graveyard;
+            state.players[caster.index()].graveyard.push(card);
+        }
+        state.objects.get_mut(isle).tapped = false;
+        (state, isle, covenant)
+    }
+
+    /// `caster` activates Shelldock Isle. Stops while its ability resolves, at
+    /// the choice whether to play the hidden card.
+    fn activate_shelldock_isle(state: &mut GameState, caster: PlayerId, isle: ObjectId) {
+        run_until(state, priority_for(caster));
+        pool(state, caster, &[ManaColor::U], 0);
+        act(state, Action::ActivateAbility(isle, 0));
+        let decision = run_until(state, |_, decision| {
+            matches!(decision, Decision::ChooseEffectBoolean { .. })
+        });
+        assert!(matches!(
+            decision,
+            Decision::ChooseEffectBoolean { player, source, .. }
+                if player == caster && source == isle
+        ));
+    }
+
+    /// #1533, position 1. Dress Down enters while the Tidebinder still binds
+    /// the Bloodletter, and then the Tidebinder goes. Only Dress Down removes
+    /// the Bloodletter's abilities now, but the life was paid before it.
+    #[test]
+    fn issue1533_dress_down_enters_before_the_tidebinder_goes() {
+        for active in SEATS {
+            for player in SEATS {
+                for how in [End::PhasesOut, End::Dies] {
+                    let mut state = start(active);
+                    let board = bind_and_pay(&mut state, active);
+                    casts_dress_down(&mut state, player);
+                    assert!(!refused(&state));
+                    end(&mut state, how, active, board.tidebinder);
+                    // Without the fix this save is refused, and so is the
+                    // payment when Fire Covenant resolves.
+                    assert!(!refused(&state), "{active:?} {player:?} {how:?}");
+                    resolves(state, &board);
+                }
+            }
+        }
+    }
+
+    /// #1533, position 2. Shallow Grave returns the Tidebinder, which binds
+    /// the Bloodletter. Only then does Shelldock Isle cast Fire Covenant.
+    #[test]
+    fn issue1533_one_effect_returns_the_tidebinder_and_another_casts_the_spell() {
+        for active in SEATS {
+            for how in [End::PhasesOut, End::Dies] {
+                let caster = active.opponent();
+                let (mut state, isle, covenant) = covenant_under_shelldock_isle(caster);
+                let letter = put_bloodletter(&mut state, active);
+                let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+                let tidebinder = put(&mut state, caster, "Tishana's Tidebinder", Zone::Graveyard);
+                let ability = shot(&mut state, active, letter);
+                let grave = put(&mut state, caster, "Shallow Grave", Zone::Hand);
+                run_until(&mut state, priority_for(caster));
+                pool(&mut state, caster, &[ManaColor::B], 1);
+                act(&mut state, Action::CastSpell(grave));
+                run_until(&mut state, |_, decision| {
+                    matches!(decision, Decision::ChooseTargets { .. })
+                });
+                choose(&mut state, Target::StackItem(ability));
+                settle(&mut state);
+                assert_eq!(tidebinder_links(&state, letter).len(), 1);
+
+                activate_shelldock_isle(&mut state, caster, isle);
+                let life = state.players[caster.index()].life;
+                act(&mut state, Action::ChooseEffectBoolean(true));
+                choose(&mut state, Target::Object(victim));
+                run_until(&mut state, |_, decision| at_priority(decision));
+                assert_eq!(state.stack.last().map(|item| item.source), Some(covenant));
+                assert_eq!(state.players[caster.index()].life, life - 1);
+                assert!(!refused(&state));
+
+                end(&mut state, how, active, tidebinder);
+                // Without the fix this save is refused.
+                assert!(!refused(&state), "{active:?} {how:?}");
+                let board = Board {
+                    caster,
+                    letter,
+                    victim,
+                    tidebinder,
+                    covenant,
+                };
+                resolves(state, &board);
+            }
+        }
+    }
+
+    /// The other side of position 2. The Tidebinder enters while Shelldock
+    /// Isle's ability resolves, moved there by hand, and the same resolution
+    /// casts Fire Covenant. The Tidebinder's trigger can resolve only after
+    /// the payment, so the Bloodletter doubles it.
+    #[test]
+    fn issue1533_a_tidebinder_that_entered_as_the_spell_was_cast_does_not_stop_the_doubling() {
+        for active in SEATS {
+            for how in [End::PhasesOut, End::Dies] {
+                let caster = active.opponent();
+                let (mut state, isle, covenant) = covenant_under_shelldock_isle(caster);
+                let letter = put_bloodletter(&mut state, active);
+                let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+                let tidebinder = put(&mut state, caster, "Tishana's Tidebinder", Zone::Graveyard);
+                let ability = shot(&mut state, active, letter);
+                activate_shelldock_isle(&mut state, caster, isle);
+                propose_and_commit(
+                    &mut state,
+                    ProposedEvent::zone_change(tidebinder, Zone::Battlefield),
+                );
+                let life = state.players[caster.index()].life;
+                act(&mut state, Action::ChooseEffectBoolean(true));
+                choose(&mut state, Target::Object(victim));
+                run_until(&mut state, |_, decision| {
+                    matches!(
+                        decision,
+                        Decision::ChooseTargets { spell, .. } if *spell == tidebinder
+                    )
+                });
+                assert_eq!(state.players[caster.index()].life, life - 2);
+                choose(&mut state, Target::StackItem(ability));
+                run_until(&mut state, |state, decision| {
+                    at_priority(decision) && !tidebinder_waits(state, ability)
+                });
+                assert_eq!(state.objects.get(covenant).zone, Zone::Stack);
+                assert_eq!(tidebinder_links(&state, letter).len(), 1);
+                end(&mut state, how, active, tidebinder);
+                assert!(!refused(&state));
+                let board = Board {
+                    caster,
+                    letter,
+                    victim,
+                    tidebinder,
+                    covenant,
+                };
+                resolves(state, &board);
+            }
+        }
+    }
+
+    /// The Tidebinder enters, and binds the Bloodletter, while the paid spell
+    /// already waits. The Bloodletter had doubled the payment by then.
+    #[test]
+    fn issue1533_a_tidebinder_that_came_after_the_payment_changes_nothing() {
+        for active in SEATS {
+            for how in [End::PhasesOut, End::Dies] {
+                let caster = active.opponent();
+                let mut state = start(active);
+                let letter = put_bloodletter(&mut state, active);
+                let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+                let covenant = pay(&mut state, caster, victim, 2);
+                let ability = shot(&mut state, active, letter);
+                let tidebinder = tidebinder_counters(&mut state, caster, ability);
+                assert_eq!(tidebinder_links(&state, letter).len(), 1);
+                end(&mut state, how, active, tidebinder);
+                assert!(!refused(&state));
+                let board = Board {
+                    caster,
+                    letter,
+                    victim,
+                    tidebinder,
+                    covenant,
+                };
+                resolves(state, &board);
+            }
+        }
+    }
+
+    /// #1533, position 3. Assimilation Aegis has made the Tidebinder a copy of
+    /// Llanowar Elves before the payment. It still binds the Bloodletter, and
+    /// it is an Elf when it dies. (When it phases out, the Aegis goes with it
+    /// and the copy ends, so that part already worked.)
+    #[test]
+    fn issue1533_the_tidebinder_was_a_copy_of_another_creature_when_it_left() {
+        for active in SEATS {
+            for how in [End::Dies, End::PhasesOut] {
+                let caster = active.opponent();
+                let mut state = start(active);
+                let letter = put_bloodletter(&mut state, active);
+                let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+                let elves = put(&mut state, caster, "Llanowar Elves", Zone::Battlefield);
+                let ability = shot(&mut state, active, letter);
+                let tidebinder = tidebinder_counters(&mut state, active, ability);
+                settle(&mut state);
+                aegis_makes_a_copy(&mut state, active, elves, tidebinder);
+                assert_eq!(tidebinder_links(&state, letter).len(), 1);
+                let covenant = pay(&mut state, caster, victim, 1);
+                assert!(!refused(&state));
+                end(&mut state, how, active, tidebinder);
+                // Without the fix this save is refused if it died.
+                assert!(!refused(&state), "{active:?} {how:?}");
+                let board = Board {
+                    caster,
+                    letter,
+                    victim,
+                    tidebinder,
+                    covenant,
+                };
+                resolves(state, &board);
+            }
+        }
+    }
+
+    /// #1533, position 4. No Tidebinder is needed: Shifting Woodland becomes a
+    /// Bloodletter only after the life was paid.
+    #[test]
+    fn issue1533_a_woodland_becomes_a_bloodletter_after_the_payment() {
+        for active in SEATS {
+            let caster = active.opponent();
+            let mut state = start(active);
+            let (woodland, letter) = put_woodland(&mut state, active);
+            let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+            let covenant = pay(&mut state, caster, victim, 1);
+            assert!(!refused(&state));
+            woodland_becomes(&mut state, active, woodland, letter);
+            // Without the fix this save is refused.
+            assert!(!refused(&state), "{active:?}");
+            let board = Board {
+                caster,
+                letter: woodland,
+                victim,
+                // There is none in this game.
+                tidebinder: woodland,
+                covenant,
+            };
+            resolves(state, &board);
+        }
+    }
+
+    /// The reverse of position 4: a Woodland that already was a Bloodletter
+    /// when the life was paid doubles it.
+    #[test]
+    fn issue1533_a_woodland_that_was_a_bloodletter_doubles_the_payment() {
+        for active in SEATS {
+            let caster = active.opponent();
+            let mut state = start(active);
+            let (woodland, letter) = put_woodland(&mut state, active);
+            let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+            woodland_becomes(&mut state, active, woodland, letter);
+            let covenant = pay(&mut state, caster, victim, 2);
+            assert!(!refused(&state));
+            assert_eq!(
+                doubled_by(&state),
+                [tidebinder_incarnation(&state, woodland)]
+            );
+            let board = Board {
+                caster,
+                letter: woodland,
+                victim,
+                // There is none in this game.
+                tidebinder: woodland,
+                covenant,
+            };
+            resolves(state, &board);
+        }
+    }
+
+    /// #1533, position 5. The Bloodletter doubled the payment and phases out
+    /// while the spell waits. The payment stays right.
+    #[test]
+    fn issue1533_a_bloodletter_phases_out_after_doubling_the_payment() {
+        for active in SEATS {
+            for player in SEATS {
+                let caster = active.opponent();
+                let mut state = start(active);
+                let letter = put_bloodletter(&mut state, active);
+                let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+                let covenant = pay(&mut state, caster, victim, 2);
+                assert!(!refused(&state));
+                phase_out_with_gates(&mut state, player, letter);
+                // Without the fix this save is refused.
+                assert!(!refused(&state), "{active:?} {player:?}");
+                let board = Board {
+                    caster,
+                    letter,
+                    victim,
+                    // There is none in this game.
+                    tidebinder: letter,
+                    covenant,
+                };
+                resolves(state, &board);
+            }
+        }
+    }
+
+    /// Position 5 with a second Bloodletter, which a Tidebinder bound until
+    /// after the payment. The payment names the one that doubled it.
+    #[test]
+    fn issue1533_one_of_two_bloodletters_phases_out_after_doubling_the_payment() {
+        for active in SEATS {
+            for how in [End::PhasesOut, End::Dies] {
+                let caster = active.opponent();
+                let mut state = start(active);
+                let doubled = put_bloodletter(&mut state, active);
+                let bound = put_bloodletter(&mut state, active);
+                let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+                let ability = shot(&mut state, active, bound);
+                let tidebinder = tidebinder_counters(&mut state, caster, ability);
+                let covenant = pay(&mut state, caster, victim, 2);
+                end(&mut state, how, active, tidebinder);
+                assert!(!refused(&state));
+                phase_out_with_gates(&mut state, active, doubled);
+                // Without the fix this save is refused.
+                assert!(!refused(&state), "{active:?} {how:?}");
+                assert_eq!(
+                    doubled_by(&state),
+                    [tidebinder_incarnation(&state, doubled)]
+                );
+                let board = Board {
+                    caster,
+                    letter: bound,
+                    victim,
+                    tidebinder,
+                    covenant,
+                };
+                resolves(state, &board);
+            }
+        }
+    }
+
+    /// A Bloodletter that had phased out before the life was paid does not
+    /// double it.
+    #[test]
+    fn issue1533_a_bloodletter_that_phased_out_before_the_payment_does_not_double_it() {
+        for active in SEATS {
+            let caster = active.opponent();
+            let mut state = start(active);
+            let letter = put_bloodletter(&mut state, active);
+            let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+            phase_out_with_gates(&mut state, active, letter);
+            settle(&mut state);
+            let covenant = pay(&mut state, caster, victim, 1);
+            assert!(!refused(&state));
+            assert!(doubled_by(&state).is_empty());
+            let board = Board {
+                caster,
+                letter,
+                victim,
+                // There is none in this game.
+                tidebinder: letter,
+                covenant,
+            };
+            resolves(state, &board);
+        }
+    }
+
+    /// A creature that is a Bloodletter only because Assimilation Aegis makes
+    /// it one is bound during the payment. No record is made for it when the
+    /// Tidebinder phases out, and none is needed.
+    #[test]
+    fn issue1533_a_bloodletter_through_assimilation_aegis_is_bound_during_the_payment() {
+        for active in SEATS {
+            for how in [End::PhasesOut, End::Dies] {
+                let caster = active.opponent();
+                let mut state = start(active);
+                let host = put(&mut state, active, "Llanowar Elves", Zone::Battlefield);
+                let bow = put(&mut state, active, "Viridian Longbow", Zone::Battlefield);
+                attach(&mut state, bow, host);
+                let model = put(
+                    &mut state,
+                    caster,
+                    "Bloodletter of Aclazotz",
+                    Zone::Battlefield,
+                );
+                let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+                aegis_makes_a_copy(&mut state, active, model, host);
+                let ability = shot(&mut state, active, host);
+                let tidebinder = tidebinder_counters(&mut state, caster, ability);
+                let covenant = pay(&mut state, caster, victim, 1);
+                assert!(!refused(&state));
+                end(&mut state, how, active, tidebinder);
+                // Without the fix this save is refused if it phased out.
+                assert!(!refused(&state), "{active:?} {how:?}");
+                let board = Board {
+                    caster,
+                    letter: host,
+                    victim,
+                    tidebinder,
+                    covenant,
+                };
+                resolves(state, &board);
+            }
+        }
+    }
+
+    /// #1533, Dress Down phases out. It is on the battlefield while the life
+    /// is paid, so the Bloodletter doubles nothing. Vision Charm phases it out
+    /// while Fire Covenant waits. The Bloodletter has its ability again, but
+    /// the payment stays right.
+    #[test]
+    fn issue1533_dress_down_phases_out_after_the_payment() {
+        for active in SEATS {
+            let caster = active.opponent();
+            let mut state = start(active);
+            let letter = put(
+                &mut state,
+                active,
+                "Bloodletter of Aclazotz",
+                Zone::Battlefield,
+            );
+            let coating = put(&mut state, active, "Liquimetal Coating", Zone::Battlefield);
+            let dress = casts_dress_down(&mut state, active);
+            coats(&mut state, active, coating, dress);
+            let covenant = pay(&mut state, caster, letter, 1);
+            assert!(!refused(&state));
+            charms_out(&mut state, active, dress);
+            // Without the fix the save is refused, and the game itself stops
+            // when Fire Covenant resolves: (true, true).
+            assert_eq!(
+                (refused(&state), stops(&state, covenant)),
+                (false, false),
+                "{active:?}"
+            );
+            let board = Board {
+                caster,
+                letter,
+                victim: letter,
+                // There is none in this game.
+                tidebinder: letter,
+                covenant,
+            };
+            resolves(state, &board);
+        }
+    }
+
+    /// #1533, comment of December 22: `caster` stole the Bloodletter before the
+    /// payment, so nothing doubled it. `active` takes it back with Dominate
+    /// while Fire Covenant waits.
+    #[test]
+    fn issue1533_the_bloodletter_is_taken_back_after_the_payment() {
+        for active in SEATS {
+            let caster = active.opponent();
+            let mut state = start(active);
+            let letter = put_bloodletter(&mut state, active);
+            let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+            aim(&mut state, caster, DOMINATE, letter, Zone::Battlefield);
+            assert_eq!(state.objects.get(letter).controller, caster);
+            let covenant = pay(&mut state, caster, victim, 1);
+            aim(&mut state, active, DOMINATE, letter, Zone::Battlefield);
+            assert_eq!(state.objects.get(letter).controller, active);
+            assert!(!refused(&state), "{active:?}");
+            let board = Board {
+                caster,
+                letter,
+                victim,
+                // There is none in this game.
+                tidebinder: letter,
+                covenant,
+            };
+            resolves(state, &board);
+        }
+    }
+
+    /// #1533, comment of December 22: the Tidebinder phases out after the
+    /// payment, and then Snap returns the Bloodletter to its owner's hand. The
+    /// record of the Tidebinder goes with the Bloodletter.
+    #[test]
+    fn issue1533_the_bloodletter_leaves_after_the_tidebinder_phased_out() {
+        for active in SEATS {
+            for player in SEATS {
+                let mut state = start(active);
+                let board = bind_and_pay(&mut state, active);
+                end(&mut state, End::PhasesOut, active, board.tidebinder);
+                aim(&mut state, player, SNAP, board.letter, Zone::Hand);
+                assert!(rows(&mut state).is_empty());
+                // Without the fix this save is refused.
+                assert!(!refused(&state), "{active:?} {player:?}");
+                resolves(state, &board);
+            }
+        }
+    }
+
+    /// What the latest payment recorded.
+    struct Paid<'a> {
+        spell: &'a mut ObjectId,
+        player: &'a mut PlayerId,
+        amount: &'a mut u16,
+        loss: &'a mut Option<(u64, i32)>,
+        bloodletters: &'a mut Vec<ObjectLinkV4>,
+    }
+
+    fn payment(state: &mut GameState) -> Paid<'_> {
+        let paid = paid_at(state);
+        match state.engine.event_history.iter_mut().nth(paid) {
+            Some(CommittedEvent::CastLifeXPaidV1 {
+                spell,
+                player,
+                amount,
+                loss,
+                bloodletters,
+                ..
+            }) => Paid {
+                spell,
+                player,
+                amount,
+                loss,
+                bloodletters,
+            },
+            other => panic!("not a life payment: {other:?}"),
+        }
+    }
+
+    /// Writes `lost` as what the latest payment cost, in both places.
+    fn cost(state: &mut GameState, lost: i32) {
+        let paid = paid_at(state);
+        match state.engine.event_history.iter_mut().nth(paid - 1) {
+            Some(CommittedEvent::LifeLoss { amount, .. }) => *amount = lost,
+            other => panic!("not a life loss: {other:?}"),
+        }
+        payment(state).loss.as_mut().expect("life was lost").1 = lost;
+    }
+
+    /// #1533: what the game still checks about a payment. A Bloodletter doubles
+    /// two payments of 1 life. Each edit makes the record of the second one
+    /// contradict itself, the spell or the rest of the history. The game then
+    /// stops, live as well as after a reload. Without the edit it goes on.
+    #[test]
+    fn issue1533_a_payment_that_contradicts_itself_is_refused() {
+        let edits: [(&str, Edit); 11] = [
+            ("too little was lost", |state, _| cost(state, 1)),
+            ("too much was lost", |state, _| cost(state, 3)),
+            ("the loss of the earlier payment", |state, _| {
+                let paid = paid_at(state);
+                let earlier = state
+                    .engine
+                    .event_history
+                    .iter()
+                    .take(paid - 1)
+                    .rposition(|event| matches!(event, CommittedEvent::LifeLoss { .. }))
+                    .expect("the first payment");
+                payment(state).loss.as_mut().expect("life was lost").0 = earlier as u64;
+            }),
+            ("another spell", |state, board| {
+                *payment(state).spell = board.victim
+            }),
+            ("another player", |state, _| {
+                let player = payment(state).player;
+                *player = player.opponent();
+            }),
+            ("another X", |state, _| *payment(state).amount += 1),
+            ("the Bloodletter is not named", |state, _| {
+                payment(state).bloodletters.clear()
+            }),
+            ("the Bloodletter is named twice", |state, _| {
+                let links = payment(state).bloodletters;
+                let link = links[0];
+                links.push(link);
+                cost(state, 4);
+            }),
+            ("a Bloodletter that does not exist", |state, _| {
+                payment(state).bloodletters[0].object = ObjectId(u32::MAX)
+            }),
+            ("a Bloodletter of a later time", |state, _| {
+                payment(state).bloodletters[0].zone_change_count += 1
+            }),
+            ("another spell's event within the cast", |state, _| {
+                let paid = paid_at(state);
+                let crime =
+                    state.engine.event_history.iter_mut().skip(paid).find_map(
+                        |event| match event {
+                            CommittedEvent::CrimeCommitted {
+                                targeting_stack_item,
+                                ..
+                            } => Some(targeting_stack_item),
+                            _ => None,
+                        },
+                    );
+                crime.expect("Fire Covenant targets their creature").0 += 1;
+            }),
+        ];
+        for active in SEATS {
+            let caster = active.opponent();
+            let mut state = start(active);
+            let letter = put_bloodletter(&mut state, active);
+            let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+            pay(&mut state, caster, victim, 2);
+            let covenant = pay(&mut state, caster, victim, 2);
+            assert_eq!(doubled_by(&state), [tidebinder_incarnation(&state, letter)]);
+            let board = Board {
+                caster,
+                letter,
+                victim,
+                // There is none in this game.
+                tidebinder: letter,
+                covenant,
+            };
+            assert_eq!((refused(&state), stops(&state, covenant)), (false, false));
+            for (what, edit) in edits {
+                let mut state = state.clone();
+                edit(&mut state, &board);
+                assert_eq!(
+                    (refused(&state), stops(&state, covenant)),
+                    (true, true),
+                    "{active:?}: {what}"
+                );
+            }
+            resolves(state, &board);
+        }
+    }
+
+    /// The caster's own turn: no Bloodletter doubles the payment, neither the
+    /// caster's nor the opponent's. A payment that names one is refused, also
+    /// if the loss fits it.
+    #[test]
+    fn issue1533_no_bloodletter_doubles_a_payment_on_the_casters_own_turn() {
+        for caster in SEATS {
+            for owner in SEATS {
+                let mut state = start(caster);
+                let letter = put_bloodletter(&mut state, owner);
+                let victim = put(
+                    &mut state,
+                    caster.opponent(),
+                    "Wall of Roots",
+                    Zone::Battlefield,
+                );
+                let covenant = pay(&mut state, caster, victim, 1);
+                assert!(doubled_by(&state).is_empty());
+                assert_eq!((refused(&state), stops(&state, covenant)), (false, false));
+                let link = tidebinder_incarnation(&state, letter);
+                payment(&mut state).bloodletters.push(link);
+                cost(&mut state, 2);
+                assert_eq!(
+                    (refused(&state), stops(&state, covenant)),
+                    (true, true),
+                    "{caster:?} {owner:?}"
+                );
             }
         }
     }

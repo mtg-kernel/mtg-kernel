@@ -3135,11 +3135,12 @@ mod phased_out_tidebinder {
         }
     }
 
-    /// On their own turn, P1's Bloodletter would double what P0 loses. Only
-    /// the record of the Tidebinder explains why P0 lost 1 life. Every export
-    /// after version 1 keeps it, and an exported game that lacks it is refused.
+    /// On their own turn, P1's Bloodletter would double what P0 loses, but the
+    /// Tidebinder had bound it when P0 paid 1 life. Every export after version 1
+    /// keeps the record of the Tidebinder. An exported game that lacks it plays
+    /// on as well: no payment needs the record any more (#1533).
     #[test]
-    fn an_export_keeps_the_record_that_explains_the_payment() {
+    fn an_export_keeps_the_record_of_the_tidebinder() {
         let (lists, drawn) = covenant_decks(P1);
         let (state, _) = paid_while_bound(&lists, drawn, P1, P1);
         assert_eq!(records(&state), 1);
@@ -3154,14 +3155,77 @@ mod phased_out_tidebinder {
                 without.restored_cast_receipts_v1.0 = true;
                 let eternal = without.eternal_v1.as_mut().unwrap();
                 eternal.e5a.ended_suppressions = Default::default();
-                let (_, error) =
-                    crate::engine::validate_restored_cast_receipts_v1(&mut without).unwrap_err();
-                assert!(
-                    error.contains("live active Bloodletter omitted from payment"),
-                    "{at}: {error}"
-                );
+                crate::engine::validate_restored_cast_receipts_v1(&mut without)
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                plays_on(without);
                 plays_on(out.state);
             }
+        }
+    }
+
+    /// `player` casts Dominate ({X}{1}{U}{U}, X = 4) on the Bloodletter, which
+    /// waits above `waiting` spells. `player` has priority afterwards.
+    fn dominates(state: &mut GameState, player: PlayerId, letter: ObjectId) {
+        let waiting = state.stack.len();
+        wait_for(state, player, waiting);
+        let card = hand_card(state, player, id("Dominate"));
+        pool(state, player, &[ManaColor::U, ManaColor::U], 5);
+        act(state, Action::CastSpell(card));
+        choose(state, Target::Object(letter));
+        wait_for(state, player, waiting + 1);
+        assert_eq!(state.stack.last().unwrap().source, card);
+    }
+
+    /// #1533, comment of December 22. `caster` stole the Bloodletter of
+    /// Aclazotz with Dominate and then paid 1 life for Fire Covenant on
+    /// `active`'s turn, so nothing doubled it. `active` takes the Bloodletter
+    /// back with their own Dominate while Fire Covenant waits. An export shows
+    /// both Dominates under other names once they have left the stack. The game
+    /// exports while the second one waits and after it has resolved, and goes on
+    /// from each export like the original.
+    #[test]
+    fn issue1533_exports_go_on_when_a_bloodletter_is_taken_back() {
+        for active in [P0, P1] {
+            let caster = active.opponent();
+            let mut lists = [vec![id("Mountain")], vec![id("Mountain")]];
+            lists[caster.index()].extend([id("Fire Covenant"), id("Dominate")]);
+            lists[active.index()].extend([
+                id("Bloodletter of Aclazotz"),
+                id("Llanowar Elves"),
+                id("Dominate"),
+            ]);
+            let drawn = lists.each_ref().map(Vec::len);
+            for list in &mut lists {
+                list.extend([id("Island"), id("Island"), id("Island"), id("Forest")]);
+            }
+            let draws = [vec![P0; drawn[0]], vec![P1; drawn[1]]].concat();
+            let mut state = copy_game_starting(&lists, &draws, active);
+            let elves = enters(&mut state, active, "Llanowar Elves");
+            let letter = enters(&mut state, active, "Bloodletter of Aclazotz");
+
+            dominates(&mut state, caster, letter);
+            wait_for(&mut state, active, 0);
+            assert_eq!(state.objects.get(letter).controller, caster);
+
+            wait_for(&mut state, caster, 0);
+            let covenant = hand_card(&state, caster, id("Fire Covenant"));
+            pool(&mut state, caster, &[ManaColor::B, ManaColor::R], 1);
+            act(&mut state, Action::CastSpell(covenant));
+            choose(&mut state, Target::Object(elves));
+            wait_for(&mut state, active, 1);
+            assert_eq!(state.players[caster.index()].life, 19);
+
+            dominates(&mut state, active, letter);
+            for resolved in [false, true] {
+                if resolved {
+                    wait_for(&mut state, active, 1);
+                    assert_eq!(state.objects.get(letter).controller, active);
+                }
+                assert_eq!(state.stack[0].source, covenant);
+                let at = format!("{active:?}'s turn, resolved: {resolved}");
+                check_exports(&state, &lists, &at, Next::Settle, |mode, _| mode != "v1");
+            }
+            plays_on(state);
         }
     }
 }
