@@ -6986,9 +6986,11 @@ fn issue945_assert_fizzles(
     issue945_checkpoint(state, reloaded);
 }
 
-/// Goblin Bombardment and Bone Shards target a creature that is a copy, and
-/// the same creature is sacrificed as their cost. With another creature the
-/// player chooses the cost. Without one it is paid automatically.
+/// The listed pair is Phyrexian Metamorph with Goblin Bombardment: the ability
+/// targets the copied creature, which is also sacrificed as its cost. With
+/// another creature the player chooses the cost. Without one it is paid
+/// automatically. Phantasmal Image and Bone Shards take the same way. Hypnotic
+/// Specter isn't in the Cube. It only stands in for the creature that is copied.
 #[test]
 fn issue945_a_copied_creature_is_both_the_target_and_the_sacrifice() {
     for copier in ["Phyrexian Metamorph", "Phantasmal Image"] {
@@ -7034,9 +7036,9 @@ fn issue945_a_copied_creature_is_both_the_target_and_the_sacrifice() {
     }
 }
 
-/// A Phyrexian Metamorph or, through Saheeli, a Sol Ring is a copy of Cathar
-/// Commando. It is an artifact too, so its ability can target itself, and it is
-/// sacrificed for that ability.
+/// The listed pair is Phyrexian Metamorph with Cathar Commando. The copy is an
+/// artifact too, so its ability can target itself, and it is sacrificed for
+/// that ability. A Sol Ring that Saheeli makes a copy is only an extra control.
 #[test]
 fn issue945_a_copied_cathar_commando_targets_itself() {
     for through_saheeli in [false, true] {
@@ -7096,9 +7098,11 @@ fn issue945_opponent_casts(
     cast(state, card, &[Target::Object(target)]);
 }
 
-/// Iron Man Armor's equip ability targets Deep-Cavern Bat. The game goes on
-/// through both players' next turns, whatever happens around it, and the Armor
-/// stays attached only to a living Bat and while it isn't a creature (301.5c).
+/// The two cards of game 167030: Iron Man Armor's equip ability targets
+/// Deep-Cavern Bat. The game goes on through both players' next turns, whatever
+/// happens around it, and the Armor stays attached only to a living Bat and
+/// while it isn't a creature (301.5c). Lightning Bolt and Disenchant are only
+/// controls. This doesn't show why that game stopped, which is still unknown.
 #[test]
 fn issue945_the_game_goes_on_after_iron_man_armors_equip() {
     use Issue945Equip as Case;
