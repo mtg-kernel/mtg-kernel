@@ -18,27 +18,33 @@ use serde_json::{json, Value};
 /// correction that can change play, menus or an encoded value for some game
 /// state, even when every feature digest stays the same.
 ///
-/// 99 corrects seven separate faults. A permanent that was sacrificed face
-/// down counts with mana value 0 for Broadside Bombardiers, Oswald
-/// Fiddlebender, Repurposing Bay and Reckoner's Bargain, and Oswald also
-/// searches if what paid is no artifact card (#1622). A game saved at a
-/// question in the middle of a spell's payment goes on after loading, and
-/// builds with the December cards can show both players such a question
-/// (#1837). Effects that untap up to a number of lands, such as Snap, offer
-/// what is a land at that moment, not what the front of the card says, and no
-/// longer show that a face-down card is a land (#1827 in part). An Eldrazi
-/// Scion token offers its mana. A permanent that is tapped or came this turn
-/// no longer makes mana with a tap ability that another effect gave it, beside
-/// an ability of its own for the same color, and the restriction on a card's
-/// mana no longer reaches other mana when that card is sacrificed as a copy
-/// (#1651). An export keeps the order of every effect timestamp it can
+/// 99 corrects eight separate faults. A permanent that was sacrificed face down
+/// counts with mana value 0 for Broadside Bombardiers, Oswald Fiddlebender,
+/// Repurposing Bay and Reckoner's Bargain. Face up, the card itself still
+/// counts, not what it was a copy of, and Oswald still doesn't search if that
+/// card is no artifact (#1622 in part). A game saved at a question in the
+/// middle of a spell's payment goes on after loading, unless the spell was cast
+/// and paid in one step, such as with cascade. Builds with the December cards
+/// can show such a question to both players, but not yet if the spell announced
+/// something that its row doesn't show, or if the game made one of the spell's
+/// choices by itself as it paid (#1837 in part). Effects that untap up to a
+/// number of lands, such as Snap, offer what is a land at that moment, not what
+/// the front of the card says, and no longer show that a face-down card is a
+/// land (#1827 in part). An Eldrazi Scion token offers its mana. If another
+/// effect gave a permanent a tap ability beside an ability of its own for the
+/// same color, the tap ability makes no mana any more while the permanent is
+/// tapped or is a creature that can't tap yet (302.6). The restriction on a
+/// card's mana no longer reaches other mana when that card is sacrificed as a
+/// copy (#1651). An export keeps the order of every effect timestamp it can
 /// recognize, so an imported game no longer takes an older effect for a newer
 /// one (#1711). Dominate, Blue Sun's Twilight, Kozilek's Command and March of
 /// Otherworldly Light no longer stop the game when their target has phased out
-/// (#1787 in part). A creature that loses all abilities also loses ward from an
-/// older Hexing Squelcher or Coppercoat Vanguard, if the removal is Unable to
-/// Scream, Witness Protection, Dress Down or Azure Beastbinder's and the game
-/// is sure of the order (#1600).
+/// (#1787 in part). A face-up creature that loses all abilities also loses ward
+/// from an older Hexing Squelcher or Coppercoat Vanguard, if the removal is
+/// Unable to Scream, Witness Protection, Dress Down or Azure Beastbinder's and
+/// the game is sure that it works and came later (#1600 in part). A human
+/// player gets a text for Delver of Secrets, Cleansing Wildfire and miracle,
+/// where the menu failed before (#1775 in part).
 ///
 /// 98 corrects lands that change what they are. If a land's own animation
 /// resolves after Witness Protection was attached to it, the animation applies

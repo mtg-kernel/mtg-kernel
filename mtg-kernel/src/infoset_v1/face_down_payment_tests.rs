@@ -559,6 +559,7 @@ fn issue1622_an_open_repurposing_bay_search_keeps_its_number() {
 
 #[cfg(feature = "eternal-fixtures")]
 mod eternal {
+    use super::super::copied_permanent;
     use super::*;
 
     const BOMBARDIERS: &str = "Broadside Bombardiers";
@@ -665,6 +666,168 @@ mod eternal {
     #[test]
     fn issue1622_repurposing_bay_counts_a_real_face_down_artifact_as_zero() {
         finds_one_more_than_the_ring("Repurposing Bay");
+    }
+
+    /// What `me` sacrifices for Oswald Fiddlebender: a Sol Ring that was
+    /// manifested, one that is face up, or Phantasmal Image as a copy of
+    /// Hollow One.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Sacrifice {
+        FaceDownRing,
+        FaceUpRing,
+        CopyOfHollowOne,
+    }
+
+    /// Oswald Fiddlebender's ability waits, paid with `sacrifice`. All cards of
+    /// `me` outside their library are public, so each export knows which cards
+    /// are in it.
+    fn oswald_waits(me: PlayerId, sacrifice: Sacrifice) -> (GameState, [Vec<u16>; 2]) {
+        const HOLLOW: &str = "Hollow One";
+        const OSWALD: &str = "Oswald Fiddlebender";
+        let third = match sacrifice {
+            // It makes a face-down permanent an artifact.
+            Sacrifice::FaceDownRing => "Mycosynth Lattice",
+            Sacrifice::FaceUpRing => "Grim Monolith",
+            Sacrifice::CopyOfHollowOne => "Phantasmal Image",
+        };
+        let hand = [HOLLOW, OSWALD, third];
+        let library = [
+            "Sol Ring",
+            "Nihil Spellbomb",
+            "Ichor Wellspring",
+            "Trinisphere",
+            "Wurmcoil Engine",
+        ];
+        let (mut state, lists) = game(me, &[&hand[..], &library[..]].concat());
+        let [hollow, oswald, third] = hand.map(|name| hand_card(&state, me, def(name)));
+        copied_permanent::put(&mut state, hollow, Zone::Battlefield);
+        let paid = if sacrifice == Sacrifice::CopyOfHollowOne {
+            let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
+            copied_permanent::cast(&mut state, me, third, &mana, &[]);
+            assert_eq!(state.objects.get(third).card_def, def(HOLLOW));
+            third
+        } else {
+            copied_permanent::put(&mut state, third, Zone::Battlefield);
+            let ring = state.players[me.index()].library[0];
+            assert_eq!(state.objects.get(ring).card_def, def("Sol Ring"));
+            enter(&mut state, me, ring, sacrifice == Sacrifice::FaceDownRing);
+            ring
+        };
+        copied_permanent::put(&mut state, oswald, Zone::Battlefield);
+        state.objects.get_mut(oswald).summoning_sick = false;
+        assert!(state.players[me.index()].hand.is_empty());
+        float(&mut state, me, &[(ManaColor::W, 1)]);
+        drive(&mut state, |_, _| None);
+        act(&mut state, Action::ActivateAbility(oswald, 0)).unwrap();
+        pay_for_ability(&mut state, paid, me);
+        let face_down = sacrifice == Sacrifice::FaceDownRing;
+        assert_eq!(!payment(&state).face_down_v1.is_empty(), face_down);
+        (state, lists)
+    }
+
+    /// The cards that a search offers, by name, as what waits on the stack
+    /// resolves: in the game itself, saved and loaded, and in every export for
+    /// both players. Also returns how many exports there were. One may be
+    /// missing only if it is without #1622's mark too.
+    fn offers(
+        state: &GameState,
+        lists: &[Vec<u16>; 2],
+        label: &str,
+    ) -> (Vec<(String, Vec<&'static str>)>, usize) {
+        let template = import_template();
+        let mut games = vec![
+            (format!("{label}, live"), state.clone()),
+            (format!("{label}, saved"), reloaded(state)),
+        ];
+        let own = games.len();
+        for (mode, export) in EXPORT_MODES {
+            for viewer in SEATS {
+                let at = format!("{label}, {mode}, {viewer:?}");
+                match export(&token_input(state, viewer, lists)) {
+                    Ok(out) => {
+                        let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+                        let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
+                        let imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
+                        games.push((at, imported.game_state().clone()));
+                    }
+                    Err(ExportErrorV1::Refused { .. }) => {
+                        let before = export(&token_input(&unmarked(state), viewer, lists));
+                        assert!(
+                            matches!(before, Err(ExportErrorV1::Refused { .. })),
+                            "{at}: only the mark makes this export refuse"
+                        );
+                    }
+                    Err(other) => panic!("{at}: {other:?}"),
+                }
+            }
+        }
+        let exports = games.len() - own;
+        let mut found = Vec::new();
+        for (at, mut game) in games {
+            let mut names = Vec::new();
+            drive(&mut game, |state, decision| match decision {
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => None,
+                Decision::CastSpellOrPass { .. } => Some(Action::Pass),
+                Decision::ChooseEffectTargets { legal_targets, .. } => {
+                    for target in legal_targets {
+                        let Target::Object(card) = target else {
+                            panic!("{at}: {target:?} is no card");
+                        };
+                        let card_def = state.objects.get(*card).card_def;
+                        names.push(crate::card_def::CARD_DEFS[usize::from(card_def)].name);
+                    }
+                    None
+                }
+                other => panic!("{at}: unexpected choice: {other:?}"),
+            });
+            found.push((at, names));
+        }
+        (found, exports)
+    }
+
+    /// Oswald finds mana value 1 for a face-down Sol Ring and 2 for one that is
+    /// face up, whoever goes on with the game. For the face-down one, some
+    /// exports refuse the game, with #1622's mark or without it.
+    #[test]
+    fn issue1622_oswald_finds_one_more_than_a_sol_ring_in_every_export() {
+        for me in SEATS {
+            for (sacrifice, wanted) in [
+                (Sacrifice::FaceDownRing, "Nihil Spellbomb"),
+                (Sacrifice::FaceUpRing, "Ichor Wellspring"),
+            ] {
+                let (state, lists) = oswald_waits(me, sacrifice);
+                let label = format!("{me:?}, {sacrifice:?}");
+                let (found, exports) = offers(&state, &lists, &label);
+                assert!(exports > 0, "{label}");
+                if sacrifice == Sacrifice::FaceUpRing {
+                    assert_eq!(exports, 2 * EXPORT_MODES.len(), "{label}");
+                }
+                for (at, names) in found {
+                    assert_eq!(names, [wanted], "{at}");
+                }
+            }
+        }
+    }
+
+    /// For a copy, Oswald must never offer a card that the rules don't allow.
+    /// Hollow One has mana value 5, so only Wurmcoil Engine is right. The
+    /// payment names Phantasmal Image, and 1 more than its own mana value would
+    /// be Trinisphere. He doesn't offer Wurmcoil Engine yet, which is the open
+    /// part of #1622. This test holds with and without that.
+    #[test]
+    fn issue1622_oswald_offers_no_wrong_card_for_a_copy() {
+        for me in SEATS {
+            let (state, lists) = oswald_waits(me, Sacrifice::CopyOfHollowOne);
+            assert_eq!(payment(&state).card_def, def("Phantasmal Image"));
+            let label = format!("{me:?}, a copy");
+            let (found, exports) = offers(&state, &lists, &label);
+            // Version 1 refuses every game with a copy.
+            assert_eq!(exports, 2 * (EXPORT_MODES.len() - 1), "{label}");
+            for (at, names) in found {
+                let right = names.iter().all(|&name| name == "Wurmcoil Engine");
+                assert!(right, "{at}: {names:?}");
+            }
+        }
     }
 
     /// Curie, Emergent Intelligence exiles an artifact creature as a cost. The
