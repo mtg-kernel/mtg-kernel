@@ -34409,8 +34409,7 @@ fn advance_step(state: &mut GameState) {
     }
     // Necropotence: "Skip your draw step."
     #[cfg(feature = "popular-202612-fixtures")]
-    if next == Step::Draw
-        && crate::popular_vintage_v1::skips_draw_step(state, state.active_player)
+    if next == Step::Draw && crate::popular_vintage_v1::skips_draw_step(state, state.active_player)
     {
         next = Step::Main1;
     }

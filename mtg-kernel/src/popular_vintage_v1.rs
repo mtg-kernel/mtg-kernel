@@ -686,7 +686,7 @@ fn sources_to_pay(state: &GameState, player: PlayerId, difference: u8) -> Option
         return Some(Vec::new());
     }
     let life = state.players[player.index()].life;
-    let tombs = usize::try_from((life - 1) / ANCIENT_TOMB_DAMAGE).unwrap_or(0);
+    let tombs = usize::try_from(life.saturating_sub(1) / ANCIENT_TOMB_DAMAGE).unwrap_or(0);
     let mut sources = MANUAL_SOURCES
         .into_iter()
         .flat_map(|name| {
@@ -695,10 +695,11 @@ fn sources_to_pay(state: &GameState, player: PlayerId, difference: u8) -> Option
             } else {
                 usize::MAX
             };
-            active_permanents(state, name, Some(player)).take(most)
-        })
-        .filter(|&source| {
-            !crate::engine::available_mana_ability_choices(player, source, state).is_empty()
+            active_permanents(state, name, Some(player))
+                .filter(move |&source| {
+                    !crate::engine::available_mana_ability_choices(player, source, state).is_empty()
+                })
+                .take(most)
         })
         .collect::<Vec<_>>();
     if sources.is_empty() || !pays(&sources) {

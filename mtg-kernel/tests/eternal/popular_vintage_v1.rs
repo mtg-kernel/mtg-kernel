@@ -1432,6 +1432,23 @@ fn popular_transmute_artifact_pays_with_ancient_tomb_city_and_the_lotuses() {
         assert_eq!(floating, left, "{names:?}");
     }
 
+    // A tapped Ancient Tomb doesn't count against the life budget for an
+    // untapped one.
+    let mut state = game(P0);
+    state.players[0].life = 4;
+    let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+    let spent_tomb = put(&mut state, P0, "Ancient Tomb", Zone::Battlefield);
+    state.objects.get_mut(spent_tomb).tapped = true;
+    let ready_tomb = put(&mut state, P0, "Ancient Tomb", Zone::Battlefield);
+    let vault = put(&mut state, P0, "Time Vault", Zone::Library);
+    transmute(&mut state, P0, 0, mox, Some(vault));
+    asks_to_pay(&mut state, vault);
+    choose(&mut state, &[vault]);
+    settled(&mut state);
+    assert_eq!(zone(&state, vault), Zone::Battlefield);
+    assert!(state.objects.get(ready_tomb).tapped);
+    assert_eq!(state.players[0].life, 2);
+
     // Too little mana, or Ancient Tomb's damage would end the game: there is
     // no question, and nothing is used.
     for (source, life) in [("Lotus Petal", 20), ("Ancient Tomb", 2)] {
@@ -1502,7 +1519,8 @@ fn popular_transmute_artifact_cage_and_priest_stop_a_creature() {
             transmute(&mut state, P0, 0, given, Some(metamorph));
             if let Some(pays) = pays {
                 asks_to_pay(&mut state, metamorph);
-                choose(&mut state, if pays { &[metamorph] } else { &[] });
+                let picked = [metamorph];
+                choose(&mut state, if pays { &picked } else { &[] });
             }
             settled(&mut state);
             assert_eq!(zone(&state, metamorph), end, "{label}");
