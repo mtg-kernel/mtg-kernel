@@ -3227,6 +3227,300 @@ mod bloodletter_payments {
             }
         }
     }
+
+    /// #1502. The Wondrous Wasp takes a creature's abilities for as long as it
+    /// remains on the battlefield. The life for Fire Covenant is paid while it
+    /// binds the Bloodletter, so nothing is doubled. The payment stays right
+    /// when the Wasp phases out or leaves before Fire Covenant resolves.
+    mod under_the_wondrous_wasp {
+        use super::*;
+        use mtg_kernel::eternal_cube_c7c_v1::WaspStingV1;
+
+        fn stings(state: &mut GameState) -> &mut Vec<WaspStingV1> {
+            &mut state
+                .eternal_v1
+                .as_mut()
+                .expect("the Wasp was in this game")
+                .c7c
+                .wasp_stings
+        }
+
+        /// `player` casts The Wondrous Wasp ({1}{U}, flash) at their next
+        /// priority, and its entry trigger chooses `creature`. Returns the
+        /// Wasp, with that trigger waiting on the stack.
+        fn wasp_aims(state: &mut GameState, player: PlayerId, creature: ObjectId) -> ObjectId {
+            let wasp = put(state, player, "The Wondrous Wasp", Zone::Hand);
+            run_until(state, priority_for(player));
+            pool(state, player, &[ManaColor::U], 1);
+            act(state, Action::CastSpell(wasp));
+            run_until(
+                state,
+                |_, decision| matches!(decision, Decision::ChooseTargets { spell, .. } if *spell == wasp),
+            );
+            choose(state, Target::Object(creature));
+            wasp
+        }
+
+        /// The same, and the trigger has resolved: `creature` has lost its
+        /// abilities.
+        fn wasp_binds(state: &mut GameState, player: PlayerId, creature: ObjectId) -> ObjectId {
+            let wasp = wasp_aims(state, player, creature);
+            let binds =
+                |state: &GameState| {
+                    state.eternal_v1.as_ref().is_some_and(|eternal| {
+                        eternal.c7c.wasp_stings.iter().any(|sting| {
+                            sting.wasp.object == wasp && sting.target.object == creature
+                        })
+                    })
+                };
+            run_until(state, |state, decision| {
+                at_priority(decision) && binds(state)
+            });
+            assert_eq!(state.objects.get(wasp).zone, Zone::Battlefield);
+            wasp
+        }
+
+        /// The Wasp binds the Bloodletter, and Fire Covenant is paid for: 1
+        /// life, not 2. The Wasp takes the Tidebinder's place on the board.
+        fn wasp_binds_and_pay(state: &mut GameState, active: PlayerId) -> Board {
+            let caster = active.opponent();
+            let letter = put_bloodletter(state, active);
+            let victim = put(state, active, "Wall of Roots", Zone::Battlefield);
+            let wasp = wasp_binds(state, caster, letter);
+            let covenant = pay(state, caster, victim, 1);
+            Board {
+                caster,
+                letter,
+                victim,
+                tidebinder: wasp,
+                covenant,
+            }
+        }
+
+        /// The Wasp stops after the payment. The save loads, Fire Covenant
+        /// resolves live and reloaded, and then no record is left.
+        fn wasp_ends_after_the_payment(how: End) {
+            for active in SEATS {
+                for player in SEATS {
+                    let mut state = start(active);
+                    let board = wasp_binds_and_pay(&mut state, active);
+                    assert!(!refused(&state));
+                    end(&mut state, how, player, board.tidebinder);
+                    // Before #1533 this save was refused.
+                    assert!(!refused(&state), "{active:?} {player:?}");
+                    let mut state = resolves(state, &board);
+                    assert!(stings(&mut state).is_empty());
+                    assert!(rows(&mut state).is_empty());
+                    assert!(!refused(&state));
+                }
+            }
+        }
+
+        #[test]
+        fn issue1502_the_wasp_phases_out_after_the_payment() {
+            wasp_ends_after_the_payment(End::PhasesOut);
+        }
+
+        #[test]
+        fn issue1502_the_wasp_dies_after_the_payment() {
+            wasp_ends_after_the_payment(End::Dies);
+        }
+
+        #[test]
+        fn issue1502_the_wasp_is_bounced_after_the_payment() {
+            wasp_ends_after_the_payment(End::IsBounced);
+        }
+
+        #[test]
+        fn issue1502_the_wasp_is_exiled_after_the_payment() {
+            wasp_ends_after_the_payment(End::IsExiled);
+        }
+
+        /// A Tidebinder and the Wasp both bind the Bloodletter. One goes
+        /// before the payment and the other after it. The payment is right
+        /// because of the second one. If that is the Tidebinder, this already
+        /// works.
+        #[test]
+        fn issue1502_the_last_of_two_ends_after_the_payment() {
+            for active in SEATS {
+                for how in [End::PhasesOut, End::Dies] {
+                    for wasp_is_last in [false, true] {
+                        let caster = active.opponent();
+                        let mut state = start(active);
+                        let letter = put_bloodletter(&mut state, active);
+                        let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+                        let ability = shot(&mut state, active, letter);
+                        let tidebinder = tidebinder_counters(&mut state, caster, ability);
+                        let wasp = wasp_binds(&mut state, caster, letter);
+                        let [first, last] = if wasp_is_last {
+                            [tidebinder, wasp]
+                        } else {
+                            [wasp, tidebinder]
+                        };
+                        end(&mut state, how, active, first);
+                        let covenant = pay(&mut state, caster, victim, 1);
+                        end(&mut state, how, active, last);
+                        // Before #1533 this save was refused if the Wasp was
+                        // last.
+                        assert!(!refused(&state), "{active:?} {how:?} {wasp_is_last}");
+                        let board = Board {
+                            caster,
+                            letter,
+                            victim,
+                            tidebinder: last,
+                            covenant,
+                        };
+                        resolves(state, &board);
+                    }
+                }
+            }
+        }
+
+        /// The caster takes control of the Bloodletter with Dominate before or
+        /// after the Wasp stops binding it.
+        #[test]
+        fn issue1502_the_bloodletter_is_stolen_after_the_wasps_payment() {
+            for active in SEATS {
+                for how in [End::PhasesOut, End::Dies] {
+                    for stolen_first in [true, false] {
+                        let mut state = start(active);
+                        let board = wasp_binds_and_pay(&mut state, active);
+                        if !stolen_first {
+                            end(&mut state, how, active, board.tidebinder);
+                        }
+                        aim(
+                            &mut state,
+                            board.caster,
+                            DOMINATE,
+                            board.letter,
+                            Zone::Battlefield,
+                        );
+                        if stolen_first {
+                            end(&mut state, how, active, board.tidebinder);
+                        }
+                        // Before #1533 this save was refused.
+                        assert!(!refused(&state), "{active:?} {how:?} {stolen_first}");
+                        resolves(state, &board);
+                    }
+                }
+            }
+        }
+
+        /// In `caster`'s turn `active`'s own Wasp takes the Bloodletter's
+        /// abilities, and so does `caster`'s if `both`. In the end step
+        /// `active`'s Wasp phases out. It is `active`'s turn now, and that Wasp
+        /// is back without its effect. Returns the Bloodletter, a creature for
+        /// Fire Covenant, and the Wasp whose effect goes on.
+        fn own_wasp_is_back(
+            state: &mut GameState,
+            active: PlayerId,
+            both: bool,
+        ) -> (ObjectId, ObjectId, Option<ObjectId>) {
+            let caster = active.opponent();
+            let letter = put_bloodletter(state, active);
+            let victim = put(state, active, "Wall of Roots", Zone::Battlefield);
+            let own = wasp_binds(state, active, letter);
+            let other = both.then(|| wasp_binds(state, caster, letter));
+            run_until(state, |state, decision| {
+                at_priority(decision) && state.active_player == caster && state.step == Step::End
+            });
+            phase_out_with_gates(state, active, own);
+            to_main_of(state, active);
+            assert!(!phased_out(state, own));
+            assert_eq!(state.objects.get(own).zone, Zone::Battlefield);
+            let left = stings(state)
+                .iter()
+                .map(|sting| sting.wasp.object)
+                .collect::<Vec<_>>();
+            assert_eq!(left, Vec::from_iter(other));
+            (letter, victim, other)
+        }
+
+        /// Each player's Wasp took the Bloodletter's abilities. One has phased
+        /// out and is back without its effect, so only the other one binds the
+        /// Bloodletter when the life is paid. It goes while Fire Covenant
+        /// waits, and with `exiled` the Bloodletter goes after it.
+        fn the_last_wasp_goes(exiled: bool) {
+            for active in SEATS {
+                for how in [End::PhasesOut, End::Dies] {
+                    let caster = active.opponent();
+                    let mut state = start(caster);
+                    let (letter, victim, wasp) = own_wasp_is_back(&mut state, active, true);
+                    let wasp = wasp.expect("both have one");
+                    let covenant = pay(&mut state, caster, victim, 1);
+                    assert!(!refused(&state));
+                    end(&mut state, how, active, wasp);
+                    if exiled {
+                        aim(&mut state, active, SWORDS, letter, Zone::Exile);
+                    }
+                    // Before #1533 this save was refused.
+                    assert!(!refused(&state), "{active:?} {how:?}");
+                    let board = Board {
+                        caster,
+                        letter,
+                        victim,
+                        tidebinder: wasp,
+                        covenant,
+                    };
+                    resolves(state, &board);
+                }
+            }
+        }
+
+        #[test]
+        fn issue1502_the_second_wasp_goes_after_the_payment() {
+            the_last_wasp_goes(false);
+        }
+
+        #[test]
+        fn issue1502_the_second_wasp_and_then_the_bloodletter_go_after_the_payment() {
+            the_last_wasp_goes(true);
+        }
+
+        /// The Wasp is back without its effect, so the Bloodletter doubles the
+        /// payment. Then the Bloodletter phases out while Fire Covenant waits.
+        /// This is #1533's fifth position.
+        #[test]
+        fn issue1502_the_bloodletter_phases_out_after_the_wasp_came_back() {
+            for active in SEATS {
+                for player in SEATS {
+                    let caster = active.opponent();
+                    let mut state = start(caster);
+                    let (letter, victim, _) = own_wasp_is_back(&mut state, active, false);
+                    let covenant = pay(&mut state, caster, victim, 2);
+                    assert!(!refused(&state));
+                    phase_out_with_gates(&mut state, player, letter);
+                    // Before #1533 this save was refused.
+                    assert!(!refused(&state), "{active:?} {player:?}");
+                    let board = Board {
+                        caster,
+                        letter,
+                        victim,
+                        // None binds it in this turn.
+                        tidebinder: letter,
+                        covenant,
+                    };
+                    resolves(state, &board);
+                }
+            }
+        }
+
+        /// Dress Down enters after the payment, while the Wasp still binds the
+        /// Bloodletter.
+        #[test]
+        fn issue1502_dress_down_enters_while_the_wasp_binds() {
+            for active in SEATS {
+                for player in SEATS {
+                    let mut state = start(active);
+                    let board = wasp_binds_and_pay(&mut state, active);
+                    casts_dress_down(&mut state, player);
+                    // Before #1533 this save was refused.
+                    assert!(!refused(&state), "{active:?} {player:?}");
+                    resolves(state, &board);
+                }
+            }
+        }
+    }
 }
 
 /// #1503: Stasis makes players skip their untap steps, and permanents phase in
