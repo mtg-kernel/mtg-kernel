@@ -8,10 +8,10 @@ use super::projection::{
 };
 use super::rewrite::{has_tag, tagged_value, ClassV1, RefV1, ResolvedV1, WalkerV1};
 use super::{ExportErrorV1, FaultCodeV1, HandleV1, RefusalCodeV1, INFOSET_SCHEMA_V1};
-use crate::ids::{ObjectId, PlayerId};
+use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::state::{
     Counters, GameObject, GameState, HandKnowledgeEntry, LibraryKnowledgeEntry, ObjectStateV4,
-    ObservationNoteV1, Zone,
+    ObservationNoteV1, StackItemKind, Target, Zone,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -1164,6 +1164,47 @@ pub(crate) fn delayed_trigger_rows_v1(
     Ok(out)
 }
 
+/// The receipt of the cast that put `spell` on the stack as `item`, while the
+/// spell's span still starts with that cast. An earlier cast of the same card
+/// and a card that has left the stack give none.
+fn live_cast_receipt_v1(
+    state: &GameState,
+    projection: &ProjectionV1,
+    spell: ObjectId,
+    item: StackItemId,
+) -> Option<usize> {
+    use crate::event::CommittedEvent as E;
+    let history = &state.engine.event_history;
+    let cast_at = projection.current_span(spell)?.start_event;
+    let receipt_at = cast_at.checked_sub(1)?;
+    let same_cast = matches!(history.get(receipt_at),
+        Some(E::PublishedCastIdentityV1 { receipt })
+            if receipt.spell == spell && receipt.stack_item_id == item)
+        && matches!(history.get(cast_at), Some(E::SpellCast { spell: cast, .. }) if *cast == spell);
+    same_cast.then_some(receipt_at)
+}
+
+/// Show and Tell and Animate Dead prove their own cast again: Show and Tell
+/// when it resolves, Animate Dead once it has entered. The receipt comes just
+/// before the spell's span, so the usual rule doesn't link it. The waiting
+/// spell already shows everything this link shows.
+fn live_cast_receipts_v1<'a>(
+    state: &'a GameState,
+    projection: &'a ProjectionV1,
+) -> impl Iterator<Item = (usize, ObjectId)> + 'a {
+    waiting_rows_v1(state)
+        .filter(|row| row.kind == StackItemKind::Spell && !row.is_copy)
+        .filter(|row| {
+            let name = card_name(state.objects.get(row.source).card_def);
+            matches!(name, "Show and Tell" | "Animate Dead")
+        })
+        .filter_map(|row| {
+            let item = row.v4.stack_item_id;
+            let at = live_cast_receipt_v1(state, projection, row.source, item)?;
+            Some((at, row.source))
+        })
+}
+
 /// A spell cast by paying X life proves that payment again until it has
 /// resolved, so the payment and the receipt of the cast must name the spell.
 /// Both records come before the cast marker that starts the spell's span, and
@@ -1186,18 +1227,7 @@ fn live_life_payments_v1(
         else {
             continue;
         };
-        let Some(span) = projection.current_span(*spell) else {
-            continue;
-        };
-        let Some(receipt_at) = span.start_event.checked_sub(1) else {
-            continue;
-        };
-        let same_cast = matches!(history.get(receipt_at),
-            Some(E::PublishedCastIdentityV1 { receipt })
-                if receipt.spell == *spell && receipt.stack_item_id == *stack_item)
-            && matches!(history.get(span.start_event),
-                Some(E::SpellCast { spell: cast, .. }) if cast == spell);
-        if same_cast {
+        if let Some(receipt_at) = live_cast_receipt_v1(state, projection, *spell, *stack_item) {
             links.extend([(at, *spell), (receipt_at, *spell)]);
         }
     }
@@ -1482,6 +1512,149 @@ fn continuation_links(state: &GameState, projection: &ProjectionV1) -> BTreeSet<
         }
     }
     links
+}
+
+/// How versions 2 to 4 link the records that the engine compares with other
+/// history rows at every step. Each set names a card in a history row.
+#[derive(Default)]
+struct RecordLinksV1 {
+    /// Linked to the card that a waiting ability names. Everything here was
+    /// public, and the waiting ability already names the same card.
+    waiting: BTreeSet<(usize, ObjectId)>,
+    /// Linked to a card that the viewer has followed since one of the rows.
+    followed: BTreeSet<(usize, ObjectId)>,
+    /// The viewer has lost the card since, so one stand-in takes its place in
+    /// all of these rows: an index into `counts`.
+    shared: HashMap<(usize, ObjectId), usize>,
+    /// The zone changes that each shared stand-in counts.
+    counts: Vec<u32>,
+}
+
+impl RecordLinksV1 {
+    /// Keeps `object` the same card in all of `rows`, for a record that no
+    /// waiting ability names. `g` is its generation in the record. `left` is
+    /// its departure, if the engine goes back from the card's present place
+    /// to the time of the record.
+    fn keep_together(
+        &mut self,
+        export: &RecordExportV1<'_>,
+        (object, g): (ObjectId, u32),
+        rows: &[usize],
+        left: Option<usize>,
+    ) -> Result<(), ExportErrorV1> {
+        let projection = export.projection;
+        let span = projection
+            .current_span(object)
+            .filter(|_| export.known.contains_key(&object));
+        if span.is_some_and(|span| {
+            span.start_gen <= g && rows.iter().all(|&at| span.start_event <= at)
+        }) {
+            return Ok(());
+        }
+        // Two cards of one name and owner left in one batch. A viewer can't
+        // tell which is which, so no link may follow either of them.
+        let end = projection.span_of(object, g).and_then(|span| span.end);
+        let twin = batch_twin_v1(export.state, projection, export.bounds, object, &[g])
+            .is_some_and(|(_, item, ..)| end.is_some_and(|end| end.item == item));
+        if twin && left.is_some() {
+            return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
+        }
+        let followed =
+            span.is_some_and(|span| span.start_gen == g + 1 && rows.contains(&span.start_event));
+        if followed && !twin {
+            self.followed.extend(rows.iter().map(|&at| (at, object)));
+            return Ok(());
+        }
+        // A doubled trigger has two records of one entry and one departure.
+        let known = rows.iter().find_map(|&at| self.shared.get(&(at, object)));
+        let shared = known.copied().unwrap_or_else(|| {
+            self.counts.push(0);
+            self.counts.len() - 1
+        });
+        if left.is_some() {
+            self.counts[shared] = 1;
+        }
+        self.shared
+            .extend(rows.iter().map(|&at| ((at, object), shared)));
+        Ok(())
+    }
+}
+
+/// What the links of a record depend on.
+struct RecordExportV1<'a> {
+    state: &'a GameState,
+    projection: &'a ProjectionV1,
+    bounds: &'a [usize],
+    /// The cards that have a handle.
+    known: &'a HashMap<ObjectId, u32>,
+}
+
+/// Animate Dead, Recurring Nightmare, Goblin Welder and Oath of Druids record
+/// each ability when it goes onto the stack. For the rest of the game the
+/// engine compares that record with other rows about the same card: the entry
+/// and the departure of the Aura, the return of the Nightmare to a hand, or
+/// the tap of the Welder. All of them were public.
+fn ability_record_links_v1(
+    export: &RecordExportV1<'_>,
+    links: &mut RecordLinksV1,
+) -> Result<(), ExportErrorV1> {
+    use crate::event::CommittedEvent as E;
+    let state = export.state;
+    let history = &state.engine.event_history;
+    let kinds = [crate::event_history_v1::EventKindV1::CopyProducerAbilityPublishedV1];
+    for (at, event) in history.of_kinds_v2(&kinds) {
+        let E::CopyProducerAbilityPublishedV1 { publication } = event else {
+            continue;
+        };
+        let source = publication.source.source;
+        let taps =
+            |&i: &usize| matches!(history.get(i), Some(E::Tap { object }) if *object == source);
+        let moves = |&i: &usize| {
+            matches!(history.get(i),
+                Some(E::ZoneChange { object, .. }) if *object == source)
+        };
+        let leaves = |&i: &usize| {
+            matches!(history.get(i),
+                Some(E::ZoneChange { object, from: Zone::Battlefield, .. }) if *object == source)
+        };
+        let evidence_at = publication.evidence_at;
+        let mut rows = vec![at];
+        let mut left = None;
+        let mut entry = None;
+        match card_name(publication.source.card_def) {
+            "Goblin Welder" => rows.extend((evidence_at..at).rev().find(taps)),
+            "Recurring Nightmare" => rows.extend((evidence_at..at).find(leaves)),
+            "Animate Dead" => {
+                entry = Some(evidence_at);
+                left = (evidence_at + 1..history.len()).find(leaves);
+                rows.extend(entry.into_iter().chain(left));
+            }
+            _ => {}
+        }
+        if waiting_rows_v1(state).any(|row| row.v4.stack_item_id == publication.item) {
+            let host = publication.source.attached_to.map(|link| link.object);
+            let targets = publication
+                .targets
+                .iter()
+                .filter_map(|target| match target {
+                    Target::Object(object) => Some(*object),
+                    _ => None,
+                });
+            let named = std::iter::once(source).chain(host).chain(targets);
+            links.waiting.extend(named.map(|object| (at, object)));
+            links.waiting.extend(rows.iter().map(|&row| (row, source)));
+            // The engine goes back from the Aura's present place to its entry.
+            if let Some(entry) = entry {
+                let seen = |i: &usize| export.projection.event_observed[*i].contains(&source);
+                let later = (entry + 1..history.len()).filter(moves).filter(seen);
+                links.waiting.extend(later.map(|row| (row, source)));
+            }
+            continue;
+        }
+        let card = (source, publication.source.zone_change_count);
+        links.keep_together(export, card, &rows, left)?;
+    }
+    Ok(())
 }
 
 pub(crate) const R2_LIMITED_CATALOG_DETAIL: &str =
@@ -1952,7 +2125,9 @@ fn export_versioned(
 
     let bounds = projection.batch_bounds(input.marks);
     for (r, _) in &checked_refs {
-        if !hand.reveal_refuses(r) && batch_twin_v1(state, &projection, &bounds, r).is_some() {
+        if !hand.reveal_refuses(r)
+            && batch_twin_v1(state, &projection, &bounds, r.object, &r.generations).is_some()
+        {
             return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
         }
     }
@@ -2437,6 +2612,20 @@ fn export_versioned(
         }
     }
     continuation.extend(trigger_spells);
+    let mut records = RecordLinksV1::default();
+    if visibility_v2 {
+        let export = RecordExportV1 {
+            state,
+            projection: &projection,
+            bounds: &bounds,
+            known: &new_id,
+        };
+        records
+            .waiting
+            .extend(live_cast_receipts_v1(state, &projection));
+        ability_record_links_v1(&export, &mut records)?;
+        continuation.append(&mut records.followed);
+    }
     let linkable = |r: &RefV1| -> bool {
         if matches!(r.class, ClassV1::Event(e) if continuation.contains(&(e, r.object))) {
             return true;
@@ -2606,6 +2795,8 @@ fn export_versioned(
     waiting_markers.extend(live_ornament_markers_v1(state));
     waiting_markers.extend(live_denial_markers_v1(state, &projection));
     waiting_markers.extend(trigger_sources);
+    waiting_markers.append(&mut records.waiting);
+    let mut shared_ids: Vec<Option<u32>> = vec![None; records.counts.len()];
     let life_payments = if visibility_v2 {
         live_life_payments_v1(state, &projection)
     } else {
@@ -2638,6 +2829,24 @@ fn export_versioned(
                 });
                 paid_k += 1;
                 return Ok(Some((id, vec![0; r.generations.len()])));
+            }
+            if let ClassV1::Event(e) = r.class {
+                if let Some(&shared) = records.shared.get(&(e, o)) {
+                    let id = *shared_ids[shared].get_or_insert_with(|| {
+                        let owner = state.objects.get(o).owner;
+                        let count = records.counts[shared];
+                        let def = own_card_v1(state, o);
+                        let id = tomb_base + tombstones.len() as u32;
+                        tombstones.push(template(owner, def, Zone::Command, count));
+                        handles.push(HandleV1::H {
+                            e: e as u32,
+                            j: r.slot,
+                            named: true,
+                        });
+                        id
+                    });
+                    return Ok(Some((id, vec![0; r.generations.len()])));
+                }
             }
             let raw_history = is(MutantV1::L4) && r.class != ClassV1::Live;
             if let Some(&id) = new_id.get(&o) {
@@ -3027,7 +3236,13 @@ fn export_versioned(
     crate::effect::refresh_binding_fingerprints_v1(&mut out);
     crate::eternal_cards_v1::owned_draws_v1::row_hashes::rebuild_v1(state, &mut out)
         .map_err(|error| refuse(RefusalCodeV1::R2, error))?;
-    static_assertions(&out, &handles, v)?;
+    let counted: BTreeSet<u32> = shared_ids
+        .iter()
+        .zip(&records.counts)
+        .filter(|&(_, &count)| count == 1)
+        .filter_map(|(id, _)| *id)
+        .collect();
+    static_assertions(&out, &handles, v, &counted)?;
     // Lead ruling 19: every other test passed, so the reveal-triggered rule
     // is the sole refusing test: ineligible by definition, not C5.
     if !hand.reveal.is_empty() || reveal_used.get() {
@@ -3037,6 +3252,9 @@ fn export_versioned(
     // A reveal refusal's state carries placeholder references, which that
     // check would misread as a broken continuation.
     stack_continuation_assertions(&out)?;
+    if visibility_v2 {
+        record_assertions_v1(&out)?;
+    }
     // Rebinding the hand can make a cleanup decision exportable even when
     // a spell's earlier departure became two unrelated history handles.
     // Advance checks that pair before it can offer the discard. Keep the
@@ -3103,6 +3321,20 @@ fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
     Ok(())
 }
 
+/// The engine compares the records of [`RecordLinksV1`] with other history
+/// rows at every step. A game in which they don't agree would stop, so refuse
+/// to export it.
+fn record_assertions_v1(out: &GameState) -> Result<(), ExportErrorV1> {
+    crate::copy_entry_v1::validate_retained_abilities(out).map_err(record_refusal_v1)
+}
+
+fn record_refusal_v1(error: String) -> ExportErrorV1 {
+    refuse(
+        RefusalCodeV1::R2,
+        format!("the record of an ability would not authenticate after the import: {error}"),
+    )
+}
+
 fn stack_continuation_refusal_v1(error: String) -> ExportErrorV1 {
     refuse(
         RefusalCodeV1::R2,
@@ -3133,13 +3365,14 @@ pub(crate) fn batch_twin_v1(
     state: &GameState,
     projection: &ProjectionV1,
     bounds: &[usize],
-    r: &RefV1,
+    object: ObjectId,
+    generations: &[u32],
 ) -> Option<(u32, usize, Zone, ObjectId)> {
-    let track = projection.objects.get(r.object.0 as usize)?;
-    let o = state.objects.get(r.object);
-    let name = card_name(own_card_v1(state, r.object));
-    for &g in &r.generations {
-        let from_span = projection.span_of(r.object, g).map(|s| s.start_item);
+    let track = projection.objects.get(object.0 as usize)?;
+    let o = state.objects.get(object);
+    let name = card_name(own_card_v1(state, object));
+    for &g in generations {
+        let from_span = projection.span_of(object, g).map(|s| s.start_item);
         let ends = track
             .spans
             .iter()
@@ -3156,7 +3389,7 @@ pub(crate) fn batch_twin_v1(
             let twin = projection.objects.iter().enumerate().find(|(i, other)| {
                 let id = ObjectId(*i as u32);
                 let other_obj = state.objects.get(id);
-                *i != r.object.0 as usize
+                *i != object.0 as usize
                     && other_obj.owner == o.owner
                     && card_name(own_card_v1(state, id)) == name
                     && other.spans.iter().any(|s| {
@@ -3165,8 +3398,8 @@ pub(crate) fn batch_twin_v1(
                                 && projection.batch_of(bounds, e.item) == batch
                                 && !(end.from == Zone::Stack
                                     && (ceased_copy(state, id, s)
-                                        || copy_of_cast(state, r.object, span, id, s)
-                                        || copy_of_cast(state, id, s, r.object, span)))
+                                        || copy_of_cast(state, object, span, id, s)
+                                        || copy_of_cast(state, id, s, object, span)))
                         })
                     })
             });
@@ -3290,7 +3523,9 @@ pub(crate) fn refusal_diagnostics_v1(input: &ExportInputV1<'_>) -> Value {
         if *region != "live" {
             continue;
         }
-        let Some((g, item, from, twin)) = batch_twin_v1(state, &projection, &bounds, r) else {
+        let Some((g, item, from, twin)) =
+            batch_twin_v1(state, &projection, &bounds, r.object, &r.generations)
+        else {
             continue;
         };
         let o = state.objects.get(r.object);
@@ -3765,11 +4000,13 @@ fn rewrite_timestamps(value: &mut Value, rank: &BTreeMap<u64, u64>) -> Result<()
     Ok(())
 }
 
-/// 6.8's static assertions on the canonical state.
+/// 6.8's static assertions on the canonical state. The stand-ins in `counted`
+/// take a card's place in its departure too, and count that one move.
 fn static_assertions(
     state: &GameState,
     handles: &[HandleV1],
     v: PlayerId,
+    counted: &BTreeSet<u32>,
 ) -> Result<(), ExportErrorV1> {
     let fail = |d: &str| Err(refuse(RefusalCodeV1::R2, format!("static assertion: {d}")));
     let opp = v.opponent();
@@ -3795,7 +4032,8 @@ fn static_assertions(
     for (id, o) in state.objects.iter() {
         match &handles[id.0 as usize] {
             HandleV1::H { .. } => {
-                if o.zone_change_count != 0 || o.zone != Zone::Command {
+                let count = u32::from(counted.contains(&id.0));
+                if o.zone_change_count != count || o.zone != Zone::Command {
                     return fail("tombstones are generation 0 in no zone");
                 }
             }
