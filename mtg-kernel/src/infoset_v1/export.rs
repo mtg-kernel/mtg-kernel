@@ -1870,16 +1870,21 @@ fn name_saved_objects_v1(state: &GameState, tagged: &mut Value) {
 }
 
 /// While the trigger of a Standstill that it has sacrificed still draws, the
-/// engine compares its record with the sacrifice and the departure.
+/// engine compares its record with the sacrifice and the departure, and its
+/// source with the row in which the draws started.
 fn standstill_links_v1(state: &GameState) -> impl Iterator<Item = (usize, ObjectId)> + '_ {
-    use crate::eternal_cards_v1::owned_draws_v1::standstill::bound;
+    use crate::eternal_cards_v1::owned_draws_v1::standstill::{bound, draws_started_at};
     standstill_sacrifices_v1(state)
         .filter(move |&(triggered_at, _)| {
             waiting_effects_v1(state)
                 .any(|effect| bound(effect).is_some_and(|(at, _)| at == triggered_at))
         })
-        .filter_map(move |(triggered_at, rows)| Some((standstill_v1(state, triggered_at)?, rows)))
-        .flat_map(|(card, rows)| rows.map(|at| (at, card)))
+        .filter_map(move |(triggered_at, rows)| {
+            let card = standstill_v1(state, triggered_at)?;
+            let started = draws_started_at(state, triggered_at);
+            Some(rows.into_iter().chain(started).map(move |at| (at, card)))
+        })
+        .flatten()
 }
 
 /// Mogg Fanatic was sacrificed for its own damage. For the rest of the game
