@@ -3080,15 +3080,48 @@ mod bloodletter_payments {
         payment(state).loss.as_mut().expect("life was lost").1 = lost;
     }
 
-    /// #1533: what the game still checks about a payment. A Bloodletter doubles
-    /// two payments of 1 life. Each edit makes the record of the second one
+    /// #1533: a wrong total is still caught. The life that was lost must be X,
+    /// doubled once for each Bloodletter the payment names. A save that leaves
+    /// out the Bloodletter but keeps the doubled loss is refused, and so is one
+    /// that names it with half the loss or with too much. The game stops live
+    /// as well as after a reload.
+    #[test]
+    fn issue1533_a_save_with_a_wrong_total_is_still_refused() {
+        for active in SEATS {
+            let caster = active.opponent();
+            let mut state = start(active);
+            put_bloodletter(&mut state, active);
+            let victim = put(&mut state, active, "Wall of Roots", Zone::Battlefield);
+            let covenant = pay(&mut state, caster, victim, 2);
+            assert_eq!((refused(&state), stops(&state, covenant)), (false, false));
+
+            let mut unnamed = state.clone();
+            payment(&mut unnamed).bloodletters.clear();
+            let mut too_little = state.clone();
+            cost(&mut too_little, 1);
+            let mut too_much = state;
+            cost(&mut too_much, 3);
+            for (what, state) in [
+                ("not named", unnamed),
+                ("too little", too_little),
+                ("too much", too_much),
+            ] {
+                assert_eq!(
+                    (refused(&state), stops(&state, covenant)),
+                    (true, true),
+                    "{active:?}: {what}"
+                );
+            }
+        }
+    }
+
+    /// #1533: what else the game still checks about a payment. A Bloodletter
+    /// doubles two payments of 1 life. Each edit makes the record of the second one
     /// contradict itself, the spell or the rest of the history. The game then
     /// stops, live as well as after a reload. Without the edit it goes on.
     #[test]
     fn issue1533_a_payment_that_contradicts_itself_is_refused() {
-        let edits: [(&str, Edit); 11] = [
-            ("too little was lost", |state, _| cost(state, 1)),
-            ("too much was lost", |state, _| cost(state, 3)),
+        let edits: [(&str, Edit); 8] = [
             ("the loss of the earlier payment", |state, _| {
                 let paid = paid_at(state);
                 let earlier = state
@@ -3108,9 +3141,6 @@ mod bloodletter_payments {
                 *player = player.opponent();
             }),
             ("another X", |state, _| *payment(state).amount += 1),
-            ("the Bloodletter is not named", |state, _| {
-                payment(state).bloodletters.clear()
-            }),
             ("the Bloodletter is named twice", |state, _| {
                 let links = payment(state).bloodletters;
                 let link = links[0];
