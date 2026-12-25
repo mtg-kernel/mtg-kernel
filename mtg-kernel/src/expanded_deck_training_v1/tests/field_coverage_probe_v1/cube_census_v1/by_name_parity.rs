@@ -24,7 +24,7 @@ use crate::ids::PlayerId;
 use crate::limited_session_v1::{
     LimitedJsonlServerV1, LimitedReplyBodyV1, LimitedReplyV1, LIMITED_LONDON_HANDOFF_SCHEMA_V1,
 };
-use crate::rl::{make_legal_action_v5, PlayerSeatV1};
+use crate::rl::{card_name, make_legal_action_v5, PlayerSeatV1};
 use crate::rl_session::{
     FastActorResponseV1, FastActorSessionV1, RlSessionDecisionV1, RlSessionTerminalV1,
 };
@@ -312,13 +312,20 @@ fn census_view(decision: &RlSessionDecisionV1, state: &GameState) -> Value {
     })
 }
 
-/// The known cards come from the view that FlatV9's encoder starts from. The
-/// rows get their ids from the function that the JSON interface uses.
+/// The known cards come from the view that FlatV9's encoder starts from. It
+/// shows a card by its number and leaves the name empty, so the number's name
+/// is added here. The rows get their ids from the function that the JSON
+/// interface uses.
 fn trainer_view(session: &FastActorSessionV1, d: FastActorDecisionV1) -> Result<Value, String> {
     let _scope = crate::flat_policy_v6::v9_scope_v1();
-    let view = session
+    let mut view = session
         .flat_policy_observation_raw_v4(d)
         .map_err(|error| format!("the trainer's view is refused: {error:?}"))?;
+    for card in view.known_hand_cards.iter_mut().flatten() {
+        if card.card_name.is_empty() {
+            card.card_name = card_name(card.stable.card_db_id);
+        }
+    }
     let rows = session
         .diagnostic_current_action_semantics()
         .ok_or("the trainer's decision has no rows")?

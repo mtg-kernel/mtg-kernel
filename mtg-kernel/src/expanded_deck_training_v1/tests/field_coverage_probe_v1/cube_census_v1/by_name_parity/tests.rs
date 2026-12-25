@@ -264,7 +264,25 @@ fn issue1342_by_name_whole_games_match_with_known_cards_for_both_players() {
     let mut with_known_cards = [0; 2];
     for index in 0..6 {
         let game = game(index, SEED + index as u64, [HANDS; 2]);
-        let row = play(&game, Pair::open(&game), panel_picks(game.seed));
+        let mut random = panel_picks(game.seed);
+        let row = play(&game, Pair::open(&game), |pair, decision| {
+            let hands = &decision.observation.known_hand_cards;
+            if let Some(owner) = hands.iter().position(|cards| !cards.is_empty()) {
+                // One known card without its name or with another number.
+                let [census, trainer] = views(pair);
+                for (part, value) in [
+                    ("card_name", json!("")),
+                    ("stable/card_db_id", json!(u16::MAX)),
+                ] {
+                    let mut other = census.clone();
+                    let place = format!("/known_hand_cards/{owner}/0/{part}");
+                    *other.pointer_mut(&place).unwrap() = value;
+                    let seen = difference(&AT_EACH_DECISION, &other, &trainer);
+                    assert_eq!(seen, Some("known_hand_cards"), "{part}");
+                }
+            }
+            random(pair, decision)
+        });
         assert_eq!(row["result"], "match", "{row}");
         assert_eq!(row["paths"], expected_paths());
         for (seat, total) in with_known_cards.iter_mut().enumerate() {
