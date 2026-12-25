@@ -405,6 +405,39 @@ fn validate_pending_replay(
     Ok(())
 }
 
+/// What the replay of an open question's operation shows (#1837).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum QuestionCheckV1 {
+    /// It ends in exactly this game.
+    Genuine,
+    /// It is refused or ends in another game.
+    Different,
+    /// It reached the step limit, or the interval had crossed it before. Nothing
+    /// was compared, so this never says that the question is genuine.
+    StepLimit,
+}
+
+/// Replays the open question's operation for a check that only reads, on a
+/// budget of its own. `validate_pending_replay` also returns `Ok` when it
+/// crosses the bound, so the budget is asked first.
+pub(crate) fn check_question_v1(state: &GameState) -> QuestionCheckV1 {
+    if crate::step_bound_v1::crossed_v1(state).is_err() {
+        return QuestionCheckV1::StepLimit;
+    }
+    let Some(pending) = state.engine.graveyard_order_v1.pending.as_ref() else {
+        return QuestionCheckV1::Different;
+    };
+    let mut meter = Default::default();
+    let validation = validate_pending_replay(state, pending, &mut meter);
+    if crate::step_bound_v1::budget_crossed_v1(meter).is_err() {
+        QuestionCheckV1::StepLimit
+    } else if validation.is_ok() {
+        QuestionCheckV1::Genuine
+    } else {
+        QuestionCheckV1::Different
+    }
+}
+
 fn carry_replay_budget(
     state: &mut GameState,
     budget: crate::event_history_v1::StepBudgetV1,
@@ -2100,6 +2133,451 @@ mod tests {
             Decision::CastSpellOrPass { .. }
         ));
         assert_eq!(state.players[owner.opponent().index()].life, 16);
+    }
+
+    /// A spell whose two cost cards go to the graveyard together. The owner is
+    /// asked for their order after the cast left `pending_cast` and before its
+    /// receipt is written (#1837).
+    struct PaymentQuestionV1 {
+        game: GameState,
+        asked: Decision,
+        owner: PlayerId,
+        spell: ObjectId,
+        /// In the order in which they arrived.
+        cards: [ObjectId; 2],
+    }
+
+    /// `owner` casts `spell` at `target` for its alternative cost, paid with
+    /// `cards`, up to the question about their order.
+    fn pay_until_asked(
+        mut game: GameState,
+        owner: PlayerId,
+        spell: ObjectId,
+        target: Target,
+        cards: [ObjectId; 2],
+    ) -> PaymentQuestionV1 {
+        use crate::engine::CastMode;
+
+        let decision = advance_until_decision(&mut game);
+        assert!(
+            matches!(&decision, Decision::CastSpellOrPass { player, castable_spells, .. }
+                if *player == owner && castable_spells.contains(&spell)),
+            "{decision:?}"
+        );
+        step(&mut game, Action::CastSpell(spell)).unwrap();
+        for _ in 0..8 {
+            let action = match advance_until_decision(&mut game) {
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    assert!(legal_targets.contains(&target));
+                    Action::ChooseTarget(target)
+                }
+                Decision::ChooseCastMode { options, .. } => {
+                    assert!(options.contains(&CastMode::Alternative));
+                    Action::ChooseCastMode(CastMode::Alternative)
+                }
+                Decision::ChooseCostTargets { candidates, .. } => {
+                    let next = cards.iter().find(|card| candidates.contains(card));
+                    Action::ChooseCostTarget(*next.unwrap())
+                }
+                asked @ Decision::ChooseEffectTargets { .. } => {
+                    assert!(
+                        matches!(&asked, Decision::ChooseEffectTargets { player, legal_targets, .. }
+                            if *player == owner && *legal_targets == cards.map(Target::Object)),
+                        "{asked:?}"
+                    );
+                    let question = PaymentQuestionV1 {
+                        game,
+                        asked,
+                        owner,
+                        spell,
+                        cards,
+                    };
+                    check_between_payment_and_receipt(&question);
+                    return question;
+                }
+                other => panic!("unexpected decision: {other:?}"),
+            };
+            step(&mut game, action).unwrap();
+        }
+        panic!("the payment never asked for an order");
+    }
+
+    /// Fireblast sacrifices two Mountains.
+    fn fireblast_question(owner: PlayerId) -> PaymentQuestionV1 {
+        let mut game = ready(owner);
+        let mountains = [0, 1].map(|_| put(&mut game, owner, "Mountain", Zone::Battlefield));
+        let fireblast = put(&mut game, owner, "Fireblast", Zone::Hand);
+        let target = Target::Player(owner.opponent());
+        pay_until_asked(game, owner, fireblast, target, mountains)
+    }
+
+    /// Foil discards an Island card and another card to counter the opponent's
+    /// Lightning Bolt, which is returned too.
+    fn foil_question(owner: PlayerId) -> (PaymentQuestionV1, ObjectId) {
+        let opponent = owner.opponent();
+        let mut game = ready(opponent);
+        let bolt = put(&mut game, opponent, "Lightning Bolt", Zone::Hand);
+        let foil = put(&mut game, owner, "Foil", Zone::Hand);
+        let cards = ["Island", "Opt"].map(|name| put(&mut game, owner, name, Zone::Hand));
+        game.players[opponent.index()].mana_pool[crate::mana::ManaColor::R.pool_index()] = 1;
+        let target = Target::Player(owner);
+        for action in [
+            Action::CastSpell(bolt),
+            Action::ChooseTarget(target),
+            Action::Pass,
+        ] {
+            let decision = advance_until_decision(&mut game);
+            step(&mut game, action).unwrap_or_else(|error| panic!("{decision:?}: {error}"));
+        }
+        let question = pay_until_asked(game, owner, foil, Target::Object(bolt), cards);
+        (question, bolt)
+    }
+
+    fn receipt_at(state: &GameState, spell: ObjectId) -> Option<usize> {
+        state.engine.event_history.iter().position(|event| {
+            matches!(event,
+                CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.spell == spell
+            )
+        })
+    }
+
+    /// The world this group of tests is about: no pending cast, no receipt, and
+    /// the row as it was when the operation began, with the cast still pending.
+    fn check_between_payment_and_receipt(question: &PaymentQuestionV1) {
+        let PaymentQuestionV1 { game, spell, .. } = question;
+        let row = |state: &GameState| {
+            let row = state.stack.iter().find(|item| item.source == *spell);
+            row.cloned().unwrap()
+        };
+        let original = pending_original(game).unwrap();
+        assert!(game.engine.pending_cast.is_none());
+        assert_eq!(receipt_at(game, *spell), None);
+        let cast = original.engine.pending_cast.as_ref().unwrap();
+        assert_eq!(cast.spell, *spell);
+        assert_eq!(row(game), row(original));
+    }
+
+    fn text(state: &GameState) -> String {
+        serde_json::to_string(state).unwrap()
+    }
+
+    fn reload(state: &GameState) -> GameState {
+        serde_json::from_str(&text(state)).unwrap()
+    }
+
+    /// Everybody passes until the stack is empty.
+    fn pass_until_resolved(game: &mut GameState) {
+        for _ in 0..8 {
+            let decision = advance_until_decision(game);
+            assert!(
+                matches!(decision, Decision::CastSpellOrPass { .. }),
+                "{decision:?}"
+            );
+            if game.stack.is_empty() {
+                return;
+            }
+            step(game, Action::Pass).unwrap();
+        }
+        panic!("the stack never emptied");
+    }
+
+    /// Both answers, each in the running game, right after loading, and after the
+    /// loaded game asked again. All three write the same save right after the
+    /// answer and once the stack is empty, where `check` looks at the result.
+    fn check_every_answer(question: &PaymentQuestionV1, check: impl Fn(&GameState, [ObjectId; 2])) {
+        let PaymentQuestionV1 {
+            game: asked_game,
+            asked,
+            owner,
+            spell,
+            cards,
+        } = question;
+        let saved = text(asked_game);
+        for order in [*cards, [cards[1], cards[0]]] {
+            let mut ends = Vec::new();
+            for route in ["running", "loaded", "loaded and asked again"] {
+                let what = format!("{owner:?} {order:?} {route}");
+                let mut game = if route == "running" {
+                    asked_game.clone()
+                } else {
+                    reload(asked_game)
+                };
+                if route == "loaded and asked again" {
+                    assert_eq!(advance_until_decision(&mut game), *asked, "{what}");
+                    assert_eq!(text(&game), saved, "{what}");
+                }
+                step(
+                    &mut game,
+                    Action::ChooseEffectTarget(Target::Object(order[0])),
+                )
+                .unwrap_or_else(|error| panic!("{what}: {error}"));
+                let answered = text(&game);
+                assert!(pending_original(&game).is_none(), "{what}");
+                assert_eq!(game.players[owner.index()].graveyard, order, "{what}");
+                assert_eq!(game.stack.last().unwrap().source, *spell, "{what}");
+                assert!(receipt_at(&game, *spell).is_some(), "{what}");
+                pass_until_resolved(&mut game);
+                check(&game, order);
+                ends.push((answered, text(&game)));
+            }
+            assert!(ends.iter().all(|end| *end == ends[0]), "{owner:?}");
+        }
+    }
+
+    /// Fireblast's two Mountains (601.2h): a game saved at the question about
+    /// their order loads, asks the same question and goes on to the 4 damage.
+    #[test]
+    fn issue1837_fireblast_goes_on_from_a_save_during_its_payment() {
+        for owner in [PlayerId::P0, PlayerId::P1] {
+            let question = fireblast_question(owner);
+            check_every_answer(&question, |game, [first, second]| {
+                let fireblast = question.spell;
+                assert_eq!(
+                    game.players[owner.index()].graveyard,
+                    [first, second, fireblast]
+                );
+                assert_eq!(game.players[owner.opponent().index()].life, 16);
+            });
+        }
+    }
+
+    /// Foil's two discards are one batch too. Under it lies a spell with its own
+    /// receipt.
+    #[test]
+    fn issue1837_foil_goes_on_from_a_save_during_its_payment() {
+        for owner in [PlayerId::P0, PlayerId::P1] {
+            let (question, bolt) = foil_question(owner);
+            assert!(receipt_at(&question.game, bolt).is_some());
+            check_every_answer(&question, |game, [first, second]| {
+                let foil = question.spell;
+                assert_eq!(game.players[owner.index()].graveyard, [first, second, foil]);
+                assert_eq!(game.players[owner.opponent().index()].graveyard, [bolt]);
+                assert_eq!(game.players[owner.index()].life, 20);
+            });
+        }
+    }
+
+    /// The driver halts on `source` and the answer is refused with `reason`. The
+    /// refused game stays as it was.
+    fn check_refused(
+        state: &GameState,
+        answer: &Action,
+        source: ObjectId,
+        reason: &str,
+        what: &str,
+    ) {
+        let decision = advance_until_decision(&mut reload(state));
+        assert_eq!(
+            decision,
+            Decision::Halted {
+                mechanic: UnsupportedMechanic::InvalidEffectContinuation,
+                source,
+            },
+            "{what}"
+        );
+        let mut loaded = reload(state);
+        let error = step(&mut loaded, answer.clone()).unwrap_err();
+        assert!(error.contains(reason), "{what}: {error}");
+        assert_eq!(text(&loaded), text(state), "{what}");
+    }
+
+    /// Only the row of the cast that the original world still holds may lack its
+    /// receipt. Each case changes one thing in the save of `foil_question`, which
+    /// loads and goes on as it is.
+    #[test]
+    fn issue1837_a_changed_save_during_a_payment_is_still_refused() {
+        use crate::engine::CastMode;
+
+        type Edit = fn(&mut GameState, &mut GameState, [ObjectId; 2]);
+        const LOST: &str = "published spell lost its cast identity receipt";
+
+        // An edit gets the present world, the original one, and both spells. After
+        // each one nothing excuses Foil any longer. The check starts at the top of
+        // the stack, so it stops at Foil, even if the Bolt lacks its receipt.
+        let edits: [(&str, Edit); 10] = [
+            ("another mode in the row", |game, _, _| {
+                game.stack.last_mut().unwrap().mode_chosen = 1;
+            }),
+            ("a kicked row", |game, _, _| {
+                game.stack.last_mut().unwrap().kicked = true;
+            }),
+            ("a cast occurrence", |game, _, [foil, _]| {
+                let controller = game.stack.last().unwrap().controller;
+                let history = &mut game.engine.event_history;
+                let event = CommittedEvent::SpellCast {
+                    spell: foil,
+                    controller,
+                };
+                history.insert(history.len(), event).unwrap();
+            }),
+            ("another mode in the original's row", |_, original, _| {
+                original.stack.last_mut().unwrap().mode_chosen = 1;
+            }),
+            ("another spell pending", |_, original, [_, bolt]| {
+                original.engine.pending_cast.as_mut().unwrap().spell = bolt;
+            }),
+            ("another contract pending", |_, original, _| {
+                let cast = original.engine.pending_cast.as_mut().unwrap();
+                cast.source_contract.controller = cast.controller.opponent();
+            }),
+            ("nothing pending", |_, original, _| {
+                original.engine.pending_cast = None;
+            }),
+            ("the Bolt without its receipt", |game, _, [_, bolt]| {
+                let at = receipt_at(game, bolt).unwrap();
+                game.engine.event_history.remove(at);
+            }),
+            // The row is the pending cast's row in these two. The replay of the
+            // original world decides.
+            (
+                "the original's Bolt without its receipt",
+                |_, original, [_, bolt]| {
+                    let at = receipt_at(original, bolt).unwrap();
+                    original.engine.event_history.remove(at);
+                },
+            ),
+            ("another payment pending", |_, original, _| {
+                let cast = original.engine.pending_cast.as_mut().unwrap();
+                cast.cast_mode = Some(CastMode::Normal);
+            }),
+        ];
+        for owner in [PlayerId::P0, PlayerId::P1] {
+            let (question, bolt) = foil_question(owner);
+            let foil = question.spell;
+            let answer = Action::ChooseEffectTarget(Target::Object(question.cards[0]));
+            let mut clean = reload(&question.game);
+            assert_eq!(advance_until_decision(&mut clean), question.asked);
+            step(&mut clean, answer.clone()).unwrap();
+
+            for (what, edit) in edits {
+                let mut game = question.game.clone();
+                let mut pending = game.engine.graveyard_order_v1.pending.take().unwrap();
+                edit(&mut game, &mut pending.original, [foil, bolt]);
+                game.engine.graveyard_order_v1.pending = Some(pending);
+                assert_ne!(text(&game), text(&question.game), "{what}");
+                check_refused(&game, &answer, foil, LOST, what);
+            }
+
+            // The same world without the operation that explains it.
+            let mut game = question.game.clone();
+            game.engine.graveyard_order_v1.pending = None;
+            check_refused(&game, &answer, foil, LOST, "no open operation");
+        }
+    }
+
+    /// After the payment nothing excuses a missing receipt, although the game got
+    /// there from a save during the payment.
+    #[test]
+    fn issue1837_a_finished_cast_still_needs_its_receipt() {
+        for owner in [PlayerId::P0, PlayerId::P1] {
+            let question = fireblast_question(owner);
+            let mut game = reload(&question.game);
+            step(
+                &mut game,
+                Action::ChooseEffectTarget(Target::Object(question.cards[1])),
+            )
+            .unwrap();
+            let decision = advance_until_decision(&mut game);
+            assert!(matches!(decision, Decision::CastSpellOrPass { .. }));
+            assert_eq!(advance_until_decision(&mut reload(&game)), decision);
+            step(&mut reload(&game), Action::Pass).unwrap();
+
+            let at = receipt_at(&game, question.spell).unwrap();
+            game.engine.event_history.remove(at);
+            check_refused(
+                &game,
+                &Action::Pass,
+                question.spell,
+                "published spell lost its cast identity receipt",
+                "a finished cast",
+            );
+        }
+    }
+
+    /// Asking again replays the payment. Every step limit that stops the running
+    /// game there stops the loaded one too, as the limit and not as a bad save.
+    #[test]
+    fn issue1837_the_step_limit_stops_a_loaded_payment_like_a_running_one() {
+        use crate::step_bound_v1::with_bound_v1;
+
+        for owner in [PlayerId::P0, PlayerId::P1] {
+            let question = fireblast_question(owner);
+            let mut stopped = 0;
+            for bound in 0.. {
+                assert!(bound < 100_000, "the payment never fits");
+                let [running, loaded] = [question.game.clone(), reload(&question.game)]
+                    .map(|mut game| with_bound_v1(bound, || advance_until_decision(&mut game)));
+                if running == question.asked {
+                    assert_eq!(loaded, question.asked, "{owner:?} {bound}");
+                    break;
+                }
+                for decision in [running, loaded] {
+                    assert!(
+                        matches!(
+                            decision,
+                            Decision::Halted {
+                                mechanic: UnsupportedMechanic::StepBoundExceeded,
+                                ..
+                            }
+                        ),
+                        "{owner:?} {bound}: {decision:?}"
+                    );
+                }
+                stopped += 1;
+            }
+            assert!(stopped > 0, "{owner:?}");
+        }
+    }
+
+    /// An answer to a loaded game first asks the question again and then replays
+    /// the payment with the answer. Below the limit for the question the game stops
+    /// where it was saved, like the running one. Below the limit for the answer it
+    /// still stops at the limit. From there on the answer counts.
+    #[test]
+    fn issue1837_the_step_limit_stops_an_answer_to_a_loaded_payment() {
+        use crate::step_bound_v1::with_bound_v1;
+
+        for owner in [PlayerId::P0, PlayerId::P1] {
+            let question = fireblast_question(owner);
+            let answer = Action::ChooseEffectTarget(Target::Object(question.cards[1]));
+            let mut answered = question.game.clone();
+            step(&mut answered, answer.clone()).unwrap();
+            let [mut at_question, mut at_answer] = [0; 2];
+            for bound in 0.. {
+                assert!(bound < 100_000, "the answer never fits");
+                let asks = with_bound_v1(bound, || {
+                    advance_until_decision(&mut reload(&question.game)) == question.asked
+                });
+                let mut loaded = reload(&question.game);
+                with_bound_v1(bound, || step(&mut loaded, answer.clone())).unwrap();
+                if loaded.engine.halted.is_none() {
+                    assert!(asks, "{owner:?} {bound}");
+                    assert_eq!(text(&loaded), text(&answered), "{owner:?} {bound}");
+                    break;
+                }
+                let mut stopped = vec![loaded];
+                if asks {
+                    at_answer += 1;
+                } else {
+                    at_question += 1;
+                    let mut running = question.game.clone();
+                    with_bound_v1(bound, || step(&mut running, answer.clone())).unwrap();
+                    stopped.push(running);
+                }
+                for mut game in stopped {
+                    let halted = game.engine.halted.take();
+                    assert!(
+                        matches!(halted, Some((UnsupportedMechanic::StepBoundExceeded, _))),
+                        "{owner:?} {bound}: {halted:?}"
+                    );
+                    if !asks {
+                        // No answer, and nothing more was paid.
+                        assert_eq!(text(&game), text(&question.game), "{owner:?} {bound}");
+                    }
+                }
+            }
+            assert!(at_question > 0 && at_answer > 0, "{owner:?}");
+        }
     }
 
     #[test]

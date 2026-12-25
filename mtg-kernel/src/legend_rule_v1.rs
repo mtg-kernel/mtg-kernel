@@ -56,6 +56,10 @@ impl PendingLegendRuleV1 {
         &self.waiting_triggers
     }
 
+    pub(crate) fn waiting_triggers_mut(&mut self) -> &mut [PendingTrigger] {
+        &mut self.waiting_triggers
+    }
+
     pub(crate) fn saved_references(
         &self,
     ) -> (

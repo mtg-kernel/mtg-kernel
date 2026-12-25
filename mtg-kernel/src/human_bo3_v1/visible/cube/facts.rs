@@ -14,6 +14,7 @@ use labels::mana;
 #[derive(Default)]
 pub(super) struct Facts {
     pub(super) mana_bonus: BTreeMap<usize, String>,
+    pub(super) granted_taps: BTreeMap<usize, String>,
     pub(super) activations: Vec<Option<String>>,
     pub(super) triggers: Vec<Option<String>>,
     pub(super) mightstone: bool,
@@ -81,6 +82,9 @@ impl Facts {
         for (index, action) in menu.actions.iter().enumerate() {
             if let Some(extra) = bonus(state, handles, action) {
                 facts.mana_bonus.insert(index, extra);
+            }
+            if let Some(text) = labels::granted_tap(state, action, handles) {
+                facts.granted_taps.insert(index, text);
             }
             if let A::ActivateAbility {
                 source,
