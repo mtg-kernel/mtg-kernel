@@ -1,6 +1,7 @@
 //! Supervisor and workers independently admit exactly the same bytes.
 //! No v2 part can be completed by a replacement worker.
 use super::{card_names, Args, Fallible, Part, Run, Source, WORKER_STACK_BYTES};
+use mtg_kernel::cube_b_census_v1::authorization_v1::MAX_BYTES;
 use mtg_kernel::cube_b_census_v1::dealt_hand_v2::{Census, MODE, RUN};
 use mtg_kernel::cube_b_census_v1::ProcessDeath;
 use mtg_kernel::cube_draft_v1::GameCaps;
@@ -8,8 +9,24 @@ use mtg_kernel::cube_worker_liveness_v1::LIVENESS;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
+
+/// The signed file and the digest that the caller brings for it. One without
+/// the other is an error, not a run without a signed file.
+fn signed_file(args: &Args) -> Fallible<Option<(&str, &str)>> {
+    let (file, digest) = ("--authorization", "--authorization-sha256");
+    match (args.get(file), args.get(digest)) {
+        (None, None) => Ok(None),
+        (Some(path), Some(sha256)) => {
+            if args.get("--allow-non-a2-caps").is_some() {
+                return Err(format!("--allow-non-a2-caps does not apply with {file}"));
+            }
+            Ok(Some((path, sha256)))
+        }
+        _ => Err(format!("{file} and {digest} belong together")),
+    }
+}
 
 pub(super) fn load(
     args: &Args,
@@ -17,9 +34,9 @@ pub(super) fn load(
     card_db: &str,
     caps: GameCaps,
     caps_record: Value,
-    binary: Value,
+    mut binary: Value,
 ) -> Fallible<Run> {
-    let census = Census::read(
+    let mut census = Census::read(
         bytes,
         args.required("--schedule-sha256")?,
         args.required("--dealer-sha256")?,
@@ -34,9 +51,20 @@ pub(super) fn load(
             "invalid profiled episode range [{start}, {end}) of {count}"
         ));
     }
+    let watchdog = args.watchdog_seconds()?;
+    if let Some((path, sha256)) = signed_file(args)? {
+        let mut file = Vec::new();
+        File::open(path)
+            .and_then(|open| open.take(MAX_BYTES as u64 + 1).read_to_end(&mut file))
+            .map_err(|e| format!("{path}: {e}"))?;
+        binary["executable_sha256"] = json!((args.build.executable_sha256)()?);
+        census
+            .authorize(&file, sha256, &(start..end), &binary, watchdog)
+            .map_err(|e| format!("{path}: {e}"))?;
+    }
     let metadata = census.metadata();
-    let record = json!({
-        "schema": RUN, "mode": MODE, "qualification": false,
+    let mut record = json!({
+        "schema": RUN, "mode": MODE, "qualification": census.qualifies(),
         "binary": binary, "card_db_hash": card_db, "caps": caps_record,
         "liveness": LIVENESS, "worker_stack_bytes": WORKER_STACK_BYTES,
         "namespace": metadata["namespace"], "schedule": metadata,
@@ -44,6 +72,11 @@ pub(super) fn load(
         "index_start": start, "index_end": end, "games": end - start,
         "card_names": card_names(census.card_ids(start, end)),
     });
+    if let Some((range, starter)) = census.signed_parts() {
+        record["watchdog_seconds"] = json!(watchdog);
+        record["signed_range"] = json!(range);
+        record["starter_not_checked_here"] = json!(starter);
+    }
     Ok(Run {
         source: Source::Profiled(census),
         caps,

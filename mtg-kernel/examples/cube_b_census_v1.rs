@@ -13,7 +13,16 @@
 //!   `--schedule-sha256` and `--dealer-sha256` from independent admission.
 //!   Its games open like the trainer's: no opening card counts as drawn.
 //!   A worker failure stops this mode without a replacement game or output.
-//!   Its engineering records give no baseline credit.
+//!   Without a signed file its records give no baseline credit.
+//!
+//! Only `dealt-v2` knows these options:
+//! - `--authorization FILE` with `--authorization-sha256 DIGEST`: a signed
+//!   file admits the run. The supervisor and each worker compare it with all
+//!   that they know about the run, and refuse at the first difference. A file
+//!   that doesn't fit never counts as "no file". Only the scope
+//!   `confirming-census` makes records that can count.
+//! - `--check-only true`: makes the checks of a real start, prints the run
+//!   record and plays nothing.
 //!
 //! Writes `--out` (one JSONL line per game, in logical order) and `--record`
 //! (the run record: binary commit, card database hash, input hashes, caps,
@@ -44,6 +53,7 @@ use mtg_kernel::cube_draft_v1::{basic_land_ids, CubePool, GameCaps};
 use mtg_kernel::cube_worker_liveness_v1::{
     check_watchdog, with_heartbeat, WorkerProgress, HEARTBEAT_INTERVAL, LIVENESS,
 };
+use mtg_kernel::native_expanded_training_run_v1::trajectory_archive_v1::running_executable_sha256_v1;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
@@ -62,6 +72,9 @@ const POLL: Duration = Duration::from_millis(500);
 mod profiled;
 
 #[cfg(test)]
+#[path = "cube_b_census_v1/authorization_tests.rs"]
+mod authorization_tests;
+#[cfg(test)]
 #[path = "cube_b_census_v1/dealt_hand_tests.rs"]
 mod dealt_hand_tests;
 
@@ -78,6 +91,9 @@ const VALUE_FLAGS: &[&str] = &[
     "--schedule",
     "--schedule-sha256",
     "--dealer-sha256",
+    "--authorization",
+    "--authorization-sha256",
+    "--check-only",
     "--episode-start",
     "--episode-end",
     "--out",
@@ -96,10 +112,28 @@ const VALUE_FLAGS: &[&str] = &[
     "--worker-progress",
 ];
 
+/// What this program says about itself. The tests put an invented build in
+/// its place, because a test program is often built from changed files.
+#[derive(Clone, Copy)]
+struct Build {
+    commit: &'static str,
+    tree: &'static str,
+    clean: &'static str,
+    executable_sha256: fn() -> Fallible<String>,
+}
+
+const THIS_BUILD: Build = Build {
+    commit: env!("MTG_KERNEL_BUILD_GIT_HEAD"),
+    tree: env!("MTG_KERNEL_BUILD_GIT_TREE"),
+    clean: env!("MTG_KERNEL_BUILD_GIT_CLEAN"),
+    executable_sha256: running_executable_sha256_v1,
+};
+
 struct Args {
     values: BTreeMap<String, String>,
     /// The arguments as given, without the worker flags.
     passthrough: Vec<String>,
+    build: Build,
 }
 
 impl Args {
@@ -125,6 +159,7 @@ impl Args {
         Ok(Args {
             values,
             passthrough,
+            build: THIS_BUILD,
         })
     }
 
@@ -143,6 +178,18 @@ impl Args {
                     .map_err(|error| format!("{name} {text:?}: {error}"))
             })
             .transpose()
+    }
+
+    fn switch(&self, name: &str) -> Fallible<bool> {
+        match self.get(name) {
+            None | Some("false") => Ok(false),
+            Some("true") => Ok(true),
+            Some(other) => Err(format!("{name} {other:?}: true or false")),
+        }
+    }
+
+    fn watchdog_seconds(&self) -> Fallible<u64> {
+        Ok(self.number("--watchdog-seconds")?.unwrap_or(600))
     }
 
     fn forbid(&self, names: &[&str], mode: &str) -> Fallible<()> {
@@ -216,11 +263,7 @@ fn caps_from(args: &Args) -> Fallible<(GameCaps, bool)> {
             ),
         },
     };
-    let allow = match args.get("--allow-non-a2-caps") {
-        None | Some("false") => false,
-        Some("true") => true,
-        Some(other) => return Err(format!("--allow-non-a2-caps {other:?}: true or false")),
-    };
+    let allow = args.switch("--allow-non-a2-caps")?;
     let a2 = caps == A2_CAPS;
     if !a2 && !allow {
         return Err(format!(
@@ -233,7 +276,16 @@ fn caps_from(args: &Args) -> Fallible<(GameCaps, bool)> {
 fn load_run(args: &Args) -> Fallible<Run> {
     let mode = args.required("--mode")?;
     if mode != DEALT_V2 {
-        args.forbid(&["--schedule-sha256", "--dealer-sha256"], mode)?;
+        args.forbid(
+            &[
+                "--schedule-sha256",
+                "--dealer-sha256",
+                "--authorization",
+                "--authorization-sha256",
+                "--check-only",
+            ],
+            mode,
+        )?;
     }
     let (caps, a2) = caps_from(args)?;
     let caps_record = json!({
@@ -245,9 +297,9 @@ fn load_run(args: &Args) -> Fallible<Run> {
     });
     let card_db_hash = format!("{KERNEL_CARDDB_HASH:016x}");
     let binary = json!({
-        "git_commit": env!("MTG_KERNEL_BUILD_GIT_HEAD"),
-        "git_tree": env!("MTG_KERNEL_BUILD_GIT_TREE"),
-        "git_clean": env!("MTG_KERNEL_BUILD_GIT_CLEAN"),
+        "git_commit": args.build.commit,
+        "git_tree": args.build.tree,
+        "git_clean": args.build.clean,
     });
     match mode {
         "drafted" => {
@@ -470,6 +522,9 @@ impl From<mtg_kernel::cube_draft_v1::CubeDraftError> for StringError {
 
 fn worker(args: &Args) -> Fallible<()> {
     let run = load_run(args)?;
+    if args.switch("--check-only")? {
+        return Err("--check-only true starts no worker".to_owned());
+    }
     let start = args
         .number("--worker-start")?
         .ok_or("--worker-start is required")?;
@@ -638,7 +693,7 @@ fn supervise(args: &Args) -> Fallible<()> {
         }
     }
     let workers = args.number("--workers")?.unwrap_or(1).max(1);
-    let watchdog = Duration::from_secs(args.number("--watchdog-seconds")?.unwrap_or(600));
+    let watchdog = Duration::from_secs(args.watchdog_seconds()?);
     let units = (run.end - run.start) / run.unit;
     let workers = workers.min(units);
     let started = Instant::now();
@@ -676,6 +731,10 @@ fn supervise(args: &Args) -> Fallible<()> {
                 return Err(format!("{} exists from an earlier run", path.display()));
             }
         }
+    }
+    if args.switch("--check-only")? {
+        print!("{}", run.record_text());
+        return Ok(());
     }
     let result = collect_parts(args, &run, &mut parts, watchdog);
     if result.is_err() && matches!(run.source, Source::Profiled(_)) {
@@ -965,7 +1024,7 @@ mod tests {
         assert_eq!(play(false), play(true));
     }
 
-    fn write_dealt_schedule(dir: &Path) -> PathBuf {
+    pub(super) fn write_dealt_schedule(dir: &Path) -> PathBuf {
         let deck = json!({"mainboard": vec![basic_land_ids().unwrap()[0]; 40]});
         let episode = |seed: u64| {
             json!({"episode": {

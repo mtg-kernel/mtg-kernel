@@ -2,15 +2,18 @@
 //! marker found in that file can select this mode. Every reader needs both
 //! independent file pins. The caller keeps the original deal unchanged.
 
+use super::authorization_v1::Signed;
 use super::{
     deck_from_sorted, derive_seed, played_line, seed, DealtEpisode, GameCaps, GameLine,
     ProcessDeath, SeedPart, SeedStream, A2_CAPS, CARD_DEFS,
 };
 use crate::cube_draft_v1::basic_land_ids;
+use crate::cube_worker_liveness_v1::LIVENESS;
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::io::{BufWriter, Write};
+use std::ops::Range;
 
 const DEALER: &str = "cube_deal_schedule/v1";
 const STAMPED: &str = "cube_deal_schedule/v2";
@@ -22,6 +25,13 @@ pub const RUN: &str = "cube_b_census_run/v3";
 /// opening card counts as drawn in it. The v2 names are older records without
 /// this field, and there the opening cards did count.
 pub const OPENING: &str = "london-handoff/v1";
+/// The signed hand profile and the decision that signs it. SHA-256, listed as
+/// `hand-profile` and `hand-profile-signature` in
+/// `tools/cube_v1/SURVEY_FORMATS.md`.
+const HAND_PROFILE_SHA256: &str =
+    "78e89d96791381c9b0737e6824f32e3533d1fa28b1f3b58cc1ff4432aa969296";
+const HAND_DECISION_SHA256: &str =
+    "2a4a106db58e0672e7f3bb8ccfb13bee3603f76a0fe9672c34ef7b197d24daf9";
 
 // Order follows deal.py's standalone file, including its nested maps.
 // Re-encoding both projections also rejects positional forms that serde's
@@ -293,6 +303,7 @@ pub struct Census {
     schedule: String,
     dealer: String,
     metadata: Value,
+    signed: Option<Signed>,
 }
 
 impl Census {
@@ -330,7 +341,57 @@ impl Census {
             schedule: schedule.into(),
             dealer: dealer.into(),
             metadata,
+            signed: None,
         })
+    }
+
+    /// Admits `games` by the signed file `file`, whose digest the caller
+    /// brings. `binary` is the program's own entry in the run record.
+    pub fn authorize(
+        &mut self,
+        file: &[u8],
+        sha256: &str,
+        games: &Range<u64>,
+        binary: &Value,
+        watchdog_seconds: u64,
+    ) -> Result<(), String> {
+        if binary["git_clean"] != "true" {
+            return Err("this program wasn't built from a clean source".into());
+        }
+        let (doc, caps) = (&self.metadata, &self.caps);
+        let here = json!({
+            "namespace": doc["namespace"], "run": doc["run"],
+            "update_start": doc["update_start"], "update_end": doc["update_end"],
+            "cube_hand_profile": PROFILE, "hand_knowledge_by_name_v2": true,
+            "hand_profile_sha256": HAND_PROFILE_SHA256,
+            "hand_decision_sha256": HAND_DECISION_SHA256,
+            "opening": OPENING, "run_record": RUN, "game_record": ROW,
+            "max_driver_decisions": caps.max_decisions,
+            "max_physical_decisions": caps.max_physical_decisions,
+            "max_policy_steps": caps.max_policy_steps,
+            "max_stack_objects": caps.max_stack_objects,
+            "liveness": LIVENESS, "watchdog_seconds": watchdog_seconds,
+            "git_commit": binary["git_commit"], "git_tree": binary["git_tree"],
+            "executable_sha256": binary["executable_sha256"],
+            "card_db_hash": doc["kernel_carddb_hash"], "pool_sha256": doc["pool_sha256"],
+            "constants_sha256": doc["constants_sha256"],
+            "dealer_sha256": self.dealer, "schedule_sha256": self.schedule,
+        });
+        let here = here.as_object().expect("written as an object");
+        self.signed = Some(Signed::read(file, sha256, here, games, self.game_count())?);
+        Ok(())
+    }
+
+    /// Only a signed file for the confirming census lets a run count.
+    pub fn qualifies(&self) -> bool {
+        self.signed.as_ref().is_some_and(Signed::qualifies)
+    }
+
+    /// The signed entry that is the run, and the values in the file that
+    /// nobody checks here.
+    pub fn signed_parts(&self) -> Option<(&Value, &Map<String, Value>)> {
+        let signed = self.signed.as_ref()?;
+        Some((&signed.range, &signed.starter))
     }
 
     pub fn game_count(&self) -> u64 {
@@ -361,18 +422,25 @@ impl Census {
     /// These fields describe admission alone. Only a worker's completed
     /// reset can supply the separate applied status below.
     pub fn binding(&self) -> Value {
-        json!({
+        let mut binding = json!({
             "cube_hand_profile": PROFILE, "hand_knowledge_by_name_v2": true,
             "opening": OPENING,
             "schedule_sha256": self.schedule, "dealer_sha256": self.dealer,
-            "caps": self.caps, "qualification": false,
-        })
+            "caps": self.caps, "qualification": self.qualifies(),
+        });
+        if let Some(signed) = &self.signed {
+            binding["authorization_sha256"] = json!(signed.sha256);
+            binding["authorization_scope"] = json!(signed.scope);
+        }
+        binding
     }
 
-    /// Written only after the worker admitted the same pair of byte streams.
+    /// Written only after the worker admitted the same byte streams.
     pub fn progress(&self, index: u64) -> String {
         let caps = serde_json::to_string(&self.caps).expect("caps are plain data");
-        format!("{index} {} {} {caps}", self.schedule, self.dealer)
+        let signed = self.signed.as_ref();
+        let signed = signed.map_or(String::new(), |signed| format!(" {}", signed.sha256));
+        format!("{index} {} {} {caps}{signed}", self.schedule, self.dealer)
     }
 
     fn row(&self, mut line: GameLine, reset: &str) -> Value {

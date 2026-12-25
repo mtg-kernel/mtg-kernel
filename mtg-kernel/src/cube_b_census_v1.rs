@@ -33,6 +33,7 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::fmt::Write as _;
 
+pub mod authorization_v1;
 pub mod dealt_hand_v2;
 
 /// Schema tag of a [`GameLine`].

@@ -11,7 +11,7 @@ const STAMPED: &str =
 // Substitute this build's registry in BOTH byte streams. The fixture never
 // draws basic 61002. Swapping its ID with 61001 makes a second valid sorted
 // schedule with the same keys, caps, range and slot count, but different decks.
-fn fixture(other: bool) -> (String, String) {
+pub(super) fn fixture(other: bool) -> (String, String) {
     let mut basics = basic_land_ids().unwrap();
     basics.sort_unstable();
     if other {
@@ -49,7 +49,7 @@ fn args(dir: &Path, original: &str, stamped: &str) -> Args {
     .unwrap()
 }
 
-fn part(dir: &Path, start: u64, end: u64) -> Part {
+pub(super) fn part(dir: &Path, start: u64, end: u64) -> Part {
     Part {
         start,
         end,
@@ -62,24 +62,23 @@ fn part(dir: &Path, start: u64, end: u64) -> Part {
     }
 }
 
-fn child(args: &Args, part: &Part) -> Args {
+pub(super) fn child(args: &Args, part: &Part) -> Args {
     let cmd = worker_command(args, part).unwrap();
-    Args::parse(
-        cmd.get_args()
-            .map(|arg| arg.to_str().unwrap().to_owned())
-            .collect(),
-    )
-    .unwrap()
+    let raw = cmd.get_args().map(|arg| arg.to_str().unwrap().to_owned());
+    Args {
+        build: args.build,
+        ..Args::parse(raw.collect()).unwrap()
+    }
 }
 
-fn profile(run: &Run) -> &Census {
+pub(super) fn profile(run: &Run) -> &Census {
     let Source::Profiled(census) = &run.source else {
         panic!("profile lost")
     };
     census
 }
 
-fn refusal(args: &Args) -> String {
+pub(super) fn refusal(args: &Args) -> String {
     match load_run(args) {
         Err(error) => error,
         Ok(_) => panic!("expected census admission to fail"),
