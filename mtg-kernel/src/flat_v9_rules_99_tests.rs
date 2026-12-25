@@ -54,6 +54,51 @@ fn row_of(run: &RunV1, what: &str, pick: impl Fn(&ActionSemanticV1) -> bool) -> 
         .unwrap_or_else(|| panic!("no {what} in {menu:#?}\n{}", run.text()))
 }
 
+fn attack_v1(attacker: ObjectId, attacks: bool) -> impl Fn(&ActionSemanticV1) -> bool {
+    move |row| {
+        matches!(row, ActionSemanticV1::ChooseAttackerInclusion { attacker: own, include, .. }
+            if own.arena_id == attacker.0 && *include == attacks)
+    }
+}
+
+/// Passes, and attacks with nothing else, until `ready`.
+fn play_until(run: &mut RunV1, what: &str, ready: impl Fn(&RunV1) -> bool) {
+    for _ in 0..64 {
+        if ready(run) {
+            return;
+        }
+        let index = row_of(run, "pass", |row| {
+            is_pass_v1(row)
+                || matches!(
+                    row,
+                    ActionSemanticV1::ChooseAttackerInclusion { include: false, .. }
+                )
+        });
+        run.answer(index);
+    }
+    panic!("{what} never came\n{}", run.text());
+}
+
+/// `attacker` is offered as an attacker, attacks alone in the live and in the
+/// loaded game, and deals `damage`.
+fn attacks_for(run: &mut RunV1, attacker: ObjectId, damage: i32) {
+    play_until(run, "the attack", |run| {
+        run.menu().iter().any(attack_v1(attacker, true))
+    });
+    let row = row_of(run, "attack", attack_v1(attacker, true));
+    let mut saved = read_live_and_loaded(run, attacker, row);
+    let defender = run.actor.opponent().index();
+    for run in [run, &mut saved] {
+        let before = run.state().players[defender].life;
+        run.answer(row);
+        play_until(run, "the second main phase", |run| {
+            run.state().step == Step::Main2
+        });
+        let after = run.state().players[defender].life;
+        assert_eq!(after, before - damage, "{}", run.text());
+    }
+}
+
 fn shows(run: &RunV1, object: ObjectId, name: &str) {
     let state = run.state();
     assert_eq!(state.objects.get(object).zone, Zone::Battlefield);
@@ -91,6 +136,133 @@ fn issue1651_flat_v9_reads_a_scions_mana_live_and_loaded() {
             run.settle(|_, _| None);
             assert_eq!(run.state().objects.get(ring).zone, Zone::Battlefield);
         }
+    }
+}
+
+/// `run`'s actor casts Phyrexian Metamorph, and it copies `model`.
+fn metamorph_copies(run: &mut RunV1, metamorph: ObjectId, model: ObjectId) {
+    run.take("cast Phyrexian Metamorph", cast_v1(metamorph));
+    run.pass_until("Metamorph's copy menu", |menu| {
+        effect_source_v1(menu) == Some(metamorph)
+    });
+    run.take("copy it", object_target_v1(model));
+    run.finish_if_offered();
+}
+
+/// Superior Spider-Man is a copy of Ragavan. A Metamorph of him has his name
+/// too, so the legend rule asks which one stays.
+#[test]
+fn issue1669_flat_v9_reads_the_legend_choice_of_a_copied_spider_man_live_and_loaded() {
+    for actor in SEATS {
+        let mut state = cube_ready_v1(actor);
+        let ragavan = "Ragavan, Nimble Pilferer";
+        let ragavan = put(&mut state, actor, ragavan, Zone::Graveyard);
+        let spider = put(&mut state, actor, "Superior Spider-Man", Zone::Hand);
+        let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+        let mana = [(ManaColor::U, 2), (ManaColor::B, 1), (ManaColor::C, 5)];
+        add_mana_v1(&mut state, actor, &mana);
+        let mut run = RunV1::cube(label_v1("metamorph-spider-man", actor), actor, state);
+        run.take("cast Superior Spider-Man", cast_v1(spider));
+        run.pass_until("Spider-Man's copy menu", |menu| {
+            effect_source_v1(menu) == Some(spider)
+        });
+        copy_donor_v1(&mut run, ragavan);
+        run.settle(|_, _| None);
+        shows(&run, spider, "Superior Spider-Man");
+
+        metamorph_copies(&mut run, metamorph, spider);
+        assert!(legend_menu_v1(&run.menu(), 2), "{}", run.text());
+        for card in [spider, metamorph] {
+            shows(&run, card, "Superior Spider-Man");
+        }
+        let row = row_of(&run, "Metamorph to keep", keep_v1(metamorph));
+        let mut saved = read_live_and_loaded(&mut run, metamorph, row);
+        for run in [&mut run, &mut saved] {
+            run.answer(row);
+            run.settle(|_, _| None);
+            shows(run, metamorph, "Superior Spider-Man");
+            assert_eq!(run.state().objects.get(spider).zone, Zone::Graveyard);
+        }
+    }
+}
+
+/// `actor`'s main phase with Reflection of Kiki-Jiki, Llanowar Elves, a
+/// Metamorph in hand and mana for it and one more.
+fn with_reflection(actor: PlayerId) -> (GameState, ObjectId, ObjectId, ObjectId) {
+    let mut state = cube_ready_v1(actor);
+    let fable = "Fable of the Mirror-Breaker";
+    let fable = put(&mut state, actor, fable, Zone::Battlefield);
+    propose_and_commit(&mut state, ProposedEvent::transform_in_place(fable, 1));
+    let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+    let metamorph = put(&mut state, actor, "Phyrexian Metamorph", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 4)]);
+    (state, fable, elves, metamorph)
+}
+
+/// The actor's tokens that are copies of `elves`.
+fn elf_tokens(run: &RunV1, elves: ObjectId) -> Vec<ObjectId> {
+    let state = run.state();
+    let elf = state.objects.get(elves).card_def;
+    let mut tokens = state.players[run.actor.index()].battlefield.clone();
+    tokens.retain(|&object| {
+        let live = state.objects.get(object);
+        live.v4.is_token && live.card_def == elf
+    });
+    tokens
+}
+
+/// A Metamorph of Reflection of Kiki-Jiki is that creature and not the Saga, so
+/// it offers the ability that copies a creature.
+#[test]
+fn issue1669_flat_v9_reads_a_copied_reflections_ability_live_and_loaded() {
+    for actor in SEATS {
+        let (state, fable, elves, metamorph) = with_reflection(actor);
+        let mut run = RunV1::cube(label_v1("metamorph-reflection", actor), actor, state);
+        metamorph_copies(&mut run, metamorph, fable);
+        run.settle(|_, _| None);
+        shows(&run, metamorph, "Reflection of Kiki-Jiki");
+
+        // As if it had been there since the turn began.
+        let mut state = run.state().clone();
+        state.objects.get_mut(metamorph).summoning_sick = false;
+        let label = label_v1("metamorph-reflection-ready", actor);
+        let mut run = RunV1::cube(label, actor, state);
+        let row = row_of(&run, "Metamorph ability", activate_v1(metamorph, None));
+        let mut saved = read_live_and_loaded(&mut run, metamorph, row);
+        for run in [&mut run, &mut saved] {
+            run.answer(row);
+        }
+
+        let row = row_of(&run, "Elves target", object_target_v1(elves));
+        let targeting = read_live_and_loaded(&mut run, elves, row);
+        for mut run in [run, saved, targeting] {
+            run.take("copy the Elves", object_target_v1(elves));
+            run.finish_if_offered();
+            run.settle(|_, _| None);
+            assert_eq!(elf_tokens(&run, elves).len(), 1, "{}", run.text());
+        }
+    }
+}
+
+/// The haste of Reflection's token is copied too, so a Metamorph of the token
+/// can attack in the turn it enters.
+#[test]
+fn issue1669_flat_v9_reads_a_hasty_metamorphs_attack_live_and_loaded() {
+    for actor in SEATS {
+        let (state, fable, elves, metamorph) = with_reflection(actor);
+        let mut run = RunV1::cube(label_v1("metamorph-haste", actor), actor, state);
+        run.take("use Reflection", activate_v1(fable, None));
+        run.take("copy the Elves", object_target_v1(elves));
+        run.finish_if_offered();
+        run.settle(|_, _| None);
+        let tokens = elf_tokens(&run, elves);
+        assert_eq!(tokens.len(), 1, "{}", run.text());
+
+        metamorph_copies(&mut run, metamorph, tokens[0]);
+        run.settle(|_, _| None);
+        shows(&run, metamorph, "Llanowar Elves");
+        assert!(run.state().objects.get(metamorph).summoning_sick);
+        attacks_for(&mut run, metamorph, 1);
     }
 }
 
