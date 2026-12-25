@@ -45200,11 +45200,53 @@ fn freeze_activation_source(
 /// while a cost is being paid.
 struct FaceDownPayersV1 {
     stays: Vec<ObjectLinkV4>,
-    /// Each face-up permanent that was chosen for the cost, and what it is now.
-    /// Empty unless what is paid for reads a paid mana value.
-    face_up: Vec<(ObjectLinkV4, PaidCharacteristicsV1)>,
+    /// Each face-up permanent that was chosen for the cost. Empty unless what is
+    /// paid for reads a paid mana value.
+    face_up: Vec<FaceUpPayerV1>,
     /// Where the payment's own events begin in the history.
     history_start: usize,
+}
+
+/// A face-up permanent right before it pays a cost.
+struct FaceUpPayerV1 {
+    stay: ObjectLinkV4,
+    was: PaidCharacteristicsV1,
+    /// The card whose back it showed, if `was` has the front's mana value for it.
+    back_of: Option<u16>,
+}
+
+impl FaceUpPayerV1 {
+    fn capture(state: &GameState, object: ObjectId) -> Self {
+        let live = state.objects.get(object);
+        // The back of a modal card has a mana value of its own.
+        #[cfg(feature = "eternal-fixtures")]
+        let modal = crate::eternal_cards_v1::e3::back_face_mana_value(state, object).is_some();
+        #[cfg(not(feature = "eternal-fixtures"))]
+        let modal = false;
+        Self {
+            stay: ObjectLinkV4 {
+                object,
+                zone_change_count: live.zone_change_count,
+            },
+            was: PaidCharacteristicsV1 {
+                mana_value: object_mana_value(state, object),
+                artifact: object_has_type(state, object, CardType::Artifact),
+            },
+            back_of: (live.v4.face_index == 1 && !modal).then_some(live.card_def),
+        }
+    }
+
+    /// What it last was, now that its card is `card_def` again. The back of a card
+    /// that isn't modal has the front's mana value, but a copy of that back has 0
+    /// (202.3b). `object_mana_value` doesn't tell them apart. Here the card does:
+    /// a copy is another card again.
+    fn last_known(&self, card_def: u16) -> PaidCharacteristicsV1 {
+        let mut last = self.was;
+        if self.back_of.is_some_and(|shown| shown != card_def) {
+            last.mana_value = 0;
+        }
+        last
+    }
 }
 
 impl FaceDownPayersV1 {
@@ -45226,17 +45268,7 @@ impl FaceDownPayersV1 {
             && paid_for().is_some_and(|effect| reads_paid_mana_value(&effect));
         let face_up = chosen
             .filter(|_| read)
-            .map(|object| {
-                let stay = ObjectLinkV4 {
-                    object,
-                    zone_change_count: state.objects.get(object).zone_change_count,
-                };
-                let now = PaidCharacteristicsV1 {
-                    mana_value: object_mana_value(state, object),
-                    artifact: object_has_type(state, object, CardType::Artifact),
-                };
-                (stay, now)
-            })
+            .map(|object| FaceUpPayerV1::capture(state, object))
             .collect();
         let stays = state.players[payer.index()]
             .battlefield
@@ -45301,9 +45333,10 @@ impl FaceDownPayersV1 {
                 if (paid.zone == Zone::Exile && exiled.contains(stay)) || (read && sacrificed()) {
                     paid.face_down_v1 = crate::state::FaceDownPaidV1(true);
                 }
-            } else if let Some((_, was)) = self.face_up.iter().find(|(stay, _)| ended(stay)) {
-                if read && paid.card_characteristics() != Some(*was) && sacrificed() {
-                    paid.permanent_v1 = PaidPermanentV1(Some(*was));
+            } else if let Some(payer) = self.face_up.iter().find(|payer| ended(&payer.stay)) {
+                let last = payer.last_known(paid.card_def);
+                if read && paid.card_characteristics() != Some(last) && sacrificed() {
+                    paid.permanent_v1 = PaidPermanentV1(Some(last));
                 }
             }
         }
