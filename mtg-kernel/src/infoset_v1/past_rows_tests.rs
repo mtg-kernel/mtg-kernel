@@ -615,3 +615,65 @@ fn issue1734_old_rows_do_not_tell_which_of_two_equal_cards_they_mean() {
         }
     }
 }
+
+/// Faithless Looting and Ancient Grudge have a flashback cost of their own, and
+/// Snapcaster Mage gives them a second one. The game checks the choice between
+/// the two while `me` chooses and while the spell waits. Every export after
+/// version 1 keeps the card in that row, for both players, and plays on.
+#[test]
+fn issue1734_a_spell_with_two_flashback_costs_exports() {
+    let detail = "the export's stack continuation does not authenticate: ";
+    for me in BOTH {
+        for name in [LOOTING, "Ancient Grudge"] {
+            let (mut state, lists) = deal(me, &[name, "Snapcaster Mage"], &[RING, BOLT]);
+            let ring = enter(&mut state, me.opponent(), RING);
+            let spell = in_hand(&state, me, name);
+            put(&mut state, spell, Zone::Graveyard);
+            let mage = in_hand(&state, me, "Snapcaster Mage");
+            put(&mut state, mage, Zone::Battlefield);
+            settle(&mut state, &[spell]);
+            // Enough for either cost.
+            let mana = [(ManaColor::R, 1), (ManaColor::G, 1), (ManaColor::C, 2)];
+            float(&mut state, me, &mana);
+            // The opponent keeps a response, so that no pass is forced.
+            float(&mut state, me.opponent(), &RED);
+            act(&mut state, Action::CastSpell(spell)).unwrap();
+            let menu = advance_until_decision(&mut state);
+            assert!(
+                matches!(
+                    menu,
+                    Decision::ChooseEffectOption {
+                        option_count: 2,
+                        ..
+                    }
+                ),
+                "{menu:?}"
+            );
+            for &(mode, export) in &EXPORT_MODES[1..] {
+                for viewer in BOTH {
+                    let at = format!("{name}, {me:?} chooses, {mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    import_and_resume(&import_template(), &state, &out, viewer, &at);
+                }
+            }
+            for cost in [0, 1] {
+                let mut state = state.clone();
+                act(&mut state, Action::ChooseEffectOption(cost)).unwrap();
+                loop {
+                    let decision = advance_until_decision(&mut state);
+                    if matches!(decision, Decision::CastSpellOrPass { .. }) {
+                        break;
+                    }
+                    act(&mut state, reply(&decision, &[ring])).unwrap();
+                }
+                assert_eq!(state.objects.get(spell).zone, Zone::Stack);
+                let label = format!("{name}, {me:?}, cost {cost}");
+                check_later_versions(&state, &lists, &label, detail, Next::Priority);
+                if name != LOOTING {
+                    check_later_versions(&state, &lists, &label, detail, Next::Settle);
+                }
+            }
+        }
+    }
+}
