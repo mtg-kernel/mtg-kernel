@@ -41,7 +41,8 @@ fn option_cards_v1(state: &GameState, actor: PlayerId) -> Option<(PlayerId, Vec<
     }
     let options = decision_options(state, actor.into())?;
     // Extrapolate's second step pairs the card already chosen with each other
-    // card. The option takes the other one.
+    // card. The option takes the other one. A single pair does not say which
+    // is which, but it is the only option, so it keeps its Source alone.
     let in_every_pair = |card: &u16| {
         options.iter().all(|option| {
             matches!(option, OutsideGameOptionV1::RevealPair { card_defs } if card_defs.contains(card))

@@ -229,7 +229,120 @@ fn unchanged_v1(actor: PlayerId) -> Vec<(String, String)> {
 }
 
 /// The digests of `unchanged_v1` on the commit before wish cards.
-const BASE_DIGESTS_V1: &[(&str, &str)] = &[];
+const BASE_DIGESTS_V1: &[(&str, &str)] = &[
+    (
+        "wish-karn-p0",
+        "3934e31c2d517f43925f7d0ab703cb47d311dc333746ac8c037ac23e5db36766",
+    ),
+    (
+        "wish-karn-exile-p0",
+        "c9f22d86cdbe1bfc177fee3725c8a6b1ca4ee1e329abe0e992fb080855346e5f",
+    ),
+    (
+        "wish-burning-p0",
+        "77109a926c71edf417c7ad923d1675c3afc5b5b115f7bf5b816abc45ff7ef1c8",
+    ),
+    (
+        "wish-learn-p0",
+        "cc65ec1e96cec5d8f34b78ce1cdfd3f90e03e2134bc0bd70654dcd6d2ed34ec0",
+    ),
+    (
+        "wish-extrapolate-first-p0",
+        "8bf1c209210c384134495f2d99df977eef2632f96ac0bbdb3d466a36cd919fb8",
+    ),
+    (
+        "wish-extrapolate-second-p0",
+        "abeaefa923ff33883336bffaa0f95eea2f43ed660809b2c231f36ed4aab48c5b",
+    ),
+    (
+        "wish-extrapolate-last-p0",
+        "682f6e4f17422b9a82493a3b8d5a57f1518b7dd7bcf07cd1000acaf884582107",
+    ),
+    (
+        "wish-tutor-p0",
+        "a12e739e0e55c1b022bc47108c9f9657d8792d5107fae2f21dbee9ea24b35a8e",
+    ),
+    (
+        "doomsday-first-p0",
+        "e4f4c2b261ad3f5d000d830e19a82f7c5b89c8ff5fc7496a89c49d8f12ce1caf",
+    ),
+    (
+        "doomsday-third-p0",
+        "10c9b0473184b77b195b8455b6cd7ab83028e24e33a1ca782db38035cc478566",
+    ),
+    (
+        "karn-exile-p0",
+        "fe1ba4f3335ab47cdc37428ea972b6ada65c05472579d83e1da5ca14e2ca9925",
+    ),
+    (
+        "cr-c-reanimate-painter-s-servant-p0",
+        "eb073b89c61b85992baa93d039a8644e968dd41a031db2446b26cd495430b06f",
+    ),
+    (
+        "cr-c-reanimate-mox-diamond-p0",
+        "d34b0b1eb3cdc12c0d91e624d270d1e4a28bb51f6439e452e7da92d9c8b4d1d5",
+    ),
+    (
+        "flash-painter-pay-p0",
+        "e02036eeb8b01c124f04bae1f2118b3a870f70b7afcdd90fe25b2d5e53351e97",
+    ),
+    (
+        "wish-karn-p1",
+        "3934e31c2d517f43925f7d0ab703cb47d311dc333746ac8c037ac23e5db36766",
+    ),
+    (
+        "wish-karn-exile-p1",
+        "c9f22d86cdbe1bfc177fee3725c8a6b1ca4ee1e329abe0e992fb080855346e5f",
+    ),
+    (
+        "wish-burning-p1",
+        "77109a926c71edf417c7ad923d1675c3afc5b5b115f7bf5b816abc45ff7ef1c8",
+    ),
+    (
+        "wish-learn-p1",
+        "cc65ec1e96cec5d8f34b78ce1cdfd3f90e03e2134bc0bd70654dcd6d2ed34ec0",
+    ),
+    (
+        "wish-extrapolate-first-p1",
+        "8bf1c209210c384134495f2d99df977eef2632f96ac0bbdb3d466a36cd919fb8",
+    ),
+    (
+        "wish-extrapolate-second-p1",
+        "abeaefa923ff33883336bffaa0f95eea2f43ed660809b2c231f36ed4aab48c5b",
+    ),
+    (
+        "wish-extrapolate-last-p1",
+        "682f6e4f17422b9a82493a3b8d5a57f1518b7dd7bcf07cd1000acaf884582107",
+    ),
+    (
+        "wish-tutor-p1",
+        "a12e739e0e55c1b022bc47108c9f9657d8792d5107fae2f21dbee9ea24b35a8e",
+    ),
+    (
+        "doomsday-first-p1",
+        "e4f4c2b261ad3f5d000d830e19a82f7c5b89c8ff5fc7496a89c49d8f12ce1caf",
+    ),
+    (
+        "doomsday-third-p1",
+        "10c9b0473184b77b195b8455b6cd7ab83028e24e33a1ca782db38035cc478566",
+    ),
+    (
+        "karn-exile-p1",
+        "fe1ba4f3335ab47cdc37428ea972b6ada65c05472579d83e1da5ca14e2ca9925",
+    ),
+    (
+        "cr-c-reanimate-painter-s-servant-p1",
+        "eb073b89c61b85992baa93d039a8644e968dd41a031db2446b26cd495430b06f",
+    ),
+    (
+        "cr-c-reanimate-mox-diamond-p1",
+        "d34b0b1eb3cdc12c0d91e624d270d1e4a28bb51f6439e452e7da92d9c8b4d1d5",
+    ),
+    (
+        "flash-painter-pay-p1",
+        "e02036eeb8b01c124f04bae1f2118b3a870f70b7afcdd90fe25b2d5e53351e97",
+    ),
+];
 
 #[test]
 fn vintage_wish_other_decisions_keep_their_base_tensors() {
@@ -606,10 +719,17 @@ fn vintage_wish_changes_no_game_without_outside_cards() {
     }
 }
 
+/// The edge roles of a decision-local library card and of a pending choice's
+/// legal target, and the subrole of the second.
+const PRIVATE_CONTEXT_V1: usize = 8;
+const PENDING_CONTEXT_V1: usize = 7;
+const LEGAL_TARGET_V1: f32 = 18.0 / 64.0;
+
 /// A wish shows a card with the input that the same card has in a library
-/// search: the same card number and node columns, group and edge. Only the
-/// action rows tell the two decisions apart, by their kind and by the role
-/// of the card's reference.
+/// search: the same card number, node columns, group and library edge. What
+/// tells the two decisions apart is that a search also marks the card as a
+/// legal target, by one more edge, and the action rows, by their kind and by
+/// the role of the card's reference.
 #[test]
 fn vintage_wish_card_input_equals_a_search_card() {
     for actor in SEATS {
@@ -631,17 +751,17 @@ fn vintage_wish_card_input_equals_a_search_card() {
                 })
                 .unwrap_or_else(|| panic!("no row names {name}: {rows:?}"));
             let at = i64::try_from(node).unwrap();
-            let edges: Vec<Vec<f32>> = tensor
+            let (library, other): (Vec<_>, Vec<_>) = tensor
                 .edge_features
                 .chunks_exact(NATIVE_FLAT_EDGE_FEATURE_DIM_V2)
                 .enumerate()
                 .filter(|(edge, _)| {
                     tensor.edge_source_indices[*edge] == at
-                        && tensor.edge_target_indices[*edge] == at
+                        || tensor.edge_target_indices[*edge] == at
                 })
                 .map(|(_, features)| features.to_vec())
-                .collect();
-            assert_eq!(edges.len(), 1, "{name}");
+                .partition(|features| features[PRIVATE_CONTEXT_V1] == 1.0);
+            assert_eq!(library.len(), 1, "{name}");
             let width = V9_OBJECT_FEATURE_DIM_V1;
             let kind = tensor.action_features[row * V8_ACTION_FEATURE_DIM_V1..][..27].to_vec();
             (
@@ -649,15 +769,20 @@ fn vintage_wish_card_input_equals_a_search_card() {
                     tensor.object_card_ids[node],
                     tensor.object_groups[node],
                     tensor.object_features[node * width..][..width].to_vec(),
-                    edges,
+                    library,
                 ),
+                other,
                 kind,
             )
         };
         for name in ARTIFACTS {
-            let (card, kind) = input(&shown, CARD_V1, name);
-            let (search_card, search_kind) = input(&search, TARGET_V1, name);
+            let (card, other, kind) = input(&shown, CARD_V1, name);
+            let (search_card, search_other, search_kind) = input(&search, TARGET_V1, name);
             assert_eq!(card, search_card, "{name}");
+            assert_eq!(other, Vec::<Vec<f32>>::new(), "{name}");
+            assert_eq!(search_other.len(), 1, "{name}");
+            assert_eq!(search_other[0][PENDING_CONTEXT_V1], 1.0, "{name}");
+            assert_eq!(search_other[0][15], LEGAL_TARGET_V1, "{name}");
             assert_ne!(kind, search_kind, "{name}");
         }
     }
