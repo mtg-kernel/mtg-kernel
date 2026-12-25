@@ -1684,6 +1684,14 @@ fn overflowing_tap(
     None
 }
 
+/// Whether tapping `land` for its own mana takes its last counter, which
+/// sacrifices it.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn sacrificed_by_own_tap(state: &GameState, land: ObjectId) -> bool {
+    crate::eternal_premodern_p1a_v1::statics::leaves_when_tapped_for_mana(state, land)
+        || crate::eternal_pauper_e8b_v1::depleted_by_tap(state, land)
+}
+
 /// Delve (702.65a): "For each generic mana in this spell's total cost, you
 /// may exile a card from your graveyard rather than pay that mana." Delve
 /// is not an alternative or additional cost -- it applies to `cost`'s total
