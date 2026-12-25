@@ -1129,7 +1129,9 @@ fn a_worker_that_panics_outside_the_slots_is_a_cause_at_once() {
 }
 
 /// Every game is over after a gap, and the collector still works. It can find
-/// an error yet, so the judge waits for it, but not longer than 30 s.
+/// an error yet, so the judge waits for it, but not longer than 30 s. The error
+/// here comes after that and is in no record. So this end is a fault: 75 would
+/// say that nothing had failed.
 #[test]
 fn after_a_gap_the_judge_waits_for_the_collector() {
     let table = Table::new("m3-late-collector", 1);
@@ -1144,8 +1146,12 @@ fn after_a_gap_the_judge_waits_for_the_collector() {
         Err::<(), _>("missing episode 0".to_owned())
     });
     assert!(result.is_err());
-    assert_eq!(exit_code(&table.supervision), Some(75));
-    assert_eq!(outcomes(&table.file("final-37.json")), ["cancelled"]);
+    assert_eq!(exit_code(&table.supervision), Some(77));
+    let last = table.file("final-37.json");
+    assert_eq!(outcomes(&last), ["cancelled"]);
+    assert_eq!(last["causes"], json!([]));
+    let fault = "the collector had not finished 30 s after the stop";
+    assert_eq!(last["faults"], json!([fault]));
 }
 
 /// The collector panics after its games. That is a crash of the trainer without

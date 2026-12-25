@@ -1751,6 +1751,14 @@ impl Batch {
                 )),
             }
         }
+        // An open game holds up the collector, so that says nothing new. Without
+        // one an error can still come up there, too late for any record.
+        if open.is_empty() && state.collecting {
+            state.faults.push(format!(
+                "the collector had not finished {} s after the stop",
+                STOP_GRACE.as_secs()
+            ));
+        }
         let (kind, mut reason) = match &state.gap {
             Some(gap) => {
                 let Gap { slot, attempt, .. } = gap;
