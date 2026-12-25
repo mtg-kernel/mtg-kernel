@@ -29,6 +29,9 @@ const ZONES: [usize; 2] = [8, 11];
 /// The explicit state columns, before the 96-column digest of the ordered
 /// canonical observation.
 const STATE_HEAD: usize = 123;
+/// The object column for `visible_ordinal`, which records a permanent's index
+/// inside its battlefield list.
+const VISIBLE_ORDINAL: usize = 97;
 
 /// `actor`'s first main phase in a real Vintage session, with Talon Gates in
 /// hand, four colorless mana, and what `set` adds.
@@ -182,7 +185,9 @@ fn unordered(game: &FastActorSessionV1) -> [Vec<Vec<i64>>; 4] {
             return vec![index];
         };
         let mut facts = vec![tensor.object_groups[index], tensor.object_card_ids[index]];
-        facts.extend(row(&tensor.object_features, nodes, index));
+        let mut features = row(&tensor.object_features, nodes, index);
+        features[VISIBLE_ORDINAL] = 0;
+        facts.extend(features);
         facts
     };
     let objects = (0..nodes).map(|index| node(index as i64)).collect();
