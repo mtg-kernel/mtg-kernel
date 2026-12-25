@@ -125,3 +125,52 @@ fn issue1738_the_network_reads_the_payments_beside_a_land_that_became_a_vehicle(
         }
     }
 }
+
+/// Witch-Blessed Meadow, the land side of Witch Enchanter, pays for Baloth
+/// Prime's own ability. A land was sacrificed, so Baloth Prime makes a Beast
+/// (#1760).
+#[test]
+fn issue1760_a_land_side_that_pays_sets_off_baloth_prime() {
+    for actor in SEATS {
+        let opponent = actor.opponent();
+        let mut state = ready_v1(actor);
+        let baloth = put(&mut state, actor, "Baloth Prime", Zone::Battlefield);
+        let forest = put(&mut state, actor, "Forest", Zone::Battlefield);
+        let meadow = put(&mut state, actor, "Witch Enchanter", Zone::Hand);
+        add_mana_v1(&mut state, actor, &[(ManaColor::C, 4)]);
+        hold_a_response_v1(&mut state, opponent);
+        let mut run = RunV1::new(label_v1("land-side-baloth", actor), actor, state);
+
+        run.take("play the land side", plays_land(meadow));
+        assert!(options_of_v1(&run.menu(), meadow, 2), "{}", run.text());
+        // Pay 3 life, so that it enters untapped.
+        run.answer(1);
+        let life = run.state().players[actor.index()].life;
+        run.take("use Baloth Prime", activate_v1(baloth, Some(0)));
+        let menu = run.menu();
+        assert_eq!(menu.len(), 2, "{menu:#?}");
+        assert!(menu.iter().any(pays_with(forest)), "{menu:#?}");
+        assert_reads_v1(&run, actor);
+
+        run.take("sacrifice the land side", pays_with(meadow));
+        assert_eq!(run.state().objects.get(meadow).zone, Zone::Graveyard);
+        pass_to_v1(&mut run, actor);
+        // The ability, and above it the trigger.
+        let stack = &run.state().stack;
+        assert_eq!(stack.len(), 2, "{}", run.text());
+        assert!(stack.iter().all(|item| item.source == baloth));
+        assert_reads_v1(&run, actor);
+        pass_to_v1(&mut run, opponent);
+        assert_reads_v1(&run, opponent);
+        run.settle(|_, _| None);
+        let state = run.state();
+        let beasts = state.players[actor.index()]
+            .battlefield
+            .iter()
+            .filter(|&&object| state.objects.get(object).name == "Baloth Beast Token")
+            .count();
+        assert_eq!(beasts, 1, "{}", run.text());
+        assert_eq!(state.players[actor.index()].life, life + 2);
+        assert_eq!(state.objects.get(forest).zone, Zone::Battlefield);
+    }
+}

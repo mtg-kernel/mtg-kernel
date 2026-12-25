@@ -1545,6 +1545,10 @@ fn issue1664_every_step_of_the_return_is_needed_to_prove_the_payment() {
 #[path = "face_down_sacrifice_tests.rs"]
 mod face_down_sacrifice_tests;
 
+#[cfg(feature = "eternal-fixtures")]
+#[path = "land_side_sacrifice_tests.rs"]
+mod land_side_sacrifice_tests;
+
 /// Copies and tokens whose original has moved on, or that are gone
 /// themselves, and a ward whose grantor is gone.
 #[cfg(feature = "eternal-fixtures")]
