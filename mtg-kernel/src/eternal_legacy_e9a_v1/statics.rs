@@ -158,9 +158,65 @@ pub(crate) fn moon_timestamp(state: &GameState, object: ObjectId) -> Option<u64>
 
 // ---- Keywords -----------------------------------------------------------------------
 
+/// Whether the creature `object` surely lost all abilities after the card `anger`
+/// came to the graveyard, so that it lost Anger's haste, too (613.7).
+///
+/// Anger's effect is as old as that arrival (613.7a, 613.7d). A card in a graveyard
+/// has no saved timestamp, so this compares places in the game's history. Where they
+/// don't settle the order, the answer is no, and the haste stays.
+/// - Dress Down also reaches creatures that enter later. So its own entry counts.
+/// - Oko's +1, Azure Beastbinder, Unable to Scream and Witness Protection reach only
+///   a permanent that is there already. If it entered after Anger's arrival, they
+///   are later than Anger.
+fn abilities_lost_after(state: &GameState, object: ObjectId, anger: ObjectId) -> bool {
+    let dress_down = crate::eternal_legacy_e7a_v1::removal_timestamp(state, object)
+        .and_then(|latest| {
+            let e7a = &state.eternal_v1.as_ref()?.e7a;
+            e7a.dress_downs.iter().find(|(_, at)| *at == latest)
+        })
+        .map(|(link, _)| link.object);
+    let from_its_stay = crate::eternal_e5a_v1::statics::removal_timestamp(state, object).is_some()
+        || crate::eternal_sideboard_s1e_v1::removal_timestamp(state, object).is_some()
+        || crate::continuous_characteristics_v1::creature_override(state, object)
+            .is_some_and(|(characteristics, _)| characteristics.loses_abilities);
+    if dress_down.is_none() && !from_its_stay {
+        return false;
+    }
+    let history = &state.engine.event_history;
+    let arrival = history
+        .iter()
+        .enumerate()
+        .rev()
+        .find_map(|(at, event)| match event {
+            CommittedEvent::ZoneChange {
+                object: moved, to, ..
+            } if *moved == anger => Some((at, *to)),
+            _ => None,
+        });
+    let Some((arrived_at, Zone::Graveyard)) = arrival else {
+        return false;
+    };
+    let entered_later = |permanent: ObjectId| {
+        history
+            .range_v2(arrived_at + 1..)
+            .iter()
+            .any(|event| match event {
+                CommittedEvent::ZoneChange {
+                    object: moved,
+                    to: Zone::Battlefield,
+                    ..
+                }
+                | CommittedEvent::CreateToken { object: moved, .. } => *moved == permanent,
+                _ => false,
+            })
+    };
+    dress_down.is_some_and(entered_later) || (from_its_stay && entered_later(object))
+}
+
 /// Anger: "As long as this card is in your graveyard and you control a
 /// Mountain, creatures you control have haste." Whether `object` gains
-/// haste from an Anger.
+/// haste from an Anger. A later loss of all abilities takes it away, and each
+/// Anger is asked by itself.
 pub(crate) fn grants_haste(state: &GameState, object: ObjectId) -> bool {
     static ANGER_ID: std::sync::OnceLock<Option<u16>> = std::sync::OnceLock::new();
     let Some(anger) = *ANGER_ID.get_or_init(|| crate::card_def::card_id_by_name(ANGER)) else {
@@ -173,14 +229,14 @@ pub(crate) fn grants_haste(state: &GameState, object: ObjectId) -> bool {
         return false;
     }
     let controller = live.controller;
-    let in_graveyard = state.players[controller.index()]
-        .graveyard
+    let is_anger = |card: ObjectId| {
+        let card_live = state.objects.get(card);
+        card_live.card_def == anger && card_live.owner == controller && !card_live.v4.is_token
+    };
+    let graveyard = &state.players[controller.index()].graveyard;
+    graveyard
         .iter()
-        .any(|&card| {
-            let card_live = state.objects.get(card);
-            card_live.card_def == anger && card_live.owner == controller && !card_live.v4.is_token
-        });
-    in_graveyard
+        .any(|&card| is_anger(card) && !abilities_lost_after(state, object, card))
         && crate::engine::object_has_type(state, object, CardType::Creature)
         && battlefield(state).any(|permanent| {
             state.objects.get(permanent).controller == controller
