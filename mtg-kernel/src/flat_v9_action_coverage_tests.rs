@@ -2514,6 +2514,38 @@ fn force_of_will_v1(actor: PlayerId) -> FastActorSessionV1 {
     panic!("Force of Will never reached its pitch cost\n{}", run.text());
 }
 
+/// #1309: Abundant Growth on `actor`'s Mana Confluence. The land has its paid
+/// tap and a free one for each of the five colors: ten rows of one source.
+fn land_type_mana_v1(actor: PlayerId) -> FastActorSessionV1 {
+    let mut state = ready_v1(actor);
+    let land = put(&mut state, actor, "Mana Confluence", Zone::Battlefield);
+    let growth = put(&mut state, actor, "Abundant Growth", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1)]);
+    let mut run = RunV1::new(label_v1("land-type-mana", actor), actor, state);
+    run.take("cast Abundant Growth", cast_v1(growth));
+    run.take("enchant Mana Confluence", object_target_v1(land));
+    run.pass_until("a paid and a free tap for each color", |menu| {
+        let (mut paid, mut free) = (Vec::new(), Vec::new());
+        for row in menu {
+            match row {
+                ActionSemanticV1::ActivateManaAbility {
+                    source,
+                    mana_choice: Some(color),
+                    ..
+                } if source.arena_id == land.0 => paid.push(*color),
+                ActionSemanticV1::ActivateLandTypeManaV1 {
+                    source,
+                    mana_choice,
+                    ..
+                } if source.arena_id == land.0 => free.push(*mana_choice),
+                _ => {}
+            }
+        }
+        [paid, free] == [&ManaColor::ALL[..5]; 2]
+    });
+    run.session
+}
+
 /// Mox Diamond enters with no land card in hand: the single-option entry.
 fn lone_mox_diamond_v1(actor: PlayerId) -> FastActorSessionV1 {
     let mut state = ready_v1(actor);
@@ -2862,10 +2894,10 @@ fn flat_v9_b21_substitutes_staged_triggers_and_departed_targets() {
     }
 }
 
-/// Every family P case by label.
+/// Every family P case by label, the former refusals of issue 1606 last.
 fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
     let [pile, mixed] = doomsday_v1(actor);
-    vec![
+    let mut sessions = vec![
         (label_v1("p-attack-target", actor), attack_target_v1(actor)),
         (label_v1("p-damage-range", actor), damage_range_v1(actor)),
         (
@@ -2875,6 +2907,10 @@ fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
         (
             label_v1("p-lone-mox-diamond", actor),
             lone_mox_diamond_v1(actor),
+        ),
+        (
+            label_v1("p-land-type-mana", actor),
+            land_type_mana_v1(actor),
         ),
         (label_v1("p-doomsday-pile", actor), pile),
         (label_v1("p-doomsday-mixed-picks", actor), mixed),
@@ -2890,7 +2926,13 @@ fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
             label_v1("p-staged-granted-manifest-source", actor),
             cr::staged_granted_manifest_source_v1(actor),
         ),
-    ]
+    ];
+    sessions.extend(
+        former_refusals::former_refusal_runs_v1(actor)
+            .into_iter()
+            .map(|(name, run)| (label_v1(name, actor), run.session)),
+    );
+    sessions
 }
 
 /// Whether a family P case is an S decision: a stack entry targets a
@@ -2976,6 +3018,16 @@ fn flat_v9_coverage_p_lone_mox_diamond_encodes() {
         assert_encodes_v1(
             &label_v1("p-lone-mox-diamond", actor),
             &lone_mox_diamond_v1(actor),
+        );
+    }
+}
+
+#[test]
+fn flat_v9_coverage_p_land_type_mana_encodes() {
+    for actor in SEATS {
+        assert_encodes_v1(
+            &label_v1("p-land-type-mana", actor),
+            &land_type_mana_v1(actor),
         );
     }
 }
@@ -3124,6 +3176,7 @@ fn coverage_cases_v1() {
         }
         checked.extend(runs);
         checked.extend(cr_runs);
+        refused.extend(former_refusals::refused_neighbor_exports_v1(actor));
     }
     // The export is written first, so a failure below still leaves the
     // Python reference its cases.
@@ -8617,6 +8670,10 @@ fn flat_v9_coverage_s_sacrificed_fetchland_source() {
 
 #[path = "flat_v9_action_coverage_cr_tests.rs"]
 mod cr;
+
+// Issue 1606: six kinds of values FlatV9 refused before its contract froze.
+#[path = "flat_v9_former_refusals_tests.rs"]
+mod former_refusals;
 
 #[path = "flat_v9_hand_knowledge_tests.rs"]
 mod hand_knowledge;

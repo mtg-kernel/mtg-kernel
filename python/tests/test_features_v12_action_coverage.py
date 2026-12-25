@@ -45,7 +45,13 @@ COVERAGE_SCHEMA = "flat-policy-v9-cube-coverage-cases-2"
 RECORDED_SCHEMA = "flat-policy-v9-b21-recorded-cases-1"
 FAMILY_P = ("p-attack-target", "p-damage-range", "p-force-of-will-pitch", "p-lone-mox-diamond",
             "p-staged-hidden-stack-target", "p-staged-granted-manifest-source",
-            "p-doomsday-pile", "p-doomsday-mixed-picks", "p-staged-trigger-order")
+            "p-doomsday-pile", "p-doomsday-mixed-picks", "p-staged-trigger-order",
+            "p-land-type-mana",
+            # Issue 1606 (flat_v9_former_refusals_tests.rs).
+            "p-toxic-keyword", "p-oil-counters", "p-return-permanent", "p-return-permanent-stolen",
+            "p-return-permanent-killed", "p-return-permanent-returned", "p-loyalty-x", "p-loyalty-x-up-to-two",
+            "p-loyalty-x-second-target", "p-craft-material", "p-creature-choice-green", "p-creature-choice-counter",
+            "p-creature-choice-life", "p-creature-choice-copy")
 # B21's departed hidden-source target session (round 3), exported with its
 # transformations.
 B21_SESSIONS = ("s-departed-hidden-target",)
@@ -83,6 +89,9 @@ RUN_FAMILIES = {
         *(f"draw-miracle-{answer}-{drawer}" for answer in ("cast", "decline", "departed")
           for drawer in ("self", "other")),
     ),
+    # Beside the encoded values of issue 1606: what both sides still refuse.
+    "P refusals": ("p-refused-skrelv-grant", "p-refused-skrelv-grant-beside-toxic", "p-refused-katilda",
+                   "p-refused-net-beside-oil"),
     "C": (
         *(f"cr-c-{route}-{answer}"
           for route in ("reanimate", "animate-dead", "exhume", "shallow-grave", "corpse-dance",

@@ -36,7 +36,7 @@
         "I": "interposed menus keep their generic rows, proven by the marker and its issuer evidence",
         "IR": "the inherited copy target's live controller when the raw targets agree and the chooser controls it",
         "L": "choose_legend_permanent rows and member edges, members in public battlefield order",
-        "P": "attack target, damage range, exile-from-hand cost, single option, Doomsday selection, forced menace inclusions, staged trigger order, pending-trigger history records and face-down grants",
+        "P": "attack target, damage range, exile-from-hand cost, single option, Doomsday selection, forced menace inclusions, staged trigger order, pending-trigger history records and face-down grants; the X of a loyalty ability's -X, the craft material cost, the optional cost to return a permanent, and creature choices",
         "R1": "a departed hideaway link dropped on the exact exported pair",
         "R2/R3": "an ordinary action object carries the card its actor may see",
         "S": "choose_target with target kind 3, StackTarget edges, captured-identity rows, rule H",
@@ -64,7 +64,9 @@
         "stack[].targets stack_item entries, after validation",
         "object_relations exiled_by entries equal to an exported departed hideaway link",
         "pending_spell_copy.inherited_target controller, under the live-controller conditions",
-        "known_face_down_cards, as the native per-seat grant, extended across each incarnation"
+        "known_face_down_cards, as the native per-seat grant, extended across each incarnation",
+        "engine_context.pending_activation.loyalty_x, which the target rows carry",
+        "engine_context.pending_effect.choice.creature_options, which the option rows carry"
       ],
       "widths": "unchanged; no parameter tensor added"
     },
@@ -208,12 +210,12 @@
     "object_groups": 20,
     "state": 290
   },
-  "feature_contract_digest": "e61e96ec69340ca5f39108a3e5050c78c4b8dad6b1679d7d6161047d40e52113",
-  "feature_encoding_digest": "5f4ed88cd5feea939ba5477340879d662c204a75cc02bfe239da4f7f9e2259c9",
+  "feature_contract_digest": "f9f5144dd10080d1cb6d25bb38f61ac836f912d45789dbea927039bd141661a5",
+  "feature_encoding_digest": "a82f6231e0c5518955ffe08a1a76e7962dc75169a4c06b0d9748330d5582a86e",
   "feature_registry_version": "rust-observation-v12-action-v8-registry-2",
   "feature_schema_version": "actor-relative-v12-python-3",
   "features_source_path": "python/mtg_kernel_rl/features_v12.py",
-  "features_source_sha256": "2f2cfc37735a0784b18fc621331ddfa287c0ba4bde436c1c9f1e1a798323d609",
+  "features_source_sha256": "3553b0ea1420d4310ed1f234eb136f33bd6da6e7d292ae16cf2a338b8d716e47",
   "legal_action_schema": 5,
   "model_contract_version": "kernel-policy-value-net-9",
   "predecessor_features_source_path": "python/mtg_kernel_rl/features_v11.py",
