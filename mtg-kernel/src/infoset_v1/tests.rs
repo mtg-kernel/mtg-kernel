@@ -11,6 +11,8 @@ use crate::state::SplitMix64;
 #[cfg(feature = "eternal-fixtures")]
 mod chandra_copy;
 #[cfg(feature = "eternal-fixtures")]
+mod painter_color;
+#[cfg(feature = "eternal-fixtures")]
 mod phased_spirits;
 
 /// Writes `value` to `W1_DUMP_DIR/<name>.json` when that variable is set
