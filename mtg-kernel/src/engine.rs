@@ -31216,7 +31216,13 @@ fn validated_stack_item_target_metadata_with_denial(
                         "X-bounded creature target lacks announcement targeting event".to_string(),
                     );
                 };
-                if !same_battlefield_incarnation {
+                // A phased-out target is still the same permanent (702.26d),
+                // so no event records that it left.
+                let targeted = ObjectLinkV4 {
+                    object: target,
+                    zone_change_count: contract_zcc,
+                };
+                if !crate::state::battlefield_incarnation_holds(state, targeted) {
                     let departed_after = state
                         .engine
                         .event_history
