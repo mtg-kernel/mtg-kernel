@@ -29,6 +29,9 @@ mod sacrifice_payment;
 #[path = "fixed_damage_tests.rs"]
 mod fixed_damage;
 
+#[path = "last_power_tests.rs"]
+mod last_power;
+
 /// The cards whose departure the engine proves, also when the viewer has lost
 /// them (#1728, #1733).
 const PROVEN_DEPARTURES: [&str; 2] = [ANIMATE, "Mogg Fanatic"];
