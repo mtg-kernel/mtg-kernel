@@ -1498,6 +1498,11 @@ const OTHER_KEYED_NAMES: &[(&str, &str, &str)] = &[
         "Curie, Emergent Intelligence",
         "read via may_pay_for_its_exile: an artifact exiled for her ability may tap for its mana only if it is a creature card and no copy; the ability itself is a native program in eternal_legacy_e7a_v1 that frozen V1 doesn't extract",
     ),
+    (
+        "effect.rs",
+        "Animate Dead",
+        "read via exiled_aura_entry_hosts: an Animate Dead that returns from exile enchants a creature card in a graveyard; the ability itself is a native program in eternal_legacy_e7a_v1 that frozen V1 doesn't extract",
+    ),
 ];
 
 const RULES_MODULES: &[(&str, &str)] = &[
