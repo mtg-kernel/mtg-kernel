@@ -5358,7 +5358,12 @@ mod copied_permanent {
 
     /// `me` casts Engineered Explosives for one mana of each of `colors`, and
     /// the game saves how many there were.
-    fn cast_explosives(state: &mut GameState, me: PlayerId, card: ObjectId, colors: &[ManaColor]) {
+    pub(super) fn cast_explosives(
+        state: &mut GameState,
+        me: PlayerId,
+        card: ObjectId,
+        colors: &[ManaColor],
+    ) {
         let mana: Vec<_> = colors.iter().map(|&color| (color, 1)).collect();
         float(state, me, &mana);
         act(state, Action::CastSpell(card)).unwrap();

@@ -2,7 +2,9 @@
 //! happened: a discard, a chosen name, a Class level, a cast. Most rows are of
 //! no use once the card is hidden again, and no export may tell the opponent
 //! which hidden card one of them means.
-use super::copied_permanent::{activate, cast, deal, pass_turns, put, reply, settle, shown, BOTH};
+use super::copied_permanent::{
+    activate, cast, cast_explosives, check_alike, deal, pass_turns, put, reply, settle, shown, BOTH,
+};
 use super::life_payment::in_hand;
 use super::*;
 
@@ -16,6 +18,7 @@ const ELVES: &str = "Llanowar Elves";
 const NURSE: &str = "Night Nurse, Healer of Heroes";
 const COPTER: &str = "Smuggler's Copter";
 const SAGA: &str = "Urza's Saga";
+const EXPLOSIVES: &str = "Engineered Explosives";
 const TALENT: &str = "Stormchaser's Talent";
 /// Version 1 has no rule for a row without names. Some games have several.
 const UNNAMED: &str = "an unregistered tuple holds an object and numbers under ";
@@ -527,6 +530,88 @@ fn issue1732_the_chapters_of_urzas_saga_export() {
         same_for_the_opponent(games.each_ref(), &lists, me, &label);
         for state in &games {
             check_later_versions(state, &lists, &label, detail, Next::Turns(2));
+        }
+    }
+}
+
+/// The game keeps the payment for the last spell that was cast. That spell may
+/// be back in the hand: Remand returned it, or Recurring Nightmare went there
+/// as a cost. The row is only history then. Every export works for both
+/// players.
+#[test]
+fn issue1734_the_last_spell_may_be_back_in_the_hand() {
+    for me in BOTH {
+        let opponent = me.opponent();
+        for name in [RING, "Recurring Nightmare"] {
+            let mine = [name, ELVES, "Baleful Strix"];
+            let (mut state, lists) = deal(me, &mine, &["Remand", BOLT]);
+            let card = in_hand(&state, me, name);
+            let label = format!("{name}, {me:?}");
+            if name == RING {
+                float(&mut state, me, &ONE);
+                act(&mut state, Action::CastSpell(card)).unwrap();
+                advance_until_decision(&mut state);
+                act(&mut state, Action::Pass).unwrap();
+                advance_until_decision(&mut state);
+                let remand = in_hand(&state, opponent, "Remand");
+                let mana = [(ManaColor::U, 1), (ManaColor::C, 1)];
+                cast(&mut state, opponent, remand, &mana, &[card]);
+            } else {
+                let elves = enter(&mut state, me, ELVES);
+                let strix = in_hand(&state, me, "Baleful Strix");
+                put(&mut state, strix, Zone::Graveyard);
+                let mana = [(ManaColor::B, 1), (ManaColor::C, 2)];
+                cast(&mut state, me, card, &mana, &[]);
+                act(&mut state, Action::ActivateAbility(card, 0)).unwrap();
+                resolve(&mut state, &[elves, strix]);
+                assert_eq!(state.objects.get(strix).zone, Zone::Battlefield);
+            }
+            assert_eq!(state.objects.get(card).zone, Zone::Hand, "{label}");
+            let casts = &state.eternal_v1.as_ref().unwrap().vintage.cast_mana;
+            assert!(casts.iter().any(|row| row.spell.object == card), "{label}");
+            check_exports(&state, &lists, &label, Next::Priority, |_, _| true);
+            check_exports(&state, &lists, &label, Next::Turns(2), |_, _| true);
+        }
+    }
+}
+
+/// `me` holds two equal cards. One was cast and went back to the hand, and the
+/// game still has its rows: the payment, and for Engineered Explosives also the
+/// colors. Every export works. Then one of the two is on the battlefield. The
+/// opponent can't tell which one, so each version gives them the same bytes.
+#[test]
+fn issue1734_old_rows_do_not_tell_which_of_two_equal_cards_they_mean() {
+    for me in BOTH {
+        for name in [RING, EXPLOSIVES] {
+            let mine = [name, name, "Lotus Petal"];
+            let (mut state, lists) = deal(me, &mine, &[BOLT]);
+            let label = format!("{name}, {me:?}");
+            let equal = all_in_hand(&state, me, name);
+            assert_eq!(equal.len(), 2, "{label}");
+            if name == EXPLOSIVES {
+                let colors = [ManaColor::R, ManaColor::G];
+                cast_explosives(&mut state, me, equal[0], &colors);
+            } else {
+                cast(&mut state, me, equal[0], &ONE, &[]);
+            }
+            put(&mut state, equal[0], Zone::Hand);
+            settle(&mut state, &[]);
+            assert_eq!(rows_at(&state, "/eternal_v1/vintage/cast_mana"), 1);
+            let colors = usize::from(name == EXPLOSIVES);
+            assert_eq!(rows_at(&state, "/eternal_v1/s1b/explosives"), colors);
+            check_exports(&state, &lists, &label, Next::Priority, |_, _| true);
+            check_exports(&state, &lists, &label, Next::Turns(2), |_, _| true);
+            let games = [0, 1].map(|second| {
+                let mut state = state.clone();
+                put(&mut state, equal[second], Zone::Battlefield);
+                settle(&mut state, &[]);
+                state
+            });
+            let label = format!("{label}, one is back");
+            check_alike(&games.each_ref(), &lists, me.opponent(), &label);
+            for state in &games {
+                check_exports(state, &lists, &label, Next::Turns(2), |_, _| true);
+            }
         }
     }
 }
