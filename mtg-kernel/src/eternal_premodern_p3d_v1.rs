@@ -23,14 +23,16 @@
 use crate::card_def::{CardDef, CardType, TargetSpec};
 use crate::effect::{EffectOp, ExecCtx, PlayerRef};
 use crate::eternal_cards_v1::EternalOpV1;
-use crate::eternal_legacy_e9a_v1::{active_permanents, link_live_in, TurnV1};
+use crate::eternal_legacy_e9a_v1::{active_permanents, link_live_in, live_link, TurnV1};
 use crate::eternal_premodern_p1a_v1::{
     destroy, legal_object_target, legal_player_target, queue_trigger,
 };
 use crate::event::{self, CommittedEvent, ProposedEvent};
 use crate::ids::{ObjectId, PlayerId};
 use crate::standard_cards_v1::{StandardOpV1, StandardTargetV1};
-use crate::state::{AbilitySourceContractV4, CastMethodV4, GameState, ObjectLinkV4, Zone};
+use crate::state::{
+    AbilitySourceContractV4, CastMethodV4, GameState, LinkedExileRecordV4, ObjectLinkV4, Zone,
+};
 use crate::step_bound_v1::DeferCrossingV1 as _;
 use serde::{Deserialize, Serialize};
 
@@ -165,6 +167,10 @@ pub(crate) struct DepartureCauseV1 {
     /// The batch of simultaneous moves being committed, read before any of
     /// them happens.
     batch: Option<DepartureBatchV1>,
+    /// The permanents an "until this leaves" source returned during this
+    /// resolution or batch. An Aura that returns with them can't enchant
+    /// them, because they enter at the same time.
+    returned: Vec<ObjectLinkV4>,
 }
 
 /// The scope a resolution entered, which `leave_resolution` restores.
@@ -193,6 +199,9 @@ impl std::hash::Hash for DepartureCauseV1 {
 pub(crate) struct DepartureBatchV1 {
     watchers: Vec<WatcherV1>,
     departing: Vec<DepartingV1>,
+    /// Auras whose "until this leaves" source left in this batch. They
+    /// return once every move of the batch is made.
+    returning_auras: Vec<LinkedExileRecordV4>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +294,52 @@ pub(crate) fn leave_resolution(state: &mut GameState, enclosing: EnclosingResolu
     scope.cause = enclosing.cause;
     scope.resolving_source = enclosing.resolving_source;
     scope.ability_source = enclosing.ability_source;
+    forget_returned(state);
+}
+
+/// Notes that an "until this leaves" source returned `object`.
+pub(crate) fn note_returned(state: &mut GameState, object: ObjectId) {
+    let link = live_link(state, object);
+    scope(state).returned.push(link);
+}
+
+/// Whether `object` came back during the resolution or batch that runs.
+pub(crate) fn just_returned(state: &GameState, object: ObjectId) -> bool {
+    state
+        .engine
+        .departure_cause_v1
+        .returned
+        .contains(&live_link(state, object))
+}
+
+/// Forgets the returned permanents once no resolution and no batch runs.
+pub(crate) fn forget_returned(state: &mut GameState) {
+    let scope = scope(state);
+    if scope.resolving_source.is_none() && scope.batch.is_none() {
+        scope.returned.clear();
+    }
+}
+
+/// Leaves the return of these exiled Auras to the end of the batch that
+/// runs. `false` when none runs, so they return now.
+pub(crate) fn defer_returning_auras(
+    state: &mut GameState,
+    records: &[LinkedExileRecordV4],
+) -> bool {
+    let Some(batch) = scope(state).batch.as_mut() else {
+        return false;
+    };
+    batch.returning_auras.extend_from_slice(records);
+    true
+}
+
+/// The Auras that waited for the end of the batch that runs.
+pub(crate) fn take_returning_auras(state: &mut GameState) -> Vec<LinkedExileRecordV4> {
+    scope(state)
+        .batch
+        .as_mut()
+        .map(|batch| std::mem::take(&mut batch.returning_auras))
+        .unwrap_or_default()
 }
 
 /// The resolution that an event or its private quote is executing.
@@ -322,6 +377,7 @@ pub(crate) fn begin_departure_batch(
                     _ => None,
                 })
                 .collect(),
+            returning_auras: Vec::new(),
         })
     });
     let enclosing = scope(state).batch.take();
@@ -334,6 +390,7 @@ pub(crate) fn begin_departure_batch(
 /// Restores the batch `begin_departure_batch` returned.
 pub(crate) fn end_departure_batch(state: &mut GameState, enclosing: Option<DepartureBatchV1>) {
     scope(state).batch = enclosing;
+    forget_returned(state);
 }
 
 #[cfg(all(test, feature = "eternal-fixtures"))]

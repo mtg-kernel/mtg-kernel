@@ -20935,6 +20935,150 @@ pub(crate) fn battlefield_exile_until_source_leaves(card_def: u16) -> bool {
     )
 }
 
+/// Whether `record` returns an Aura card that must enter attached (303.4f).
+/// Banishing Light and Pinnacle Starcage return their cards through
+/// `linked_aura_operation_v1`. An Aura that enchants a player has no host
+/// rule here and returns as before.
+fn returns_attached_aura(state: &GameState, record: &LinkedExileRecordV4) -> bool {
+    cfg!(feature = "eternal-fixtures")
+        && battlefield_exile_until_source_leaves(record.source.card_def)
+        && !crate::linked_aura_operation_v1::batched_return_source(record.source.card_def)
+        && state.objects.try_get(record.exiled).is_some_and(|live| {
+            let def = &crate::card_def::CARD_DEFS[live.card_def as usize];
+            live.zone == Zone::Exile
+                && live.zone_change_count == record.exiled_zone_change_count
+                && !live.v4.is_token
+                && (def.attachment.is_some() || crate::standard_cards_v1::is_aura(def))
+        })
+}
+
+/// What the exiled Aura card `aura` could enchant as it enters under its
+/// owner's control. It targets nothing (303.4f), so hexproof and ward don't
+/// matter. Permanents that return at the same time are left out. Animate
+/// Dead enchants a creature card in a graveyard.
+fn exiled_aura_entry_hosts(state: &GameState, aura: ObjectId) -> Vec<EffectObjectBinding> {
+    let live = state.objects.get(aura);
+    let def = &crate::card_def::CARD_DEFS[live.card_def as usize];
+    let bind = |object: ObjectId| {
+        let live = state.objects.get(object);
+        EffectObjectBinding {
+            object,
+            expected_zone: live.zone,
+            expected_zone_change_count: live.zone_change_count,
+        }
+    };
+    if def.name == "Animate Dead" {
+        return state
+            .players
+            .iter()
+            .flat_map(|seat| seat.graveyard.iter().copied())
+            .filter(|&card| {
+                crate::eternal_legacy_e7a_v1::graveyard_target_matches(
+                    crate::standard_cards_v1::StandardTargetV1::CreatureCardInAGraveyardV1,
+                    live.owner,
+                    card,
+                    state,
+                )
+            })
+            .map(bind)
+            .collect();
+    }
+    let hosts: Vec<EffectObjectBinding> = if def.attachment.is_some() {
+        exiled_aura_hosts(state, bind(aura)).unwrap_or_default()
+    } else {
+        state
+            .objects
+            .iter()
+            .map(|(host, _)| host)
+            .filter(|&host| {
+                crate::standard_cards_v1::aura_host_legal(def, live.owner, host, state)
+                    == Some(true)
+                    && !crate::eternal_pauper_e6b_v1::protection_removes_attachment(
+                        state, aura, host,
+                    )
+            })
+            .map(bind)
+            .collect()
+    };
+    let colors = crate::engine::object_color_mask(state, aura);
+    hosts
+        .into_iter()
+        .filter(|host| {
+            !crate::eternal_premodern_p3d_v1::just_returned(state, host.object)
+                && !crate::progenitus_v1::attachment_forbidden(state, aura, host.object)
+                && !crate::controlled_creature_grants_v1::protects_from_colors(
+                    state,
+                    host.object,
+                    colors,
+                )
+        })
+        .collect()
+}
+
+/// Returns Aura cards whose "until this leaves" source left. They enter at
+/// the same time, so each one's hosts are read before any of them moves.
+/// With nothing to enchant the card stays in exile (303.4g), and no
+/// permanent holds it there any more. With one host it enters attached to
+/// it. With more its owner should choose (303.4f). That question isn't
+/// asked yet, so the Aura still enters unattached.
+pub(crate) fn return_exiled_auras(
+    state: &mut GameState,
+    records: &[LinkedExileRecordV4],
+) -> crate::step_bound_v1::ChargeV1 {
+    if state.engine.halted.is_some() {
+        return Ok(());
+    }
+    let returns = records
+        .iter()
+        .filter(|record| returns_attached_aura(state, record))
+        .map(|record| (record.exiled, exiled_aura_entry_hosts(state, record.exiled)))
+        .collect::<Vec<_>>();
+    for (aura, hosts) in returns {
+        if hosts.is_empty() {
+            state.objects.get_mut(aura).v4.exiled_by = None;
+            continue;
+        }
+        event::try_propose_and_commit(
+            state,
+            event::ProposedEvent::zone_change_preserving_known_identity(aura, Zone::Battlefield),
+        )?;
+        let live = state.objects.get(aura);
+        let (zone, incarnation) = (live.zone, live.zone_change_count);
+        let &[host] = hosts.as_slice() else {
+            continue;
+        };
+        if zone != Zone::Battlefield {
+            continue;
+        }
+        if host.expected_zone == Zone::Graveyard {
+            crate::eternal_legacy_e7a_v1::bind_animate_dead_entry(
+                state,
+                aura,
+                ObjectLinkV4 {
+                    object: host.object,
+                    zone_change_count: host.expected_zone_change_count,
+                },
+            );
+            continue;
+        }
+        let attached = state.attach_object_exact(
+            aura,
+            incarnation,
+            host.object,
+            host.expected_zone_change_count,
+        );
+        crossed_v1(state)?;
+        if attached.is_err() {
+            state.engine.halted = Some((
+                crate::engine::UnsupportedMechanic::InvalidEffectContinuation,
+                aura,
+            ));
+            return Ok(());
+        }
+    }
+    Ok(())
+}
+
 /// Returns the card an "until this leaves" source exiled once that exact
 /// battlefield incarnation (`left_zone_change_count`) has left. Called from
 /// the zone-change commit, so the return happens immediately rather than
@@ -20960,6 +21104,7 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
             &[(source, left_zone_change_count)],
         )?;
     }
+    let mut auras = Vec::new();
     loop {
         crate::step_bound_v1::crossed_v1(state)?;
         let position = state.engine.linked_exile_records.iter().position(|record| {
@@ -20972,6 +21117,10 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
         });
         let Some(position) = position else { break };
         let record = state.engine.linked_exile_records.remove(position);
+        if returns_attached_aura(state, &record) {
+            auras.push(record);
+            continue;
+        }
         let return_start = state.engine.event_history.len();
         let mut no_return_reason = None;
         if crate::banishing_light_v1::owns_definition(record.source.card_def) {
@@ -21068,8 +21217,19 @@ pub(crate) fn return_cards_exiled_until_source_leaves(
                 event::ProposedEvent::zone_change_preserving_known_identity(record.exiled, to),
             );
             crate::step_bound_v1::crossed_v1(state)?;
+            if cfg!(feature = "eternal-fixtures")
+                && state.objects.get(record.exiled).zone == Zone::Battlefield
+            {
+                crate::eternal_premodern_p3d_v1::note_returned(state, record.exiled);
+            }
         }
         crate::banishing_light_v1::record_expiry(state, record, return_start, no_return_reason);
+    }
+    if !auras.is_empty() && !crate::eternal_premodern_p3d_v1::defer_returning_auras(state, &auras) {
+        return_exiled_auras(state, &auras)?;
+    }
+    if cfg!(feature = "eternal-fixtures") {
+        crate::eternal_premodern_p3d_v1::forget_returned(state);
     }
     Ok(())
 }
