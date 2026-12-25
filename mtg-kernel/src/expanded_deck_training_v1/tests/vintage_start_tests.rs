@@ -1083,7 +1083,7 @@ fn vintage_start_records_count_used_powders() {
         serde_json::from_str::<super::PauperOpeningRecordV1>(&text).unwrap(),
         record
     );
-    let check = |episode: &ExpandedEpisodeV1, record| {
+    let check = |episode: &ExpandedEpisodeV1, record: &super::PauperOpeningRecordV1| {
         super::validate_opening_record_v1(episode, Some(record))
     };
     check(&episode, &record).unwrap();
