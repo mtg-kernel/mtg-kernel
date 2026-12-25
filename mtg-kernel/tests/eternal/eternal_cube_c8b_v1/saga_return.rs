@@ -79,6 +79,17 @@ fn until_last_chapter(state: &mut GameState, actor: PlayerId, saga: ObjectId) {
     assert!(in_play(state, saga));
 }
 
+/// `actor` casts `name` and resolves its first chapter.
+fn cast_saga(state: &mut GameState, actor: PlayerId, name: &str) -> ObjectId {
+    let saga = put(state, actor, name, Zone::Hand);
+    pool(state, actor, &[ManaColor::U, ManaColor::R], 2);
+    cast(state, saga, &[]);
+    settle_first(state);
+    assert!(in_play(state, saga));
+    assert_eq!(state.objects.get(saga).counters.lore, 1);
+    saga
+}
+
 /// Phyrexian Metamorph enters as a copy of the opponent's `saga`, which
 /// Mycosynth Lattice makes an artifact. Resolves the copy's first chapter.
 fn metamorph_as_saga(state: &mut GameState, actor: PlayerId, saga: &str) -> ObjectId {
@@ -194,6 +205,95 @@ fn issue1652_a_stolen_saga_returns_to_the_player_who_controlled_it() {
                 assert!(state.players[actor.index()].battlefield.contains(&saga));
                 assert!(!state.exile.contains(&saga));
             });
+        }
+    }
+}
+
+/// The opponent casts Fable of the Mirror-Breaker. In the next turn `actor`
+/// casts Fractured Identity on it, exiles it and gets a token copy. The token
+/// goes through its own chapters and doesn't return after the last one. The
+/// opponent's Fable stays in exile, and the game goes on.
+#[test]
+fn issue1652_fractured_identitys_token_of_a_fable_does_not_return() {
+    for actor in [P0, P1] {
+        let opponent = actor.opponent();
+        let mut state = main_phase(opponent);
+        let fable = cast_saga(&mut state, opponent, FABLE);
+        to_main_of(&mut state, actor);
+        let token = fractured_copies(&mut state, actor, fable, 1)[0];
+        assert!(state.objects.get(token).v4.is_token);
+        check_stays_exiled(&state, fable, FABLE);
+
+        until_last_chapter(&mut state, actor, token);
+        replay(state, |state| {
+            settle_first(state);
+            for player in [actor, opponent, actor] {
+                assert!(!in_play(state, token));
+                assert!(!state.exile.contains(&token));
+                assert!(named(state, actor, FABLE).is_empty());
+                assert!(named(state, opponent, FABLE).is_empty());
+                check_stays_exiled(state, fable, FABLE);
+                to_next_main(state, player);
+            }
+        });
+    }
+}
+
+/// A Saga that is neither a copy nor a token still returns with its other
+/// face, once, and stays.
+#[test]
+fn issue1652_an_ordinary_saga_still_returns_transformed() {
+    for actor in [P0, P1] {
+        for (name, back) in [(FABLE, "Reflection of Kiki-Jiki"), (AGE, "Vector Glider")] {
+            let mut state = main_phase(actor);
+            let saga = cast_saga(&mut state, actor, name);
+            until_last_chapter(&mut state, actor, saga);
+            let stay = state.objects.get(saga).zone_change_count;
+            replay(state, |state| {
+                settle_first(state);
+                for player in [actor.opponent(), actor] {
+                    let live = state.objects.get(saga);
+                    assert_eq!((live.zone, live.v4.face_index), (Zone::Battlefield, 1));
+                    assert_eq!(live.zone_change_count, stay + 2);
+                    assert_eq!(engine::effective_name(state, saga), back);
+                    assert_eq!(named(state, actor, name), [saga]);
+                    assert!(!state.exile.contains(&saga));
+                    to_next_main(state, player);
+                }
+            });
+        }
+    }
+}
+
+/// In an older save a Shifting Woodland is Fable of the Mirror-Breaker and then
+/// Llanowar Elves through Saheeli, without the order of the two copies. So it
+/// is wrongly a Fable from the end of that turn on. Its last chapter does what
+/// it did before #1652: it returns as Reflection of Kiki-Jiki.
+#[test]
+fn issue1652_a_saga_from_two_copies_in_an_older_save_returns_as_before() {
+    for actor in [P0, P1] {
+        let (mut state, saheeli) = with_saheeli(actor);
+        let woodland = put(&mut state, actor, "Shifting Woodland", Zone::Battlefield);
+        for card in ["Lightning Bolt", "Island", "Mind Stone"] {
+            put(&mut state, actor, card, Zone::Graveyard);
+        }
+        let fable = put(&mut state, actor, FABLE, Zone::Graveyard);
+        woodland_becomes(&mut state, actor, woodland, fable);
+        coating_targets(&mut state, actor, woodland);
+        let elves = put(&mut state, actor, "Llanowar Elves", Zone::Battlefield);
+        saheeli_copies(&mut state, saheeli, woodland, elves);
+
+        let mut old = loaded_without_orders(&state);
+        pass_until(&mut old, |state| state.active_player != actor);
+        assert_eq!(old.objects.get(woodland).card_def, id(FABLE));
+        until_last_chapter(&mut old, actor, woodland);
+        settle_first(&mut old);
+        for player in [actor.opponent(), actor] {
+            let live = old.objects.get(woodland);
+            assert_eq!((live.zone, live.v4.face_index), (Zone::Battlefield, 1));
+            let shown = engine::effective_name(&old, woodland);
+            assert_eq!(shown, "Reflection of Kiki-Jiki");
+            to_next_main(&mut old, player);
         }
     }
 }
