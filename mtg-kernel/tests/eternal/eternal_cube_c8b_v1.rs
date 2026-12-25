@@ -4698,6 +4698,9 @@ fn cube_copies_planeswalker_uses_stages_and_an_equipments_ability() {
     }
 }
 
+#[path = "eternal_cube_c8b_v1/stage_exceptions.rs"]
+mod stage_exceptions;
+
 // ---- A newer copy over a permanent that entered as a copy -------------------------------
 
 /// `actor`'s main phase. Nissa, Who Shakes the World has made their `land` a
