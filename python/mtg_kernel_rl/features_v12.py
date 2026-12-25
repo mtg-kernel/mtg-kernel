@@ -794,6 +794,7 @@ def _encode_unstaged_nodes(observation: dict[str, Any], legal_actions: list[dict
 LEGEND_ACTION_KIND = "choose_legend_permanent"
 ATTACK_TARGET_ACTION_KIND = "choose_attack_target"
 DAMAGE_RANGE_ACTION_KIND = "choose_combat_damage_range"
+LAND_TYPE_MANA_ACTION_KIND = "activate_land_type_mana_v1"
 EXILE_FROM_HAND_COST_KIND = "ExileFromHandV1"
 SUBROLE_WARD_LIFE_PENDING = 38
 SUBROLE_WARD_LIFE_QUEUED = 39
@@ -1642,6 +1643,18 @@ def _damage_range_row(action: dict[str, Any], actor: str,
     return _hashed_row(_action_columns(pseudo, actor), canonical), rows, tokens, nodes
 
 
+def _land_type_mana_row(action: dict[str, Any], actor: str,
+                        registry: Any) -> tuple[list[float], list[list[float]], list[int], list[int]]:
+    """CubeV1 uses the ordinary mana columns with number 1, but hashes the
+    land-type semantic without that internal marker."""
+    semantic = action["semantic"]
+    source = semantic["source"]
+    pseudo = {**semantic, "action_kind": "activate_mana_ability", "number": 1}
+    canonical = {**semantic, "actor": "self", "source": _canonical_card(source, actor)}
+    row, token = frozen_v4._action_ref_row("source", 0, source, actor, 0)
+    return _hashed_row(_action_columns(pseudo, actor), canonical), [row], [token], [registry.resolve(source)]
+
+
 def _exile_from_hand_row(action: dict[str, Any], actor: str,
                          registry: Any) -> tuple[list[float], list[list[float]], list[int], list[int]]:
     """Rust's Cube pitch-cost row (B30): the frozen cost slots all zero and
@@ -1693,6 +1706,8 @@ def _row_kind(action: dict[str, Any]) -> str:
         return "attack_target"
     if kind == DAMAGE_RANGE_ACTION_KIND:
         return "damage_range"
+    if kind == LAND_TYPE_MANA_ACTION_KIND:
+        return "land_type_mana"
     if kind == "choose_cost_target" and semantic.get("cost_kind") == EXILE_FROM_HAND_COST_KIND:
         return "exile_from_hand"
     if kind == "choose_effect_option" and semantic.get("option_count") == 1:
@@ -1740,6 +1755,13 @@ def _classify_action_v12(action: dict[str, Any], row_kind: str, actor: str) -> N
         minimum, maximum = semantic["minimum"], semantic["maximum"]
         if minimum >= maximum or semantic["split_at"] != minimum + (maximum - minimum) // 2:
             raise FeatureSchemaError("combat damage choice must bisect a range of at least two amounts")
+    elif row_kind == "land_type_mana":
+        if (set(semantic) != {"action_kind", "actor", "source", "mana_choice"}
+                or semantic["actor"] not in frozen_v4.SEATS or semantic["mana_choice"] not in MANA_COLORS[:5]):
+            raise FeatureSchemaError("activate_land_type_mana_v1 requires actor, source and a WUBRG mana_choice")
+        _validate_card_ref(semantic["source"], path + ("source",))
+        if semantic["source"]["controller"] != actor or semantic["source"]["zone"] != "Battlefield":
+            raise FeatureSchemaError("a land-type mana source must be on the actor's battlefield")
     elif row_kind == "exile_from_hand":
         if (set(semantic) != {"action_kind", "actor", "source", "candidate", "cost_kind", "remaining"}
                 or semantic["actor"] not in frozen_v4.SEATS
@@ -1837,8 +1859,13 @@ def _validate_decision_contract_v12(observation: dict[str, Any], actions: list[d
     _validate_policy_surface_v12(observation, actions)
     cost = observation["extensions"]["pending_cast_object_cost"]
     chosen_cost = observation["extensions"]["pending_chosen_creature_cost"]
-    for action in actions:
+    for index, action in enumerate(actions):
         semantic = action["semantic"]
+        if semantic["action_kind"] == LAND_TYPE_MANA_ACTION_KIND:
+            # A past incarnation can still resolve through a paid-cost node.
+            source = public_actions[index]["semantic"]["source"]
+            if not any(card["stable"] == source for card in raw["projection"]["battlefield"][_seat_index(actor)]):
+                raise FeatureSchemaError("a land-type mana source must match a live battlefield card")
         if semantic["action_kind"] == "choose_cost_target" and semantic["cost_kind"] == "ChooseCreatureOrRevealCreature":
             if (chosen_cost is None or semantic["source"] != chosen_cost["source"]
                     or semantic["remaining"] != 1
@@ -2115,6 +2142,8 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
             row, refs, tokens, nodes = _attack_target_row(action, actor, registry)
         elif row_kind == "damage_range":
             row, refs, tokens, nodes = _damage_range_row(action, actor, registry)
+        elif row_kind == "land_type_mana":
+            row, refs, tokens, nodes = _land_type_mana_row(action, actor, registry)
         elif row_kind == "exile_from_hand":
             row, refs, tokens, nodes = _exile_from_hand_row(action, actor, registry)
         elif row_kind == "copy_option":

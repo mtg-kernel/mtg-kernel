@@ -2510,6 +2510,38 @@ fn force_of_will_v1(actor: PlayerId) -> FastActorSessionV1 {
     panic!("Force of Will never reached its pitch cost\n{}", run.text());
 }
 
+/// #1309: Abundant Growth on `actor`'s Mana Confluence. The land has its paid
+/// tap and a free one for each of the five colors: ten rows of one source.
+fn land_type_mana_v1(actor: PlayerId) -> FastActorSessionV1 {
+    let mut state = ready_v1(actor);
+    let land = put(&mut state, actor, "Mana Confluence", Zone::Battlefield);
+    let growth = put(&mut state, actor, "Abundant Growth", Zone::Hand);
+    add_mana_v1(&mut state, actor, &[(ManaColor::G, 1)]);
+    let mut run = RunV1::new(label_v1("land-type-mana", actor), actor, state);
+    run.take("cast Abundant Growth", cast_v1(growth));
+    run.take("enchant Mana Confluence", object_target_v1(land));
+    run.pass_until("a paid and a free tap for each color", |menu| {
+        let (mut paid, mut free) = (Vec::new(), Vec::new());
+        for row in menu {
+            match row {
+                ActionSemanticV1::ActivateManaAbility {
+                    source,
+                    mana_choice: Some(color),
+                    ..
+                } if source.arena_id == land.0 => paid.push(*color),
+                ActionSemanticV1::ActivateLandTypeManaV1 {
+                    source,
+                    mana_choice,
+                    ..
+                } if source.arena_id == land.0 => free.push(*mana_choice),
+                _ => {}
+            }
+        }
+        [paid, free] == [&ManaColor::ALL[..5]; 2]
+    });
+    run.session
+}
+
 /// Mox Diamond enters with no land card in hand: the single-option entry.
 fn lone_mox_diamond_v1(actor: PlayerId) -> FastActorSessionV1 {
     let mut state = ready_v1(actor);
@@ -2872,6 +2904,10 @@ fn parity_sessions_v1(actor: PlayerId) -> Vec<(String, FastActorSessionV1)> {
             label_v1("p-lone-mox-diamond", actor),
             lone_mox_diamond_v1(actor),
         ),
+        (
+            label_v1("p-land-type-mana", actor),
+            land_type_mana_v1(actor),
+        ),
         (label_v1("p-doomsday-pile", actor), pile),
         (label_v1("p-doomsday-mixed-picks", actor), mixed),
         (
@@ -2972,6 +3008,16 @@ fn flat_v9_coverage_p_lone_mox_diamond_encodes() {
         assert_encodes_v1(
             &label_v1("p-lone-mox-diamond", actor),
             &lone_mox_diamond_v1(actor),
+        );
+    }
+}
+
+#[test]
+fn flat_v9_coverage_p_land_type_mana_encodes() {
+    for actor in SEATS {
+        assert_encodes_v1(
+            &label_v1("p-land-type-mana", actor),
+            &land_type_mana_v1(actor),
         );
     }
 }

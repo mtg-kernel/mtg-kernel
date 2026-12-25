@@ -45,7 +45,8 @@ COVERAGE_SCHEMA = "flat-policy-v9-cube-coverage-cases-2"
 RECORDED_SCHEMA = "flat-policy-v9-b21-recorded-cases-1"
 FAMILY_P = ("p-attack-target", "p-damage-range", "p-force-of-will-pitch", "p-lone-mox-diamond",
             "p-staged-hidden-stack-target", "p-staged-granted-manifest-source",
-            "p-doomsday-pile", "p-doomsday-mixed-picks", "p-staged-trigger-order")
+            "p-doomsday-pile", "p-doomsday-mixed-picks", "p-staged-trigger-order",
+            "p-land-type-mana")
 # B21's departed hidden-source target session (round 3), exported with its
 # transformations.
 B21_SESSIONS = ("s-departed-hidden-target",)
