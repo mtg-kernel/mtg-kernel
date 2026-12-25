@@ -42,6 +42,10 @@ pub(super) fn former_refusal_runs_v1(actor: PlayerId) -> Vec<FormerRefusalV1> {
         ),
         ("p-loyalty-x", loyalty_x_v1(actor, 2)),
         ("p-loyalty-x-up-to-two", loyalty_x_up_to_two_v1(actor)),
+        (
+            "p-loyalty-x-second-target",
+            loyalty_x_second_target_v1(actor),
+        ),
         ("p-craft-material", craft_material_v1(actor)),
         ("p-creature-choice-green", green_payment_v1(actor)),
         ("p-creature-choice-counter", counter_removal_v1(actor)),
@@ -168,8 +172,9 @@ fn loyalty_x_v1(actor: PlayerId, x: u8) -> RunV1 {
     run
 }
 
-/// Kind 4: Chandra, Hope's Beacon's -X with X = 3 takes up to two targets, so
-/// the menu has a finish row too.
+/// Kind 4: Chandra, Hope's Beacon's -X with X = 3 takes up to two of the
+/// players, Chandra herself and the creature, so its rows are effect targets
+/// with a finish row.
 fn loyalty_x_up_to_two_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     let chandra = planeswalker_v1(&mut state, actor, "Chandra, Hope's Beacon");
@@ -182,15 +187,38 @@ fn loyalty_x_up_to_two_v1(actor: PlayerId) -> RunV1 {
     let mut run = RunV1::new(label_v1("loyalty-x-up-to-two", actor), actor, state);
     run.take("activate -X", activate_v1(chandra, Some(2)));
     run.take("choose X", option_v1(3));
+    assert_effect_targets_v1(&run, 4, 0);
+    run
+}
+
+/// The same choice after its first target, the opponent.
+fn loyalty_x_second_target_v1(actor: PlayerId) -> RunV1 {
+    let mut run = loyalty_x_up_to_two_v1(actor);
+    run.take("target the opponent", |row| {
+        matches!(row, ActionSemanticV1::ChooseEffectTarget { target: TargetRefV1::Player { player }, .. }
+            if *player == PlayerSeatV1::from(actor.opponent()))
+    });
+    assert_effect_targets_v1(&run, 3, 1);
+    run
+}
+
+/// The menu has `targets` rows for up to two targets, `selected` of them
+/// chosen before, and a finish row.
+fn assert_effect_targets_v1(run: &RunV1, targets: usize, selected: u16) {
     let menu = run.menu();
+    let (finish, rows) = menu.split_last().unwrap();
     assert!(
-        menu.iter()
-            .any(|row| matches!(row, ActionSemanticV1::ChooseTarget { .. }))
-            && menu.last().is_some_and(is_finish_v1),
+        rows.len() == targets
+            && rows.iter().all(|row| matches!(row,
+                ActionSemanticV1::ChooseEffectTarget {
+                    selected_count, min_targets: 0, max_targets: 2, ..
+                } if *selected_count == selected))
+            && matches!(finish,
+                ActionSemanticV1::FinishEffectSelection { selected_count, .. }
+                if *selected_count == selected),
         "{menu:#?}\n{}",
         run.text()
     );
-    run
 }
 
 /// Kind 5: Spring-Loaded Sawblades crafts with a permanent or a graveyard
@@ -554,16 +582,78 @@ fn flat_v9_former_refusal_loyalty_x_encodes() {
     }
 }
 
+/// The X stands on every row, also after the first target. The ability goes on
+/// with no target, with one and with two.
 #[test]
 fn flat_v9_former_refusal_loyalty_x_with_up_to_two_targets_encodes() {
     for actor in SEATS {
-        let run = loyalty_x_up_to_two_v1(actor);
-        assert!(numbers_v1(&run).iter().all(|number| *number == 3.0));
-        assert_former_refusal_v1(run, |run| {
-            run.take("the opponent", player_target_v1(actor.opponent()));
-            assert!(numbers_v1(run).iter().all(|number| *number == 3.0));
+        let first = loyalty_x_up_to_two_v1(actor);
+        assert_eq!(numbers_v1(&first), [3.0; 5]);
+        assert_former_refusal_v1(first, |run| {
+            run.take("finish without a target", is_finish_v1);
+        });
+        let second = loyalty_x_second_target_v1(actor);
+        assert_eq!(numbers_v1(&second), [3.0; 4]);
+        assert_former_refusal_v1(second, |run| {
             run.take("finish with one target", is_finish_v1);
         });
+        assert_former_refusal_v1(loyalty_x_second_target_v1(actor), |run| run.answer(0));
+    }
+}
+
+/// The observation loses the X, so a row that would not carry it refuses.
+/// Without an X no row changes.
+#[test]
+fn flat_v9_former_refusal_loyalty_x_refuses_every_other_row() {
+    use crate::flat_policy_v6::loyalty_x_row_v1;
+    for actor in SEATS {
+        let seat = PlayerSeatV1::from(actor);
+        for (run, x) in [
+            (loyalty_x_v1(actor, 0), 0),
+            (loyalty_x_v1(actor, 2), 2),
+            (loyalty_x_up_to_two_v1(actor), 3),
+        ] {
+            let menu = run.menu();
+            for row in &menu {
+                assert_eq!(loyalty_x_row_v1(run.state(), row), Ok(Some(x)), "{row:?}");
+            }
+            let (ActionSemanticV1::ChooseTarget { source, .. }
+            | ActionSemanticV1::ChooseEffectTarget { source, .. }) = &menu[0]
+            else {
+                panic!("{menu:#?}")
+            };
+            let source = source.clone();
+            let mut without = run.state().clone();
+            without
+                .engine
+                .pending_activation
+                .as_mut()
+                .unwrap()
+                .loyalty_x = None;
+            for row in [
+                ActionSemanticV1::Pass { actor: seat },
+                ActionSemanticV1::FinishTargetSelection {
+                    actor: seat,
+                    source: source.clone(),
+                    selected_count: 1,
+                },
+                ActionSemanticV1::ChooseTarget {
+                    actor: seat,
+                    source: source.clone(),
+                    remaining: 1,
+                    target: TargetRefV1::StackItem {
+                        stack_item_id: 1,
+                        stack_index: Some(0),
+                        source: source.clone(),
+                        controller: seat,
+                        kind: crate::rl::StackItemKindV2::ActivatedAbility,
+                    },
+                },
+            ] {
+                assert_eq!(loyalty_x_row_v1(run.state(), &row), Err(()), "{row:?}");
+                assert_eq!(loyalty_x_row_v1(&without, &row), Ok(None), "{row:?}");
+            }
+        }
     }
 }
 

@@ -1986,6 +1986,14 @@ where
         &CardStableRefV1,
     ) -> Result<(), FlatActionDecisionSliceErrorV1>,
 {
+    // FlatV9 (issue 1606): the X already chosen for a loyalty ability's -X,
+    // the `number` of every row of its target menu.
+    let loyalty_x = if crate::flat_policy_v6::in_v9_scope_v1() {
+        crate::flat_policy_v6::loyalty_x_row_v1(&session.state, semantic)
+            .map_err(|()| FlatActionDecisionSliceErrorV1::InvalidDecisionRelation)?
+    } else {
+        None
+    };
     // The plain land tap reuses the mana kind and consumes one Source.
     // Only CubeV1 assigns a meaning to a nonzero number on a mana row.
     if let (
@@ -2221,19 +2229,10 @@ where
         session.is_cube_v1(),
         emit_ref,
     )?;
-    // FlatV9 (issue 1606): `number` is the X already chosen for a loyalty
-    // ability's -X, on every row that chooses or finishes its targets. Any
-    // other session's tensorizer admits no number there, so it keeps
-    // refusing an X above zero.
-    if crate::flat_policy_v6::in_v9_scope_v1()
-        && matches!(
-            semantic,
-            ActionSemanticV1::ChooseTarget { .. } | ActionSemanticV1::FinishTargetSelection { .. }
-        )
-    {
-        if let Some(x) = crate::flat_policy_v6::activation_loyalty_x_v1(&session.state) {
-            core.number = i32::from(x);
-        }
+    // Any other session's tensorizer admits no number on a target row, so it
+    // keeps refusing an X above zero.
+    if let Some(x) = loyalty_x {
+        core.number = i32::from(x);
     }
     Ok(core)
 }

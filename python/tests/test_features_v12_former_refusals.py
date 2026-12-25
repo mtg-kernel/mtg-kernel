@@ -106,32 +106,52 @@ class FormerRefusalTests(unittest.TestCase):
             pending = engine["pending_activation"] = {
                 "source": source, "controller": actor, "ability_index": 2, "chosen_targets": [],
                 "cost_discard_paid": None}
-            target = {"action_kind": "choose_target", "source": source, "remaining": 1}
-            actions = menu(actor, {**target, "target": {"target_kind": "object", "object": victim}},
-                           {**target, "target": {"target_kind": "player", "player": SEATS[1 - seat]}},
-                           {"action_kind": "finish_target_selection", "source": source, "selected_count": 1},
-                           {"action_kind": "activate_ability", "source": source, "ability_index": 0})
-            plain, ordinary = encode(obs, actions)
-            pending["loyalty_x"] = 0
-            zero, canonical = encode(obs, actions)
-            self.assert_same(zero, plain)
-            self.assertEqual(canonical, ordinary)
-            for x in (1, 7, 255):
-                pending["loyalty_x"] = x
-                encoded, canonical = encode(obs, actions)
-                self.assert_same(encoded, plain, "action_features")
-                self.assertEqual(canonical[:3], [{"semantic": {**row["semantic"], "loyalty_x": x}}
-                                                 for row in ordinary[:3]])
-                for row in range(3):
-                    with self.subTest(seat=seat, x=x, row=row):
-                        self.assert_row(encoded.action_features[row], plain.action_features[row], canonical[row],
-                                        {NUMBER: x / 16})
-                # Only a row that chooses or finishes targets has the X.
-                self.assertTrue(torch.equal(encoded.action_features[3], plain.action_features[3]))
-            for value in (-1, 256, True, "1"):
-                pending["loyalty_x"] = value
-                with self.subTest(seat=seat, value=value):
-                    self.assert_refused(obs, actions, "loyalty_x")
+            targets = ({"target_kind": "object", "object": victim},
+                       {"target_kind": "player", "player": SEATS[1 - seat]})
+            finish = {"action_kind": "finish_effect_selection", "source": source, "selected_count": 1}
+            # One mandatory target, and the second of up to two.
+            one = [{"action_kind": "choose_target", "source": source, "remaining": 1, "target": target}
+                   for target in targets]
+            up_to_two = [{"action_kind": "choose_effect_target", "source": source, "selected_count": 1,
+                          "min_targets": 0, "max_targets": 2, "target": target} for target in targets] + [finish]
+            for semantics in (one, up_to_two, [finish]):
+                actions = menu(actor, *semantics)
+                pending.pop("loyalty_x", None)
+                plain, ordinary = encode(obs, actions)
+                pending["loyalty_x"] = 0
+                zero, canonical = encode(obs, actions)
+                self.assert_same(zero, plain)
+                self.assertEqual(canonical, ordinary)
+                for x in (1, 7, 255):
+                    pending["loyalty_x"] = x
+                    encoded, canonical = encode(obs, actions)
+                    self.assert_same(encoded, plain, "action_features")
+                    self.assertEqual(canonical, [{"semantic": {**row["semantic"], "loyalty_x": x}}
+                                                 for row in ordinary])
+                    for row in range(len(actions)):
+                        with self.subTest(seat=seat, x=x, menu=len(actions), row=row):
+                            self.assert_row(encoded.action_features[row], plain.action_features[row], canonical[row],
+                                            {NUMBER: x / 16})
+                for value in (-1, 256, True, "1"):
+                    pending["loyalty_x"] = value
+                    with self.subTest(seat=seat, menu=len(actions), value=value):
+                        self.assert_refused(obs, actions, "loyalty_x must be a u8")
+            # The observation loses the X, so a row that would not carry it
+            # refuses, even an X of 0. Without an X the same rows encode.
+            for other in ({"action_kind": "activate_ability", "source": source, "ability_index": 0},
+                          {"action_kind": "finish_target_selection", "source": source, "selected_count": 1},
+                          {"action_kind": "pass"}):
+                actions = menu(actor, *one, other)
+                pending.pop("loyalty_x", None)
+                encode(obs, actions)
+                for x in (0, 3):
+                    pending["loyalty_x"] = x
+                    with self.subTest(seat=seat, x=x, other=other["action_kind"]):
+                        self.assert_refused(obs, actions, "its own target menu")
+            # The number of a stack item's row is its index.
+            stack_item = menu(actor, {**one[0], "target": {"target_kind": "stack_item"}})
+            with self.assertRaisesRegex(v12.FeatureSchemaError, "its own target menu"):
+                v12._row_facts(obs, stack_item, v12._AdmissionV12())
 
     def test_a_craft_material_has_no_cost_column(self):
         for seat, actor in enumerate(SEATS):

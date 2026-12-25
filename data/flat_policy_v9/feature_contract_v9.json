@@ -211,11 +211,11 @@
     "state": 290
   },
   "feature_contract_digest": "f9f5144dd10080d1cb6d25bb38f61ac836f912d45789dbea927039bd141661a5",
-  "feature_encoding_digest": "898c9f35a2482c2dffabf2d21943f3a337fd24e0017067324c49e85a12a479cc",
+  "feature_encoding_digest": "a82f6231e0c5518955ffe08a1a76e7962dc75169a4c06b0d9748330d5582a86e",
   "feature_registry_version": "rust-observation-v12-action-v8-registry-2",
   "feature_schema_version": "actor-relative-v12-python-3",
   "features_source_path": "python/mtg_kernel_rl/features_v12.py",
-  "features_source_sha256": "5d2e482b13c9dab9a2945045f882fe2875857e1847c511e66f2f5bfa12430aa3",
+  "features_source_sha256": "3553b0ea1420d4310ed1f234eb136f33bd6da6e7d292ae16cf2a338b8d716e47",
   "legal_action_schema": 5,
   "model_contract_version": "kernel-policy-value-net-9",
   "predecessor_features_source_path": "python/mtg_kernel_rl/features_v11.py",

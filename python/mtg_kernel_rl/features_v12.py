@@ -231,8 +231,9 @@ ACTION_COVERAGE_ENCODING = {
                                 "remaining; every cost column zero; canonical cost_kind ExileFromHandV1",
     "copy_option_row": "choose_effect_option; Source then one Card reference to the copied donor; canonical "
                        "copy_of",
-    "loyalty_x_row": "choose_target and finish_target_selection of a loyalty ability with a cost of -X: number is "
-                     "the X already chosen; canonical loyalty_x when it is above 0",
+    "loyalty_x_row": "every row of the target menu of a loyalty ability with a cost of -X (choose_target, or "
+                     "choose_effect_target with finish_effect_selection for up to N targets): number is the X already "
+                     "chosen; canonical loyalty_x when it is above 0",
     "craft_material_cost_row": "choose_cost_target; Source then Candidate, a permanent the actor controls or a card "
                                "in the actor's own graveyard; remaining; every cost column zero; canonical "
                                "cost_kind ExileCraftMaterial",
@@ -863,6 +864,7 @@ SUBROLE_LEGEND_MEMBER = 41
 INTERPOSED_ISSUERS = ("miracle", "painter", "multiversal_passage_type", "entry_life_payment", "mox_diamond",
                       "phantasmal_image_copy", "superior_spider_man_copy", "vivi_ornitier")
 _TRIGGER_TARGET_KINDS = ("choose_target", "finish_target_selection")
+_LOYALTY_X_KINDS = ("choose_target", "choose_effect_target", "finish_effect_selection")
 _EFFECT_ACTION_KINDS = ("choose_effect_option", "choose_effect_target", "finish_effect_selection",
                         "choose_effect_color", "choose_effect_number", "choose_effect_boolean")
 
@@ -1784,22 +1786,27 @@ def _row_facts(raw: dict[str, Any], actions: list[dict[str, Any]],
                admission: _AdmissionV12) -> list[tuple[str, Any] | None]:
     """Issue 1606: what a row says beyond its frozen action, as its canonical
     name and the value. ``loyalty_x``: the X already chosen for the loyalty
-    ability whose targets the row chooses or finishes. ``answer`` or
+    ability whose targets the menu asks for; a row that would not carry it
+    refuses (``former_refusals_v1.rs``, ``loyalty_x_row_v1``). ``answer`` or
     ``copy_of``: what a creature choice's option does. A number 0 reads like
     the ordinary row (``native_flat_tensorizer_v2.rs``,
     ``admit_choice_number_v9``)."""
     engine = raw["projection"]["engine_context"]
     pending, effect = engine["pending_activation"], engine["pending_effect"]
     x = None if pending is None else pending.get("loyalty_x")
-    if x is not None and (type(x) is not int or not 0 <= x <= frozen_v4.U8):
-        raise FeatureSchemaError("pending_activation.loyalty_x must be a u8")
+    if x is not None:
+        if type(x) is not int or not 0 <= x <= frozen_v4.U8:
+            raise FeatureSchemaError("pending_activation.loyalty_x must be a u8")
+        if any(action["semantic"]["action_kind"] not in _LOYALTY_X_KINDS or _is_stack_target_row(action)
+               for action in actions):
+            raise FeatureSchemaError("pending_activation.loyalty_x stands on the rows of its own target menu")
+        return [("loyalty_x", x) if x else None] * len(actions)
     choice = None if effect is None else effect["choice"]
     options = None if choice is None else choice.get("creature_options")
     if options is None or admission.marker is not None:
         # An interposed menu belongs to its own source, not to the suspended
         # effect.
-        return [("loyalty_x", x) if x and action["semantic"]["action_kind"] in _TRIGGER_TARGET_KINDS else None
-                for action in actions]
+        return [None] * len(actions)
     if not isinstance(options, list) or len(options) != len(actions):
         raise FeatureSchemaError("creature_options must say what each option of the menu does")
     if all(isinstance(option, dict) and set(option) == {"CopyExiledCreature"} for option in options):

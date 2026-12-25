@@ -2,6 +2,6 @@
 pub(crate) const FEATURE_SCHEMA_VERSION_V9: &str = "actor-relative-v12-python-3";
 pub(crate) const FEATURE_REGISTRY_VERSION_V9: &str = "rust-observation-v12-action-v8-registry-2";
 pub(crate) const FEATURE_CONTRACT_DIGEST_V9: &str = "f9f5144dd10080d1cb6d25bb38f61ac836f912d45789dbea927039bd141661a5";
-pub(crate) const FEATURE_ENCODING_DIGEST_V9: &str = "898c9f35a2482c2dffabf2d21943f3a337fd24e0017067324c49e85a12a479cc";
-pub(crate) const FEATURES_SOURCE_SHA256_V9: &str = "5d2e482b13c9dab9a2945045f882fe2875857e1847c511e66f2f5bfa12430aa3";
-pub(crate) const FEATURE_DESCRIPTOR_SHA256_V9: &str = "972aa4224c949d885caf7e4b0be705daaec24f21632a92451d94c835d040057e";
+pub(crate) const FEATURE_ENCODING_DIGEST_V9: &str = "a82f6231e0c5518955ffe08a1a76e7962dc75169a4c06b0d9748330d5582a86e";
+pub(crate) const FEATURES_SOURCE_SHA256_V9: &str = "3553b0ea1420d4310ed1f234eb136f33bd6da6e7d292ae16cf2a338b8d716e47";
+pub(crate) const FEATURE_DESCRIPTOR_SHA256_V9: &str = "063e34b6af54676c299dac7752156295b1a8bf4c2b6361099c2118930d30a238";

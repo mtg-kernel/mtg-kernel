@@ -50,8 +50,8 @@ FAMILY_P = ("p-attack-target", "p-damage-range", "p-force-of-will-pitch", "p-lon
             # Issue 1606 (flat_v9_former_refusals_tests.rs).
             "p-toxic-keyword", "p-oil-counters", "p-return-permanent", "p-return-permanent-stolen",
             "p-return-permanent-killed", "p-return-permanent-returned", "p-loyalty-x", "p-loyalty-x-up-to-two",
-            "p-craft-material", "p-creature-choice-green", "p-creature-choice-counter", "p-creature-choice-life",
-            "p-creature-choice-copy")
+            "p-loyalty-x-second-target", "p-craft-material", "p-creature-choice-green", "p-creature-choice-counter",
+            "p-creature-choice-life", "p-creature-choice-copy")
 # B21's departed hidden-source target session (round 3), exported with its
 # transformations.
 B21_SESSIONS = ("s-departed-hidden-target",)

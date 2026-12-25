@@ -51,9 +51,7 @@ pub(crate) use copy_entry_choice_v1::{
     copy_entry_admitted_v1, copy_entry_authority_v1, copy_entry_binds_v1, copy_entry_donor_v1,
     CopyEntryChoiceV1,
 };
-pub(crate) use former_refusals_v1::{
-    activation_loyalty_x_v1, creature_choice_v1, CreatureChoiceRowV1,
-};
+pub(crate) use former_refusals_v1::{creature_choice_v1, loyalty_x_row_v1, CreatureChoiceRowV1};
 pub(crate) use interposed_v1::{interposed_source_v1, InterposedEffectChoiceV1};
 pub(crate) use legend_v1::{
     current_legend_group_v1, legend_groups_v1, legend_keep_position_v1, legend_public_order_v1,

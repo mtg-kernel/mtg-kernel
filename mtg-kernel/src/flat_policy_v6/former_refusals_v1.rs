@@ -10,9 +10,9 @@
 //!    +1/+1 for each, so its power and toughness carry them.
 //! 3. **Return a permanent** (Glint Hawk). The optional cost choice 4: its
 //!    name in the semantic hash, no choice column.
-//! 4. **The X of a loyalty ability's -X** (Chandra, Chill of Compliance).
-//!    `number` of every row that chooses or finishes the ability's targets
-//!    ([`activation_loyalty_x_v1`]).
+//! 4. **The X of a loyalty ability's -X** (Chandra, Chill of Compliance;
+//!    Chandra, Hope's Beacon). `number` of every row of the ability's target
+//!    menu ([`loyalty_x_row_v1`]).
 //! 5. **A craft material** (Spring-Loaded Sawblades). The cost kind 13: its
 //!    name in the semantic hash, no cost column.
 //! 6. **Creature choices** (`CreatureChoiceV1`). What the numbered option
@@ -23,7 +23,8 @@
 use crate::effect::{EffectOp, EffectOptionChoicePurpose, PendingEffectChoice};
 use crate::policy_observation_v6::ObservationV6;
 use crate::rl::{
-    CardPublicV2, CardStableRefV1, PendingEffectChoiceSemanticV4, PendingEffectSemanticV4,
+    ActionSemanticV1, CardPublicV2, CardStableRefV1, PendingEffectChoiceSemanticV4,
+    PendingEffectSemanticV4, TargetRefV1,
 };
 use crate::standard_creature_choices_v1::CreatureChoiceV1;
 use crate::standard_legends_v1::LegendCharacteristicsV1;
@@ -65,10 +66,28 @@ pub(super) fn clear_card_v1(card: &mut CardPublicV2) {
     }
 }
 
-/// The X already chosen for the pending activation's -X, None when the
-/// pending activation has no such cost or none is pending.
-pub(crate) fn activation_loyalty_x_v1(state: &GameState) -> Option<u8> {
-    state.engine.pending_activation.as_ref()?.loyalty_x
+/// The X already chosen for the pending activation's -X, which each row of
+/// its target menu carries; None when no such X is pending. Errs on any other
+/// row, which would lose the X that [`clear_v1`] takes from the observation.
+pub(crate) fn loyalty_x_row_v1(
+    state: &GameState,
+    semantic: &ActionSemanticV1,
+) -> Result<Option<u8>, ()> {
+    let pending = state.engine.pending_activation.as_ref();
+    let Some(x) = pending.and_then(|pending| pending.loyalty_x) else {
+        return Ok(None);
+    };
+    match semantic {
+        // The number of a stack item's row is its index.
+        ActionSemanticV1::ChooseTarget {
+            target: TargetRefV1::StackItem { .. },
+            ..
+        } => Err(()),
+        ActionSemanticV1::ChooseTarget { .. }
+        | ActionSemanticV1::ChooseEffectTarget { .. }
+        | ActionSemanticV1::FinishEffectSelection { .. } => Ok(Some(x)),
+        _ => Err(()),
+    }
 }
 
 /// What one numbered option of a creature choice does.

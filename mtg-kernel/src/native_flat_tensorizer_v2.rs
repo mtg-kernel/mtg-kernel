@@ -8239,6 +8239,7 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
             {
                 return Err(NativeFlatTensorErrorV1::InvalidActionRange);
             }
+            admit_choice_number_v9(action, rows, "loyalty_x", &mut expected, &mut semantic)?;
             expected.selected_count = action.selected_count;
             expected.min_targets = action.min_targets;
             expected.max_targets = action.max_targets;
@@ -8261,7 +8262,7 @@ fn encode_action_with_reference_scratch_contract_v3<'a>(
         }
         FlatScorerActionKindV1::FinishEffectSelection
         | FlatScorerActionKindV1::FinishTargetSelection => {
-            if action.kind == FlatScorerActionKindV1::FinishTargetSelection {
+            if action.kind == FlatScorerActionKindV1::FinishEffectSelection {
                 admit_choice_number_v9(action, rows, "loyalty_x", &mut expected, &mut semantic)?;
             }
             expected.selected_count = action.selected_count;
