@@ -448,6 +448,15 @@ pub fn play_part_v1(
                         active.accepted(n);
                     }
                 };
+                #[cfg(test)]
+                let mut changed = episode.clone();
+                #[cfg(test)]
+                let episode = {
+                    if std::env::var("C_MUTANT").as_deref() == Ok("panel-old") {
+                        changed.hand_knowledge_by_name_v2 = false;
+                    }
+                    &changed
+                };
                 Ok(collect_episode_hooked_with_options_v1(
                     &mut policy,
                     &learner,

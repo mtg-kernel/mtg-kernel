@@ -818,6 +818,19 @@ impl crate::rl_session::FastActorSessionV1 {
         encoder: &mut crate::flat_policy_v4::FlatDecisionEncoderV4,
         buffers: &mut crate::flat_policy_v2::FlatScoringOwnedBuffersV2<'_>,
     ) -> Result<FlatDecisionV9, FlatDecisionErrorV2> {
+        #[cfg(test)]
+        if let Some(by_name) = match std::env::var("C_MUTANT").as_deref() {
+            Ok("encoder-old") => Some(false),
+            Ok("encoder-by-name") => Some(true),
+            _ => None,
+        } {
+            let other =
+                self.census_edited_clone_v1(|state| state.hand_knowledge_by_name_v2 = by_name);
+            let decision =
+                other.encode_flat_scoring_decision_v9_unrecorded(expected, encoder, buffers);
+            self.record_v9_encode_v1(expected, &decision);
+            return decision;
+        }
         let decision = self.encode_flat_scoring_decision_v9_unrecorded(expected, encoder, buffers);
         self.record_v9_encode_v1(expected, &decision);
         decision

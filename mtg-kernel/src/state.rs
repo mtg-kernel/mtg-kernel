@@ -3853,6 +3853,10 @@ impl GameState {
                     .iter()
                     .position(|row| row.object == object)
                     .or_else(|| {
+                        #[cfg(test)]
+                        if std::env::var("C_MUTANT").as_deref() == Ok("list") {
+                            return None;
+                        }
                         rows.iter()
                             .position(|row| objects.get(row.object).card_def == card_def)
                     });
