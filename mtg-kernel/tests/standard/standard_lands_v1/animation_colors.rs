@@ -14,6 +14,9 @@ use mtg_kernel::surface::{
 use mtg_kernel::surface_v2::{HarnessSurfaceV2, PriorityModeV1, SuppressionAuditMode};
 use ManaColor::{B, C, G, R, U, W};
 
+#[path = "animation_loss.rs"]
+mod animation_loss;
+
 // Float exactly the printed cost for each activation. C pays generic costs.
 const VINESTALK_MANA: &[ManaColor] = &[C, C, C, G, U];
 const REEF_MANA: &[ManaColor] = &[C, C, U, B];
