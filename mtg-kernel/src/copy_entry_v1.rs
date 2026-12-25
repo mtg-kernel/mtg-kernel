@@ -730,6 +730,27 @@ pub struct CopiableValuesV1 {
     pub(crate) prototyped: bool,
 }
 
+impl CopiableValuesV1 {
+    /// Only the front face of a card, with nothing added.
+    pub(crate) fn plain(card_def: u16) -> Self {
+        Self {
+            card_def,
+            face_index: 0,
+            mods: C8bCopyModsV1::default(),
+            copied_end_step_sacrifices_v1: 0,
+            copied_nightmare_v1: false,
+            prototyped: false,
+        }
+    }
+
+    /// Whether a copy has the printed rule that it enters tapped, which only a
+    /// front face can have.
+    pub(crate) fn enter_tapped(&self) -> bool {
+        self.face_index == 0
+            && crate::card_def::CARD_DEFS[usize::from(self.card_def)].enters_battlefield_tapped
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub enum CounteredAbilityKindV1 {
@@ -1280,14 +1301,7 @@ pub(crate) fn capture_battlefield_copiable_values(
     if live.v4.face_down_v1.is_some() {
         let anonymous = card_id_by_name(crate::self_reflection_v1::ANONYMOUS_BLUEPRINT)
             .filter(|id| crate::self_reflection_v1::anonymous_blueprint_is_exact(*id))?;
-        return Some(CopiableValuesV1 {
-            card_def: anonymous,
-            face_index: 0,
-            mods: C8bCopyModsV1::default(),
-            copied_end_step_sacrifices_v1: 0,
-            copied_nightmare_v1: false,
-            prototyped: false,
-        });
+        return Some(CopiableValuesV1::plain(anonymous));
     }
     let mods = if crate::eternal_cube_c8c_v1::is_absorbing_copy(state, object) {
         let mut absorbing = C8bCopyModsV1 {
@@ -2948,19 +2962,28 @@ const UNRECORDED_TOKEN_COPIERS: [&str; 8] = [
 /// adds each exception. All sets have the haste of Reflection of Kiki-Jiki's
 /// token if she made one: `mods_match` also accepts a copy without it.
 fn unrecorded_token_mods(state: &GameState) -> Vec<C8bCopyModsV1> {
+    // Any other token was not made as a copy, or it has a receipt.
+    if !UNRECORDED_TOKEN_COPIERS
+        .iter()
+        .any(|name| any_object_is(state, name))
+    {
+        return vec![C8bCopyModsV1 {
+            added_haste: crate::standard_cards_v1::has_had_reflection_token(state),
+            ..Default::default()
+        }];
+    }
+    exceptions_in_game(state)
+}
+
+/// Every set of exceptions that the cards which are or were in the game can give
+/// a permanent.
+fn exceptions_in_game(state: &GameState) -> Vec<C8bCopyModsV1> {
     use crate::eternal_cube_c8b_v1 as c8b;
     let haste = crate::standard_cards_v1::has_had_reflection_token(state);
     let mut all = vec![C8bCopyModsV1 {
         added_haste: haste,
         ..Default::default()
     }];
-    // Any other token was not made as a copy, or it has a receipt.
-    if !UNRECORDED_TOKEN_COPIERS
-        .iter()
-        .any(|name| any_object_is(state, name))
-    {
-        return all;
-    }
     if any_object_is(state, crate::eternal_cube_c8c_v1::ABSORBING_MAN) {
         all.push(absorbing_mods(false));
     }
@@ -3598,7 +3621,7 @@ fn authenticated_mods_for_link(
         return Some(vec![expected]);
     }
 
-    // Cast Phyrexian Metamorph donor: only `added_artifact: true` when copying.
+    // Phyrexian Metamorph that was cast, or that Metamorphosis Fanatic returned.
     if link_had_name(state, link, "Phyrexian Metamorph") {
         let same_incarnation = live.zone == crate::state::Zone::Battlefield
             && live.zone_change_count == link.zone_change_count;
@@ -3607,17 +3630,13 @@ fn authenticated_mods_for_link(
         if is_uncopied {
             return Some(vec![C8bCopyModsV1::default()]);
         }
-        // It has no receipt of what it copied: it can have the haste, and also
-        // what Mockingbird's copy adds.
-        let copied = C8bCopyModsV1 {
-            added_artifact: true,
-            added_haste: crate::standard_cards_v1::has_had_reflection_token(state),
-            ..Default::default()
-        };
-        #[cfg(feature = "popular-202612-fixtures")]
-        return Some(with_creature_grants(state, vec![copied]));
-        #[cfg(not(feature = "popular-202612-fixtures"))]
-        return Some(vec![copied]);
+        // It has no receipt of what it copied, so it can have every set. In an
+        // older save it has none, which is one of them.
+        let mut all = exceptions_in_game(state);
+        for mods in &mut all {
+            mods.added_artifact = true;
+        }
+        return Some(all);
     }
 
     #[cfg(feature = "popular-202612-fixtures")]
