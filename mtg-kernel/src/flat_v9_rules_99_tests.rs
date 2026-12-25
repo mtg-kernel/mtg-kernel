@@ -1,4 +1,4 @@
-//! Repairs of rules 99 that let a Cube game offer something it did not before.
+//! Repairs since rules 99 that let a Cube game offer something it did not before.
 //! FlatV9 reads each of these menus for either player, live and after a load.
 //!
 //! The starting zones and mana are synthetic. The cards are played in the Cube

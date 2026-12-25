@@ -445,10 +445,10 @@ pub(crate) fn granted_ward_survives(state: &GameState, host: ObjectId, source: O
 ///
 /// Three others don't count yet. A game saved under rules 91 can still hold
 /// the effect of a Tishana's Tidebinder that phased out, which ended it, and
-/// nothing in the save shows that. A game saved under rules 98 or earlier can
-/// still hold the effect of a Wondrous Wasp that phased out and came back
-/// (#1502). A game imported from an older infoset export can hold a
-/// wrong time for Oko's (#1711).
+/// nothing in the save shows that. A game saved before #1502 was repaired can
+/// still hold the effect of a Wondrous Wasp that phased out and came back. A
+/// game imported from an older infoset export can hold a wrong time for Oko's
+/// (#1711).
 fn sure_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
     let live = state
         .objects
