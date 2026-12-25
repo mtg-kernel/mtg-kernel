@@ -5876,7 +5876,7 @@ pub(crate) fn active_printed_ward_cost(
 }
 
 /// Whether `id`'s own card, beneath any copy, has a morph cost.
-fn has_morph(state: &GameState, id: ObjectId) -> bool {
+pub(crate) fn has_morph(state: &GameState, id: ObjectId) -> bool {
     let printing = crate::standard_cards_v1::printing_beneath_copies(state, id);
     let name = crate::card_def::CARD_DEFS[usize::from(printing)].name;
     crate::eternal_premodern_p1a_v1::statics::is_morph(name)
@@ -6673,12 +6673,8 @@ fn triggers_from_events(
                             .is_none())
             {
                 let ward_cost = if obj.v4.face_down_v1.is_some_and(|face| face.disguised) {
-                    // Only disguise gives a face-down creature ward. Manifest
-                    // dread and morph don't.
-                    let unwarded = cfg!(feature = "eternal-fixtures")
-                        && (crate::eternal_legacy_e7a_v1::manifested(state, id)
-                            || has_morph(state, id));
-                    (!unwarded).then_some(crate::card_def::WardCostDef::Generic(2))
+                    crate::state::face_down_has_ward(state, id)
+                        .then_some(crate::card_def::WardCostDef::Generic(2))
                 } else {
                     card.ward_cost.filter(|cost| match cost {
                         crate::card_def::WardCostDef::BackFacePayLife(_) => obj.v4.face_index == 1,

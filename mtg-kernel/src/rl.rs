@@ -13077,7 +13077,7 @@ fn card_characteristics_v2(state: &GameState, id: ObjectId) -> CardCharacteristi
             hexproof: keywords.has(Keywords::HEXPROOF),
             indestructible: keywords.has(Keywords::INDESTRUCTIBLE),
             protection_from_monocolored: keywords.has(Keywords::PROTECTION_FROM_MONOCOLORED),
-            ward_generic: if object.v4.face_down_v1.is_some_and(|face| face.disguised)
+            ward_generic: if crate::state::face_down_has_ward(state, id)
                 && crate::continuous_characteristics_v1::removal_timestamp(state, id).is_none()
             {
                 2

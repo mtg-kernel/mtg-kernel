@@ -3238,12 +3238,20 @@ pub(crate) fn improvise_definition(name: &str) -> bool {
 /// Whether `id` is a face-down permanent manifest dread put onto the
 /// battlefield.
 pub(crate) fn manifested(state: &GameState, id: ObjectId) -> bool {
+    state
+        .objects
+        .try_get(id)
+        .is_some_and(|live| live.zone == Zone::Battlefield)
+        && manifested_incarnation(state, id)
+}
+
+/// [`manifested`], also while the permanent is phased out.
+pub(crate) fn manifested_incarnation(state: &GameState, id: ObjectId) -> bool {
     let Some(e7a) = read_state(state) else {
         return false;
     };
     state.objects.try_get(id).is_some_and(|live| {
-        live.zone == Zone::Battlefield
-            && live.v4.face_down_v1.is_some()
+        live.v4.face_down_v1.is_some()
             && e7a.manifested.contains(&ObjectLinkV4 {
                 object: id,
                 zone_change_count: live.zone_change_count,
