@@ -5,14 +5,14 @@
 //! turns exist.
 
 use super::{
-    act, activate, cast, islands, pass_until, pass_until_answered, pool, put, settled, P0, P1,
+    act, activate, cast, islands, next, pass_until, pass_until_answered, pool, put, settled, P0, P1,
 };
 use mtg_kernel::engine::{Action, Decision};
 use mtg_kernel::ids::ObjectId;
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
 use mtg_kernel::rl::{enable_public_shroud_v1, observe_policy_v5, ObservationV5, PlayerSeatV1};
-use mtg_kernel::state::{GameState, GoadStateV4, Step, Zone};
+use mtg_kernel::state::{GameState, GoadStateV4, Step, Target, Zone};
 
 /// The policy observation of the next decision, under full engine priority
 /// so the decision is the very next priority window.
@@ -87,6 +87,48 @@ fn time_vaults_extra_turn_is_on_the_public_schedule() {
         assert_eq!(queued.captured_controller, PlayerSeatV1::P0);
         assert_eq!(queued.physical_owner, PlayerSeatV1::P0);
         assert!(!queued.spell_copy);
+    }
+}
+
+/// A Time Vault that gave an extra turn returns to hand and is cast again.
+/// That spell is no departure of the resolved ability, so the schedule stays
+/// valid and the game can still be observed.
+#[test]
+fn time_vault_cast_again_after_its_extra_turn_stays_observable_both_seats() {
+    for seat in [P0, P1] {
+        let mut state = islands();
+        enable_public_shroud_v1(&mut state);
+        pass_until(&mut state, |state| {
+            state.active_player == seat && state.step == Step::Main1
+        });
+        let vault = put(&mut state, seat, "Time Vault", Zone::Battlefield);
+        activate(&mut state, vault, 0, &[]);
+        settled(&mut state);
+
+        let outcome = put(&mut state, seat, "Paradoxical Outcome", Zone::Hand);
+        pool(&mut state, seat, &[ManaColor::U], 3);
+        cast(&mut state, outcome, &[Target::Object(vault)]);
+        if let Decision::ChooseTargets { .. } = next(&mut state) {
+            act(&mut state, Action::FinishEffectSelection);
+        }
+        settled(&mut state);
+        assert_eq!(state.objects.get(vault).zone, Zone::Hand);
+        pool(&mut state, seat, &[], 2);
+        cast(&mut state, vault, &[]);
+        settled(&mut state);
+        assert_eq!(state.objects.get(vault).zone, Zone::Battlefield);
+
+        let queued = |state: &mut GameState| {
+            let schedule = observe(state).unwrap().projection.turn_schedule;
+            schedule.expect("a schedule").queued_next_first.len()
+        };
+        assert_eq!(queued(&mut state), 1);
+
+        // The new permanent takes extra turns as the old one did.
+        state.objects.get_mut(vault).tapped = false;
+        activate(&mut state, vault, 0, &[]);
+        settled(&mut state);
+        assert_eq!(queued(&mut state), 2);
     }
 }
 

@@ -627,11 +627,11 @@ pub(crate) fn validate(state: &GameState) -> Result<(), String> {
                                     if *object==item.source && *controller_before==item.controller)
                             }
                         }).count();
-                        // An activated ability (Time Vault) leaves no card
-                        // behind; a cast trigger's source (Emrakul) departs the
-                        // stack on its own, so only spells are counted.
-                        let expected = usize::from(item.kind != StackItemKind::ActivatedAbility);
-                        if item.kind != StackItemKind::TriggeredAbility && departures != expected {
+                        // Only a spell takes its card along as it leaves. An
+                        // ability's source departs the stack on its own:
+                        // Emrakul after its cast trigger, and a Time Vault
+                        // that went back to hand when it is cast again.
+                        if item.kind == StackItemKind::Spell && departures != 1 {
                             return Err("removed Temporal spell lacks its unique independent actual Stack departure".into());
                         }
                     }
