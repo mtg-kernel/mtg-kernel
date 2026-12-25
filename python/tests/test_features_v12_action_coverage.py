@@ -67,11 +67,11 @@ HAND_RULE_SESSIONS = (
     "p-hand-order-by-name",
 )
 # Of these, the sessions by name whose graph differs from the one of a game
-# that keeps the same hands card by card.
+# that keeps the same hands card by card. A place needs a known card to link
+# to: the unseen copy that pays a revealed cost is none by name.
 HAND_RULE_CHANGES = ("p-hand-ninjutsu-seen-by-name", "p-hand-ninjutsu-unseen-by-name",
                      "p-hand-ninjutsu-twice-by-name", "p-hand-channel-choice-by-name",
-                     "p-hand-revealed-cost-seen-by-name", "p-hand-revealed-cost-unseen-by-name",
-                     "p-hand-order-by-name")
+                     "p-hand-revealed-cost-seen-by-name", "p-hand-order-by-name")
 # The runs in coverage_cases_v1 and cr_runs_v1, with the scenario named
 # before its seat suffix. Each must export original decisions for both seats.
 RUN_FAMILIES = {
