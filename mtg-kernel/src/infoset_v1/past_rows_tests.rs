@@ -15,6 +15,7 @@ const RING: &str = "Sol Ring";
 const ELVES: &str = "Llanowar Elves";
 const NURSE: &str = "Night Nurse, Healer of Heroes";
 const COPTER: &str = "Smuggler's Copter";
+const SAGA: &str = "Urza's Saga";
 const TALENT: &str = "Stormchaser's Talent";
 /// Version 1 has no rule for a row without names. Some games have several.
 const UNNAMED: &str = "an unregistered tuple holds an object and numbers under ";
@@ -465,5 +466,67 @@ fn issue1732_the_token_of_reflection_of_kiki_jiki_exports() {
         let label = format!("{me:?}, the token is gone");
         assert_eq!(rows_at(&state, paths[0]), 1, "{label}");
         check_later_versions(&state, &lists, &label, UNNAMED, Next::Turns(2));
+    }
+}
+
+/// The chapters of the grants of Urza's Saga in `state`, with their timestamps.
+fn saga_grants(state: &GameState) -> Vec<(u8, u64)> {
+    let saved = state.eternal_v1.as_ref().unwrap();
+    let grants = saved.vintage.saga_grant_timestamps.0.iter();
+    grants.map(|&(_, chapter, at)| (chapter, at)).collect()
+}
+
+/// The game keeps when each chapter of Urza's Saga gave it an ability. Both
+/// players' exports keep the chapters and their order, and they work also once
+/// the Saga is back in the hand. There the opponent can't tell which of two
+/// equal Sagas the rows mean.
+#[test]
+fn issue1732_the_chapters_of_urzas_saga_export() {
+    let detail = "timestamp field `saga_grant_timestamps` has an unexpected shape";
+    for me in BOTH {
+        let (mut state, lists) = deal(me, &[SAGA, SAGA], &[BOLT]);
+        let equal = all_in_hand(&state, me, SAGA);
+        assert_eq!(equal.len(), 2);
+        act(&mut state, Action::PlayLand(equal[0])).unwrap();
+        settle(&mut state, &[]);
+        for chapters in 1..=2 {
+            let label = format!("{me:?}, chapter {chapters}");
+            let grants = saga_grants(&state);
+            assert!(grants.iter().map(|row| row.0).eq(1..=chapters), "{label}");
+            for &(mode, export) in &EXPORT_MODES[1..] {
+                for viewer in BOTH {
+                    let at = format!("{label}, {mode}, {viewer:?}");
+                    let out = export(&token_input(&state, viewer, &lists))
+                        .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                    let kept = saga_grants(&out.state);
+                    assert!(kept.iter().map(|row| row.0).eq(1..=chapters), "{at}");
+                    assert!(kept.is_sorted_by(|a, b| a.1 < b.1), "{at}: {kept:?}");
+                    let next = out.state.engine.next_effect_timestamp;
+                    assert!(kept.iter().all(|row| row.1 < next), "{at}: {kept:?}");
+                }
+            }
+            check_later_versions(&state, &lists, &label, detail, Next::Priority);
+            check_later_versions(&state, &lists, &label, detail, Next::Turns(1));
+            if chapters == 1 {
+                pass_turns(&mut state, 2, &[]);
+            }
+        }
+        put(&mut state, equal[0], Zone::Hand);
+        settle(&mut state, &[]);
+        assert_eq!(saga_grants(&state).len(), 2);
+        let label = format!("{me:?}, back in the hand");
+        check_later_versions(&state, &lists, &label, detail, Next::Turns(2));
+        let games = [0, 1].map(|second| {
+            let mut state = state.clone();
+            act(&mut state, Action::PlayLand(equal[second])).unwrap();
+            settle(&mut state, &[]);
+            assert_eq!(saga_grants(&state).len(), 3);
+            state
+        });
+        let label = format!("{me:?}, one is played");
+        same_for_the_opponent(games.each_ref(), &lists, me, &label);
+        for state in &games {
+            check_later_versions(state, &lists, &label, detail, Next::Turns(2));
+        }
     }
 }
