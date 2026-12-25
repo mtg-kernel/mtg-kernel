@@ -2132,7 +2132,8 @@ fn recorded_entry_card(state: &GameState, link: ObjectLinkV4, before: usize) -> 
 ///
 /// - What the receipts of `link` give.
 /// - None at all, if a copy without a receipt can have covered that one
-///   (`unrecorded_copy_possible`).
+///   (`unrecorded_copy_possible`). If that can have been Thespian's Stage's, also
+///   what it copied from a land: its ability leaves no receipt either.
 /// - Only none, if in that case `link` left a receipt as an entry copy or a
 ///   token copy that names another card. This doesn't count while Saheeli's or
 ///   Absorbing Man's copy is on `link`: those name the card themselves.
@@ -2158,6 +2159,9 @@ fn copied_additions(
         && recorded_entry_card(state, link, before).is_some_and(|entered_as| entered_as != card_def)
     {
         return Some(vec![covered]);
+    }
+    if link_had_name(state, link, "Thespian's Stage") {
+        possible.extend(exceptions_in_game(state));
     }
     possible.push(covered);
     Some(possible)
@@ -3107,7 +3111,7 @@ fn authenticated_mods_for_link(
             return None;
         }
         let mut mods = absorbing_mods(*added_artifact);
-        mods.added_haste = authenticated_mods_for_link(state, *donor, at, depth + 1)
+        mods.added_haste = copied_additions(state, *donor, *card_def, at, depth + 1)
             .is_some_and(|copied| copied.iter().any(|mods| mods.added_haste));
         return Some(vec![mods]);
     }
