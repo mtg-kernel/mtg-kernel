@@ -146,7 +146,7 @@ fn category(menu: &[Action]) -> Option<&'static str> {
 }
 
 /// The drawn move, then the `width` alternatives the policy scores highest
-/// (equal scores in live order).
+/// (equal scores in live order; a positive zero ranks above a negative one).
 fn candidates(raw: u32, logits: &[f32], width: usize) -> Result<Vec<u32>, String> {
     if raw as usize >= logits.len() || !logits.iter().all(|x| x.is_finite()) {
         return Err("invalid ranking".into());
@@ -223,6 +223,9 @@ pub(crate) struct SearcherV1 {
     rule: RuleV1,
     /// The game's transitions, kept here so they are still known after a panic.
     meter: Meter,
+    /// Whether the request in hand has set the meter. Until then it holds the
+    /// count of an earlier request, perhaps of another game.
+    metered: bool,
     rank: Policy,
     us: Policy,
     them: Policy,
@@ -240,6 +243,7 @@ impl SearcherV1 {
                 cap: rule.cap,
                 spent: 0,
             },
+            metered: false,
             rank: policy.fork_for_search_v1()?,
             us: policy.fork_for_search_v1()?,
             them: policy.fork_for_search_v1()?,
@@ -563,6 +567,7 @@ pub(crate) fn answer_line(searcher: &mut SearcherV1, line: &str) -> Value {
             };
             debug_assert_eq!(req.op, "paired");
             searcher.meter.spent = req.spent;
+            searcher.metered = true;
             let root = match import_at_v1(&req.payload, &req.path) {
                 Ok(root) => root,
                 Err(e) => return failed(e, Some(req.spent)),
@@ -600,6 +605,23 @@ fn send(out: &mut impl Write, v: &Value) -> Result<(), String> {
     out.flush().map_err(|e| e.to_string())
 }
 
+/// One request's answer. A panic is an answer too: it names the game's
+/// transitions only if this request had set them, and the policies are built
+/// anew, because a panic may leave their caches half written.
+fn guarded(
+    searcher: &mut SearcherV1,
+    policy: &Policy,
+    request: impl FnOnce(&mut SearcherV1) -> Value,
+) -> Result<Value, String> {
+    searcher.metered = false;
+    if let Ok(answer) = catch_unwind(AssertUnwindSafe(|| request(searcher))) {
+        return Ok(answer);
+    }
+    let spent = searcher.metered.then_some(searcher.meter.spent);
+    *searcher = SearcherV1::new(policy, searcher.rule)?;
+    Ok(json!({"ok": false, "error": "search panicked", "spent": spent}))
+}
+
 /// One answer line per request line, until the input ends.
 fn serve(
     searcher: &mut SearcherV1,
@@ -613,16 +635,7 @@ fn serve(
         if line.trim().is_empty() {
             continue;
         }
-        let answer = match catch_unwind(AssertUnwindSafe(|| answer_line(searcher, &line))) {
-            Ok(answer) => answer,
-            Err(_) => {
-                // A panic may leave a role's caches half written.
-                let spent = searcher.meter.spent;
-                *searcher = SearcherV1::new(policy, searcher.rule)?;
-                json!({"ok": false, "error": "search panicked", "spent": spent})
-            }
-        };
-        send(out, &answer)?;
+        send(out, &guarded(searcher, policy, |s| answer_line(s, &line))?)?;
     }
     Ok(())
 }

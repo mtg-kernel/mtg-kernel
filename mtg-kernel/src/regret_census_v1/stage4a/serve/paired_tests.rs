@@ -31,6 +31,16 @@ fn eager() -> RuleV1 {
     }
 }
 
+/// A rule whose ratio and extra lead matter.
+fn strict() -> RuleV1 {
+    RuleV1 {
+        net: 90,
+        ratio: 2,
+        extra: 45,
+        ..fourfold()
+    }
+}
+
 fn fixture() -> Policy {
     Policy::training_fixture_v4()
 }
@@ -42,7 +52,23 @@ fn the_rule_is_parsed_strictly_and_its_limits_are_checked() {
     let mut v = serde_json::to_value(fourfold()).unwrap();
     v["permute"] = json!(false);
     assert!(serde_json::from_value::<RuleV1>(v).is_err(), "unknown key");
-    let broken: [fn(&mut RuleV1); 11] = [
+    let largest = RuleV1 {
+        cap: 1_000_000_000,
+        width: 16,
+        worlds: 256,
+        probe: 512,
+        margin: 1_000,
+        pairs: 4_096,
+        verify: 512,
+        reject_at: 4_095,
+        net: 4_096_000,
+        ratio: 8,
+        extra: 4_096_000,
+    };
+    assert!(largest.valid());
+    assert!(largest.accepts(4_096_000, 0) && !largest.accepts(4_096_000, 4_096_000));
+    let policy = fixture();
+    let broken: [fn(&mut RuleV1); 21] = [
         |r| r.cap = 0,
         |r| r.cap = u64::MAX,
         |r| r.width = 0,
@@ -54,12 +80,22 @@ fn the_rule_is_parsed_strictly_and_its_limits_are_checked() {
         |r| r.reject_at = r.pairs,
         |r| r.net = 0,
         |r| r.ratio = 0,
+        |r| r.width = 17,
+        |r| r.worlds = 257,
+        |r| r.probe = 513,
+        |r| r.margin = 1_001,
+        |r| r.pairs = 4_097,
+        |r| r.verify = 513,
+        |r| r.net = 1_000 * r.pairs as i32 + 1,
+        |r| r.ratio = 9,
+        |r| r.extra = -1,
+        |r| r.extra = 1_000 * r.pairs as i32 + 1,
     ];
     for (i, change) in broken.iter().enumerate() {
         let mut rule = fourfold();
         change(&mut rule);
         assert!(!rule.valid(), "case {i}");
-        assert!(SearcherV1::new(&fixture(), rule).is_err());
+        assert!(SearcherV1::new(&policy, rule).is_err());
     }
 }
 
@@ -70,13 +106,7 @@ fn an_alternative_needs_both_the_net_lead_and_the_ratio() {
     assert!(!r.accepts(119, 0));
     assert!(r.accepts(120, 0));
     assert!(r.accepts(620, 500) && !r.accepts(619, 500));
-    let strict = RuleV1 {
-        ratio: 2,
-        extra: 45,
-        net: 90,
-        ..r
-    };
-    assert!(strict.accepts(145, 50) && !strict.accepts(144, 50));
+    assert!(strict().accepts(145, 50) && !strict().accepts(144, 50));
 }
 
 /// Stopping early is only a saving: whenever `reject` stops for want of
@@ -89,9 +119,11 @@ fn stopping_early_gives_up_only_what_could_not_be_accepted() {
     assert!(!r.reject(501, 500, 8) && !r.reject(500, 500, 7));
     // One pair left: it can add at most one win.
     assert!(!r.reject(0, 880, 23) && r.reject(0, 881, 23));
+    // The net lead is still within reach here, the ratio is not.
+    assert!(!strict().reject(1_045, 1_000, 23) && strict().reject(1_044, 1_000, 23));
     let mut rng = SplitMix64::seed(11);
     let mut stopped = 0;
-    for _ in 0..4_000 {
+    for r in [r, strict()].repeat(2_000) {
         let steps: Vec<i32> = (0..r.pairs)
             .map(|_| (rng.next_u64() % 2_001) as i32 - 1_000)
             .collect();
@@ -388,7 +420,7 @@ fn by_hand(
 fn searches_follow_the_studys_rule_written_out_again() {
     let policy = fixture();
     let (mut checked, mut paired, mut changed) = (0, 0, 0);
-    for rule in [fourfold(), eager()] {
+    for rule in [fourfold(), strict(), eager()] {
         let mut searcher = SearcherV1::new(&policy, rule).unwrap();
         for (decks, seed) in [(["CawGates", "Faeries"], 3), (["Wildfire", "Burn"], 5)] {
             for (i, (payload, raw)) in payloads(decks, seed, 13).into_iter().enumerate() {
@@ -428,6 +460,35 @@ fn serving_goes_on_after_a_line_it_cannot_read() {
         .collect();
     assert_eq!(answers.len(), 2);
     assert!(answers.iter().all(|a| a["ok"] == json!(false)));
+}
+
+/// A panic is answered like any other failure. It names the count only if its
+/// own request had set it, and the next request is answered as by a new process.
+#[test]
+fn a_panic_never_names_another_requests_count() {
+    let policy = fixture();
+    let mut searcher = SearcherV1::new(&policy, eager()).unwrap();
+    let (payload, raw) = payloads(["CawGates", "Faeries"], 3, 7).swap_remove(0);
+    let line = json!({"op": "paired", "root_id": "r", "raw": raw, "spent": 40,
+        "payload": payload})
+    .to_string();
+    let mut ask = |request: &dyn Fn(&mut SearcherV1) -> Value| {
+        guarded(&mut searcher, &policy, request).unwrap()
+    };
+    let panicked = |spent: Value| json!({"ok": false, "error": "search panicked", "spent": spent});
+    let first = ask(&|s| answer_line(s, &line));
+    let spent = first["paired"]["spent"].as_u64().expect("an answer");
+    assert!(spent >= 40);
+    let early = ask(&|_| panic!("a test's panic, before the count is known"));
+    assert_eq!(early, panicked(Value::Null));
+    let late = ask(&|s| {
+        answer_line(s, &line);
+        s.meter.spent += 2;
+        panic!("a test's panic, inside a search")
+    });
+    assert_eq!(late, panicked(json!(spent + 2)));
+    let again = ask(&|s| answer_line(s, &line));
+    assert_eq!(again["paired"], first["paired"]);
 }
 
 #[test]

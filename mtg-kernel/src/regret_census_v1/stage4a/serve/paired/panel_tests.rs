@@ -88,7 +88,7 @@ fn an_arm_without_a_rule_is_plain_play() {
     for (i, seat) in [(9, 0), (9, 1), (46, 0)] {
         let (game, actions) = t.play("plain", i, seat, &arm("none", None)).unwrap();
         let d = deal("plain", i);
-        let mut s = open(&d).unwrap();
+        let mut s = open(&d, MAX_STEPS).unwrap();
         let mut seats = [
             policy.fork_for_collection_v3().unwrap(),
             policy.fork_for_collection_v3().unwrap(),
@@ -116,6 +116,125 @@ fn an_arm_without_a_rule_is_plain_play() {
         assert_eq!((game.actions, game.spent), (by_hand.len(), 0));
         assert!(game.changes.is_empty() && game.stages.is_empty());
     }
+}
+
+/// The other seat plays the opponent's network. The search never learns which
+/// one that is: it answers alike whoever sits there.
+#[test]
+fn the_other_seat_plays_the_opponents_network() {
+    let (a, b) = (Policy::training_fixture_v4(), Policy::training_fixture_v3());
+    let plain = |ours: &Policy, theirs: &Policy, seat: u8| {
+        let mut t = TableV1::new(ours, theirs).unwrap();
+        t.play("two", 9, seat, &arm("none", None)).unwrap().1
+    };
+    let game = plain(&a, &b, 0);
+    assert_eq!(game, plain(&b, &a, 1));
+    assert!(game != plain(&a, &a, 0) && game != plain(&b, &b, 0));
+
+    let searching = arm("a", Some(eager()));
+    let deal = deal("two", 9);
+    let prior = DeckPrior::new(&[deal.decks[1]]);
+    let mut tables = [&a, &b].map(|theirs| {
+        let mut t = TableV1::new(&a, theirs).unwrap();
+        let (record, _) = t.play("two", 9, 0, &searching).unwrap();
+        (t, timeless(record))
+    });
+    let (mut s, mut asked) = (open(&deal, MAX_STEPS).unwrap(), 0);
+    for (at, &raw) in game.iter().enumerate() {
+        let d = decision(&s).unwrap();
+        if acting(&d) == PlayerId(0) && d.legal_action_count >= 2 && at.is_multiple_of(5) {
+            let [one, two] = &mut tables;
+            let answers = [one, two].map(|(t, record)| {
+                let mut g = GameV1 {
+                    spent: 0,
+                    changes: Vec::new(),
+                    stages: BTreeMap::new(),
+                    ..record.clone()
+                };
+                (g.worlds, g.rollouts, g.inference, g.largest) = (0, 0, 0, 0);
+                let pick = t.think(&s, &prior, &format!("two/{at}"), raw, at, &mut g);
+                (
+                    pick,
+                    g.changes,
+                    g.stages,
+                    g.spent,
+                    g.worlds,
+                    g.rollouts,
+                    g.inference,
+                )
+            });
+            asked += u32::from(answers[0].4 > 0);
+            assert_eq!(answers[0], answers[1], "decision {at}");
+        }
+        s.step(d.episode_id, d.step, raw).unwrap();
+    }
+    assert!(asked > 5, "{asked}");
+}
+
+/// A simulated game that the engine cuts off decides nothing. The drawn move
+/// stays, in the second stage too, where an alternative already leads.
+#[test]
+fn a_cut_off_simulation_keeps_the_drawn_move() {
+    const STEPS: u64 = 90;
+    let policy = Policy::training_fixture_v4();
+    let rule = RuleV1 {
+        probe: 1,
+        verify: 64,
+        ..eager()
+    };
+    let mut searcher = SearcherV1::new(&policy, rule).unwrap();
+    let mut player = policy.fork_for_collection_v3().unwrap();
+    let mut cut = [0, 0];
+    for i in [1, 30, 46] {
+        let deal = deal("short", i);
+        let mut s = open(&deal, STEPS).unwrap();
+        player.reset_sampling_v1(deal.streams);
+        let mut at = 0;
+        while let Some(d) = decision(&s) {
+            let (who, many) = (acting(&d), d.legal_action_count >= 2);
+            let raw = if many {
+                player.select_fast_session_v1(&s).unwrap()
+            } else {
+                0
+            };
+            if many && at + 40 > STEPS {
+                let prior = DeckPrior::new(&[deal.decks[who.opponent().index()]]);
+                let (named, id) = ([String::new(), String::new()], format!("short/{i}/{at}"));
+                let found = searcher.search_at(&s, who, &prior, named, &id, raw, 0);
+                let a = found.unwrap();
+                if a.nonnatural > 0 {
+                    assert_eq!((a.stage, a.pick), (StageV1::NoWorld, raw), "{id}");
+                    cut[usize::from(!a.totals.is_empty())] += 1;
+                }
+            }
+            s.step(d.episode_id, d.step, raw).unwrap();
+            at += 1;
+        }
+        assert_eq!(play::terminal(&s, PlayerId(0)), Some(End::NonNatural));
+    }
+    eprintln!("cut off in the first and in the second stage: {cut:?}");
+    assert!(cut[0] > 0 && cut[1] > 0, "{cut:?}");
+}
+
+/// A search that fails leaves the drawn move and the count, and is noted.
+#[test]
+fn a_failed_search_leaves_the_drawn_move() {
+    let mut t = table();
+    let rule = arm("a", Some(eager()));
+    let (mut game, _) = t.play("fault", 9, 0, &rule).unwrap();
+    assert!(game.faults.is_empty());
+    let (deal, past) = (deal("fault", 9), eager().cap + 1);
+    let (s, prior) = (
+        open(&deal, MAX_STEPS).unwrap(),
+        DeckPrior::new(&[deal.decks[1]]),
+    );
+    game.spent = past;
+    for raw in [0, 1] {
+        assert_eq!(t.think(&s, &prior, "x", raw, 5, &mut game), raw);
+    }
+    assert_eq!(game.spent, past);
+    assert_eq!(game.faults, ["5: the game is past its cap"; 2]);
+    assert_eq!(game.stages["Fault"], 2);
 }
 
 /// Games repeat exactly whatever was played before them, and an arm's game is
@@ -180,7 +299,7 @@ fn hidden_cards_cannot_inform_a_search() {
     let (mut known, mut looks) = (0, 0);
     for i in [28, 38] {
         let deal = deal("hidden", i);
-        let mut s = open(&deal).unwrap();
+        let mut s = open(&deal, MAX_STEPS).unwrap();
         for p in &mut players {
             p.reset_sampling_v1(deal.streams);
         }
