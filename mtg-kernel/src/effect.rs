@@ -21015,12 +21015,20 @@ fn exiled_aura_entry_hosts(state: &GameState, aura: ObjectId) -> Vec<EffectObjec
         .collect()
 }
 
+/// Whether the owner of this Aura chooses something as it enters, such as a
+/// color for Utopia Sprawl. Its spell offers that choice as it resolves.
+fn aura_entry_asks(card_def: u16) -> bool {
+    let def = &crate::card_def::CARD_DEFS[usize::from(card_def)];
+    matches!((def.spell_effect)(), Some(EffectOp::Choice { .. }))
+}
+
 /// Returns Aura cards whose "until this leaves" source left. They enter at
 /// the same time, so each one's hosts are read before any of them moves.
 /// With nothing to enchant the card stays in exile (303.4g), and no
 /// permanent holds it there any more. With one host it enters attached to
-/// it. With more its owner should choose (303.4f). That question isn't
-/// asked yet, so the Aura still enters unattached.
+/// it. With more its owner should choose (303.4f), and some Auras need a
+/// color as they enter. Neither question is asked yet, so such an Aura still
+/// enters unattached.
 pub(crate) fn return_exiled_auras(
     state: &mut GameState,
     records: &[LinkedExileRecordV4],
@@ -21047,7 +21055,7 @@ pub(crate) fn return_exiled_auras(
         let &[host] = hosts.as_slice() else {
             continue;
         };
-        if zone != Zone::Battlefield {
+        if zone != Zone::Battlefield || aura_entry_asks(live.card_def) {
             continue;
         }
         if host.expected_zone == Zone::Graveyard {
