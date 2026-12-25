@@ -3,6 +3,8 @@
 use super::*;
 use ManaColor::{G, R, U};
 
+#[path = "craft_material.rs"]
+mod craft_material;
 #[path = "payment_order.rs"]
 mod payment_order;
 
