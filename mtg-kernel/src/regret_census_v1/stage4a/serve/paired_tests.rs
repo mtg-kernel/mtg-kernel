@@ -45,8 +45,11 @@ fn fixture() -> Policy {
     Policy::training_fixture_v4()
 }
 
+/// A parameter's name, and what each of its weights becomes.
+type WeightsV1 = (&'static str, fn(f32) -> f32);
+
 /// The fixture's network with some of its weights changed.
-pub(super) fn altered(changes: &[(&str, fn(f32) -> f32)]) -> Policy {
+pub(super) fn altered(changes: &[WeightsV1]) -> Policy {
     let mut policy = fixture();
     let mut parameters = policy.training_parameters_v3();
     for (name, change) in changes {
