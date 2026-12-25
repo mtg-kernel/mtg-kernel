@@ -69,6 +69,63 @@ fn finish(mut run: RunV1) -> RunV1 {
     run
 }
 
+/// The live decision of `run`, encoded with `change` made to the game.
+fn encoded(run: &RunV1, change: impl Fn(&mut GameState)) -> String {
+    let mut state = run.state().clone();
+    change(&mut state);
+    let (objects, _) = renumbering_v1(&state, 0);
+    let rebuilt = rebuilt_at_v1(&run.session, state, &objects, &[]).unwrap();
+    imported_digest_v1(&rebuilt).unwrap()
+}
+
+/// After Gifts Ungiven the opponent's network knows the two cards that went
+/// to the hand: its input changes when that knowledge is taken away. A card
+/// that was never shown makes no difference (`check`).
+#[test]
+fn popular_gifts_ungiven_the_opponents_network_knows_the_cards_in_the_hand() {
+    for (actor, cube) in SEATS
+        .into_iter()
+        .flat_map(|actor| KINDS.map(|cube| (actor, cube)))
+    {
+        let other = actor.opponent();
+        let mut state = ready(actor, cube);
+        let cards = ["Brainstorm", "Dark Ritual", "Sol Ring", "Swamp"]
+            .map(|name| put(&mut state, actor, name, Zone::Library));
+        let gifts = put(&mut state, actor, "Gifts Ungiven", Zone::Hand);
+        add_mana_v1(&mut state, actor, &[(ManaColor::U, 1), (ManaColor::C, 3)]);
+        // Something to do for the other seat, so it is asked afterwards.
+        put(&mut state, other, "Lightning Bolt", Zone::Hand);
+        put(&mut state, other, "Mountain", Zone::Battlefield);
+
+        let mut run = play("gifts-known", actor, cube, state);
+        run.take("cast Gifts Ungiven", cast_v1(gifts));
+        run.take("the opponent", player_target_v1(other));
+        run.finish_if_offered();
+        run.pass_until("the search", |menu| effect_source_v1(menu) == Some(gifts));
+        choose_cards(&mut run, actor, &cards);
+        choose_cards(&mut run, other, &cards[..2]);
+        for _ in 0..50 {
+            if decision_v1(&run.session).acting_player == PlayerSeatV1::from(other) {
+                break;
+            }
+            let index = run.menu().iter().position(is_pass_v1).unwrap_or(0);
+            run.answer(index);
+        }
+        check(&mut run, other);
+        let mut known = run
+            .state()
+            .known_hand_cards(other, actor)
+            .iter()
+            .map(|entry| entry.object)
+            .collect::<Vec<_>>();
+        known.sort();
+        assert_eq!(known, cards[2..].to_vec(), "{}", run.text());
+        let live = encoded(&run, |_| {});
+        let forgotten = encoded(&run, |state| state.clear_nonowner_hand_knowledge(actor));
+        assert_ne!(live, forgotten, "{}", run.text());
+    }
+}
+
 #[test]
 fn popular_gifts_ungiven_encodes_for_both_seats_in_a_cube_session() {
     for (actor, cube) in SEATS
@@ -165,6 +222,9 @@ fn popular_necropotence_encodes_for_both_seats_in_a_cube_session() {
             state.step == Step::End && !state.stack.is_empty()
         });
         check(&mut run, actor);
+        // The other seat may counter the trigger. It doesn't see the cards.
+        run.take("pass", is_pass_v1);
+        check(&mut run, actor.opponent());
         play_on(&mut run, |state| {
             state.active_player == actor.opponent() && state.step == Step::Main1
         });
@@ -182,39 +242,47 @@ fn popular_necropotence_encodes_for_both_seats_in_a_cube_session() {
 }
 
 /// Transmute Artifact from the sacrifice to the entry: paid, declined, with
-/// Phyrexian Metamorph's copy menu after the payment, and with the questions
-/// of Pithing Needle, Mox Diamond and Chrome Mox.
+/// Phyrexian Metamorph's copy menu after the payment (once from the pool and
+/// once from Ancient Tomb and Black Lotus), and with the questions of Pithing
+/// Needle, Mox Diamond and Chrome Mox.
 #[test]
 fn popular_transmute_artifact_encodes_for_both_seats_in_a_cube_session() {
     for (actor, cube) in SEATS
         .into_iter()
         .flat_map(|actor| KINDS.map(|cube| (actor, cube)))
     {
-        for (found, difference, pays) in [
-            ("Time Vault", 2_u8, true),
-            ("Time Vault", 2, false),
-            ("Phyrexian Metamorph", 4, true),
-            ("Pithing Needle", 1, true),
-            ("Mox Diamond", 0, true),
-            ("Chrome Mox", 0, true),
+        for (found, difference, pays, floating) in [
+            ("Time Vault", 2_u8, true, true),
+            ("Time Vault", 2, false, true),
+            ("Phyrexian Metamorph", 4, true, true),
+            ("Phyrexian Metamorph", 4, true, false),
+            ("Pithing Needle", 1, true, true),
+            ("Mox Diamond", 0, true, true),
+            ("Chrome Mox", 0, true, true),
         ] {
             let mut state = ready(actor, cube);
             let mox = put(&mut state, actor, "Mox Sapphire", Zone::Battlefield);
-            put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+            if floating {
+                put(&mut state, actor, "Sol Ring", Zone::Battlefield);
+            } else {
+                put(&mut state, actor, "Ancient Tomb", Zone::Battlefield);
+                put(&mut state, actor, "Black Lotus", Zone::Battlefield);
+                put(&mut state, actor.opponent(), "Sol Ring", Zone::Battlefield);
+            }
             put(&mut state, actor, "Brainstorm", Zone::Hand);
             let card = put(&mut state, actor, found, Zone::Library);
             put(&mut state, actor, "Mana Vault", Zone::Library);
             let spell = put(&mut state, actor, "Transmute Artifact", Zone::Hand);
-            add_mana_v1(
-                &mut state,
-                actor,
-                &[(ManaColor::U, 2), (ManaColor::C, difference)],
-            );
+            add_mana_v1(&mut state, actor, &[(ManaColor::U, 2)]);
+            if floating {
+                add_mana_v1(&mut state, actor, &[(ManaColor::C, difference)]);
+            }
             let library = state.players[actor.index()].library.len();
             let name = format!(
-                "transmute-{}-{}",
+                "transmute-{}-{}{}",
                 found.to_lowercase().replace(' ', "-"),
-                if pays { "paid" } else { "declined" }
+                if pays { "paid" } else { "declined" },
+                if floating { "" } else { "-tomb-lotus" }
             );
             let mut run = play(&name, actor, cube, state);
             run.take("cast Transmute Artifact", cast_v1(spell));

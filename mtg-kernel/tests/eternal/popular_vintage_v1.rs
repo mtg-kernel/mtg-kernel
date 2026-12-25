@@ -483,9 +483,8 @@ fn popular_gifts_ungiven_the_opponent_learns_nothing_before_the_reveal() {
             );
         }
         // The cards that were not found stay hidden from the opponent.
-        assert_eq!(
-            text.contains(&format!("\"arena_id\":{}", cards[4].0)),
-            false,
+        assert!(
+            !text.contains(&format!("\"arena_id\":{}", cards[4].0)),
             "{viewer:?} sees a card that was not found"
         );
     }
@@ -523,6 +522,39 @@ fn popular_gifts_ungiven_replacements_send_the_chosen_cards_into_exile() {
     settled(&mut state);
     assert_eq!(zone(&state, library[0]), Zone::Exile);
     assert_eq!(zone(&state, library[1]), Zone::Library);
+}
+
+/// Blightsteel Colossus is shuffled into the library instead of going to the
+/// graveyard. The opponent still knows the two cards in the hand, and nobody
+/// knows a place in the library.
+#[test]
+fn popular_gifts_ungiven_shuffles_a_chosen_blightsteel_colossus_back() {
+    let mut state = game(P0);
+    let library = set_library(
+        &mut state,
+        P0,
+        &["Blightsteel Colossus", "Brainstorm", "Sol Ring", "Swamp"],
+    );
+    let [colossus, brainstorm, ring, swamp] = library[..] else {
+        panic!("four cards")
+    };
+    let gifts = cast_gifts(&mut state, P0);
+    offer(&mut state);
+    choose(&mut state, &library);
+    choose(&mut state, &[colossus, ring]);
+    settled(&mut state);
+    let seat = &state.players[0];
+    assert_eq!(seat.library, vec![colossus]);
+    assert_eq!(sorted(seat.graveyard.clone()), sorted(vec![gifts, ring]));
+    let known = state
+        .known_hand_cards(P1, P0)
+        .iter()
+        .map(|entry| entry.object)
+        .collect();
+    assert_eq!(sorted(known), sorted(vec![brainstorm, swamp]));
+    for viewer in SEATS {
+        assert!(state.known_library_cards(viewer, P0).is_empty());
+    }
 }
 
 #[test]
@@ -863,8 +895,65 @@ fn popular_necropotence_with_an_empty_library() {
     assert!(state.stack.is_empty());
 }
 
+/// Several abilities on the stack at once: each takes the card that is on top
+/// when it resolves, and all three cards return with one trigger.
+#[test]
+fn popular_necropotence_three_abilities_on_the_stack_at_once() {
+    let mut state = game(P0);
+    let necropotence = put(&mut state, P0, "Necropotence", Zone::Battlefield);
+    let top = state.players[0].library[..3].to_vec();
+    for paid in 1..=3 {
+        activate(&mut state, necropotence);
+        assert_eq!(state.stack.len(), paid);
+    }
+    assert_eq!(state.players[0].life, 17);
+    assert!(state.exile.is_empty());
+    let mut state = restored(&state);
+    settled(&mut state);
+    assert!(all_in(&state, &top, Zone::Exile));
+    to_step(&mut state, Step::End);
+    assert_eq!(state.stack.len(), 1);
+    settled(&mut state);
+    assert_eq!(sorted(state.players[0].hand.clone()), sorted(top));
+}
+
+/// "At the beginning of your draw step": a skipped step never begins, so a
+/// tapped Mana Vault deals no damage.
+#[test]
+fn popular_necropotence_spares_its_player_mana_vaults_damage() {
+    for (skips, life) in [(true, 20), (false, 19)] {
+        let mut state = game(P0);
+        if skips {
+            put(&mut state, P0, "Necropotence", Zone::Battlefield);
+        }
+        let vault = put(&mut state, P0, "Mana Vault", Zone::Battlefield);
+        state.objects.get_mut(vault).tapped = true;
+        to_main_phase(&mut state, P1);
+        to_main_phase(&mut state, P0);
+        assert!(state.objects.get(vault).tapped);
+        assert_eq!(state.players[0].life, life, "skips: {skips}");
+    }
+}
+
+/// A discard that the opponent forces is exiled as well, both cards of a Hymn
+/// to Tourach with one trigger.
+#[test]
+fn popular_necropotence_exiles_what_the_opponent_makes_its_player_discard() {
+    let mut state = game(P1);
+    put(&mut state, P0, "Necropotence", Zone::Battlefield);
+    let hand = ["Island", "Sol Ring"].map(|name| put(&mut state, P0, name, Zone::Hand));
+    let hymn = put(&mut state, P1, "Hymn to Tourach", Zone::Hand);
+    pool(&mut state, P1, &[ManaColor::B; 2], 0);
+    cast(&mut state, hymn, &[Target::Player(P0)]);
+    settled(&mut state);
+    assert!(all_in(&state, &hand, Zone::Exile));
+    assert!(state.players[0].graveyard.is_empty());
+    assert_eq!(state.players[1].graveyard, vec![hymn]);
+}
+
 /// Two games that differ only in the card on top look the same to both
-/// players while it lies face down, and to the opponent for good.
+/// players while it lies face down, and to the opponent for good. The cards
+/// differ in color, mana value and type.
 #[test]
 fn popular_necropotence_nobody_sees_the_face_down_card() {
     let build = |top: &str| {
@@ -875,27 +964,27 @@ fn popular_necropotence_nobody_sees_the_face_down_card() {
         (state, card)
     };
     let (mut lotus, card) = build("Black Lotus");
-    let (mut island, _) = build("Island");
+    let (mut ritual, _) = build("Dark Ritual");
     let face = lotus.objects.get(card).v4.face_down_v1.unwrap();
     assert_eq!(face.lookers, 0);
     for viewer in SEATS {
-        assert_eq!(view(&lotus, viewer), view(&island, viewer), "{viewer:?}");
+        assert_eq!(view(&lotus, viewer), view(&ritual, viewer), "{viewer:?}");
         let harness = |state: &GameState| {
             let surface = mtg_kernel::surface_v2::HarnessSurfaceV2::new();
             let seen = mtg_kernel::rl::observe_v2(state, &surface, viewer, 0).unwrap();
             assert!(seen.known_face_down_cards.is_empty());
             serde_json::to_value(seen).unwrap()
         };
-        assert_eq!(harness(&lotus), harness(&island), "{viewer:?}");
+        assert_eq!(harness(&lotus), harness(&ritual), "{viewer:?}");
     }
 
-    for state in [&mut lotus, &mut island] {
+    for state in [&mut lotus, &mut ritual] {
         to_step(state, Step::End);
         settled(state);
         assert_eq!(zone(state, card), Zone::Hand);
     }
-    assert_eq!(view(&lotus, P1), view(&island, P1));
-    assert_ne!(view(&lotus, P0), view(&island, P0));
+    assert_eq!(view(&lotus, P1), view(&ritual, P1));
+    assert_ne!(view(&lotus, P0), view(&ritual, P0));
 }
 
 #[test]
@@ -1257,6 +1346,169 @@ fn popular_transmute_artifact_metamorph_copies_after_one_payment() {
                 assert_eq!(zone(&state, metamorph), Zone::Graveyard, "a 0/0");
             }
             assert!(state.known_library_cards(P0, player).is_empty());
+        }
+    }
+}
+
+/// Without a difference to pay, Phyrexian Metamorph asks the same question
+/// and enters once. A sacrificed Blightsteel Colossus is shuffled into the
+/// library, where the search can find it.
+#[test]
+fn popular_transmute_artifact_metamorph_copies_without_a_payment() {
+    for (given, returns) in [("The One Ring", false), ("Blightsteel Colossus", true)] {
+        let mut state = game(P0);
+        let given = put(&mut state, P0, given, Zone::Battlefield);
+        let ring = put(&mut state, P1, "Sol Ring", Zone::Battlefield);
+        let lands = untapped_lands(&mut state, P0, 6);
+        let metamorph = put(&mut state, P0, "Phyrexian Metamorph", Zone::Library);
+        transmute(&mut state, P0, 0, given, Some(metamorph));
+        let copy = offer(&mut state);
+        assert_eq!(copy.player, P0);
+        assert!(copy.cards.contains(&ring), "{copy:?}");
+        assert_eq!(zone(&state, metamorph), Zone::Library);
+        let mut state = restored(&state);
+        act(&mut state, Action::ChooseEffectTarget(Target::Object(ring)));
+        settled(&mut state);
+        assert_eq!(zone(&state, metamorph), Zone::Battlefield);
+        assert_eq!(state.objects.get(metamorph).card_def, id("Sol Ring"));
+        assert_eq!(tapped(&state, &lands), 0);
+        assert_eq!(state.players[0].library.contains(&given), returns);
+        let library = state.players[0].library.len();
+        assert_eq!(library, 20 + usize::from(returns));
+        assert!(state.known_library_cards(P0, P0).is_empty());
+    }
+}
+
+/// One way to pay for Time Vault with a sacrificed Mox: the sources, which of
+/// them are used, the life after it and the mana left over.
+type Payment = (&'static [&'static str], &'static [usize], i32, u8);
+
+/// Mana whose price is more than a tap pays the difference too, but only as
+/// much of it as is needed and only where the tapped lands are too few.
+#[test]
+fn popular_transmute_artifact_pays_with_ancient_tomb_city_and_the_lotuses() {
+    let cases: [Payment; 8] = [
+        (&["Ancient Tomb"], &[0], 18, 0),
+        (&["City of Traitors"], &[0], 20, 0),
+        (&["Black Lotus"], &[0], 20, 1),
+        (&["Lotus Petal", "Black Lotus"], &[1], 20, 1),
+        (&["Lotus Petal", "Island"], &[0, 1], 20, 0),
+        (&["Lotus Petal", "Lotus Petal"], &[0, 1], 20, 0),
+        (&["Ancient Tomb", "City of Traitors"], &[1], 20, 0),
+        (
+            &["Ancient Tomb", "Black Lotus", "Island", "Island"],
+            &[2, 3],
+            20,
+            0,
+        ),
+    ];
+    for (names, used, life, left) in cases {
+        let mut state = game(P0);
+        let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+        state.objects.get_mut(mox).tapped = true;
+        let sources = names
+            .iter()
+            .map(|name| put(&mut state, P0, name, Zone::Battlefield))
+            .collect::<Vec<_>>();
+        let vault = put(&mut state, P0, "Time Vault", Zone::Library);
+        transmute(&mut state, P0, 0, mox, Some(vault));
+        // Nothing is used before the answer.
+        asks_to_pay(&mut state, vault);
+        assert_eq!(state.players[0].life, 20, "{names:?}");
+        assert!(all_in(&state, &sources, Zone::Battlefield), "{names:?}");
+        assert_eq!(tapped(&state, &sources), 0, "{names:?}");
+        choose(&mut state, &[vault]);
+        settled(&mut state);
+        assert_eq!(zone(&state, vault), Zone::Battlefield, "{names:?}");
+        for (index, &source) in sources.iter().enumerate() {
+            let gone = zone(&state, source) == Zone::Graveyard;
+            let is_used = gone || state.objects.get(source).tapped;
+            assert_eq!(is_used, used.contains(&index), "{names:?}: {index}");
+            assert_eq!(gone, is_used && names[index].contains("Lotus"));
+        }
+        assert_eq!(state.players[0].life, life, "{names:?}");
+        let floating = state.players[0].mana_pool.iter().sum::<u8>();
+        assert_eq!(floating, left, "{names:?}");
+    }
+
+    // Too little mana, or Ancient Tomb's damage would end the game: there is
+    // no question, and nothing is used.
+    for (source, life) in [("Lotus Petal", 20), ("Ancient Tomb", 2)] {
+        let mut state = game(P0);
+        state.players[0].life = life;
+        let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+        let source = put(&mut state, P0, source, Zone::Battlefield);
+        let vault = put(&mut state, P0, "Time Vault", Zone::Library);
+        transmute(&mut state, P0, 0, mox, Some(vault));
+        settled(&mut state);
+        assert_eq!(zone(&state, vault), Zone::Graveyard);
+        assert_eq!(zone(&state, source), Zone::Battlefield);
+        assert_eq!(tapped(&state, &[source]), 0);
+        assert_eq!(state.players[0].life, life);
+    }
+}
+
+/// The engine runs the paying step again with Phyrexian Metamorph's answer.
+/// Ancient Tomb's damage and Black Lotus's mana still come once.
+#[test]
+fn popular_transmute_artifact_metamorph_uses_ancient_tomb_and_black_lotus_once() {
+    let mut state = game(P0);
+    let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
+    let tomb = put(&mut state, P0, "Ancient Tomb", Zone::Battlefield);
+    let lotus = put(&mut state, P0, "Black Lotus", Zone::Battlefield);
+    let ring = put(&mut state, P1, "Sol Ring", Zone::Battlefield);
+    let metamorph = put(&mut state, P0, "Phyrexian Metamorph", Zone::Library);
+    let spell = transmute(&mut state, P0, 0, mox, Some(metamorph));
+    asks_to_pay(&mut state, metamorph);
+    choose(&mut state, &[metamorph]);
+    // The Lotus is gone by then, so it can't be copied.
+    assert_eq!(offer(&mut state).cards, vec![ring]);
+    let mut state = restored(&state);
+    act(&mut state, Action::ChooseEffectTarget(Target::Object(ring)));
+    settled(&mut state);
+    assert_eq!(state.objects.get(metamorph).card_def, id("Sol Ring"));
+    assert!(state.objects.get(tomb).tapped);
+    let seat = &state.players[0];
+    assert_eq!(seat.life, 18);
+    assert_eq!(
+        sorted(seat.graveyard.clone()),
+        sorted(vec![mox, lotus, spell])
+    );
+    assert_eq!(seat.mana_pool.iter().sum::<u8>(), 1);
+}
+
+/// Grafdigger's Cage keeps a creature card in the library, and Containment
+/// Priest exiles it. A difference that was paid stays paid, and Metamorph has
+/// nothing to ask. Unpaid, the card goes to the graveyard as always.
+#[test]
+fn popular_transmute_artifact_cage_and_priest_stop_a_creature() {
+    for (hate, stopped) in [
+        ("Grafdigger's Cage", Zone::Library),
+        ("Containment Priest", Zone::Exile),
+    ] {
+        // (sacrificed, whether the difference is paid, lands tapped, end)
+        for (given, pays, spent, end) in [
+            ("Mox Sapphire", Some(true), 4, stopped),
+            ("Mox Sapphire", Some(false), 0, Zone::Graveyard),
+            ("The One Ring", None, 0, stopped),
+        ] {
+            let label = format!("{hate}, {given}, {pays:?}");
+            let mut state = game(P0);
+            put(&mut state, P1, hate, Zone::Battlefield);
+            let given = put(&mut state, P0, given, Zone::Battlefield);
+            let lands = untapped_lands(&mut state, P0, 6);
+            let metamorph = put(&mut state, P0, "Phyrexian Metamorph", Zone::Library);
+            transmute(&mut state, P0, 0, given, Some(metamorph));
+            if let Some(pays) = pays {
+                asks_to_pay(&mut state, metamorph);
+                choose(&mut state, if pays { &[metamorph] } else { &[] });
+            }
+            settled(&mut state);
+            assert_eq!(zone(&state, metamorph), end, "{label}");
+            assert_eq!(tapped(&state, &lands), spent, "{label}");
+            for viewer in SEATS {
+                assert!(state.known_library_cards(viewer, P0).is_empty(), "{label}");
+            }
         }
     }
 }
