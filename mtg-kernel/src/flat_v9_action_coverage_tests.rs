@@ -3067,9 +3067,9 @@ fn flat_v9_coverage_p_staged_trigger_order_encodes() {
     }
 }
 
-/// Writes the family P cases (encoded in Rust, through the Cube parity
-/// exporter) and the observation and menu of every refusal above to
-/// `MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT` when it is set.
+/// Writes the family P cases (encoded in Rust) and the observation and menu
+/// of every refusal above to `MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT` when it is
+/// set.
 ///
 /// Every fixture run of both seats plays in this one test, which needs more
 /// than a default test thread's 2 MiB stack (CI's eternal group, which sets
@@ -3112,10 +3112,12 @@ fn coverage_cases_v1() {
                 .as_ref()
                 .map(|_| (label.as_str(), &mut transformations));
             assert_encodes_with_b21_export_v1(&label, &session, export);
-            let mut case = super::cube_parity_case_v1(&session, &label).1;
-            let (observation, legal_actions) = python_input_v1(&session);
-            case["observation"] = observation;
-            case["legal_actions"] = serde_json::Value::Array(legal_actions);
+            // Not `cube_parity_case_v1`: it asks FlatV4 for the menu, which refuses
+            // every menu with targets on the stack, under both hand rules.
+            let mut case = case_export_v1(&session, label).unwrap();
+            for key in ["rust", "menu"] {
+                case.as_object_mut().unwrap().remove(key).unwrap();
+            }
             encoded.push(case);
             encoded.extend(transformations);
         }
