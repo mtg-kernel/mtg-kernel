@@ -13474,6 +13474,9 @@ pub(crate) fn pay_effect_cast_mana(
 /// the payment there: the unit that activation would have added is not
 /// consumed, and no later Treasure or pool mana is spent. A crossing in the
 /// pool payment is returned too, never reported as paid.
+///
+/// The Treasures come first, unless another payer counts them, such as
+/// Tolarian Academy. Then everything else is paid before them (#1516).
 fn pay_effect_mana_v1(
     player: PlayerId,
     colored: &[mana::ManaColor],
@@ -13484,7 +13487,17 @@ fn pay_effect_mana_v1(
     let Some(plan) = effect_mana_plan(player, colored, generic, state, nonartifact_cast) else {
         return Ok(false);
     };
+    let treasures_last = mana::treasures_go_last(player, state, &plan.ordinary, &plan.treasures);
+    if treasures_last {
+        pay_plan(state, player, &plan.ordinary);
+        crate::step_bound_v1::crossed_v1(state)?;
+    }
     for (id, color) in plan.treasures {
+        // After the lands, the pool can already be full of this color. Then
+        // spend a unit of it now, and the Treasure's takes its place.
+        let slot = color.pool_index();
+        let spent = treasures_last && state.players[player.index()].mana_pool[slot] > 0;
+        state.players[player.index()].mana_pool[slot] -= u8::from(spent);
         // Use the real printed tap/sacrifice activation and committed events.
         // Resolution remains atomic: queued triggers/SBAs wait for completion.
         let activated =
@@ -13496,10 +13509,12 @@ fn pay_effect_mana_v1(
         // Each exact recipe produces one unit used by this cost. Consume it
         // before the next activation, retaining the native pool capacity and
         // the original plan's floating/restricted-pool accounting.
-        state.players[player.index()].mana_pool[color.pool_index()] -= 1;
+        state.players[player.index()].mana_pool[slot] -= u8::from(!spent);
     }
-    pay_plan(state, player, &plan.ordinary);
-    crate::step_bound_v1::crossed_v1(state)?;
+    if !treasures_last {
+        pay_plan(state, player, &plan.ordinary);
+        crate::step_bound_v1::crossed_v1(state)?;
+    }
     Ok(true)
 }
 

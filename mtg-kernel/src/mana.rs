@@ -1692,6 +1692,71 @@ pub(crate) fn sacrificed_by_own_tap(state: &GameState, land: ObjectId) -> bool {
         || crate::eternal_pauper_e8b_v1::depleted_by_tap(state, land)
 }
 
+/// Whether a payment made while something resolves uses its Treasures after
+/// everything else, because another payer in `plan` counts them (#1516). The
+/// payment was planned with the Treasures still there. Without them Tolarian
+/// Academy makes less mana, and Mox Opal can stop working. So this compares
+/// what each payer's tap gives with and without them: whether the chosen color
+/// is still there, the amount, and the mana that triggers add.
+///
+/// If a land is sacrificed in the same payment, the Treasures still come
+/// first: one that is a creature may need that land for its haste.
+#[cfg(feature = "eternal-fixtures")]
+pub(crate) fn treasures_go_last(
+    player: PlayerId,
+    state: &GameState,
+    plan: &PaymentPlan,
+    treasures: &[(ObjectId, ManaColor)],
+) -> bool {
+    let granted = |id: ObjectId| plan.granted_taps.contains(&id);
+    if treasures.is_empty()
+        || plan.taps.is_empty()
+        || plan
+            .taps
+            .iter()
+            .any(|&(land, _)| !granted(land) && sacrificed_by_own_tap(state, land))
+    {
+        return false;
+    }
+    let mut without = state.clone();
+    for &(treasure, _) in treasures {
+        without.objects.get_mut(treasure).zone = crate::state::Zone::Graveyard;
+        without.players[player.index()]
+            .battlefield
+            .retain(|&id| id != treasure);
+    }
+    let [before, after] = [state, &without].map(|state| (state, gather_sources(player, state)));
+    let made = |side: &(&GameState, Vec<ManaSource>), id: ObjectId, color: ManaColor| {
+        let (state, sources) = side;
+        let amount = sources
+            .iter()
+            .find(|source| source.id == id && source.choices.contains(&color))
+            .map(|source| {
+                if granted(id) {
+                    1
+                } else {
+                    source.yield_for(color)
+                }
+            });
+        let bonus = crate::eternal_pauper_e6b_v1::tap_bonus(state, id, !granted(id));
+        (amount, bonus)
+    };
+    plan.taps
+        .iter()
+        .any(|&(id, color)| made(&before, id, color) != made(&after, id, color))
+}
+
+/// Only the eternal catalog has payers that count Treasures.
+#[cfg(not(feature = "eternal-fixtures"))]
+pub(crate) fn treasures_go_last(
+    _player: PlayerId,
+    _state: &GameState,
+    _plan: &PaymentPlan,
+    _treasures: &[(ObjectId, ManaColor)],
+) -> bool {
+    false
+}
+
 /// Delve (702.65a): "For each generic mana in this spell's total cost, you
 /// may exile a card from your graveyard rather than pay that mana." Delve
 /// is not an alternative or additional cost -- it applies to `cost`'s total
