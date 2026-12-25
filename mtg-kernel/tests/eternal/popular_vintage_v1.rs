@@ -83,6 +83,13 @@ fn pool(state: &mut GameState, player: PlayerId, colored: &[ManaColor], colorles
     pool[ManaColor::C.pool_index()] += colorless;
 }
 
+/// Ashiok enters by the engine's own zone change, so she has her loyalty.
+fn put_ashiok(state: &mut GameState, player: PlayerId) {
+    let ashiok = put(state, player, "Ashiok, Dream Render", Zone::Hand);
+    event::propose_and_commit(state, ProposedEvent::zone_change(ashiok, Zone::Battlefield));
+    assert_eq!(mtg_kernel::planeswalker_v1::loyalty(state, ashiok), Some(5));
+}
+
 fn zone(state: &GameState, object: ObjectId) -> Zone {
     state.objects.get(object).zone
 }
@@ -531,6 +538,9 @@ fn popular_gifts_ungiven_does_nothing_without_a_legal_opponent() {
     // Hexproof that comes after the cast: the spell has no legal target left,
     // so the library is neither searched nor shuffled.
     cast(&mut state, gifts, &[Target::Player(P1)]);
+    // The cast is complete once its player has priority again.
+    next(&mut state);
+    assert_eq!(state.stack.len(), 1);
     put(&mut state, P1, "Leyline of Sanctity", Zone::Battlefield);
     let library = state.players[0].library.clone();
     settled(&mut state);
@@ -541,7 +551,7 @@ fn popular_gifts_ungiven_does_nothing_without_a_legal_opponent() {
 #[test]
 fn popular_gifts_ungiven_ashiok_stops_the_search() {
     let mut state = game(P0);
-    put(&mut state, P1, "Ashiok, Dream Render", Zone::Battlefield);
+    put_ashiok(&mut state, P1);
     let gifts = cast_gifts(&mut state, P0);
     settled(&mut state);
     assert_eq!(state.players[0].graveyard, vec![gifts]);
@@ -626,11 +636,16 @@ fn run_until(state: &mut GameState, stop: impl Fn(&GameState) -> bool) {
     panic!("did not reach the wanted state");
 }
 
-/// The next main phase of `player`, which begins another turn.
+/// The turn in progress. Both players' turns of a round have one number.
+fn turn(state: &GameState) -> (u32, PlayerId) {
+    (state.turn, state.active_player)
+}
+
+/// The main phase of `player`'s next turn.
 fn to_main_phase(state: &mut GameState, player: PlayerId) {
-    let turn = state.turn;
+    let start = turn(state);
     run_until(state, |state| {
-        state.turn != turn && state.active_player == player && state.step == Step::Main1
+        turn(state) != start && state.active_player == player && state.step == Step::Main1
     });
 }
 
@@ -654,6 +669,7 @@ fn pay_life(state: &mut GameState, necropotence: ObjectId, times: usize) -> Vec<
     exiled
 }
 
+/// Activates the ability. Its cost is paid when the player has priority again.
 fn activate(state: &mut GameState, source: ObjectId) {
     match next(state) {
         Decision::CastSpellOrPass {
@@ -663,6 +679,7 @@ fn activate(state: &mut GameState, source: ObjectId) {
         other => panic!("expected priority, got {other:?}"),
     }
     act(state, Action::ActivateAbility(source, 0));
+    assert!(matches!(next(state), Decision::CastSpellOrPass { .. }));
 }
 
 fn all_in(state: &GameState, cards: &[ObjectId], wanted: Zone) -> bool {
@@ -757,10 +774,10 @@ fn popular_necropotence_nineteen_life_in_a_row_never_needs_an_order() {
     assert_eq!(state.players[0].life, 1);
     let mut most = 0;
     let mut cleanup_priority = false;
-    let turn = state.turn;
+    let start = turn(&state);
     loop {
         let decision = next(&mut state);
-        if state.turn != turn {
+        if turn(&state) != start {
             break;
         }
         most = most.max(state.stack.len());
@@ -1157,7 +1174,7 @@ fn popular_transmute_artifact_without_an_artifact_or_without_a_find() {
         let mox = put(&mut state, P0, "Mox Sapphire", Zone::Battlefield);
         if ashiok {
             put(&mut state, P0, "Sol Ring", Zone::Library);
-            put(&mut state, P1, "Ashiok, Dream Render", Zone::Battlefield);
+            put_ashiok(&mut state, P1);
         }
         let library = state.players[0].library.len();
         let spell = put(&mut state, P0, "Transmute Artifact", Zone::Hand);
