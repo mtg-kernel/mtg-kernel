@@ -5061,12 +5061,14 @@ fn unattach_illegal_non_aura_attachments(state: &mut GameState) -> bool {
 
 /// 704.5m moves an unattached or illegally attached Aura to its owner's
 /// graveyard. Both directions of the attachment must name the same incarnation.
+/// A face-down permanent has no subtypes (708.2a), so it is no Aura, whatever
+/// is printed on the card (#1716).
 pub(crate) fn invalid_sba_aura(
     state: &GameState,
     id: ObjectId,
     aura: &crate::state::GameObject,
 ) -> bool {
-    if aura.zone != Zone::Battlefield {
+    if aura.zone != Zone::Battlefield || aura.v4.face_down_v1.is_some() {
         return false;
     }
     // Overencumbered enchants a player (eternal wave S1f).
