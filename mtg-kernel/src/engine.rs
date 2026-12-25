@@ -31953,6 +31953,11 @@ fn counter_stack_item_in_zone(
         // on the stack after the attempt, so callers finish the effect normally.
         return Ok(Some(item));
     }
+    // Necropotence's trigger stands for one trigger per card.
+    #[cfg(feature = "popular-202612-fixtures")]
+    if crate::popular_vintage_v1::counter_one_of_many(&mut state.stack[position]) {
+        return Ok(Some(item));
+    }
     let arahbo_counter_owner = crate::arahbo_v1::before_remove(state, &item)?;
     let garruk_counter_owner = crate::garruks_uprising_v1::before_remove(state, &item)?;
     let mut departure = if item.kind == StackItemKind::Spell {
@@ -34383,6 +34388,13 @@ fn advance_step(state: &mut GameState) {
     #[cfg(feature = "eternal-fixtures")]
     if next == Step::Draw
         && crate::eternal_premodern_p1b_v1::statics::skips_draw_step(state, state.active_player)
+    {
+        next = Step::Main1;
+    }
+    // Necropotence: "Skip your draw step."
+    #[cfg(feature = "popular-202612-fixtures")]
+    if next == Step::Draw
+        && crate::popular_vintage_v1::skips_draw_step(state, state.active_player)
     {
         next = Step::Main1;
     }

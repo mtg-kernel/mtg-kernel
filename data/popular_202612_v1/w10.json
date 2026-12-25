@@ -18,6 +18,24 @@
    "sideboard_only": false,
    "complexity": "complex",
    "mechanics": ["library_search", "reveal", "opponent_choice", "target_opponent"]
+  },
+  {
+   "name": "Necropotence",
+   "engine_capability": "full",
+   "mana_cost": "{B}{B}{B}",
+   "mana_value": 3,
+   "colors": ["B"],
+   "types": ["Enchantment"],
+   "subtypes": [],
+   "supertypes": [],
+   "power": null,
+   "toughness": null,
+   "is_land": false,
+   "produces_mana": [],
+   "decks": ["vintage-202612"],
+   "sideboard_only": false,
+   "complexity": "complex",
+   "mechanics": ["skip_draw_step", "discard_trigger", "pay_life", "face_down_exile", "delayed_trigger"]
   }
  ]
 }

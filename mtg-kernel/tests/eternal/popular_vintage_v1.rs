@@ -4,6 +4,7 @@
 
 use mtg_kernel::card_def::{card_id_by_name, CARD_DEFS};
 use mtg_kernel::engine::{self, Action, Decision};
+use mtg_kernel::event::{self, ProposedEvent};
 use mtg_kernel::ids::{ObjectId, PlayerId};
 use mtg_kernel::mana::ManaColor;
 use mtg_kernel::policy_surface_v5::PolicySurfaceV5;
@@ -595,4 +596,391 @@ fn popular_gifts_ungiven_feeds_yawgmoths_will() {
     );
     // Yawgmoth's Will exiles what would go back to the graveyard.
     assert_eq!(zone(&state, ritual), Zone::Exile);
+}
+
+// ---- Necropotence -------------------------------------------------------------------
+
+/// Plays on until `stop` holds. Nobody casts, attacks or blocks, triggers
+/// are ordered as they stand, and a discard takes the last cards of the hand.
+fn run_until(state: &mut GameState, stop: impl Fn(&GameState) -> bool) {
+    for _ in 0..2000 {
+        let decision = next(state);
+        if stop(state) {
+            return;
+        }
+        let action = match decision {
+            Decision::CastSpellOrPass { .. } => Action::Pass,
+            Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+            Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+            Decision::OrderTriggers { pending, .. } => {
+                Action::OrderTriggers((0..pending.len()).collect())
+            }
+            Decision::Discard { count, choices, .. } => {
+                Action::Discard(choices.into_iter().rev().take(count as usize).collect())
+            }
+            Decision::ChooseMadnessCast { .. } => Action::ChooseMadnessCast(false),
+            other => panic!("unexpected choice: {other:?}"),
+        };
+        act(state, action);
+    }
+    panic!("did not reach the wanted state");
+}
+
+/// The next main phase of `player`, which begins another turn.
+fn to_main_phase(state: &mut GameState, player: PlayerId) {
+    let turn = state.turn;
+    run_until(state, |state| {
+        state.turn != turn && state.active_player == player && state.step == Step::Main1
+    });
+}
+
+fn to_step(state: &mut GameState, step: Step) {
+    run_until(state, |state| state.step == step);
+}
+
+/// Pays `times` life one by one and lets each ability resolve.
+fn pay_life(state: &mut GameState, necropotence: ObjectId, times: usize) -> Vec<ObjectId> {
+    let mut exiled = Vec::new();
+    for _ in 0..times {
+        let player = state.objects.get(necropotence).controller;
+        let top = state.players[player.index()].library[0];
+        let life = state.players[player.index()].life;
+        activate(state, necropotence);
+        assert_eq!(state.players[player.index()].life, life - 1);
+        settled(state);
+        assert_eq!(zone(state, top), Zone::Exile);
+        exiled.push(top);
+    }
+    exiled
+}
+
+fn activate(state: &mut GameState, source: ObjectId) {
+    match next(state) {
+        Decision::CastSpellOrPass {
+            activatable_abilities,
+            ..
+        } => assert!(activatable_abilities.contains(&(source, 0))),
+        other => panic!("expected priority, got {other:?}"),
+    }
+    act(state, Action::ActivateAbility(source, 0));
+}
+
+fn all_in(state: &GameState, cards: &[ObjectId], wanted: Zone) -> bool {
+    cards.iter().all(|&card| zone(state, card) == wanted)
+}
+
+/// Necropotence's trigger on top of the stack.
+fn top_trigger(state: &GameState) -> Target {
+    let item = state.stack.last().expect("a trigger on the stack");
+    assert_eq!(
+        item.kind,
+        mtg_kernel::state::StackItemKind::TriggeredAbility
+    );
+    Target::StackItem(item.v4.stack_item_id)
+}
+
+/// A complete ordinary use: Dark Ritual, Necropotence, ten life, ten cards
+/// at the end step, three of them discarded into exile, no draw step.
+#[test]
+fn popular_necropotence_pays_ten_life_for_ten_cards_at_the_end_step() {
+    for player in SEATS {
+        let mut state = game(player);
+        let ritual = put(&mut state, player, "Dark Ritual", Zone::Hand);
+        let necropotence = put(&mut state, player, "Necropotence", Zone::Hand);
+        pool(&mut state, player, &[ManaColor::B], 0);
+        cast(&mut state, ritual, &[]);
+        settled(&mut state);
+        cast(&mut state, necropotence, &[]);
+        settled(&mut state);
+        assert_eq!(zone(&state, necropotence), Zone::Battlefield);
+
+        let exiled = pay_life(&mut state, necropotence, 10);
+        assert_eq!(state.players[player.index()].life, 10);
+        assert!(state.players[player.index()].hand.is_empty());
+
+        // One trigger for all ten cards.
+        to_step(&mut state, Step::End);
+        assert_eq!(state.stack.len(), 1);
+        let mut state = restored(&state);
+        settled(&mut state);
+        assert_eq!(
+            sorted(state.players[player.index()].hand.clone()),
+            sorted(exiled.clone())
+        );
+
+        // Discarding to seven exiles the three cards, and the game goes on.
+        to_main_phase(&mut state, player.opponent());
+        let seat = &state.players[player.index()];
+        assert_eq!((seat.hand.len(), seat.graveyard.clone()), (7, vec![ritual]));
+        let gone = exiled
+            .iter()
+            .filter(|&&card| zone(&state, card) == Zone::Exile)
+            .collect::<Vec<_>>();
+        assert_eq!(gone.len(), 3);
+        // What was discarded was seen by everyone, so it is face up.
+        for &&card in &gone {
+            assert!(state.objects.get(card).v4.face_down_v1.is_none());
+        }
+
+        // The next own turn has no draw step; the opponent drew as usual.
+        assert_eq!(state.players[player.opponent().index()].hand.len(), 1);
+        to_main_phase(&mut state, player);
+        assert_eq!(state.players[player.index()].hand.len(), 7);
+        assert_eq!(state.players[player.index()].library.len(), 10);
+    }
+}
+
+#[test]
+fn popular_necropotence_without_it_the_draw_step_is_back() {
+    let mut state = game(P0);
+    let necropotence = put(&mut state, P0, "Necropotence", Zone::Battlefield);
+    to_main_phase(&mut state, P1);
+    to_main_phase(&mut state, P0);
+    assert_eq!(state.players[0].hand.len(), 0);
+    assert_eq!(state.players[1].hand.len(), 1);
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(necropotence, Zone::Graveyard),
+    );
+    to_main_phase(&mut state, P1);
+    to_main_phase(&mut state, P0);
+    assert_eq!(state.players[0].hand.len(), 1);
+}
+
+/// Nineteen life in a row, nineteen cards at once, twelve discarded at once:
+/// never more than one trigger, so nothing has to be ordered.
+#[test]
+fn popular_necropotence_nineteen_life_in_a_row_never_needs_an_order() {
+    let mut state = game(P0);
+    let necropotence = put(&mut state, P0, "Necropotence", Zone::Battlefield);
+    let exiled = pay_life(&mut state, necropotence, 19);
+    assert_eq!(state.players[0].life, 1);
+    let mut most = 0;
+    let mut cleanup_priority = false;
+    let turn = state.turn;
+    loop {
+        let decision = next(&mut state);
+        if state.turn != turn {
+            break;
+        }
+        most = most.max(state.stack.len());
+        let action = match decision {
+            Decision::CastSpellOrPass { .. } => {
+                cleanup_priority |= state.step == Step::Cleanup;
+                Action::Pass
+            }
+            Decision::Discard { count, choices, .. } => {
+                assert_eq!((count, choices.len()), (12, 19));
+                Action::Discard(choices[..12].to_vec())
+            }
+            other => panic!("unexpected choice: {other:?}"),
+        };
+        act(&mut state, action);
+    }
+    assert_eq!(most, 1);
+    // The discard trigger gives both players priority in the cleanup step.
+    assert!(cleanup_priority);
+    assert!(all_in(&state, &exiled[..12], Zone::Exile));
+    assert!(all_in(&state, &exiled[12..], Zone::Hand));
+    assert!(state.players[0].graveyard.is_empty());
+}
+
+#[test]
+fn popular_necropotence_waits_for_its_players_own_next_end_step() {
+    let mut state = game(P0);
+    let necropotence = put(&mut state, P0, "Necropotence", Zone::Battlefield);
+    // Paid during the own end step: the step has begun, so the card waits
+    // through the opponent's turn for the next own one.
+    to_step(&mut state, Step::End);
+    let late = pay_life(&mut state, necropotence, 1);
+    to_main_phase(&mut state, P1);
+    assert!(all_in(&state, &late, Zone::Exile));
+    // Paid during the opponent's turn: the opponent's end step returns nothing.
+    act(&mut state, Action::Pass);
+    let during = pay_life(&mut state, necropotence, 1);
+    to_main_phase(&mut state, P0);
+    assert!(all_in(&state, &late, Zone::Exile));
+    assert!(all_in(&state, &during, Zone::Exile));
+    let early = pay_life(&mut state, necropotence, 1);
+    to_main_phase(&mut state, P1);
+    for cards in [&late, &during, &early] {
+        assert!(all_in(&state, cards, Zone::Hand));
+    }
+}
+
+#[test]
+fn popular_necropotence_returns_the_cards_after_it_left() {
+    let mut state = game(P0);
+    let necropotence = put(&mut state, P0, "Necropotence", Zone::Battlefield);
+    let exiled = pay_life(&mut state, necropotence, 3);
+    // The ability on the stack also works without its source.
+    let top = state.players[0].library[0];
+    activate(&mut state, necropotence);
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(necropotence, Zone::Graveyard),
+    );
+    settled(&mut state);
+    assert_eq!(zone(&state, top), Zone::Exile);
+    // A card that left exile in the meantime doesn't return.
+    event::propose_and_commit(
+        &mut state,
+        ProposedEvent::zone_change(exiled[2], Zone::Graveyard),
+    );
+    to_main_phase(&mut state, P1);
+    assert!(all_in(&state, &[exiled[0], exiled[1], top], Zone::Hand));
+    assert_eq!(zone(&state, exiled[2]), Zone::Graveyard);
+}
+
+/// An empty library exiles nothing. The life is paid nevertheless.
+#[test]
+fn popular_necropotence_with_an_empty_library() {
+    let mut state = game(P0);
+    set_library(&mut state, P0, &[]);
+    let necropotence = put(&mut state, P0, "Necropotence", Zone::Battlefield);
+    activate(&mut state, necropotence);
+    settled(&mut state);
+    assert_eq!(state.players[0].life, 19);
+    assert!(state.exile.is_empty());
+    to_step(&mut state, Step::End);
+    assert!(state.stack.is_empty());
+}
+
+/// Two games that differ only in the card on top look the same to both
+/// players while it lies face down, and to the opponent for good.
+#[test]
+fn popular_necropotence_nobody_sees_the_face_down_card() {
+    let build = |top: &str| {
+        let mut state = game(P0);
+        let necropotence = put(&mut state, P0, "Necropotence", Zone::Battlefield);
+        put(&mut state, P0, top, Zone::Library);
+        let card = pay_life(&mut state, necropotence, 1)[0];
+        (state, card)
+    };
+    let (mut lotus, card) = build("Black Lotus");
+    let (mut island, _) = build("Island");
+    let face = lotus.objects.get(card).v4.face_down_v1.unwrap();
+    assert_eq!(face.lookers, 0);
+    for viewer in SEATS {
+        assert_eq!(view(&lotus, viewer), view(&island, viewer), "{viewer:?}");
+        let harness = |state: &GameState| {
+            let surface = mtg_kernel::surface_v2::HarnessSurfaceV2::new();
+            let seen = mtg_kernel::rl::observe_v2(state, &surface, viewer, 0).unwrap();
+            assert!(seen.known_face_down_cards.is_empty());
+            serde_json::to_value(seen).unwrap()
+        };
+        assert_eq!(harness(&lotus), harness(&island), "{viewer:?}");
+    }
+
+    for state in [&mut lotus, &mut island] {
+        to_step(state, Step::End);
+        settled(state);
+        assert_eq!(zone(state, card), Zone::Hand);
+    }
+    assert_eq!(view(&lotus, P1), view(&island, P1));
+    assert_ne!(view(&lotus, P0), view(&island, P0));
+}
+
+#[test]
+fn popular_necropotence_exiles_cycled_and_discarded_cards() {
+    let mut state = game(P0);
+    let necropotence = put(&mut state, P0, "Necropotence", Zone::Battlefield);
+    // Cycling is a discard. Only the controller's own discards count.
+    let wraith = put(&mut state, P0, "Street Wraith", Zone::Hand);
+    act(&mut state, Action::ActivateAbility(wraith, 0));
+    settled(&mut state);
+    assert_eq!(zone(&state, wraith), Zone::Exile);
+    assert_eq!(state.players[0].hand.len(), 1);
+
+    let mut other = game(P1);
+    put(&mut other, P0, "Necropotence", Zone::Battlefield);
+    let theirs = put(&mut other, P1, "Street Wraith", Zone::Hand);
+    act(&mut other, Action::ActivateAbility(theirs, 0));
+    settled(&mut other);
+    assert_eq!(zone(&other, theirs), Zone::Graveyard);
+
+    // A discarded card that left the graveyard before the trigger resolves
+    // stays where it is.
+    let second = put(&mut state, P0, "Street Wraith", Zone::Hand);
+    act(&mut state, Action::ActivateAbility(second, 0));
+    assert!(matches!(next(&mut state), Decision::CastSpellOrPass { .. }));
+    top_trigger(&state);
+    event::propose_and_commit(&mut state, ProposedEvent::zone_change(second, Zone::Hand));
+    settled(&mut state);
+    assert_eq!(zone(&state, second), Zone::Hand);
+    assert_eq!(zone(&state, necropotence), Zone::Battlefield);
+}
+
+/// Leyline of the Void exiles the card on its way, and a card with madness
+/// goes to exile first. Neither was put into the graveyard by the discard.
+#[test]
+fn popular_necropotence_leyline_and_madness_leave_nothing_to_exile() {
+    let mut state = game(P0);
+    put(&mut state, P0, "Necropotence", Zone::Battlefield);
+    put(&mut state, P1, "Leyline of the Void", Zone::Battlefield);
+    let wraith = put(&mut state, P0, "Street Wraith", Zone::Hand);
+    act(&mut state, Action::ActivateAbility(wraith, 0));
+    settled(&mut state);
+    assert_eq!(zone(&state, wraith), Zone::Exile);
+
+    let mut state = game(P0);
+    put(&mut state, P0, "Necropotence", Zone::Battlefield);
+    for _ in 0..7 {
+        put(&mut state, P0, "Plains", Zone::Hand);
+    }
+    let temper = put(&mut state, P0, "Fiery Temper", Zone::Hand);
+    to_main_phase(&mut state, P1);
+    assert_eq!(state.players[0].hand.len(), 7);
+    assert_eq!(zone(&state, temper), Zone::Graveyard, "madness declined");
+}
+
+/// In the rules every card has a trigger of its own, so countering one
+/// strands one card. A replicated Consign to Memory strands one for each
+/// copy.
+#[test]
+fn popular_necropotence_a_countered_trigger_strands_one_card() {
+    // (cards exiled, times replicated, cards that return)
+    for (paid, replicated, returned) in [(5_usize, 0_u16, 4_usize), (5, 1, 3), (1, 0, 0), (1, 1, 0)]
+    {
+        let mut state = game(P0);
+        let necropotence = put(&mut state, P0, "Necropotence", Zone::Battlefield);
+        let consign = put(&mut state, P1, "Consign to Memory", Zone::Hand);
+        let exiled = pay_life(&mut state, necropotence, paid);
+        to_step(&mut state, Step::End);
+        let trigger = top_trigger(&state);
+        act(&mut state, Action::Pass);
+        pool(&mut state, P1, &[ManaColor::U], replicated as u8);
+        cast(&mut state, consign, &[trigger]);
+        while let Some(decision) = settle(&mut state) {
+            let action = match decision {
+                Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(replicated),
+                Decision::ChooseEffectBoolean { .. } => Action::ChooseEffectBoolean(false),
+                Decision::ChooseEffectTargets {
+                    can_finish: true, ..
+                }
+                | Decision::ChooseTargets {
+                    can_finish: true, ..
+                } => Action::FinishEffectSelection,
+                Decision::ChooseEffectTargets { legal_targets, .. } => {
+                    Action::ChooseEffectTarget(legal_targets[0])
+                }
+                Decision::ChooseTargets { legal_targets, .. } => {
+                    Action::ChooseTarget(legal_targets[0])
+                }
+                other => panic!("{other:?}"),
+            };
+            act(&mut state, action);
+        }
+        let label = format!("{paid} cards, replicated {replicated} times");
+        assert_eq!(state.players[0].hand.len(), returned, "{label}");
+        let stranded = exiled
+            .iter()
+            .filter(|&&card| zone(&state, card) == Zone::Exile)
+            .count();
+        assert_eq!(stranded, paid - returned, "{label}");
+        // A stranded card stays there: its trigger is gone.
+        to_main_phase(&mut state, P0);
+        to_step(&mut state, Step::End);
+        assert!(state.stack.is_empty(), "{label}");
+    }
 }
