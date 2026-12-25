@@ -10,6 +10,7 @@
 #![cfg_attr(not(feature = "eternal-fixtures"), allow(dead_code))]
 
 use crate::card_def::{CardType, Keywords, Subtype, TargetSpec, CARD_DEFS};
+use crate::copy_entry_v1::CopiableValuesV1;
 use crate::effect::{
     EffectContinuation, EffectFrame, EffectObjectBinding, EffectOp, ExecCtx, ImpulseDuration,
     PlayerRef, TargetRef,
@@ -69,6 +70,10 @@ pub struct C7aStateV1 {
     /// consumed before entry observers. Only Fanatic also stages lifelink.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_metamorph_copy: Option<(ObjectLinkV4, u16)>,
+    /// What `pending_metamorph_copy` copies, if that is more than the front face
+    /// of its card. Set and taken within one entry, so no save has it.
+    #[serde(skip)]
+    pub(crate) pending_metamorph_values: Option<CopiableValuesV1>,
     /// Malcolm's chorus counters, keyed by battlefield incarnation (kept for
     /// LKI if Malcolm leaves before its combat-damage trigger resolves).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -718,8 +723,12 @@ pub(crate) fn apply_pending_metamorph_entry_copy(state: &mut GameState, object: 
     let Some(copied_def) = copied_def else {
         return false;
     };
-    crate::eternal_vintage_v1::apply_metamorph_entry_copy(state, object, copied_def);
-    CARD_DEFS[copied_def as usize].enters_battlefield_tapped
+    let values = c7a_state(state)
+        .pending_metamorph_values
+        .take()
+        .unwrap_or_else(|| CopiableValuesV1::plain(copied_def));
+    crate::eternal_vintage_v1::apply_metamorph_entry_copy(state, object, &values);
+    values.enter_tapped()
 }
 
 /// Applies Metamorphosis Fanatic's entry-time lifelink counter during
@@ -1006,13 +1015,15 @@ fn fanatic_return(
     state: &mut GameState,
     controller: PlayerId,
     card: ObjectId,
-    copied_def: Option<u16>,
+    copied: Option<CopiableValuesV1>,
 ) -> ChargeV1 {
     let gy_link = live_link(state, card);
     {
         let c7a = c7a_state(state);
         c7a.pending_lifelink_entry = Some(gy_link);
-        c7a.pending_metamorph_copy = copied_def.map(|def| (gy_link, def));
+        c7a.pending_metamorph_copy = copied.as_ref().map(|values| (gy_link, values.card_def));
+        c7a.pending_metamorph_values =
+            copied.filter(|values| *values != CopiableValuesV1::plain(values.card_def));
     }
     event::try_propose_and_commit(
         state,
@@ -1021,21 +1032,21 @@ fn fanatic_return(
     if let Some(eternal) = state.eternal_v1.as_mut() {
         eternal.c7a.pending_lifelink_entry = None;
         eternal.c7a.pending_metamorph_copy = None;
+        eternal.c7a.pending_metamorph_values = None;
     }
     Ok(())
 }
 
-/// The definition that Metamorph copies. A face-down permanent gives the form
-/// without a name, as it does to a Metamorph that is cast.
-fn metamorph_copied_def(
+/// What Metamorph copies. A face-down permanent gives the form without a name, as
+/// it does to a Metamorph that is cast.
+fn metamorph_copied(
     state: &GameState,
     chosen: ObjectId,
-) -> Result<u16, crate::engine::UnsupportedMechanic> {
-    let live = state.objects.get(chosen);
-    if live.v4.face_down_v1.is_some() {
-        return crate::eternal_vintage_v1::anonymous_metamorph_def();
+) -> Result<CopiableValuesV1, crate::engine::UnsupportedMechanic> {
+    match crate::eternal_vintage_v1::metamorph_copied_values(state, chosen) {
+        Some(values) => Ok(values),
+        None => crate::eternal_vintage_v1::anonymous_metamorph_def().map(CopiableValuesV1::plain),
     }
-    Ok(live.card_def)
 }
 
 /// Whether the card that Fanatic returns goes somewhere else instead.
@@ -1447,12 +1458,12 @@ pub(crate) fn try_finish_selection(
             ) {
                 return Ok(false);
             }
-            let copied_def = bindings
+            let copied = bindings
                 .first()
-                .map(|chosen| metamorph_copied_def(state, chosen.object))
+                .map(|chosen| metamorph_copied(state, chosen.object))
                 .transpose();
-            let copied_def = match copied_def {
-                Ok(def) => def,
+            let copied = match copied {
+                Ok(values) => values,
                 // Containment Priest exiles Metamorph: it copies nothing.
                 Err(_) if fanatic_entry_is_replaced(state, player, card.object) => None,
                 Err(mechanic) => {
@@ -1460,15 +1471,7 @@ pub(crate) fn try_finish_selection(
                     return Ok(false);
                 }
             };
-            #[cfg(feature = "popular-202612-fixtures")]
-            let grant = bindings
-                .first()
-                .map(|chosen| crate::copy_entry_v1::creature_grant(state, chosen.object));
-            fanatic_return(state, player, card.object, copied_def)?;
-            #[cfg(feature = "popular-202612-fixtures")]
-            if let Some(grant) = grant {
-                grant.install_on_copy(state, card.object);
-            }
+            fanatic_return(state, player, card.object, copied)?;
             Ok(false)
         }
         C7aChoiceV1::IntiAttackDiscardV1 => {
