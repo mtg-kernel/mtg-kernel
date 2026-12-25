@@ -1132,6 +1132,40 @@ fn player_target_v1(seat: PlayerId) -> impl Fn(&ActionSemanticV1) -> bool {
     }
 }
 
+/// The network gets an input at the live decision of `player`, and the same one
+/// after the game was saved and loaded.
+#[track_caller]
+fn assert_reads_v1(run: &RunV1, player: PlayerId) {
+    let acting = player_of_v1(decision_v1(&run.session).acting_player);
+    assert_eq!(acting, player, "{}", run.text());
+    let digest = |game: &FastActorSessionV1| {
+        let (tensor, pairs) =
+            encode_v1(game).unwrap_or_else(|refusal| panic!("{refusal:?}\n{}", run.text()));
+        tensor_digest_v1(&tensor, &pairs)
+    };
+    let saved = serde_json::to_vec(run.state()).unwrap();
+    let state = serde_json::from_slice(&saved).unwrap();
+    let loaded = imported_session_v1(&run.session, state, &[]);
+    assert_eq!(digest(&loaded), digest(&run.session), "{}", run.text());
+}
+
+/// Passes until `player` has priority. Something still waits on the stack.
+#[track_caller]
+fn pass_to_v1(run: &mut RunV1, player: PlayerId) {
+    run.pass_until("this player's priority", |menu| {
+        menu.iter().any(
+            |row| matches!(row, ActionSemanticV1::Pass { actor } if player_of_v1(*actor) == player),
+        )
+    });
+    assert!(!run.state().stack.is_empty(), "{}", run.text());
+}
+
+/// Gives `player` a real response, so that their priority isn't skipped.
+fn hold_a_response_v1(state: &mut GameState, player: PlayerId) {
+    put(state, player, "Lightning Bolt", Zone::Hand);
+    add_mana_v1(state, player, &[(ManaColor::R, 1)]);
+}
+
 /// A target row naming a stack item whose source is `card`.
 fn stack_target_v1(card: ObjectId) -> impl Fn(&ActionSemanticV1) -> bool {
     move |row| {
@@ -8569,6 +8603,9 @@ mod cr;
 
 #[path = "flat_v9_hand_knowledge_tests.rs"]
 mod hand_knowledge;
+
+#[path = "flat_v9_land_payment_tests.rs"]
+mod land_payments;
 
 #[path = "flat_v9_storm_history_tests.rs"]
 mod storm_history;
