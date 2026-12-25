@@ -3,6 +3,9 @@
 #![cfg(feature = "eternal-fixtures")]
 #![allow(dead_code, unused_imports)]
 
+#[path = "eternal_cube_c8b_v1/metamorph_copy.rs"]
+mod metamorph_copy;
+
 use crate::eternal_catalog_v1::{play_observed, Policy};
 use mtg_kernel::card_def::{
     card_id_by_name, mana_color_mask, mana_colors_mask, CardCapability, CardDef, CardType,
