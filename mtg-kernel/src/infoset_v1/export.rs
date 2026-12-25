@@ -1945,6 +1945,24 @@ fn fixed_damage_links_v1(export: &RecordExportV1<'_>, links: &mut RecordLinksV1)
     }
 }
 
+/// A waiting ability can read the power that its source had last. The history
+/// row of that power names the source, and so does the ability.
+fn last_power_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
+    use crate::event::CommittedEvent as E;
+    let kinds = [crate::event_history_v1::EventKindV1::PowerBeforeLeavingBattlefield];
+    let mut links = Vec::new();
+    for source in waiting_rows_v1(state).filter_map(|row| row.v4.ability_source_contract) {
+        for (at, event) in state.engine.event_history.of_kinds_v2(&kinds) {
+            if matches!(event, E::PowerBeforeLeavingBattlefield { object, zone_change_count, .. }
+                if *object == source.source && *zone_change_count == source.zone_change_count)
+            {
+                links.push((at, source.source));
+            }
+        }
+    }
+    links
+}
+
 pub(crate) const R2_LIMITED_CATALOG_DETAIL: &str =
     "Limited history has no viewer-safe infoset projection";
 
@@ -2919,6 +2937,7 @@ fn export_versioned(
         minsc_links_v1(&export, &mut records)?;
         records.waiting.extend(standstill_links_v1(state));
         fixed_damage_links_v1(&export, &mut records);
+        records.waiting.extend(last_power_links_v1(state));
         continuation.append(&mut records.followed);
     }
     let linkable = |r: &RefV1| -> bool {
