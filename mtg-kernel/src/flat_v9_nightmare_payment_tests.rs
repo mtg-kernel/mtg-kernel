@@ -471,7 +471,10 @@ fn flat_v9_nightmare_same_response_transport_requires_distinct_payment_graphs() 
             assert_eq!(legacy.game_state().stack, named.game_state().stack);
             let (linked, old) = board.checkpoint(legacy, actor, false);
             let (by_name, new) = board.checkpoint(named, actor, true);
-            assert_eq!(old["observation"], new["observation"]);
+            assert_eq!(
+                without_hand_rule_v1(&old["observation"], false),
+                without_hand_rule_v1(&new["observation"], true)
+            );
             assert_eq!(old["legal_actions"], new["legal_actions"]);
             if actor == owner {
                 assert_same(&linked, &by_name);
@@ -499,12 +502,12 @@ fn flat_v9_hand_pairs_for_python() {
     let mut pairs = Vec::new();
     let mut record = |kind: &str, actor: PlayerId, cases: [serde_json::Value; 2]| {
         let [original, named] = &cases;
-        for field in ["observation", "legal_actions"] {
-            assert_eq!(
-                serde_json::to_vec(&original[field]).unwrap(),
-                serde_json::to_vec(&named[field]).unwrap()
-            );
-        }
+        // The inputs differ only by the key that names the rule by name.
+        let inputs = [(original, false), (named, true)].map(|(case, by_name)| {
+            let observation = without_hand_rule_v1(&case["observation"], by_name);
+            serde_json::to_vec(&[&observation, &case["legal_actions"]]).unwrap()
+        });
+        assert_eq!(inputs[0], inputs[1]);
         assert_eq!(original["tensor"] == named["tensor"], kind == "owner");
         pairs.push(serde_json::json!({
             "kind": kind, "actor": actor.index(), "original": original, "by_name": named,

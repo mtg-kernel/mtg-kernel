@@ -55,6 +55,23 @@ FAMILY_P = ("p-attack-target", "p-damage-range", "p-force-of-will-pitch", "p-lon
 # B21's departed hidden-source target session (round 3), exported with its
 # transformations.
 B21_SESSIONS = ("s-departed-hidden-target",)
+# Issue 1400 (flat_v9_hand_rule_tests.rs): each session above again in a game
+# that keeps hands by name, moments with a card from the opponent's hand under
+# both rules, and the order of the known hand cards.
+HAND_MOMENTS = ("ninjutsu-seen", "ninjutsu-unseen", "ninjutsu-twice", "channel", "channel-choice",
+                "channel-target-menu", "channel-targeted", "ward-mana", "ward-life", "landcycling",
+                "force-of-will-seen", "force-of-will-unseen", "revealed-cost-seen", "revealed-cost-unseen")
+HAND_RULE_SESSIONS = (
+    *(f"{name}-by-name" for name in FAMILY_P + B21_SESSIONS),
+    *(f"p-hand-{moment}{rule}" for moment in HAND_MOMENTS for rule in ("", "-by-name")),
+    "p-hand-order-by-name",
+)
+# Of these, the sessions by name whose graph differs from the one of a game
+# that keeps the same hands card by card.
+HAND_RULE_CHANGES = ("p-hand-ninjutsu-seen-by-name", "p-hand-ninjutsu-unseen-by-name",
+                     "p-hand-ninjutsu-twice-by-name", "p-hand-channel-choice-by-name",
+                     "p-hand-revealed-cost-seen-by-name", "p-hand-revealed-cost-unseen-by-name",
+                     "p-hand-order-by-name")
 # The runs in coverage_cases_v1 and cr_runs_v1, with the scenario named
 # before its seat suffix. Each must export original decisions for both seats.
 RUN_FAMILIES = {
@@ -304,7 +321,8 @@ class ActionCoverageParityTests(unittest.TestCase):
         sessions = {label for label in encoded if "/" not in label}
         visits = {label.split("/", 1)[0] for label in labels if label.count("/") == 2}
         expected = set()
-        families = [("P sessions", FAMILY_P, sessions), ("B21 sessions", B21_SESSIONS, sessions)]
+        families = [("P sessions", FAMILY_P, sessions), ("B21 sessions", B21_SESSIONS, sessions),
+                    ("hand rule", HAND_RULE_SESSIONS, sessions)]
         families.extend((family, names, visits) for family, names in RUN_FAMILIES.items())
         for family, names, exported in families:
             wanted = {f"{name}-{seat}" for name in names for seat in SEATS}
@@ -334,6 +352,35 @@ class ActionCoverageParityTests(unittest.TestCase):
         self.assertEqual(failures, [])
         if not self.recorded:
             self.assertCountEqual(base_differences, BASE_DIFFERENCES.keys())
+
+    def test_the_export_names_the_hand_rule_of_a_game_by_name(self):
+        """Issue 1400: ``hand_rule`` is there exactly in a game by name.
+        Without it the reference gives the graph of a game that keeps hands
+        card by card, another one exactly in the sessions listed above. An
+        unknown rule refuses."""
+        self.fixture_only()
+
+        def under(case: dict, rule: str | None) -> str:
+            observation = copy.deepcopy(case["observation"])
+            extension = observation["extensions"]["flat_v9"]
+            del extension["hand_rule"]
+            if rule is not None:
+                extension["hand_rule"] = rule
+            return outcome({**case, "observation": observation})
+
+        changes = []
+        for case in self.fixture["encoded"] + self.fixture["refused"] + self.fixture["frozen_reference"]:
+            if case["observation"] is None:
+                continue
+            session = case["label"].split("/", 1)[0].rsplit("-", 1)[0]
+            by_name = session in HAND_RULE_SESSIONS and session.endswith("-by-name")
+            rule = case["observation"]["extensions"]["flat_v9"].get("hand_rule")
+            self.assertEqual(rule, v12.HAND_RULE_BY_NAME if by_name else None, case["label"])
+            if by_name and "/" not in case["label"]:
+                self.assertTrue(under(case, "hand_knowledge_by_name_v3").startswith("refuses: "), case["label"])
+                if under(case, None) != "matches":
+                    changes.append(case["label"])
+        self.assertCountEqual(changes, [f"{session}-{seat}" for session in HAND_RULE_CHANGES for seat in SEATS])
 
     def marked_cases(self) -> list[dict]:
         return [case for case in self.fixture["encoded"]

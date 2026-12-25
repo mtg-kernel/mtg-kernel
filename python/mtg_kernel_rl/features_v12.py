@@ -119,6 +119,10 @@ STATE_COLUMNS = (
 )
 assert len(OBJECT_COLUMNS) == OBJECT_EXTRA_DIM and len(STATE_COLUMNS) == STATE_EXTRA_DIM
 
+# ``extensions.flat_v9.hand_rule`` of a game that keeps hands by name (issue
+# 1400). A game that keeps them card by card has no such key.
+HAND_RULE_BY_NAME = "hand_knowledge_by_name_v2"
+
 EncodedDecision = predecessor.EncodedDecision
 
 
@@ -341,11 +345,13 @@ def split_extension(observation: dict[str, Any]) -> tuple[dict[str, Any], dict[s
     extension = extensions.get("flat_v9")
     required = {"cards", "creatures_attacked_this_turn", "history"}
     optional = {"granted_abilities_v1", "ward_life_payments", "interposed_effect_choice",
-                "departed_hideaway_links", "copy_entry_choice"}
+                "departed_hideaway_links", "copy_entry_choice", "hand_rule"}
     if (not isinstance(extension, dict) or not required <= set(extension)
             or set(extension) - required - optional):
         raise FeatureSchemaError("FlatV9 requires extensions.flat_v9 with cards, creatures_attacked_this_turn "
                                  "and history")
+    if "hand_rule" in extension and extension["hand_rule"] != HAND_RULE_BY_NAME:
+        raise FeatureSchemaError(f"flat_v9.hand_rule is {HAND_RULE_BY_NAME!r} or absent")
     _validate_history(extension["history"])
     if "ward_life_payments" in extension:
         _validate_ward_life_payments(extension["ward_life_payments"])
@@ -1164,6 +1170,123 @@ class _InheritedTargetRegistry(frozen_v4._NodeRegistry):
 _objects_with_inherited_target = FunctionType(
     frozen_v4._objects.__code__, {**frozen_v4._objects.__globals__, "_NodeRegistry": _InheritedTargetRegistry},
 )
+
+
+# -- Hands kept by name (issue 1400) -------------------------------------------------
+#
+# Such a game knows that the opponent holds a card of some name, never which
+# copy. An ability that was used from the opponent's hand, or a paid cost that is
+# in that hand, must not point at a known hand card either. So Rust gives each
+# such place a row of its own (``flat_policy_v2.rs``, ``is_unlinked_hand_source``):
+# every nonspell stack entry, the source of the effect in progress, and every
+# paid cost. No other reference finds these rows. Their features, groups and
+# order numbers are those of the frozen detached rows, and the edges keep their
+# roles and order.
+
+
+class _ShownHandCard(dict):
+    """A reference to a card from the opponent's hand, with the place that shows
+    it: a stack entry, the effect in progress, or one paid cost."""
+
+    def __init__(self, ref: dict[str, Any], *place: Any) -> None:
+        super().__init__(ref)
+        self.place = place
+
+
+class _ByNameRegistry(_InheritedTargetRegistry):
+    """One row for each place, found again by its place alone."""
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        self._node_by_place: dict[tuple[Any, ...], int] = {}
+
+    def _own_row(self, ref: _ShownHandCard, group: str, source_kind: str, order: int) -> int:
+        row, token = frozen_v4._card_public_features(
+            frozen_v4._blank_public_from_ref(ref, source_kind), self.actor, order, source_kind, self.current_turn)
+        node = len(self.rows)
+        self.rows.append(row)
+        self.tokens.append(token)
+        self.groups.append(frozen_v4._group_id(group))
+        self.node_ids.append(node)
+        self._node_by_place[ref.place] = node
+        return node
+
+    def add_historical_ref_node(self, ref: dict[str, Any], order: int) -> int:
+        if isinstance(ref, _ShownHandCard):
+            return self._own_row(ref, "paid_cost", "paid_cost", order)
+        return super().add_historical_ref_node(ref, order)
+
+    def add_historical_source_v7(self, ref: dict[str, Any], order: int) -> int:
+        if isinstance(ref, _ShownHandCard):
+            return self._own_row(ref, "pending_context", "pending", order)
+        return super().add_historical_source_v7(ref, order)
+
+    def resolve(self, ref: dict[str, Any]) -> int:
+        if isinstance(ref, _ShownHandCard):
+            if ref.place not in self._node_by_place:
+                raise FeatureSchemaError("source lacks its exact declared historical context")
+            return self._node_by_place[ref.place]
+        return super().resolve(ref)
+
+    def resolve_historical_source_v7(self, ref: dict[str, Any]) -> int:
+        return self.resolve(ref) if isinstance(ref, _ShownHandCard) else super().resolve_historical_source_v7(ref)
+
+
+_objects_by_name = FunctionType(
+    frozen_v4._objects.__code__, {**frozen_v4._objects.__globals__, "_NodeRegistry": _ByNameRegistry},
+)
+
+
+def _with_hands_by_name(base: dict[str, Any]) -> dict[str, Any]:
+    """A copy of ``base`` in which every place with a row of its own holds a
+    :class:`_ShownHandCard`. The known hands stand in Rust's order
+    (``canonical_known_hand_cards``), which the frozen reference doesn't use."""
+    actor = base["acting_player"]
+
+    def shown(ref: dict[str, Any] | None, *place: Any) -> dict[str, Any] | None:
+        hidden = ref is not None and ref["zone"] == "Hand" and ref["owner"] != actor
+        return _ShownHandCard(ref, *place) if hidden else ref
+
+    def context(record: dict[str, Any]) -> dict[str, Any]:
+        at = record["context"]
+        if at["kind"] == "pending_trigger":  # Its row is its own under both rules.
+            return record
+        return {**record, "source": shown(record["source"], at["kind"], at.get("stack_index"))}
+
+    def known(card: dict[str, Any]) -> tuple[Any, ...]:
+        stable = card["stable"]
+        return str(stable["card_db_id"]), stable["controller"] == actor, stable["owner"] == actor, stable["zone"]
+
+    projection = base["projection"]
+    engine = projection["engine_context"]
+    if engine["pending_effect"] is not None:
+        effect = engine["pending_effect"]
+        engine = {**engine, "pending_effect": {**effect, "source": shown(effect["source"], "pending_effect", None)}}
+    stack = [{**item,
+              "source": item["source"] if item["stack_item_kind"] == "spell" else shown(item["source"], "stack", index),
+              "paid_cost_refs": [shown(ref, "paid_cost", index, position)
+                                 for position, ref in enumerate(item["paid_cost_refs"])]}
+             for index, item in enumerate(projection["stack"])]
+    extensions = base["extensions"]
+    return {**base,
+            "known_hand_cards": [sorted(cards, key=known) for cards in base["known_hand_cards"]],
+            "projection": {**projection, "stack": stack, "engine_context": engine},
+            "extensions": {**extensions,
+                           "historical_public_sources": [context(record) for record
+                                                         in extensions["historical_public_sources"]]}}
+
+
+def _with_effect_source_by_name(base: dict[str, Any], actions: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The menu, in which a Source equal to the source of the effect in progress
+    names that effect's row (``flat_action_v4.rs``,
+    ``flat_visible_action_object_extension_aware_v4``). Every other reference to
+    a card in the opponent's hand names a known hand card."""
+    source = next((record["source"] for record in base["extensions"]["historical_public_sources"]
+                   if record["context"]["kind"] == "pending_effect"), None)
+    if not isinstance(source, _ShownHandCard):
+        return actions
+    return [{**action, "semantic": {**action["semantic"], "source": source}}
+            if action["semantic"].get("source") == source else action for action in actions]
 
 
 # -- R1: departed hideaway links (C/R addendum v3 B40) -----------------------------
@@ -2242,18 +2365,25 @@ def _encode_in_game(base: dict[str, Any], raw: dict[str, Any], extension: dict[s
     # The producer's records, pending triggers included, enter the state hash
     # (policy_observation_v7.rs); their rows follow every frozen row.
     state = frozen_v4._state_features(base)
+    by_name = "hand_rule" in extension
+    if by_name:
+        base = _with_hands_by_name(base)
+        actions = _with_effect_source_by_name(base, actions)
     stripped = _without_pending_trigger_records(base)
     pending_copy = stripped["projection"]["engine_context"]["pending_spell_copy"]
     objects = frozen_v4._objects
-    if pending_copy is not None and pending_copy["inherited_target"]["target_kind"] == "object":
+    if by_name:
+        objects = _objects_by_name
+    elif pending_copy is not None and pending_copy["inherited_target"]["target_kind"] == "object":
         objects = _objects_with_inherited_target
     registry, object_rows, object_tokens, object_groups, object_node_ids, edge_rows, edge_sources, edge_targets = (
         objects(stripped))
     tables = {"rows": object_rows, "tokens": object_tokens, "groups": object_groups, "node_ids": object_node_ids,
               "edge_rows": edge_rows, "edge_sources": edge_sources, "edge_targets": edge_targets}
-    if admission.stack_targets:
-        # Only on a decision A4 admits for S: every other decision keeps the
-        # frozen chain's rows, byte for byte.
+    if admission.stack_targets or by_name:
+        # Only on a decision A4 admits for S, and in a game that keeps hands by
+        # name, which no earlier reference reads: every other decision keeps
+        # the frozen chain's rows, byte for byte.
         _historical_target_ordinals(stripped, registry, object_rows, object_groups)
     trigger_nodes: dict[int, int] = {}
     if hidden:
@@ -2499,7 +2629,7 @@ class _RuleH:
         projection = base["projection"]
         self.stack = projection["stack"]
         records = base["extensions"]["historical_public_sources"]
-        self.common = _common_row_count(stripped) if active else 0
+        self.common = _common_row_count(stripped, isinstance(registry, _ByNameRegistry)) if active else 0
         self.search_nodes = []
         search = base["extensions"]["decision_local_library"]
         if search is not None:
@@ -2607,13 +2737,13 @@ class _RuleH:
         return None if order == list(range(total)) else order
 
 
-def _common_row_count(observation: dict[str, Any]) -> int:
+def _common_row_count(observation: dict[str, Any], by_name: bool) -> int:
     """How many rows features_v7.py's ``_objects`` registers before the
     search and history rows: the common rows Rust sorts by group and
     ordinal."""
     actor = observation["acting_player"]
     p = observation["projection"]
-    registry = frozen_v4._NodeRegistry(actor, p["turn"])
+    registry = (_ByNameRegistry if by_name else frozen_v4._NodeRegistry)(actor, p["turn"])
     for i, card in enumerate(observation["own_hand"]):
         registry.add_card(frozen_v4._blank_public_from_ref(card["stable"]), "self_hand", i, "card")
     seat_order = [actor, "p1" if actor == "p0" else "p0"]

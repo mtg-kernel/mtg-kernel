@@ -618,6 +618,26 @@ fn python_input_v1(session: &FastActorSessionV1) -> (serde_json::Value, Vec<serd
     )
 }
 
+/// `observation`, which a game that keeps hands `by_name` or card by card
+/// exported, without the key that names the rule by name (issue 1400). The key
+/// is there exactly in a game by name, so what is left can be compared with
+/// the same decision under the other rule.
+pub(crate) fn without_hand_rule_v1(
+    observation: &serde_json::Value,
+    by_name: bool,
+) -> serde_json::Value {
+    let mut observation = observation.clone();
+    let extension = observation["extensions"]["flat_v9"]
+        .as_object_mut()
+        .unwrap();
+    let rule = extension.remove("hand_rule");
+    assert_eq!(
+        rule,
+        by_name.then(|| serde_json::json!("hand_knowledge_by_name_v2"))
+    );
+    observation
+}
+
 /// The parity export of `session`'s live decision when FlatV9 encodes it:
 /// its observation, menu and every tensor.
 pub(crate) fn case_export_v1(
@@ -3083,10 +3103,10 @@ fn coverage_cases_v1() {
                 .clone()
                 .filter(|_| !visit.stack_targets && visit.outcome == OutcomeV1::Encodes)
         }));
-        for (label, session) in parity_sessions_v1(actor)
-            .into_iter()
-            .chain(b21_sessions_v1(actor))
-        {
+        let mut sessions = parity_sessions_v1(actor);
+        sessions.extend(b21_sessions_v1(actor));
+        sessions.extend(hand_rule::hand_rule_sessions_v1(actor, &sessions));
+        for (label, session) in sessions {
             let mut transformations = Vec::new();
             let export = output
                 .as_ref()
@@ -8626,6 +8646,10 @@ mod former_refusals;
 
 #[path = "flat_v9_hand_knowledge_tests.rs"]
 mod hand_knowledge;
+
+// Issue 1400: the Python reference's cases of a game that keeps hands by name.
+#[path = "flat_v9_hand_rule_tests.rs"]
+mod hand_rule;
 
 #[path = "flat_v9_storm_history_tests.rs"]
 mod storm_history;
