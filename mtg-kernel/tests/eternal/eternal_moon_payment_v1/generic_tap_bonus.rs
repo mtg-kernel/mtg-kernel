@@ -3,6 +3,9 @@
 use super::*;
 use ManaColor::{G, R, U};
 
+#[path = "payment_order.rs"]
+mod payment_order;
+
 fn growth_mountain(actor: PlayerId) -> (GameState, ObjectId) {
     let mut state = game(actor);
     let mountain = put(&mut state, actor, "Mountain", Zone::Battlefield);
