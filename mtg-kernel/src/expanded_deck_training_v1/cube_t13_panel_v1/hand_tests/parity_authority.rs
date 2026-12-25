@@ -3,7 +3,7 @@
 use super::*;
 use crate::flat_policy_v6::recorder_v1::SESSION_T13_V1;
 use crate::flat_policy_v6::tests::action_coverage::{
-    case_export_v1, rebuilt_at_v1, recorded_template_v1,
+    case_export_v1, rebuilt_at_v1, recorded_template_v1, without_hand_rule_v1,
 };
 use crate::rl::ActionSemanticV1::ChooseLondonMulligan;
 use crate::rl_session::{FastActorDecisionV1, FastActorSessionV1};
@@ -271,7 +271,11 @@ fn issue1342_t13_parity_requires_the_live_parent_even_for_identical_cases() {
         let original_cases = cases(&template, a);
         let named_cases = cases(&template, b);
         for (x, y) in original_cases.iter().zip(&named_cases) {
-            assert_eq!(x["observation"], y["observation"]);
+            // The inputs differ only by the key that names the rule by name.
+            assert_eq!(
+                without_hand_rule_v1(&x["observation"], false),
+                without_hand_rule_v1(&y["observation"], true)
+            );
             assert_eq!(x["legal_actions"], y["legal_actions"]);
             assert_eq!(bytes(&x["tensor"]), bytes(&y["tensor"]));
         }

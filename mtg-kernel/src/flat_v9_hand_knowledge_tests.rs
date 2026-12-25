@@ -920,9 +920,13 @@ impl Miracle {
         }
 
         // Both reveals establish distinct cards. Before the first answer
-        // the complete reference inputs collide, including wire metadata.
+        // the complete reference inputs, wire metadata included, differ only
+        // by the key that names the rule.
         let old = legacy.export(Window::Response, 0);
-        assert_eq!(old.case["observation"], first.case["observation"]);
+        assert_eq!(
+            without_hand_rule_v1(&old.case["observation"], false),
+            without_hand_rule_v1(&first.case["observation"], true)
+        );
         assert_eq!(old.case["legal_actions"], first.case["legal_actions"]);
         assert_ne!(old.case["tensor"], first.case["tensor"]);
 

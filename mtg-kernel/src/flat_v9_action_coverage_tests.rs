@@ -618,6 +618,26 @@ fn python_input_v1(session: &FastActorSessionV1) -> (serde_json::Value, Vec<serd
     )
 }
 
+/// `observation`, which a game that keeps hands `by_name` or card by card
+/// exported, without the key that names the rule by name (issue 1400). The key
+/// is there exactly in a game by name, so what is left can be compared with
+/// the same decision under the other rule.
+pub(crate) fn without_hand_rule_v1(
+    observation: &serde_json::Value,
+    by_name: bool,
+) -> serde_json::Value {
+    let mut observation = observation.clone();
+    let extension = observation["extensions"]["flat_v9"]
+        .as_object_mut()
+        .unwrap();
+    let rule = extension.remove("hand_rule");
+    assert_eq!(
+        rule,
+        by_name.then(|| serde_json::json!("hand_knowledge_by_name_v2"))
+    );
+    observation
+}
+
 /// The parity export of `session`'s live decision when FlatV9 encodes it:
 /// its observation, menu and every tensor.
 pub(crate) fn case_export_v1(
@@ -3051,9 +3071,9 @@ fn flat_v9_coverage_p_staged_trigger_order_encodes() {
     }
 }
 
-/// Writes the family P cases (encoded in Rust, through the Cube parity
-/// exporter) and the observation and menu of every refusal above to
-/// `MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT` when it is set.
+/// Writes the family P cases (encoded in Rust) and the observation and menu
+/// of every refusal above to `MTG_KERNEL_FLAT_V9_CUBE_COVERAGE_OUT` when it is
+/// set.
 ///
 /// Every fixture run of both seats plays in this one test, which needs more
 /// than a default test thread's 2 MiB stack (CI's eternal group, which sets
@@ -3087,19 +3107,21 @@ fn coverage_cases_v1() {
                 .clone()
                 .filter(|_| !visit.stack_targets && visit.outcome == OutcomeV1::Encodes)
         }));
-        for (label, session) in parity_sessions_v1(actor)
-            .into_iter()
-            .chain(b21_sessions_v1(actor))
-        {
+        let mut sessions = parity_sessions_v1(actor);
+        sessions.extend(b21_sessions_v1(actor));
+        sessions.extend(hand_rule::hand_rule_sessions_v1(actor, &sessions));
+        for (label, session) in sessions {
             let mut transformations = Vec::new();
             let export = output
                 .as_ref()
                 .map(|_| (label.as_str(), &mut transformations));
             assert_encodes_with_b21_export_v1(&label, &session, export);
-            let mut case = super::cube_parity_case_v1(&session, &label).1;
-            let (observation, legal_actions) = python_input_v1(&session);
-            case["observation"] = observation;
-            case["legal_actions"] = serde_json::Value::Array(legal_actions);
+            // Not `cube_parity_case_v1`: it asks FlatV4 for the menu, which refuses
+            // every menu with targets on the stack, under both hand rules.
+            let mut case = case_export_v1(&session, label).unwrap();
+            for key in ["rust", "menu"] {
+                case.as_object_mut().unwrap().remove(key).unwrap();
+            }
             encoded.push(case);
             encoded.extend(transformations);
         }
@@ -7179,33 +7201,40 @@ fn substitution_holds_v1(make: impl Fn(PlayerId, bool) -> RunV1) -> bool {
     })
 }
 
+/// Every path below `at` where two JSON values differ, with both values.
+fn differing_paths_v1(
+    a: &serde_json::Value,
+    b: &serde_json::Value,
+    at: String,
+    out: &mut Vec<String>,
+) {
+    use serde_json::Value;
+    match (a, b) {
+        (Value::Object(left), Value::Object(right)) => {
+            for key in left
+                .keys()
+                .chain(right.keys().filter(|key| !left.contains_key(*key)))
+            {
+                let (l, r) = (
+                    left.get(key).unwrap_or(&Value::Null),
+                    right.get(key).unwrap_or(&Value::Null),
+                );
+                differing_paths_v1(l, r, format!("{at}.{key}"), out);
+            }
+        }
+        (Value::Array(left), Value::Array(right)) if left.len() == right.len() => {
+            for (index, (l, r)) in left.iter().zip(right).enumerate() {
+                differing_paths_v1(l, r, format!("{at}[{index}]"), out);
+            }
+        }
+        _ if a != b => out.push(format!("{at}: {a} vs {b}")),
+        _ => {}
+    }
+}
+
 /// Prints the first actor visit whose tensors differ between two runs: the
 /// differing tensors and the observation paths that differ.
 fn report_substitution_difference_v1(x: &RunV1, y: &RunV1) {
-    fn paths(a: &serde_json::Value, b: &serde_json::Value, at: String, out: &mut Vec<String>) {
-        use serde_json::Value;
-        match (a, b) {
-            (Value::Object(left), Value::Object(right)) => {
-                for key in left
-                    .keys()
-                    .chain(right.keys().filter(|key| !left.contains_key(*key)))
-                {
-                    let (l, r) = (
-                        left.get(key).unwrap_or(&Value::Null),
-                        right.get(key).unwrap_or(&Value::Null),
-                    );
-                    paths(l, r, format!("{at}.{key}"), out);
-                }
-            }
-            (Value::Array(left), Value::Array(right)) if left.len() == right.len() => {
-                for (index, (l, r)) in left.iter().zip(right).enumerate() {
-                    paths(l, r, format!("{at}[{index}]"), out);
-                }
-            }
-            _ if a != b => out.push(format!("{at}: {a} vs {b}")),
-            _ => {}
-        }
-    }
     let actor_x: Vec<_> = x
         .visits
         .iter()
@@ -7226,14 +7255,14 @@ fn report_substitution_difference_v1(x: &RunV1, y: &RunV1) {
         );
         if let (Some(a), Some(b)) = (&left.export, &right.export) {
             let mut out = Vec::new();
-            paths(&a["tensor"], &b["tensor"], "tensor".into(), &mut out);
+            differing_paths_v1(&a["tensor"], &b["tensor"], "tensor".into(), &mut out);
             let tensors: std::collections::BTreeSet<_> = out
                 .iter()
                 .filter_map(|path| path.split(['.', '[']).nth(1).map(str::to_owned))
                 .collect();
             eprintln!("  differing tensors: {tensors:?}");
             let mut out = Vec::new();
-            paths(
+            differing_paths_v1(
                 &a["observation"],
                 &b["observation"],
                 "observation".into(),
@@ -7254,7 +7283,7 @@ fn report_substitution_difference_v1(x: &RunV1, y: &RunV1) {
                 eprintln!("  {path}");
             }
             let mut out = Vec::new();
-            paths(
+            differing_paths_v1(
                 &a["tensor"]["object_features"],
                 &b["tensor"]["object_features"],
                 "objects".into(),
@@ -8718,6 +8747,10 @@ mod row_order;
 
 #[path = "flat_v9_hand_knowledge_tests.rs"]
 mod hand_knowledge;
+
+// Issue 1400: the Python reference's cases of a game that keeps hands by name.
+#[path = "flat_v9_hand_rule_tests.rs"]
+mod hand_rule;
 
 #[path = "flat_v9_storm_history_tests.rs"]
 mod storm_history;

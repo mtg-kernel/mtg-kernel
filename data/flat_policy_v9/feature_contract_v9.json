@@ -70,7 +70,7 @@
       ],
       "widths": "unchanged; no parameter tensor added"
     },
-    "extension": "extensions.flat_v9: per public card keywords, planeswalker, loyalty and turn ages; attack count; history facts; granted_abilities_v1 records",
+    "extension": "extensions.flat_v9: per public card keywords, planeswalker, loyalty and turn ages; attack count; history facts; granted_abilities_v1 records; hand_rule, which names the rule of a game that keeps hands by name",
     "granted_abilities_v1": {
       "action": "existing Cube activate_ability identity with host/source, donor/card and ordinal",
       "fields": [
@@ -210,12 +210,12 @@
     "object_groups": 20,
     "state": 290
   },
-  "feature_contract_digest": "f9f5144dd10080d1cb6d25bb38f61ac836f912d45789dbea927039bd141661a5",
-  "feature_encoding_digest": "a82f6231e0c5518955ffe08a1a76e7962dc75169a4c06b0d9748330d5582a86e",
+  "feature_contract_digest": "839b4cce1c1dd5289b912bd78f549d3dd074d120c1a9098ab01d778ecc677f92",
+  "feature_encoding_digest": "ceeb0feed77e498882ac06f6bb9e7c101b0b77f411a21be0579cfd2db5574ba6",
   "feature_registry_version": "rust-observation-v12-action-v8-registry-2",
   "feature_schema_version": "actor-relative-v12-python-3",
   "features_source_path": "python/mtg_kernel_rl/features_v12.py",
-  "features_source_sha256": "1c324cf8b9ec189f56192519a1a970bd605db9e6279d8728cb36aa09782d9222",
+  "features_source_sha256": "e4f4f9c19c9ffd97f993c1a8e7885b1d3b89b7c3ba364eed02399a8dcd662c3a",
   "legal_action_schema": 5,
   "model_contract_version": "kernel-policy-value-net-9",
   "predecessor_features_source_path": "python/mtg_kernel_rl/features_v11.py",

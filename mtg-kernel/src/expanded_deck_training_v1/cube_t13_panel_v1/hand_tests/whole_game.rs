@@ -11,7 +11,9 @@ use super::*;
 use crate::flat_policy_v6::recorder_v1::{
     begin_episode_v1, end_episode_v1, menu_sha256_v1, SESSION_T13_V1,
 };
-use crate::flat_policy_v6::tests::action_coverage::{rebuilt_at_v1, recorded_template_v1};
+use crate::flat_policy_v6::tests::action_coverage::{
+    rebuilt_at_v1, recorded_template_v1, without_hand_rule_v1,
+};
 use crate::flat_policy_v6::tests::v9_tensors_v1;
 use crate::paired_bo1_harness_v1::paired_policy_seeds_v1;
 use crate::rl_session::pauper_london_v1::london_pregame_view_v1;
@@ -105,7 +107,8 @@ impl trainer::CollectionPlayHookV1 for Reader {
         assert!(mode(game.game_state(), self.named));
         let menu = game.diagnostic_current_action_semantics().unwrap();
         assert_eq!(menu.len(), d.legal_action_count as usize);
-        let mut rest = game.flat_v9_observation_json_v1(*d).unwrap();
+        let mut rest =
+            without_hand_rule_v1(&game.flat_v9_observation_json_v1(*d).unwrap(), self.named);
         let known = rest.as_object_mut().unwrap().remove("known_hand_cards");
         let opening = london_pregame_view_v1(game.game_state()).unwrap();
         self.seen.push(Seen {

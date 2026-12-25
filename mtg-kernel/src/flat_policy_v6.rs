@@ -428,11 +428,27 @@ pub(crate) struct FlatV9ExtensionV1 {
     /// input. Present only in the V9 exporters' JSON.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) copy_entry_choice: Option<CopyEntryChoiceV1>,
+    /// The rule by which the game keeps known cards in a hand, when it is not
+    /// the one that keeps them card by card. The encoder reads the game's own
+    /// flag; the Python reference reads this name. Not a tensor input.
+    /// Present only in the V9 exporters' JSON.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) hand_rule: Option<HandRuleV1>,
     /// Departed hideaway links (C/R addendum v3 B40): exactly the
     /// `ExiledBy` pairs the V9 encode drops. Present only inside the V9
     /// scope, where every earlier contract refused them.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub(crate) departed_hideaway_links: Vec<hideaway_v1::DepartedHideawayLinkV1>,
+}
+
+/// The rules for known cards in a hand that an export names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) enum HandRuleV1 {
+    /// `GameState::hand_knowledge_by_name_v2` (issue 1400): a card from the
+    /// opponent's hand that a stack entry, the effect in progress or a paid
+    /// cost shows has a row of its own, never a known hand card's.
+    #[serde(rename = "hand_knowledge_by_name_v2")]
+    ByName,
 }
 
 #[cfg(feature = "limited-fdn-fixtures")]
@@ -520,6 +536,7 @@ pub(crate) fn extension_v1(
         },
         interposed_effect_choice: None,
         copy_entry_choice: None,
+        hand_rule: None,
         departed_hideaway_links: hideaway_v1::departed_hideaway_links_v1(state, observation),
     })
 }
@@ -926,6 +943,10 @@ impl crate::rl_session::FastActorSessionV1 {
             self.game_state(),
             crate::kernel_native_search_opponent_v1::player_id_v1(expected.acting_player),
         )?;
+        extension.hand_rule = self
+            .game_state()
+            .hand_knowledge_by_name_v2
+            .then_some(HandRuleV1::ByName);
         observation.visible_projection_hash = 0;
         let mut value = observation_json_with_v7_history_v1(self.game_state(), &observation)?;
         value["extensions"]["flat_v9"] = serde_json::to_value(&extension)

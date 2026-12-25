@@ -17,7 +17,7 @@ import torch
 
 from mtg_kernel_rl import features_v11 as v11
 from mtg_kernel_rl import features_v12 as v12
-from fixtures import legal_actions
+from fixtures import legal_actions, stable_ref
 from test_features_v10 import TENSORS, in_game
 
 
@@ -402,6 +402,53 @@ class FeaturesV12Tests(unittest.TestCase):
             with self.assertRaises(v12.FeatureSchemaError):
                 encode(broken)
 
+    def test_the_hand_rule_is_named_or_absent(self):
+        """Issue 1400: ``hand_rule`` names a game that keeps hands by name.
+        Where no card from the opponent's hand is shown, both rules give the
+        same tensors. Any other value refuses."""
+        plain = with_extension(self.obs)
+        named = copy.deepcopy(plain)
+        named["extensions"]["flat_v9"]["hand_rule"] = v12.HAND_RULE_BY_NAME
+        before = copy.deepcopy(named)
+        self.assert_same_tensors(v12.encode_decision(named, legal_actions()), encode(plain))
+        self.assertEqual(named, before, "the caller's observation is unchanged")
+        for value in (None, True, "", "hand_departures_by_name_v1", "hand_knowledge_by_name_v3"):
+            named["extensions"]["flat_v9"]["hand_rule"] = value
+            with self.subTest(value=value), self.assertRaisesRegex(v12.FeatureSchemaError, "hand_rule"):
+                encode(named)
+
+    def test_a_shown_hand_card_has_a_row_of_its_own_by_name(self):
+        """Issue 1400: the opponent used an ability of a card in hand and
+        paid with a card that is in that hand now, and the actor knows both.
+        Card by card, the stack entry and the paid cost name the known cards.
+        By name each of them has a row of its own, behind the common rows and
+        with the same card, and a known card keeps only its own edge."""
+        plain = with_extension(self.obs)
+        self.assertEqual(plain["acting_player"], "p0")
+        used, paid = stable_ref(115, 32, "p1", "Hand"), stable_ref(116, 33, "p1", "Hand", 1)
+        plain["known_hand_cards"][1] = [{"stable": copy.deepcopy(card), "card_name": ""} for card in (used, paid)]
+        stack = plain["projection"]["stack"]
+        stack.append({**copy.deepcopy(stack[0]), "stack_index": 1, "source": used, "controller": "p1", "targets": [],
+                      "stack_item_kind": "activated_ability", "cast_method": None, "paid_cost_refs": [paid]})
+        plain["extensions"]["historical_public_sources"] = [
+            {"context": {"kind": "stack", "stack_index": 1}, "source": copy.deepcopy(used),
+             "stack_item_kind": "activated_ability"}]
+        named = copy.deepcopy(plain)
+        named["extensions"]["flat_v9"]["hand_rule"] = v12.HAND_RULE_BY_NAME
+        linked, own = encode(plain), encode(named)
+
+        count = len(linked.object_card_ids)
+        self.assertEqual(own.object_card_ids.tolist(), [*linked.object_card_ids.tolist(), 34, 33])
+        known = [linked.object_card_ids.tolist().index(token) for token in (33, 34)]
+        for encoded, wanted in ((linked, {(known[0], known[0]), (known[1], known[1]), (known[0], known[1])}),
+                                (own, {(known[0], known[0]), (known[1], known[1])})):
+            pairs = set(zip(encoded.edge_source_indices.tolist(), encoded.edge_target_indices.tolist()))
+            self.assertEqual({pair for pair in pairs if set(pair) & set(known)}, wanted)
+        pairs = list(zip(own.edge_source_indices.tolist(), own.edge_target_indices.tolist()))
+        self.assertIn((count + 1, count), pairs, "the ability's row names the paid card's row")
+        for name in ("edge_features", "action_features"):
+            self.assertTrue(torch.equal(getattr(linked, name), getattr(own, name)), name)
+
     def test_descriptor_and_rust_identity_match_the_source(self):
         directory = ROOT / "data" / "flat_policy_v9"
         descriptor_bytes = (directory / "feature_contract_v9.json").read_bytes()
@@ -477,8 +524,8 @@ class RustParityTests(unittest.TestCase):
         """Four synthetic caller-bound visits, each live and rebuilt.
 
         The first ordinary decisions have no hand ambiguity. Compare both
-        modes on that control only. The encoder cannot recover a mode from
-        a bare case, or authenticate an arbitrary recorded visit.
+        modes on that control only. A bare case names its game's hand rule,
+        but the encoder cannot authenticate an arbitrary recorded visit.
         """
         from unittest.mock import patch
 
@@ -554,7 +601,12 @@ class RustParityTests(unittest.TestCase):
         inputs, visits = document["parents"], document["visits"]
         compare(inputs, visits)
         for old, fresh in ((0, 1), (2, 3)):
-            self.assertEqual(visits[old]["cases"], visits[fresh]["cases"])
+            # The cases differ only by the key that names the rule by name.
+            named = copy.deepcopy(visits[fresh]["cases"])
+            for case in named:
+                rule = case["observation"]["extensions"]["flat_v9"].pop("hand_rule")
+                self.assertEqual(rule, v12.HAND_RULE_BY_NAME)
+            self.assertEqual(visits[old]["cases"], named)
         with patch.object(v12, "encode_decision") as encoder:
             stripped = copy.deepcopy(inputs)
             del stripped[1]["episodes"][0]["hand_knowledge_by_name_v2"]
@@ -566,12 +618,15 @@ class RustParityTests(unittest.TestCase):
                     compare(inputs, [*visits[:3], {**visits[3], "binding": wrong}])
             encoder.assert_not_called()
 
-    def test_hand_pairs_preserve_the_original_graph_and_expose_missing_mode(self):
-        """One V12 result for each equal input pair, with two owner controls.
+    def test_hand_pairs_match_under_both_hand_rules(self):
+        """Issue 1400: each pair is one decision, in a game that keeps hands
+        card by card and in one that keeps them by name, with two owner
+        controls.
 
         These are deliberately constructed live decisions, separate from T13.
-        The two-argument reference must preserve the original graph. It cannot
-        also encode the by-name graph when the same inputs need extra nodes.
+        The inputs differ only by the key that names the rule, and V12 gives
+        each game's graph. Without the key it would give the original graph,
+        which lacks the rows that a game by name needs.
         """
         from flat_v9_exports import export_path, native_arrays, tensor_bits
 
@@ -622,26 +677,29 @@ class RustParityTests(unittest.TestCase):
             kind, actor = pair["kind"], pair["actor"]
             with self.subTest(kind=kind, actor=actor):
                 original, named = pair["original"], pair["by_name"]
-                inputs = (original["observation"], original["legal_actions"])
+                inputs = [(case["observation"], case["legal_actions"]) for case in (original, named)]
                 before = json.dumps(inputs)
-                self.assertEqual(before, json.dumps((named["observation"], named["legal_actions"])))
-                self.assertEqual(inputs[0]["acting_player"], f"p{actor}")
-                self.assertTrue(inputs[1])
+                unnamed = copy.deepcopy(inputs[1])
+                rule = unnamed[0]["extensions"]["flat_v9"].pop("hand_rule")
+                self.assertEqual(rule, v12.HAND_RULE_BY_NAME)
+                self.assertEqual(json.dumps(unnamed), json.dumps(inputs[0]))
+                self.assertEqual(inputs[0][0]["acting_player"], f"p{actor}")
+                self.assertTrue(inputs[0][1])
                 linked = graph(kind, False, original)
                 fresh = graph(kind, True, named)
                 if kind != "owner":
                     with self.assertRaisesRegex(AssertionError, "node order"):
                         graph(kind, False, named)
-                encoded = v12.encode_decision(*inputs)
+                old, new = (v12.encode_decision(*arguments) for arguments in inputs)
                 self.assertEqual(json.dumps(inputs), before)
-                old_delta = differences(encoded, linked)
-                new_delta = differences(encoded, fresh)
-                self.assertFalse(old_delta, f"original {old_delta}, by-name {new_delta}")
+                self.assertEqual(differences(old, linked), {})
+                self.assertEqual(differences(new, fresh), {})
+                without_the_key = differences(old, fresh)
                 if kind == "owner":
-                    self.assertEqual(new_delta, {})
+                    self.assertEqual(without_the_key, {})
                 else:
                     self.assertTrue({"object_node_ids", "edge_source_indices", "edge_target_indices"}
-                                    <= new_delta.keys(), new_delta)
+                                    <= without_the_key.keys(), without_the_key)
 
     def test_rust_cases_match_bit_for_bit(self):
         from flat_v9_exports import export_path
