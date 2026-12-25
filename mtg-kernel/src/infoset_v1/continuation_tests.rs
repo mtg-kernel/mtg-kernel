@@ -1052,10 +1052,10 @@ fn enduring_bargain(me: PlayerId) -> ([GameState; 2], [Vec<u16>; 2], ObjectId) {
 #[cfg(feature = "standard-magezero-fixtures")]
 #[test]
 fn issue1664_a_returned_enchantment_paid_for_bargain_exports_and_resumes() {
-    // An Assimilation Aegis copy leaves a record that no mode can export, also
-    // after the copy has ended (#1560). A mode that learns it comes off this
-    // list and must then export and resume both games.
-    const UNSUPPORTED: [&str; 4] = ["v1", "v2", "v3", "reveal_v4"];
+    // An Assimilation Aegis copy leaves a record that version 1 can't export,
+    // also after the copy has ended (#1560). The other modes export and resume
+    // both games.
+    const UNSUPPORTED: [&str; 1] = ["v1"];
     let template = import_template();
     for me in [PlayerId::P0, PlayerId::P1] {
         let ([before, waiting], lists, _) = enduring_bargain(me);
