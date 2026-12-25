@@ -4296,8 +4296,7 @@ mod row_hashes {
     /// player's Ragavan. The choice between the two comes before the trigger of
     /// the same upkeep is put on the stack. That trigger is the initiative's,
     /// and the Hunter that gave it has died. It resolves, and its player chooses
-    /// the next room. The game doesn't go on from there: an export doesn't keep
-    /// the source in the records of the rooms entered before.
+    /// the next room. The tests of #1838 play on from such a choice.
     #[test]
     fn issue1713_a_trigger_behind_the_legend_rule_resolves() {
         const RAGAVAN: &str = "Ragavan, Nimble Pilferer";
@@ -5349,8 +5348,16 @@ mod copied_permanent {
             Decision::ChooseTargets { legal_targets, .. } => {
                 pick(legal_targets).map_or(Action::FinishEffectSelection, Action::ChooseTarget)
             }
-            Decision::ChooseEffectTargets { legal_targets, .. } => pick(legal_targets)
-                .map_or(Action::FinishEffectSelection, Action::ChooseEffectTarget),
+            Decision::ChooseEffectTargets {
+                legal_targets,
+                can_finish,
+                ..
+            } => match pick(legal_targets) {
+                Some(target) => Action::ChooseEffectTarget(target),
+                None if *can_finish => Action::FinishEffectSelection,
+                // An order that has to be given, as after scry.
+                None => Action::ChooseEffectTarget(legal_targets[0]),
+            },
             other => panic!("no answer for {other:?}"),
         }
     }

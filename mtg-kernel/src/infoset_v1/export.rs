@@ -1945,6 +1945,50 @@ fn fixed_damage_links_v1(export: &RecordExportV1<'_>, links: &mut RecordLinksV1)
     }
 }
 
+/// Each room of the Undercity that a player entered has two history rows, and
+/// both name the card that gave the initiative. Before the next room the engine
+/// compares the two rows of the first one. The card may have left since.
+fn undercity_links_v1(export: &RecordExportV1<'_>, links: &mut RecordLinksV1) {
+    use crate::eternal_cards_v1::e3::dungeons::occurrences::RoomJournalV1;
+    use crate::eternal_cards_v1::owned_draws_v1::JournalV1;
+    use crate::event::CommittedEvent as E;
+    let history = &export.state.engine.event_history;
+    let kinds = [crate::event_history_v1::EventKindV1::EternalOwnedDrawV1];
+    for (at, event) in history.of_kinds_v2(&kinds) {
+        let E::EternalOwnedDrawV1 { journal } = event else {
+            continue;
+        };
+        let JournalV1::DungeonRoomV1(RoomJournalV1::Entered(entry)) = &**journal else {
+            continue;
+        };
+        let source = entry.source;
+        if matches!(history.get(at + 1), Some(E::InitiativeTrigger { binding })
+            if binding.source == source)
+        {
+            let card = (source.source, source.zone_change_count);
+            links.keep_together(export, card, &[at, at + 1], 0);
+        }
+    }
+}
+
+/// A waiting ability can read the power that its source had last. The history
+/// row of that power names the source, and so does the ability.
+fn last_power_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
+    use crate::event::CommittedEvent as E;
+    let kinds = [crate::event_history_v1::EventKindV1::PowerBeforeLeavingBattlefield];
+    let mut links = Vec::new();
+    for source in waiting_rows_v1(state).filter_map(|row| row.v4.ability_source_contract) {
+        for (at, event) in state.engine.event_history.of_kinds_v2(&kinds) {
+            if matches!(event, E::PowerBeforeLeavingBattlefield { object, zone_change_count, .. }
+                if *object == source.source && *zone_change_count == source.zone_change_count)
+            {
+                links.push((at, source.source));
+            }
+        }
+    }
+    links
+}
+
 pub(crate) const R2_LIMITED_CATALOG_DETAIL: &str =
     "Limited history has no viewer-safe infoset projection";
 
@@ -2919,6 +2963,8 @@ fn export_versioned(
         minsc_links_v1(&export, &mut records)?;
         records.waiting.extend(standstill_links_v1(state));
         fixed_damage_links_v1(&export, &mut records);
+        records.waiting.extend(last_power_links_v1(state));
+        undercity_links_v1(&export, &mut records);
         continuation.append(&mut records.followed);
     }
     let linkable = |r: &RefV1| -> bool {
