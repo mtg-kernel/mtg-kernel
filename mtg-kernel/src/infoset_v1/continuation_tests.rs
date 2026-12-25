@@ -1133,6 +1133,10 @@ fn producer_copies_export_through_damage() {
 #[path = "producer_receipt_tests.rs"]
 mod producer_receipts;
 
+#[cfg(feature = "eternal-fixtures")]
+#[path = "uncast_metamorph_tests.rs"]
+mod uncast_metamorph;
+
 /// Copies and tokens whose original has moved on, or that are gone
 /// themselves.
 #[cfg(feature = "eternal-fixtures")]
@@ -5162,9 +5166,13 @@ mod copied_permanent {
     use crate::state::Step;
 
     const AEGIS: &str = "Assimilation Aegis";
-    const SAHEELI: &str = "Saheeli, Sublime Artificer";
+    pub(super) const SAHEELI: &str = "Saheeli, Sublime Artificer";
     pub(super) const BOTH: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
-    const BLUE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 1)];
+    pub(super) const BLUE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 1)];
+    /// Version 1 says this of every Metamorph that entered without being
+    /// cast, and every version says it of a name for Meddling Mage.
+    pub(super) const NAMED: &str =
+        "Meddling Mage named entry is unavailable in this infoset export";
     const TWO: [(ManaColor, u8); 1] = [(ManaColor::C, 2)];
     pub(super) const THREE: [(ManaColor, u8); 2] = [(ManaColor::U, 1), (ManaColor::C, 2)];
 
@@ -5199,7 +5207,7 @@ mod copied_permanent {
         }
     }
 
-    fn def(name: &str) -> u16 {
+    pub(super) fn def(name: &str) -> u16 {
         card_id_by_name(name).unwrap()
     }
 
@@ -5248,11 +5256,19 @@ mod copied_permanent {
         } else {
             return ALL;
         };
+        let tuple = format!("an unregistered tuple holds an object and numbers under `{field}`");
+        let mut history = state.engine.event_history.iter();
+        let uncast = history.any(|e| matches!(e, CommittedEvent::MeddlingMageEntryV1 { .. }));
+        let (code, detail) = if uncast {
+            (RefusalCodeV1::R3, NAMED)
+        } else {
+            (RefusalCodeV1::R2, tuple.as_str())
+        };
         for viewer in BOTH {
             assert_export_refused(
                 export_v1_default(&token_input(state, viewer, lists)),
-                RefusalCodeV1::R2,
-                &format!("an unregistered tuple holds an object and numbers under `{field}`"),
+                code,
+                detail,
                 &format!("{label}, v1, {viewer:?}"),
             );
         }
@@ -5260,7 +5276,7 @@ mod copied_permanent {
     }
 
     /// The shared check, for the exports in [`modes`].
-    fn check(state: &GameState, lists: &[Vec<u16>; 2], label: &str, next: Next) {
+    pub(super) fn check(state: &GameState, lists: &[Vec<u16>; 2], label: &str, next: Next) {
         let known = modes(state, lists, label);
         check_exports(state, lists, label, next, |mode, _| {
             known.iter().any(|(name, _)| *name == mode)
@@ -5269,7 +5285,12 @@ mod copied_permanent {
 
     /// `games` look the same to `viewer`, so each export in [`modes`] has the
     /// same bytes for all of them.
-    fn check_alike(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
+    pub(super) fn check_alike(
+        games: &[&GameState],
+        lists: &[Vec<u16>; 2],
+        viewer: PlayerId,
+        label: &str,
+    ) {
         let mut first = Vec::new();
         for (index, game) in games.iter().enumerate() {
             for (position, &(mode, export)) in modes(game, lists, label).iter().enumerate() {
@@ -5288,7 +5309,12 @@ mod copied_permanent {
 
     /// `viewer` has lost sight of one of two equal cards. Each export after
     /// version 1 refuses all of `games` in the same words.
-    fn check_lost(games: &[&GameState], lists: &[Vec<u16>; 2], viewer: PlayerId, label: &str) {
+    pub(super) fn check_lost(
+        games: &[&GameState],
+        lists: &[Vec<u16>; 2],
+        viewer: PlayerId,
+        label: &str,
+    ) {
         for game in games {
             let known = modes(game, lists, label).iter();
             for &(mode, export) in known.filter(|(mode, _)| *mode != "v1") {
@@ -5304,7 +5330,7 @@ mod copied_permanent {
 
     /// `state` as it is, and every export of it in [`modes`] as a loaded game.
     /// Each comes with the numbers that `objects` have there.
-    fn with_loaded_games<const N: usize>(
+    pub(super) fn with_loaded_games<const N: usize>(
         state: &GameState,
         lists: &[Vec<u16>; 2],
         label: &str,
@@ -5645,7 +5671,7 @@ mod copied_permanent {
     /// - The records of what the permanent was name it as long as it is the
     ///   same permanent. After that they name an unnamed placeholder.
     /// - A placeholder for its cast or an earlier move shows its own card.
-    fn check_records(
+    pub(super) fn check_records(
         state: &GameState,
         lists: &[Vec<u16>; 2],
         label: &str,
