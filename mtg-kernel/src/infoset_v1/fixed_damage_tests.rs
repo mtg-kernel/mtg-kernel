@@ -139,7 +139,8 @@ fn absorbing_game(state: &mut GameState, me: PlayerId) -> ObjectId {
 
 /// Absorbing Man sacrifices himself as Goblin Bombardment. The proof of his
 /// payment reaches back to the card he copied, and no export links that yet.
-/// Every version refuses these games in the same words as before.
+/// Every version refuses these games in the same words as before. Version 1
+/// already refuses them for the copy.
 #[test]
 fn issue1733_absorbing_man_is_still_refused() {
     for me in BOTH {
@@ -150,8 +151,17 @@ fn issue1733_absorbing_man_is_still_refused() {
         let waits = state.clone();
         resolve(&mut state, me, 19);
         for (position, game) in [("the damage waits", waits), ("resolved", state)] {
-            for mode in &EXPORT_MODES {
-                check_snapshot_refused(&game, &lists, mode, &format!("{position}, {me:?}"));
+            let label = format!("{position}, {me:?}");
+            for viewer in BOTH {
+                assert_export_refused(
+                    export_v1_default(&token_input(&game, viewer, &lists)),
+                    RefusalCodeV1::R2,
+                    "an unregistered tuple holds an object and numbers under `copied_card_defs`",
+                    &format!("{label}, v1, {viewer:?}"),
+                );
+            }
+            for mode in &EXPORT_MODES[1..] {
+                check_snapshot_refused(&game, &lists, mode, &label);
             }
         }
     }
