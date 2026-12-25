@@ -2036,14 +2036,12 @@ fn cauldron_exiles_v1(run: &mut RunV1, cauldron: ObjectId, donor: ObjectId, mani
     );
 }
 
-/// The third natural line, up to its choice: the opponent manifests `card`,
-/// and Agatha's Soul Cauldron exiles Mother of Runes and puts its counter on
-/// the manifest, which so has Mother's ability. The manifest came under the
-/// opponent's control in the actor's turn, so the {T} ability waits for the
-/// opponent's own turn. There the manifest protects itself, and while the
-/// ability resolves the opponent, the looker, chooses the color. The five
-/// options name the pending effect's source, the face-down incarnation.
-fn cauldron_choice_menu_v1(actor: PlayerId, card: &str) -> (RunV1, ObjectId) {
+/// The third natural line, up to its target menu: the opponent manifests
+/// `card`, and Agatha's Soul Cauldron exiles Mother of Runes and puts its
+/// counter on the manifest, which so has Mother's ability. The manifest came
+/// under the opponent's control in the actor's turn, so the {T} ability waits
+/// for the opponent's own turn. There the opponent uses it.
+pub(super) fn cauldron_target_menu_v1(actor: PlayerId, card: &str) -> (RunV1, ObjectId) {
     let opponent = actor.opponent();
     let (mut state, manifested) = manifested_state_v1(actor, card);
     let definition = state.objects.get(manifested).card_def;
@@ -2079,11 +2077,21 @@ fn cauldron_choice_menu_v1(actor: PlayerId, card: &str) -> (RunV1, ObjectId) {
     }
     assert_eq!(run.state().active_player, opponent, "{}", run.text());
     run.take("use Mother of Runes' ability", granted);
+    (run, manifested)
+}
+
+/// `cauldron_target_menu_v1`'s line, up to its choice: the manifest protects
+/// itself, and while the ability resolves the opponent, the looker, chooses
+/// the color. The five options name the pending effect's source, the
+/// face-down incarnation.
+fn cauldron_choice_menu_v1(actor: PlayerId, card: &str) -> (RunV1, ObjectId) {
+    let (mut run, manifested) = cauldron_target_menu_v1(actor, card);
     run.take("protect the manifest", object_target_v1(manifested));
+    let mother = crate::card_def::card_id_by_name("Mother of Runes").unwrap();
     let record = face_down_record_on_top_v1(&run, manifested);
     let grant = record.v4.cauldron_grant.0.expect("Mother of Runes' grant");
     assert_eq!(grant.host.source, manifested);
-    assert_eq!((grant.donor.source, grant.local_index), (mother, 0));
+    assert_eq!((grant.donor.card_def, grant.local_index), (mother, 0));
     run.pass_until("the color choice", |menu| {
         options_of_v1(menu, manifested, 5)
     });

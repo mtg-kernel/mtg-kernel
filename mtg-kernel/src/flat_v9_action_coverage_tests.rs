@@ -5146,12 +5146,16 @@ struct B21CountsV1 {
     /// binds (`substitute_hidden_card_v1`).
     bound_by_choice: usize,
     hidden_substitutions: usize,
+    /// Renumbered menus whose rows were put back in order (`row_order`).
+    reordered_menus: usize,
 }
 
 /// Checks every transformation of an admitted visit against the successful
 /// live encode. When requested, export the transformations using the same
 /// rebuilt sessions. A private card replacement whose Python input matches
-/// the original exactly needs no duplicate parity case.
+/// the original exactly needs no duplicate parity case. A renumbering may
+/// give the rows another order in the menus of three target rules, and only
+/// there (`row_order`).
 fn check_b21_v1(
     session: &FastActorSessionV1,
     live: Option<&str>,
@@ -5181,7 +5185,13 @@ fn check_b21_v1(
     };
     let original_decision = decision_v1(session);
     let original_input = std::cell::OnceCell::new();
-    let mut compare = |rebuilt: &FastActorSessionV1, what: &str, export_case: Option<bool>| {
+    // The last argument is the renumbering, if this rebuild has one. True: its
+    // rows had another order.
+    type RenumberingV1<'a> = (&'a [u32], &'a std::collections::BTreeMap<u64, u64>);
+    let mut compare = |rebuilt: &FastActorSessionV1,
+                       what: &str,
+                       export_case: Option<bool>,
+                       renumbering: Option<RenumberingV1<'_>>| {
         let digest = imported_digest_v1(rebuilt).map_err(|error| format!("{what}: {error}"))?;
         let decision = decision_v1(rebuilt);
         if decision.acting_player != original_decision.acting_player
@@ -5192,8 +5202,19 @@ fn check_b21_v1(
                 "{what}: the rebuild presented a different seat or substep"
             ));
         }
-        if digest != live {
-            return Err(format!("{what}: {live} vs {digest}"));
+        let reordered = digest != live;
+        if reordered {
+            let back = renumbering.map_or(Ok(None), |(objects, stack_items)| {
+                row_order::digest_with_rows_put_back_v1(session, rebuilt, objects, stack_items)
+            });
+            let reason = match back {
+                Ok(Some(back)) if back == live => None,
+                Ok(_) => Some(String::new()),
+                Err(reason) => Some(format!(", {reason}")),
+            };
+            if let Some(reason) = reason {
+                return Err(format!("{what}: {live} vs {digest}{reason}"));
+            }
         }
         if let (Some(private_card), Some((label, exports))) = (export_case, &mut export) {
             if !private_card
@@ -5206,12 +5227,12 @@ fn check_b21_v1(
                 exports.push(case);
             }
         }
-        Ok(())
+        Ok(reordered)
     };
     let unchanged = relabeled_tagged_state_v1(tagged.clone(), &identity, &no_stack_relabel);
     let rebuilt = rebuilt_at_v1(session, unchanged, &identity, substeps)
         .map_err(|error| format!("the unchanged rebuild: {error}"))?;
-    compare(&rebuilt, "the unchanged rebuild", None)?;
+    compare(&rebuilt, "the unchanged rebuild", None, None)?;
     for seed in RENUMBERING_SEEDS_V1 {
         let (objects, stack_items) = renumbering_from_ids_v1(state, &stack_ids, seed);
         if !stack_order_changes_v1(&stack_ids, &stack_items)
@@ -5222,15 +5243,26 @@ fn check_b21_v1(
         let changed = relabeled_tagged_state_v1(tagged.clone(), &objects, &stack_items);
         let rebuilt = rebuilt_at_v1(session, changed, &objects, substeps)
             .map_err(|error| format!("renumbered-{seed}: {error}"))?;
-        compare(&rebuilt, &format!("renumbered-{seed}"), Some(false))?;
+        let reordered = compare(
+            &rebuilt,
+            &format!("renumbered-{seed}"),
+            Some(false),
+            Some((&objects, &stack_items)),
+        )?;
+        counts.reordered_menus += usize::from(reordered);
         counts.stack_permutations += counts.stack_visits;
     }
     if stack_targets {
         for (index, (occurrence, changed)) in substitutions_v1(session).into_iter().enumerate() {
             let rebuilt = rebuilt_at_v1(session, changed, &identity, substeps)
                 .map_err(|error| format!("{occurrence}: {error}"))?;
-            compare(&rebuilt, &format!("substitution-{index}"), Some(false))
-                .map_err(|error| format!("{occurrence}: {error}"))?;
+            compare(
+                &rebuilt,
+                &format!("substitution-{index}"),
+                Some(false),
+                None,
+            )
+            .map_err(|error| format!("{occurrence}: {error}"))?;
         }
     }
     let hidden = hidden_cards_v1(session)?;
@@ -5250,7 +5282,7 @@ fn check_b21_v1(
                 "{what}: the rebuild lost the substituted definition"
             ));
         }
-        compare(&rebuilt, &what, Some(true))?;
+        compare(&rebuilt, &what, Some(true), None)?;
         counts.hidden_substitutions += 1;
     }
     Ok(counts)
@@ -5618,6 +5650,7 @@ fn read_recorded_states_v1(dir: &std::path::Path) -> RecordedReportV1 {
                     report.coverage.definition_bound += counts.definition_bound;
                     report.coverage.bound_by_choice += counts.bound_by_choice;
                     report.coverage.hidden_substitutions += counts.hidden_substitutions;
+                    report.coverage.reordered_menus += counts.reordered_menus;
                 }
                 Err(failure) => report.failures.push(format!("{at}: {failure}")),
             }
@@ -5689,6 +5722,10 @@ fn flat_v9_b21_on_recorded_states() {
         report.coverage.hidden_cards,
         report.coverage.definition_bound,
         report.coverage.bound_by_choice,
+    );
+    eprintln!(
+        "B21 put the rows of {} renumbered menus back in order",
+        report.coverage.reordered_menus
     );
     assert_eq!(report.failures, Vec::<String>::new());
     assert_eq!(expected_visits_failure_v1(&report, Some(expected)), None);
@@ -8674,6 +8711,10 @@ mod cr;
 // Issue 1606: six kinds of values FlatV9 refused before its contract froze.
 #[path = "flat_v9_former_refusals_tests.rs"]
 mod former_refusals;
+
+// B21's menus whose rows a renumbering puts in another order.
+#[path = "flat_v9_row_order_tests.rs"]
+mod row_order;
 
 #[path = "flat_v9_hand_knowledge_tests.rs"]
 mod hand_knowledge;
