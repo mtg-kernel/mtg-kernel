@@ -67,3 +67,61 @@ fn issue1738_the_network_reads_a_land_side_among_the_payments() {
         assert_eq!(run.state().objects.get(forest).zone, Zone::Battlefield);
     }
 }
+
+/// `actor`'s Celestial Colonnade becomes a creature until end of turn, and the
+/// opponent casts Swift Reconfiguration on it. It is a Vehicle artifact now and
+/// no land, although its card says so. Zuran Orb offers the two other lands.
+#[test]
+fn issue1738_the_network_reads_the_payments_beside_a_land_that_became_a_vehicle() {
+    let is_land = |run: &RunV1, permanent: ObjectId| {
+        engine::object_has_type(run.state(), permanent, crate::card_def::CardType::Land)
+    };
+    for actor in SEATS {
+        let opponent = actor.opponent();
+        let mut state = ready_v1(actor);
+        let orb = put(&mut state, actor, "Zuran Orb", Zone::Battlefield);
+        let lands =
+            ["Forest", "Island"].map(|name| put(&mut state, actor, name, Zone::Battlefield));
+        let colonnade = put(&mut state, actor, "Celestial Colonnade", Zone::Battlefield);
+        let mana = [(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 3)];
+        add_mana_v1(&mut state, actor, &mana);
+        let swift = put(&mut state, opponent, "Swift Reconfiguration", Zone::Hand);
+        add_mana_v1(&mut state, opponent, &[(ManaColor::W, 1)]);
+        hold_a_response_v1(&mut state, opponent);
+        let mut run = RunV1::new(label_v1("land-became-vehicle", actor), actor, state);
+
+        run.take("animate the land", activate_v1(colonnade, Some(0)));
+        // It can be enchanted only once it is a creature.
+        run.pass_until("Swift Reconfiguration on offer", |menu| {
+            menu.iter().any(cast_v1(swift))
+        });
+        assert!(is_land(&run, colonnade), "{}", run.text());
+        run.take("cast Swift Reconfiguration", cast_v1(swift));
+        run.take("enchant the land", object_target_v1(colonnade));
+        run.finish_if_offered();
+        run.settle(|_, _| None);
+        let attachments = &run.state().objects.get(colonnade).attachments;
+        assert!(attachments.contains(&swift), "{}", run.text());
+        assert!(!is_land(&run, colonnade), "{}", run.text());
+        assert!(lands.iter().all(|&land| is_land(&run, land)));
+
+        run.take("activate Zuran Orb", activate_v1(orb, Some(0)));
+        let menu = run.menu();
+        assert_eq!(menu.len(), 2, "{menu:#?}");
+        for land in lands {
+            assert!(menu.iter().any(pays_with(land)), "{menu:#?}");
+        }
+        assert_reads_v1(&run, actor);
+
+        run.take("sacrifice the Forest", pays_with(lands[0]));
+        assert_eq!(run.state().objects.get(lands[0]).zone, Zone::Graveyard);
+        pass_to_v1(&mut run, actor);
+        assert_reads_v1(&run, actor);
+        pass_to_v1(&mut run, opponent);
+        assert_reads_v1(&run, opponent);
+        run.settle(|_, _| None);
+        for permanent in [lands[1], colonnade] {
+            assert_eq!(run.state().objects.get(permanent).zone, Zone::Battlefield);
+        }
+    }
+}
