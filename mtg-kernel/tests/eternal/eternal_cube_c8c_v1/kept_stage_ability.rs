@@ -3,6 +3,8 @@
 //! copies that too (CR 707.9a).
 
 use super::*;
+use mtg_kernel::eternal_cube_c8c_v1::AbsorbingCopyV1;
+use serde_json::json;
 
 const MAN: &str = "Absorbing Man";
 const STAGE: &str = "Thespian's Stage";
@@ -31,10 +33,10 @@ fn offers_kept(state: &GameState, object: ObjectId, name: &str) -> bool {
     offered.contains(&kept(name))
 }
 
-/// `actor`'s first main phase after Absorbing Man has copied `actor`'s land:
-/// their Stage as a Volcanic Island, or a plain Volcanic Island. The opponent
-/// has an Underground Sea. Returns him, the copied land and the Sea.
-fn man_copies_the_land(actor: PlayerId, stage: bool) -> (GameState, [ObjectId; 3]) {
+/// The opponent's turn before Absorbing Man copies `actor`'s land: their Stage
+/// as a Volcanic Island, or a plain Volcanic Island. The opponent has an
+/// Underground Sea. Returns him, that land and the Sea.
+fn man_beside_the_land(actor: PlayerId, stage: bool) -> (GameState, [ObjectId; 3]) {
     let opponent = actor.opponent();
     let mut state = plains();
     state.active_player = actor;
@@ -53,9 +55,17 @@ fn man_copies_the_land(actor: PlayerId, stage: bool) -> (GameState, [ObjectId; 3
     assert_eq!(state.objects.get(land).card_def, id(VOLCANIC));
     let man = put(&mut state, actor, MAN, Zone::Battlefield);
     pass_until(&mut state, |s| s.active_player == opponent);
+    (state, [man, land, sea])
+}
+
+/// As [`man_beside_the_land`], in `actor`'s next main phase, after he has
+/// copied the land.
+fn man_copies_the_land(actor: PlayerId, stage: bool) -> (GameState, [ObjectId; 3]) {
+    let (mut state, objects) = man_beside_the_land(actor, stage);
+    let [man, land, _] = objects;
     assert_eq!(precombat_main_choices(&mut state, actor, land), [man]);
     is_the_man_as_volcanic(&state, man);
-    (state, [man, land, sea])
+    (state, objects)
 }
 
 /// `man` is a Volcanic Island with his own name.
@@ -74,6 +84,27 @@ fn saved_copy(save: &mut Value) -> &mut serde_json::Map<String, Value> {
     let copies = &mut save["eternal_v1"]["c8c"]["absorbing_copies"];
     assert_eq!(copies.as_array().unwrap().len(), 1);
     copies[0].as_object_mut().unwrap()
+}
+
+const MARK: &str = "copied_stage_ability";
+
+/// Takes the entry out of `save` that says Absorbing Man had Stage's ability.
+fn forget_stage(save: &mut Value, state: &GameState, man: ObjectId) {
+    let entry = json!([man.0, state.objects.get(man).zone_change_count, id(STAGE)]);
+    let entries = save["standard_v1"]["copied_card_defs"].as_array_mut();
+    let entries = entries.unwrap();
+    let before = entries.len();
+    entries.retain(|row| *row != entry);
+    assert_eq!(entries.len(), before - 1);
+}
+
+/// `state` as an older program saved it. It wrote neither the mark nor the
+/// entry for Stage.
+fn older_save(state: &GameState, man: ObjectId) -> Value {
+    let mut save = serde_json::to_value(state).unwrap();
+    assert_eq!(saved_copy(&mut save).remove(MARK), Some(Value::Bool(true)));
+    forget_stage(&mut save, state, man);
+    save
 }
 
 #[test]
@@ -134,7 +165,7 @@ fn issue1557_absorbing_man_gets_no_ability_from_a_plain_land() {
     for actor in [P0, P1] {
         let (state, [man, land, _]) = man_copies_the_land(actor, false);
         let mut save = serde_json::to_value(&state).unwrap();
-        assert!(!saved_copy(&mut save).contains_key("copied_stage_ability"));
+        assert!(!saved_copy(&mut save).contains_key(MARK));
         for state in [reload(&state), state] {
             assert!(!offers_kept(&state, man, VOLCANIC));
             assert!(!offers_kept(&state, land, VOLCANIC));
@@ -149,10 +180,10 @@ fn issue1557_older_save_plays_on_without_the_kept_ability() {
     for actor in [P0, P1] {
         let (state, [man, stage, _]) = man_copies_the_land(actor, true);
         assert_eq!(reload(&state).state_hash(), state.state_hash());
-        let mut save = serde_json::to_value(&state).unwrap();
-        let mark = saved_copy(&mut save).remove("copied_stage_ability");
-        assert_eq!(mark, Some(Value::Bool(true)));
-        let old: GameState = serde_json::from_value(save).unwrap();
+        let save = older_save(&state, man);
+        assert!(loads(&save));
+        let old: GameState = serde_json::from_value(save.clone()).unwrap();
+        assert_eq!(serde_json::to_value(&old).unwrap(), save);
         assert_ne!(old.state_hash(), state.state_hash());
         assert!(!offers_kept(&old, man, VOLCANIC));
         live_and_reloaded(old, actor, |state| {
@@ -203,5 +234,143 @@ fn issue1557_another_absorbing_man_copies_the_kept_ability_too() {
             is_a(&state, other, SEA);
             is_the_man_as_volcanic(&state, man);
         }
+    }
+}
+
+/// A save without the mark and one that says `false` are the same game. It is
+/// saved without the mark again.
+#[test]
+fn issue1557_a_mark_left_out_is_the_same_as_false() {
+    for actor in [P0, P1] {
+        for stage in [true, false] {
+            let (state, _) = man_copies_the_land(actor, stage);
+            let mut left_out = serde_json::to_value(&state).unwrap();
+            let mark = saved_copy(&mut left_out).remove(MARK);
+            assert_eq!(mark, stage.then_some(Value::Bool(true)));
+            let mut written = left_out.clone();
+            saved_copy(&mut written).insert(MARK.to_owned(), Value::Bool(false));
+            let [left_out, written] =
+                [left_out, written].map(|save| serde_json::from_value::<GameState>(save).unwrap());
+            assert_eq!(left_out.state_hash(), written.state_hash());
+            let saved = serde_json::to_string(&left_out).unwrap();
+            assert_eq!(saved, serde_json::to_string(&written).unwrap());
+            assert!(!saved.contains(MARK));
+            if !stage {
+                assert_eq!(saved, serde_json::to_string(&state).unwrap());
+                assert_eq!(left_out.state_hash(), state.state_hash());
+            }
+        }
+    }
+}
+
+/// Without the mark his copy hashes only the fields that it had before.
+#[test]
+fn issue1557_the_hash_counts_the_mark_only_if_it_is_set() {
+    fn hashed(value: &impl Hash) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+    for actor in [P0, P1] {
+        let (state, _) = man_copies_the_land(actor, true);
+        let mut save = serde_json::to_value(&state).unwrap();
+        let copy = Value::Object(saved_copy(&mut save).clone());
+        let mut copy: AbsorbingCopyV1 = serde_json::from_value(copy).unwrap();
+        assert!(copy.copied_stage_ability && !copy.copied_prototype && !copy.copied_haste);
+        let before = hashed(&(
+            copy.host,
+            copy.until_turn_of,
+            copy.orig_card_def,
+            &copy.orig_name,
+            copy.orig_color_mask,
+            &copy.orig_subtype_ids,
+            copy.orig_face_index,
+            copy.orig_ward_generic,
+            copy.added_artifact,
+        ));
+        assert_ne!(hashed(&copy), before);
+        copy.copied_stage_ability = false;
+        assert_eq!(hashed(&copy), before);
+    }
+}
+
+/// One game is saved and loaded before every decision, from the choice what he
+/// copies to the end of the ability that he got from it. It stays the same as
+/// the game that is never saved.
+#[test]
+fn issue1557_the_mark_survives_a_save_at_every_decision() {
+    for actor in [P0, P1] {
+        let (mut live, [man, stage, sea]) = man_beside_the_land(actor, true);
+        let mut loaded = reload(&live);
+        let mut chosen = Vec::new();
+        let mut used = false;
+        for _ in 0..100 {
+            loaded = reload(&loaded);
+            let decision = next(&mut live);
+            assert_eq!(
+                format!("{:?}", next(&mut loaded)),
+                format!("{decision:?}"),
+                "{actor:?}"
+            );
+            assert_eq!(loaded.state_hash(), live.state_hash(), "{actor:?}");
+            let shown = live.objects.get(man).card_def;
+            if shown == id(SEA) {
+                break;
+            }
+            let action = match decision {
+                Decision::ChooseTargets { .. } => {
+                    let land = if shown == id(MAN) { stage } else { sea };
+                    chosen.push(land);
+                    Action::ChooseTarget(Target::Object(land))
+                }
+                Decision::CastSpellOrPass { .. } if shown == id(VOLCANIC) && !used => {
+                    used = true;
+                    for state in [&mut live, &mut loaded] {
+                        pool(state, actor, &[], 2);
+                    }
+                    Action::ActivateAbility(man, kept(VOLCANIC))
+                }
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::DeclareAttackers { .. } => Action::DeclareAttackers(Vec::new()),
+                Decision::DeclareBlockers { .. } => Action::DeclareBlockers(Vec::new()),
+                other => panic!("unexpected decision {other:?}"),
+            };
+            act(&mut live, action.clone());
+            act(&mut loaded, action);
+        }
+        assert_eq!(chosen, [stage, sea], "{actor:?}");
+        for state in [&live, &loaded] {
+            is_a(state, man, SEA);
+            assert!(offers_kept(state, man, SEA));
+        }
+    }
+}
+
+/// A mark needs the entry that lets the ability resolve. The game always writes
+/// both, so a save with the mark alone is refused, on a copy of a Stage as on a
+/// copy of a plain land. A mark from an earlier stay on the battlefield does
+/// nothing.
+#[test]
+fn issue1557_load_refuses_a_mark_that_does_not_fit() {
+    for actor in [P0, P1] {
+        let (mut state, [man, _, _]) = man_copies_the_land(actor, true);
+        let save = serde_json::to_value(&state).unwrap();
+        assert!(loads(&save));
+        let mut alone = save.clone();
+        forget_stage(&mut alone, &state, man);
+        assert!(!loads(&alone));
+
+        let (plain, _) = man_copies_the_land(actor, false);
+        let mut plain = serde_json::to_value(&plain).unwrap();
+        assert!(loads(&plain));
+        saved_copy(&mut plain).insert(MARK.to_owned(), Value::Bool(true));
+        assert!(!loads(&plain));
+
+        die(&mut state, man);
+        let mut stale = serde_json::to_value(&state).unwrap();
+        stale["eternal_v1"]["c8c"]["absorbing_copies"] =
+            save["eternal_v1"]["c8c"]["absorbing_copies"].clone();
+        assert_eq!(saved_copy(&mut stale)[MARK], true);
+        assert!(loads(&stale));
     }
 }
