@@ -348,8 +348,9 @@ enum WardGrantStart {
 ///
 /// Only the plain removals of [`sure_removal_timestamp`] count, and only if
 /// they are surely later. The game still keeps some removals that have ended
-/// (#1502, #1603) and doesn't know every timestamp (#1541). Any other removal
-/// takes no ward, and never changes what a plain one does.
+/// (#1603), an older save can hold more (#1502), and the game doesn't know every
+/// timestamp (#1541). Any other removal takes no ward, and never changes what a
+/// plain one does.
 pub(crate) fn granted_ward_survives(state: &GameState, host: ObjectId, source: ObjectId) -> bool {
     let Some(removed_at) = sure_removal_timestamp(state, host) else {
         return true;
@@ -368,8 +369,9 @@ pub(crate) fn granted_ward_survives(state: &GameState, host: ObjectId, source: O
 ///
 /// Three others don't count yet. A game saved under rules 91 can still hold
 /// the effect of a Tishana's Tidebinder that phased out, which ended it, and
-/// nothing in the save shows that. The Wondrous Wasp's record outlives its
-/// effect (#1502). A game imported from an older infoset export can hold a
+/// nothing in the save shows that. A game saved under rules 98 or earlier can
+/// still hold the effect of a Wondrous Wasp that phased out and came back
+/// (#1502). A game imported from an older infoset export can hold a
 /// wrong time for Oko's (#1711).
 fn sure_removal_timestamp(state: &GameState, host: ObjectId) -> Option<u64> {
     let live = state

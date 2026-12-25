@@ -116,7 +116,7 @@ pub struct EndedSuppressionV1 {
     pub history_len: u64,
 }
 
-/// The rows that may still explain a payment, oldest first.
+/// The rows of the saved state, oldest first.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(transparent)]
 pub struct EndedSuppressionsV1(pub Vec<EndedSuppressionV1>);
@@ -320,7 +320,7 @@ pub(crate) fn on_zone_change(
     rows.retain(|row| first_payment.is_some_and(|at| at < row.history_len));
 }
 
-/// The rows that may still explain a payment.
+/// The rows of the saved state.
 pub(crate) fn ended_suppressions(state: &GameState) -> &[EndedSuppressionV1] {
     read_state(state).map_or(&[][..], |e5a| e5a.ended_suppressions.0.as_slice())
 }

@@ -748,8 +748,8 @@ fn issue1600_tishanas_tidebinder_leaves_the_granted_ward() {
     }
 }
 
-/// The game can keep The Wondrous Wasp's effect after it ended (#1502), so it
-/// takes no ward yet.
+/// A game saved under rules 98 or earlier can hold The Wondrous Wasp's effect
+/// after it ended (#1502), so it takes no ward yet.
 #[test]
 fn issue1600_the_wondrous_wasp_leaves_the_granted_ward() {
     for me in SEATS {
