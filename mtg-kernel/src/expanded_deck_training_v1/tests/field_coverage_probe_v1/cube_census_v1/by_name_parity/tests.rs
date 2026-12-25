@@ -345,7 +345,7 @@ fn views(pair: &Pair) -> [Value; 2] {
     };
     [
         census_view(decision, pair.census_state()),
-        trainer_view(&pair.trainer, d).unwrap(),
+        trainer_view(&pair.trainer, d).unwrap().0,
     ]
 }
 

@@ -24,20 +24,27 @@ use crate::ids::PlayerId;
 use crate::limited_session_v1::{
     LimitedJsonlServerV1, LimitedReplyBodyV1, LimitedReplyV1, LIMITED_LONDON_HANDOFF_SCHEMA_V1,
 };
-use crate::rl::{card_name, make_legal_action_v5, PlayerSeatV1};
+use crate::policy_surface_v5::PolicyActionV5;
+use crate::rl::{
+    bind_staged_trigger_order_wire_source_v1, card_name, make_legal_action_v5, ActionSemanticV1,
+    PlayerSeatV1,
+};
 use crate::rl_session::{
     FastActorResponseV1, FastActorSessionV1, RlSessionDecisionV1, RlSessionTerminalV1,
 };
 use crate::state::GameState;
+use crate::surface::SurfaceAction;
 
 /// `physical_decision` is the decision's number and which part of it this is,
-/// `legal_actions` the index, id and meaning of each row in order,
-/// `known_hand_cards` what the acting player is shown of the hands, and
-/// `hand_knowledge` what the game holds as known for both players.
-const AT_EACH_DECISION: [&str; 6] = [
+/// `trigger_order` each row of `trigger_order_row`, `legal_actions` the index,
+/// id and meaning of each row in order, `known_hand_cards` what the acting
+/// player is shown of the hands, and `hand_knowledge` what the game holds as
+/// known for both players.
+const AT_EACH_DECISION: [&str; 7] = [
     "step",
     "acting_player",
     "physical_decision",
+    "trigger_order",
     "legal_actions",
     "known_hand_cards",
     "hand_knowledge",
@@ -127,6 +134,8 @@ struct Pair {
     reply: LimitedReplyV1,
     episode: ExpandedEpisodeV1,
     trainer: FastActorSessionV1,
+    /// How many of the trainer's rows got another source name so far.
+    renamed_trigger_rows: u64,
 }
 
 impl Pair {
@@ -156,6 +165,7 @@ impl Pair {
             reply,
             episode,
             trainer,
+            renamed_trigger_rows: 0,
         })
     }
 
@@ -297,7 +307,31 @@ fn hand_knowledge(state: &GameState) -> Value {
     json!(seats.map(|observer| seats.map(|owner| known(observer, owner))))
 }
 
+/// More than seven triggers of one player are put in order one by one. This is
+/// a row of such an order without the name of its source: the trigger, the
+/// earlier picks, how many wait, and the order that the engine gets. The last
+/// entry is true if a source that the player sees got another name.
+fn trigger_order_row(row: &ActionSemanticV1, order: &[usize], seen_but_renamed: bool) -> Value {
+    let mut row = json!(row);
+    row.as_object_mut().unwrap().remove("source").unwrap();
+    row["order"] = json!(order);
+    row["seen_but_renamed"] = json!(seen_but_renamed);
+    row
+}
+
 fn census_view(decision: &RlSessionDecisionV1, state: &GameState) -> Value {
+    let rows = decision.legal_actions.iter().map(|row| &row.semantic);
+    let trigger_order = rows.filter_map(|row| match row {
+        ActionSemanticV1::ChooseTriggerOrderNext {
+            trigger_index,
+            ordered_prefix,
+            ..
+        } => {
+            let order = [ordered_prefix.as_slice(), &[*trigger_index]].concat();
+            Some(trigger_order_row(row, &order, false))
+        }
+        _ => None,
+    });
     json!({
         "step": decision.step,
         "acting_player": decision.acting_player,
@@ -306,6 +340,7 @@ fn census_view(decision: &RlSessionDecisionV1, state: &GameState) -> Value {
             "part": decision.substep_index,
             "parts": decision.substep_count,
         },
+        "trigger_order": trigger_order.collect::<Vec<_>>(),
         "legal_actions": decision.legal_actions,
         "known_hand_cards": decision.observation.known_hand_cards,
         "hand_knowledge": hand_knowledge(state),
@@ -316,7 +351,16 @@ fn census_view(decision: &RlSessionDecisionV1, state: &GameState) -> Value {
 /// shows a card by its number and leaves the name empty, so the number's name
 /// is added here. The rows get their ids from the function that the JSON
 /// interface uses.
-fn trainer_view(session: &FastActorSessionV1, d: FastActorDecisionV1) -> Result<Value, String> {
+///
+/// The stored rows of a trigger order name each source as it is now. The JSON
+/// interface and the trainer's own export for Python name one that is hidden
+/// or gone as it was. So `trigger_order` shows the stored rows without the
+/// name, and `legal_actions` has the name that both of them give. No other row
+/// changes. The number is how many rows got another name.
+fn trainer_view(
+    session: &FastActorSessionV1,
+    d: FastActorDecisionV1,
+) -> Result<(Value, u64), String> {
     let _scope = crate::flat_policy_v6::v9_scope_v1();
     let mut view = session
         .flat_policy_observation_raw_v4(d)
@@ -326,18 +370,37 @@ fn trainer_view(session: &FastActorSessionV1, d: FastActorDecisionV1) -> Result<
             card.card_name = card_name(card.stable.card_db_id);
         }
     }
-    let rows = session
-        .diagnostic_current_action_semantics()
-        .ok_or("the trainer's decision has no rows")?
-        .into_iter()
-        .enumerate()
-        .map(|(index, meaning)| make_legal_action_v5(index as u32, meaning, None))
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|error| format!("a row of the trainer has no id: {error}"))?;
-    if rows.len() != d.legal_action_count as usize {
-        return Err(format!("{} rows of {}", rows.len(), d.legal_action_count));
+    let (_, stored) = session
+        .current_origin_and_candidates_v9()
+        .ok_or("the trainer's decision has no rows")?;
+    if stored.len() != d.legal_action_count as usize {
+        return Err(format!("{} rows of {}", stored.len(), d.legal_action_count));
     }
-    Ok(json!({
+    let waiting = &view.projection.surface.engine_context.pending_triggers;
+    let (mut trigger_order, mut renamed) = (Vec::new(), 0);
+    let mut rows = Vec::with_capacity(stored.len());
+    for (index, row) in stored.iter().enumerate() {
+        let mut meaning = row.semantic.clone();
+        if let ActionSemanticV1::ChooseTriggerOrderNext { trigger_index, .. } = row.semantic {
+            let PolicyActionV5::Surface(SurfaceAction::Action(
+                crate::engine::Action::OrderTriggers(order),
+            )) = &row.policy_action
+            else {
+                return Err(format!("a trigger's row does {:?}", row.policy_action));
+            };
+            bind_staged_trigger_order_wire_source_v1(session.game_state(), &mut meaning)
+                .map_err(|error| format!("a trigger's source has no name: {error}"))?;
+            let other_name = meaning != row.semantic;
+            let seen = waiting[trigger_index].source.is_some();
+            trigger_order.push(trigger_order_row(&row.semantic, order, seen && other_name));
+            renamed += u64::from(other_name);
+        }
+        rows.push(
+            make_legal_action_v5(index as u32, meaning, None)
+                .map_err(|error| format!("a row of the trainer has no id: {error}"))?,
+        );
+    }
+    let view = json!({
         "step": d.step,
         "acting_player": d.acting_player,
         "physical_decision": {
@@ -345,10 +408,12 @@ fn trainer_view(session: &FastActorSessionV1, d: FastActorDecisionV1) -> Result<
             "part": d.substep_index,
             "parts": d.substep_count,
         },
+        "trigger_order": trigger_order,
         "legal_actions": rows,
         "known_hand_cards": view.known_hand_cards,
         "hand_knowledge": hand_knowledge(session.game_state()),
-    }))
+    });
+    Ok((view, renamed))
 }
 
 /// The first of `names` on which the sides differ or that a side lacks.
@@ -367,20 +432,25 @@ fn play(
     pair: Result<Pair, Stop>,
     pick: impl FnMut(&Pair, &RlSessionDecisionV1) -> Option<usize>,
 ) -> Value {
-    match pair {
-        Ok(pair) => {
+    let mut renamed = 0;
+    let mut row = match pair {
+        Ok(mut pair) => {
             let paths = pair.paths();
-            let mut row = play_on(game, pair, pick);
+            let mut row = play_on(game, &mut pair, pick);
             row["paths"] = paths;
+            renamed = pair.renamed_trigger_rows;
             row
         }
         Err(stop) => error_row(game, 0, None, stop),
-    }
+    };
+    row["renamed_trigger_rows"] = json!(renamed);
+    row
 }
 
+/// Plays on from the live decision, which is compared too.
 fn play_on(
     game: &Game,
-    mut pair: Pair,
+    pair: &mut Pair,
     mut pick: impl FnMut(&Pair, &RlSessionDecisionV1) -> Option<usize>,
 ) -> Value {
     let mut decisions = 0;
@@ -390,10 +460,11 @@ fn play_on(
             (LimitedReplyBodyV1::Decision { decision }, FastActorResponseV1::Decision(d)) => {
                 let step = decision.step;
                 let census = census_view(decision, pair.census_state());
-                let trainer = match trainer_view(&pair.trainer, d) {
+                let (trainer, renamed) = match trainer_view(&pair.trainer, d) {
                     Ok(view) => view,
                     Err(error) => return error_row(game, decisions, Some(step), ("fast", error)),
                 };
+                pair.renamed_trigger_rows += renamed;
                 if let Some(field) = difference(&AT_EACH_DECISION, &census, &trainer) {
                     let sides = [&census[field], &trainer[field]];
                     return differing_row(game, decisions, step, field, sides);
@@ -406,7 +477,7 @@ fn play_on(
                 if known.iter().any(|cards| !cards.is_empty()) {
                     with_known_cards[usize::from(d.acting_player == PlayerSeatV1::P1)] += 1;
                 }
-                match pick(&pair, decision) {
+                match pick(pair, decision) {
                     Some(index) => (step, index),
                     None => return json!({"result": "prefix", "decisions_compared": decisions}),
                 }
@@ -541,6 +612,13 @@ fn plan(inputs: &Value, pool: &CubePoolV1, games: &[Game]) -> Value {
         "compared_at_the_end": AT_THE_END,
         "names_of_known_hand_cards": "The census's view gives the number and the name of each \
              card. The trainer's view gives the number, and the check adds the number's name.",
+        "names_of_trigger_sources": "More than seven triggers of one player are put in order one \
+             by one. The trainer's stored rows name each source as it is now. The census's rows \
+             name a source that is hidden or gone as it was. trigger_order compares the stored \
+             rows without the name. Then the check gives the trainer's rows the name that the \
+             census and the trainer's own export give, and legal_actions compares whole rows. A \
+             source that the player sees must keep its stored name. The report counts the rows \
+             that got another name.",
         "games": deals.collect::<Vec<_>>(),
     })
 }
@@ -569,6 +647,7 @@ fn cube_json_limited_fast_engine_windows_parity_by_name_v1() {
     let paths = expected_paths();
     let mut on_these_paths = 0;
     let mut with_known_cards = [0u64; 2];
+    let (mut renamed_rows, mut renamed_games) = (0, 0);
     for row in &mut rows {
         let shown = row.as_object_mut().unwrap().remove("paths");
         on_these_paths += usize::from(shown.as_ref() == Some(&paths));
@@ -576,6 +655,9 @@ fn cube_json_limited_fast_engine_windows_parity_by_name_v1() {
             let seen = &row["decisions_with_known_cards"][seat];
             *total += seen.as_u64().unwrap_or(0);
         }
+        let renamed = row["renamed_trigger_rows"].as_u64().unwrap_or(0);
+        renamed_rows += renamed;
+        renamed_games += u64::from(renamed > 0);
     }
     let mut summary = run.summary("cube_limited_fast_parity/v2", &rows);
     summary["program"] = plan["program"].clone();
@@ -584,6 +666,8 @@ fn cube_json_limited_fast_engine_windows_parity_by_name_v1() {
     summary["paths"] = paths;
     summary["games_on_these_paths"] = json!(on_these_paths);
     summary["decisions_with_known_cards"] = json!(with_known_cards);
+    summary["renamed_trigger_rows"] = json!(renamed_rows);
+    summary["games_with_renamed_trigger_rows"] = json!(renamed_games);
     let mut record = summary.clone();
     record["rows"] = json!(rows);
     run.finish(&summary, &record);
