@@ -533,7 +533,10 @@ const TIMESTAMPS: &[&str] = &[
 ];
 
 /// Lists under a "timestamp" name. Exports refuse a game with one (#1732).
-const REFUSED: &[&str] = &["RainGrantTimestampsV1", "SagaGrantTimestampsV1"];
+const REFUSED: &[&str] = &["RainGrantTimestampsV1"];
+
+/// Such a list whose rows get names for the export. Only version 1 refuses it.
+const NAMED: &[&str] = &["SagaGrantTimestampsV1"];
 
 /// Numbers that are no timestamps: identifiers, history positions and random
 /// seeds.
@@ -604,7 +607,7 @@ fn issue1711_a_new_saved_number_is_sorted_into_a_list() {
             }
         }
     }
-    let known: BTreeSet<String> = [TIMESTAMPS, REFUSED, OTHER]
+    let known: BTreeSet<String> = [TIMESTAMPS, REFUSED, NAMED, OTHER]
         .concat()
         .into_iter()
         .map(String::from)

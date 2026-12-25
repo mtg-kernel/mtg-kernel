@@ -78,6 +78,14 @@ const UNNAMED_V1: [&str; 6] = [
 /// Rows `[[Vehicle, zone change count], creatures]`.
 const CREW_V1: &str = "/standard_v1/crew_members";
 
+/// The Eternal fields that hold rows `[Urza's Saga, chapter, timestamp]`.
+const VINTAGE_V1: &str = "/eternal_v1/vintage";
+/// The saved name of that list. The walk takes every number below a name with
+/// "timestamp" for one.
+const SAGA_GRANTS_V1: &str = "saga_grant_timestamps";
+/// Its name while its rows have names.
+const NAMED_SAGA_GRANTS_V1: &str = "saga_grants";
+
 /// Whether `row` is `[card, zone change count, ...]`.
 fn is_unnamed(row: &Value) -> bool {
     row.as_array()
@@ -113,6 +121,20 @@ pub(super) fn name_rows(tagged: &mut Value) {
             rows.iter_mut().for_each(name);
         }
     }
+    let vintage = tagged.pointer_mut(VINTAGE_V1);
+    if let Some(vintage) = vintage.and_then(Value::as_object_mut) {
+        let grants = vintage.get(SAGA_GRANTS_V1).and_then(Value::as_array);
+        let grants = grants.into_iter().flatten().map(|row| {
+            let [host, chapter, timestamp] = row.as_array()?.as_slice() else {
+                return None;
+            };
+            Some(json!({"host": host, "chapter": chapter, "timestamp": timestamp}))
+        });
+        if let Some(grants @ [_, ..]) = grants.collect::<Option<Vec<_>>>().as_deref() {
+            vintage.insert(NAMED_SAGA_GRANTS_V1.into(), json!(grants));
+            vintage.remove(SAGA_GRANTS_V1);
+        }
+    }
     let crews = tagged.pointer_mut(CREW_V1).and_then(Value::as_array_mut);
     let is_crew = |row: &Value| {
         let row = row.as_array().filter(|row| row.len() == 2);
@@ -133,6 +155,15 @@ pub(super) fn name_rows(tagged: &mut Value) {
 
 /// Gives the rows their saved shape again, after the last walk.
 pub(super) fn unname_rows(tagged: &mut Value) {
+    let vintage = tagged.pointer_mut(VINTAGE_V1);
+    if let Some(vintage) = vintage.and_then(Value::as_object_mut) {
+        if let Some(Value::Array(mut grants)) = vintage.remove(NAMED_SAGA_GRANTS_V1) {
+            for row in &mut grants {
+                *row = json!([row["host"], row["chapter"], row["timestamp"]]);
+            }
+            vintage.insert(SAGA_GRANTS_V1.into(), Value::Array(grants));
+        }
+    }
     for path in UNNAMED_V1.into_iter().chain([CREW_V1]) {
         let rows = tagged.pointer_mut(path).and_then(Value::as_array_mut);
         rows.into_iter().flatten().for_each(unname);
@@ -151,7 +182,7 @@ pub(super) fn unname_rows(tagged: &mut Value) {
 /// that has been hidden since. When the same card is played again, most lists
 /// replace its old row. A row that stayed would tell that it was the other one
 /// of two equal cards.
-const PAST_ROWS_V1: [&str; 8] = [
+const PAST_ROWS_V1: [&str; 10] = [
     "/standard_v1/class_levels",
     "/standard_v1/crewed_creatures",
     "/standard_v1/hasty_copies",
@@ -160,6 +191,8 @@ const PAST_ROWS_V1: [&str; 8] = [
     "/standard_v1/crew_members",
     "/eternal_v1/c6b/graveyard_entries",
     "/eternal_v1/c6b/six_casts",
+    "/eternal_v1/vintage/saga_abilities",
+    "/eternal_v1/vintage/saga_grants",
 ];
 
 /// The card that `value` names, with its zone change count.
@@ -193,7 +226,7 @@ pub(super) fn drop_lost_rows(state: &GameState, projection: &ProjectionV1, tagge
             continue;
         };
         rows.retain(|row| {
-            let parts = [Some(row), row.get(0), row.get(1)];
+            let parts = [Some(row), row.get("host"), row.get(0), row.get(1)];
             !parts.into_iter().flatten().any(lost)
         });
     }
