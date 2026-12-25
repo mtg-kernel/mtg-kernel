@@ -2271,18 +2271,24 @@ fn swiftspear_as_an_artifact(state: &mut GameState) -> ObjectId {
 /// P0's Assimilation Aegis exiles P1's Yotian Frontliner and is attached to
 /// P0's `host`, which becomes a copy of that artifact creature.
 fn aegis_makes_a_frontliner(state: &mut GameState, host: ObjectId) {
-    let frontliner = put(state, PlayerId::P1, "Yotian Frontliner", Zone::Battlefield);
+    aegis_copies(state, host, "Yotian Frontliner");
+}
+
+/// P0's Assimilation Aegis exiles P1's creature `name` and is attached to P0's
+/// `host`, which becomes a copy of it.
+fn aegis_copies(state: &mut GameState, host: ObjectId, name: &str) {
+    let original = put(state, PlayerId::P1, name, Zone::Battlefield);
     let aegis = put(state, PlayerId::P0, "Assimilation Aegis", Zone::Hand);
     add_mana(state, PlayerId::P0, &[ManaColor::W, ManaColor::U], 1);
     assert!(castable(state, aegis));
     crate::issue_v1::step(state, Action::CastSpell(aegis)).unwrap();
-    choose_once(state, frontliner);
-    assert_eq!(state.objects.get(frontliner).zone, Zone::Exile);
+    choose_once(state, original);
+    assert_eq!(state.objects.get(original).zone, Zone::Exile);
     add_mana(state, PlayerId::P0, &[], 2);
     next(state);
     crate::issue_v1::step(state, Action::ActivateAbility(aegis, 0)).unwrap();
     choose_once(state, host);
-    assert_eq!(state.objects.get(host).name, "Yotian Frontliner");
+    assert_eq!(state.objects.get(host).name, name);
 }
 
 /// Resolves the stack and chooses `target` for the one targeted ability.
@@ -2420,6 +2426,124 @@ fn issue1621_printed_bargain_payments_need_no_stats() {
         let furnace = bargain_for_an_ouphe(&mut state, paid);
         check_changed_payments(&state, 0, false);
         ouphe_exiles(state, furnace);
+    }
+}
+
+/// P0's `host` is a copy of the Enduring creature `name` and dies. The copied
+/// trigger, which returns it, still waits.
+fn dies_as(state: &mut GameState, host: &str, name: &str) -> ObjectId {
+    let creature = put(state, PlayerId::P0, host, Zone::Battlefield);
+    if host == "Soulstone Sanctuary" {
+        // It becomes a creature for good.
+        add_mana(state, PlayerId::P0, &[], 4);
+        next(state);
+        crate::issue_v1::step(state, Action::ActivateAbility(creature, 0)).unwrap();
+        settled(state);
+        assert_eq!(power_toughness(state, creature), (3, 3));
+    }
+    aegis_copies(state, creature, name);
+    move_to(state, creature, Zone::Graveyard);
+    next(state);
+    assert_eq!(state.stack.len(), 1);
+    assert_eq!(state.stack[0].source, creature);
+    creature
+}
+
+fn move_to(state: &mut GameState, object: ObjectId, zone: Zone) {
+    mtg_kernel::event::propose_and_commit(
+        state,
+        mtg_kernel::event::ProposedEvent::zone_change(object, zone),
+    );
+    assert_eq!(state.objects.get(object).zone, zone);
+}
+
+/// The returned card is an enchantment and nothing else. Its card doesn't show
+/// that once it has been sacrificed (#1664).
+#[test]
+fn issue1664_a_card_that_came_back_as_an_enchantment_pays_for_bargain() {
+    use mtg_kernel::card_def::CardType;
+    for (host, name) in [
+        ("Monastery Swiftspear", "Enduring Innocence"),
+        ("Monastery Swiftspear", "Enduring Curiosity"),
+        ("Soulstone Sanctuary", "Enduring Innocence"),
+    ] {
+        let mut state = ready();
+        let returned = dies_as(&mut state, host, name);
+        settled(&mut state);
+        let live = state.objects.get(returned);
+        assert_eq!(live.zone, Zone::Battlefield);
+        assert_eq!(live.name, host);
+        for (card_type, expected) in [
+            (CardType::Enchantment, true),
+            (CardType::Creature, false),
+            (CardType::Artifact, false),
+            (CardType::Land, false),
+        ] {
+            assert_eq!(
+                engine::object_has_type(&state, returned, card_type),
+                expected,
+                "{host}, {card_type:?}"
+            );
+        }
+        let furnace = bargain_for_an_ouphe(&mut state, returned);
+        assert_eq!(state.objects.get(returned).zone, Zone::Graveyard);
+        // It left as no creature, so its last stats aren't what proves it.
+        check_changed_payments(&state, 0, false);
+        ouphe_exiles(state, furnace);
+    }
+}
+
+/// The same card comes back by another effect, as a plain creature. Bargain
+/// doesn't offer it. The history has the same moves as above: once while the
+/// copied trigger waits, which then does nothing, and once after the
+/// enchantment has died and Dread Return has brought the card back.
+#[test]
+fn issue1664_a_creature_that_came_back_as_itself_does_not_pay_for_bargain() {
+    use mtg_kernel::card_def::CardType;
+    for died_twice in [false, true] {
+        let mut state = ready();
+        let swiftspear = dies_as(&mut state, "Monastery Swiftspear", "Enduring Innocence");
+        if died_twice {
+            settled(&mut state);
+            move_to(&mut state, swiftspear, Zone::Graveyard);
+            settled(&mut state);
+            assert_eq!(state.objects.get(swiftspear).zone, Zone::Graveyard);
+            let dread_return = put(&mut state, PlayerId::P0, "Dread Return", Zone::Hand);
+            let mana = [ManaColor::B, ManaColor::B];
+            add_mana(&mut state, PlayerId::P0, &mana, 2);
+            cast(&mut state, dread_return, &[Target::Object(swiftspear)]);
+        } else {
+            move_to(&mut state, swiftspear, Zone::Battlefield);
+        }
+        settled(&mut state);
+        let live = state.objects.get(swiftspear);
+        assert_eq!(live.zone, Zone::Battlefield);
+        assert!(!live.v4.enduring_enchantment_v1);
+        assert!(engine::object_has_type(
+            &state,
+            swiftspear,
+            CardType::Creature
+        ));
+        let ouphe = put(&mut state, PlayerId::P0, "Troublemaker Ouphe", Zone::Hand);
+        add_mana(&mut state, PlayerId::P0, &[ManaColor::G], 1);
+        assert!(castable(&mut state, ouphe));
+        crate::issue_v1::step(&mut state, Action::CastSpell(ouphe)).unwrap();
+        // Assimilation Aegis can pay, so the question comes.
+        assert!(matches!(
+            next(&mut state),
+            Decision::ChooseEffectOption { .. }
+        ));
+        crate::issue_v1::step(&mut state, Action::ChooseEffectOption(1)).unwrap();
+        let Decision::ChooseCostTargets { candidates, .. } = next(&mut state) else {
+            panic!("bargain asks what to sacrifice");
+        };
+        let names: Vec<&str> = candidates
+            .iter()
+            .map(|&id| state.objects.get(id).name.as_str())
+            .collect();
+        assert_eq!(names, ["Assimilation Aegis"]);
+        let swiftspear = Action::ChooseCostTarget(swiftspear);
+        assert!(crate::issue_v1::step(&mut state, swiftspear).is_err());
     }
 }
 

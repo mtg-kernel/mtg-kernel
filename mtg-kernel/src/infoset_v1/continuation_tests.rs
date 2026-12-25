@@ -1198,6 +1198,289 @@ fn issue1646_a_token_land_paid_for_bargain_exports_and_resumes() {
     }
 }
 
+/// #1664: `me`'s Monastery Swiftspear died as a copy of Enduring Innocence
+/// and came back as an enchantment. Returns the game before and after `me`
+/// sacrifices it for Troublemaker Ouphe's bargain, and the card.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn enduring_bargain(me: PlayerId) -> ([GameState; 2], [Vec<u16>; 2], ObjectId) {
+    let id = |name: &str| card_id_by_name(name).unwrap();
+    let mut lists = [Vec::new(), Vec::new()];
+    lists[me.index()] = [
+        "Assimilation Aegis",
+        "Monastery Swiftspear",
+        "Troublemaker Ouphe",
+    ]
+    .map(id)
+    .to_vec();
+    lists[me.opponent().index()] = ["Enduring Innocence", "Lightning Bolt", "Burst Lightning"]
+        .map(id)
+        .to_vec();
+    let mut state = copy_game_starting(&lists, &ALTERNATE_THREE, me);
+    let swiftspear = hand_card(&state, me, id("Monastery Swiftspear"));
+    let innocence = hand_card(&state, me.opponent(), id("Enduring Innocence"));
+    let aegis = hand_card(&state, me, id("Assimilation Aegis"));
+    for creature in [swiftspear, innocence] {
+        let entry = ProposedEvent::zone_change(creature, Zone::Battlefield);
+        propose_and_commit(&mut state, entry);
+    }
+    // Resolves the stack and chooses `target` once.
+    let resolve = |state: &mut GameState, target: Option<ObjectId>| {
+        let mut target = target.map(Target::Object);
+        for _ in 0..40 {
+            let action = match advance_until_decision(state) {
+                Decision::CastSpellOrPass { .. } if state.stack.is_empty() => return,
+                Decision::CastSpellOrPass { .. } => Action::Pass,
+                Decision::ChooseTargets { .. } => target
+                    .take()
+                    .map_or(Action::FinishEffectSelection, Action::ChooseTarget),
+                other => panic!("unexpected decision: {other:?}"),
+            };
+            act(state, action).unwrap();
+        }
+        panic!("the stack never emptied");
+    };
+    resolve(&mut state, None);
+    let mana = [(ManaColor::W, 1), (ManaColor::U, 1), (ManaColor::C, 1)];
+    float(&mut state, me, &mana);
+    act(&mut state, Action::CastSpell(aegis)).unwrap();
+    resolve(&mut state, Some(innocence));
+    float(&mut state, me, &[(ManaColor::C, 2)]);
+    act(&mut state, Action::ActivateAbility(aegis, 0)).unwrap();
+    resolve(&mut state, Some(swiftspear));
+    let copied = state.objects.get(swiftspear).card_def;
+    assert_eq!(copied, id("Enduring Innocence"));
+    let death = ProposedEvent::zone_change(swiftspear, Zone::Graveyard);
+    propose_and_commit(&mut state, death);
+    resolve(&mut state, None);
+    let live = state.objects.get(swiftspear);
+    assert_eq!(live.zone, Zone::Battlefield);
+    assert!(live.v4.enduring_enchantment_v1);
+    float(&mut state, me, &[(ManaColor::G, 1), (ManaColor::C, 1)]);
+    // The opponent keeps a response, so that no pass is forced.
+    float(&mut state, me.opponent(), &[(ManaColor::R, 1)]);
+    advance_until_decision(&mut state);
+    let before = state.clone();
+    let ouphe = hand_card(&state, me, id("Troublemaker Ouphe"));
+    act(&mut state, Action::CastSpell(ouphe)).unwrap();
+    loop {
+        let action = match advance_until_decision(&mut state) {
+            Decision::ChooseEffectOption { .. } => Action::ChooseEffectOption(1),
+            Decision::ChooseCostTargets { candidates, .. } => {
+                assert!(candidates.contains(&swiftspear));
+                Action::ChooseCostTarget(swiftspear)
+            }
+            Decision::CastSpellOrPass { .. } => break,
+            other => panic!("unexpected decision: {other:?}"),
+        };
+        act(&mut state, action).unwrap();
+    }
+    assert_eq!(state.objects.get(swiftspear).zone, Zone::Graveyard);
+    assert_eq!(state.stack.len(), 1);
+    ([before, state], lists, swiftspear)
+}
+
+/// The paid Ouphe resolves in the game itself, in a saved copy and in every
+/// export mode that supports the game.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1664_a_returned_enchantment_paid_for_bargain_exports_and_resumes() {
+    // An Assimilation Aegis copy leaves a record that version 1 can't export,
+    // also after the copy has ended (#1560). The other modes export and resume
+    // both games.
+    const UNSUPPORTED: [&str; 1] = ["v1"];
+    let template = import_template();
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let ([before, waiting], lists, _) = enduring_bargain(me);
+        let resolves = |session: &mut FastActorSessionV1, at: &str| {
+            play(session, Next::Settle, at);
+            let state = session.game_state();
+            let ouphe = card_id_by_name("Troublemaker Ouphe").unwrap();
+            let battlefield = &state.players[me.index()].battlefield;
+            assert!(
+                battlefield
+                    .iter()
+                    .any(|&id| state.objects.get(id).card_def == ouphe),
+                "{at}"
+            );
+            public_outcome(state)
+        };
+        let saved = serde_json::from_slice(&serde_json::to_vec(&waiting).unwrap()).unwrap();
+        let [live, saved] = [(waiting.clone(), "live"), (saved, "saved")].map(|(game, at)| {
+            let mut session =
+                FastActorSessionV1::import_infoset_with_surface_v1(&template, game, 0, None);
+            resolves(&mut session, &format!("{me:?}, {at}"))
+        });
+        assert_eq!(live, saved);
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [PlayerId::P0, PlayerId::P1] {
+                let at = format!("{me:?}, {mode}, {viewer:?}");
+                let exports =
+                    [&before, &waiting].map(|game| export(&token_input(game, viewer, &lists)));
+                if UNSUPPORTED.contains(&mode) {
+                    for result in exports {
+                        let Err(refusal) = result else {
+                            panic!("{at}: this mode is supported now");
+                        };
+                        assert!(
+                            matches!(
+                                &refusal,
+                                ExportErrorV1::Refused {
+                                    code: RefusalCodeV1::R2,
+                                    detail,
+                                } if detail.contains("copied_card_defs")
+                            ),
+                            "{at}: {refusal:?}"
+                        );
+                    }
+                    continue;
+                }
+                let [_, out] = exports.map(|out| out.unwrap_or_else(|e| panic!("{at}: {e:?}")));
+                let payload = PayloadV1::new(&out, &template, viewer, 0).unwrap();
+                let payload = PayloadV1::from_bytes(&payload.to_bytes()).unwrap();
+                let mut imported = payload.import().unwrap_or_else(|e| panic!("{at}: {e}"));
+                assert_eq!(resolves(&mut imported, &at), live, "{at}");
+            }
+        }
+    }
+}
+
+/// The history proves the payment step by step: the card died as a copy of an
+/// Enduring creature that had its abilities, came back from the graveyard, and
+/// was then sacrificed. If one step is missing or belongs to another card or
+/// stay, the payment is refused. The eternal catalog asks for no proof.
+#[cfg(feature = "standard-magezero-fixtures")]
+#[test]
+fn issue1664_every_step_of_the_return_is_needed_to_prove_the_payment() {
+    type Edit<'a> = (&'a str, &'a dyn Fn(&mut GameState));
+    fn rows(game: &mut GameState) -> &mut [CommittedEvent] {
+        game.engine.event_history.iter_mut().into_slice()
+    }
+    // The position of the one row that `is_it` accepts.
+    fn only(game: &GameState, is_it: impl Fn(&CommittedEvent) -> bool) -> usize {
+        let history = game.engine.event_history.iter().enumerate();
+        let mut found = history.filter(|(_, row)| is_it(row));
+        let (at, _) = found.next().unwrap();
+        assert!(found.next().is_none());
+        at
+    }
+    for me in [PlayerId::P0, PlayerId::P1] {
+        let ([_, mut waiting], _, card) = enduring_bargain(me);
+        let printed = waiting.objects.get(card).card_def;
+        let ouphe = waiting.stack[0].source;
+        // An export names an earlier stay of a card by such a placeholder.
+        let mut stand_in = waiting.objects.get(card).clone();
+        stand_in.zone = Zone::Command;
+        stand_in.zone_change_count = 0;
+        let stand_in = waiting.objects.push(stand_in);
+        let creature = only(&waiting, |row| {
+            matches!(row, CommittedEvent::WasCreatureBeforeLeavingBattlefield { object, .. }
+                if *object == card)
+        });
+        let copy = only(&waiting, |row| {
+            matches!(row, CommittedEvent::LeftBattlefieldCopyV1 { source, .. }
+                if source.source == card)
+        });
+        let sacrifice = only(
+            &waiting,
+            |row| matches!(row, CommittedEvent::Sacrificed { object, .. } if *object == card),
+        );
+        let returned = only(&waiting, |row| {
+            matches!(row, CommittedEvent::ZoneChange {
+                object,
+                from: Zone::Graveyard,
+                to: Zone::Battlefield,
+                ..
+            } if *object == card)
+        });
+        let creature_later = |game: &mut GameState, by: u32| {
+            let CommittedEvent::WasCreatureBeforeLeavingBattlefield {
+                zone_change_count, ..
+            } = &mut rows(game)[creature]
+            else {
+                unreachable!()
+            };
+            *zone_change_count += by;
+        };
+        let edits: [Edit; 10] = [
+            ("nothing", &|_| {}),
+            ("a creature one stay later", &|game| creature_later(game, 1)),
+            ("a creature two stays later", &|game| {
+                creature_later(game, 2)
+            }),
+            ("a placeholder was the creature", &|game| {
+                rows(game)[creature] = CommittedEvent::WasCreatureBeforeLeavingBattlefield {
+                    object: stand_in,
+                    zone_change_count: 0,
+                };
+            }),
+            ("a placeholder was the copy", &|game| {
+                if let CommittedEvent::LeftBattlefieldCopyV1 { source, .. } = &mut rows(game)[copy]
+                {
+                    source.source = stand_in;
+                    source.zone_change_count = 0;
+                }
+            }),
+            ("a copy of another card", &|game| {
+                if let CommittedEvent::LeftBattlefieldCopyV1 { source, .. } = &mut rows(game)[copy]
+                {
+                    source.card_def = printed;
+                }
+            }),
+            ("no abilities", &|game| {
+                let CommittedEvent::WasCreatureBeforeLeavingBattlefield {
+                    object,
+                    zone_change_count,
+                } = rows(game)[creature]
+                else {
+                    unreachable!()
+                };
+                let lost = CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+                    object,
+                    zone_change_count,
+                };
+                let history = &mut game.engine.event_history;
+                history.insert(creature + 1, lost).unwrap();
+            }),
+            ("exiled instead of dead", &|game| {
+                let death = rows(game)[creature..returned].iter_mut();
+                let mut death = death.filter_map(|row| match row {
+                    CommittedEvent::ZoneChange { object, to, .. } if *object == card => Some(to),
+                    _ => None,
+                });
+                *death.next().unwrap() = Zone::Exile;
+            }),
+            ("back from exile", &|game| {
+                if let CommittedEvent::ZoneChange { from, .. } = &mut rows(game)[returned] {
+                    *from = Zone::Exile;
+                }
+            }),
+            // The payer owns the card, and still the sacrifice must be this one.
+            ("another card's sacrifice", &|game| {
+                if let CommittedEvent::Sacrificed { object, .. } = &mut rows(game)[sacrifice] {
+                    *object = ouphe;
+                }
+            }),
+        ];
+        for (label, edit) in edits {
+            let mut game = waiting.clone();
+            edit(&mut game);
+            let stops = loop {
+                match advance_until_decision(&mut game) {
+                    Decision::Halted { .. } => break true,
+                    Decision::CastSpellOrPass { .. } if game.stack.is_empty() => break false,
+                    Decision::CastSpellOrPass { .. } => {}
+                    other => panic!("unexpected decision: {other:?}"),
+                }
+                if act(&mut game, Action::Pass).is_err() {
+                    break true;
+                }
+            };
+            let expected = label != "nothing" && !cfg!(feature = "eternal-fixtures");
+            assert_eq!(stops, expected, "{me:?}, {label}");
+        }
+    }
+}
+
 /// Copies and tokens whose original has moved on, or that are gone
 /// themselves, and a ward whose grantor is gone.
 #[cfg(feature = "eternal-fixtures")]
