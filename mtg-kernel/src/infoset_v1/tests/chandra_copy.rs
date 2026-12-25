@@ -863,3 +863,134 @@ fn issue1691_a_waiting_standstill_trigger_keeps_how_the_stolen_spell_left() {
         }
     }
 }
+
+/// P1 has taken P0's Gigadrowse with Commandeer and turned it from one Island
+/// to another. P0's replicate trigger still waits (#1694).
+fn waiting_replicate(countered: bool) -> (GameState, [Vec<u16>; 2]) {
+    let mut lists = [
+        vec![id("Gigadrowse"), id("Counterspell")],
+        vec![id("Commandeer")],
+    ];
+    for list in &mut lists {
+        list.extend([id("Island"); 6]);
+    }
+    let mut state = copy_game(&lists, &[P0, P0, P1, P1, P1]);
+    let [first, last] = [(); 2].map(|()| {
+        let island = hand_card(&state, P1, id("Island"));
+        let entry = ProposedEvent::zone_change(island, Zone::Battlefield);
+        propose_and_commit(&mut state, entry);
+        Target::Object(island)
+    });
+    let blue = |amount| [(ManaColor::U, amount), (ManaColor::C, 5)];
+    let drowse = cast(&mut state, P0, "Gigadrowse", &blue(2)[..1], Some(first));
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::ChooseEffectOption {
+            option_count: 2,
+            ..
+        }
+    ));
+    issue_and_step_for_test(&mut state, Action::ChooseEffectOption(1)).unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    issue_and_step_for_test(&mut state, Action::Pass).unwrap();
+    let original = Some(Target::Object(drowse));
+    cast(&mut state, P1, "Commandeer", &blue(2), original);
+    pass_both(&mut state);
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::ChooseEffectTargets { player: P1, .. }
+    ));
+    issue_and_step_for_test(&mut state, Action::ChooseEffectTarget(last)).unwrap();
+    assert!(matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { player: P0, .. }
+    ));
+    if countered {
+        cast(&mut state, P0, "Counterspell", &blue(2)[..1], original);
+        pass_both(&mut state);
+        assert!(matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { player: P0, .. }
+        ));
+    }
+    let trigger = state.stack.last().unwrap();
+    assert_eq!((trigger.source, trigger.controller), (drowse, P0));
+    let saved = snapshot(trigger);
+    assert_eq!((saved.controller, &saved.targets[..]), (P1, &[last][..]));
+    (state, lists)
+}
+
+/// The waiting trigger makes a copy for P0, which taps the last target.
+fn check_replicate(restored: &GameState, at: &str) {
+    let mut state = restored.clone();
+    let saved = snapshot(state.stack.last().unwrap()).clone();
+    if matches!(
+        advance_until_decision(&mut state),
+        Decision::CastSpellOrPass { .. }
+    ) {
+        pass_both(&mut state);
+    }
+    let decision = advance_until_decision(&mut state);
+    assert!(
+        matches!(
+            decision,
+            Decision::ChooseEffectTargets {
+                player: P0,
+                can_finish: true,
+                ..
+            }
+        ),
+        "{at}: expected the copy's target choice, got {decision:?}"
+    );
+    issue_and_step_for_test(&mut state, Action::FinishEffectSelection).unwrap();
+    assert!(
+        matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ),
+        "{at}"
+    );
+    let copy = state.stack.last().unwrap();
+    assert!(copy.is_copy, "{at}");
+    assert_eq!(copy.controller, P0, "{at}");
+    assert_eq!(copy.targets, saved.targets, "{at}");
+    let Target::Object(island) = saved.targets[0] else {
+        panic!("{at}: Gigadrowse targets a permanent");
+    };
+    assert!(!state.objects.get(island).tapped, "{at}");
+    pass_both(&mut state);
+    assert!(
+        matches!(
+            advance_until_decision(&mut state),
+            Decision::CastSpellOrPass { .. }
+        ),
+        "{at}"
+    );
+    assert!(state.objects.get(island).tapped, "{at}");
+}
+
+#[test]
+fn issue1694_exports_of_a_waiting_replicate_trigger_load_and_make_the_copy() {
+    for countered in [false, true] {
+        let (state, lists) = waiting_replicate(countered);
+        check_replicate(&state, "the original game");
+        let live = FastActorSessionV1::from_v3_fixture_state(state.clone());
+        for (mode, export) in EXPORT_MODES {
+            for viewer in [P0, P1] {
+                let at = format!("{mode}, {viewer:?}, countered {countered}");
+                let exported = export(&token_input(&state, viewer, &lists))
+                    .unwrap_or_else(|error| panic!("{at}: {error:?}"));
+                let payload = PayloadV1::new(&exported, &live, viewer, 0)
+                    .unwrap_or_else(|| panic!("{at}: the position makes a payload"));
+                let imported = PayloadV1::from_bytes(&payload.to_bytes())
+                    .unwrap()
+                    .import()
+                    .unwrap_or_else(|error| panic!("{at}: {error}"));
+                check_replicate(imported.game_state(), &at);
+            }
+        }
+    }
+}

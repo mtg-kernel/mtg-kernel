@@ -1,5 +1,6 @@
 //! Chandra, Hope's Beacon copies the spell as it last existed on the stack
 //! (CR 707.10). Its caster keeps the trigger even if the spell changes hands.
+//! The same goes for the spell's own casualty and replicate triggers (#1694).
 use super::*;
 
 fn chandra_trigger(item: &StackItem) -> bool {
@@ -13,6 +14,26 @@ fn chandra_trigger(item: &StackItem) -> bool {
                     .get(usize::from(source.card_def))
                     .is_some_and(|def| def.name == "Chandra, Hope's Beacon")
         })
+}
+
+/// The contract that a casualty or replicate trigger of `controller` has: that
+/// of its spell, but under the player who cast it.
+pub(super) fn own_trigger_contract(
+    spell: &StackItem,
+    controller: PlayerId,
+) -> Option<StackSourceContractV4> {
+    let source = spell.v4.source_contract?;
+    Some(StackSourceContractV4 {
+        controller,
+        ..source
+    })
+}
+
+/// Whether `item` is the casualty or replicate trigger of `spell` itself.
+fn own_trigger(item: &StackItem, spell: &StackItem) -> bool {
+    item.kind == StackItemKind::TriggeredAbility
+        && item.source == spell.source
+        && item.v4.source_contract == own_trigger_contract(spell, item.controller)
 }
 
 /// Follow only a successful change to the exact spell under the trigger.
@@ -34,28 +55,60 @@ pub(super) fn follow_original(state: &mut GameState, before: &StackItem) {
         return;
     };
     for trigger in rows {
-        if trigger.controller != caster || !chandra_trigger(trigger) {
+        if trigger.controller != caster
+            || !(chandra_trigger(trigger) || own_trigger(trigger, before))
+        {
             continue;
         }
-        let Some(EffectOp::CopySpellSnapshot { spell }) = &mut trigger.inline_effect else {
+        let copies_it = trigger
+            .inline_effect
+            .as_ref()
+            .and_then(own_spell_copy_snapshot)
+            .is_some_and(|(spell, _)| spell == before);
+        if !copies_it {
             continue;
+        }
+        // Replicate has one snapshot for each copy.
+        let ops = match &mut trigger.inline_effect {
+            Some(EffectOp::Sequence(ops)) => ops.as_mut_slice(),
+            Some(op) => std::slice::from_mut(op),
+            None => continue,
         };
-        if spell.as_ref() != before {
-            continue;
-        }
-        if original.controller != before.controller {
-            spell.controller = original.controller;
-            if let Some(source) = &mut spell.v4.source_contract {
-                source.controller = original.controller;
+        for op in ops {
+            let EffectOp::CopySpellSnapshot { spell } = op else {
+                continue;
+            };
+            if original.controller != before.controller {
+                spell.controller = original.controller;
+                if let Some(source) = &mut spell.v4.source_contract {
+                    source.controller = original.controller;
+                }
+            } else {
+                spell.targets.clone_from(&original.targets);
+                spell
+                    .v4
+                    .target_contracts
+                    .clone_from(&original.v4.target_contracts);
             }
-        } else {
-            spell.targets.clone_from(&original.targets);
-            spell
-                .v4
-                .target_contracts
-                .clone_from(&original.v4.target_contracts);
         }
     }
+}
+
+/// The player whom the history names as the caster of the stack item `id`. It
+/// also answers for a spell that has left the stack.
+pub(super) fn published_caster(state: &GameState, id: StackItemId) -> Option<PlayerId> {
+    let mut casters = state
+        .engine
+        .event_history
+        .of_kinds_v2(&[EventKindV1::PublishedCastIdentityV1])
+        .filter_map(|(_, event)| match event {
+            CommittedEvent::PublishedCastIdentityV1 { receipt } if receipt.stack_item_id == id => {
+                Some(receipt.controller)
+            }
+            _ => None,
+        });
+    let caster = casters.next()?;
+    casters.next().is_none().then_some(caster)
 }
 
 /// The ordinary snapshot validator still requires exact live spell equality.
@@ -83,10 +136,20 @@ pub(super) fn matches_cast(
     {
         return Ok(false);
     }
+    was_cast_by(state, spell, caster)
+}
+
+/// Whether the records prove that `caster` cast `spell`, which another player
+/// controls or controlled last.
+pub(super) fn was_cast_by(
+    state: &GameState,
+    spell: &StackItem,
+    caster: PlayerId,
+) -> Result<bool, String> {
     let source = spell
         .v4
         .source_contract
-        .ok_or("Chandra lost the original spell")?;
+        .ok_or("copy trigger lost the original spell")?;
     let id = spell.v4.stack_item_id;
     if state.stack.iter().any(|row| row.v4.stack_item_id == id) {
         return Ok(authenticated_spell_cast_receipt(state, spell)?
