@@ -15306,14 +15306,16 @@ fn validate_optional_additional_paid_refs(
             // been an artifact then: Liquimetal Coating makes one an artifact
             // (wave S1b) and Mycosynth Lattice every one (wave S1f), also a
             // face-down one that hides any card. The game keeps no record of
-            // that. Elsewhere only a creature can have become an artifact. A
-            // token copy shows the card it copied (#1646).
+            // that. Elsewhere only a creature can have become an artifact, and
+            // only an Enduring card's trigger makes a card an enchantment
+            // (#1664). A token copy shows the card it copied (#1646).
             let eligible = def.is_token
                 || either_face_has_type(def, CardType::Artifact)
                 || either_face_has_type(def, CardType::Enchantment)
                 || cfg!(feature = "eternal-fixtures")
                 || left_as_creature(state, paid)
-                || paid_with_token(state, paid);
+                || paid_with_token(state, paid)
+                || returned_as_enchantment(state, payer, paid);
             if !sacrificed_for_payment(state, payer, paid) || !eligible {
                 return Err("Bargain paid provenance is not one eligible sacrifice".to_string());
             }
@@ -15477,6 +15479,67 @@ fn left_as_creature(state: &GameState, paid: &PaidCostRefV4) -> bool {
                 live.zone == Zone::Command && live.zone_change_count == left.zone_change_count
             })
     })
+}
+
+/// Whether the card sacrificed for `paid` had come back as an enchantment
+/// through the trigger of Enduring Innocence or Enduring Curiosity, which it had
+/// copied with Assimilation Aegis (#1664). Nothing on the card shows that once it
+/// has left again, so the history must show all three steps of this one card:
+/// it died as a creature that was such a copy and had its abilities, it came
+/// back from the graveyard, and `payer` then sacrificed it.
+///
+/// The way back alone could also be another effect's. A creature card that came
+/// back like that is a creature again, and `left_as_creature` answers for it.
+#[cfg(feature = "standard-magezero-fixtures")]
+fn returned_as_enchantment(state: &GameState, payer: PlayerId, paid: &PaidCostRefV4) -> bool {
+    use crate::standard_keywords_v1::{is_enduring, was_creature_before_leaving};
+    // It died, came back and was sacrificed: three moves up to the payment.
+    let Some(copy_stay) = paid.zone_change_count.checked_sub(3) else {
+        return false;
+    };
+    if !was_creature_before_leaving(state, paid.object, copy_stay) {
+        return false;
+    }
+    let Some(moved_at) = move_of_sacrifice(state, payer, paid) else {
+        return false;
+    };
+    let before = state.engine.event_history.range_v2(..moved_at);
+    let mut was_enduring = false;
+    for event in before.iter() {
+        match event {
+            CommittedEvent::LeftBattlefieldCopyV1 { source, .. }
+                if source.source == paid.object && source.zone_change_count == copy_stay =>
+            {
+                was_enduring = is_enduring(source.card_def);
+            }
+            CommittedEvent::PrintedAbilitiesRemovedBeforeZoneChange {
+                object,
+                zone_change_count,
+            } if *object == paid.object && *zone_change_count == copy_stay => return false,
+            _ => {}
+        }
+    }
+    // `move_of_sacrifice` also takes a placeholder in an exported game.
+    let sacrificed = before.iter().rev().find_map(|event| match event {
+        CommittedEvent::Sacrificed { object, .. } => Some(*object),
+        _ => None,
+    });
+    let mut moves = before.iter().rev().filter_map(|event| match event {
+        CommittedEvent::ZoneChange {
+            object, from, to, ..
+        } if *object == paid.object => Some((*from, *to)),
+        _ => None,
+    });
+    was_enduring
+        && sacrificed == Some(paid.object)
+        && moves.next() == Some((Zone::Graveyard, Zone::Battlefield))
+        && moves.next() == Some((Zone::Battlefield, Zone::Graveyard))
+}
+
+/// Only the Standard catalog and the larger ones have the Enduring cards.
+#[cfg(not(feature = "standard-magezero-fixtures"))]
+fn returned_as_enchantment(_state: &GameState, _payer: PlayerId, _paid: &PaidCostRefV4) -> bool {
+    false
 }
 
 /// Every token the game created: the object, and the card it was created as.
