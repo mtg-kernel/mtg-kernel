@@ -2047,6 +2047,41 @@ where
             });
         }
     }
+    // FlatV9 wish cards: Source, then one Card reference to the card outside
+    // the game that the option takes, shown to its chooser alone.
+    #[cfg(feature = "eternal-fixtures")]
+    if let (
+        true,
+        ActionSemanticV1::ChooseEffectOption {
+            actor,
+            source,
+            option_index,
+            option_count,
+        },
+    ) = (session.is_cube_v1(), semantic)
+    {
+        if let Some(card) = crate::flat_policy_v6::wish_card_v1(
+            &session.state,
+            crate::kernel_native_search_opponent_v1::player_id_v1(expected_actor),
+            source,
+            *option_index,
+            *option_count,
+        ) {
+            if *actor != expected_actor {
+                return Err(FlatActionDecisionSliceErrorV1::ActingPlayerMismatch);
+            }
+            emit_ref(FlatActionRefRoleV1::Source, 0, 0, source)?;
+            emit_ref(FlatActionRefRoleV1::Card, 0, 0, &card)?;
+            return Ok(FlatActionCoreV1 {
+                kind: FlatActionKindV1::ChooseEffectOption,
+                option_index: *option_index,
+                option_count: *option_count,
+                ref_start,
+                ref_len: 2,
+                ..FlatActionCoreV1::default()
+            });
+        }
+    }
     if let (true, ActionSemanticV1::ChooseLegendPermanent { actor, keep, .. }) = (
         session.is_cube_v1() && crate::flat_policy_v6::in_v9_scope_v1(),
         semantic,

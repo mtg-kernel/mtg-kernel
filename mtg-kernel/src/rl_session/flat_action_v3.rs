@@ -257,6 +257,12 @@ pub(super) fn normalize_owned_candidates(
     let copy_entry = session.is_cube_v1()
         && crate::flat_policy_v6::in_v9_scope_v1()
         && crate::flat_policy_v6::copy_entry_admitted_v1(state);
+    // FlatV9 wish cards are the rows' Card references, never their targets:
+    // only the source rule applies to the option rows.
+    #[cfg(feature = "eternal-fixtures")]
+    let without_wish_cards = crate::flat_policy_v6::without_wish_cards_v1(extension);
+    #[cfg(feature = "eternal-fixtures")]
+    let extension = without_wish_cards.as_ref().unwrap_or(extension);
     if !copy_entry {
         crate::rl::canonical_effect_rows_v1(
             &mut normalized,

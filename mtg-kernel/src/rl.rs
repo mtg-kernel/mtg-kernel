@@ -4635,6 +4635,8 @@ pub(crate) fn observe_policy_v6_unhashed_for_cube_flat_policy(
         cube_v1_order_observation_library_targets(&mut observation)?;
     }
     cube_v9_copy_entry_library_v1(state, acting_player, &mut observation.extensions);
+    #[cfg(feature = "eternal-fixtures")]
+    crate::flat_policy_v6::show_wish_cards_v1(state, acting_player, &mut observation.extensions);
     Ok(observation)
 }
 
@@ -7013,6 +7015,8 @@ pub(crate) fn policy_observation_extensions_cube_v1(
     )?;
     cube_v1_decision_local_library(state, acting_player, &mut extensions);
     cube_v9_copy_entry_library_v1(state, acting_player, &mut extensions);
+    #[cfg(feature = "eternal-fixtures")]
+    crate::flat_policy_v6::show_wish_cards_v1(state, acting_player, &mut extensions);
     Ok(extensions)
 }
 

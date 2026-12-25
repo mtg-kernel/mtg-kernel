@@ -6,7 +6,18 @@
 //! activation, priority pass and answer goes through the engine.
 
 use super::*;
-use crate::eternal_outside_game_v1::set_outside_the_game;
+use crate::eternal_outside_game_v1::{
+    decision_options, outside_game_profile, outside_the_game, set_outside_the_game,
+    OutsideGameOptionV1,
+};
+use crate::flat_policy_v6::with_wish_cards_hidden_v1 as hidden_v1;
+use crate::native_flat_tensorizer_v2::{
+    NATIVE_FLAT_ACTION_EXPLICIT_FEATURE_DIM_V2, NATIVE_FLAT_ACTION_FEATURE_DIM_V2,
+    NATIVE_FLAT_ACTION_HASH_FEATURE_DIM_V2, NATIVE_FLAT_ACTION_REF_FEATURE_DIM_V2,
+    NATIVE_FLAT_EDGE_FEATURE_DIM_V2, NATIVE_FLAT_STATE_FEATURE_DIM_V2,
+};
+use crate::native_flat_tensorizer_v9::V9_OBJECT_FEATURE_DIM_V1;
+use crate::native_policy_value_net_v1::v8_inclusion_v1::V8_ACTION_FEATURE_DIM_V1;
 
 const KARN: &str = "Karn, the Great Creator";
 
@@ -217,12 +228,6 @@ fn unchanged_v1(actor: PlayerId) -> Vec<(String, String)> {
     all
 }
 
-/// Runs `run` with the cards hidden, which gives the rows of the commit
-/// before wish cards.
-fn hidden_v1<T>(run: impl FnOnce() -> T) -> T {
-    run()
-}
-
 /// The digests of `unchanged_v1` on the commit before wish cards.
 const BASE_DIGESTS_V1: &[(&str, &str)] = &[];
 
@@ -238,4 +243,524 @@ fn vintage_wish_other_decisions_keep_their_base_tensors() {
         .map(|(label, digest)| ((*label).to_owned(), (*digest).to_owned()))
         .collect();
     assert!(digests == base, "the digests are now\n{table}");
+}
+
+// ---- The rows with their cards ------------------------------------------------
+
+/// The reference roles of an action row.
+const SOURCE_V1: usize = 0;
+const CARD_V1: usize = 2;
+const TARGET_V1: usize = 5;
+
+/// The state columns that hash the observation, and the columns of an action
+/// row that hash the row.
+const STATE_DIGEST_V1: std::ops::Range<usize> = NATIVE_FLAT_STATE_FEATURE_DIM_V2
+    - NATIVE_FLAT_ACTION_HASH_FEATURE_DIM_V2
+    ..NATIVE_FLAT_STATE_FEATURE_DIM_V2;
+const ROW_DIGEST_V1: std::ops::Range<usize> =
+    NATIVE_FLAT_ACTION_EXPLICIT_FEATURE_DIM_V2..NATIVE_FLAT_ACTION_FEATURE_DIM_V2;
+
+/// Each action row's references: role, card token and node.
+fn refs_v1(tensor: &NativeFlatDecisionTensorV2) -> Vec<Vec<(usize, i64, usize)>> {
+    let mut rows = vec![Vec::new(); tensor.action_features.len() / V8_ACTION_FEATURE_DIM_V1];
+    for (index, features) in tensor
+        .action_ref_features
+        .chunks_exact(NATIVE_FLAT_ACTION_REF_FEATURE_DIM_V2)
+        .enumerate()
+    {
+        let role = features[..10].iter().position(|&bit| bit == 1.0).unwrap();
+        let row = usize::try_from(tensor.action_ref_action_indices[index]).unwrap();
+        let node = usize::try_from(tensor.action_ref_node_indices[index]).unwrap();
+        rows[row].push((role, tensor.action_ref_card_ids[index], node));
+    }
+    rows
+}
+
+/// The card that each row of a choice shows, in menu order. The card's node
+/// must hold the same card.
+fn shown_v1(tensor: &NativeFlatDecisionTensorV2) -> Vec<Option<u16>> {
+    refs_v1(tensor)
+        .into_iter()
+        .map(|refs| match refs.as_slice() {
+            [(SOURCE_V1, ..)] => None,
+            [(SOURCE_V1, ..), (CARD_V1, token, node)] => {
+                assert_eq!(tensor.object_card_ids[*node], *token);
+                Some(u16::try_from(*token - 1).unwrap())
+            }
+            other => panic!("unexpected references {other:?}"),
+        })
+        .collect()
+}
+
+fn answer_v1(session: &mut FastActorSessionV1, index: usize) {
+    let d = decision_v1(session);
+    session
+        .step(d.episode_id, d.step, u32::try_from(index).unwrap())
+        .unwrap();
+}
+
+/// How often `card` is in `owner`'s hand and outside the game.
+fn counts_v1(state: &GameState, owner: PlayerId, card: u16) -> [usize; 2] {
+    let hand = state.players[owner.index()]
+        .hand
+        .iter()
+        .filter(|&&object| state.objects.get(object).card_def == card)
+        .count();
+    let outside = outside_the_game(state, owner)
+        .iter()
+        .filter(|&&other| other == card)
+        .count();
+    [hand, outside]
+}
+
+/// Whether the engine now treats `card` as the answer just given: it moved
+/// to its owner's hand, or Extrapolate holds on to it.
+fn took_v1(before: &GameState, session: &FastActorSessionV1, owner: PlayerId, card: u16) -> bool {
+    let state = session.game_state();
+    let next = SEATS
+        .into_iter()
+        .find_map(|seat| decision_options(state, seat.into()));
+    match next.as_deref() {
+        Some(options @ [OutsideGameOptionV1::RevealPair { .. }, ..]) => options.iter().all(
+            |option| matches!(option, OutsideGameOptionV1::RevealPair { card_defs } if card_defs.contains(&card)),
+        ),
+        Some(options) => options.contains(&OutsideGameOptionV1::Card { card_def: card }),
+        None => {
+            let [hand, outside] = counts_v1(before, owner, card);
+            counts_v1(state, owner, card) == [hand + 1, outside - 1]
+        }
+    }
+}
+
+/// Every option of every choice shows the card it takes, and an option
+/// without a card shows none and takes none.
+#[test]
+fn vintage_wish_options_show_the_cards_they_take() {
+    for actor in SEATS {
+        for wish in wishes_v1(actor) {
+            let label = &wish.label;
+            let (tensor, _) = encode_v1(&wish.session).unwrap();
+            assert_eq!(shown_v1(&tensor), wish.cards, "{label}");
+            let before = wish.session.game_state();
+            for (index, card) in wish.cards.iter().enumerate() {
+                let mut session = wish.session.clone();
+                answer_v1(&mut session, index);
+                match card {
+                    Some(card) => assert!(
+                        took_v1(before, &session, actor, *card),
+                        "{label}: option {index} does not take the card it shows"
+                    ),
+                    None => assert_eq!(
+                        outside_the_game(session.game_state(), actor),
+                        outside_the_game(before, actor),
+                        "{label}: option {index} takes a card it does not show"
+                    ),
+                }
+            }
+        }
+    }
+}
+
+/// Karn's next minus two shows the list as it is by then: a card that was
+/// taken is gone, unless its owner has another copy.
+#[test]
+fn vintage_wish_next_wish_shows_the_shorter_list() {
+    let mine = ["Sol Ring", "Mana Vault", "Manifold Key", "Sol Ring"];
+    for actor in SEATS {
+        for (taken, left) in [
+            ("Mana Vault", &["Sol Ring", "Manifold Key"][..]),
+            ("Sol Ring", &ARTIFACTS[..]),
+        ] {
+            let (mut run, karn) = karn_v1(actor, "wish-twice", Some([&mine, &[]]), &[]);
+            run.answer(position_v1(&options_v1(1, &ARTIFACTS), taken));
+            for _ in 0..200 {
+                let menu = run.menu();
+                if menu.iter().any(activate_v1(karn, Some(1))) {
+                    break;
+                }
+                run.answer(menu.iter().position(is_pass_v1).unwrap_or(0));
+            }
+            minus_two_v1(&mut run, karn);
+            let (tensor, _) = encode_v1(&run.session).unwrap();
+            assert_eq!(shown_v1(&tensor), options_v1(1, left), "{}", run.text());
+            assert_eq!(run.refusals(), Vec::new(), "{}", run.text());
+        }
+    }
+}
+
+// ---- What the cards change ----------------------------------------------------
+
+/// The live decision's tensors with both kinds of digest columns zero.
+fn bare_v1(session: &FastActorSessionV1) -> (NativeFlatDecisionTensorV2, Vec<i64>) {
+    let mut owned = OwnedV1::default();
+    let decision = session
+        .encode_current_flat_scoring_decision_owned_v9(
+            decision_v1(session),
+            &mut FlatDecisionEncoderV4::default(),
+            &mut owned.buffers(),
+        )
+        .unwrap();
+    let mut tensorizer = NativeFlatTensorizerV9::default();
+    tensorizer.set_state_digest_v1(false);
+    tensorizer.set_action_digest_v1(false);
+    let (mut tensor, mut pairs) = (NativeFlatDecisionTensorV2::default(), Vec::new());
+    let view = FlatScoringDecisionViewV9 {
+        v4: owned.view(&decision.v4),
+        columns: &decision.columns,
+    };
+    tensorizer.fill(view, &mut tensor, &mut pairs).unwrap();
+    (tensor, pairs)
+}
+
+/// `tensor` without the nodes that Card references name, the edges at those
+/// nodes and the Card references themselves; and how many of each it had.
+fn without_cards_v1(
+    tensor: &NativeFlatDecisionTensorV2,
+) -> (NativeFlatDecisionTensorV2, [usize; 3]) {
+    let cards: std::collections::BTreeSet<usize> = refs_v1(tensor)
+        .into_iter()
+        .flatten()
+        .filter(|(role, ..)| *role == CARD_V1)
+        .map(|(_, _, node)| node)
+        .collect();
+    let mut rest = NativeFlatDecisionTensorV2 {
+        state: tensor.state.clone(),
+        action_features: tensor.action_features.clone(),
+        ..Default::default()
+    };
+    let mut places = Vec::new();
+    for (node, features) in tensor
+        .object_features
+        .chunks_exact(V9_OBJECT_FEATURE_DIM_V1)
+        .enumerate()
+    {
+        if cards.contains(&node) {
+            places.push(None);
+            continue;
+        }
+        let place = i64::try_from(rest.object_node_ids.len()).unwrap();
+        places.push(Some(place));
+        rest.object_features.extend_from_slice(features);
+        rest.object_card_ids.push(tensor.object_card_ids[node]);
+        rest.object_groups.push(tensor.object_groups[node]);
+        rest.object_node_ids.push(place);
+    }
+    let place = |node: i64| places[usize::try_from(node).unwrap()];
+    let (mut edges, mut references) = (0, 0);
+    for (index, features) in tensor
+        .edge_features
+        .chunks_exact(NATIVE_FLAT_EDGE_FEATURE_DIM_V2)
+        .enumerate()
+    {
+        let source = place(tensor.edge_source_indices[index]);
+        let target = place(tensor.edge_target_indices[index]);
+        let (Some(source), Some(target)) = (source, target) else {
+            edges += 1;
+            continue;
+        };
+        rest.edge_features.extend_from_slice(features);
+        rest.edge_source_indices.push(source);
+        rest.edge_target_indices.push(target);
+    }
+    for (index, features) in tensor
+        .action_ref_features
+        .chunks_exact(NATIVE_FLAT_ACTION_REF_FEATURE_DIM_V2)
+        .enumerate()
+    {
+        let Some(node) = place(tensor.action_ref_node_indices[index]) else {
+            references += 1;
+            continue;
+        };
+        rest.action_ref_features.extend_from_slice(features);
+        let (card, row) = (
+            tensor.action_ref_card_ids[index],
+            tensor.action_ref_action_indices[index],
+        );
+        rest.action_ref_card_ids.push(card);
+        rest.action_ref_action_indices.push(row);
+        rest.action_ref_node_indices.push(node);
+    }
+    (rest, [cards.len(), edges, references])
+}
+
+/// The names of the tensors that differ.
+fn differences_v1(
+    left: &NativeFlatDecisionTensorV2,
+    right: &NativeFlatDecisionTensorV2,
+) -> Vec<&'static str> {
+    [
+        ("state", left.state == right.state),
+        (
+            "object_features",
+            left.object_features == right.object_features,
+        ),
+        (
+            "object_card_ids",
+            left.object_card_ids == right.object_card_ids,
+        ),
+        ("object_groups", left.object_groups == right.object_groups),
+        (
+            "object_node_ids",
+            left.object_node_ids == right.object_node_ids,
+        ),
+        ("edge_features", left.edge_features == right.edge_features),
+        (
+            "edge_source_indices",
+            left.edge_source_indices == right.edge_source_indices,
+        ),
+        (
+            "edge_target_indices",
+            left.edge_target_indices == right.edge_target_indices,
+        ),
+        (
+            "action_features",
+            left.action_features == right.action_features,
+        ),
+        (
+            "action_ref_features",
+            left.action_ref_features == right.action_ref_features,
+        ),
+        (
+            "action_ref_card_ids",
+            left.action_ref_card_ids == right.action_ref_card_ids,
+        ),
+        (
+            "action_ref_action_indices",
+            left.action_ref_action_indices == right.action_ref_action_indices,
+        ),
+        (
+            "action_ref_node_indices",
+            left.action_ref_node_indices == right.action_ref_node_indices,
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, same)| !same)
+    .map(|(name, _)| name)
+    .collect()
+}
+
+/// The same decision with its cards shown and hidden differs by one node and
+/// one edge per card, one Card reference per option that takes one, and the
+/// digest columns that hash them. An option without a card keeps its row.
+#[test]
+fn vintage_wish_adds_only_cards_and_their_references() {
+    for actor in SEATS {
+        for wish in wishes_v1(actor) {
+            let label = &wish.label;
+            let (shown, pairs) = bare_v1(&wish.session);
+            let (hidden, hidden_pairs) = hidden_v1(|| bare_v1(&wish.session));
+            let (rest, added) = without_cards_v1(&shown);
+            assert_eq!(
+                differences_v1(&rest, &hidden),
+                Vec::<&str>::new(),
+                "{label}: more than the cards changed"
+            );
+            assert_eq!(pairs, hidden_pairs, "{label}");
+            // The options of one choice take different cards.
+            let count = wish.cards.iter().flatten().count();
+            assert_eq!(added, [count; 3], "{label}: nodes, edges, references");
+
+            let (mut full, _) = encode_v1(&wish.session).unwrap();
+            let (before, _) = hidden_v1(|| encode_v1(&wish.session)).unwrap();
+            assert_ne!(
+                full.state[STATE_DIGEST_V1], before.state[STATE_DIGEST_V1],
+                "{label}"
+            );
+            for (index, card) in wish.cards.iter().enumerate() {
+                let start = index * V8_ACTION_FEATURE_DIM_V1;
+                let digest = start + ROW_DIGEST_V1.start..start + ROW_DIGEST_V1.end;
+                assert_eq!(
+                    full.action_features[digest.clone()] == before.action_features[digest.clone()],
+                    card.is_none(),
+                    "{label}: the digest of option {index}"
+                );
+                full.action_features[digest].fill(0.0);
+            }
+            full.state[STATE_DIGEST_V1].fill(0.0);
+            assert_eq!(
+                differences_v1(&full, &shown),
+                Vec::<&str>::new(),
+                "{label}: the digests are the only other change"
+            );
+        }
+    }
+}
+
+/// A Cube game without cards outside the game keeps every row, also where
+/// an effect offers options.
+#[test]
+fn vintage_wish_changes_no_game_without_outside_cards() {
+    for actor in SEATS {
+        let runs = || {
+            [
+                karn_v1(actor, "karn-exile", None, &["Sol Ring", "Mana Vault"]).0,
+                cr::reanimate_option_v1(actor, "Painter's Servant"),
+                flash_painter_v1(actor, true),
+            ]
+        };
+        for (shown, hidden) in runs().into_iter().zip(hidden_v1(runs)) {
+            assert_eq!(outside_game_profile(shown.state()), None);
+            assert_eq!(shown.refusals(), Vec::new(), "{}", shown.text());
+            assert_eq!(shown.digest(), hidden.digest(), "{}", shown.text());
+        }
+    }
+}
+
+/// A wish shows a card with the input that the same card has in a library
+/// search: the same card number and node columns, group and edge. Only the
+/// action rows tell the two decisions apart, by their kind and by the role
+/// of the card's reference.
+#[test]
+fn vintage_wish_card_input_equals_a_search_card() {
+    for actor in SEATS {
+        let (tutor, _) = tutor_v1(actor, &["Manifold Key", "Sol Ring", "Mana Vault"]);
+        let (search, _) = encode_v1(&tutor.session).unwrap();
+        let wish = wishes_v1(actor).remove(0);
+        let (shown, _) = encode_v1(&wish.session).unwrap();
+        // The card's node, and all that the input holds about it.
+        let input = |tensor: &NativeFlatDecisionTensorV2, role: usize, name: &str| {
+            let token = i64::from(card_v1(name)) + 1;
+            let rows = refs_v1(tensor);
+            let (row, node) = rows
+                .iter()
+                .enumerate()
+                .find_map(|(row, refs)| {
+                    refs.iter()
+                        .find(|(own, card, _)| *own == role && *card == token)
+                        .map(|(_, _, node)| (row, *node))
+                })
+                .unwrap_or_else(|| panic!("no row names {name}: {rows:?}"));
+            let at = i64::try_from(node).unwrap();
+            let edges: Vec<Vec<f32>> = tensor
+                .edge_features
+                .chunks_exact(NATIVE_FLAT_EDGE_FEATURE_DIM_V2)
+                .enumerate()
+                .filter(|(edge, _)| {
+                    tensor.edge_source_indices[*edge] == at
+                        && tensor.edge_target_indices[*edge] == at
+                })
+                .map(|(_, features)| features.to_vec())
+                .collect();
+            assert_eq!(edges.len(), 1, "{name}");
+            let width = V9_OBJECT_FEATURE_DIM_V1;
+            let kind = tensor.action_features[row * V8_ACTION_FEATURE_DIM_V1..][..27].to_vec();
+            (
+                (
+                    tensor.object_card_ids[node],
+                    tensor.object_groups[node],
+                    tensor.object_features[node * width..][..width].to_vec(),
+                    edges,
+                ),
+                kind,
+            )
+        };
+        for name in ARTIFACTS {
+            let (card, kind) = input(&shown, CARD_V1, name);
+            let (search_card, search_kind) = input(&search, TARGET_V1, name);
+            assert_eq!(card, search_card, "{name}");
+            assert_ne!(kind, search_kind, "{name}");
+        }
+    }
+}
+
+// ---- Who sees the cards -------------------------------------------------------
+
+/// What a FlatV9 encode reads of the live state for `viewer`.
+fn view_v1(session: &FastActorSessionV1, viewer: PlayerId) -> Vec<u8> {
+    let _scope = crate::flat_policy_v6::v9_scope_v1();
+    let state = session.game_state();
+    let surface = crate::policy_surface_v5::PolicySurfaceV5::new_for_session();
+    let observation = crate::rl::observe_policy_v6_unhashed_for_cube_flat_policy(
+        state, &surface, viewer, 0, 0, 0, 1,
+    )
+    .unwrap();
+    let extensions = crate::rl::policy_observation_extensions_cube_v1(state, viewer).unwrap();
+    assert_eq!(observation.extensions, extensions);
+    serde_json::to_vec(&observation).unwrap()
+}
+
+/// The player who does not choose has the view that it has while the cards
+/// are hidden, whatever the chooser's list holds, and the encodings before
+/// FlatV9 never show the cards.
+#[test]
+fn vintage_wish_only_the_chooser_sees_the_cards() {
+    for actor in SEATS {
+        for wish in wishes_v1(actor) {
+            let label = &wish.label;
+            let chooser = player_of_v1(decision_v1(&wish.session).acting_player);
+            let other = chooser.opponent();
+            let hidden = |viewer| hidden_v1(|| view_v1(&wish.session, viewer));
+            assert_eq!(view_v1(&wish.session, other), hidden(other), "{label}");
+            assert_ne!(view_v1(&wish.session, chooser), hidden(chooser), "{label}");
+            let (older, _) = super::super::v8_tensors_v1(&wish.session).unwrap();
+            assert_eq!(shown_v1(&older), vec![None; wish.cards.len()], "{label}");
+        }
+        // Two games that differ only in the chooser's cards outside the game.
+        let views = [&ARTIFACTS[..], &["Mox Diamond", "Gamble"][..]].map(|mine| {
+            let (run, _) = karn_v1(actor, "wish-view", Some([mine, &["Sol Ring"]]), &[]);
+            view_v1(&run.session, actor.opponent())
+        });
+        assert_eq!(views[0], views[1]);
+    }
+}
+
+// ---- Saving -------------------------------------------------------------------
+
+/// Plays until the choice's effect has ended.
+fn finish_v1(session: &mut FastActorSessionV1) {
+    for _ in 0..64 {
+        let state = session.game_state();
+        let idle = state.stack.is_empty() && state.engine.pending_effect.is_none();
+        let menu = session.diagnostic_current_action_semantics().unwrap();
+        let pass = menu.iter().position(is_pass_v1);
+        if idle && pass.is_some() {
+            return;
+        }
+        answer_v1(session, pass.unwrap_or(0));
+    }
+    panic!("the effect never ended");
+}
+
+/// A game that is restored from a snapshot, or loaded from its saved state,
+/// in the middle of the choice shows the same rows, and every answer leads
+/// to the same end. Renumbered objects and other hidden cards change nothing.
+#[test]
+fn vintage_wish_survives_saving_and_replaying() {
+    for actor in SEATS {
+        for wish in wishes_v1(actor) {
+            let label = &wish.label;
+            let live = outcome_v1(&wish.session);
+            let snapshot = wish.session.snapshot_v1();
+            let saved = serde_json::to_string(wish.session.game_state()).unwrap();
+            for index in 0..wish.cards.len() {
+                let mut played = wish.session.clone();
+                answer_v1(&mut played, index);
+                let mut restored = played.clone();
+                restored.restore_v1(&snapshot);
+                let mut loaded = wish.session.rebuilt_with_state_v1(
+                    serde_json::from_str(&saved).unwrap(),
+                    &std::collections::BTreeMap::new(),
+                );
+                finish_v1(&mut played);
+                for (what, session) in [("restored", &mut restored), ("loaded", &mut loaded)] {
+                    assert_eq!(outcome_v1(session), live, "{label}: {what}");
+                    answer_v1(session, index);
+                    finish_v1(session);
+                    assert_eq!(
+                        (session.diagnostic_state_hash(), outcome_v1(session)),
+                        (played.diagnostic_state_hash(), outcome_v1(&played)),
+                        "{label}: {what}, option {index}"
+                    );
+                }
+            }
+            if ["wish-karn", "wish-extrapolate-last"]
+                .map(|name| label_v1(name, actor))
+                .contains(label)
+            {
+                if let Err(error) = check_b21_v1(&wish.session, Some(&live), false, &[], None) {
+                    panic!("{label}: {error}");
+                }
+            }
+        }
+    }
 }
