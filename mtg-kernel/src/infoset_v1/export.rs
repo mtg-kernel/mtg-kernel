@@ -1533,6 +1533,10 @@ struct RecordLinksV1 {
     /// Rows that hold a whole permanent, with its generation there. Its cast
     /// came before that and is linked to nothing.
     saved: HashMap<(usize, ObjectId), u32>,
+    /// The saved cards of copies, by copy and generation: those of a followed
+    /// card, and those of a card with a stand-in.
+    followed_copies: BTreeSet<(ObjectId, u32)>,
+    shared_copies: HashMap<(ObjectId, u32), usize>,
 }
 
 /// One stand-in for a card in all rows of a record.
@@ -1554,32 +1558,72 @@ impl RecordLinksV1 {
         rows: &[usize],
         moves: u32,
     ) {
+        let card = RecordCardV1 {
+            last: g,
+            rows: rows.to_vec(),
+            moves,
+            copy: None,
+        };
+        self.keep_card(export, (object, g), &card);
+    }
+
+    /// As [`Self::keep_together`], for a card that can also move within the
+    /// record. `from` is its first generation there.
+    fn keep_card(
+        &mut self,
+        export: &RecordExportV1<'_>,
+        (object, from): (ObjectId, u32),
+        card: &RecordCardV1,
+    ) {
+        let rows = &card.rows;
         let span = export
             .projection
             .current_span(object)
             .filter(|_| export.known.contains_key(&object));
         if span.is_some_and(|span| {
-            span.start_gen <= g && rows.iter().all(|&at| span.start_event <= at)
+            span.start_gen <= from && rows.iter().all(|&at| span.start_event <= at)
         }) {
             return;
         }
-        let followed =
-            span.is_some_and(|span| span.start_gen == g + 1 && rows.contains(&span.start_event));
-        if followed && !export.left_with_a_twin(object, g) {
+        let followed = span.filter(|span| {
+            (from + 1..=card.last + 1).contains(&span.start_gen) && rows.contains(&span.start_event)
+        });
+        if followed.is_some_and(|span| !export.left_with_a_twin(object, span.start_gen - 1)) {
             self.followed.extend(rows.iter().map(|&at| (at, object)));
+            self.followed_copies
+                .extend(card.copy.map(|copy| (object, copy)));
             return;
         }
         // A doubled trigger has two records of one entry and one departure.
         let known = rows.iter().find_map(|&at| self.shared.get(&(at, object)));
         let shared = known.copied().unwrap_or_else(|| {
-            self.stand_ins.push(StandInV1 { from: g, moves });
+            self.stand_ins.push(StandInV1 {
+                from,
+                moves: card.moves,
+            });
             self.stand_ins.len() - 1
         });
         let stand_in = &mut self.stand_ins[shared];
-        stand_in.moves = stand_in.moves.max(moves);
+        stand_in.moves = stand_in.moves.max(card.moves);
         self.shared
             .extend(rows.iter().map(|&at| ((at, object), shared)));
+        if let Some(copy) = card.copy {
+            self.shared_copies.entry((object, copy)).or_insert(shared);
+        }
     }
+}
+
+/// One card in the rows of a record.
+#[derive(Default)]
+struct RecordCardV1 {
+    /// Its last generation that the record names.
+    last: u32,
+    rows: Vec<usize>,
+    /// 1 if the engine counts the card's departure, which is one of the rows.
+    moves: u32,
+    /// The generation in which the engine looks for the saved card that this
+    /// one was a copy of.
+    copy: Option<u32>,
 }
 
 /// What the links of a record depend on.
@@ -1609,6 +1653,7 @@ impl RecordExportV1<'_> {
 /// the tap of the Welder. All of them were public.
 fn ability_record_links_v1(
     export: &RecordExportV1<'_>,
+    metamorphs: &[UncastMetamorphV1],
     links: &mut RecordLinksV1,
 ) -> Result<(), ExportErrorV1> {
     use crate::event::CommittedEvent as E;
@@ -1620,6 +1665,7 @@ fn ability_record_links_v1(
             continue;
         };
         let source = publication.source.source;
+        let g = publication.source.zone_change_count;
         let taps =
             |&i: &usize| matches!(history.get(i), Some(E::Tap { object }) if *object == source);
         let moves = |&i: &usize| {
@@ -1644,6 +1690,12 @@ fn ability_record_links_v1(
             }
             _ => {}
         }
+        // The Metamorph that it put onto the battlefield names the source too.
+        let mut metamorphs = metamorphs.iter();
+        let copied = metamorphs
+            .find(|copy| copy.ability == Some((at, (source, g))))
+            .and_then(|copy| copy.cards.get(&(source, g)));
+        rows.extend(copied.iter().flat_map(|card| &card.rows));
         if waiting_rows_v1(state).any(|row| row.v4.stack_item_id == publication.item) {
             let host = publication.source.attached_to.map(|link| link.object);
             let targets = publication
@@ -1665,13 +1717,219 @@ fn ability_record_links_v1(
             continue;
         }
         // The record of the Aura's entry would show which of two Auras left.
-        let g = publication.source.zone_change_count;
         if left.is_some() && export.left_with_a_twin(source, g) {
             return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
         }
-        links.keep_together(export, (source, g), &rows, u32::from(left.is_some()));
+        let card = RecordCardV1 {
+            last: g,
+            rows,
+            moves: u32::from(left.is_some()).max(copied.map_or(0, |card| card.moves)),
+            copy: copied.and_then(|card| card.copy),
+        };
+        links.keep_card(export, (source, g), &card);
     }
     Ok(())
+}
+
+/// The private fields of the record of a Phyrexian Metamorph's copy that name
+/// the spell that put it onto the battlefield.
+#[derive(serde::Deserialize)]
+struct MetamorphSpellV1 {
+    cast_at: Option<usize>,
+    reanimated_by: Option<AbilitySourceContractV4>,
+    show_and_tell: Option<ShowAndTellChoiceV1>,
+}
+
+#[derive(Clone, Copy, serde::Deserialize)]
+struct ShowAndTellChoiceV1 {
+    producer: AbilitySourceContractV4,
+    chosen_at: usize,
+}
+
+/// A Phyrexian Metamorph that entered without being cast, and what the engine
+/// proves about it for the rest of the game.
+struct UncastMetamorphV1 {
+    /// The row of the ability that put it there, and that ability's source.
+    ability: Option<(usize, (ObjectId, u32))>,
+    /// By card and by its first generation in the record.
+    cards: BTreeMap<(ObjectId, u32), RecordCardV1>,
+}
+
+impl UncastMetamorphV1 {
+    fn add(&mut self, card: (ObjectId, u32), last: u32, rows: &[usize]) -> &mut RecordCardV1 {
+        let card = self.cards.entry(card).or_default();
+        card.last = card.last.max(last);
+        card.rows.extend(rows);
+        card
+    }
+}
+
+/// Phyrexian Metamorph can enter as a copy without being cast, for example
+/// with Show and Tell, Reanimate or Goblin Welder. The engine then proves the
+/// record of the copy at every step: the choice, the entry, the card that was
+/// copied, the land that was discarded for a copy of Mox Diamond, and the
+/// spell or ability. All of this was public once the Metamorph had entered.
+fn uncast_metamorphs_v1(
+    export: &RecordExportV1<'_>,
+) -> Result<Vec<UncastMetamorphV1>, ExportErrorV1> {
+    use crate::copy_entry_v1::{ability_publication_at, EntryAnswer, ProvenanceV1};
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry::JournalV1;
+    use crate::event::CommittedEvent as E;
+    use crate::event_history_v1::EventKindV1 as K;
+    let state = export.state;
+    let history = &state.engine.event_history;
+    let leaves = |i: usize, card: ObjectId, zone: Zone| {
+        matches!(history.get(i),
+            Some(E::ZoneChange { object, from, .. }) if *object == card && *from == zone)
+    };
+    let mut metamorphs = Vec::new();
+    for (at, event) in history.of_kinds_v2(&[K::MeddlingMageEntryV1]) {
+        let E::MeddlingMageEntryV1 { journal } = event else {
+            continue;
+        };
+        let JournalV1::MetamorphCopied {
+            entry_history_index,
+            copy,
+            ..
+        } = &**journal
+        else {
+            continue;
+        };
+        let entry = *entry_history_index;
+        let spell: MetamorphSpellV1 = serde_json::to_value(copy)
+            .and_then(serde_json::from_value)
+            .map_err(|error| refuse(RefusalCodeV1::R2, format!("a copy record: {error}")))?;
+        let mut metamorph = UncastMetamorphV1 {
+            ability: None,
+            cards: BTreeMap::new(),
+        };
+        // The copy as it entered, and as it was chosen.
+        let mut record = vec![at];
+        record.extend(copy.prepared_at);
+        record.extend(spell.show_and_tell.map(|show| show.chosen_at));
+
+        let (card, g) = (copy.physical.source, copy.physical.zone_change_count);
+        let own = metamorph.add((card, g), g + 1, &record);
+        own.rows.push(entry);
+        own.copy = Some(g + 1);
+        // A viewer who sees where it went from the battlefield follows it.
+        let left = (entry + 1..history.len()).find(|&i| leaves(i, card, Zone::Battlefield));
+        let span = export.projection.current_span(card);
+        if span.is_some_and(|span| Some(span.start_event) == left)
+            && !export.left_with_a_twin(card, g + 1)
+        {
+            own.rows.extend(left);
+        }
+
+        let publication = copy
+            .ability
+            .and_then(|ability| ability_publication_at(state, ability.published_at));
+        let (copied, c) = (copy.copied.source, copy.copied.zone_change_count);
+        let original = metamorph.add((copied, c), c, &record);
+        original.copy = Some(c);
+        // Goblin Welder can sacrifice the artifact that is copied, and then it
+        // leaves just before the Metamorph enters.
+        let welded = copy.ability.zip(publication).filter(|(_, publication)| {
+            card_name(publication.source.card_def) == "Goblin Welder"
+                && publication.targets.first() == Some(&Target::Object(copied))
+        });
+        let mut departure = None;
+        if let Some((ability, _)) = welded {
+            let since = ability.published_at + 1;
+            departure = (since..entry)
+                .rev()
+                .find(|&i| leaves(i, copied, Zone::Battlefield));
+            original.rows.extend((since..entry).filter(|&i| {
+                matches!(history.get(i),
+                    Some(E::Sacrificed { object, .. }) if *object == copied)
+            }));
+        }
+        let departure = departure
+            .or_else(|| (entry + 1..history.len()).find(|&i| leaves(i, copied, Zone::Battlefield)));
+        if departure.is_some() {
+            // The count would show which of two equal cards was copied.
+            if export.left_with_a_twin(copied, c) {
+                return Err(refuse(RefusalCodeV1::R1, R1_SAME_NAME_BATCH_DETAIL));
+            }
+            original.rows.extend(departure);
+            original.moves = 1;
+        }
+        if let Some(host) = copy.copied.attached_to {
+            let host = (host.object, host.zone_change_count);
+            metamorph.add(host, host.1, &record);
+        }
+
+        if let (Some(EntryAnswer::Discard(Some(land))), Some(discarded_at)) =
+            (copy.entry_answer, copy.discarded_at)
+        {
+            let mut receipts = history.of_kinds_v2(&[K::CopyEntryProvenanceV1]);
+            let paid = receipts.find_map(|(row, event)| match event {
+                E::CopyEntryProvenanceV1 { journal } => match &**journal {
+                    ProvenanceV1::CopyDiscardPaid { discard_at, .. }
+                        if *discard_at == discarded_at =>
+                    {
+                        Some(row)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            });
+            metamorph.add((card, g), g + 1, paid.as_slice());
+            let (land, h) = (land.source, land.zone_change_count);
+            let discarded = metamorph.add((land, h), h, &record);
+            discarded.rows.push(discarded_at);
+            discarded.rows.extend(paid);
+            // The engine counts the discard.
+            discarded.moves = 1;
+        }
+
+        let producer = spell.show_and_tell.map(|show| show.producer);
+        if let (Some(producer), Some(cast_at)) = (spell.reanimated_by.or(producer), spell.cast_at) {
+            let (spell, s) = (producer.source, producer.zone_change_count);
+            let cast = metamorph.add((spell, s.saturating_sub(1)), s, &record);
+            // The receipt of the cast comes right before it.
+            cast.rows.extend([cast_at.saturating_sub(1), cast_at]);
+            let resolved = (cast_at + 1..history.len()).find(|&i| leaves(i, spell, Zone::Stack));
+            cast.rows.extend(resolved);
+        }
+
+        if let Some((ability, publication)) = copy.ability.zip(publication) {
+            let source = (ability.source.source, ability.source.zone_change_count);
+            metamorph.ability = Some((ability.published_at, source));
+            metamorph.add(source, source.1, &record);
+            let host = publication.source.attached_to;
+            if let Some(host) = host.map(|host| (host.object, host.zone_change_count)) {
+                metamorph.add(host, host.1, &record);
+            }
+            for (&(object, _), card) in &mut metamorph.cards {
+                if host.is_some_and(|host| host.object == object)
+                    || publication.targets.contains(&Target::Object(object))
+                {
+                    card.rows.push(ability.published_at);
+                }
+            }
+        }
+        metamorphs.push(metamorph);
+    }
+    Ok(metamorphs)
+}
+
+/// Keeps every card of such a record together, except the source of an
+/// ability: [`ability_record_links_v1`] does that, because the ability has a
+/// record of its own.
+fn uncast_metamorph_links_v1(
+    export: &RecordExportV1<'_>,
+    metamorphs: &[UncastMetamorphV1],
+    links: &mut RecordLinksV1,
+) {
+    for metamorph in metamorphs {
+        let source = metamorph.ability.map(|(_, source)| source);
+        for (&card, rows) in &metamorph.cards {
+            if Some(card) != source {
+                links.keep_card(export, card, rows);
+            }
+        }
+    }
 }
 
 /// A waiting Goblin Bombardment proves the sacrifice that paid for it, and
@@ -2032,7 +2290,19 @@ fn export_versioned(
     }
     // An entry's `original_sha256` covers the whole game, hidden cards
     // included, and stays in the history. Blank it before lifting this refusal.
-    if crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_successor(state) {
+    // The record of a Metamorph that wasn't cast has no such hash, unless it
+    // copied a Meddling Mage. Version 1 refuses it all the same.
+    let named_entry = if visibility_v2 {
+        let names = state
+            .eternal_v1
+            .as_ref()
+            .map(|eternal| &eternal.s1b.mage_names);
+        crate::copy_entry_v1::flat_requires_successor(state)
+            || names.is_some_and(|names| !names.is_empty())
+    } else {
+        crate::eternal_sideboard_s1b_v1::meddling_mage_entry::requires_successor(state)
+    };
+    if named_entry {
         return Err(refuse(
             RefusalCodeV1::R3,
             "Meddling Mage named entry is unavailable in this infoset export",
@@ -2958,7 +3228,9 @@ fn export_versioned(
         records
             .waiting
             .extend(live_cast_receipts_v1(state, &projection));
-        ability_record_links_v1(&export, &mut records)?;
+        let metamorphs = uncast_metamorphs_v1(&export)?;
+        ability_record_links_v1(&export, &metamorphs, &mut records)?;
+        uncast_metamorph_links_v1(&export, &metamorphs, &mut records);
         records.waiting.extend(bombardment_links_v1(state));
         minsc_links_v1(&export, &mut records)?;
         records.waiting.extend(standstill_links_v1(state));
@@ -2967,8 +3239,15 @@ fn export_versioned(
         undercity_links_v1(&export, &mut records);
         continuation.append(&mut records.followed);
     }
+    let copy_record = copy_record_v1(&tagged);
     let linkable = |r: &RefV1| -> bool {
         if matches!(r.class, ClassV1::Event(e) if continuation.contains(&(e, r.object))) {
+            return true;
+        }
+        if r.class == ClassV1::Record(copy_record)
+            && matches!(r.generations[..], [g]
+                if records.followed_copies.contains(&(r.object, g)))
+        {
             return true;
         }
         if l8_bound.contains(&r.object) {
@@ -3125,7 +3404,6 @@ fn export_versioned(
     };
     // A copy record of a permanent that has left keeps its link while a live
     // reference names the same incarnation: an ability on the stack needs it.
-    let copy_record = copy_record_v1(&tagged);
     let live_copy = |r: &RefV1| {
         r.class == ClassV1::Record(copy_record)
             && refs.iter().any(|(live, region)| {
@@ -3176,25 +3454,35 @@ fn export_versioned(
                 paid_k += 1;
                 return Ok(Some((id, vec![0; r.generations.len()])));
             }
-            if let ClassV1::Event(e) = r.class {
-                if let Some(&shared) = records.shared.get(&(e, o)) {
-                    let stand_in = &records.stand_ins[shared];
-                    let id = *shared_ids[shared].get_or_insert_with(|| {
-                        let owner = state.objects.get(o).owner;
-                        let def = own_card_v1(state, o);
-                        let id = tomb_base + tombstones.len() as u32;
-                        tombstones.push(template(owner, def, Zone::Command, stand_in.moves));
-                        handles.push(HandleV1::H {
-                            e: e as u32,
-                            j: r.slot,
-                            named: true,
-                        });
-                        id
-                    });
-                    let g = r.generations.iter();
-                    let g = g.map(|g| g.saturating_sub(stand_in.from)).collect();
-                    return Ok(Some((id, g)));
+            // The saved card of a copy names the stand-in too, unless the copy is
+            // linked as it is.
+            let shared = match (r.class, &r.generations[..]) {
+                (ClassV1::Event(e), _) => records.shared.get(&(e, o)).map(|shared| (e, shared)),
+                (ClassV1::Record(record), &[g])
+                    if record == copy_record && !linkable(&r) && !live_copy(&r) =>
+                {
+                    let e = state.engine.event_history.len() + record;
+                    records.shared_copies.get(&(o, g)).map(|shared| (e, shared))
                 }
+                _ => None,
+            };
+            if let Some((e, &shared)) = shared {
+                let stand_in = &records.stand_ins[shared];
+                let id = *shared_ids[shared].get_or_insert_with(|| {
+                    let owner = state.objects.get(o).owner;
+                    let def = own_card_v1(state, o);
+                    let id = tomb_base + tombstones.len() as u32;
+                    tombstones.push(template(owner, def, Zone::Command, stand_in.moves));
+                    handles.push(HandleV1::H {
+                        e: e as u32,
+                        j: r.slot,
+                        named: true,
+                    });
+                    id
+                });
+                let g = r.generations.iter();
+                let g = g.map(|g| g.saturating_sub(stand_in.from)).collect();
+                return Ok(Some((id, g)));
             }
             let raw_history = is(MutantV1::L4) && r.class != ClassV1::Live;
             if let Some(&id) = new_id.get(&o) {
@@ -3676,9 +3964,13 @@ fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
 /// rows at every step. A game in which they don't agree would stop, so refuse
 /// to export it.
 fn record_assertions_v1(out: &GameState) -> Result<(), ExportErrorV1> {
+    use crate::eternal_sideboard_s1b_v1::meddling_mage_entry;
     use crate::eternal_vintage_e7b_v1::minsc;
     use crate::source_power_activation_v1::bombardment;
     crate::copy_entry_v1::validate_retained_abilities(out).map_err(record_refusal_v1)?;
+    if meddling_mage_entry::requires_successor(out) {
+        meddling_mage_entry::validate_retained(out).map_err(record_refusal_v1)?;
+    }
     crate::fixed_source_damage_v3::validate_state(out).map_err(record_refusal_v1)?;
     for row in waiting_rows_v1(out) {
         if bombardment::selected(out, row) {
