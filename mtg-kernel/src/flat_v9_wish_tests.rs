@@ -10,6 +10,7 @@ use crate::eternal_outside_game_v1::{
     decision_options, outside_game_profile, outside_the_game, set_outside_the_game,
     OutsideGameOptionV1,
 };
+use crate::flat_policy_v2::{FlatObjectGroupV2, FlatZoneV2};
 use crate::flat_policy_v6::with_wish_cards_hidden_v1 as hidden_v1;
 use crate::native_flat_tensorizer_v2::{
     NATIVE_FLAT_ACTION_EXPLICIT_FEATURE_DIM_V2, NATIVE_FLAT_ACTION_FEATURE_DIM_V2,
@@ -445,31 +446,35 @@ fn took_v1(before: &GameState, session: &FastActorSessionV1, owner: PlayerId, ca
     }
 }
 
-/// Every option of every choice shows the card it takes, and an option
+/// Every option of `actor`'s `wish` shows the card it takes, and an option
 /// without a card shows none and takes none.
+fn assert_options_take_what_they_show_v1(wish: &WishV1, actor: PlayerId) {
+    let label = &wish.label;
+    let (tensor, _) = encode_v1(&wish.session).unwrap();
+    assert_eq!(shown_v1(&tensor), wish.cards, "{label}");
+    let before = wish.session.game_state();
+    for (index, card) in wish.cards.iter().enumerate() {
+        let mut session = wish.session.clone();
+        answer_v1(&mut session, index);
+        match card {
+            Some(card) => assert!(
+                took_v1(before, &session, actor, *card),
+                "{label}: option {index} does not take the card it shows"
+            ),
+            None => assert_eq!(
+                outside_the_game(session.game_state(), actor),
+                outside_the_game(before, actor),
+                "{label}: option {index} takes a card it does not show"
+            ),
+        }
+    }
+}
+
 #[test]
 fn vintage_wish_options_show_the_cards_they_take() {
     for actor in SEATS {
         for wish in wishes_v1(actor) {
-            let label = &wish.label;
-            let (tensor, _) = encode_v1(&wish.session).unwrap();
-            assert_eq!(shown_v1(&tensor), wish.cards, "{label}");
-            let before = wish.session.game_state();
-            for (index, card) in wish.cards.iter().enumerate() {
-                let mut session = wish.session.clone();
-                answer_v1(&mut session, index);
-                match card {
-                    Some(card) => assert!(
-                        took_v1(before, &session, actor, *card),
-                        "{label}: option {index} does not take the card it shows"
-                    ),
-                    None => assert_eq!(
-                        outside_the_game(session.game_state(), actor),
-                        outside_the_game(before, actor),
-                        "{label}: option {index} takes a card it does not show"
-                    ),
-                }
-            }
+            assert_options_take_what_they_show_v1(&wish, actor);
         }
     }
 }
@@ -655,46 +660,104 @@ fn differences_v1(
 /// The same decision with its cards shown and hidden differs by one node and
 /// one edge per card, one Card reference per option that takes one, and the
 /// digest columns that hash them. An option without a card keeps its row.
+fn assert_only_cards_are_added_v1(wish: &WishV1) {
+    let label = &wish.label;
+    let (shown, pairs) = bare_v1(&wish.session);
+    let (hidden, hidden_pairs) = hidden_v1(|| bare_v1(&wish.session));
+    let (rest, added) = without_cards_v1(&shown);
+    assert_eq!(
+        differences_v1(&rest, &hidden),
+        Vec::<&str>::new(),
+        "{label}: more than the cards changed"
+    );
+    assert_eq!(pairs, hidden_pairs, "{label}");
+    // The options of one choice take different cards.
+    let count = wish.cards.iter().flatten().count();
+    assert_eq!(added, [count; 3], "{label}: nodes, edges, references");
+
+    let (mut full, _) = encode_v1(&wish.session).unwrap();
+    let (before, _) = hidden_v1(|| encode_v1(&wish.session)).unwrap();
+    assert_ne!(
+        full.state[STATE_DIGEST_V1], before.state[STATE_DIGEST_V1],
+        "{label}"
+    );
+    for (index, card) in wish.cards.iter().enumerate() {
+        let start = index * V8_ACTION_FEATURE_DIM_V1;
+        let digest = start + ROW_DIGEST_V1.start..start + ROW_DIGEST_V1.end;
+        assert_eq!(
+            full.action_features[digest.clone()] == before.action_features[digest.clone()],
+            card.is_none(),
+            "{label}: the digest of option {index}"
+        );
+        full.action_features[digest].fill(0.0);
+    }
+    full.state[STATE_DIGEST_V1].fill(0.0);
+    assert_eq!(
+        differences_v1(&full, &shown),
+        Vec::<&str>::new(),
+        "{label}: the digests are the only other change"
+    );
+}
+
 #[test]
 fn vintage_wish_adds_only_cards_and_their_references() {
     for actor in SEATS {
         for wish in wishes_v1(actor) {
-            let label = &wish.label;
-            let (shown, pairs) = bare_v1(&wish.session);
-            let (hidden, hidden_pairs) = hidden_v1(|| bare_v1(&wish.session));
-            let (rest, added) = without_cards_v1(&shown);
-            assert_eq!(
-                differences_v1(&rest, &hidden),
-                Vec::<&str>::new(),
-                "{label}: more than the cards changed"
-            );
-            assert_eq!(pairs, hidden_pairs, "{label}");
-            // The options of one choice take different cards.
-            let count = wish.cards.iter().flatten().count();
-            assert_eq!(added, [count; 3], "{label}: nodes, edges, references");
+            assert_only_cards_are_added_v1(&wish);
+        }
+    }
+}
 
-            let (mut full, _) = encode_v1(&wish.session).unwrap();
-            let (before, _) = hidden_v1(|| encode_v1(&wish.session)).unwrap();
-            assert_ne!(
-                full.state[STATE_DIGEST_V1], before.state[STATE_DIGEST_V1],
-                "{label}"
-            );
-            for (index, card) in wish.cards.iter().enumerate() {
-                let start = index * V8_ACTION_FEATURE_DIM_V1;
-                let digest = start + ROW_DIGEST_V1.start..start + ROW_DIGEST_V1.end;
-                assert_eq!(
-                    full.action_features[digest.clone()] == before.action_features[digest.clone()],
-                    card.is_none(),
-                    "{label}: the digest of option {index}"
-                );
-                full.action_features[digest].fill(0.0);
-            }
-            full.state[STATE_DIGEST_V1].fill(0.0);
-            assert_eq!(
-                differences_v1(&full, &shown),
-                Vec::<&str>::new(),
-                "{label}: the digests are the only other change"
-            );
+/// Karn uses his minus two with two loyalty, so he is in the graveyard when
+/// the wish offers its cards. Every row's Source is still Karn as he left
+/// the battlefield, not the card in the graveyard, and the cards are shown
+/// as ever.
+#[test]
+fn vintage_wish_shows_its_cards_after_karn_has_left() {
+    const BATTLEFIELD_V1: usize = 6 + FlatZoneV2::Battlefield as usize;
+    for actor in SEATS {
+        let mut state = cube_ready_v1(actor);
+        outside_v1(&mut state, actor, &ARTIFACTS, &[]);
+        let karn = put(&mut state, actor, KARN, Zone::Hand);
+        let bolt = put(&mut state, actor, "Lightning Bolt", Zone::Hand);
+        add_mana_v1(&mut state, actor, &[(ManaColor::R, 5)]);
+        let mut run = RunV1::cube(label_v1("wish-karn-left", actor), actor, state);
+        let ready = |menu: &[ActionSemanticV1]| menu.iter().any(activate_v1(karn, Some(1)));
+        run.take("cast Karn", cast_v1(karn));
+        run.pass_until("Karn's abilities", ready);
+        run.take("cast Lightning Bolt", cast_v1(bolt));
+        run.take("Karn as its target", object_target_v1(karn));
+        run.pass_until("Karn's abilities after the damage", ready);
+        let loyalty = crate::planeswalker_v1::loyalty(run.state(), karn);
+        assert_eq!(loyalty, Some(2), "{}", run.text());
+        minus_two_v1(&mut run, karn);
+        assert_eq!(run.state().objects.get(karn).zone, Zone::Graveyard);
+        assert_eq!(run.refusals(), Vec::new(), "{}", run.text());
+
+        let wish = WishV1 {
+            label: run.label.clone(),
+            session: run.session.clone(),
+            cards: options_v1(1, &ARTIFACTS),
+        };
+        assert_options_take_what_they_show_v1(&wish, actor);
+        assert_only_cards_are_added_v1(&wish);
+
+        let (tensor, _) = encode_v1(&wish.session).unwrap();
+        let token = i64::from(card_v1(KARN)) + 1;
+        let buried = tensor
+            .object_card_ids
+            .iter()
+            .zip(&tensor.object_groups)
+            .position(|(&card, &group)| {
+                card == token && group == FlatObjectGroupV2::SelfGraveyard as i64
+            })
+            .expect("Karn's card in the graveyard has its own node");
+        for (row, refs) in refs_v1(&tensor).into_iter().enumerate() {
+            let (role, card, node) = refs[0];
+            assert_eq!((role, card), (SOURCE_V1, token), "{}: {row}", wish.label);
+            assert_ne!(node, buried, "{}: {row}", wish.label);
+            let features = &tensor.object_features[node * V9_OBJECT_FEATURE_DIM_V1..];
+            assert_eq!(features[BATTLEFIELD_V1], 1.0, "{}: {row}", wish.label);
         }
     }
 }
