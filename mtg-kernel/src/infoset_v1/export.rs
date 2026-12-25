@@ -10,8 +10,8 @@ use super::rewrite::{has_tag, tagged_value, ClassV1, RefV1, ResolvedV1, WalkerV1
 use super::{ExportErrorV1, FaultCodeV1, HandleV1, RefusalCodeV1, INFOSET_SCHEMA_V1};
 use crate::ids::{ObjectId, PlayerId, StackItemId};
 use crate::state::{
-    Counters, GameObject, GameState, HandKnowledgeEntry, LibraryKnowledgeEntry, ObjectStateV4,
-    ObservationNoteV1, StackItemKind, Target, Zone,
+    AbilitySourceContractV4, Counters, GameObject, GameState, HandKnowledgeEntry,
+    LibraryKnowledgeEntry, ObjectStateV4, ObservationNoteV1, StackItemKind, Target, Zone,
 };
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -291,7 +291,9 @@ pub(super) fn mark_detached_receipts_v4(
     let bit = 1 << viewer.index();
     let mut detached = Vec::new();
     for (index, item) in state.stack.iter().enumerate() {
-        if !paid_cost_effect_unread_v1(state, item) {
+        // Goblin Bombardment keeps its payment twice, and both have to name
+        // the same card.
+        if !paid_cost_effect_unread_v1(state, item) || !item.v4.bombardment_lki_v1.is_empty() {
             continue;
         }
         let Some(source) = item.v4.ability_source_contract else {
@@ -1657,6 +1659,133 @@ fn ability_record_links_v1(
     Ok(())
 }
 
+/// A waiting Goblin Bombardment proves the sacrifice that paid for it, and
+/// names the creature. Once Goblin Bombardment has left, the damage uses the
+/// last record of it, which has to match its departure.
+fn bombardment_links_v1(state: &GameState) -> Vec<(usize, ObjectId)> {
+    use crate::event::CommittedEvent as E;
+    use crate::source_power_activation_v1::bombardment::selected;
+    let history = &state.engine.event_history;
+    let kinds = [crate::event_history_v1::EventKindV1::SourceDamageBeforeLeavingV1];
+    let mut links = Vec::new();
+    for row in waiting_rows_v1(state).filter(|row| selected(state, row)) {
+        let paid = row.v4.bombardment_lki_v1.0;
+        let (Some(paid), Some(source)) = (paid, row.v4.ability_source_contract) else {
+            continue;
+        };
+        let payment = [paid.sacrifice_at, paid.move_at];
+        links.extend(payment.map(|at| (at as usize, paid.cost.object)));
+        for (at, event) in history.of_kinds_v2(&kinds) {
+            let E::SourceDamageBeforeLeavingV1 { damage_source } = event else {
+                continue;
+            };
+            let last = damage_source.source;
+            if last.source != source.source || last.zone_change_count != source.zone_change_count {
+                continue;
+            }
+            let left = (at + 1..history.len()).find(|&i| {
+                matches!(history.get(i), Some(E::ZoneChange { object, .. }) if *object == last.source)
+            });
+            links.extend(std::iter::once(at).chain(left).map(|i| (i, last.source)));
+        }
+    }
+    links
+}
+
+/// The fields of Minsc & Boo's record of a sacrifice that name a card or a
+/// history row.
+#[derive(serde::Deserialize)]
+struct MinscSacrificeV1 {
+    source: AbilitySourceContractV4,
+    creature: AbilitySourceContractV4,
+    sacrifice_at: usize,
+    move_at: usize,
+}
+
+/// The history row of the sacrifice, if `effect` is the damage of Minsc & Boo.
+fn minsc_sacrifice_row_v1(effect: &crate::effect::EffectOp) -> Option<usize> {
+    use crate::effect::EffectOp::StandardV1;
+    use crate::eternal_cards_v1::EternalOpV1::E7bV1;
+    use crate::eternal_vintage_e7b_v1::E7bOpV1::MinscDamageBoundV1;
+    use crate::standard_cards_v1::StandardOpV1::EternalV1;
+    match effect {
+        StandardV1(EternalV1(E7bV1(MinscDamageBoundV1 { sacrifice }))) => Some(*sacrifice),
+        _ => None,
+    }
+}
+
+/// The damage of Minsc & Boo proves the sacrifice of the Hamster, but names
+/// only the place of its record in the history. The record of the target
+/// names what the waiting trigger names. If Minsc & Boo have left, the record
+/// of their departure has to match too. All of these moves were public.
+fn minsc_links_v1(
+    export: &RecordExportV1<'_>,
+    links: &mut RecordLinksV1,
+) -> Result<(), ExportErrorV1> {
+    use crate::eternal_cards_v1::owned_draws_v1::JournalV1 as J;
+    use crate::event::CommittedEvent as E;
+    let state = export.state;
+    let history = &state.engine.event_history;
+    for at in waiting_effects_v1(state).filter_map(minsc_sacrifice_row_v1) {
+        let Some(E::EternalOwnedDrawV1 { journal }) = history.get(at) else {
+            continue;
+        };
+        let J::MinscSacrifice(proof) = &**journal else {
+            continue;
+        };
+        let proof: MinscSacrificeV1 = serde_json::to_value(proof)
+            .and_then(serde_json::from_value)
+            .map_err(|error| refuse(RefusalCodeV1::R2, format!("a sacrifice record: {error}")))?;
+        links.waiting.insert((at, proof.source.source));
+        let creature = (proof.creature.source, proof.creature.zone_change_count);
+        let rows = [proof.sacrifice_at, proof.move_at, at];
+        links.keep_together(export, creature, &rows, None)?;
+    }
+    let kinds = [crate::event_history_v1::EventKindV1::EternalOwnedDrawV1];
+    for (at, event) in history.of_kinds_v2(&kinds) {
+        let E::EternalOwnedDrawV1 { journal } = event else {
+            continue;
+        };
+        match &**journal {
+            J::MinscTarget(target) => {
+                let target = serde_json::to_value(target).unwrap_or_default();
+                let waiting = waiting_rows_v1(state)
+                    .filter(|row| target["item"] == json!(row.v4.stack_item_id));
+                for row in waiting {
+                    let targets = row.targets.iter().filter_map(|target| match target {
+                        Target::Object(object) => Some(*object),
+                        _ => None,
+                    });
+                    let named = std::iter::once(row.source).chain(targets);
+                    links.waiting.extend(named.map(|object| (at, object)));
+                }
+            }
+            J::MinscDeparture {
+                at: left,
+                departure,
+            } => {
+                let gone = departure.facts.source;
+                let mut sources = waiting_rows_v1(state)
+                    .filter_map(|row| row.v4.ability_source_contract)
+                    .chain(
+                        crate::engine::queued_triggers_v1(state)
+                            .filter_map(|trigger| trigger.source_contract),
+                    );
+                if sources.any(|source| {
+                    source.source == gone.source
+                        && source.zone_change_count == gone.zone_change_count
+                }) {
+                    links
+                        .waiting
+                        .extend([(at, gone.source), (*left, gone.source)]);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 pub(crate) const R2_LIMITED_CATALOG_DETAIL: &str =
     "Limited history has no viewer-safe infoset projection";
 
@@ -2624,6 +2753,8 @@ fn export_versioned(
             .waiting
             .extend(live_cast_receipts_v1(state, &projection));
         ability_record_links_v1(&export, &mut records)?;
+        records.waiting.extend(bombardment_links_v1(state));
+        minsc_links_v1(&export, &mut records)?;
         continuation.append(&mut records.followed);
     }
     let linkable = |r: &RefV1| -> bool {
@@ -3325,7 +3456,20 @@ fn stack_continuation_assertions(out: &GameState) -> Result<(), ExportErrorV1> {
 /// rows at every step. A game in which they don't agree would stop, so refuse
 /// to export it.
 fn record_assertions_v1(out: &GameState) -> Result<(), ExportErrorV1> {
-    crate::copy_entry_v1::validate_retained_abilities(out).map_err(record_refusal_v1)
+    use crate::eternal_vintage_e7b_v1::minsc;
+    use crate::source_power_activation_v1::bombardment;
+    crate::copy_entry_v1::validate_retained_abilities(out).map_err(record_refusal_v1)?;
+    for row in waiting_rows_v1(out) {
+        if bombardment::selected(out, row) {
+            bombardment::departed_source(out, row).map_err(record_refusal_v1)?;
+        }
+        let sacrifice = row.inline_effect.as_ref().and_then(minsc_sacrifice_row_v1);
+        if sacrifice.is_some_and(|at| !minsc::owns(out, row, at)) {
+            return Err(record_refusal_v1("Minsc & Boo lost their sacrifice".into()));
+        }
+        minsc::departed_target_legal(out, row).map_err(record_refusal_v1)?;
+    }
+    Ok(())
 }
 
 fn record_refusal_v1(error: String) -> ExportErrorV1 {
