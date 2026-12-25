@@ -1,0 +1,188 @@
+name: Old release builds
+
+# Builds the trainer of some old commits, so that an old merge can be compared
+# with the commit before it (#1342). It lives only on the temporary branch
+# below. Every push there that changes .github/old-release-builds.json starts
+# one run with one job for each commit in that list.
+#
+# The old commits have none of today's build tools. So this branch brings the
+# compressed swap and the memory guard, and the old source gets a folder of its
+# own outside of this checkout. The compiler works in a pinned Ubuntu 22.04
+# image, without a network.
+
+'on':
+  push:
+    branches: [claude/cube-old-trainers-20261225]
+    paths: [.github/old-release-builds.json]
+
+run-name: "Old release builds"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: old-release-builds
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RUST: "1.94.1"
+  COMPILER: "rustc 1.94.1 (e408947bf 2026-03-25)"
+  IMAGE: library/buildpack-deps@sha256:a8defd40245c56cd971a712b453182fa99ca60dccea23bce2029116b38dc91d6
+  PROGRAM: native_expanded_training_run_v1
+
+jobs:
+  list:
+    name: Read the list
+    # The repository's numeric id: a fork has another one.
+    if: github.repository_id == '1303347549'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      commits: ${{ steps.read.outputs.commits }}
+    steps:
+      - name: Check out this branch
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+
+      - name: Read and check the list
+        id: read
+        run: |
+          python3 - >> "$GITHUB_OUTPUT" <<'END'
+          import json, re
+          with open(".github/old-release-builds.json", encoding="utf-8") as file:
+              commits = json.load(file)
+          assert 1 <= len(commits) <= 10 and len(set(commits)) == len(commits), "one to ten different commits"
+          assert all(re.fullmatch("[0-9a-f]{40}", one) for one in commits), "full commits only"
+          print("commits=" + json.dumps(commits))
+          END
+
+  build:
+    name: Build ${{ matrix.commit }}
+    needs: list
+    strategy:
+      fail-fast: false
+      matrix:
+        commit: ${{ fromJSON(needs.list.outputs.commits) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      COMMIT: ${{ matrix.commit }}
+    steps:
+      - name: Check out this branch
+        uses: actions/checkout@9c091bb21b7c1c1d1991bb908d89e4e9dddfe3e0 # v7
+        with:
+          persist-credentials: false
+
+      - name: Get the old source
+        run: |
+          again() { for pause in 10 30 60; do "$@" && return; sleep "$pause"; done; "$@"; }
+          mkdir "$RUNNER_TEMP/logs" "$RUNNER_TEMP/result" "$RUNNER_TEMP/home"
+          git init --quiet "$RUNNER_TEMP/source"
+          cd "$RUNNER_TEMP/source"
+          again git fetch --quiet --depth 1 "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY" "$COMMIT"
+          git checkout --quiet --detach FETCH_HEAD
+          [ "$(git rev-parse HEAD)" = "$COMMIT" ] || { echo "::error::this is another commit"; exit 1; }
+          [ -z "$(git status --porcelain --ignored)" ] || { echo "::error::the source is not clean"; exit 1; }
+
+      - name: Add swap space
+        uses: ./.github/actions/zram-swap
+
+      - name: Guard the runner's memory
+        id: memory_guard
+        uses: ./.github/actions/memory-guard
+
+      - name: Get the compiler
+        run: |
+          again() { for pause in 10 30 60; do "$@" && return; sleep "$pause"; done; "$@"; }
+          again rustup toolchain install "$RUST" --profile minimal --no-self-update
+          toolchain=$(rustup run "$RUST" rustc --print sysroot)
+          [ "$("$toolchain/bin/rustc" --version)" = "$COMPILER" ] || { echo "::error::this is another compiler"; exit 1; }
+          # From here on without rustup, which could fetch something else.
+          echo "$toolchain/bin" >> "$GITHUB_PATH"
+          echo "TOOLCHAIN=$toolchain" >> "$GITHUB_ENV"
+          echo "CARGO_HOME=$RUNNER_TEMP/cargo" >> "$GITHUB_ENV"
+
+      - name: Get the crates and Ubuntu 22.04
+        run: |
+          again() { for pause in 10 30 60; do "$@" && return; sleep "$pause"; done; "$@"; }
+          pull() {
+            for from in docker.io mirror.gcr.io; do
+              if docker pull --quiet "$from/$IMAGE"; then docker tag "$from/$IMAGE" pinned-ubuntu-22.04; return; fi
+            done
+            return 1
+          }
+          cd "$RUNNER_TEMP/source"
+          again cargo fetch --locked --target x86_64-unknown-linux-gnu
+          again pull
+
+      - name: Build the trainer
+        run: |
+          cd "$RUNNER_TEMP/source"
+          SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)
+          cat > "$RUNNER_TEMP/in-ubuntu-22.04" <<END
+          #!/bin/bash
+          exec docker run --rm --pull never --network none --user "$(id -u):$(id -g)" \\
+            --volume "$RUNNER_TEMP:$RUNNER_TEMP" --volume "$TOOLCHAIN:$TOOLCHAIN:ro" --workdir "$RUNNER_TEMP/source" \\
+            --env "HOME=$RUNNER_TEMP/home" --env "PATH=$TOOLCHAIN/bin:/usr/bin:/bin" --env LC_ALL=C.UTF-8 --env TZ=UTC \\
+            --env "CARGO_HOME=$CARGO_HOME" --env "CARGO_TARGET_DIR=$RUNNER_TEMP/target" --env CARGO_NET_OFFLINE=true \\
+            --env CARGO_INCREMENTAL=0 --env "SOURCE_DATE_EPOCH=$SOURCE_DATE_EPOCH" pinned-ubuntu-22.04 "\$@"
+          END
+          chmod +x "$RUNNER_TEMP/in-ubuntu-22.04"
+          "$RUNNER_TEMP/in-ubuntu-22.04" cargo build --release --locked --jobs 4 -p mtg-kernel --bin "$PROGRAM" 2>&1 |
+            tee "$RUNNER_TEMP/logs/build.txt"
+
+      - name: Write down what was built
+        run: |
+          cp "$RUNNER_TEMP/target/release/$PROGRAM" "$RUNNER_TEMP/result/"
+          cd "$RUNNER_TEMP/result"
+          sha256sum "$PROGRAM" | cut -d ' ' -f 1 > TRAINER_SHA256
+          clean=true
+          [ -z "$(git -C "$RUNNER_TEMP/source" status --porcelain)" ] || clean=false
+          {
+            echo "source_commit $COMMIT"
+            echo "source_tree $(git -C "$RUNNER_TEMP/source" rev-parse 'HEAD^{tree}')"
+            echo "source_clean_after_the_build $clean"
+            echo "cargo_lock_sha256 $(sha256sum < "$RUNNER_TEMP/source/Cargo.lock" | cut -d ' ' -f 1)"
+            echo "command cargo build --release --locked --jobs 4 -p mtg-kernel --bin $PROGRAM"
+            echo "settings CARGO_INCREMENTAL=0, SOURCE_DATE_EPOCH is the commit's time, no other flags"
+            echo "run $GITHUB_RUN_ID, attempt $GITHUB_RUN_ATTEMPT, workflow commit $GITHUB_SHA"
+            echo "build_image $IMAGE"
+            echo "runner_image $ImageOS $ImageVersion"
+            echo "processor $(sed -n 's/^model name\s*: //p' /proc/cpuinfo | head -n 1)"
+            "$RUNNER_TEMP/in-ubuntu-22.04" bash -c '
+              for one in rustc cargo gcc ld; do echo "$one $("$one" --version | head -n 1)"; done
+              getconf GNU_LIBC_VERSION'
+            echo "trainer_bytes $(stat -c %s "$PROGRAM")"
+            echo "trainer_sha256 $(cat TRAINER_SHA256)"
+            "$RUNNER_TEMP/in-ubuntu-22.04" ldd "$RUNNER_TEMP/result/$PROGRAM"
+          } > BUILD.txt
+          [ "$clean" = true ] || { cat BUILD.txt; echo "::error::the build changed the source"; exit 1; }
+          { echo '```'; cat BUILD.txt; echo '```'; } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Keep the trainer
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: "trainer-${{ matrix.commit }}"
+          path: ${{ runner.temp }}/result/
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Keep the log of a failed build
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: "failed-${{ matrix.commit }}-${{ github.run_attempt }}"
+          path: ${{ runner.temp }}/logs/
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Report the runner's memory use
+        if: always() && steps.memory_guard.outcome == 'success'
+        uses: ./.github/actions/memory-guard
+        with:
+          mode: report
