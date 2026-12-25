@@ -790,3 +790,59 @@ fn issue1737_portent_does_not_tell_which_of_two_equal_cards_was_cast() {
         }
     }
 }
+
+/// `me` holds two equal cards. One entered, `me` chose a name or a creature
+/// type for it, and it went back to the hand, where the game still has its row.
+/// Every export works. Then one of the two enters again. The opponent can't
+/// tell which one, so each version gives them the same bytes, and `me` still
+/// sees their own hand.
+#[test]
+fn issue1750_a_chosen_name_does_not_tell_which_of_two_equal_cards_entered() {
+    let [needle, chain] = ["Pithing Needle", "Chain of Vapor"];
+    for me in BOTH {
+        for (name, path) in [
+            (needle, "/eternal_v1/lurrus/needle_names"),
+            ("Phyrexian Revoker", "/eternal_v1/e7b/revoker_names"),
+            ("Cavern of Souls", "/eternal_v1/e3/cavern_types"),
+        ] {
+            let (mut state, lists) = deal(me, &[name, name, chain, ELVES], &[BOLT]);
+            let label = format!("{name}, {me:?}");
+            let equal = all_in_hand(&state, me, name);
+            assert_eq!(equal.len(), 2, "{label}");
+            let enter = |state: &mut GameState, card: ObjectId| {
+                if name == needle {
+                    cast(state, me, card, &ONE, &[]);
+                } else {
+                    put(state, card, Zone::Battlefield);
+                    settle(state, &[]);
+                }
+                assert_eq!(state.objects.get(card).zone, Zone::Battlefield);
+            };
+            enter(&mut state, equal[0]);
+            assert_eq!(rows_at(&state, path), 1, "{label}");
+            check_exports(&state, &lists, &label, Next::Turns(2), |_, _| true);
+            if name == needle {
+                let chain = in_hand(&state, me, chain);
+                cast(&mut state, me, chain, &[(ManaColor::U, 1)], &[equal[0]]);
+                assert_eq!(state.objects.get(equal[0]).zone, Zone::Hand);
+            } else {
+                put(&mut state, equal[0], Zone::Hand);
+                settle(&mut state, &[]);
+            }
+            assert_eq!(rows_at(&state, path), 1, "{label}");
+            let at = format!("{label}, back in the hand");
+            check_exports(&state, &lists, &at, Next::Turns(2), |_, _| true);
+            let games = [0, 1].map(|second| {
+                let mut state = state.clone();
+                enter(&mut state, equal[second]);
+                assert_eq!(rows_at(&state, path), second + 1, "{label}");
+                state
+            });
+            let label = format!("{label}, one entered again");
+            check_alike(&games.each_ref(), &lists, me.opponent(), &label);
+            for state in &games {
+                check_exports(state, &lists, &label, Next::Turns(2), |_, _| true);
+            }
+        }
+    }
+}
