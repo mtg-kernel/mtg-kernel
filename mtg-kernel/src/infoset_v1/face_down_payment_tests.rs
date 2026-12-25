@@ -1,10 +1,11 @@
-//! A sacrificed face-down permanent had mana value 0 (708.2a). An ability or
-//! spell that waits for that number must keep it through a save, and through
-//! an export and import for either player (#1622).
+//! A sacrificed face-down permanent had mana value 0 (708.2a), and a copy had
+//! that of what it copied (707.2). An ability or spell that waits for that
+//! number must keep it through a save, and through an export and import for
+//! either player (#1622).
 use super::*;
 use crate::engine::CastMode;
 use crate::policy_observation_v6::tests::put;
-use crate::state::{FaceDownPaidV1, PaidCostRefV4, Step};
+use crate::state::{FaceDownPaidV1, PaidCostRefV4, PaidPermanentV1, Step};
 use std::hash::{DefaultHasher, Hash, Hasher};
 
 const SEATS: [PlayerId; 2] = [PlayerId::P0, PlayerId::P1];
@@ -94,6 +95,7 @@ fn unmarked(state: &GameState) -> GameState {
     for row in state.stack.iter_mut() {
         for paid in row.v4.paid_cost_refs.iter_mut() {
             paid.face_down_v1 = FaceDownPaidV1::default();
+            paid.permanent_v1 = PaidPermanentV1::default();
         }
     }
     state
@@ -561,6 +563,7 @@ fn issue1622_an_open_repurposing_bay_search_keeps_its_number() {
 mod eternal {
     use super::super::copied_permanent;
     use super::*;
+    use crate::state::PaidCharacteristicsV1;
 
     const BOMBARDIERS: &str = "Broadside Bombardiers";
 
@@ -822,8 +825,7 @@ mod eternal {
     /// For a copy, Oswald must never offer a card that the rules don't allow.
     /// Hollow One has mana value 5, so only Wurmcoil Engine is right. The
     /// payment names Phantasmal Image, and 1 more than its own mana value would
-    /// be Trinisphere. He doesn't offer Wurmcoil Engine yet, which is the open
-    /// part of #1622. This test holds with and without that.
+    /// be Trinisphere.
     #[test]
     fn issue1622_oswald_offers_no_wrong_card_for_a_copy() {
         for me in SEATS {
@@ -834,8 +836,7 @@ mod eternal {
             // Version 1 refuses every game with a copy.
             assert_eq!(exports, 2 * (EXPORT_MODES.len() - 1), "{label}");
             for (at, names) in found {
-                let right = names.iter().all(|&name| name == "Wurmcoil Engine");
-                assert!(right, "{at}: {names:?}");
+                assert_eq!(names, ["Wurmcoil Engine"], "{at}");
             }
         }
     }
@@ -906,9 +907,17 @@ mod eternal {
                 pay_for_ability(&mut state, copy, me);
             }
         }
-        // It is its own card again.
-        assert_eq!(payment(&state).card_def, def(own));
-        assert!(payment(&state).face_down_v1.is_empty());
+        // It is its own card again, so the payment says what it was.
+        let record = payment(&state);
+        assert_eq!(record.card_def, def(own));
+        assert!(record.face_down_v1.is_empty());
+        assert_eq!(
+            record.permanent_v1,
+            PaidPermanentV1(Some(PaidCharacteristicsV1 {
+                mana_value: copied.mana_value() as u16,
+                artifact: true,
+            }))
+        );
         (state, lists)
     }
 
@@ -977,6 +986,124 @@ mod eternal {
         }
     }
 
+    /// An older save names only the card. It loads and goes on with the card's
+    /// own number, as before: 2 for Phantasmal Image and 4 for Phyrexian
+    /// Metamorph. Oswald still finds nothing for Phantasmal Image, whose card
+    /// is no artifact.
+    #[test]
+    fn issue1622_an_older_save_counts_the_card_of_a_copy() {
+        for me in SEATS {
+            for (copied, own) in Copied::BOTH.into_iter().zip([2, 4]) {
+                let (state, _) = copy_paid(me, copied, BOMBARDIERS);
+                let mut older = reloaded(&unmarked(&state));
+                engine::restore_preflight_v1(&older).unwrap();
+                let target = me.opponent();
+                let expected = life(&older, target) - 2 - own;
+                pass_until_stack_empty(&mut older);
+                assert_eq!(life(&older, target), expected, "{me:?}, {copied:?}");
+
+                for reader in ["Oswald Fiddlebender", "Repurposing Bay"] {
+                    let (state, lists) = copy_paid(me, copied, reader);
+                    let wanted: &[&str] = match (copied, reader) {
+                        (Copied::ImageOfHollowOne, "Oswald Fiddlebender") => &[],
+                        (Copied::ImageOfHollowOne, _) => &["Trinisphere"],
+                        (Copied::MetamorphOfSolRing, _) => &["Hollow One"],
+                    };
+                    let label = format!("{me:?}, {reader}, {copied:?}, older");
+                    let (found, _) = offers(&unmarked(&state), &lists, &label);
+                    for (at, names) in found {
+                        assert_eq!(names, wanted, "{at}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every export has the same words about the permanent for both players. A
+    /// payment that is what its card says keeps its bytes and its hash. The
+    /// other one has one more field, which an older version ignores.
+    #[test]
+    fn issue1622_only_a_payment_unlike_its_card_changes_bytes_and_hash() {
+        for me in SEATS {
+            for copied in Copied::BOTH {
+                let (state, lists) = copy_paid(me, copied, BOMBARDIERS);
+                let paid = payment(&state);
+                assert_eq!(payment(&reloaded(&state)), paid);
+                for (mode, export) in EXPORT_MODES.into_iter().skip(1) {
+                    for viewer in SEATS {
+                        let out = export(&token_input(&state, viewer, &lists)).unwrap();
+                        let shown = payment(&out.state).permanent_v1;
+                        assert_eq!(shown, paid.permanent_v1, "{mode}, {viewer:?}");
+                    }
+                }
+                let old = OldRecord::of(paid);
+                let bytes = serde_json::to_vec(&paid).unwrap();
+                assert_eq!(serde_json::from_slice::<OldRecord>(&bytes).unwrap(), old);
+                assert_ne!(bytes, serde_json::to_vec(&old).unwrap());
+                assert_ne!(hash_of(&paid), hash_of(&old));
+                let without = payment(&unmarked(&state));
+                assert_eq!(
+                    serde_json::to_vec(&without).unwrap(),
+                    serde_json::to_vec(&old).unwrap()
+                );
+                assert_eq!(hash_of(&without), hash_of(&old));
+                assert_ne!(state.state_hash(), unmarked(&state).state_hash());
+            }
+            // A face-up Sol Ring is what its card says.
+            let (state, ..) = boast(me, false);
+            assert!(payment(&state).permanent_v1.is_empty());
+        }
+    }
+
+    /// The game describes a permanent only for a face-up one that was
+    /// sacrificed. A save that says it of any other payment is refused.
+    #[test]
+    fn issue1622_a_save_describes_only_a_permanent_sacrificed_face_up() {
+        for me in SEATS {
+            let (state, _) = copy_paid(me, Copied::ImageOfHollowOne, BOMBARDIERS);
+            for (zone, face_down, legal) in [
+                (Zone::Graveyard, false, true),
+                (Zone::Exile, false, true),
+                (Zone::Graveyard, true, false),
+                (Zone::Library, false, false),
+                (Zone::Hand, false, false),
+                (Zone::Battlefield, false, false),
+            ] {
+                let mut edited = state.clone();
+                let paid = &mut edited.stack.last_mut().unwrap().v4.paid_cost_refs[0];
+                paid.zone = zone;
+                paid.face_down_v1 = FaceDownPaidV1(face_down);
+                let checked = engine::restore_preflight_v1(&reloaded(&edited));
+                assert_eq!(checked.is_ok(), legal, "{me:?}, {zone:?}: {checked:?}");
+            }
+        }
+    }
+
+    /// Rest in Peace exiles the copy. It counts as it was all the same.
+    #[test]
+    fn issue1622_a_copy_that_is_exiled_counts_as_it_was() {
+        for me in SEATS {
+            let hand = ["Hollow One", "Phantasmal Image", BOMBARDIERS];
+            let cards = [&hand[..], &["Rest in Peace", "Island"]].concat();
+            let (mut state, lists) = game(me, &cards);
+            let [hollow, image, attacker] = hand.map(|name| hand_card(&state, me, def(name)));
+            copied_permanent::put(&mut state, hollow, Zone::Battlefield);
+            copied_permanent::play_copy(&mut state, me, image, hollow);
+            let rest = state.players[me.index()].library[0];
+            for card in [rest, attacker] {
+                copied_permanent::put(&mut state, card, Zone::Battlefield);
+            }
+            attack_and_boast(&mut state, me, &[attacker], image);
+            assert_eq!(payment(&state).zone, Zone::Exile);
+            let target = me.opponent();
+            let expected = life(&state, target) - 7;
+            let label = format!("{me:?}, exiled");
+            check_life(&state, &lists, (target, expected), &label, |mode, _| {
+                if_exported(copies(mode))
+            });
+        }
+    }
+
     /// Saheeli makes a Sol Ring a copy of Hollow One until end of turn. It
     /// counts 5 while that lasts, and 1 again two turns later.
     #[test]
@@ -1002,6 +1129,7 @@ mod eternal {
                 }
                 copied_permanent::put(&mut state, attacker, Zone::Battlefield);
                 attack_and_boast(&mut state, me, &[attacker], ring);
+                assert_eq!(payment(&state).permanent_v1.is_empty(), ended);
                 let target = me.opponent();
                 let expected = life(&state, target) - if ended { 3 } else { 7 };
                 let label = format!("{me:?}, ended: {ended}");
@@ -1028,6 +1156,7 @@ mod eternal {
             copied_permanent::put(&mut state, attacker, Zone::Battlefield);
             attack_and_boast(&mut state, me, &[attacker], image);
             assert!(!payment(&state).face_down_v1.is_empty());
+            assert!(payment(&state).permanent_v1.is_empty());
             let target = me.opponent();
             let expected = life(&state, target) - 2;
             let label = format!("{me:?}, manifested");

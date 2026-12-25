@@ -61,9 +61,10 @@ use crate::mana::{self, Cost, ManaColor, ManaColorSetV1};
 use crate::state::{
     stack_target_contract_is_structurally_valid, AbilityKindV4, AbilitySourceContractV4,
     CastMethodV4, FinalizedCastBindingV1, GameState, InitiativeTriggerKindV1,
-    MadnessOfferSourceContractV4, ObjectLinkV4, ObjectStateV4, PaidCostRefV4, SpellCastOriginV4,
-    SpellCastRouteV4, SpellCopyOriginV4, StackItem, StackItemKind, StackSourceContractV4,
-    StackStateV4, StackTargetContractV4, Step, Target, Zone,
+    MadnessOfferSourceContractV4, ObjectLinkV4, ObjectStateV4, PaidCharacteristicsV1,
+    PaidCostRefV4, PaidPermanentV1, SpellCastOriginV4, SpellCastRouteV4, SpellCopyOriginV4,
+    StackItem, StackItemKind, StackSourceContractV4, StackStateV4, StackTargetContractV4, Step,
+    Target, Zone,
 };
 #[allow(unused_imports)] // Some deferring sites are feature-gated.
 use crate::step_bound_v1::DeferCrossingV1 as _;
@@ -43941,7 +43942,16 @@ fn finalize_owned_cast_in_scope(
     );
     let compound_printed_discards = payment.compound_printed_discards().to_vec();
     let storm_targets = payment.storm_targets.take();
-    let face_down = FaceDownPayersV1::before_payment(state, pending.controller);
+    let paid_for = || cast_effect(def, cast_method, pending.mode_chosen.unwrap_or(0));
+    let face_down = FaceDownPayersV1::before_payment(
+        state,
+        pending.controller,
+        object_cost_chosen
+            .iter()
+            .chain(&optional_cost_objects)
+            .copied(),
+        paid_for,
+    );
     let (mana_spent, mut paid_cost_refs) = payment.commit(state, pending.controller, pending.spell);
     // The payment may be the crossing: the cast ends there, with no receipt,
     // stack contract or publication after it (`step_bound_v1`).
@@ -44131,12 +44141,7 @@ fn finalize_owned_cast_in_scope(
     );
     paid_cost_refs.extend(chosen_creature_cost);
     // No spell's cost exiles a permanent.
-    face_down.mark_payments(
-        state,
-        || cast_effect(def, cast_method, pending.mode_chosen.unwrap_or(0)),
-        &[],
-        &mut paid_cost_refs,
-    );
+    face_down.mark_payments(state, paid_for, &[], &mut paid_cost_refs);
     HeldFaceDownPaymentsV1::hold(state, stack_item_id, &mut paid_cost_refs);
     let selected_target_spec = if cast_method == CastMethodV4::Omen {
         if let Some(adventure) = supported_adventure(def) {
@@ -45160,9 +45165,18 @@ fn freeze_activation_source(
     } else {
         None
     };
+    let face_down = FaceDownPayersV1::before_payment(
+        state,
+        pending.controller,
+        pending
+            .object_cost_chosen
+            .iter()
+            .map(|chosen| chosen.object),
+        || Some((ability.effect)()),
+    );
     FrozenActivationSource {
         ability,
-        face_down: FaceDownPayersV1::before_payment(state, pending.controller),
+        face_down,
         source,
         granted_by,
         fixed_departure: None,
@@ -45186,12 +45200,44 @@ fn freeze_activation_source(
 /// while a cost is being paid.
 struct FaceDownPayersV1 {
     stays: Vec<ObjectLinkV4>,
+    /// Each face-up permanent that was chosen for the cost, and what it is now.
+    /// Empty unless what is paid for reads a paid mana value.
+    face_up: Vec<(ObjectLinkV4, PaidCharacteristicsV1)>,
     /// Where the payment's own events begin in the history.
     history_start: usize,
 }
 
 impl FaceDownPayersV1 {
-    fn before_payment(state: &GameState, payer: PlayerId) -> Self {
+    /// `chosen` is what the payer chose for the cost, and `paid_for` the effect
+    /// that is paid for.
+    fn before_payment(
+        state: &GameState,
+        payer: PlayerId,
+        chosen: impl Iterator<Item = ObjectId>,
+        paid_for: impl FnOnce() -> Option<EffectOp>,
+    ) -> Self {
+        let mut chosen = chosen
+            .filter(|&object| {
+                let live = state.objects.get(object);
+                live.zone == Zone::Battlefield && live.v4.face_down_v1.is_none()
+            })
+            .peekable();
+        let read = chosen.peek().is_some()
+            && paid_for().is_some_and(|effect| reads_paid_mana_value(&effect));
+        let face_up = chosen
+            .filter(|_| read)
+            .map(|object| {
+                let stay = ObjectLinkV4 {
+                    object,
+                    zone_change_count: state.objects.get(object).zone_change_count,
+                };
+                let now = PaidCharacteristicsV1 {
+                    mana_value: object_mana_value(state, object),
+                    artifact: object_has_type(state, object, CardType::Artifact),
+                };
+                (stay, now)
+            })
+            .collect();
         let stays = state.players[payer.index()]
             .battlefield
             .iter()
@@ -45205,6 +45251,7 @@ impl FaceDownPayersV1 {
             .collect();
         Self {
             stays,
+            face_up,
             history_start: state.engine.event_history.len(),
         }
     }
@@ -45216,6 +45263,9 @@ impl FaceDownPayersV1 {
     /// exile (`exiled`), whatever that was paid for. A tapped, returned or
     /// later moved permanent isn't marked. Being in exile alone proves nothing:
     /// a replacement can exile what a cost returns.
+    ///
+    /// A face-up permanent isn't marked. If the cost sacrificed it for such a
+    /// reader and its card says anything else now, the payment gets what it was.
     fn mark_payments(
         &self,
         state: &GameState,
@@ -45223,18 +45273,17 @@ impl FaceDownPayersV1 {
         exiled: &[ObjectLinkV4],
         paid_cost_refs: &mut [PaidCostRefV4],
     ) {
-        if self.stays.is_empty() {
+        if self.stays.is_empty() && self.face_up.is_empty() {
             return;
         }
         // A new reader of a paid mana value has to be added to
         // `reads_paid_mana_value`, or it reads the printed card again.
         let marks_sacrifices = paid_for().is_some_and(|effect| reads_paid_mana_value(&effect));
         for paid in paid_cost_refs {
-            let Some(stay) = self.stays.iter().find(|stay| {
-                stay.object == paid.object
-                    && stay.zone_change_count.checked_add(1) == Some(paid.zone_change_count)
-            }) else {
-                continue;
+            let (object_paid, generation) = (paid.object, paid.zone_change_count);
+            let ended = |stay: &ObjectLinkV4| {
+                stay.object == object_paid
+                    && stay.zone_change_count.checked_add(1) == Some(generation)
             };
             let sacrificed = || {
                 state
@@ -45244,28 +45293,35 @@ impl FaceDownPayersV1 {
                     .iter()
                     .any(|event| {
                         matches!(event, CommittedEvent::Sacrificed { object, .. }
-                            if *object == paid.object)
+                            if *object == object_paid)
                     })
             };
-            if (paid.zone == Zone::Exile && exiled.contains(stay))
-                || (marks_sacrifices && sacrifice_destination(paid.zone) && sacrificed())
-            {
-                paid.face_down_v1 = crate::state::FaceDownPaidV1(true);
+            let read = marks_sacrifices && sacrifice_destination(paid.zone);
+            if let Some(stay) = self.stays.iter().find(|stay| ended(stay)) {
+                if (paid.zone == Zone::Exile && exiled.contains(stay)) || (read && sacrificed()) {
+                    paid.face_down_v1 = crate::state::FaceDownPaidV1(true);
+                }
+            } else if let Some((_, was)) = self.face_up.iter().find(|(stay, _)| ended(stay)) {
+                if read && paid.card_characteristics() != Some(*was) && sacrificed() {
+                    paid.permanent_v1 = PaidPermanentV1(Some(*was));
+                }
             }
         }
     }
 }
 
-/// The marked payments of one spell or ability, held back while an operation
-/// runs that a save may replay (`linked_aura_operation_v1`). A question in that
-/// operation is then saved as in an earlier version. The marks are written when
-/// the operation is over. Nothing reads them before: that takes a resolution,
-/// and both players pass first.
+/// The marked payments of one spell or ability, and those that say what a
+/// face-up permanent was, held back while an operation runs that a save may
+/// replay (`linked_aura_operation_v1`). A question in that operation is then
+/// saved as in an earlier version. Both are written when the operation is over.
+/// Nothing reads them before: that takes a resolution, and both players pass
+/// first.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct HeldFaceDownPaymentsV1 {
     stack_item_id: StackItemId,
-    /// The marked records, each by its object as the cost left it.
-    paid: Vec<ObjectLinkV4>,
+    /// These records, each by its object as the cost left it, with what it says
+    /// of a face-up permanent. Empty means that the permanent was face down.
+    paid: Vec<(ObjectLinkV4, PaidPermanentV1)>,
 }
 
 impl HeldFaceDownPaymentsV1 {
@@ -45281,11 +45337,14 @@ impl HeldFaceDownPaymentsV1 {
         }
         let mut paid = Vec::new();
         for reference in paid_cost_refs {
-            if !std::mem::take(&mut reference.face_down_v1).is_empty() {
-                paid.push(ObjectLinkV4 {
+            let face_down = std::mem::take(&mut reference.face_down_v1);
+            let permanent = std::mem::take(&mut reference.permanent_v1);
+            if !face_down.is_empty() || !permanent.is_empty() {
+                let link = ObjectLinkV4 {
                     object: reference.object,
                     zone_change_count: reference.zone_change_count,
-                });
+                };
+                paid.push((link, permanent));
             }
         }
         if !paid.is_empty() {
@@ -45306,8 +45365,9 @@ impl HeldFaceDownPaymentsV1 {
                 object: reference.object,
                 zone_change_count: reference.zone_change_count,
             };
-            if self.paid.contains(&marked) {
-                reference.face_down_v1 = crate::state::FaceDownPaidV1(true);
+            if let Some((_, permanent)) = self.paid.iter().find(|(link, _)| *link == marked) {
+                reference.face_down_v1 = crate::state::FaceDownPaidV1(permanent.is_empty());
+                reference.permanent_v1 = *permanent;
             }
         }
     }

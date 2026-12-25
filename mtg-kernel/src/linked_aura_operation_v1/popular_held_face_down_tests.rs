@@ -17,7 +17,8 @@ use crate::engine::{
 use crate::ids::{ObjectId, StackItemId};
 use crate::mana::ManaColor;
 use crate::state::{
-    FaceDownPaidV1, FaceDownV1, GameObject, ObjectStateV4, PaidCostRefV4, StackItem, Step,
+    FaceDownPaidV1, FaceDownV1, GameObject, ObjectStateV4, PaidCharacteristicsV1, PaidCostRefV4,
+    PaidPermanentV1, StackItem, Step,
 };
 use crate::step_bound_v1::with_bound_v1;
 use crate::trigger::PendingTrigger;
@@ -867,6 +868,46 @@ fn issue1622_a_borrowed_runner_holds_nothing() {
 
         let runner = state.engine.linked_aura_operation_v1.runtime.as_ref();
         assert_eq!(runner.unwrap().held_face_down_payments.len(), 1);
+    }
+}
+
+/// What a payment says of a face-up permanent is held back in the same way. It
+/// comes back as it was, on the spell and in a snapshot of it, and doesn't turn
+/// into the face-down mark.
+#[test]
+fn issue1622_what_a_face_up_permanent_was_is_held_back_too() {
+    for player in SEATS {
+        let paid = payment(player, Play::Bargain, &[], false);
+        let mut state = paid.ready;
+        let _ = advance_until_decision(&mut state);
+        let item = paid_item(&state, paid.vigilante);
+        let was = PaidPermanentV1(Some(PaidCharacteristicsV1 {
+            mana_value: 5,
+            artifact: true,
+        }));
+        let mut records = state.stack.last().unwrap().v4.paid_cost_refs.clone();
+        records[0].face_down_v1 = FaceDownPaidV1::default();
+        records[0].permanent_v1 = was;
+        let wanted = records.clone();
+        state.engine.linked_aura_operation_v1.runtime =
+            Some(Box::new(runner_serde_tests::runner(true)));
+        HeldFaceDownPaymentsV1::hold(&mut state, item, &mut records);
+        assert!(records[0].permanent_v1.is_empty());
+        assert!(records[0].face_down_v1.is_empty());
+        state.stack.last_mut().unwrap().v4.paid_cost_refs = records;
+        let runner = state.engine.linked_aura_operation_v1.runtime.take();
+        let held = runner.unwrap().held_face_down_payments;
+
+        let spell = Box::new(state.stack.last().unwrap().clone());
+        let source = spell.source;
+        let effect = EffectOp::CopySpellSnapshot { spell };
+        state.engine.pending_triggers = vec![waiting(player, source, effect)];
+        mark_held_payments(&mut state, &held, None);
+        assert_eq!(state.stack.last().unwrap().v4.paid_cost_refs, wanted);
+        let EffectOp::CopySpellSnapshot { spell } = &state.engine.pending_triggers[0].effect else {
+            unreachable!()
+        };
+        assert_eq!(spell.v4.paid_cost_refs, wanted);
     }
 }
 

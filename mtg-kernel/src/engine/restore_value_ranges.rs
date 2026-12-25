@@ -276,9 +276,15 @@ impl CheckRanges for PaidCostRefV4 {
         self.controller.check(ranges, field)?;
         ranges.printing(self.card_def, field)?;
         // Only where the payment put the card counts, not where it is now.
-        if !self.face_down_v1.is_empty() && !matches!(self.zone, Zone::Graveyard | Zone::Exile) {
+        let left = matches!(self.zone, Zone::Graveyard | Zone::Exile);
+        if !self.face_down_v1.is_empty() && !left {
             return Err(format!(
                 "{field} marks a payment as face down outside the graveyard and exile"
+            ));
+        }
+        if !self.permanent_v1.is_empty() && !(left && self.face_down_v1.is_empty()) {
+            return Err(format!(
+                "{field} describes a permanent that wasn't sacrificed face up"
             ));
         }
         Ok(())

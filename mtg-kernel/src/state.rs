@@ -1253,6 +1253,11 @@ pub struct PaidCostRefV4 {
     /// became doesn't show. A sacrifice for anything else leaves this unset.
     #[serde(default, skip_serializing_if = "FaceDownPaidV1::is_empty")]
     pub face_down_v1: FaceDownPaidV1,
+    /// What this permanent was as this cost sacrificed it, for a spell or
+    /// ability that reads a paid mana value. Set only if it was face up and its
+    /// card says anything else: a copy is its own card again by now.
+    #[serde(default, skip_serializing_if = "PaidPermanentV1::is_empty")]
+    pub permanent_v1: PaidPermanentV1,
 }
 
 /// Whether a permanent that a cost exiled, or sacrificed for a reader of its
@@ -1272,6 +1277,34 @@ impl Hash for FaceDownPaidV1 {
     fn hash<H: Hasher>(&self, state: &mut H) {
         if self.0 {
             b"face-down-paid/v1".hash(state);
+        }
+    }
+}
+
+/// What a sacrificed permanent last was on the battlefield (608.2h), where both
+/// players saw it. Empty writes neither serialized bytes nor a hash domain, so
+/// every other payment keeps both.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct PaidPermanentV1(pub(crate) Option<PaidCharacteristicsV1>);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct PaidCharacteristicsV1 {
+    pub(crate) mana_value: u16,
+    pub(crate) artifact: bool,
+}
+
+impl PaidPermanentV1 {
+    pub fn is_empty(&self) -> bool {
+        self.0.is_none()
+    }
+}
+
+impl Hash for PaidPermanentV1 {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        if let Some(last) = &self.0 {
+            b"paid-permanent/v1".hash(state);
+            last.hash(state);
         }
     }
 }
@@ -3366,6 +3399,7 @@ impl PaidCostRefV4 {
             visible_to_mask,
             power_lki: None,
             face_down_v1: FaceDownPaidV1::default(),
+            permanent_v1: PaidPermanentV1::default(),
         }
     }
 
@@ -3374,14 +3408,24 @@ impl PaidCostRefV4 {
     }
 
     /// The mana value this object had as it paid the cost: 0 for a face-down
-    /// permanent (708.2a), otherwise the recorded card's. `None` if the
-    /// catalog doesn't have that card.
+    /// permanent (708.2a), then what the payment says of the permanent,
+    /// otherwise the recorded card's. `None` if the catalog doesn't have that
+    /// card.
     pub(crate) fn mana_value(self) -> Option<u16> {
-        let def = crate::card_def::CARD_DEFS.get(usize::from(self.card_def))?;
+        let card = self.card_characteristics()?;
         Some(if self.face_down_v1.is_empty() {
-            def.mana_value
+            self.permanent_v1.0.unwrap_or(card).mana_value
         } else {
             0
+        })
+    }
+
+    /// What the recorded card is by itself.
+    pub(crate) fn card_characteristics(self) -> Option<PaidCharacteristicsV1> {
+        let def = crate::card_def::CARD_DEFS.get(usize::from(self.card_def))?;
+        Some(PaidCharacteristicsV1 {
+            mana_value: def.mana_value,
+            artifact: def.has_type(crate::card_def::CardType::Artifact),
         })
     }
 }
