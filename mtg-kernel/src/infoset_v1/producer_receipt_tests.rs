@@ -531,7 +531,9 @@ fn issue1728_the_records_show_neither_player_a_hidden_card() {
                 world(&both, &theirs, true),
                 world(&one, &theirs, true),
             ];
-            let same_to_me = vec![world(&both, &theirs, false), world(&both, &others, false)];
+            // Only one copy leaves the owner's hand. After two, no export could
+            // name the one that is being cast.
+            let same_to_me = vec![world(&one, &theirs, true), world(&one, &others, true)];
             for (viewer, worlds) in [(me.opponent(), same_to_opponent), (me, same_to_me)] {
                 for (position, (when, _)) in worlds[0].iter().enumerate() {
                     let games: Vec<_> = worlds.iter().map(|world| &world[position].1).collect();
