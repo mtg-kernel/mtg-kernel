@@ -57,7 +57,7 @@ fn give_bolt_v1(state: &mut GameState, actor: PlayerId) -> ObjectId {
     put(state, actor, "Lightning Bolt", Zone::Hand)
 }
 
-/// 1. Skrelv, Defector Mite is in play: toxic 1 from its keyword.
+/// Kind 1: Skrelv, Defector Mite is in play, with toxic 1 from its keyword.
 fn toxic_keyword_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     put(
@@ -70,7 +70,7 @@ fn toxic_keyword_v1(actor: PlayerId) -> RunV1 {
     RunV1::new(label_v1("toxic-keyword", actor), actor, state)
 }
 
-/// 2. Evolving Adaptive is in play with `oil` oil counters.
+/// Kind 2: Evolving Adaptive is in play with `oil` oil counters.
 fn oil_counters_v1(actor: PlayerId, oil: i16) -> RunV1 {
     let mut state = ready_v1(actor);
     let adaptive = put(&mut state, actor, "Evolving Adaptive", Zone::Battlefield);
@@ -79,9 +79,9 @@ fn oil_counters_v1(actor: PlayerId, oil: i16) -> RunV1 {
     RunV1::new(label_v1("oil-counters", actor), actor, state)
 }
 
-/// 3. Glint Hawk has entered and asks for an artifact to return. With
+/// Kind 3: Glint Hawk has entered and asks for an artifact to return. With
 /// `answer`, the opponent has cast that instant on it while its ability was
-/// on the stack, so it has another controller or has left when it asks: the
+/// on the stack, so it has another controller or has left when it asks. The
 /// question still belongs to `actor`.
 fn return_permanent_v1(actor: PlayerId, answer: Option<&str>) -> RunV1 {
     let opponent = actor.opponent();
@@ -141,7 +141,8 @@ fn planeswalker_v1(state: &mut GameState, actor: PlayerId, name: &str) -> Object
     card
 }
 
-/// 4. Chandra, Chill of Compliance's -X with the chosen `x`: its target.
+/// Kind 4: Chandra, Chill of Compliance's -X with the chosen `x` asks for its
+/// target.
 fn loyalty_x_v1(actor: PlayerId, x: u8) -> RunV1 {
     let mut state = ready_v1(actor);
     let chandra = planeswalker_v1(&mut state, actor, "Chandra, Chill of Compliance");
@@ -167,8 +168,8 @@ fn loyalty_x_v1(actor: PlayerId, x: u8) -> RunV1 {
     run
 }
 
-/// 4. Chandra, Hope's Beacon's -X with X = 3: up to two targets, so the menu
-/// has a finish row too.
+/// Kind 4: Chandra, Hope's Beacon's -X with X = 3 takes up to two targets, so
+/// the menu has a finish row too.
 fn loyalty_x_up_to_two_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     let chandra = planeswalker_v1(&mut state, actor, "Chandra, Hope's Beacon");
@@ -192,7 +193,8 @@ fn loyalty_x_up_to_two_v1(actor: PlayerId) -> RunV1 {
     run
 }
 
-/// 5. Spring-Loaded Sawblades crafts with a permanent or a graveyard card.
+/// Kind 5: Spring-Loaded Sawblades crafts with a permanent or a graveyard
+/// card.
 fn craft_material_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     let sawblades = put(
@@ -227,7 +229,8 @@ fn craft_material_v1(actor: PlayerId) -> RunV1 {
     run
 }
 
-/// 6. Tranquil Frillback has entered: pay {G} up to three times.
+/// Kind 6: Tranquil Frillback has entered and asks to pay {G} up to three
+/// times.
 fn green_payment_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     let frillback = put(&mut state, actor, "Tranquil Frillback", Zone::Hand);
@@ -241,8 +244,8 @@ fn green_payment_v1(actor: PlayerId) -> RunV1 {
     run
 }
 
-/// 6. Glissa Sunslayer has dealt combat damage: remove up to three counters
-/// from a permanent with +1/+1, stun and charge counters.
+/// Kind 6: Glissa Sunslayer has dealt combat damage and removes up to three
+/// counters from a permanent with +1/+1, stun and charge counters.
 fn counter_removal_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     let glissa = put(&mut state, actor, "Glissa Sunslayer", Zone::Battlefield);
@@ -280,7 +283,8 @@ fn counter_removal_v1(actor: PlayerId) -> RunV1 {
     run
 }
 
-/// 6. Zoraline, Cosmos Caller has entered: pay {W}{B} and 2 life or not.
+/// Kind 6: Zoraline, Cosmos Caller has entered and asks to pay {W}{B} and 2
+/// life.
 fn life_payment_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     let zoraline = put(&mut state, actor, "Zoraline, Cosmos Caller", Zone::Hand);
@@ -299,8 +303,8 @@ fn life_payment_v1(actor: PlayerId) -> RunV1 {
     run
 }
 
-/// 6. Assimilation Aegis, which exiled two creature cards, is attached to
-/// Myr Enforcer: which of the two it becomes a copy of.
+/// Kind 6: Assimilation Aegis, which exiled two creature cards, is attached to
+/// Myr Enforcer and asks which of the two it becomes a copy of.
 fn exiled_copy_v1(actor: PlayerId) -> RunV1 {
     let mut state = ready_v1(actor);
     let enforcer = put(&mut state, actor, "Myr Enforcer", Zone::Battlefield);
