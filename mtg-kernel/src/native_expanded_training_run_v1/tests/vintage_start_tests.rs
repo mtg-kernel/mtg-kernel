@@ -188,7 +188,9 @@ fn vintage_start_run_collects_updates_stops_goes_on_and_replays() {
         let stored: Vec<PinnedFileV1> =
             serde_json::from_value(collection["trajectories"].clone()).unwrap();
         assert_eq!(stored.len(), 1);
-        let episode = replay_stored_episode_v1(&stored[0]);
+        let mut episode = replay_stored_episode_v1(&stored[0]);
+        // The run writes the opponent it assigned into the stored episode.
+        assert!(episode.opponent.take().is_some());
         assert_eq!(episode, run.iterations[index].episodes[0].episode);
     }
 }

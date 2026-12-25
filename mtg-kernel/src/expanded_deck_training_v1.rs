@@ -5304,6 +5304,8 @@ fn validate_opening_record_v1(
     episode: &ExpandedEpisodeV1,
     record: Option<&PauperOpeningRecordV1>,
 ) -> Result<(), String> {
+    #[cfg(feature = "eternal-fixtures")]
+    vintage_start_v1::check_powder_record_v1(record)?;
     match (episode.opening, episode.mulligan_modes, record) {
         (None, None, None) => Ok(()),
         (Some(opening), Some(modes), Some(record)) => ensure(
@@ -17412,10 +17414,10 @@ pub(crate) mod tests {
     mod uniform_selector_tests;
     mod v8_inclusion_tests;
     #[cfg(feature = "eternal-fixtures")]
+    mod vintage_london_bytes_tests;
+    #[cfg(feature = "eternal-fixtures")]
     pub(crate) mod vintage_phasing_tests;
     #[cfg(feature = "eternal-fixtures")]
     pub(crate) mod vintage_start_tests;
-    #[cfg(feature = "eternal-fixtures")]
-    mod vintage_london_bytes_tests;
     mod widening_b512_tests;
 }

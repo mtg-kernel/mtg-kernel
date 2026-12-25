@@ -64,8 +64,9 @@ pub struct PauperOpeningSeatRecordV1 {
     pub mode: PauperMulliganModeV1,
     pub mulligans_taken: u8,
     pub kept_hand_size: u8,
-    /// Pregame decisions exposed to this seat's policy (announcements and
-    /// bottoms); automatic and forced keeps are not counted.
+    /// Pregame decisions exposed to this seat's policy (announcements,
+    /// bottoms and, in a Vintage game, Serum Powder offers); automatic and
+    /// forced keeps are not counted.
     pub exposed_pregame_decisions: u32,
     pub forced_zero_card_keep: bool,
 }
@@ -77,6 +78,10 @@ pub struct PauperOpeningSeatRecordV1 {
 pub struct PauperOpeningRecordV1 {
     pub opening: PauperOpeningV1,
     pub seats: [PauperOpeningSeatRecordV1; 2],
+    /// Serum Powders used, by seat. Only a `vintage-london-v1` record has it.
+    #[cfg(feature = "eternal-fixtures")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub serum_powders_used: Option<[u32; 2]>,
 }
 
 /// Session metadata of a London opening. Cloned with the session, so
@@ -85,6 +90,8 @@ pub struct PauperOpeningRecordV1 {
 pub(crate) struct PauperLondonSessionV1 {
     #[cfg(feature = "eternal-fixtures")]
     opening: PauperOpeningV1,
+    #[cfg(feature = "eternal-fixtures")]
+    powders: vintage_v1::PowderCountV1,
     modes: [PauperMulliganModeV1; 2],
     exposed: [u32; 2],
     record: Option<PauperOpeningRecordV1>,
@@ -408,6 +415,8 @@ impl FastActorSessionV1 {
                 } else {
                     PauperOpeningV1::LondonV1
                 },
+                #[cfg(feature = "eternal-fixtures")]
+                powders: Default::default(),
                 modes,
                 exposed: [0; 2],
                 record: None,
@@ -462,6 +471,8 @@ impl FastActorSessionV1 {
         if !london_mulligan_v1::has_pending(&self.state) {
             return Ok(());
         }
+        #[cfg(feature = "eternal-fixtures")]
+        london.powders.answered_v1(&self.state);
         loop {
             let pregame = london_mulligan_v1::drain_or_decide(&mut self.state)?;
             match pregame.clone() {
@@ -517,6 +528,7 @@ impl FastActorSessionV1 {
                             crate::engine::step(&mut self.state, Action::ChooseEffectOption(0))?;
                         }
                         PauperMulliganModeV1::Learned => {
+                            london.powders.offered_v1(&self.state, player);
                             london.exposed[player.index()] += 1;
                             return Ok(());
                         }
@@ -569,6 +581,8 @@ impl FastActorSessionV1 {
                         #[cfg(feature = "eternal-fixtures")]
                         opening: london.opening,
                         seats,
+                        #[cfg(feature = "eternal-fixtures")]
+                        serum_powders_used: london.powders.recorded_v1(london.opening),
                     });
                     return Ok(());
                 }

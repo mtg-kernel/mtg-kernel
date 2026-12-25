@@ -1029,9 +1029,7 @@ fn flat_v9_reads_cube_shroud_and_the_extra_turn_schedule() {
     live_guards::kaito_emblem_cases(|session, label| cases.push(case(session, label).1));
     live_guards::cauldron_cases(|session, label| cases.push(case(session, label).1));
     {
-        use crate::expanded_deck_training_v1::tests::{
-            vintage_phasing_tests, vintage_start_tests,
-        };
+        use crate::expanded_deck_training_v1::tests::{vintage_phasing_tests, vintage_start_tests};
         vintage_start_tests::parity_cases_v1(|session, label| cases.push(case(session, label).1));
         vintage_phasing_tests::parity_cases_v1(|session, label| {
             cases.push(case(session, label).1);

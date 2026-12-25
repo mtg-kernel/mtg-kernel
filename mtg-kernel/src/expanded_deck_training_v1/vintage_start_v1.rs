@@ -13,7 +13,7 @@ use crate::eternal_lurrus_v1::companion_condition_met;
 use crate::ids::PlayerId;
 use crate::priority_action_windows_v1::SeatPriorityWindowsV1::EngineWindowsV1;
 use crate::rl_session::pauper_london_v1::vintage_v1::VintageStartV1;
-use crate::rl_session::pauper_london_v1::PauperOpeningV1;
+use crate::rl_session::pauper_london_v1::{PauperOpeningRecordV1, PauperOpeningV1};
 use crate::rl_session::FastActorSessionV1;
 use crate::sideboard::{DeckConfigurationV1, DeckFormatV1::Limited40V1};
 
@@ -124,10 +124,7 @@ pub(crate) fn check_unmixed_v1<'a>(
 /// one sideboard card whose companion condition `mainboard` meets. Its other
 /// copies, and a companion card whose condition is not met, stay ordinary
 /// sideboard cards.
-fn seat_start_v1(
-    mainboard: &[u16],
-    sideboard: &[u16],
-) -> Result<(Option<u16>, Vec<u16>), String> {
+fn seat_start_v1(mainboard: &[u16], sideboard: &[u16]) -> Result<(Option<u16>, Vec<u16>), String> {
     let mut outside = sideboard.to_vec();
     outside.sort_unstable();
     let mut companions: Vec<u16> = outside
@@ -152,6 +149,25 @@ fn seat_start_v1(
     }
     crate::card_def::preflight_outside_the_game(&outside).map_err(err)?;
     Ok((companion, outside))
+}
+
+/// A Vintage record, and no other, counts each seat's used Serum Powders:
+/// none for a seat that never saw an offer, and fewer than the decisions its
+/// policy made, because a mulligan choice follows the last offer.
+pub(super) fn check_powder_record_v1(record: Option<&PauperOpeningRecordV1>) -> Result<(), String> {
+    let Some(record) = record else {
+        return Ok(());
+    };
+    let vintage = record.opening == PauperOpeningV1::VintageLondonV1;
+    ensure(
+        record.serum_powders_used.is_some() == vintage
+            && record.serum_powders_used.iter().all(|used| {
+                used.iter()
+                    .zip(&record.seats)
+                    .all(|(&used, seat)| used == 0 || used < seat.exposed_pregame_decisions)
+            }),
+        "opening record has a wrong count of used Serum Powders",
+    )
 }
 
 /// Whether an update's episodes are Vintage games.

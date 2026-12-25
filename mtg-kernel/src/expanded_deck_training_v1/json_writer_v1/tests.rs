@@ -838,6 +838,8 @@ fn trajectories_have_the_previous_bytes_v1() {
     });
     every.opening_record = Some(PauperOpeningRecordV1 {
         opening: PauperOpeningV1::LondonV1,
+        #[cfg(feature = "eternal-fixtures")]
+        serum_powders_used: None,
         seats: [
             PauperOpeningSeatRecordV1 {
                 mode: PauperMulliganModeV1::Learned,

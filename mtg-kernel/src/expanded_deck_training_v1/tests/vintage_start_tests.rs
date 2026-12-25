@@ -191,9 +191,11 @@ pub(crate) fn numbers(tensor: &NativeFlatDecisionTensorV2) -> Vec<i64> {
             std::iter::once(column.len() as i64)
                 .chain(column.iter().map(|x| i64::from(x.to_bits())))
         })
-        .chain(whole.into_iter().flat_map(|column| {
-            std::iter::once(column.len() as i64).chain(column.iter().copied())
-        }))
+        .chain(
+            whole.into_iter().flat_map(|column| {
+                std::iter::once(column.len() as i64).chain(column.iter().copied())
+            }),
+        )
         .collect()
 }
 
@@ -362,6 +364,23 @@ fn vintage_start_is_refused_without_the_fields_it_needs() {
     assert!(start(&good).game_state().hand_knowledge_by_name_v2);
 }
 
+/// A game state without the two things that every Vintage game adds: the
+/// public outside-game profile, and the history's mark for the ages of
+/// phased-out permanents.
+fn without_vintage_marks(mut state: serde_json::Value) -> serde_json::Value {
+    let fields = state.as_object_mut().unwrap();
+    if let Some(eternal) = fields.get_mut("eternal_v1") {
+        eternal.as_object_mut().unwrap().remove("outside_game");
+        if *eternal == serde_json::json!({ "energy": [0, 0] }) {
+            fields.remove("eternal_v1");
+        }
+    }
+    if let Some(history) = fields.get_mut("flat_v9_history_v1") {
+        history.as_object_mut().unwrap().remove("phased_out");
+    }
+    state
+}
+
 /// Without a companion and with empty sideboards the new opening is the
 /// London v1 game, decision by decision and number by number.
 #[test]
@@ -374,7 +393,11 @@ fn vintage_start_with_nothing_to_add_plays_the_london_game() {
         ),
         list(
             "white",
-            &[("Plains", 40), ("Mox Pearl", 4), ("Swords to Plowshares", 4)],
+            &[
+                ("Plains", 40),
+                ("Mox Pearl", 4),
+                ("Swords to Plowshares", 4),
+            ],
             &[],
         ),
     ];
@@ -395,16 +418,7 @@ fn vintage_start_with_nothing_to_add_plays_the_london_game() {
             assert_eq!(london.current_response(), vintage.current_response());
             assert_eq!(london.max_stack_objects(), vintage.max_stack_objects());
             let states = [london, vintage].map(|game| {
-                let mut state = serde_json::to_value(game.game_state()).unwrap();
-                // The public outside-game profile is the one addition.
-                let fields = state.as_object_mut().unwrap();
-                if let Some(serde_json::Value::Object(mut eternal)) = fields.remove("eternal_v1") {
-                    eternal.remove("outside_game");
-                    if !eternal.is_empty() {
-                        fields.insert("eternal_v1".into(), eternal.into());
-                    }
-                }
-                state
+                without_vintage_marks(serde_json::to_value(game.game_state()).unwrap())
             });
             assert!(states[0] == states[1], "seed {seed}, step {step}");
             let FastActorResponseV1::Decision(d) = london.current_response() else {
@@ -422,6 +436,8 @@ fn vintage_start_with_nothing_to_add_plays_the_london_game() {
         assert_eq!(london.opening, PauperOpeningV1::LondonV1);
         assert_eq!(vintage.opening, PauperOpeningV1::VintageLondonV1);
         assert_eq!(london.seats, vintage.seats);
+        assert_eq!(london.serum_powders_used, None);
+        assert_eq!(vintage.serum_powders_used, Some([0; 2]));
     }
 }
 
@@ -586,9 +602,8 @@ fn vintage_start_companion_goes_to_the_hand_for_three_mana() {
             matches!(row, Action::ActivateAbility { source, ability_index: 0, .. }
                 if source.card_db_id == id(LURRUS))
         };
-        let lands = |game: &FastActorSessionV1| {
-            game.game_state().players[owner.index()].battlefield.len()
-        };
+        let lands =
+            |game: &FastActorSessionV1| game.game_state().players[owner.index()].battlefield.len();
         play_until(&mut game, |game| at_main_of(game, owner));
         assert_eq!(lands(&game), 0);
         assert_eq!(position(&game, offer), None);
@@ -964,9 +979,7 @@ fn to_first_offer(game: &mut FastActorSessionV1, owner: PlayerId) {
 /// The pending decision is `owner`'s Powder offer: two ordinary option rows
 /// without the pregame mark, which the keep offset leaves alone.
 fn assert_offer(game: &FastActorSessionV1, owner: PlayerId) -> NativeFlatDecisionTensorV2 {
-    use super::london_keep_offset_v1::{
-        offset_logits_v1, OffsetVectorV1, PREGAME_STATE_COLUMN_V1,
-    };
+    use super::london_keep_offset_v1::{offset_logits_v1, OffsetVectorV1, PREGAME_STATE_COLUMN_V1};
     assert_eq!(decision(game).acting_player, owner.into());
     assert!(game.pauper_london_pending_v1() && game.powder_offer_pending_v1());
     assert!(!game.london_rows_pending_v1());
@@ -1036,6 +1049,9 @@ fn vintage_start_powder_is_offered_for_every_new_hand() {
         assert_eq!((seat.mulligans_taken, seat.kept_hand_size), (1, 6));
         // Four offers, two mulligan choices and one card for the bottom.
         assert_eq!(seat.exposed_pregame_decisions, 7);
+        let mut used = [0; 2];
+        used[owner.index()] = 2;
+        assert_eq!(record.serum_powders_used, Some(used));
         let other = &record.seats[owner.opponent().index()];
         assert_eq!((other.mulligans_taken, other.kept_hand_size), (0, 7));
         assert_eq!(other.exposed_pregame_decisions, 1);
@@ -1047,6 +1063,44 @@ fn vintage_start_powder_is_offered_for_every_new_hand() {
             game.game_state().turn == 4
         });
     }
+}
+
+/// The count of used Serum Powders is in every Vintage record and in no
+/// other, and it fits the decisions the seat made.
+#[test]
+fn vintage_start_records_count_used_powders() {
+    let episode = powder_game(PlayerId::P0);
+    let mut game = start(&episode);
+    for row in [1, 1, 0] {
+        take(&mut game, row);
+    }
+    keep_both(&mut game);
+    let record = game.pauper_opening_record_v1().unwrap().clone();
+    assert_eq!(record.serum_powders_used, Some([2, 0]));
+    let text = serde_json::to_string(&record).unwrap();
+    assert!(text.ends_with(r#""serum_powders_used":[2,0]}"#), "{text}");
+    assert_eq!(
+        serde_json::from_str::<super::PauperOpeningRecordV1>(&text).unwrap(),
+        record
+    );
+    let check = |episode: &ExpandedEpisodeV1, record| {
+        super::validate_opening_record_v1(episode, Some(record))
+    };
+    check(&episode, &record).unwrap();
+    for wrong in [None, Some([4, 0]), Some([0, 1])] {
+        let mut record = record.clone();
+        record.serum_powders_used = wrong;
+        assert!(check(&episode, &record).is_err(), "{wrong:?}");
+    }
+    let mut london = episode.clone();
+    london.opening = Some(PauperOpeningV1::LondonV1);
+    let mut of_london = record.clone();
+    of_london.opening = PauperOpeningV1::LondonV1;
+    assert!(check(&london, &of_london).is_err());
+    of_london.serum_powders_used = None;
+    check(&london, &of_london).unwrap();
+    let text = serde_json::to_string(&of_london).unwrap();
+    assert!(!text.contains("serum_powders"), "{text}");
 }
 
 /// A declined offer shows the other player nothing: its next decision has
@@ -1100,6 +1154,7 @@ fn vintage_start_a_keep_seven_seat_declines_powder_silently() {
         let seat = &record.unwrap().seats[1];
         assert_eq!((seat.mulligans_taken, seat.kept_hand_size), (0, 7));
         assert_eq!(seat.exposed_pregame_decisions, 0);
+        assert_eq!(record.unwrap().serum_powders_used, Some([0; 2]));
     }
 }
 
@@ -1149,9 +1204,8 @@ fn vintage_start_the_export_of_a_powder_offer_names_no_london_fact() {
     for owner in SEATS {
         let mut game = start(&powder_game(owner));
         to_first_offer(&mut game, owner);
-        let export = |game: &FastActorSessionV1| {
-            game.flat_v9_observation_json_v1(decision(game)).unwrap()
-        };
+        let export =
+            |game: &FastActorSessionV1| game.flat_v9_observation_json_v1(decision(game)).unwrap();
         let offer = export(&game);
         assert!(offer["projection"].get("london_mulligans").is_none());
         assert!(offer["extensions"].get("london_pregame").is_none());

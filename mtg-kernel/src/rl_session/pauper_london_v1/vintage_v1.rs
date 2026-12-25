@@ -32,6 +32,34 @@ impl VintageStartV1 {
     }
 }
 
+/// The Serum Powders each seat has used in a pending Vintage opening.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(super) struct PowderCountV1 {
+    /// The seat of the offer that waits for its answer, and the size of the
+    /// exile zone at that offer.
+    offer: Option<(PlayerId, usize)>,
+    used: [u32; 2],
+}
+
+impl PowderCountV1 {
+    pub(super) fn offered_v1(&mut self, state: &crate::state::GameState, player: PlayerId) {
+        self.offer = Some((player, state.exile.len()));
+    }
+
+    /// Counts the answer of the last offer. Before the first turn only a
+    /// used Serum Powder, which exiles its owner's hand, adds to the exile.
+    pub(super) fn answered_v1(&mut self, state: &crate::state::GameState) {
+        if let Some((player, exiled)) = self.offer.take() {
+            self.used[player.index()] += u32::from(state.exile.len() > exiled);
+        }
+    }
+
+    /// What the record of `opening` says about them.
+    pub(super) fn recorded_v1(&self, opening: PauperOpeningV1) -> Option<[u32; 2]> {
+        (opening == PauperOpeningV1::VintageLondonV1).then_some(self.used)
+    }
+}
+
 impl FastActorSessionV1 {
     /// `reset_cube_pauper_london_windows_deck_format_v1` with engine windows
     /// on both seats and `limited40-v1`, plus `start`. The deal is that

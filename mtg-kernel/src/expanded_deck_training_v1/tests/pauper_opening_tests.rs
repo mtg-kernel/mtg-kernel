@@ -258,6 +258,8 @@ fn opening_record_must_match_the_episode_opening() {
     };
     let record = PauperOpeningRecordV1 {
         opening: PauperOpeningV1::LondonV1,
+        #[cfg(feature = "eternal-fixtures")]
+        serum_powders_used: None,
         seats: [seat(Learned, 2, 5), seat(Learned, 0, 1)],
     };
     let london = episode(true);
