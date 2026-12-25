@@ -6925,3 +6925,7 @@ mod copied_permanent {
 #[cfg(feature = "standard-magezero-fixtures")]
 #[path = "face_down_payment_tests.rs"]
 mod face_down_payment_tests;
+
+#[cfg(feature = "eternal-fixtures")]
+#[path = "past_rows_tests.rs"]
+mod past_rows;

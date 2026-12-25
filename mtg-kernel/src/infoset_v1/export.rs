@@ -1,6 +1,7 @@
 //! The canonical export (W1 design v7, 6.2 steps 1 to 11).
 
 use super::ledger::{AllocationErrorV1, NameKeyV1, NamesV1};
+use super::past_rows;
 use super::pins::{allocate_pins, allocate_pins_independent_v4, PinCapacityV1, PinV1};
 use super::projection::{
     ceased_copy_v1, is_public, known_own_card_v1, live_outside_pool_v1, own_card_v1,
@@ -2408,12 +2409,17 @@ fn export_versioned(
             // or another cast reference has since changed zones.
             tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] = Value::Null;
         }
+        let discards = if visibility_v2 {
+            past_rows::take_discards(&mut tagged)
+        } else {
+            None
+        };
         let detached_receipts = if reveal_evidence_v4.is_some() {
             mark_detached_receipts_v4(state, &mut tagged, v)?
         } else {
             Vec::new()
         };
-        Ok((tagged, live_offer, detached_receipts))
+        Ok((tagged, live_offer, detached_receipts, discards))
     };
     let prepared = prepared();
     let kept = prepared.as_ref().map_or_else(
@@ -2609,7 +2615,7 @@ fn export_versioned(
     }
 
     // Live references (collect pass): R(o), R1, R1b, R2 inputs.
-    let (mut tagged, live_offer, detached_receipts) = prepared?;
+    let (mut tagged, live_offer, detached_receipts, discards) = prepared?;
     let mut refs: Vec<(RefV1, &'static str)> = Vec::new();
     {
         let mut record = |r: RefV1, region: &'static str| refs.push((r, region));
@@ -3616,6 +3622,7 @@ fn export_versioned(
         tagged["engine"]["event_history"][at][OPTIONAL_COST_OFFER_V1]["item"] =
             tagged["stack"][state.stack.len() - 1].clone();
     }
+    past_rows::restore_discards(&mut tagged, discards)?;
 
     // Arena: C objects rewritten, U occupants fresh, H tombstones.
     let mut items: Vec<Value> = Vec::with_capacity(handles.len());
